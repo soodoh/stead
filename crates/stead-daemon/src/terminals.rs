@@ -1,0 +1,1620 @@
+//! Terminals: durable PTY-backed Steady objects, ephemeral (`sign_in` and popup) Terminals,
+//! latest-activity sizing with `terminal_resync`, palette forwarding from the most recently
+//! active client, Restart (`terminal_restart`), and startup holder recovery.
+//!
+//! Non-ephemeral Terminals belong to a Project (and optionally a Thread), persist in SQLite,
+//! and register their PTY holders in the holder registry so they survive View closes and Steady
+//! restarts. During M2, any recovered PTY holder speaking an incompatible holder protocol
+//! version is left running and marked not attachable.
+//!
+//! Ephemeral Terminals (`sign_in` and popup kinds) may belong to no Project or Thread, are never
+//! persisted in SQLite or added to Open items, and end automatically after 10 minutes with no
+//! View attached. Their holders are registered like any other, so that the next Steady ends one
+//! that a crash or an upgrade left behind.
+//!
+//! Locks are taken in this order: `palettes`, `entries`, `runner_threads`. A command for a runner
+//! is sent while `entries` is locked, and a runner that ends handles what is left in its inbox
+//! under that lock too. So no command is lost while a Terminal passes from one runner to the next.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use stead_holder::client::{ClientError, HolderClient, HolderSpawnRequest, SpawnSpec};
+use stead_holder::paths::{HolderId, HolderPaths};
+use stead_holder::protocol::{ColourScheme, PROTOCOL_VERSION, Palette, Rgb};
+use stead_protocol::Timestamp;
+use stead_protocol::project::ProjectId;
+use stead_protocol::request::{ErrorCode, Outcome, RequestError, ResponseBody};
+use stead_protocol::server::{DedupeKey, TerminalSnapshot, TerminalViewId};
+use stead_protocol::terminal::{
+    TerminalColourScheme, TerminalEndReason, TerminalId, TerminalKind, TerminalOnExit,
+    TerminalPalette, TerminalRecord, TerminalRgb, TerminalSize, TerminalState,
+};
+use stead_protocol::thread_log::ThreadId;
+
+use crate::connections::{Clock, ConnectionId, ViewSink};
+use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
+use crate::database::terminals::{self as db_terminals, StoredTerminal, TerminalCommand};
+use crate::database::{Database, dedupe, projects as db_projects, threads as db_threads};
+use crate::paths::Paths;
+use crate::profile::{ProfileSource, expand_home};
+use crate::random;
+use crate::settings::sections::{Harness as HarnessSettings, Terminal as TerminalSettings};
+use crate::upgrade::Upgrader;
+
+mod parked;
+mod runner;
+
+use parked::ParkedViews;
+use runner::{
+    AttachedView, OnFinish, RunnerCommand, RunnerEvent, RunnerHandle, RunnerInit, RunnerOutcome,
+    SPAWN_GRACE, connect_with_grace, is_gone, pty_size, remove_holder_files, spawn_runner,
+    stop_pty_holder, stop_pty_holder_socket, terminal_environment,
+};
+
+/// How long an ephemeral Terminal may stay without any attached View before Steady ends it.
+pub const EPHEMERAL_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Default PTY size when a spawn caller does not specify one: 80 columns by 24 rows.
+pub fn default_terminal_size() -> TerminalSize {
+    TerminalSize::new(80, 24).expect("80x24 is non-zero")
+}
+
+/// Callback invoked once a Terminal ends (for example, so `profile_sign_in` can re-probe a
+/// Harness profile).
+pub type OnEnded = Box<dyn FnOnce(TerminalEndReason) + Send + 'static>;
+
+/// What the Terminals subsystem works with.
+pub struct Context {
+    /// The database.
+    pub database: Arc<Database>,
+    /// Tells the time.
+    pub clock: Clock,
+    /// Where holders' sockets and spools go.
+    pub paths: Paths,
+    /// The `steady` binary invoked as `steady hold`.
+    pub steady_binary: PathBuf,
+    /// Live settings and environment variables.
+    pub profiles: ProfileSource,
+    /// Held off while a PTY holder is being spawned or restarted.
+    pub upgrader: Arc<Upgrader>,
+}
+
+/// Parameters to spawn a new Terminal through a PTY holder.
+pub struct SpawnTerminal {
+    /// The Project this Terminal belongs to. Required for non-ephemeral Terminals; optional for
+    /// ephemeral Terminals.
+    pub project_id: Option<ProjectId>,
+    /// The Thread this Terminal belongs to, if any.
+    pub thread_id: Option<ThreadId>,
+    /// Launch working directory (must be an existing absolute directory).
+    pub cwd: PathBuf,
+    /// What sort of Terminal it is (`shell`, `command`, or `sign_in`).
+    pub kind: TerminalKind,
+    /// How to launch and Restart the Terminal's program.
+    pub command: TerminalCommand,
+    /// Whether the Terminal is ephemeral (never persisted or added to Open items, ends after 10
+    /// minutes with no View attached).
+    pub ephemeral: bool,
+    /// What happens when the program exits (`keep` or `close`).
+    pub on_exit: TerminalOnExit,
+    /// Initial PTY size. Defaults to 80x24 when `None`.
+    pub size: Option<TerminalSize>,
+    /// Optional callback invoked once the Terminal ends.
+    pub on_ended: Option<OnEnded>,
+}
+
+/// Events delivered asynchronously to the Terminals supervisor.
+enum SupervisorEvent {
+    /// A persisted Terminal was deleted in SQLite (for example because its Project or Thread was
+    /// deleted), so its runner and PTY holders must stop.
+    TerminalDeleted(TerminalId),
+    /// A holder was started, or may have been, but no Terminal uses it.
+    HolderAbandoned(HolderId),
+    /// A runner thread exited; join it to reclaim OS resources.
+    RunnerExited(JoinHandle<()>),
+    /// Steady is shutting down.
+    Stop,
+}
+
+/// Notifies the Terminals supervisor of database commits that deleted persisted Terminals.
+#[derive(Clone)]
+pub struct Notifier(Sender<SupervisorEvent>);
+
+impl Notifier {
+    /// Tells the Terminals supervisor that `terminal_id` was deleted in SQLite. Never blocks.
+    pub fn terminal_deleted(&self, terminal_id: &TerminalId) {
+        let _ = self
+            .0
+            .send(SupervisorEvent::TerminalDeleted(terminal_id.clone()));
+    }
+}
+
+/// Receiving end paired with [`Notifier`], passed to [`TerminalsRuntime::recover`].
+pub struct Notifications(Receiver<SupervisorEvent>);
+
+/// Creates a [`Notifier`] / [`Notifications`] pair for wiring database commits to Terminals.
+pub fn notifier() -> (Notifier, Notifications) {
+    let (tx, rx) = mpsc::channel();
+    (Notifier(tx), Notifications(rx))
+}
+
+/// What Steady has of a Terminal.
+enum TerminalEntry {
+    /// It has a holder, whether or not its program has ended.
+    Live(RunnerHandle),
+    /// It has ended, and its holder is gone.
+    EndedWithoutHolder(ParkedViews),
+    /// Its next holder is being started.
+    Restarting(ParkedViews),
+    /// Steady can't speak to its holder.
+    Incompatible,
+}
+
+/// Per-connection outer palette and input-recency tracking for the whole Environment.
+#[derive(Default)]
+struct PaletteTracker {
+    clients: BTreeMap<ConnectionId, ClientPaletteState>,
+    active: Option<Palette>,
+    next_seq: u64,
+}
+
+#[derive(Default)]
+struct ClientPaletteState {
+    palette: Option<Palette>,
+    palette_seq: u64,
+    /// Last `view_activity.last_input` value reported by this client, used only to detect when
+    /// the client actually saw new input (never compared across different clients' clocks).
+    view_activity_last_input: Option<Timestamp>,
+    /// Most recent user input stamped on Steady's own clock plus a monotonic tie-breaker.
+    input_activity: Option<(Timestamp, u64)>,
+}
+
+impl PaletteTracker {
+    fn set_palette(&mut self, conn: ConnectionId, palette: Palette) -> Option<Palette> {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let entry = self.clients.entry(conn).or_default();
+        entry.palette = Some(palette);
+        entry.palette_seq = seq;
+        self.recompute()
+    }
+
+    fn note_input(&mut self, conn: ConnectionId, at: Timestamp) -> Option<Palette> {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let entry = self.clients.entry(conn).or_default();
+        let candidate = (at, seq);
+        if entry
+            .input_activity
+            .is_none_or(|existing| candidate >= existing)
+        {
+            entry.input_activity = Some(candidate);
+        }
+        self.recompute()
+    }
+
+    fn note_view_activity(
+        &mut self,
+        conn: ConnectionId,
+        client_last_input: Timestamp,
+        steady_now: Timestamp,
+    ) -> Option<Palette> {
+        let entry = self.clients.entry(conn).or_default();
+        let advanced = entry
+            .view_activity_last_input
+            .is_none_or(|prev| client_last_input > prev);
+        if !advanced {
+            return None;
+        }
+        let is_first = entry
+            .view_activity_last_input
+            .replace(client_last_input)
+            .is_none();
+        // The first report may be of input long before the client connected.
+        let at = if is_first {
+            client_last_input.min(steady_now)
+        } else {
+            steady_now
+        };
+        self.note_input(conn, at)
+    }
+
+    fn remove_client(&mut self, conn: ConnectionId) -> Option<Palette> {
+        self.clients.remove(&conn);
+        self.recompute()
+    }
+
+    fn current(&self) -> Option<Palette> {
+        self.active.clone()
+    }
+
+    /// Picks the palette of the connected client with the most recent input (falling back to the
+    /// most recently registered palette when no client has reported input yet). Returns
+    /// `Some(palette)` only when the winning palette actually changed.
+    fn recompute(&mut self) -> Option<Palette> {
+        let winner = self
+            .clients
+            .values()
+            .filter_map(|client| {
+                let palette = client.palette.as_ref()?;
+                Some((client.input_activity, client.palette_seq, palette))
+            })
+            .max_by_key(|(input_activity, palette_seq, _)| (*input_activity, *palette_seq))
+            .map(|(_, _, palette)| palette.clone());
+        match winner {
+            Some(next) if self.active.as_ref() != Some(&next) => {
+                self.active = Some(next.clone());
+                Some(next)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Inner {
+    context: Arc<Context>,
+    events: Sender<SupervisorEvent>,
+    entries: Mutex<BTreeMap<TerminalId, TerminalEntry>>,
+    palettes: Mutex<PaletteTracker>,
+    restarting: Mutex<HashSet<TerminalId>>,
+    restart_done: Condvar,
+    /// Runner threads spawned while Steady runs, joined when their runner ends or on shutdown.
+    runner_threads: Mutex<BTreeMap<u64, JoinHandle<()>>>,
+    next_runner_id: Mutex<u64>,
+}
+
+impl Inner {
+    fn entries(&self) -> MutexGuard<'_, BTreeMap<TerminalId, TerminalEntry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn palettes(&self) -> MutexGuard<'_, PaletteTracker> {
+        self.palettes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn runner_threads(&self) -> MutexGuard<'_, BTreeMap<u64, JoinHandle<()>>> {
+        self.runner_threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends `command` to every runner.
+    fn send_to_all(&self, mut command: impl FnMut() -> RunnerCommand) {
+        for entry in self.entries().values() {
+            if let TerminalEntry::Live(handle) = entry {
+                handle.send(command());
+            }
+        }
+    }
+
+    fn push_palette_to_all(&self, palette: Palette) {
+        self.send_to_all(|| RunnerCommand::SetPalette(Box::new(palette.clone())));
+    }
+
+    /// Starts a runner for a Terminal, which takes over the Views of one that is restarting.
+    fn register_runner(
+        self: &Arc<Self>,
+        terminal_id: TerminalId,
+        init_builder: impl FnOnce(Vec<AttachedView>, OnFinish) -> RunnerInit,
+    ) -> io::Result<()> {
+        let runner_id = {
+            let mut next = self
+                .next_runner_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *next += 1;
+            *next
+        };
+        let inner = Arc::clone(self);
+        let id = terminal_id.clone();
+        let on_finish: OnFinish =
+            Box::new(move |outcome, inbox| inner.runner_finished(runner_id, id, outcome, inbox));
+        // Held, so that the runner gets the newest palette and then every later one.
+        let palettes = self.palettes();
+        // Held, so that the runner can't end before it is registered.
+        let mut entries = self.entries();
+        let views = match entries.remove(&terminal_id) {
+            Some(TerminalEntry::Restarting(parked)) => parked.into_views(),
+            _ => Vec::new(),
+        };
+        let (handle, thread) = spawn_runner(runner_id, init_builder(views, on_finish))?;
+        if let Some(palette) = palettes.current() {
+            handle.send(RunnerCommand::SetPalette(Box::new(palette)));
+        }
+        entries.insert(terminal_id, TerminalEntry::Live(handle));
+        self.runner_threads().insert(runner_id, thread);
+        Ok(())
+    }
+
+    /// Puts what a runner left in its place, unless something else is there already.
+    fn runner_finished(
+        &self,
+        runner_id: u64,
+        terminal_id: TerminalId,
+        outcome: RunnerOutcome,
+        inbox: &Receiver<RunnerEvent>,
+    ) {
+        let mut entries = self.entries();
+        let is_current = matches!(
+            entries.get(&terminal_id),
+            Some(TerminalEntry::Live(handle)) if handle.id() == runner_id
+        );
+        if is_current {
+            match outcome {
+                RunnerOutcome::Parked { mut views, restart } => {
+                    for event in inbox.try_iter() {
+                        if let RunnerEvent::Command(command) = event {
+                            views.apply(command);
+                        }
+                    }
+                    if let Some(restart) = restart {
+                        entries.insert(terminal_id, TerminalEntry::Restarting(views));
+                        let _ = restart.send(Ok(()));
+                    } else {
+                        entries.insert(terminal_id, TerminalEntry::EndedWithoutHolder(views));
+                    }
+                }
+                RunnerOutcome::Removed => {
+                    entries.remove(&terminal_id);
+                }
+            }
+        }
+        drop(entries);
+        if let Some(thread) = self.runner_threads().remove(&runner_id) {
+            let _ = self.events.send(SupervisorEvent::RunnerExited(thread));
+        }
+    }
+}
+
+/// Shared handle to Steady's Terminals manager, used by client sessions and Steady features.
+#[derive(Clone)]
+pub struct Terminals {
+    inner: Arc<Inner>,
+}
+
+/// Owns the Terminals supervisor background thread. Dropping it stops all Terminal runners and
+/// waits for them to join before the database closes, leaving non-ephemeral PTY holders running.
+pub struct TerminalsRuntime {
+    inner: Arc<Inner>,
+    supervisor: Option<JoinHandle<()>>,
+}
+
+impl TerminalsRuntime {
+    /// Recovers persisted non-ephemeral Terminals and their PTY holders on Steady startup,
+    /// cleans up stale ephemeral index records and orphaned deleted-Terminal holders, and starts
+    /// the background supervisor thread.
+    pub fn recover(
+        context: Context,
+        notifier: &Notifier,
+        notifications: Notifications,
+    ) -> io::Result<(Self, Arc<Terminals>)> {
+        let context = Arc::new(context);
+        let inner = Arc::new(Inner {
+            context: Arc::clone(&context),
+            events: notifier.0.clone(),
+            entries: Mutex::new(BTreeMap::new()),
+            palettes: Mutex::new(PaletteTracker::default()),
+            restarting: Mutex::new(HashSet::new()),
+            restart_done: Condvar::new(),
+            runner_threads: Mutex::new(BTreeMap::new()),
+            next_runner_id: Mutex::new(0),
+        });
+
+        // Clean up any leftover ephemeral Terminal records from before a crash.
+        let now = (context.clock)();
+        context
+            .database
+            .write(move |tx| db_terminals::delete_stale_index_records(tx, now))
+            .map_err(io::Error::other)?;
+
+        let (stored_terminals, abandoned) = context
+            .database
+            .read(|connection| {
+                Ok((
+                    db_terminals::all(connection)?,
+                    holders::abandoned_by_terminals(connection)?,
+                ))
+            })
+            .map_err(io::Error::other)?;
+
+        for stored in stored_terminals {
+            recover_one_terminal(&inner, stored)?;
+        }
+
+        let supervisor_inner = Arc::clone(&inner);
+        let supervisor = thread::Builder::new()
+            .name("steady-terminals".to_owned())
+            .spawn(move || run_supervisor(supervisor_inner, notifications.0, abandoned))?;
+
+        let terminals = Arc::new(Terminals {
+            inner: Arc::clone(&inner),
+        });
+        Ok((
+            Self {
+                inner,
+                supervisor: Some(supervisor),
+            },
+            terminals,
+        ))
+    }
+}
+
+impl Drop for TerminalsRuntime {
+    fn drop(&mut self) {
+        self.inner.send_to_all(|| RunnerCommand::Stop);
+        let threads: Vec<JoinHandle<()>> = std::mem::take(&mut *self.inner.runner_threads())
+            .into_values()
+            .collect();
+        for thread in threads {
+            let _ = thread.join();
+        }
+        let _ = self.inner.events.send(SupervisorEvent::Stop);
+        if let Some(supervisor) = self.supervisor.take() {
+            let _ = supervisor.join();
+        }
+    }
+}
+
+fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned: Vec<Holder>) {
+    let mut cleanups: Vec<JoinHandle<()>> = Vec::new();
+    spawn_cleanup(&inner, &mut cleanups, move |inner| {
+        end_holders(inner, abandoned);
+    });
+    while let Ok(event) = inbox.recv() {
+        match event {
+            SupervisorEvent::TerminalDeleted(terminal_id) => {
+                let entry = inner.entries().remove(&terminal_id);
+                spawn_cleanup(&inner, &mut cleanups, move |inner| {
+                    clean_up_deleted(inner, entry, &terminal_id);
+                });
+            }
+            SupervisorEvent::HolderAbandoned(holder_id) => {
+                spawn_cleanup(&inner, &mut cleanups, move |inner| {
+                    let holder = inner
+                        .context
+                        .database
+                        .read(|connection| holders::get(connection, &holder_id));
+                    match holder {
+                        Ok(holder) => end_holders(inner, holder),
+                        Err(error) => {
+                            tracing::error!(%holder_id, %error, "cannot load an abandoned holder");
+                        }
+                    }
+                });
+            }
+            SupervisorEvent::RunnerExited(thread) => {
+                let _ = thread.join();
+            }
+            SupervisorEvent::Stop => break,
+        }
+    }
+    for cleanup in cleanups {
+        let _ = cleanup.join();
+    }
+}
+
+/// Runs `cleanup` on its own thread, because a holder may take seconds to end.
+fn spawn_cleanup(
+    inner: &Arc<Inner>,
+    cleanups: &mut Vec<JoinHandle<()>>,
+    cleanup: impl FnOnce(&Inner) + Send + 'static,
+) {
+    cleanups.retain(|thread| !thread.is_finished());
+    let inner = Arc::clone(inner);
+    let thread = thread::Builder::new()
+        .name("steady-pty-cleanup".to_owned())
+        .spawn(move || cleanup(&inner));
+    match thread {
+        Ok(thread) => cleanups.push(thread),
+        Err(error) => tracing::error!(%error, "cannot start a Terminal cleanup"),
+    }
+}
+
+/// Ends the runner and the holders of a Terminal that was deleted.
+fn clean_up_deleted(inner: &Inner, entry: Option<TerminalEntry>, terminal_id: &TerminalId) {
+    if let Some(TerminalEntry::Live(handle)) = entry {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if handle.send(RunnerCommand::Close {
+            reason: TerminalEndReason::Closed,
+            done: Some(tx),
+        }) {
+            let _ = rx.recv();
+        }
+    }
+    let holders = inner
+        .context
+        .database
+        .read(|connection| holders::of_terminal(connection, terminal_id));
+    match holders {
+        Ok(holders) => end_holders(inner, holders),
+        Err(error) => {
+            tracing::error!(%terminal_id, %error, "cannot load deleted Terminal's holders");
+        }
+    }
+}
+
+/// Ends holders that no Terminal uses, and forgets those that ended.
+fn end_holders(inner: &Inner, holders: impl IntoIterator<Item = Holder>) {
+    for holder in holders {
+        if holder.state == HolderState::Incompatible {
+            // During M2, leave incompatible holders running rather than killing them.
+            continue;
+        }
+        if let Err(error) = stop_pty_holder(&holder) {
+            tracing::warn!(holder_id = %holder.id, %error, "cannot stop an unused Terminal holder");
+            continue;
+        }
+        let deleted = inner
+            .context
+            .database
+            .write(move |tx| holders::delete(tx, &holder.id));
+        if let Err(error) = deleted {
+            tracing::warn!(%error, "cannot forget an ended Terminal holder");
+        }
+    }
+}
+
+fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::Result<()> {
+    let now = (inner.context.clock)();
+    let holder = match &stored.holder_id {
+        Some(holder_id) => inner
+            .context
+            .database
+            .read(|connection| holders::get(connection, holder_id))
+            .map_err(io::Error::other)?,
+        None => None,
+    };
+    let Some(holder) = holder else {
+        return mark_ended_without_holder(inner, stored, None, now);
+    };
+
+    if holder.state == HolderState::Lost {
+        return mark_ended_without_holder(inner, stored, None, now);
+    }
+
+    let grace = match holder.state {
+        HolderState::Spawning => SPAWN_GRACE,
+        _ => Duration::ZERO,
+    };
+    match connect_with_grace(&holder.paths.socket, grace) {
+        Ok(client) if client.protocol_version() == PROTOCOL_VERSION => {
+            let version = client.protocol_version();
+            let already_exited = holder.state == HolderState::Exited;
+            let holder_id = holder.id.clone();
+            // Another version of Steady may not have been able to speak to it.
+            stored.attachable = true;
+            let stored_clone = stored.clone();
+            inner
+                .context
+                .database
+                .write(move |tx| {
+                    if !already_exited {
+                        holders::answered(tx, &holder_id, version)?;
+                    }
+                    db_terminals::update_live(tx, &stored_clone, now)?;
+                    Ok(())
+                })
+                .map_err(io::Error::other)?;
+
+            let _ = client.read_from(holder.cursor);
+            let _ = client.attach();
+
+            let terminal_id = stored.id.clone();
+            let record = stored.to_record();
+            let exit_seq = already_exited.then_some(holder.cursor);
+            let acked_cursor = if already_exited {
+                holder.cursor.saturating_sub(1)
+            } else {
+                holder.cursor
+            };
+            inner.register_runner(terminal_id, |_views, on_finish| RunnerInit {
+                context: Arc::clone(&inner.context),
+                client,
+                holder_id: holder.id,
+                holder_paths: holder.paths,
+                acked_cursor,
+                exit_seq,
+                record,
+                stored: Some(stored),
+                initial_views: Vec::new(),
+                detached_since: None,
+                on_ended: None,
+                on_finish,
+            })?;
+        }
+        Ok(client) => {
+            // Connected, but protocol version differs during M2: leave holder running and mark
+            // not attachable.
+            let version = client.protocol_version();
+            client.close();
+            mark_incompatible(inner, stored, &holder.id, Some(version), now)?;
+        }
+        Err(ClientError::Rejected {
+            protocol_version,
+            reason,
+        }) => {
+            tracing::warn!(
+                terminal_id = %stored.id,
+                holder_id = %holder.id,
+                protocol_version,
+                %reason,
+                "leaving incompatible Terminal holder running (marked not attachable)"
+            );
+            mark_incompatible(inner, stored, &holder.id, Some(protocol_version), now)?;
+        }
+        Err(error) if is_gone(&error) => {
+            tracing::info!(
+                terminal_id = %stored.id,
+                holder_id = %holder.id,
+                %error,
+                "recovered Terminal holder is gone"
+            );
+            mark_ended_without_holder(inner, stored, Some(&holder), now)?;
+        }
+        Err(error) => {
+            // Unexpected protocol error on handshake during M2: treat as incompatible and leave
+            // the holder running rather than killing a user's live Terminal.
+            tracing::warn!(
+                terminal_id = %stored.id,
+                holder_id = %holder.id,
+                %error,
+                "cannot speak to Terminal holder; leaving it running as not attachable"
+            );
+            mark_incompatible(inner, stored, &holder.id, None, now)?;
+        }
+    }
+    Ok(())
+}
+
+fn mark_ended_without_holder(
+    inner: &Arc<Inner>,
+    mut stored: StoredTerminal,
+    lost_holder: Option<&Holder>,
+    now: Timestamp,
+) -> io::Result<()> {
+    if matches!(stored.state, TerminalState::Running) {
+        stored.state = TerminalState::Ended {
+            reason: TerminalEndReason::HolderLost,
+        };
+    }
+    stored.attachable = true;
+    let lost_id = lost_holder.map(|holder| holder.id.clone());
+    let stored_clone = stored.clone();
+    inner
+        .context
+        .database
+        .write(move |tx| {
+            if let Some(holder_id) = &lost_id {
+                holders::ended(tx, holder_id, HolderState::Lost)?;
+            }
+            db_terminals::update_live(tx, &stored_clone, now)?;
+            Ok(())
+        })
+        .map_err(io::Error::other)?;
+    if let Some(holder) = lost_holder {
+        remove_holder_files(&holder.paths);
+    }
+    inner.entries().insert(
+        stored.id.clone(),
+        TerminalEntry::EndedWithoutHolder(ParkedViews::new(stored.size, Vec::new())),
+    );
+    Ok(())
+}
+
+fn mark_incompatible(
+    inner: &Arc<Inner>,
+    mut stored: StoredTerminal,
+    holder_id: &HolderId,
+    protocol_version: Option<u32>,
+    now: Timestamp,
+) -> io::Result<()> {
+    stored.attachable = false;
+    let holder_id = holder_id.clone();
+    let stored_clone = stored.clone();
+    inner
+        .context
+        .database
+        .write(move |tx| {
+            holders::incompatible(tx, &holder_id, protocol_version)?;
+            db_terminals::update_live(tx, &stored_clone, now)?;
+            Ok(())
+        })
+        .map_err(io::Error::other)?;
+    inner
+        .entries()
+        .insert(stored.id.clone(), TerminalEntry::Incompatible);
+    Ok(())
+}
+
+impl Terminals {
+    /// Spawns a new Terminal (persisted non-ephemeral or in-memory ephemeral) backed by a real
+    /// PTY `steady hold` holder.
+    pub fn spawn(&self, request: SpawnTerminal) -> Result<TerminalRecord, RequestError> {
+        validate_spawn(&self.inner.context.database, &request)?;
+        let _holding_off = self.inner.context.upgrader.hold_off();
+        let now = (self.inner.context.clock)();
+        let terminal_id = TerminalId::new(
+            random::ulid(now)
+                .map_err(|error| spawn_failed(format!("cannot generate Terminal id: {error}")))?
+                .to_string(),
+        );
+        let holder_id = HolderId::new(
+            random::ulid(now)
+                .map_err(|error| spawn_failed(format!("cannot generate holder id: {error}")))?
+                .to_string(),
+        )
+        .map_err(|error| spawn_failed(format!("invalid holder id: {error}")))?;
+        let paths = HolderPaths::from_dirs(
+            &self.inner.context.paths.runtime,
+            &self.inner.context.paths.state,
+            &holder_id,
+        );
+        let size = request.size.unwrap_or_else(default_terminal_size);
+        let launch_cwd = request.cwd.to_string_lossy().into_owned();
+        let initial_palette = self.inner.palettes().current();
+        let spawn_spec = build_spawn_spec(
+            &self.inner.context,
+            SpawnLaunch {
+                terminal_id: &terminal_id,
+                project_id: request.project_id.as_ref().map(ProjectId::as_str),
+                thread_id: request.thread_id.as_ref().map(ThreadId::as_str),
+                cwd: &request.cwd,
+                command: &request.command,
+                size,
+                palette: initial_palette,
+            },
+        );
+
+        let record = TerminalRecord {
+            id: terminal_id.clone(),
+            project_id: request.project_id.clone(),
+            thread_id: request.thread_id.clone(),
+            kind: request.kind,
+            ephemeral: request.ephemeral,
+            on_exit: request.on_exit,
+            title: None,
+            cwd: launch_cwd.clone(),
+            foreground_program: None,
+            size,
+            state: TerminalState::Running,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+        };
+
+        let stored = (!request.ephemeral).then(|| StoredTerminal {
+            id: terminal_id.clone(),
+            project_id: request
+                .project_id
+                .clone()
+                .expect("validated non-ephemeral Terminal has a Project"),
+            thread_id: request.thread_id.clone(),
+            kind: request.kind,
+            on_exit: request.on_exit,
+            launch_cwd,
+            command: request.command,
+            title: None,
+            cwd: record.cwd.clone(),
+            foreground_program: None,
+            size,
+            state: TerminalState::Running,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+            holder_id: Some(holder_id.clone()),
+        });
+        let holder = spawning_holder(&holder_id, &terminal_id, &paths);
+        let to_create = stored.clone();
+        self.inner
+            .context
+            .database
+            .write(move |tx| {
+                holders::insert(tx, &holder)?;
+                match &to_create {
+                    Some(stored) => db_terminals::create(tx, stored, now),
+                    None => Ok(()),
+                }
+            })
+            .map_err(|error| spawn_failed(format!("cannot persist Terminal: {error}")))?;
+
+        let holder_request = HolderSpawnRequest::new(
+            &self.inner.context.steady_binary,
+            holder_id.clone(),
+            paths,
+            spawn_spec,
+        );
+        let started = HolderClient::spawn(&holder_request)
+            .map_err(|error| format!("cannot spawn PTY holder: {error}"))
+            .and_then(|(client, spawned)| {
+                let version = client.protocol_version();
+                let id = holder_id.clone();
+                let ephemeral = request.ephemeral.then(|| record.clone());
+                self.inner
+                    .context
+                    .database
+                    .write(move |tx| {
+                        holders::started(tx, &id, spawned.pid)?;
+                        holders::answered(tx, &id, version)?;
+                        match &ephemeral {
+                            Some(record) => db_terminals::publish_record(tx, record, now),
+                            None => Ok(()),
+                        }
+                    })
+                    .map_err(|error| format!("cannot record spawned Terminal: {error}"))?;
+                let _ = client.read_from(0);
+                let _ = client.attach();
+                self.inner
+                    .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
+                        context: Arc::clone(&self.inner.context),
+                        client,
+                        holder_id: holder_id.clone(),
+                        holder_paths: spawned.paths,
+                        acked_cursor: 0,
+                        exit_seq: None,
+                        record: record.clone(),
+                        stored,
+                        initial_views,
+                        detached_since: request.ephemeral.then_some(now),
+                        on_ended: request.on_ended,
+                        on_finish,
+                    })
+                    .map_err(|error| format!("cannot start Terminal runner: {error}"))
+            });
+        if let Err(message) = started {
+            let id = terminal_id;
+            let _ = self.inner.context.database.write(move |tx| {
+                if !db_terminals::delete(tx, &id, now)? {
+                    db_terminals::delete_index_record(tx, &id, now)?;
+                }
+                Ok(())
+            });
+            self.abandon_holder(holder_id);
+            return Err(spawn_failed(message));
+        }
+        Ok(record)
+    }
+
+    /// Has a holder ended that no Terminal uses, which may not even have started.
+    fn abandon_holder(&self, holder_id: HolderId) {
+        let _ = self
+            .inner
+            .events
+            .send(SupervisorEvent::HolderAbandoned(holder_id));
+    }
+
+    /// Explicitly closes a Terminal (ephemeral or persisted), sending `SIGHUP` then `SIGKILL`
+    /// after 5 s, acknowledging its exit, and removing its persisted state and index record.
+    pub fn close(&self, terminal_id: &TerminalId) -> Result<(), RequestError> {
+        let mut asked = false;
+        loop {
+            self.wait_while_restarting(terminal_id);
+            let mut entries = self.inner.entries();
+            match entries.get(terminal_id) {
+                Some(TerminalEntry::Live(handle)) => {
+                    let (done, closed) = mpsc::sync_channel(1);
+                    asked = handle.send(RunnerCommand::Close {
+                        reason: TerminalEndReason::Closed,
+                        done: Some(done),
+                    });
+                    if !asked {
+                        entries.remove(terminal_id);
+                        return self.delete_closed(terminal_id);
+                    }
+                    drop(entries);
+                    if closed.recv().is_ok() {
+                        return Ok(());
+                    }
+                    // Its holder ended first, so what it left is still to be removed.
+                }
+                Some(TerminalEntry::Restarting(_)) => {}
+                Some(TerminalEntry::EndedWithoutHolder(_) | TerminalEntry::Incompatible) => {
+                    entries.remove(terminal_id);
+                    drop(entries);
+                    return self.delete_closed(terminal_id);
+                }
+                None if asked => return Ok(()),
+                None => return Err(unknown_terminal()),
+            }
+        }
+    }
+
+    /// Deletes a Terminal that has no runner. The supervisor ends any holder it still has.
+    fn delete_closed(&self, terminal_id: &TerminalId) -> Result<(), RequestError> {
+        let now = (self.inner.context.clock)();
+        let id = terminal_id.clone();
+        let deleted = self
+            .inner
+            .context
+            .database
+            .write(move |tx| db_terminals::delete(tx, &id, now));
+        if let Err(error) = deleted {
+            tracing::error!(%terminal_id, %error, "cannot delete a closed Terminal");
+        }
+        Ok(())
+    }
+
+    /// Handles `RequestBody::TerminalRestart` with mutating request deduplication.
+    pub fn restart(
+        &self,
+        key: DedupeKey,
+        terminal_id: &TerminalId,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        let _holding_off = self.inner.context.upgrader.hold_off();
+        let _guard = self.begin_restart(terminal_id.clone());
+        if let Some(recorded) = self
+            .inner
+            .context
+            .database
+            .write(move |tx| dedupe::current(tx, &key, now))?
+        {
+            return Ok(recorded);
+        }
+
+        let Some(stored) = self
+            .inner
+            .context
+            .database
+            .read(|connection| db_terminals::get(connection, terminal_id))?
+        else {
+            return self.record_outcome(key, now, Outcome::Error(unknown_terminal()));
+        };
+
+        if !stored.attachable {
+            return self.record_outcome(key, now, Outcome::Error(not_attachable()));
+        }
+        if matches!(stored.state, TerminalState::Running) {
+            return self.record_outcome(
+                key,
+                now,
+                Outcome::Error(RequestError {
+                    code: ErrorCode::TerminalRunning,
+                    message: "the Terminal is still running".to_owned(),
+                }),
+            );
+        }
+
+        let launch_cwd = PathBuf::from(&stored.launch_cwd);
+        if !launch_cwd.is_absolute() || !launch_cwd.is_dir() {
+            return self.record_outcome(
+                key,
+                now,
+                Outcome::Error(spawn_failed(format!(
+                    "launch directory `{}` no longer exists",
+                    stored.launch_cwd
+                ))),
+            );
+        }
+
+        if let Err(error) = self.park_for_restart(terminal_id, stored.size) {
+            return self.record_outcome(key, now, Outcome::Error(error));
+        }
+
+        // Ensure any old holder row for this Terminal is cleaned up if it was still listening.
+        let old_holder_id = stored.holder_id.clone();
+        if let Some(old_id) = &old_holder_id
+            && let Some(old_holder) = self
+                .inner
+                .context
+                .database
+                .read(|connection| holders::get(connection, old_id))?
+        {
+            let _ = stop_pty_holder_socket(
+                &old_holder.paths,
+                (old_holder.state == HolderState::Exited).then_some(old_holder.cursor),
+            );
+        }
+
+        let launch_size = match self.inner.entries().get(terminal_id) {
+            Some(TerminalEntry::Restarting(parked)) => parked.latest_size(),
+            _ => stored.size,
+        };
+
+        let new_holder_id = match random::ulid(now).map(|u| HolderId::new(u.to_string())) {
+            Ok(Ok(id)) => id,
+            _ => {
+                return self.record_outcome(
+                    key,
+                    now,
+                    Outcome::Error(spawn_failed("cannot generate holder id".to_owned())),
+                );
+            }
+        };
+        let new_paths = HolderPaths::from_dirs(
+            &self.inner.context.paths.runtime,
+            &self.inner.context.paths.state,
+            &new_holder_id,
+        );
+
+        // Commit the `Spawning` holder row BEFORE starting the detached process (ADR 0007), and
+        // confirm the Terminal row has not been deleted by a concurrent Project/Thread delete.
+        let new_holder = spawning_holder(&new_holder_id, terminal_id, &new_paths);
+        let tid_check = terminal_id.clone();
+        let still_exists = self.inner.context.database.write(move |tx| {
+            let Some(current) = db_terminals::get(tx, &tid_check)? else {
+                return Ok(false);
+            };
+            if !current.attachable || matches!(current.state, TerminalState::Running) {
+                return Ok(false);
+            }
+            holders::insert(tx, &new_holder)?;
+            Ok(true)
+        })?;
+        if !still_exists {
+            self.inner.entries().remove(terminal_id);
+            return self.record_outcome(key, now, Outcome::Error(unknown_terminal()));
+        }
+
+        let initial_palette = self.inner.palettes().current();
+        let spawn_spec = build_spawn_spec(
+            &self.inner.context,
+            SpawnLaunch {
+                terminal_id,
+                project_id: Some(stored.project_id.as_str()),
+                thread_id: stored.thread_id.as_ref().map(ThreadId::as_str),
+                cwd: &launch_cwd,
+                command: &stored.command,
+                size: launch_size,
+                palette: initial_palette,
+            },
+        );
+        let holder_request = HolderSpawnRequest::new(
+            &self.inner.context.steady_binary,
+            new_holder_id.clone(),
+            new_paths.clone(),
+            spawn_spec,
+        );
+        let (client, spawned) = match HolderClient::spawn(&holder_request) {
+            Ok(started) => started,
+            Err(error) => {
+                self.abandon_holder(new_holder_id);
+                return self.record_outcome(
+                    key,
+                    now,
+                    Outcome::Error(spawn_failed(format!("cannot restart PTY holder: {error}"))),
+                );
+            }
+        };
+
+        let protocol_version = client.protocol_version();
+        let restarted = StoredTerminal {
+            title: None,
+            cwd: stored.launch_cwd.clone(),
+            foreground_program: None,
+            size: launch_size,
+            state: TerminalState::Running,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+            holder_id: Some(new_holder_id.clone()),
+            ..stored
+        };
+
+        let outcome = Outcome::Result(ResponseBody::TerminalRestarted);
+        let restarted_clone = restarted.clone();
+        let hid_for_tx = new_holder_id.clone();
+        let old_id_for_tx = old_holder_id.clone();
+        let recorded = outcome.clone();
+        let updated = self.inner.context.database.write(move |tx| {
+            let updated = db_terminals::update_live(tx, &restarted_clone, now)?;
+            if let Some(old_id) = &old_id_for_tx {
+                holders::delete(tx, old_id)?;
+            }
+            if !updated {
+                dedupe::record(tx, &key, now, &Outcome::Error(unknown_terminal()))?;
+                return Ok(false);
+            }
+            holders::started(tx, &hid_for_tx, spawned.pid)?;
+            holders::answered(tx, &hid_for_tx, protocol_version)?;
+            dedupe::record(tx, &key, now, &recorded)?;
+            Ok(true)
+        })?;
+        if !updated {
+            // The Terminal was deleted concurrently while spawning; stop the new holder rather
+            // than resurrecting a deleted Terminal.
+            client.close();
+            self.inner.entries().remove(terminal_id);
+            self.abandon_holder(new_holder_id);
+            return Ok(Outcome::Error(unknown_terminal()));
+        }
+
+        let _ = client.read_from(0);
+        let _ = client.attach();
+        let registered =
+            self.inner
+                .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
+                    context: Arc::clone(&self.inner.context),
+                    client,
+                    holder_id: new_holder_id.clone(),
+                    holder_paths: spawned.paths,
+                    acked_cursor: 0,
+                    exit_seq: None,
+                    record: restarted.to_record(),
+                    stored: Some(restarted.clone()),
+                    initial_views,
+                    detached_since: None,
+                    on_ended: None,
+                    on_finish,
+                });
+        if let Err(error) = registered {
+            tracing::error!(%terminal_id, %error, "cannot start restarted Terminal runner");
+            let mut ended = restarted;
+            ended.state = TerminalState::Ended {
+                reason: TerminalEndReason::SpawnFailed {
+                    message: error.to_string(),
+                },
+            };
+            ended.holder_id = None;
+            self.inner.entries().insert(
+                terminal_id.clone(),
+                TerminalEntry::EndedWithoutHolder(ParkedViews::new(ended.size, Vec::new())),
+            );
+            self.inner
+                .context
+                .database
+                .write(move |tx| db_terminals::update_live(tx, &ended, now))?;
+            self.abandon_holder(new_holder_id);
+        }
+        Ok(outcome)
+    }
+
+    /// Registers an ended Terminal as restarting, with its Views, once its last holder is gone.
+    fn park_for_restart(
+        &self,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    ) -> Result<(), RequestError> {
+        loop {
+            let mut entries = self.inner.entries();
+            match entries.remove(terminal_id) {
+                Some(TerminalEntry::Live(handle)) => {
+                    let (reply, parked) = mpsc::sync_channel(1);
+                    if !handle.send(RunnerCommand::ParkForRestart { reply }) {
+                        let none = ParkedViews::new(size, Vec::new());
+                        entries.insert(terminal_id.clone(), TerminalEntry::Restarting(none));
+                        return Ok(());
+                    }
+                    entries.insert(terminal_id.clone(), TerminalEntry::Live(handle));
+                    drop(entries);
+                    if let Ok(parked) = parked.recv() {
+                        return parked;
+                    }
+                    // Its holder ended first, and left something else here.
+                }
+                Some(TerminalEntry::EndedWithoutHolder(parked)) => {
+                    entries.insert(terminal_id.clone(), TerminalEntry::Restarting(parked));
+                    return Ok(());
+                }
+                Some(entry @ TerminalEntry::Incompatible) => {
+                    entries.insert(terminal_id.clone(), entry);
+                    return Err(not_attachable());
+                }
+                // Only the one Restart that is under way registers it as restarting.
+                Some(TerminalEntry::Restarting(_)) | None => return Err(unknown_terminal()),
+            }
+        }
+    }
+
+    /// Attaches a client View to `terminal_id`, resizing the Terminal if needed and returning the
+    /// initial post-resize snapshot.
+    pub fn attach(
+        &self,
+        sink: ViewSink,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    ) -> Result<TerminalSnapshot, RequestError> {
+        let attached = loop {
+            self.wait_while_restarting(terminal_id);
+            match self.inner.entries().get_mut(terminal_id) {
+                Some(TerminalEntry::Live(handle)) => {
+                    let (reply, attached) = mpsc::sync_channel(1);
+                    handle.send(RunnerCommand::Attach {
+                        sink,
+                        view,
+                        size,
+                        reply,
+                    });
+                    break attached;
+                }
+                Some(TerminalEntry::Restarting(_)) => {}
+                Some(TerminalEntry::EndedWithoutHolder(parked)) => {
+                    return Ok(parked.attach(sink, view, size));
+                }
+                Some(TerminalEntry::Incompatible) => return Err(not_attachable()),
+                None => return Err(unknown_terminal()),
+            }
+        };
+        attached.recv().unwrap_or_else(|_| Err(unknown_terminal()))
+    }
+
+    /// Updates an attached View's size and marks it as the latest activity on `terminal_id`.
+    pub fn resize_view(
+        &self,
+        conn: ConnectionId,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    ) {
+        match self.inner.entries().get_mut(terminal_id) {
+            Some(TerminalEntry::Live(handle)) => {
+                handle.send(RunnerCommand::ResizeView { conn, view, size });
+            }
+            Some(TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Restarting(parked)) => {
+                parked.resize(conn, view, size);
+            }
+            Some(TerminalEntry::Incompatible) | None => {}
+        }
+    }
+
+    /// Delivers interactive input bytes from an attached View, updates View sizing activity, and
+    /// updates client input recency for Environment palette propagation.
+    pub fn input(
+        &self,
+        conn: ConnectionId,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        bytes: Vec<u8>,
+    ) {
+        self.note_client_input(conn);
+        if let Some(TerminalEntry::Live(handle)) = self.inner.entries().get(terminal_id) {
+            handle.send(RunnerCommand::Input { conn, view, bytes });
+        }
+    }
+
+    /// Takes a fresh snapshot for a slow View and atomically re-keys it from `old_view` to
+    /// `renewed` without counting as activity.
+    pub fn resync_view(
+        &self,
+        conn: ConnectionId,
+        old_view: TerminalViewId,
+        renewed: TerminalViewId,
+        terminal_id: &TerminalId,
+    ) -> Option<TerminalSnapshot> {
+        let snapshot = loop {
+            self.wait_while_restarting(terminal_id);
+            match self.inner.entries().get_mut(terminal_id) {
+                Some(TerminalEntry::Live(handle)) => {
+                    let (reply, snapshot) = mpsc::sync_channel(1);
+                    handle.send(RunnerCommand::ResyncView {
+                        conn,
+                        old_view,
+                        renewed,
+                        reply,
+                    });
+                    break snapshot;
+                }
+                Some(TerminalEntry::Restarting(_)) => {}
+                Some(TerminalEntry::EndedWithoutHolder(parked)) => {
+                    return parked.resync(conn, old_view, renewed);
+                }
+                Some(TerminalEntry::Incompatible) | None => return None,
+            }
+        };
+        snapshot.recv().ok().flatten()
+    }
+
+    /// Detaches one View from `terminal_id`. Never stops the Terminal.
+    pub fn detach(&self, conn: ConnectionId, view: TerminalViewId, terminal_id: &TerminalId) {
+        match self.inner.entries().get_mut(terminal_id) {
+            Some(TerminalEntry::Live(handle)) => {
+                handle.send(RunnerCommand::Detach { conn, view });
+            }
+            Some(TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Restarting(parked)) => {
+                parked.detach(conn, view);
+            }
+            Some(TerminalEntry::Incompatible) | None => {}
+        }
+    }
+
+    /// Records the outer terminal palette for `conn` and pushes it to every PTY holder if `conn`
+    /// currently wins the Environment's palette selection.
+    pub fn set_client_palette(
+        &self,
+        conn: ConnectionId,
+        palette: TerminalPalette,
+    ) -> Result<(), RequestError> {
+        if palette.ansi.len() > 256 {
+            return Err(RequestError {
+                code: ErrorCode::InvalidPalette,
+                message: format!(
+                    "terminal_palette accepts at most 256 ANSI colours, got {}",
+                    palette.ansi.len()
+                ),
+            });
+        }
+        let holder_palette = to_holder_palette(&palette);
+        // Held while the palette is sent, so that the holders get them in order.
+        let mut palettes = self.inner.palettes();
+        if let Some(next) = palettes.set_palette(conn, holder_palette) {
+            self.inner.push_palette_to_all(next);
+        }
+        Ok(())
+    }
+
+    /// Notes interactive Terminal input from `conn` on Steady's clock and pushes `conn`'s palette
+    /// to every PTY holder if `conn` now has the most recent input.
+    pub fn note_client_input(&self, conn: ConnectionId) {
+        let steady_now = (self.inner.context.clock)();
+        let mut palettes = self.inner.palettes();
+        if let Some(next) = palettes.note_input(conn, steady_now) {
+            self.inner.push_palette_to_all(next);
+        }
+    }
+
+    /// Notes a `view_activity` report from `conn`, advancing its input recency on Steady's clock
+    /// only when the client's `last_input` value actually increased.
+    pub fn note_view_activity(&self, conn: ConnectionId, client_last_input: Timestamp) {
+        let steady_now = (self.inner.context.clock)();
+        let mut palettes = self.inner.palettes();
+        if let Some(next) = palettes.note_view_activity(conn, client_last_input, steady_now) {
+            self.inner.push_palette_to_all(next);
+        }
+    }
+
+    /// Cleans up all attached Views and palette state belonging to a closed connection.
+    pub fn connection_closed(&self, conn: ConnectionId) {
+        for entry in self.inner.entries().values_mut() {
+            match entry {
+                TerminalEntry::Live(handle) => {
+                    handle.send(RunnerCommand::ConnectionClosed { conn });
+                }
+                TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Restarting(parked) => {
+                    parked.connection_closed(conn);
+                }
+                TerminalEntry::Incompatible => {}
+            }
+        }
+        let mut palettes = self.inner.palettes();
+        if let Some(next) = palettes.remove_client(conn) {
+            self.inner.push_palette_to_all(next);
+        }
+    }
+
+    fn wait_while_restarting(&self, terminal_id: &TerminalId) {
+        let restarting = self
+            .inner
+            .restarting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _restarting = self
+            .inner
+            .restart_done
+            .wait_while(restarting, |set| set.contains(terminal_id))
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    fn record_outcome(
+        &self,
+        key: DedupeKey,
+        now: Timestamp,
+        outcome: Outcome,
+    ) -> rusqlite::Result<Outcome> {
+        let recorded = outcome.clone();
+        self.inner
+            .context
+            .database
+            .write(move |tx| dedupe::record(tx, &key, now, &recorded))?;
+        Ok(outcome)
+    }
+
+    fn begin_restart(&self, terminal_id: TerminalId) -> Restarting<'_> {
+        let mut restarting = self
+            .inner
+            .restarting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        restarting = self
+            .inner
+            .restart_done
+            .wait_while(restarting, |set| set.contains(&terminal_id))
+            .unwrap_or_else(PoisonError::into_inner);
+        restarting.insert(terminal_id.clone());
+        Restarting {
+            inner: &self.inner,
+            terminal_id,
+        }
+    }
+}
+
+struct Restarting<'a> {
+    inner: &'a Inner,
+    terminal_id: TerminalId,
+}
+
+impl Drop for Restarting<'_> {
+    fn drop(&mut self) {
+        // A Restart that failed leaves the Terminal ended.
+        let mut entries = self.inner.entries();
+        if let Some(TerminalEntry::Restarting(_)) = entries.get(&self.terminal_id)
+            && let Some(TerminalEntry::Restarting(parked)) = entries.remove(&self.terminal_id)
+        {
+            let ended = TerminalEntry::EndedWithoutHolder(parked);
+            entries.insert(self.terminal_id.clone(), ended);
+        }
+        drop(entries);
+        self.inner
+            .restarting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.terminal_id);
+        self.inner.restart_done.notify_all();
+    }
+}
+
+fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), RequestError> {
+    if !request.cwd.is_absolute() || !request.cwd.is_dir() {
+        return Err(RequestError {
+            code: ErrorCode::InvalidCwd,
+            message: "the cwd isn't an absolute path to a directory".to_owned(),
+        });
+    }
+    if request.kind == TerminalKind::SignIn && !request.ephemeral {
+        return Err(spawn_failed(
+            "a sign_in Terminal must be ephemeral".to_owned(),
+        ));
+    }
+    if !request.ephemeral && request.project_id.is_none() {
+        return Err(RequestError {
+            code: ErrorCode::UnknownProject,
+            message: "a non-ephemeral Terminal must belong to a Project".to_owned(),
+        });
+    }
+    if let Some(project_id) = &request.project_id {
+        let exists = database
+            .read(|connection| db_projects::get(connection, project_id))
+            .map_err(|error| spawn_failed(format!("cannot check Project: {error}")))?
+            .is_some();
+        if !exists {
+            return Err(RequestError {
+                code: ErrorCode::UnknownProject,
+                message: "there is no such Project".to_owned(),
+            });
+        }
+    }
+    if let Some(thread_id) = &request.thread_id {
+        let thread = database
+            .read(|connection| db_threads::get(connection, thread_id))
+            .map_err(|error| spawn_failed(format!("cannot check Thread: {error}")))?;
+        let Some(thread) = thread else {
+            return Err(RequestError {
+                code: ErrorCode::UnknownThread,
+                message: "there is no such Thread".to_owned(),
+            });
+        };
+        if let (Some(thread_project), Some(req_project)) = (&thread.project_id, &request.project_id)
+            && thread_project != req_project
+        {
+            return Err(RequestError {
+                code: ErrorCode::UnknownThread,
+                message: "the Thread belongs to another Project".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+struct SpawnLaunch<'a> {
+    terminal_id: &'a TerminalId,
+    project_id: Option<&'a str>,
+    thread_id: Option<&'a str>,
+    cwd: &'a std::path::Path,
+    command: &'a TerminalCommand,
+    size: TerminalSize,
+    palette: Option<Palette>,
+}
+
+/// The row of a PTY holder that is about to be started.
+fn spawning_holder(id: &HolderId, terminal_id: &TerminalId, paths: &HolderPaths) -> Holder {
+    Holder {
+        id: id.clone(),
+        kind: HolderKind::Pty,
+        owner: HolderOwner::Terminal(terminal_id.clone()),
+        paths: paths.clone(),
+        pid: None,
+        protocol_version: None,
+        state: HolderState::Spawning,
+        cursor: 0,
+    }
+}
+
+fn build_spawn_spec(context: &Context, launch: SpawnLaunch<'_>) -> SpawnSpec {
+    let settings = context.profiles.settings.current();
+    let shell = resolve_shell(
+        settings.get::<TerminalSettings>(),
+        &context.profiles.variables,
+    );
+    let oom_score_adj = settings.get::<HarnessSettings>().oom_score_adj;
+    let (binary, args, extra_env) = match launch.command {
+        TerminalCommand::Shell => (shell, Vec::new(), BTreeMap::new()),
+        TerminalCommand::ShellCommand { command } => (
+            shell,
+            vec!["-lc".to_owned(), command.clone()],
+            BTreeMap::new(),
+        ),
+        TerminalCommand::Exec { program, args, env } => {
+            (program.clone(), args.clone(), env.clone())
+        }
+    };
+    let (env_remove, env) = terminal_environment(
+        launch.terminal_id,
+        launch.project_id,
+        launch.thread_id,
+        &extra_env,
+    );
+    let mut spec = SpawnSpec::new(binary, launch.cwd)
+        .args(args)
+        .pty(pty_size(launch.size));
+    spec.env_remove = env_remove;
+    spec.env = env;
+    if let Some(palette) = launch.palette {
+        spec = spec.palette(palette);
+    }
+    if oom_score_adj > 0 {
+        spec = spec.oom_score_adj(i32::from(oom_score_adj));
+    }
+    spec
+}
+
+fn resolve_shell(settings: &TerminalSettings, variables: &crate::profile::Variables) -> PathBuf {
+    if let Some(shell) = settings
+        .shell
+        .as_deref()
+        .filter(|shell| !shell.trim().is_empty())
+    {
+        return expand_home(shell, variables);
+    }
+    if let Some(shell) = variables("SHELL").filter(|shell| !shell.is_empty()) {
+        return PathBuf::from(shell);
+    }
+    PathBuf::from("/bin/sh")
+}
+
+fn to_holder_palette(wire: &TerminalPalette) -> Palette {
+    let rgb = |colour: TerminalRgb| Rgb {
+        r: colour.r,
+        g: colour.g,
+        b: colour.b,
+    };
+    let mut palette = Palette {
+        foreground: rgb(wire.foreground),
+        background: rgb(wire.background),
+        cursor: wire.cursor.map(rgb),
+        scheme: match wire.scheme {
+            TerminalColourScheme::Dark => ColourScheme::Dark,
+            TerminalColourScheme::Light => ColourScheme::Light,
+        },
+        ..Palette::default()
+    };
+    for (slot, colour) in palette.colours.iter_mut().zip(&wire.ansi) {
+        *slot = rgb(*colour);
+    }
+    palette
+}
+
+fn unknown_terminal() -> RequestError {
+    RequestError {
+        code: ErrorCode::UnknownTerminal,
+        message: "there is no such Terminal".to_owned(),
+    }
+}
+
+fn not_attachable() -> RequestError {
+    RequestError {
+        code: ErrorCode::TerminalNotAttachable,
+        message: "this Terminal's holder speaks an incompatible protocol version".to_owned(),
+    }
+}
+
+fn spawn_failed(message: String) -> RequestError {
+    RequestError {
+        code: ErrorCode::TerminalSpawnFailed,
+        message,
+    }
+}

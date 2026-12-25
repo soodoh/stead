@@ -23,13 +23,14 @@ use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
-use crate::connections::Clock;
+use crate::connections::{Clock, ConnectionId, ViewSink};
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
 use crate::harnesses::catch_up;
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
+use crate::terminals::Terminals;
 use crate::threads;
 use crate::upgrade::{self, Upgrader};
 
@@ -284,6 +285,12 @@ pub struct SteadyCore {
     pub settings: Arc<SettingsFiles>,
     /// What the requests on Projects reach Steady through.
     pub projects: ProjectContext,
+    /// Steady's Terminals manager.
+    pub terminals: Arc<Terminals>,
+    /// This connection's unique id inside Steady.
+    pub connection_id: ConnectionId,
+    /// Delivers Terminal output and resyncs back to this connection's session thread.
+    pub view_sink: ViewSink,
     /// The requests that the session doesn't wait for.
     pub begun: BegunRequests,
     /// The Harness profiles.
@@ -296,6 +303,12 @@ pub struct SteadyCore {
     pub upgrader: Arc<Upgrader>,
     /// The connection, which says what program the client is.
     pub stream: Arc<UnixStream>,
+}
+
+impl Drop for SteadyCore {
+    fn drop(&mut self) {
+        self.terminals.connection_closed(self.connection_id);
+    }
 }
 
 impl BuildMismatchPolicy for SteadyCore {
@@ -322,7 +335,16 @@ impl RequestHandler for SteadyCore {
         now: Timestamp,
     ) -> Option<RequestBody> {
         // `handle_request` refuses it once the database has failed, as it may just have.
-        if self.failure.happened() || !projects::is_slow(&body) {
+        if self.failure.happened() {
+            return Some(body);
+        }
+        if let RequestBody::TerminalRestart { terminal_id } = body {
+            let terminals = Arc::clone(&self.terminals);
+            self.begun
+                .begin(id, move || terminals.restart(key, &terminal_id, now));
+            return None;
+        }
+        if !projects::is_slow(&body) {
             return Some(body);
         }
         let projects = self.projects.clone();
@@ -340,6 +362,19 @@ impl RequestHandler for SteadyCore {
     ) -> Outcome {
         // Only a mutating request has a key.
         let Some(key) = dedupe_key else {
+            if let RequestBody::TerminalPalette { palette } = body {
+                return match self
+                    .terminals
+                    .set_client_palette(self.connection_id, palette)
+                {
+                    Ok(()) => Outcome::Result(ResponseBody::TerminalPaletteSet),
+                    Err(error) => Outcome::Error(error),
+                };
+            }
+            if let RequestBody::ViewActivity { last_input, .. } = &body {
+                self.terminals
+                    .note_view_activity(self.connection_id, *last_input);
+            }
             if let Some(outcome) = settings_requests::answer(&self.settings, &body) {
                 return outcome;
             }
@@ -481,34 +516,45 @@ fn renamed_profiles(body: &RequestBody) -> Vec<(String, String)> {
     renamed.collect()
 }
 
-/// Steady has no Terminals yet (#193), so it refuses every attach, and no View is ever attached.
 impl TerminalSource for SteadyCore {
     fn attach_terminal(
         &mut self,
-        _: TerminalViewId,
-        _: &TerminalId,
-        _: TerminalSize,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
     ) -> Result<TerminalSnapshot, RequestError> {
-        Err(RequestError {
-            code: ErrorCode::UnknownTerminal,
-            message: "there is no such Terminal".to_owned(),
-        })
+        self.terminals
+            .attach(self.view_sink.clone(), view, terminal_id, size)
     }
 
-    fn resize_terminal_view(&mut self, _: TerminalViewId, _: &TerminalId, _: TerminalSize) {}
+    fn resize_terminal_view(
+        &mut self,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    ) {
+        self.terminals
+            .resize_view(self.connection_id, view, terminal_id, size);
+    }
 
-    fn terminal_input(&mut self, _: TerminalViewId, _: &TerminalId, _: Vec<u8>) {}
+    fn terminal_input(&mut self, view: TerminalViewId, terminal_id: &TerminalId, bytes: Vec<u8>) {
+        self.terminals
+            .input(self.connection_id, view, terminal_id, bytes);
+    }
 
     fn resync_terminal_view(
         &mut self,
-        _: TerminalViewId,
-        _: TerminalViewId,
-        _: &TerminalId,
+        view: TerminalViewId,
+        renewed: TerminalViewId,
+        terminal_id: &TerminalId,
     ) -> Option<TerminalSnapshot> {
-        None
+        self.terminals
+            .resync_view(self.connection_id, view, renewed, terminal_id)
     }
 
-    fn detach_terminal(&mut self, _: TerminalViewId, _: &TerminalId) {}
+    fn detach_terminal(&mut self, view: TerminalViewId, terminal_id: &TerminalId) {
+        self.terminals.detach(self.connection_id, view, terminal_id);
+    }
 }
 
 impl ThreadLogSource for SteadyCore {

@@ -34,6 +34,7 @@ use crate::settings::sections::Log;
 use crate::settings::watch::Watcher;
 use crate::settings::{self, status};
 use crate::startup::{self, Recovery};
+use crate::terminals::{self, Terminals, TerminalsRuntime};
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
 
@@ -181,10 +182,11 @@ pub fn start_in_process(
         .spawn(move || startup::run(&mut steady))
         .map_err(failed("start"))?;
     // The sender is dropped without a message when the start fails.
-    if listens.recv().is_ok() {
+    if let Ok(terminals) = listens.recv() {
         return Ok(RunningSteady {
             socket: paths.socket(),
             stopping,
+            terminals,
             thread: Some(thread),
         });
     }
@@ -197,12 +199,20 @@ pub fn start_in_process(
 }
 
 /// A Steady that [`start_in_process`] started. Dropping it stops that Steady: it closes every
-/// connection, leaves the Harnesses to their holders, then closes the database and releases
-/// the single-instance lock.
+/// connection, leaves the Harnesses and non-ephemeral Terminals to their holders, then closes
+/// the database and releases the single-instance lock.
 pub struct RunningSteady {
     socket: PathBuf,
     stopping: Arc<AtomicBool>,
+    terminals: Arc<Terminals>,
     thread: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl RunningSteady {
+    /// Handle to this Steady's [`Terminals`] manager, for tests and in-process callers.
+    pub fn terminals(&self) -> &Arc<Terminals> {
+        &self.terminals
+    }
 }
 
 impl Drop for RunningSteady {
@@ -219,22 +229,27 @@ impl Drop for RunningSteady {
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
-    // Fields drop in order, so the settings' watcher, the Projects monitor and the Harnesses stop
-    // before the database closes, and that before the lock is released.
+    // Fields drop in order, so the settings' watcher, the Projects monitor, the Harnesses and
+    // the Terminals stop before the database closes, and that before the lock is released.
     projects: Option<projects::Monitor>,
     clones: Arc<projects::Clones>,
     settings: Option<Watcher>,
     settings_files: Arc<SettingsFiles>,
     harnesses: Option<Harnesses>,
+    terminals_runtime: Option<TerminalsRuntime>,
+    terminals: Option<Arc<Terminals>>,
     database: Option<Arc<Database>>,
     notifier: Notifier,
     /// Taken by the Harnesses when they start.
     notifications: Option<Notifications>,
+    terminal_notifier: terminals::Notifier,
+    /// Taken by the Terminals supervisor when it starts.
+    terminal_notifications: Option<terminals::Notifications>,
     connections: OpenConnections,
     paths: Paths,
     options: Options,
     /// Told once connections are accepted.
-    listening: Option<Sender<()>>,
+    listening: Option<Sender<Arc<Terminals>>>,
     stopping: Arc<AtomicBool>,
     /// Changes the log's level, if this Steady has the log. Taken by the settings.
     log_level: Option<LevelHandle>,
@@ -247,6 +262,7 @@ struct Steady {
 impl Steady {
     fn new(paths: Paths, lock: InstanceLock, options: Options) -> Self {
         let (notifier, notifications) = harnesses::notifier();
+        let (terminal_notifier, terminal_notifications) = terminals::notifier();
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
@@ -255,9 +271,13 @@ impl Steady {
             settings: None,
             settings_files: Arc::new(settings_files),
             harnesses: None,
+            terminals_runtime: None,
+            terminals: None,
             database: None,
             notifier,
             notifications: Some(notifications),
+            terminal_notifier,
+            terminal_notifications: Some(terminal_notifications),
             connections: OpenConnections::default(),
             paths,
             options,
@@ -283,6 +303,7 @@ impl Recovery for Steady {
     fn open_database(&mut self) -> io::Result<()> {
         let connections = self.connections.clone();
         let notifier = self.notifier.clone();
+        let terminal_notifier = self.terminal_notifier.clone();
         let settings_files = Arc::clone(&self.settings_files);
         let database = Database::open(
             &self.paths.database(),
@@ -302,6 +323,9 @@ impl Recovery for Steady {
                 }
                 for thread_id in &changes.deleted_threads {
                     notifier.thread_deleted(thread_id);
+                }
+                for terminal_id in &changes.deleted_terminals {
+                    terminal_notifier.terminal_deleted(terminal_id);
                 }
             },
         )
@@ -358,6 +382,26 @@ impl Recovery for Steady {
         settings
             .settings()
             .subscribe(move |_| notifier.settings_changed());
+
+        let terminal_notifications = self
+            .terminal_notifications
+            .take()
+            .expect("the phase runs once");
+        let terminal_context = terminals::Context {
+            database: Arc::clone(database),
+            clock: Arc::clone(&self.options.clock),
+            paths: self.paths.clone(),
+            steady_binary: self.options.steady_binary.clone(),
+            profiles: self.profiles(),
+            upgrader: Arc::clone(&self.upgrader),
+        };
+        let (runtime, terminals) = TerminalsRuntime::recover(
+            terminal_context,
+            &self.terminal_notifier,
+            terminal_notifications,
+        )?;
+        self.terminals_runtime = Some(runtime);
+        self.terminals = Some(terminals);
         Ok(())
     }
 
@@ -375,6 +419,11 @@ impl Recovery for Steady {
     fn accept(&mut self) -> io::Result<()> {
         let database = self.database.as_ref().expect("the database is open");
         let settings = self.settings.as_ref().expect("the settings are loaded");
+        let terminals = Arc::clone(
+            self.terminals
+                .as_ref()
+                .expect("the Terminals are recovered"),
+        );
         let projects = ProjectContext {
             database: Arc::clone(database),
             settings: Arc::clone(&self.settings_files),
@@ -391,6 +440,7 @@ impl Recovery for Steady {
                 database: Arc::clone(database),
                 settings: Arc::clone(&self.settings_files),
                 projects,
+                terminals: Arc::clone(&terminals),
                 profiles: self.profiles(),
                 connections: self.connections.clone(),
                 upgrader: Arc::clone(&self.upgrader),
@@ -411,7 +461,7 @@ impl Recovery for Steady {
         let listener = self.upgrader.listen(listener);
         tracing::info!(socket = %socket.display(), inherited = is_inherited, "listening");
         if let Some(listening) = self.listening.take() {
-            let _ = listening.send(());
+            let _ = listening.send(terminals);
         }
         listener::serve(listener, &self.upgrader, effective_uid(), &mut handler)
     }

@@ -1,0 +1,1877 @@
+//! Seam 1 integration tests for Terminals: real in-process `stead-daemon` + real `steady hold`
+//! PTY holders driven through `stead-client`, verifying persistence, recovery, incompatible M2
+//! holders, ephemeral (`sign_in` & popup) timeouts, shell/env/`oom_score_adj`, attach +
+//! latest-activity sizing with `terminal_resync`, palette propagation, Environment index records,
+//! ended/Restart, and slow-client backpressure resync.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{Home, PATIENCE, build, next_event, outcome, wait_for, write_script};
+use stead_client::{Client, ClientEvent};
+use stead_daemon::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
+use stead_daemon::database::terminals::{self as db_terminals, StoredTerminal, TerminalCommand};
+use stead_daemon::database::{Database, MIGRATIONS};
+use stead_daemon::serve::Options;
+use stead_daemon::session::SteadyRequests;
+use stead_daemon::terminals::{EPHEMERAL_IDLE_TIMEOUT, SpawnTerminal};
+use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
+use stead_holder::paths::{HolderId, HolderPaths};
+use stead_holder::protocol::{
+    self as holder_protocol, ClientMessage, HolderMessage, PROTOCOL_VERSION, PtySize,
+};
+use stead_protocol::codec::{Frame, length_prefixed};
+use stead_protocol::handshake::{Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR};
+use stead_protocol::project::ProjectId;
+use stead_protocol::request::{
+    ErrorCode, Outcome, Page, Request, RequestBody, Response, ResponseBody, ViewedObject,
+};
+use stead_protocol::stream::{Stream, SubscriptionId};
+use stead_protocol::terminal::{
+    TERMINAL_RECORD_KIND, TerminalColourScheme, TerminalEndReason, TerminalId, TerminalKind,
+    TerminalOnExit, TerminalPalette, TerminalRecord, TerminalRgb, TerminalSize, TerminalState,
+};
+use stead_protocol::thread_log::ThreadId;
+use stead_protocol::{ControlFrame, Timestamp, UuidV7};
+
+fn size(columns: u16, rows: u16) -> TerminalSize {
+    TerminalSize::new(columns, rows).unwrap()
+}
+
+/// Sets `stream`'s read timeout, ignoring macOS's `EINVAL` once the peer has closed the
+/// socket while unread bytes remain buffered.
+fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while propagating zero-duration and other errors"
+    )]
+    match stream.set_read_timeout(timeout) {
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
+fn steady_options(home: &Home) -> Options {
+    Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    }
+}
+
+fn init_git_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git init failed");
+}
+
+fn add_project(client: &Client, repo: &Path) -> ProjectId {
+    let request = client.request(RequestBody::ProjectAdd {
+        path: repo.to_string_lossy().into_owned(),
+        title: None,
+    });
+    match outcome(client, request) {
+        Outcome::Result(ResponseBody::ProjectAdded { project }) => project.id,
+        other => panic!("ProjectAdd failed: {other:?}"),
+    }
+}
+
+fn create_thread(client: &Client, cwd: &Path) -> ThreadId {
+    let request = client.request(RequestBody::ThreadCreate {
+        cwd: cwd.to_string_lossy().into_owned(),
+        title: Some("terminal test".to_owned()),
+        options: None,
+    });
+    match outcome(client, request) {
+        Outcome::Result(ResponseBody::ThreadCreated { thread }) => thread.id,
+        other => panic!("ThreadCreate failed: {other:?}"),
+    }
+}
+
+fn terminal_record_from_index(
+    client: &Client,
+    index_sub: SubscriptionId,
+    terminal_id: &TerminalId,
+) -> Option<TerminalRecord> {
+    let (_, records) = client.environment_index(index_sub)?;
+    let value = records.get(TERMINAL_RECORD_KIND, terminal_id.as_str())?;
+    Some(serde_json::from_value(value.clone()).expect("valid TerminalRecord JSON"))
+}
+
+fn wait_for_index_record(
+    client: &Client,
+    index_sub: SubscriptionId,
+    terminal_id: &TerminalId,
+    what: &str,
+    mut predicate: impl FnMut(&TerminalRecord) -> bool,
+) -> TerminalRecord {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(record) = terminal_record_from_index(client, index_sub, terminal_id)
+            && predicate(&record)
+        {
+            return record;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for {what}");
+        let _ = client
+            .events()
+            .recv_timeout(left.min(Duration::from_millis(50)));
+    }
+}
+
+fn wait_for_index_record_absent(
+    client: &Client,
+    index_sub: SubscriptionId,
+    terminal_id: &TerminalId,
+    what: &str,
+) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if terminal_record_from_index(client, index_sub, terminal_id).is_none() {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for {what}");
+        let _ = client
+            .events()
+            .recv_timeout(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// Mirror of one attached Terminal View over `stead-client`.
+struct ViewMirror {
+    sub: SubscriptionId,
+    size: TerminalSize,
+    parser: vt100::Parser,
+    resyncs: Vec<TerminalSize>,
+}
+
+impl ViewMirror {
+    fn attach(client: &Client, terminal_id: &TerminalId, requested: TerminalSize) -> Self {
+        let sub = client.attach_terminal(terminal_id.clone(), requested);
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = client
+                .events()
+                .recv_timeout(left)
+                .expect("timed out waiting for TerminalAttached");
+            if let ClientEvent::TerminalAttached {
+                subscription_id,
+                size,
+                snapshot,
+            } = event
+                && subscription_id == sub
+            {
+                let mut parser = vt100::Parser::new(size.rows, size.columns, 1000);
+                parser.process(&snapshot);
+                return Self {
+                    sub,
+                    size,
+                    parser,
+                    resyncs: Vec::new(),
+                };
+            }
+        }
+    }
+
+    fn apply(&mut self, event: &ClientEvent) -> bool {
+        match event {
+            ClientEvent::TerminalOutput {
+                subscription_id,
+                bytes,
+            } if *subscription_id == self.sub => {
+                self.parser.process(bytes);
+                true
+            }
+            ClientEvent::TerminalResync {
+                subscription_id,
+                size,
+                snapshot,
+            } if *subscription_id == self.sub => {
+                self.size = *size;
+                self.resyncs.push(*size);
+                let mut parser = vt100::Parser::new(size.rows, size.columns, 1000);
+                parser.process(snapshot);
+                self.parser = parser;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
+    fn until(&mut self, client: &Client, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(self) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for {what}; size={:?}, resyncs={:?}, screen:\n{}",
+                self.size,
+                self.resyncs,
+                self.text()
+            );
+            if let Ok(event) = client
+                .events()
+                .recv_timeout(left.min(Duration::from_millis(50)))
+            {
+                self.apply(&event);
+            }
+        }
+    }
+}
+
+fn wait_for_file(dir: &Path, name: &str) -> String {
+    let path = dir.join(name);
+    wait_for(&format!("file {name}"), || {
+        path.exists().then(|| fs::read_to_string(&path).unwrap())
+    })
+}
+
+fn wait_file_script(dir: &Path, name: &str) -> String {
+    format!(
+        "while [ ! -e '{}' ]; do sleep 0.02; done",
+        dir.join(name).display()
+    )
+}
+
+fn ask_query_script(dir: &Path, query: &str, last: char, file: &str) -> String {
+    let part = dir.join(format!("{file}.part"));
+    let final_path = dir.join(file);
+    format!(
+        "printf '{query}'
+        while c=$(dd bs=1 count=1 2>/dev/null); do
+            printf '%s' \"$c\" >> '{}'
+            [ \"$c\" = '{last}' ] && break
+        done
+        mv '{}' '{}'",
+        part.display(),
+        part.display(),
+        final_path.display()
+    )
+}
+
+fn palette(
+    fg: (u8, u8, u8),
+    bg: (u8, u8, u8),
+    ansi1: (u8, u8, u8),
+    scheme: TerminalColourScheme,
+) -> TerminalPalette {
+    let rgb = |(r, g, b)| TerminalRgb { r, g, b };
+    TerminalPalette {
+        foreground: rgb(fg),
+        background: rgb(bg),
+        cursor: None,
+        ansi: vec![rgb((0, 0, 0)), rgb(ansi1)],
+        scheme,
+    }
+}
+
+#[test]
+fn non_ephemeral_terminal_persists_survives_view_close_and_steady_restart() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let thread_id = create_thread(&client, &repo);
+
+    let terminal = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: Some(thread_id.clone()),
+            cwd: repo.clone(),
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "echo started; while IFS= read -r line; do echo \"got:$line\"; done".to_owned(),
+                ],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: Some(size(80, 24)),
+            on_ended: None,
+        })
+        .unwrap();
+    assert_eq!(terminal.project_id.as_ref(), Some(&project_id));
+    assert_eq!(terminal.thread_id.as_ref(), Some(&thread_id));
+    assert!(!terminal.ephemeral);
+    assert!(terminal.attachable);
+
+    let sockets_before = home.holder_sockets();
+    assert_eq!(sockets_before.len(), 1);
+
+    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    view.until(&client, "initial output", |v| v.text().contains("started"));
+    client.terminal_input(view.sub, b"alpha\n");
+    view.until(&client, "echo alpha", |v| v.text().contains("got:alpha"));
+
+    // Closing the View and dropping the client leaves the Terminal and its holder running.
+    client.unsubscribe(view.sub);
+    drop(client);
+    assert_eq!(home.holder_sockets(), sockets_before);
+
+    // Restarting Steady recovers the persisted Terminal and its live PTY holder.
+    drop(steady);
+    assert_eq!(home.holder_sockets(), sockets_before);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index_sub = client.subscribe_environment_index();
+    let recovered =
+        wait_for_index_record(&client, index_sub, &terminal.id, "recovered record", |r| {
+            r.state == TerminalState::Running && r.attachable
+        });
+    assert_eq!(recovered.project_id.as_ref(), Some(&project_id));
+    assert_eq!(recovered.thread_id.as_ref(), Some(&thread_id));
+    assert_eq!(home.holder_sockets(), sockets_before);
+
+    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    view.until(&client, "recovered prior output", |v| {
+        v.text().contains("got:alpha")
+    });
+    client.terminal_input(view.sub, b"beta\n");
+    view.until(&client, "post-restart echo beta", |v| {
+        v.text().contains("got:beta")
+    });
+
+    // Closing the Terminal explicitly stops its PTY holder and removes its index record.
+    steady.terminals().close(&terminal.id).unwrap();
+    wait_for_index_record_absent(&client, index_sub, &terminal.id, "closed Terminal removed");
+    wait_for("holder socket removed", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+}
+
+#[test]
+fn incompatible_terminal_holder_is_left_running_and_marked_not_attachable_on_recovery() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+
+    // Seed a Project first through Steady so schema & Project exist cleanly.
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    drop(client);
+    drop(steady);
+
+    let terminal_id = TerminalId::new("01TERM0000000INCOMPATIBLE0");
+    let holder_id = HolderId::new("01HOLD0000000INCOMPATIBLE0").unwrap();
+    let holder_paths =
+        HolderPaths::from_dirs(&home.paths().runtime, &home.paths().state, &holder_id);
+    fs::create_dir_all(holder_paths.socket.parent().unwrap()).unwrap();
+    fs::create_dir_all(holder_paths.spool.parent().unwrap()).unwrap();
+
+    // Start a mock holder speaking future protocol version 99.
+    let listener = UnixListener::bind(&holder_paths.socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_mock = Arc::new(AtomicBool::new(false));
+    let probed = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_mock);
+    let probed_flag = Arc::clone(&probed);
+    let mock_thread = thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    probed_flag.store(true, Ordering::SeqCst);
+                    let _ = set_read_timeout(&stream, Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = stream.read(&mut buf)
+                        && n > 0
+                    {
+                        let mut decoder = holder_protocol::Decoder::<ClientMessage>::new();
+                        decoder.push(&buf[..n]);
+                        let _ = decoder.next_message();
+                    }
+                    let reply = holder_protocol::encode(&HolderMessage::Rejected {
+                        protocol_version: 99,
+                        reason: "unsupported protocol version".to_owned(),
+                    })
+                    .unwrap();
+                    let _ = stream.write_all(&reply);
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Persist the Terminal and its PTY holder in SQLite before Steady starts.
+    let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+    let db = Database::open(
+        &home.paths().database(),
+        &home.paths().progress_note(),
+        MIGRATIONS,
+        now,
+        |_| {},
+    )
+    .unwrap();
+    let stored = StoredTerminal {
+        id: terminal_id.clone(),
+        project_id,
+        thread_id: None,
+        kind: TerminalKind::Shell,
+        on_exit: TerminalOnExit::Keep,
+        launch_cwd: repo.to_string_lossy().into_owned(),
+        command: TerminalCommand::Shell,
+        title: None,
+        cwd: repo.to_string_lossy().into_owned(),
+        foreground_program: None,
+        size: size(80, 24),
+        state: TerminalState::Running,
+        attachable: true,
+        bell_count: 0,
+        output_count: 0,
+        holder_id: Some(holder_id.clone()),
+    };
+    let holder = Holder {
+        id: holder_id.clone(),
+        kind: HolderKind::Pty,
+        owner: HolderOwner::Terminal(terminal_id.clone()),
+        paths: holder_paths.clone(),
+        pid: Some(std::process::id()),
+        protocol_version: Some(99),
+        state: HolderState::Running,
+        cursor: 0,
+    };
+    db.write(move |tx| {
+        holders::insert(tx, &holder)?;
+        db_terminals::create(tx, &stored, now)
+    })
+    .unwrap();
+    drop(db);
+
+    // Start Steady: recovery must probe the holder, leave it running, and mark it not attachable.
+    let _steady = home.start(steady_options(&home));
+    assert!(probed.load(Ordering::SeqCst), "recovery probed the holder");
+    assert!(
+        holder_paths.socket.exists(),
+        "incompatible holder socket must be left running"
+    );
+
+    let (client, _) = home.connect();
+    let index_sub = client.subscribe_environment_index();
+    let record = wait_for_index_record(&client, index_sub, &terminal_id, "not attachable", |r| {
+        !r.attachable
+    });
+    assert_eq!(record.state, TerminalState::Running);
+    assert!(!record.attachable);
+
+    // Attaching must fail with TerminalNotAttachable.
+    let attach_sub = client.attach_terminal(terminal_id.clone(), size(80, 24));
+    loop {
+        if let ClientEvent::SubscribeFailed {
+            subscription_id,
+            error,
+        } = next_event(&client)
+            && subscription_id == attach_sub
+        {
+            assert_eq!(error.code, ErrorCode::TerminalNotAttachable);
+            break;
+        }
+    }
+
+    // Restarting must also refuse with TerminalNotAttachable rather than killing the holder.
+    let restart_req = client.request(RequestBody::TerminalRestart {
+        terminal_id: terminal_id.clone(),
+    });
+    match outcome(&client, restart_req) {
+        Outcome::Error(error) => assert_eq!(error.code, ErrorCode::TerminalNotAttachable),
+        other => panic!("expected TerminalNotAttachable, got {other:?}"),
+    }
+    assert!(holder_paths.socket.exists());
+
+    // Stop Steady and verify the DB recorded `HolderState::Incompatible`.
+    drop(client);
+    drop(_steady);
+    let db = Database::open(
+        &home.paths().database(),
+        &home.paths().progress_note(),
+        MIGRATIONS,
+        now,
+        |_| {},
+    )
+    .unwrap();
+    let saved_holder = db
+        .read(|conn| holders::get(conn, &holder_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_holder.state, HolderState::Incompatible);
+    assert_eq!(saved_holder.protocol_version, Some(99));
+    drop(db);
+
+    stop_mock.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&holder_paths.socket);
+    let _ = mock_thread.join();
+    let _ = fs::remove_file(&holder_paths.socket);
+}
+
+#[test]
+fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let out_dir = home.paths().data.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Custom shell binary configured in steady.toml.
+    let custom_shell = home.paths().data.join("custom-shell");
+    let shell_dump = out_dir.join("shell-env");
+    write_script(
+        &custom_shell,
+        &format!(
+            "printf 'SHELL=custom\\nTERM=%s\\nCOLORTERM=%s\\nTERM_PROGRAM=%s\\nTERM_PROGRAM_VERSION=%s\\nSTEAD_PROJECT=%s\\nSTEAD_THREAD=%s\\nSTEAD_TERMINAL=%s\\n' \
+             \"${{TERM-unset}}\" \"${{COLORTERM-unset}}\" \"${{TERM_PROGRAM-unset}}\" \"${{TERM_PROGRAM_VERSION-unset}}\" \
+             \"${{STEAD_PROJECT-unset}}\" \"${{STEAD_THREAD-unset}}\" \"${{STEAD_TERMINAL-unset}}\" > '{}.tmp'
+             mv '{}.tmp' '{}'
+             sleep 60",
+            shell_dump.display(),
+            shell_dump.display(),
+            shell_dump.display()
+        ),
+    );
+
+    #[cfg(target_os = "linux")]
+    let (inherited_oom, custom_oom) = {
+        let inherited: i32 = fs::read_to_string("/proc/self/oom_score_adj")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let raised = (inherited + (1000 - inherited) / 2).clamp(1, 1000);
+        (inherited, raised)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let custom_oom = 600;
+
+    fs::create_dir_all(home.paths().config.as_path()).unwrap();
+    fs::write(
+        home.paths().settings(),
+        format!(
+            "[terminal]\nshell = \"{}\"\n\n[harness]\noom_score_adj = {custom_oom}\n",
+            custom_shell.display()
+        ),
+    )
+    .unwrap();
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let thread_id = create_thread(&client, &repo);
+
+    // 1. Default shell Terminal uses `terminal.shell` from steady.toml and sets all STEAD_* vars.
+    let shell_term = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: Some(thread_id.clone()),
+            cwd: repo.clone(),
+            kind: TerminalKind::Shell,
+            command: TerminalCommand::Shell,
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: None,
+            on_ended: None,
+        })
+        .unwrap();
+
+    let env_text = wait_for_file(&out_dir, "shell-env");
+    let expected = format!(
+        "SHELL=custom\nTERM=xterm-256color\nCOLORTERM=truecolor\nTERM_PROGRAM=stead\nTERM_PROGRAM_VERSION=unset\nSTEAD_PROJECT={}\nSTEAD_THREAD={}\nSTEAD_TERMINAL={}\n",
+        project_id.as_str(),
+        thread_id.as_str(),
+        shell_term.id.as_str(),
+    );
+    assert_eq!(env_text, expected);
+
+    // 2. Project-only Terminal leaves STEAD_THREAD unset; on Linux verify oom_score_adj raised.
+    let oom_term = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: None,
+            cwd: repo.clone(),
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    format!(
+                        "printf 'THREAD=%s\\nOOM=%s\\n' \"${{STEAD_THREAD-unset}}\" \"$(cat /proc/self/oom_score_adj 2>/dev/null || echo na)\" > '{}'
+                         mv '{}' '{}'
+                         sleep 60",
+                        out_dir.join("oom.tmp").display(),
+                        out_dir.join("oom.tmp").display(),
+                        out_dir.join("oom").display(),
+                    ),
+                ],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: None,
+            on_ended: None,
+        })
+        .unwrap();
+    let oom_text = wait_for_file(&out_dir, "oom");
+    assert!(
+        oom_text.contains("THREAD=unset\n"),
+        "expected STEAD_THREAD unset: {oom_text}"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let child_oom: i32 = oom_text
+            .lines()
+            .find_map(|line| line.strip_prefix("OOM="))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(child_oom, custom_oom);
+
+        // Verify the holder process itself kept the inherited oom_score_adj.
+        let holder_pid = {
+            let db = Database::open(
+                &home.paths().database(),
+                &home.paths().progress_note(),
+                MIGRATIONS,
+                Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
+                |_| {},
+            )
+            .unwrap();
+            db.read(|conn| holders::of_terminal(conn, &oom_term.id))
+                .unwrap()
+                .pop()
+                .unwrap()
+                .pid
+                .unwrap()
+        };
+        let holder_oom: i32 = fs::read_to_string(format!("/proc/{holder_pid}/oom_score_adj"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(holder_oom, inherited_oom);
+    }
+
+    steady.terminals().close(&shell_term.id).unwrap();
+    steady.terminals().close(&oom_term.id).unwrap();
+
+    // 3. Setting `harness.oom_score_adj = 0` disables raising the child's score.
+    #[cfg(target_os = "linux")]
+    {
+        drop(client);
+        drop(steady);
+        fs::write(
+            home.paths().settings(),
+            format!(
+                "[terminal]\nshell = \"{}\"\n\n[harness]\noom_score_adj = 0\n",
+                custom_shell.display()
+            ),
+        )
+        .unwrap();
+        let steady = home.start(steady_options(&home));
+        let disabled = steady
+            .terminals()
+            .spawn(SpawnTerminal {
+                project_id: Some(project_id),
+                thread_id: None,
+                cwd: repo,
+                kind: TerminalKind::Command,
+                command: TerminalCommand::Exec {
+                    program: PathBuf::from("/bin/sh"),
+                    args: vec![
+                        "-c".to_owned(),
+                        format!(
+                            "cat /proc/self/oom_score_adj > '{}' && mv '{}' '{}' && sleep 60",
+                            out_dir.join("oom0.tmp").display(),
+                            out_dir.join("oom0.tmp").display(),
+                            out_dir.join("oom0").display(),
+                        ),
+                    ],
+                    env: BTreeMap::new(),
+                },
+                ephemeral: false,
+                on_exit: TerminalOnExit::Keep,
+                size: None,
+                on_ended: None,
+            })
+            .unwrap();
+        let disabled_oom: i32 = wait_for_file(&out_dir, "oom0").trim().parse().unwrap();
+        assert_eq!(disabled_oom, inherited_oom);
+        steady.terminals().close(&disabled.id).unwrap();
+    }
+}
+
+#[test]
+fn latest_activity_sizing_and_terminal_resync_across_views() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client_a, _) = home.connect();
+    let (client_b, _) = home.connect();
+    let project_id = add_project(&client_a, &repo);
+    let index_sub = client_a.subscribe_environment_index();
+
+    let terminal = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id),
+            thread_id: None,
+            cwd: repo,
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "stty size; got_winch=0; trap 'got_winch=1; stty size' WINCH; echo ready; while :; do got_winch=0; if IFS= read -r line; then echo \"in:$line\"; elif [ \"$got_winch\" -eq 0 ]; then break; fi; done".to_owned(),
+                ],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: Some(size(80, 24)),
+            on_ended: None,
+        })
+        .unwrap();
+
+    // View A attaches at 80x24.
+    let mut view_a = ViewMirror::attach(&client_a, &terminal.id, size(80, 24));
+    view_a.until(&client_a, "initial 80x24", |v| {
+        v.text().contains("24 80") && v.text().contains("ready")
+    });
+    assert_eq!(view_a.size, size(80, 24));
+
+    // View B attaches at 120x40 -> becomes active, resizes holder, and resyncs View A.
+    let mut view_b = ViewMirror::attach(&client_b, &terminal.id, size(120, 40));
+    assert_eq!(view_b.size, size(120, 40));
+    view_a.until(&client_a, "View A resynced to 120x40", |v| {
+        v.size == size(120, 40) && v.text().contains("40 120")
+    });
+    view_b.until(&client_b, "View B sees 40 120", |v| {
+        v.text().contains("40 120")
+    });
+    wait_for_index_record(&client_a, index_sub, &terminal.id, "index 120x40", |r| {
+        r.size == size(120, 40)
+    });
+
+    // View A sends input -> View A (80x24) becomes winner, BOTH Views receive TerminalResync(80x24).
+    let a_resyncs = view_a.resyncs.len();
+    let b_resyncs = view_b.resyncs.len();
+    client_a.terminal_input(view_a.sub, b"ping\n");
+    view_a.until(&client_a, "View A resynced back to 80x24", |v| {
+        v.resyncs.len() > a_resyncs && v.size == size(80, 24) && v.text().contains("in:ping")
+    });
+    view_b.until(&client_b, "View B resynced to 80x24", |v| {
+        v.resyncs.len() > b_resyncs && v.size == size(80, 24) && v.text().contains("in:ping")
+    });
+
+    // View B resizes its Pane to 100x30 -> View B becomes winner, BOTH receive TerminalResync(100x30).
+    let a_resyncs = view_a.resyncs.len();
+    let b_resyncs = view_b.resyncs.len();
+    client_b.resize_terminal(view_b.sub, size(100, 30));
+    view_a.until(&client_a, "View A resynced to 100x30", |v| {
+        v.resyncs.len() > a_resyncs && v.size == size(100, 30) && v.text().contains("30 100")
+    });
+    view_b.until(&client_b, "View B resynced to 100x30", |v| {
+        v.resyncs.len() > b_resyncs && v.size == size(100, 30) && v.text().contains("30 100")
+    });
+
+    // View B detaches -> remaining View A (80x24) becomes winner and receives TerminalResync(80x24).
+    let a_resyncs = view_a.resyncs.len();
+    client_b.unsubscribe(view_b.sub);
+    view_a.until(&client_a, "View A restored to 80x24 on B detach", |v| {
+        v.resyncs.len() > a_resyncs && v.size == size(80, 24)
+    });
+    wait_for_index_record(&client_a, index_sub, &terminal.id, "index 80x24", |r| {
+        r.size == size(80, 24)
+    });
+
+    steady.terminals().close(&terminal.id).unwrap();
+}
+
+#[test]
+fn palette_from_most_recently_active_client_propagates_to_all_holders() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let query_dir = home.paths().data.join("queries");
+    fs::create_dir_all(&query_dir).unwrap();
+
+    let steady = home.start(steady_options(&home));
+    let (client_a, _) = home.connect();
+    let (client_b, _) = home.connect();
+    let project_id = add_project(&client_a, &repo);
+
+    // Reject palettes with more than 256 ANSI entries.
+    let bad_palette = TerminalPalette {
+        foreground: TerminalRgb { r: 1, g: 2, b: 3 },
+        background: TerminalRgb { r: 4, g: 5, b: 6 },
+        cursor: None,
+        ansi: vec![TerminalRgb { r: 0, g: 0, b: 0 }; 257],
+        scheme: TerminalColourScheme::Dark,
+    };
+    let bad_req = client_a.request(RequestBody::TerminalPalette {
+        palette: bad_palette,
+    });
+    match outcome(&client_a, bad_req) {
+        Outcome::Error(error) => assert_eq!(error.code, ErrorCode::InvalidPalette),
+        other => panic!("expected InvalidPalette, got {other:?}"),
+    }
+
+    let query = "\\033]10;?\\033\\\\\\033]11;?\\033\\\\\\033]4;1;?\\033\\\\\\033[?996n";
+
+    // Terminal 1 has NO View attached at all: queries are answered solely by the holder.
+    let t1_script = format!(
+        "stty raw -echo; {}; {}; {}; {}; sleep 60",
+        wait_file_script(&query_dir, "go1"),
+        ask_query_script(&query_dir, query, 'n', "t1-dark"),
+        wait_file_script(&query_dir, "go2"),
+        ask_query_script(&query_dir, query, 'n', "t1-light"),
+    );
+    let t1 = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: None,
+            cwd: repo.clone(),
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), t1_script],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: None,
+            on_ended: None,
+        })
+        .unwrap();
+
+    let dark = palette(
+        (0x11, 0x22, 0x33),
+        (0x0a, 0x0b, 0x0c),
+        (0xaa, 0x10, 0x20),
+        TerminalColourScheme::Dark,
+    );
+    let light = palette(
+        (0x21, 0x22, 0x23),
+        (0xfa, 0xfb, 0xfc),
+        (0xbb, 0x30, 0x40),
+        TerminalColourScheme::Light,
+    );
+
+    // Client A registers dark palette and reports input activity (even with a client clock skewed
+    // 1 hour ahead of Steady); Client B registers light palette without input yet, so A wins.
+    let skewed_client_ts = Timestamp::from_unix_millis(1_700_003_600_000).unwrap();
+    let req_a = client_a.request(RequestBody::TerminalPalette { palette: dark });
+    assert_eq!(
+        outcome(&client_a, req_a),
+        Outcome::Result(ResponseBody::TerminalPaletteSet)
+    );
+    let act_a = client_a.request(RequestBody::ViewActivity {
+        object: ViewedObject::Page {
+            page: Page::Workflows,
+        },
+        focused: true,
+        last_input: skewed_client_ts,
+    });
+    assert_eq!(
+        outcome(&client_a, act_a),
+        Outcome::Result(ResponseBody::ViewActivityNoted)
+    );
+    let req_b = client_b.request(RequestBody::TerminalPalette { palette: light });
+    assert_eq!(
+        outcome(&client_b, req_b),
+        Outcome::Result(ResponseBody::TerminalPaletteSet)
+    );
+
+    // Spawn Terminal 2 AFTER Client A is active: it must inherit Client A's dark palette at spawn.
+    let t2_script = format!(
+        "stty raw -echo; {}; dd bs=1 count=1 >/dev/null 2>&1; touch '{}'; {}; {}; sleep 60",
+        ask_query_script(&query_dir, query, 'n', "t2-dark"),
+        query_dir.join("got-input").display(),
+        wait_file_script(&query_dir, "go2"),
+        ask_query_script(&query_dir, query, 'n', "t2-light"),
+    );
+    let t2 = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id),
+            thread_id: None,
+            cwd: repo,
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), t2_script],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: None,
+            on_ended: None,
+        })
+        .unwrap();
+
+    // Ensure Terminal 1's holder has processed the pushed palette before triggering its query.
+    let tmp_view = ViewMirror::attach(&client_a, &t1.id, size(80, 24));
+    client_a.unsubscribe(tmp_view.sub);
+    fs::write(query_dir.join("go1"), "").unwrap();
+
+    let expected_dark = "\x1b]10;rgb:1111/2222/3333\x1b\\\x1b]11;rgb:0a0a/0b0b/0c0c\x1b\\\x1b]4;1;rgb:aaaa/1010/2020\x1b\\\x1b[?997;1n";
+    assert_eq!(wait_for_file(&query_dir, "t1-dark"), expected_dark);
+    assert_eq!(wait_for_file(&query_dir, "t2-dark"), expected_dark);
+
+    // Now Client B sends Terminal input at a later Steady clock time -> Client B's light palette
+    // must win even though Client A's clock was skewed ahead, AND a repeated ViewActivity from
+    // Client A with an unchanged `last_input` must not steal the active palette back.
+    home.advance_clock(Duration::from_secs(5));
+    let view_b = ViewMirror::attach(&client_b, &t2.id, size(80, 24));
+    client_b.terminal_input(view_b.sub, b"k");
+    wait_for_file(&query_dir, "got-input");
+    let repeat_act_a = client_a.request(RequestBody::ViewActivity {
+        object: ViewedObject::Page {
+            page: Page::Workflows,
+        },
+        focused: true,
+        last_input: skewed_client_ts,
+    });
+    assert_eq!(
+        outcome(&client_a, repeat_act_a),
+        Outcome::Result(ResponseBody::ViewActivityNoted)
+    );
+    // Nor may a client that only now connects, whose user was last active long ago.
+    let (client_c, _) = home.connect();
+    let req_c = client_c.request(RequestBody::TerminalPalette {
+        palette: palette((1, 1, 1), (2, 2, 2), (3, 3, 3), TerminalColourScheme::Dark),
+    });
+    assert_eq!(
+        outcome(&client_c, req_c),
+        Outcome::Result(ResponseBody::TerminalPaletteSet)
+    );
+    let act_c = client_c.request(RequestBody::ViewActivity {
+        object: ViewedObject::Page {
+            page: Page::Workflows,
+        },
+        focused: false,
+        last_input: Timestamp::from_unix_millis(1_600_000_000_000).unwrap(),
+    });
+    assert_eq!(
+        outcome(&client_c, act_c),
+        Outcome::Result(ResponseBody::ViewActivityNoted)
+    );
+    // Round-trip a sync attach on both holders to guarantee both processed SetPalette before querying.
+    let sync1 = ViewMirror::attach(&client_b, &t1.id, size(80, 24));
+    client_b.unsubscribe(sync1.sub);
+    let sync2 = ViewMirror::attach(&client_a, &t2.id, size(80, 24));
+    client_a.unsubscribe(sync2.sub);
+
+    fs::write(query_dir.join("go2"), "").unwrap();
+    let expected_light = "\x1b]10;rgb:2121/2222/2323\x1b\\\x1b]11;rgb:fafa/fbfb/fcfc\x1b\\\x1b]4;1;rgb:bbbb/3030/4040\x1b\\\x1b[?997;2n";
+    assert_eq!(wait_for_file(&query_dir, "t1-light"), expected_light);
+    assert_eq!(wait_for_file(&query_dir, "t2-light"), expected_light);
+
+    steady.terminals().close(&t1.id).unwrap();
+    steady.terminals().close(&t2.id).unwrap();
+}
+
+#[test]
+fn environment_index_publishes_metadata_counters_and_foreground_program() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let sub_dir = repo.join("nested");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index_sub = client.subscribe_environment_index();
+
+    let terminal = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id),
+            thread_id: None,
+            cwd: repo.clone(),
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "printf '\\033]0;build logs\\007\\a\\a'
+                     printf '\\033]7;file:///named%%20dir\\033\\\\'
+                     set -m; cat; set +m
+                     printf '\\033]0;\\007'
+                     while :; do echo back-in-shell; sleep 0.05; done"
+                        .to_owned(),
+                ],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: Some(size(80, 24)),
+            on_ended: None,
+        })
+        .unwrap();
+
+    let view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+
+    // Wait for title, OSC 7 cwd, bell_count, output_count, and foreground program `cat`.
+    let deadline = Instant::now() + PATIENCE;
+    let observed = loop {
+        if let Some(rec) = terminal_record_from_index(&client, index_sub, &terminal.id)
+            && rec.title.as_deref() == Some("build logs")
+            && rec.cwd == "/named dir"
+            && rec.bell_count == 2
+            && rec.output_count > 0
+            && rec
+                .foreground_program
+                .as_ref()
+                .is_some_and(|fg| fg.name == "cat" && !fg.is_shell)
+        {
+            break rec;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never saw full metadata + cat foreground"
+        );
+        client.terminal_input(view.sub, b"hello\n");
+        let _ = client.events().recv_timeout(Duration::from_millis(50));
+    };
+    assert_eq!(observed.kind, TerminalKind::Command);
+    assert!(!observed.ephemeral);
+    assert_eq!(observed.on_exit, TerminalOnExit::Keep);
+    assert_eq!(observed.size, size(80, 24));
+    assert_eq!(observed.state, TerminalState::Running);
+
+    // Send Ctrl-D to end `cat` -> title clears to None and foreground returns to shell.
+    client.terminal_input(view.sub, b"\x04");
+    let after_cat = wait_for_index_record(
+        &client,
+        index_sub,
+        &terminal.id,
+        "cleared title and shell foreground",
+        |r| r.title.is_none() && r.foreground_program.as_ref().is_some_and(|fg| fg.is_shell),
+    );
+    assert!(after_cat.output_count >= observed.output_count);
+
+    steady.terminals().close(&terminal.id).unwrap();
+}
+
+#[test]
+fn ended_terminal_keeps_last_screen_and_restarts_cleanly() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let run_file = home.paths().data.join("runs");
+    let gate_file = home.paths().data.join("exit-run-1");
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index_sub = client.subscribe_environment_index();
+
+    let script = format!(
+        "n=0; [ -f '{r}' ] && n=$(cat '{r}'); n=$((n + 1)); echo \"$n\" > '{r}'
+         printf '\\033]0;run-%s\\007\\a' \"$n\"
+         echo \"hello-run-$n\"
+         if [ \"$n\" -eq 1 ]; then
+             while [ ! -e '{g}' ]; do sleep 0.02; done
+             exit 7
+         fi
+         while IFS= read -r line; do echo \"r2:$line\"; done",
+        r = run_file.display(),
+        g = gate_file.display(),
+    );
+
+    let terminal = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id),
+            thread_id: None,
+            cwd: repo.clone(),
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), script],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: Some(size(80, 24)),
+            on_ended: None,
+        })
+        .unwrap();
+
+    wait_for_index_record(&client, index_sub, &terminal.id, "run-1 title", |r| {
+        r.title.as_deref() == Some("run-1") && r.bell_count == 1
+    });
+
+    // Restarting while still running must be refused with TerminalRunning.
+    let while_running = client.request(RequestBody::TerminalRestart {
+        terminal_id: terminal.id.clone(),
+    });
+    match outcome(&client, while_running) {
+        Outcome::Error(error) => assert_eq!(error.code, ErrorCode::TerminalRunning),
+        other => panic!("expected TerminalRunning, got {other:?}"),
+    }
+
+    // Let run 1 exit with status 7.
+    fs::write(&gate_file, "").unwrap();
+    wait_for_index_record(&client, index_sub, &terminal.id, "ended code 7", |r| {
+        r.state
+            == TerminalState::Ended {
+                reason: TerminalEndReason::Exited { code: 7 },
+            }
+    });
+
+    // Restarting Steady while ended must preserve the last screen from the unacknowledged holder.
+    drop(client);
+    drop(steady);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index_sub = client.subscribe_environment_index();
+
+    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    assert!(
+        view.text().contains("hello-run-1"),
+        "expected last screen after Steady restart, got:\n{}",
+        view.text()
+    );
+
+    // Restart via `terminal_restart` with explicit dedupe id.
+    let dedupe_id: UuidV7 = "017f22e2-79b0-7cc3-98c4-dc0c0c073999".parse().unwrap();
+    let restart_req = client.request_with_client_request_id(
+        RequestBody::TerminalRestart {
+            terminal_id: terminal.id.clone(),
+        },
+        Some(dedupe_id),
+    );
+    assert_eq!(
+        outcome(&client, restart_req),
+        Outcome::Result(ResponseBody::TerminalRestarted)
+    );
+
+    // Attached View receives a TerminalResync for the fresh process and sees run 2.
+    view.until(&client, "resynced run-2 output", |v| {
+        !v.resyncs.is_empty() && v.text().contains("hello-run-2")
+    });
+    assert!(
+        !view.text().contains("hello-run-1"),
+        "fresh Restart screen should not contain run 1:\n{}",
+        view.text()
+    );
+    let running_again = wait_for_index_record(&client, index_sub, &terminal.id, "run-2", |r| {
+        r.state == TerminalState::Running && r.title.as_deref() == Some("run-2")
+    });
+    assert_eq!(running_again.cwd, repo.to_string_lossy());
+    assert_eq!(running_again.bell_count, 1);
+
+    // Repeating the same client_request_id is deduped and does NOT start a third run.
+    let repeat_req = client.request_with_client_request_id(
+        RequestBody::TerminalRestart {
+            terminal_id: terminal.id.clone(),
+        },
+        Some(dedupe_id),
+    );
+    assert_eq!(
+        outcome(&client, repeat_req),
+        Outcome::Result(ResponseBody::TerminalRestarted)
+    );
+    assert_eq!(fs::read_to_string(&run_file).unwrap().trim(), "2");
+
+    client.terminal_input(view.sub, b"alive\n");
+    view.until(&client, "run 2 interactive", |v| {
+        v.text().contains("r2:alive")
+    });
+
+    steady.terminals().close(&terminal.id).unwrap();
+}
+
+#[test]
+fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
+    let home = Home::new();
+    let workdir = home.paths().data.join("ephemeral-cwd");
+    fs::create_dir_all(&workdir).unwrap();
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index_sub = client.subscribe_environment_index();
+
+    // 1. Popup ephemeral Terminal with NO Project and NO Thread.
+    let (popup_ended_tx, popup_ended_rx) = mpsc::channel();
+    let popup = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: None,
+            thread_id: None,
+            cwd: workdir.clone(),
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    format!(
+                        "printf 'P=%s;T=%s;ID=%s;TP=%s' \"${{STEAD_PROJECT-unset}}\" \"${{STEAD_THREAD-unset}}\" \"${{STEAD_TERMINAL-unset}}\" \"${{TERM_PROGRAM-unset}}\" > '{}'
+                         mv '{}' '{}'
+                         echo popup-ready; sleep 60",
+                        workdir.join("env.tmp").display(),
+                        workdir.join("env.tmp").display(),
+                        workdir.join("env").display(),
+                    ),
+                ],
+                env: BTreeMap::new(),
+            },
+            ephemeral: true,
+            on_exit: TerminalOnExit::Close,
+            size: Some(size(80, 24)),
+            on_ended: Some(Box::new(move |reason| {
+                let _ = popup_ended_tx.send(reason);
+            })),
+        })
+        .unwrap();
+    assert!(popup.ephemeral);
+    assert!(popup.project_id.is_none());
+    assert!(popup.thread_id.is_none());
+
+    let env_line = wait_for_file(&workdir, "env");
+    assert_eq!(
+        env_line,
+        format!("P=unset;T=unset;ID={};TP=stead", popup.id.as_str())
+    );
+
+    // Published to Environment index, never persisted to SQLite `terminals`, never in Open items.
+    let popup_rec = wait_for_index_record(&client, index_sub, &popup.id, "popup record", |r| {
+        r.ephemeral && r.state == TerminalState::Running
+    });
+    assert_eq!(popup_rec.kind, TerminalKind::Command);
+    let (_, all_records) = client.environment_index(index_sub).unwrap();
+    assert!(
+        all_records.of_kind("open_items").next().is_none(),
+        "ephemeral Terminal must never create an open_items record"
+    );
+
+    // Attach a View and advance the clock past 10 minutes: must NOT time out while attached!
+    let mut view = ViewMirror::attach(&client, &popup.id, size(80, 24));
+    view.until(&client, "popup output", |v| {
+        v.text().contains("popup-ready")
+    });
+    home.advance_clock(EPHEMERAL_IDLE_TIMEOUT + Duration::from_secs(60));
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        popup_ended_rx.try_recv().is_err(),
+        "attached ephemeral Terminal must not time out"
+    );
+
+    // Detach the View: stays alive for 9 minutes, then ends at 10 minutes with IdleTimeout.
+    client.unsubscribe(view.sub);
+    thread::sleep(Duration::from_millis(100));
+    home.advance_clock(Duration::from_secs(9 * 60));
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        popup_ended_rx.try_recv().is_err(),
+        "ephemeral Terminal must not time out before 10 minutes"
+    );
+    home.advance_clock(Duration::from_secs(60));
+    let reason = popup_ended_rx
+        .recv_timeout(PATIENCE)
+        .expect("ephemeral Terminal must time out after 10 minutes detached");
+    assert_eq!(reason, TerminalEndReason::IdleTimeout);
+    wait_for_index_record_absent(&client, index_sub, &popup.id, "timed-out popup deleted");
+
+    // 2. Sign-in ephemeral Terminal: ends immediately when its program exits and invokes on_ended.
+    let (signin_ended_tx, signin_ended_rx) = mpsc::channel();
+    let signin_gate = workdir.join("signin-done");
+    let signin = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: None,
+            thread_id: None,
+            cwd: workdir.clone(),
+            kind: TerminalKind::SignIn,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    format!(
+                        "echo signing-in; {}; exit 0",
+                        wait_file_script(&workdir, "signin-done")
+                    ),
+                ],
+                env: BTreeMap::new(),
+            },
+            ephemeral: true,
+            on_exit: TerminalOnExit::Close,
+            size: None,
+            on_ended: Some(Box::new(move |reason| {
+                let _ = signin_ended_tx.send(reason);
+            })),
+        })
+        .unwrap();
+    let signin_rec = wait_for_index_record(&client, index_sub, &signin.id, "sign_in record", |r| {
+        r.kind == TerminalKind::SignIn && r.ephemeral
+    });
+    assert!(signin_rec.project_id.is_none());
+    fs::write(&signin_gate, "").unwrap();
+    let signin_reason = signin_ended_rx
+        .recv_timeout(PATIENCE)
+        .expect("sign_in on_ended callback");
+    assert_eq!(signin_reason, TerminalEndReason::Exited { code: 0 });
+    wait_for_index_record_absent(&client, index_sub, &signin.id, "exited sign_in deleted");
+
+    // 3. Never-attached ephemeral Terminal also ends after 10 minutes, and an active ephemeral
+    // Terminal does NOT survive a Steady restart.
+    let (never_attached_tx, never_attached_rx) = mpsc::channel();
+    let never_attached = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: None,
+            thread_id: None,
+            cwd: workdir.clone(),
+            kind: TerminalKind::SignIn,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "sleep 60".to_owned()],
+                env: BTreeMap::new(),
+            },
+            ephemeral: true,
+            on_exit: TerminalOnExit::Close,
+            size: None,
+            on_ended: Some(Box::new(move |reason| {
+                let _ = never_attached_tx.send(reason);
+            })),
+        })
+        .unwrap();
+    home.advance_clock(EPHEMERAL_IDLE_TIMEOUT);
+    assert_eq!(
+        never_attached_rx
+            .recv_timeout(PATIENCE)
+            .expect("never-attached ephemeral idle timeout"),
+        TerminalEndReason::IdleTimeout
+    );
+    wait_for_index_record_absent(
+        &client,
+        index_sub,
+        &never_attached.id,
+        "never-attached sign_in deleted",
+    );
+
+    // Spawn one more ephemeral Terminal and stop Steady: it must not persist across restart.
+    let transient = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: None,
+            thread_id: None,
+            cwd: workdir,
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "sleep 60".to_owned()],
+                env: BTreeMap::new(),
+            },
+            ephemeral: true,
+            on_exit: TerminalOnExit::Close,
+            size: None,
+            on_ended: None,
+        })
+        .unwrap();
+    drop(client);
+    drop(steady);
+
+    let _steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index_sub = client.subscribe_environment_index();
+    wait_for_index_record_absent(
+        &client,
+        index_sub,
+        &transient.id,
+        "ephemeral gone on restart",
+    );
+    assert!(home.holder_sockets().is_empty());
+}
+
+#[test]
+fn slow_terminal_client_resyncs_through_real_steady() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let gate_dir = home.paths().data.join("slow");
+    fs::create_dir_all(&gate_dir).unwrap();
+
+    let mut options = steady_options(&home);
+    options.dead_after = Duration::from_secs(3600);
+    let steady = home.start(options);
+    let (setup_client, _) = home.connect();
+    let project_id = add_project(&setup_client, &repo);
+    drop(setup_client);
+
+    // Emit ~8 MiB (> 4 MiB outbound queue limit) once triggered, then print a marker line.
+    let terminal = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id),
+            thread_id: None,
+            cwd: repo,
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    format!(
+                        "echo ready; {}; head -c 8000000 /dev/zero | tr '\\0' x; printf '\\nFINAL_MARKER\\n'; touch '{}'; sleep 60",
+                        wait_file_script(&gate_dir, "go"),
+                        gate_dir.join("done").display()
+                    ),
+                ],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: Some(size(80, 24)),
+            on_ended: None,
+        })
+        .unwrap();
+
+    // Connect a raw hand-driven client that stops reading during the burst.
+    let mut stream = UnixStream::connect(home.paths().socket()).unwrap();
+    set_read_timeout(&stream, Some(PATIENCE)).unwrap();
+    let mut decoder = length_prefixed::Decoder::new();
+    let send = |stream: &mut UnixStream, frame: ControlFrame| {
+        stream
+            .write_all(&length_prefixed::encode(&Frame::Control(frame)).unwrap())
+            .unwrap();
+    };
+    let next_frame =
+        |stream: &mut UnixStream, decoder: &mut length_prefixed::Decoder| -> io::Result<Frame> {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if let Some(frame) = decoder.next_frame().unwrap() {
+                    return Ok(frame);
+                }
+                let n = stream.read(&mut buf)?;
+                assert!(n > 0, "unexpected EOF from Steady");
+                decoder.push(&buf[..n]);
+            }
+        };
+
+    send(
+        &mut stream,
+        ControlFrame::Hello(Hello {
+            protocol_major: PROTOCOL_MAJOR,
+            build: build(),
+            capabilities: Capabilities::new(),
+            client_kind: ClientKind::Stead,
+            auth: Auth::Local,
+        }),
+    );
+    assert!(matches!(
+        next_frame(&mut stream, &mut decoder).unwrap(),
+        Frame::Control(ControlFrame::ServerHello(_))
+    ));
+    assert!(matches!(
+        next_frame(&mut stream, &mut decoder).unwrap(),
+        Frame::Control(ControlFrame::Welcome {})
+    ));
+    send(
+        &mut stream,
+        ControlFrame::Request(Request {
+            id: 1,
+            client_request_id: None,
+            body: RequestBody::Subscribe {
+                subscription_id: 1,
+                stream: Stream::Terminal {
+                    terminal_id: terminal.id.clone(),
+                    size: size(80, 24),
+                },
+            },
+        }),
+    );
+    let mut snapshot_remaining = match next_frame(&mut stream, &mut decoder).unwrap() {
+        Frame::Control(ControlFrame::Response(Response {
+            id: 1,
+            outcome: Outcome::Result(ResponseBody::TerminalAttached { snapshot_len, .. }),
+        })) => snapshot_len as usize,
+        other => panic!("expected TerminalAttached response, got {other:?}"),
+    };
+
+    // Trigger the burst while NOT reading from the socket.
+    fs::write(gate_dir.join("go"), "").unwrap();
+    wait_for_file(&gate_dir, "done");
+    thread::sleep(Duration::from_millis(200));
+
+    // Now drain frames until we observe both a TerminalResync and FINAL_MARKER on the mirror.
+    let mut saw_resync = false;
+    let initial_size = size(80, 24);
+    let mut parser = vt100::Parser::new(initial_size.rows, initial_size.columns, 1000);
+    let mut snapshot_buf = Vec::new();
+    let mut snapshot_size = initial_size;
+    let deadline = Instant::now() + PATIENCE;
+    while !parser.screen().contents().contains("FINAL_MARKER") {
+        assert!(
+            Instant::now() < deadline,
+            "never saw FINAL_MARKER; saw_resync={saw_resync}, screen:\n{}",
+            parser.screen().contents()
+        );
+        match next_frame(&mut stream, &mut decoder).unwrap() {
+            Frame::Control(ControlFrame::TerminalResync(resync)) => {
+                saw_resync = true;
+                snapshot_size = resync.size;
+                snapshot_remaining = resync.snapshot_len as usize;
+                snapshot_buf.clear();
+                if snapshot_remaining == 0 {
+                    parser = vt100::Parser::new(resync.size.rows, resync.size.columns, 1000);
+                }
+            }
+            Frame::Stream { bytes, .. } => {
+                if snapshot_remaining > 0 {
+                    let take = snapshot_remaining.min(bytes.len());
+                    snapshot_buf.extend_from_slice(&bytes[..take]);
+                    snapshot_remaining -= take;
+                    if snapshot_remaining == 0 {
+                        parser =
+                            vt100::Parser::new(snapshot_size.rows, snapshot_size.columns, 1000);
+                        parser.process(&snapshot_buf);
+                        snapshot_buf.clear();
+                        if take < bytes.len() {
+                            parser.process(&bytes[take..]);
+                        }
+                    }
+                } else {
+                    parser.process(&bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_resync,
+        "expected a TerminalResync when slow client fell behind"
+    );
+
+    steady.terminals().close(&terminal.id).unwrap();
+}
+
+#[test]
+fn signaled_exit_on_exit_close_and_project_delete_clean_up_terminals() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index_sub = client.subscribe_environment_index();
+
+    // 1. Signaled exit records TerminalEndReason::Signaled.
+    let signaled = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: None,
+            cwd: repo.clone(),
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "kill -TERM $$".to_owned()],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: None,
+            on_ended: None,
+        })
+        .unwrap();
+    wait_for_index_record(&client, index_sub, &signaled.id, "signaled SIGTERM", |r| {
+        r.state
+            == TerminalState::Ended {
+                reason: TerminalEndReason::Signaled {
+                    signal: libc::SIGTERM,
+                },
+            }
+    });
+
+    // 2. Non-ephemeral `on_exit: Close` removes itself and stops its holder on exit.
+    let one_shot = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: None,
+            cwd: repo.clone(),
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "echo done; exit 0".to_owned()],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Close,
+            size: None,
+            on_ended: None,
+        })
+        .unwrap();
+    wait_for_index_record_absent(&client, index_sub, &one_shot.id, "on_exit Close removed");
+
+    // 3. Deleting the Project stops and cleans up remaining owned Terminals and their holders.
+    let survivor = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: None,
+            cwd: repo,
+            kind: TerminalKind::Command,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "sleep 60".to_owned()],
+                env: BTreeMap::new(),
+            },
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            size: None,
+            on_ended: None,
+        })
+        .unwrap();
+    wait_for_index_record(&client, index_sub, &survivor.id, "survivor running", |r| {
+        r.state == TerminalState::Running
+    });
+
+    let delete_req = client.request(RequestBody::ProjectDelete {
+        project_id,
+        confirm: true,
+    });
+    assert!(matches!(
+        outcome(&client, delete_req),
+        Outcome::Result(ResponseBody::ProjectDeleted { .. })
+    ));
+    wait_for_index_record_absent(
+        &client,
+        index_sub,
+        &signaled.id,
+        "signaled removed with project",
+    );
+    wait_for_index_record_absent(
+        &client,
+        index_sub,
+        &survivor.id,
+        "survivor removed with project",
+    );
+    wait_for("all project Terminal holders stopped", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+}
+
+/// A Terminal that runs `script` with `sh`, and stays when it ends.
+fn command(project_id: &ProjectId, cwd: &Path, script: &str) -> SpawnTerminal {
+    SpawnTerminal {
+        project_id: Some(project_id.clone()),
+        thread_id: None,
+        cwd: cwd.to_owned(),
+        kind: TerminalKind::Command,
+        command: TerminalCommand::Exec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env: BTreeMap::new(),
+        },
+        ephemeral: false,
+        on_exit: TerminalOnExit::Keep,
+        size: Some(size(80, 24)),
+        on_ended: None,
+    }
+}
+
+/// The database of a Steady that isn't running, or is.
+fn open_database(home: &Home) -> Database {
+    Database::open(
+        &home.paths().database(),
+        &home.paths().progress_note(),
+        MIGRATIONS,
+        Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
+        |_| {},
+    )
+    .unwrap()
+}
+
+/// The holders registered for a Terminal.
+fn registered(home: &Home, terminal_id: &TerminalId) -> Vec<Holder> {
+    open_database(home)
+        .read(|connection| holders::of_terminal(connection, terminal_id))
+        .unwrap()
+}
+
+/// Starts a PTY holder that sleeps and registers it for `terminal_id`, as a Steady that crashed
+/// would have left it.
+fn leave_holder(home: &Home, id: &str, terminal_id: &TerminalId) -> HolderPaths {
+    let id = HolderId::new(id).unwrap();
+    let paths = HolderPaths::from_dirs(&home.paths().runtime, &home.paths().state, &id);
+    let row = Holder {
+        id: id.clone(),
+        kind: HolderKind::Pty,
+        owner: HolderOwner::Terminal(terminal_id.clone()),
+        paths: paths.clone(),
+        pid: None,
+        protocol_version: None,
+        state: HolderState::Spawning,
+        cursor: 0,
+    };
+    open_database(home)
+        .write(move |tx| holders::insert(tx, &row))
+        .unwrap();
+    let spec = SpawnSpec::new("/bin/sh", &home.paths().data)
+        .args(["-c", "sleep 60"])
+        .pty(PtySize {
+            columns: size(80, 24).columns,
+            rows: size(80, 24).rows,
+        });
+    let binary = env!("CARGO_BIN_EXE_steady");
+    let request = HolderSpawnRequest::new(binary, id, paths.clone(), spec);
+    let (client, _) = HolderClient::spawn(&request).unwrap();
+    client.close();
+    assert!(paths.socket.exists());
+    paths
+}
+
+#[test]
+fn holders_that_a_crash_left_without_a_terminal_are_ended_on_recovery() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let kept = steady
+        .terminals()
+        .spawn(command(&project_id, &repo, "echo kept; sleep 60"))
+        .unwrap();
+
+    // The holder of an ephemeral Terminal is registered too, so that a crash can't orphan it.
+    let popup = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: None,
+            ephemeral: true,
+            ..command(&project_id, &repo, "sleep 60")
+        })
+        .unwrap();
+    assert_eq!(registered(&home, &popup.id).len(), 1);
+    steady.terminals().close(&popup.id).unwrap();
+    assert_eq!(registered(&home, &popup.id), []);
+    drop(client);
+    drop(steady);
+
+    // A popup's holder, and one that a Restart was starting when Steady crashed.
+    let popup_holder = leave_holder(&home, "01HOLD000000000000000POPUP", &popup.id);
+    let restart_holder = leave_holder(&home, "01HOLD0000000000000RESTART", &kept.id);
+
+    let steady = home.start(steady_options(&home));
+    wait_for("the popup's holder to end", || {
+        (!popup_holder.socket.exists()).then_some(())
+    });
+    wait_for("the abandoned Restart's holder to end", || {
+        (!restart_holder.socket.exists()).then_some(())
+    });
+    wait_for("their rows to go", || {
+        (registered(&home, &popup.id).is_empty() && registered(&home, &kept.id).len() == 1)
+            .then_some(())
+    });
+    let (client, _) = home.connect();
+    let view = ViewMirror::attach(&client, &kept.id, size(80, 24));
+    assert!(view.text().contains("kept"), "{}", view.text());
+    steady.terminals().close(&kept.id).unwrap();
+}
+
+#[test]
+fn a_terminal_whose_holder_steady_can_speak_to_again_is_attachable_again() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let terminal = steady
+        .terminals()
+        .spawn(command(&project_id, &repo, "echo still-here; sleep 60"))
+        .unwrap();
+    drop(client);
+    drop(steady);
+
+    // Another version of Steady couldn't speak to the holder.
+    let terminal_id = terminal.id.clone();
+    open_database(&home)
+        .write(move |tx| {
+            let mut stored = db_terminals::get(tx, &terminal_id)?.unwrap();
+            stored.attachable = false;
+            let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+            db_terminals::update_live(tx, &stored, now)?;
+            let holder_id = stored.holder_id.unwrap();
+            holders::incompatible(tx, &holder_id, Some(PROTOCOL_VERSION + 1))
+        })
+        .unwrap();
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    wait_for_index_record(&client, index, &terminal.id, "attachable", |r| r.attachable);
+    let view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    assert!(view.text().contains("still-here"), "{}", view.text());
+    steady.terminals().close(&terminal.id).unwrap();
+}
+
+#[test]
+fn a_terminal_goes_on_when_the_connection_to_its_holder_drops() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index = client.subscribe_environment_index();
+    let terminal = steady
+        .terminals()
+        .spawn(command(
+            &project_id,
+            &repo,
+            "echo ready; while IFS= read -r line; do echo \"got:$line\"; done",
+        ))
+        .unwrap();
+    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    view.until(&client, "ready", |v| v.text().contains("ready"));
+
+    // A holder keeps one Steady connection, and closes it when a newer one comes.
+    let sockets = home.holder_sockets();
+    assert_eq!(sockets.len(), 1);
+    HolderClient::connect(&sockets[0]).unwrap().close();
+
+    view.until(&client, "a resync", |v| !v.resyncs.is_empty());
+    client.terminal_input(view.sub, b"more\n");
+    view.until(&client, "its echo", |v| v.text().contains("got:more"));
+    let record = terminal_record_from_index(&client, index, &terminal.id).unwrap();
+    assert_eq!(record.state, TerminalState::Running);
+    assert_eq!(home.holder_sockets(), sockets);
+    steady.terminals().close(&terminal.id).unwrap();
+}

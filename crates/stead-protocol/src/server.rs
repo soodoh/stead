@@ -640,7 +640,7 @@ where
             },
         ))];
         frames.extend(self.snapshot_frames(subscription_id, snapshot));
-        self.send_to_view(subscription_id, frames);
+        self.send_snapshot_to_view(subscription_id, frames);
     }
 
     /// The next thing Steady core must do, or `None` until the session is fed more input.
@@ -949,7 +949,7 @@ where
         );
         // If there is no room, a resync follows the answer in place of this snapshot.
         let frames = self.snapshot_frames(subscription_id, &snapshot);
-        self.send_to_view(subscription_id, frames);
+        self.send_snapshot_to_view(subscription_id, frames);
     }
 
     fn new_view_id(&mut self, subscription_id: SubscriptionId) -> TerminalViewId {
@@ -972,9 +972,18 @@ where
     }
 
     /// Queues `frames` for an attached View. If there is no room for all of them, the View falls
-    /// behind: it loses everything queued for it, since the snapshot it gets later replaces that.
+    /// behind: it loses everything queued for it (except an in-flight oversized snapshot), since
+    /// the snapshot it gets later replaces that.
     fn send_to_view(&mut self, subscription_id: SubscriptionId, frames: Vec<Frame>) {
         if !self.queue.push_if_room(frames) {
+            self.queue.drop_terminal_output(subscription_id);
+            self.behind.push_back(subscription_id);
+        }
+    }
+
+    /// Like [`send_to_view`](Self::send_to_view), for a Terminal snapshot.
+    fn send_snapshot_to_view(&mut self, subscription_id: SubscriptionId, frames: Vec<Frame>) {
+        if !self.queue.push_snapshot_if_room(frames) {
             self.queue.drop_terminal_output(subscription_id);
             self.behind.push_back(subscription_id);
         }

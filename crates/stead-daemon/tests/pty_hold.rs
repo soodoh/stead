@@ -506,6 +506,25 @@ fn a_program_that_reads_nothing_still_gets_its_output_shown() {
 }
 
 #[test]
+fn env_remove_drops_inherited_variables_while_overrides_apply() {
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "test process inherits CARGO_MANIFEST_DIR"
+    );
+    let holder = Holder::start(
+        "printf 'KEEP=%s;DROP=%s;SET=%s' \"${PATH:+yes}\" \"${CARGO_MANIFEST_DIR-unset}\" \"${TERM_PROGRAM-unset}\" > \"$DIR/x\"
+        mv \"$DIR/x\" \"$DIR/env\"",
+        |spec| {
+            spec.pty(size(80, 24))
+                .env_remove("CARGO_MANIFEST_DIR")
+                .env_remove("TERM_PROGRAM")
+                .env("TERM_PROGRAM", "stead")
+        },
+    );
+    assert_eq!(holder.file("env"), "KEEP=yes;DROP=unset;SET=stead");
+}
+
+#[test]
 fn signals_reach_the_program() {
     let holder = Holder::run("exec sleep 60");
     let mut client = holder.connect();

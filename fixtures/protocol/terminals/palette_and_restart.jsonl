@@ -1,0 +1,29 @@
+{"step":"setup","about":"A client sets its outer terminal palette (non-mutating, no client_request_id) and restarts a Terminal (mutating, carries client_request_id), observing invalid_palette, terminal_running, terminal_not_attachable, terminal_spawn_failed and terminal_restarted.","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","listener":"local"},"now":"2026-01-01T00:00:00.000Z","outcomes":[{"result":{"type":"terminal_palette_set"}},{"error":{"code":"invalid_palette","message":"terminal_palette accepts at most 256 ANSI colours, got 257"}},{"error":{"code":"terminal_running","message":"the Terminal is still running"}},{"error":{"code":"terminal_not_attachable","message":"this Terminal's holder speaks an incompatible protocol version"}},{"error":{"code":"terminal_spawn_failed","message":"launch directory no longer exists"}},{"result":{"type":"terminal_restarted"}}]}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"local"}}}
+{"step":"server","frame":{"type":"welcome"}}
+{"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
+{"step":"action","action":{"type":"request","body":{"type":"terminal_palette","palette":{"foreground":{"r":240,"g":240,"b":240},"background":{"r":16,"g":18,"b":20},"scheme":"dark"}}}}
+{"step":"client","frame":{"type":"request","id":1,"body":{"type":"terminal_palette","palette":{"foreground":{"r":240,"g":240,"b":240},"background":{"r":16,"g":18,"b":20},"scheme":"dark"}}}}
+{"step":"server","frame":{"type":"response","id":1,"result":{"type":"terminal_palette_set"}}}
+{"step":"client_event","event":{"type":"response","request_id":1,"result":{"type":"terminal_palette_set"}}}
+{"step":"action","action":{"type":"request","body":{"type":"terminal_palette","palette":{"foreground":{"r":0,"g":0,"b":0},"background":{"r":255,"g":255,"b":255},"cursor":{"r":10,"g":20,"b":30},"ansi":[{"r":1,"g":2,"b":3}],"scheme":"light"}}}}
+{"step":"client","frame":{"type":"request","id":2,"body":{"type":"terminal_palette","palette":{"foreground":{"r":0,"g":0,"b":0},"background":{"r":255,"g":255,"b":255},"cursor":{"r":10,"g":20,"b":30},"ansi":[{"r":1,"g":2,"b":3}],"scheme":"light"}}}}
+{"step":"server","frame":{"type":"response","id":2,"error":{"code":"invalid_palette","message":"terminal_palette accepts at most 256 ANSI colours, got 257"}}}
+{"step":"client_event","event":{"type":"response","request_id":2,"error":{"code":"invalid_palette","message":"terminal_palette accepts at most 256 ANSI colours, got 257"}}}
+{"step":"action","action":{"type":"request","body":{"type":"terminal_restart","terminal_id":"01TERM00000000000000000001"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739a1"}}
+{"step":"client","frame":{"type":"request","id":3,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739a1","body":{"type":"terminal_restart","terminal_id":"01TERM00000000000000000001"}}}
+{"step":"server","frame":{"type":"response","id":3,"error":{"code":"terminal_running","message":"the Terminal is still running"}}}
+{"step":"client_event","event":{"type":"response","request_id":3,"error":{"code":"terminal_running","message":"the Terminal is still running"}}}
+{"step":"action","action":{"type":"request","body":{"type":"terminal_restart","terminal_id":"01TERM00000000000000000002"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739a2"}}
+{"step":"client","frame":{"type":"request","id":4,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739a2","body":{"type":"terminal_restart","terminal_id":"01TERM00000000000000000002"}}}
+{"step":"server","frame":{"type":"response","id":4,"error":{"code":"terminal_not_attachable","message":"this Terminal's holder speaks an incompatible protocol version"}}}
+{"step":"client_event","event":{"type":"response","request_id":4,"error":{"code":"terminal_not_attachable","message":"this Terminal's holder speaks an incompatible protocol version"}}}
+{"step":"action","action":{"type":"request","body":{"type":"terminal_restart","terminal_id":"01TERM00000000000000000003"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739a3"}}
+{"step":"client","frame":{"type":"request","id":5,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739a3","body":{"type":"terminal_restart","terminal_id":"01TERM00000000000000000003"}}}
+{"step":"server","frame":{"type":"response","id":5,"error":{"code":"terminal_spawn_failed","message":"launch directory no longer exists"}}}
+{"step":"client_event","event":{"type":"response","request_id":5,"error":{"code":"terminal_spawn_failed","message":"launch directory no longer exists"}}}
+{"step":"action","action":{"type":"request","body":{"type":"terminal_restart","terminal_id":"01TERM00000000000000000001"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739a4"}}
+{"step":"client","frame":{"type":"request","id":6,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739a4","body":{"type":"terminal_restart","terminal_id":"01TERM00000000000000000001"}}}
+{"step":"server","frame":{"type":"response","id":6,"result":{"type":"terminal_restarted"}}}
+{"step":"client_event","event":{"type":"response","request_id":6,"result":{"type":"terminal_restarted"}}}

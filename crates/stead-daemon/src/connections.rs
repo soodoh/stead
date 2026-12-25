@@ -21,7 +21,7 @@ use stead_protocol::handshake::{Build, Capabilities};
 use stead_protocol::request::Outcome;
 use stead_protocol::server::{
     DEFAULT_OUTBOUND_QUEUE_BYTES, DEFAULT_SNAPSHOT_CHUNK_BYTES, Listener, Output, ServerConfig,
-    ServerSession,
+    ServerSession, TerminalSnapshot, TerminalViewId,
 };
 use stead_protocol::thread_log::ThreadId;
 
@@ -31,6 +31,7 @@ use crate::projects::ProjectContext;
 use crate::random;
 use crate::session::{BegunRequests, RequestThreads, Requests, SteadyCore, StorageFailure};
 use crate::settings::files::SettingsFiles;
+use crate::terminals::Terminals;
 use crate::upgrade::Upgrader;
 
 /// About how many bytes the session hands the writer at a time.
@@ -38,6 +39,36 @@ const BATCH_LEN: usize = 64 * 1024;
 
 /// Tells the time. Steady reads the system's clock, and tests their own.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
+
+/// Steady's identifier for one live client connection, used to scope per-connection
+/// [`TerminalViewId`]s and outer terminal palettes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectionId(pub u64);
+
+/// Non-blocking handle used by [`Terminals`] to deliver live PTY output and size resyncs to one
+/// client connection's session thread.
+#[derive(Clone)]
+pub struct ViewSink {
+    connection_id: ConnectionId,
+    inputs: Sender<Input>,
+}
+
+impl ViewSink {
+    /// Which connection this sink delivers to.
+    pub fn connection_id(&self) -> ConnectionId {
+        self.connection_id
+    }
+
+    /// Delivers raw PTY output bytes for `view`. Never blocks.
+    pub fn send_output(&self, view: TerminalViewId, bytes: Vec<u8>) {
+        let _ = self.inputs.send(Input::TerminalOutput { view, bytes });
+    }
+
+    /// Delivers a post-resize or forced resync snapshot for `view`. Never blocks.
+    pub fn send_resync(&self, view: TerminalViewId, snapshot: TerminalSnapshot) {
+        let _ = self.inputs.send(Input::TerminalResync { view, snapshot });
+    }
+}
 
 /// What wakes a connection's session.
 enum Input {
@@ -49,6 +80,16 @@ enum Input {
     LogChanged(ThreadId),
     /// The Environment index changed.
     IndexChanged,
+    /// Raw output arrived from a Terminal's PTY holder for one attached View.
+    TerminalOutput {
+        view: TerminalViewId,
+        bytes: Vec<u8>,
+    },
+    /// A Terminal resized or forced a resync snapshot for one attached View.
+    TerminalResync {
+        view: TerminalViewId,
+        snapshot: TerminalSnapshot,
+    },
     /// The client closed its side of the connection, or all of it.
     Closed,
     /// The writer wrote what it was given last, or failed to.
@@ -140,6 +181,8 @@ pub struct Context {
     pub settings: Arc<SettingsFiles>,
     /// What the requests on Projects reach Steady through.
     pub projects: ProjectContext,
+    /// Steady's Terminals manager.
+    pub terminals: Arc<Terminals>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// The open connections, which hear of the database's commits.
@@ -186,6 +229,7 @@ impl Sessions {
         let requests = Arc::clone(&context.requests);
         let settings = Arc::clone(&context.settings);
         let projects = context.projects.clone();
+        let terminals = Arc::clone(&context.terminals);
         let begun = self.begun.clone();
         let profiles = context.profiles.clone();
         let build = context.build.clone();
@@ -198,6 +242,11 @@ impl Sessions {
         let registered = context
             .connections
             .register(inputs.clone(), Arc::clone(&stream));
+        let connection_id = ConnectionId(registered.id);
+        let view_sink = ViewSink {
+            connection_id,
+            inputs: inputs.clone(),
+        };
         let activity = Arc::new(Activity::new());
         let (resume, resumed) = mpsc::channel();
         let (batches, to_write) = mpsc::channel();
@@ -230,6 +279,9 @@ impl Sessions {
                     requests,
                     settings,
                     projects,
+                    terminals,
+                    connection_id,
+                    view_sink,
                     begun: BegunRequests::new(begun, move |id, outcome| {
                         // It fails only when the session has ended.
                         let _ = answers.send(Input::Answered(id, outcome));
@@ -381,9 +433,15 @@ fn run_session(
                 session.handle_frame(frame, clock());
             }
             // A client that closed its side is owed only what came before that.
-            Input::LogChanged(_) | Input::IndexChanged if reader == Reader::Done => {}
+            Input::LogChanged(_)
+            | Input::IndexChanged
+            | Input::TerminalOutput { .. }
+            | Input::TerminalResync { .. }
+                if reader == Reader::Done => {}
             Input::LogChanged(thread_id) => session.thread_log_changed(&thread_id),
             Input::IndexChanged => session.environment_index_changed(),
+            Input::TerminalOutput { view, bytes } => session.terminal_output(view, &bytes),
+            Input::TerminalResync { view, snapshot } => session.terminal_resync(view, &snapshot),
             Input::Broken(error) => {
                 tracing::warn!(%error, "a client broke the protocol");
                 reader = Reader::Done;

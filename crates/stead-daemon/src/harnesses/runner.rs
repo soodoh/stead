@@ -919,7 +919,7 @@ mod tests {
         use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 
         use crate::database::harness_sessions::{SessionProcess, SessionStart};
-        use crate::database::holders::{Holder, HolderKind};
+        use crate::database::holders::{Holder, HolderKind, HolderOwner};
         use crate::database::{Database, MIGRATIONS};
         use crate::profile::ProfileSource;
         use crate::settings::files::SettingsFiles;
@@ -987,7 +987,7 @@ mod tests {
                     &Holder {
                         id: holder_id.clone(),
                         kind: HolderKind::Pipe,
-                        thread_id: thread_id.clone(),
+                        owner: HolderOwner::Thread(thread_id.clone()),
                         paths,
                         pid: None,
                         protocol_version: None,

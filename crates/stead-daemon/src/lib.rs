@@ -11,6 +11,7 @@
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`settings`]: `steady.toml`, its schema, its hot reload and its edits, and the secret store;
 //! - [`threads`]: the requests on Threads;
+//! - [`terminals`]: Terminals, PTY holders, sizing, palette propagation and Restart;
 //! - [`projects`]: Projects, git repository resolution and remote URLs;
 //! - [`profile`]: the Harness profiles;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
@@ -47,5 +48,6 @@ pub mod settings;
 pub mod start;
 pub mod startup;
 pub mod t3_store;
+pub mod terminals;
 pub mod threads;
 pub mod upgrade;
