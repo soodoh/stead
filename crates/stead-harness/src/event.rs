@@ -142,8 +142,8 @@ pub enum TurnOutcome {
 
 /// Why a Turn started.
 ///
-/// Only the Claude adapter tells the causes apart so far. The others say [`Message`](Self::Message)
-/// for every Turn.
+/// Only the Claude adapter and session reader tell the causes apart so far. The others say
+/// [`Message`](Self::Message) for every Turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]

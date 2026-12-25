@@ -122,6 +122,7 @@ All of these are **[docs]**.
 - Resuming after Claude died during a tool call drops the call, and the next prompt follows the message before it. **[docs]** read in 2.1.100
 - Older versions wrote no `compact_boundary`. A compacted conversation starts with its `isCompactSummary` record, which has no parent. **[docs]** read in 1.0.60; 1.0.110 has the boundary
 - No record ends a Turn. **[tested]** 2.1.348
+- A Turn that Claude starts for finished Background work follows the notification's record: a `user` record with `origin.kind: "task-notification"`, or a `queued_command` attachment when it arrived during the Turn before. A scheduled wake-up's prompt is a `user` record with `isMeta: true`, `promptSource: "system"` and no `origin`. **[tested]** 2.1.353, against a fake API
 - `/goal` stores its "Goal set" output, then an `isMeta` record ("A session-scoped Stop hook is now active…") that sets Claude to work in the same Turn. **[tested]** 2.1.353
 - A message sent while Claude works is stored under a new uuid. The one it was sent with is in `attachment.source_uuid`. **[tested]** 2.1.348
 - Messages joined for the next Turn are stored as one record with the last one's uuid. `mergedSendUuids` lists the others. Their blocks follow each other. When a message but the last ends in text, that text gets a newline, and when it ends in an image, nothing marks its end. If all were plain strings, so is the joined text. **[tested]** 2.1.353

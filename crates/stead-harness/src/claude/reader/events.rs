@@ -10,7 +10,7 @@ use crate::claude::{tools, wire};
 use crate::command::ContentBlock;
 use crate::event::{
     Anchor, Event, EventKind, SubagentOutcome, SubagentScope, ToolCallId, ToolCallStatus,
-    TurnOutcome,
+    TurnCause, TurnOutcome,
 };
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
@@ -85,6 +85,7 @@ pub(super) fn map(
         start,
         events: Vec::new(),
         turn: None,
+        notified: false,
         reply: None,
         open_calls: Vec::new(),
         never_ran: never_ran(sources, agents),
@@ -190,6 +191,8 @@ struct Mapper {
     /// Each with the position of the record it is anchored to.
     events: Vec<(usize, SessionEvent)>,
     turn: Option<Turn>,
+    /// Whether Claude was told that work in the background ended, and hasn't answered.
+    notified: bool,
     reply: Option<Reply>,
     /// Tool calls without a result yet.
     open_calls: Vec<ToolCallId>,
@@ -313,10 +316,24 @@ impl Mapper {
         }
     }
 
-    fn start_turn(&mut self, at: &At, prompt_id: Option<String>) {
+    /// Starts a Turn unless one is running. Either way, Claude now answers what it was told.
+    fn start_turn(&mut self, at: &At, prompt_id: Option<String>, cause: TurnCause) {
+        self.notified = false;
         if self.turn.is_none() {
             self.turn = Some(Turn { prompt_id });
-            self.emit(at, EventKind::TurnStarted);
+            self.emit(at, EventKind::TurnStarted { cause });
+        }
+    }
+
+    /// Why a Turn starts that Claude begins with no message.
+    fn own_cause(&self) -> TurnCause {
+        if self.notified {
+            // The transcript doesn't describe the work as an entry would.
+            TurnCause::BackgroundWork {
+                finished: Vec::new(),
+            }
+        } else {
+            TurnCause::Harness
         }
     }
 
@@ -410,7 +427,7 @@ impl Mapper {
         if !same_prompt {
             self.cut_off(at, TurnOutcome::Interrupted);
         }
-        self.start_turn(at, prompt_id);
+        self.start_turn(at, prompt_id, TurnCause::Message);
         self.user_message(at, content);
     }
 
@@ -433,7 +450,7 @@ impl Mapper {
         }
         if self.has_turns() {
             self.settle(at);
-            self.start_turn(at, None);
+            self.start_turn(at, None, TurnCause::Message);
         }
         self.user_message(at, wire::echoed_content(prompt.clone()));
     }
@@ -474,7 +491,7 @@ impl Mapper {
             {
                 self.settle(at);
             }
-            self.start_turn(at, None);
+            self.start_turn(at, None, self.own_cause());
         }
         let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
         let mut answered = false;
@@ -727,6 +744,7 @@ impl Mapper {
 
     /// What Claude Code told Claude about work in the background.
     fn notes(&mut self, at: &At, content: &Value) {
+        self.notified = true;
         for note in notification::notes(content) {
             match note {
                 Note::Ended(notification) => self.notification(at, &notification),

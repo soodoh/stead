@@ -2,13 +2,14 @@
 
 use serde_json::{Value, json};
 use stead_harness::claude::ClaudeReader;
-use stead_harness::event::{Anchor, EventKind, NativeSessionId, PlanContent, ToolKind};
+use stead_harness::event::{Anchor, EventKind, NativeSessionId, PlanContent, ToolKind, TurnCause};
 use stead_harness::reader::{FlagReason, GrowthCheck, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
     Home, SESSION, after, agent_session, assistant, command_output, launched, meta, millis,
-    outline, over_sdk, prompt, queued, subagent_record, summary, text, tool_result, tool_use,
+    notifying, outline, over_sdk, prompt, queued, queued_notification, subagent_record, summary,
+    text, tool_result, tool_use,
 };
 use crate::session_checks::{check_growth, check_home};
 
@@ -384,6 +385,59 @@ fn a_background_subagent_ends_with_its_notification() {
             "turn_started @a3",
             "text It is done. @a3",
             "turn_finished completed @a3",
+        ]
+    );
+}
+
+#[test]
+fn a_turn_says_why_it_started() {
+    let note = "<task-notification>\n<task-id>abc</task-id>\n</task-notification>";
+    // A scheduled wake-up is stored as a record that Claude Code added itself.
+    let wake_up = |uuid, second| meta(uuid, second, "Check the build");
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Go"),
+            text("a1", 1, "msg_1", "Started."),
+            notifying(prompt("n1", 10, note)),
+            text("a2", 11, "msg_2", "It is done."),
+            wake_up("w1", 20),
+            text("a3", 21, "msg_3", "Checked."),
+            // Claude takes this one during the Turn of the message.
+            prompt("u2", 30, "Go on"),
+            tool_use("a4", 31, "toolu_1", "Read", json!({})),
+            tool_result("r1", 32, "toolu_1", "12"),
+            queued_notification("n2", 33, note),
+            text("a5", 34, "msg_5", "Both are done."),
+            wake_up("w2", 40),
+            text("a6", 41, "msg_6", "Checked again."),
+            // This one comes after the answer, so it starts a Turn of its own.
+            queued_notification("n3", 50, note),
+            text("a7", 51, "msg_7", "That is done too."),
+        ],
+    );
+
+    let events = home.read(None).into_iter();
+    let causes: Vec<TurnCause> = events
+        .filter_map(|event| match event.event.kind {
+            EventKind::TurnStarted { cause } => Some(cause),
+            _ => None,
+        })
+        .collect();
+
+    let finished = TurnCause::BackgroundWork {
+        finished: Vec::new(),
+    };
+    assert_eq!(
+        causes,
+        [
+            TurnCause::Message,
+            finished.clone(),
+            TurnCause::Harness,
+            TurnCause::Message,
+            TurnCause::Harness,
+            finished,
         ]
     );
 }
