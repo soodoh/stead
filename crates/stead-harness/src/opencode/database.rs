@@ -390,7 +390,7 @@ pub(super) struct Assistant {
     /// finish, after which opencode goes on. In a 1.x session, filled in once all of its messages
     /// are read. There any overflow explains it, as the compaction's summary step says how the run
     /// ended. The import leaves that step out, so on an imported step only an overflow whose
-    /// compaction wrote its summary does.
+    /// compaction wrote its summary, or whose summary step the reader gets back, does.
     pub(super) cut_off: bool,
     /// What 1.x's row says of the step's end. `None` on a step that 2.x ran itself, and on one
     /// whose row is gone, as for a 2.x fork's copy.
@@ -422,11 +422,11 @@ struct OnlyInV1 {
 
 /// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
 /// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step,
-/// unwritten automatic summaries after an answer with no call turned down that no later prompt,
-/// waking report, or asked compaction ended, and dropped summaries of a later run before its first
-/// step — asked summaries and unwritten automatic summaries) restored at their original
-/// `(created, id)` position, and the 1.x message index used to read kept and restored
-/// asked-compaction summaries.
+/// unwritten automatic summaries that stopped a step's run after a prompt or report came, unwritten
+/// automatic summaries after an answer with no call turned down that no later prompt, waking
+/// report, or asked compaction ended, and dropped summaries of a later run before its first step —
+/// asked summaries and unwritten automatic summaries) restored at their original `(created, id)`
+/// position, and the 1.x message index used to read kept and restored asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -486,10 +486,10 @@ enum AskedSummaryOutcome {
 /// What became of an automatic compaction that 1.x ran after a step, whose summary step 2.x's
 /// import dropped.
 enum Compaction {
-    /// It wrote its summary after the step overflowed the context, which explains why the step
-    /// records neither a `finish` nor an error. One written after another step says nothing of
-    /// that step.
-    SummarizedOverflow,
+    /// It followed a step that overflowed the context, which explains why the step records neither
+    /// a `finish` nor an error. It wrote its summary, or its summary step is read from 1.x's rows
+    /// as a step of its own. One written after another step says nothing of that step.
+    OverflowExplained,
     /// Its summary step ended without writing one, at `at`. `overflow` says whether the step
     /// overflowed the context, rather than recorded a `finish`.
     Stopped {
@@ -530,7 +530,7 @@ impl Assistant {
             self.finish = None;
             self.error = error.clone();
         }
-        let went_on = matches!(row.compaction, Some(Compaction::SummarizedOverflow));
+        let went_on = matches!(row.compaction, Some(Compaction::OverflowExplained));
         self.cut_off = !went_on && self.ended_without_a_reason();
         let ended_badly = self.error.is_some() || self.cut_off;
         self.imported_stop = stop_dated_by_1x(self.turned_down_at, ended_badly);
@@ -1155,10 +1155,12 @@ impl<'a> Database<'a> {
             id: &'a str,
             kind: StepKind,
             summarized_overflow: bool,
+            /// Whether a prompt or report came after the step.
+            has_waiting: bool,
+            ended_by_summary: bool,
         }
         impl AutoStepTarget<'_> {
-            /// Whether `Assistant::stop_as_1x_did` applies `Compaction::Stopped { overflow, .. }`
-            /// to this step.
+            /// Whether an automatic compaction that ended without a summary stopped this step's run.
             fn matches_stopped(&self, overflow: bool) -> bool {
                 if overflow {
                     self.kind == StepKind::CutOff && !self.summarized_overflow
@@ -1188,6 +1190,8 @@ impl<'a> Database<'a> {
                 /// waiting during the step, ended an answer step's run.
                 answer_run_ended: bool,
                 summarized_overflow: bool,
+                /// Whether it is a compaction's summary step, or ended as one did.
+                ended_by_summary: bool,
             },
         }
         struct V1RunTracker<'a> {
@@ -1225,20 +1229,38 @@ impl<'a> Database<'a> {
                     waiting_after_end: false,
                     answer_run_ended: false,
                     summarized_overflow: false,
+                    ended_by_summary: false,
                 };
             }
+            /// Records a summary step that wrote no summary and reads as its own step.
+            fn record_summary_step(
+                &mut self,
+                message: &'a V1MessageRow,
+                step_index: usize,
+                updated: i64,
+            ) {
+                self.record_step(
+                    message.id.as_str(),
+                    step_index,
+                    message.step_kind(false, false),
+                    message.ended,
+                    updated,
+                );
+                if let RunState::AfterStep {
+                    ended_by_summary, ..
+                } = &mut self.state
+                {
+                    *ended_by_summary = true;
+                }
+            }
             /// Updates the active `AfterStep` in place when `Compaction::Stopped` mutates its
-            /// target step via `Assistant::stop_as_1x_did`.
+            /// target step via `Assistant::stop_as_1x_did`. No message waits after that step yet.
             fn stop_step(&mut self, at: i64, has_error: bool) {
                 if let RunState::AfterStep {
                     kind,
                     ended,
                     seen_at,
-                    last_waiting_at,
-                    waiting_before_end,
-                    waiting_after_end,
-                    answer_run_ended,
-                    summarized_overflow,
+                    ended_by_summary,
                     ..
                 } = &mut self.state
                 {
@@ -1249,21 +1271,7 @@ impl<'a> Database<'a> {
                     };
                     *ended = Some(at);
                     *seen_at = Some(at);
-                    *answer_run_ended = false;
-                    *summarized_overflow = false;
-                    match *last_waiting_at {
-                        Some(sent) if sent >= at => {
-                            *waiting_after_end = true;
-                        }
-                        Some(_) => {
-                            *waiting_before_end = true;
-                            *waiting_after_end = false;
-                        }
-                        None => {
-                            *waiting_before_end = false;
-                            *waiting_after_end = false;
-                        }
-                    }
+                    *ended_by_summary = true;
                 }
             }
             fn step_index(&self) -> Option<usize> {
@@ -1466,12 +1474,16 @@ impl<'a> Database<'a> {
                     RunState::AfterStep {
                         id,
                         kind,
+                        last_waiting_at,
                         summarized_overflow,
+                        ended_by_summary,
                         ..
                     } => Some(AutoStepTarget {
                         id,
                         kind,
                         summarized_overflow,
+                        has_waiting: last_waiting_at.is_some(),
+                        ended_by_summary,
                     }),
                 }
             }
@@ -1622,13 +1634,19 @@ impl<'a> Database<'a> {
         }
 
         // In the order opencode runs them, so that the step a request follows comes before it.
+        // A message was last updated when its row or any of its parts was, as in `messages`.
         let messages = self.rows(
-            "SELECT id, time_created, time_updated, data ->> '$.time.completed', \
+            "SELECT id, time_created, MAX(time_updated, COALESCE(parts_updated, 0)), \
+             data ->> '$.time.completed', \
              data ->> '$.role' IS 'assistant', data ->> '$.role' IS 'user', \
              json_type(data, '$.summary') IS 'true', \
              CASE WHEN json_type(data, '$.summary') IS 'true' THEN data ->> '$.parentID' END, \
              data ->> '$.finish', data -> '$.error' \
-             FROM message WHERE session_id = ?1 AND json_valid(data) ORDER BY time_created, id",
+             FROM message LEFT JOIN ( \
+                 SELECT message_id, MAX(time_updated) AS parts_updated \
+                 FROM part WHERE session_id = ?1 GROUP BY message_id \
+             ) ON message_id = id \
+             WHERE session_id = ?1 AND json_valid(data) ORDER BY time_created, id",
             params![session.id],
             |row| {
                 // What isn't a time leaves 2.x's date to stand.
@@ -1694,7 +1712,8 @@ impl<'a> Database<'a> {
         // whose `parentID` is a compaction request; restore it as a synthetic `MessageRow` at its
         // original `(created, id)` position when such a dropped asked-compaction summary ends the
         // run, when an automatic compaction's summary after a `tool-calls` step has no
-        // `time.completed`, when an automatic compaction's summary after an answer (with no call
+        // `time.completed`, when an automatic compaction stopped the run of a step that a prompt or
+        // report came after, when an automatic compaction's summary after an answer (with no call
         // turned down and no later prompt, waking report, or asked compaction ending its run) wrote
         // no summary, or when a later run runs an asked compaction or an unwritten automatic
         // compaction before its first step. Every other summary stays in `session_message`, records
@@ -1761,7 +1780,6 @@ impl<'a> Database<'a> {
                     .get(&message.id)
                     .copied()
                     .unwrap_or(message.updated);
-                let summary_step_kind = message.step_kind(false, false);
                 if let Some((parent, asked)) = message.summary_parent.as_deref().zip(asked) {
                     let dropped_parent = (!is_kept && message.ended.is_some()).then_some(parent);
                     let parent_is_waiting = tracker.step_index().is_some_and(|step_index| {
@@ -1815,25 +1833,13 @@ impl<'a> Database<'a> {
                             if is_kept {
                                 asked_summaries
                                     .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
-                                tracker.record_step(
-                                    message.id.as_str(),
-                                    index,
-                                    summary_step_kind,
-                                    message.ended,
-                                    summary_updated,
-                                );
+                                tracker.record_summary_step(message, index, summary_updated);
                             } else if policy.may_end_run {
                                 if message.ended.is_some() || policy.restore_unended {
                                     asked_summaries
                                         .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
                                     dropped_summaries.push(message.as_dropped_row());
-                                    tracker.record_step(
-                                        message.id.as_str(),
-                                        index,
-                                        summary_step_kind,
-                                        message.ended,
-                                        summary_updated,
-                                    );
+                                    tracker.record_summary_step(message, index, summary_updated);
                                 } else {
                                     tracker.end_run(dropped_parent);
                                 }
@@ -1868,13 +1874,7 @@ impl<'a> Database<'a> {
                                 if !is_kept {
                                     dropped_summaries.push(message.as_dropped_row());
                                 }
-                                tracker.record_step(
-                                    message.id.as_str(),
-                                    index,
-                                    summary_step_kind,
-                                    message.ended,
-                                    summary_updated,
-                                );
+                                tracker.record_summary_step(message, index, summary_updated);
                             } else if stops_at.is_some_and(|at| {
                                 !went_on_to_answer(&v1_messages, index, parent, at)
                             }) {
@@ -1928,25 +1928,13 @@ impl<'a> Database<'a> {
                             if !is_kept {
                                 dropped_summaries.push(message.as_dropped_row());
                             }
-                            tracker.record_step(
-                                message.id.as_str(),
-                                index,
-                                summary_step_kind,
-                                message.ended,
-                                summary_updated,
-                            );
+                            tracker.record_summary_step(message, index, summary_updated);
                         }
                         continue;
                     }
                     let Some(target) = tracker.auto_step_target() else {
                         if !wrote_summary && is_kept {
-                            tracker.record_step(
-                                message.id.as_str(),
-                                index,
-                                summary_step_kind,
-                                message.ended,
-                                summary_updated,
-                            );
+                            tracker.record_summary_step(message, index, summary_updated);
                         }
                         continue;
                     };
@@ -1956,7 +1944,7 @@ impl<'a> Database<'a> {
                             && let std::collections::btree_map::Entry::Vacant(slot) =
                                 after_step.entry(target.id.to_owned())
                         {
-                            slot.insert(Compaction::SummarizedOverflow);
+                            slot.insert(Compaction::OverflowExplained);
                             tracker.mark_summarized_overflow();
                         }
                         tracker.advance_seen(message.ended);
@@ -1964,53 +1952,45 @@ impl<'a> Database<'a> {
                         if !is_kept {
                             dropped_summaries.push(message.as_dropped_row());
                         }
-                        tracker.record_step(
-                            message.id.as_str(),
-                            index,
-                            summary_step_kind,
-                            message.ended,
-                            summary_updated,
-                        );
+                        tracker.record_summary_step(message, index, summary_updated);
                     } else if is_kept {
-                        tracker.record_step(
-                            message.id.as_str(),
-                            index,
-                            summary_step_kind,
-                            message.ended,
-                            summary_updated,
-                        );
-                    } else if let Some(at) = message.ended {
-                        if target.matches_stopped(overflow)
-                            && let std::collections::btree_map::Entry::Vacant(slot) =
-                                after_step.entry(target.id.to_owned())
-                        {
-                            slot.insert(Compaction::Stopped {
-                                overflow,
-                                at,
-                                error: message.error.clone(),
-                            });
-                            tracker.stop_step(at, message.error.is_some());
+                        tracker.record_summary_step(message, index, summary_updated);
+                    } else if let Some(at) = message.ended
+                        && target.matches_stopped(overflow)
+                    {
+                        match after_step.entry(target.id.to_owned()) {
+                            std::collections::btree_map::Entry::Vacant(slot)
+                                if !target.has_waiting =>
+                            {
+                                slot.insert(Compaction::Stopped {
+                                    overflow,
+                                    at,
+                                    error: message.error.clone(),
+                                });
+                                tracker.stop_step(at, message.error.is_some());
+                            }
+                            // The step comes before what waits, but the summary step ended the run
+                            // after it.
+                            slot => {
+                                if overflow {
+                                    slot.or_insert(Compaction::OverflowExplained);
+                                }
+                                dropped_summaries.push(message.as_dropped_row());
+                                tracker.record_summary_step(message, index, summary_updated);
+                            }
                         }
-                    } else if !overflow && target.kind == StepKind::ToolCalls {
+                    } else if target.ended_by_summary
+                        || message.ended.is_none()
+                            && !overflow
+                            && target.kind == StepKind::ToolCalls
+                    {
                         dropped_summaries.push(message.as_dropped_row());
-                        tracker.record_step(
-                            message.id.as_str(),
-                            index,
-                            summary_step_kind,
-                            message.ended,
-                            summary_updated,
-                        );
+                        tracker.record_summary_step(message, index, summary_updated);
                     }
                 } else if wrote_summary {
                     tracker.advance_seen(message.ended);
                 } else if is_kept {
-                    tracker.record_step(
-                        message.id.as_str(),
-                        index,
-                        summary_step_kind,
-                        message.ended,
-                        summary_updated,
-                    );
+                    tracker.record_summary_step(message, index, summary_updated);
                 }
             } else if message.is_user {
                 // Match `v1_body` precedence: text/file prompt > task report > subtask command.
