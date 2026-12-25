@@ -21,9 +21,11 @@
 //! still tells of it under its call, but nothing says that the two are the same.
 //!
 //! A Subagent that Claude sets to work again, with a message after it ended, starts again under the
-//! same scope. When the message had waited for it to end, only its second notification shows that,
-//! so its start is told there, without the message. A call that failed before its Subagent ran,
-//! such as one the user refused, starts none.
+//! same scope. When Claude resumes it before the first run's notification is stored, that run ends
+//! at the resume's result with the outcome and result from the later notification that names its
+//! call, or as completed without a result if none is stored. When the message had waited for it to
+//! end, only its second notification shows that, so its start is told there, without the message.
+//! A call that failed before its Subagent ran, such as one the user refused, starts none.
 //!
 //! Discovery fails as a whole when a directory under `projects/` can't be listed.
 //!

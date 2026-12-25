@@ -84,6 +84,11 @@ jobs:
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-fake-harness/src/mcp.rs
+            crates/stead-fake-harness/tests/acp_wire.rs
+            crates/stead-fake-harness/tests/claude_wire.rs
+            crates/stead-fake-harness/tests/pi_wire.rs
+            crates/stead-fake-harness/tests/support/mod.rs
             crates/stead-harness/src/claude/reader/store.rs
             crates/stead-harness/tests/claude_reader/discover.rs
             crates/stead-harness/src/codex/store.rs
