@@ -6,9 +6,9 @@ use std::path::Path;
 use stead_harness::catalogue::Protocol;
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
 use stead_harness::{
-    AcpAdapter, Adapter, AdapterOutput, Capabilities, ClaudeAdapter, ClockTick, Command, CommandId,
-    LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream, PiAdapter, StateBlob,
-    StateError, TestedVersionRange,
+    AcpAdapter, Adapter, AdapterOutput, Anchor, Capabilities, ClaudeAdapter, ClockTick, Command,
+    CommandId, LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream, PiAdapter,
+    StateBlob, StateError, TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -109,6 +109,23 @@ impl HarnessAdapter {
                 Self::Acp(Box::new(adapter.with_access_level(access_level)))
             }
             other => other,
+        }
+    }
+
+    /// Arms a pending Claude Rewind cut so the resumed launch passes `--resume-session-at`.
+    #[must_use]
+    pub fn with_pending_rewind(self, anchor: Anchor) -> Self {
+        match self {
+            Self::Claude(adapter) => Self::Claude(Box::new(adapter.with_pending_rewind(anchor))),
+            other => other,
+        }
+    }
+
+    /// The pending Claude Rewind cut held by this adapter, if any.
+    pub fn pending_rewind(&self) -> Option<&Anchor> {
+        match self {
+            Self::Claude(adapter) => adapter.pending_rewind(),
+            _ => None,
         }
     }
 
