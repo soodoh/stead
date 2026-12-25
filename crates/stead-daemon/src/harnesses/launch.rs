@@ -71,7 +71,20 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         // What the adapter opens with is in the outbox before the holder exists, so whichever
         // Steady connects to the holder sends it.
         let mut opening = Vec::new();
+        let mut expected_plan_mode = None;
+        let mut expected_access_level = None;
+        let mut expected_model = None;
+        let mut expected_effort = None;
         for body in bodies {
+            match &body {
+                CommandBody::SetPlanMode { enabled } => expected_plan_mode = Some(*enabled),
+                CommandBody::SetAccessLevel { level } => {
+                    expected_access_level = Some(adapter::wire_access_level(*level));
+                }
+                CommandBody::SetModel { model } => expected_model = Some(model.clone()),
+                CommandBody::SetEffort { effort } => expected_effort = Some(effort.clone()),
+                _ => {}
+            }
             let id = CommandId::new(random::ulid(now)?.to_string());
             opening.push(Command::new(id, body));
         }
@@ -86,6 +99,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             state: HolderState::Spawning,
             cursor: 0,
         };
+        let current_profiles = context.profiles.current();
         let claimed = database.write({
             let thread_id = thread_id.clone();
             let session_process = SessionProcess {
@@ -117,10 +131,38 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                     &continuation_key,
                     &session_process,
                 )?;
+                if expected_plan_mode.is_some()
+                    || expected_access_level.is_some()
+                    || expected_model.is_some()
+                    || expected_effort.is_some()
+                {
+                    harness_sessions::update_mapping(tx, &thread_id, |mapping| {
+                        if let Some(enabled) = expected_plan_mode {
+                            mapping.expect_plan_mode(enabled);
+                        }
+                        if let Some(level) = expected_access_level {
+                            mapping.expect_access_level(level);
+                        }
+                        if let Some(model) = expected_model {
+                            mapping.expect_model(model);
+                        }
+                        if let Some(effort) = expected_effort {
+                            mapping.expect_effort(effort);
+                        }
+                    })?;
+                }
                 for input in &opening.inputs {
                     outbox::record_input(tx, &thread_id, input)?;
                 }
-                ingest::record_events(tx, &thread_id, &opening.events, opening.saves_session, now)?;
+                ingest::record_events(
+                    tx,
+                    &thread_id,
+                    &opening.events,
+                    opening.saves_session,
+                    &current_profiles,
+                    now,
+                )?;
+                crate::threads::index::publish(tx, &thread_id, &current_profiles, now)?;
                 Ok(Claim::Claimed)
             }
         })?;
@@ -156,12 +198,20 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         Ok(spawned) => {
             tracing::info!(%thread_id, %holder_id, pid = spawned.pid, "started a Harness");
             let thread_id = thread_id.clone();
+            let current_profiles = context.profiles.current();
             database.write(move |tx| {
                 holders::started(tx, &holder_id, spawned.pid)?;
                 if let Some(notice) =
                     untested_notices::take(tx, &profile_slug, harness, &tested_versions)?
                 {
-                    ingest::record_events(tx, &thread_id, &[notice], false, now)?;
+                    ingest::record_events(
+                        tx,
+                        &thread_id,
+                        &[notice],
+                        false,
+                        &current_profiles,
+                        now,
+                    )?;
                 }
                 Ok(())
             })?;

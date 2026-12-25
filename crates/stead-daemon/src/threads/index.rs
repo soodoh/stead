@@ -1,0 +1,247 @@
+//! Publishing `thread` records into the Environment index.
+//!
+//! Each Thread has one record under [`THREAD_RECORD_KIND`] keyed by its [`ThreadId`]. Its shape
+//! matches `stead`'s `ThreadRecord` and also carries the Thread's live capabilities, Background
+//! work report (beside its state, never replacing `idle`), options, slash commands and usage
+//! limit reset time.
+
+use serde::Serialize;
+use stead_protocol::environment_index::{IndexRecord, MAX_RECORD_LEN};
+use stead_protocol::project::ProjectId;
+use stead_protocol::thread::{
+    AccessLevel, BackgroundWorkReport, HarnessCommand, THREAD_RECORD_KIND, ThreadParent,
+    ThreadState,
+};
+use stead_protocol::thread_log::ThreadId;
+use stead_protocol::{Timestamp, Ulid};
+
+use crate::database::{WriteTx, environment_index, harness_sessions, thread_log, threads};
+use crate::profile::Profiles;
+
+/// One `thread` record published to the Environment index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ThreadIndexRecord {
+    /// The directory its Harness runs in.
+    pub cwd: String,
+    /// Its title, if one was set by the user or reported by the Harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The slug of its Harness profile.
+    pub profile: String,
+    /// The name of its Harness, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// What the Thread is doing.
+    pub state: ThreadState,
+    /// The Thread's live Background work, beside its state.
+    pub background_work: BackgroundWorkReport,
+    /// The Project this Thread belongs to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    /// The Thread it was forked from or delegated by, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<ThreadId>,
+    /// Whether the Thread is pinned.
+    pub pinned: bool,
+    /// Whether the Thread is archived.
+    pub archived: bool,
+    /// Whether no message or Turn has happened in it yet.
+    pub empty: bool,
+    /// Unsent draft text, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    /// Tags on this Thread.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Live capabilities of the running Harness session (empty when no process runs), using the
+    /// serde names of `stead_harness::Capability`.
+    pub capabilities: Vec<String>,
+    /// The model the Thread is configured with, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The effort level the Thread is configured with, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The access level the Thread is configured with.
+    pub access_level: AccessLevel,
+    /// Whether plan mode is enabled.
+    pub plan_mode: bool,
+    /// Slash commands and skills advertised by the running Harness.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<HarnessCommand>,
+    /// When a usage limit resets, while `state == WaitingForReset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<Timestamp>,
+    /// When the owner last acted in the Thread, or a Turn that they started ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+}
+
+/// Publishes the current Environment index record for `thread_id`, if the Thread exists.
+/// Identical records are deduplicated by [`environment_index::upsert`].
+pub fn publish(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some(meta) = threads::metadata(tx, thread_id)? else {
+        return Ok(());
+    };
+    let session = harness_sessions::current_optional(tx, thread_id)?;
+    let empty = !thread_log::has_conversation(tx, thread_id)?;
+    let thread = meta.thread;
+    let harness = profiles
+        .find(&thread.profile)
+        .ok()
+        .map(|profile| profile.harness.id.to_owned())
+        .or_else(|| {
+            session
+                .as_ref()
+                .and_then(|s| s.continuation_key.as_ref())
+                .map(|key| key.harness.clone())
+        });
+    let capabilities = session
+        .as_ref()
+        .filter(|s| s.process.is_some())
+        .and_then(|s| s.capabilities.as_ref())
+        .and_then(|caps| serde_json::to_value(caps).ok())
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+        .unwrap_or_default();
+    let background_work = session
+        .as_ref()
+        .map(|s| s.background_work.clone())
+        .unwrap_or_default();
+    let commands = session
+        .as_ref()
+        .filter(|s| s.process.is_some())
+        .map(|s| s.commands.clone())
+        .unwrap_or_default();
+    let parent_id = thread.parent.as_deref().and_then(|parent| match parent {
+        ThreadParent::Fork { thread_id, .. } | ThreadParent::Delegated { thread_id } => {
+            Some(thread_id.clone())
+        }
+        ThreadParent::Step { .. } => None,
+    });
+    let updated_at = meta
+        .owner_activity_at
+        .or_else(|| created_at_from_id(thread.id.as_str()));
+    let resets_at = (thread.state == ThreadState::WaitingForReset)
+        .then_some(meta.resets_at)
+        .flatten();
+
+    let mut payload = ThreadIndexRecord {
+        cwd: thread.cwd,
+        title: thread.title,
+        profile: thread.profile,
+        harness,
+        state: thread.state,
+        background_work,
+        project_id: thread.project_id,
+        parent_id,
+        pinned: false,
+        archived: false,
+        empty,
+        draft: None,
+        tags: Vec::new(),
+        capabilities,
+        model: thread.model,
+        effort: thread.effort,
+        access_level: thread.access_level,
+        plan_mode: thread.plan_mode,
+        commands,
+        resets_at,
+        updated_at,
+    };
+
+    let record = bounded_record(thread_id, &mut payload);
+    if environment_index::upsert(tx, &record, now)?.is_err() {
+        tracing::error!(
+            %thread_id,
+            "the Thread record is still too large for the Environment index after trimming"
+        );
+    }
+    Ok(())
+}
+
+/// Publishes every Thread's Environment index record (used on startup to backfill existing
+/// databases migrated from before `thread` index records existed).
+pub fn publish_all(
+    tx: &mut WriteTx<'_>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    for thread_id in threads::all_ids(tx)? {
+        publish(tx, &thread_id, profiles, now)?;
+    }
+    Ok(())
+}
+
+/// Builds an [`IndexRecord`] that fits within [`MAX_RECORD_LEN`], shedding optional command
+/// details and long background-work descriptions before failing.
+fn bounded_record(thread_id: &ThreadId, payload: &mut ThreadIndexRecord) -> IndexRecord {
+    let make = |payload: &ThreadIndexRecord| IndexRecord {
+        kind: THREAD_RECORD_KIND.to_owned(),
+        key: thread_id.as_str().to_owned(),
+        value: serde_json::to_value(payload).expect("a ThreadIndexRecord serializes to JSON"),
+    };
+    let fits = |record: &IndexRecord| {
+        serde_json::to_string(record).is_ok_and(|encoded| encoded.len() <= MAX_RECORD_LEN)
+    };
+
+    let record = make(payload);
+    if fits(&record) {
+        return record;
+    }
+    // 1. Strip command descriptions and argument hints first.
+    for cmd in &mut payload.commands {
+        cmd.description = None;
+        cmd.argument_hint = None;
+    }
+    let record = make(payload);
+    if fits(&record) {
+        return record;
+    }
+    // 2. Drop commands if the list itself is huge.
+    payload.commands.clear();
+    let record = make(payload);
+    if fits(&record) {
+        return record;
+    }
+    // 3. Trim background-work descriptions, then entries, if still over the limit.
+    if let BackgroundWorkReport::Reported { entries } = &mut payload.background_work {
+        for entry in entries.iter_mut() {
+            if entry.description.len() > 256 {
+                let end = entry.description.floor_char_boundary(256);
+                entry.description.truncate(end);
+            }
+        }
+    }
+    let record = make(payload);
+    if fits(&record) {
+        return record;
+    }
+    loop {
+        let can_shrink = match &mut payload.background_work {
+            BackgroundWorkReport::Reported { entries } if entries.len() > 1 => {
+                entries.truncate(entries.len() / 2);
+                true
+            }
+            _ => false,
+        };
+        if !can_shrink {
+            break;
+        }
+        let record = make(payload);
+        if fits(&record) {
+            return record;
+        }
+    }
+    make(payload)
+}
+
+fn created_at_from_id(id: &str) -> Option<Timestamp> {
+    let ulid: Ulid = id.parse().ok()?;
+    let millis = i64::try_from(ulid.to_u128() >> 80).ok()?;
+    Timestamp::from_unix_millis(millis)
+}

@@ -1,29 +1,47 @@
-//! The Harness event mapper: M1 [`Event`]s in, Thread log entries out.
+//! The Harness event mapper: M1 and M2 [`Event`]s in, Thread log entries and non-log state
+//! updates out.
 //!
 //! It is pure apart from logging what it doesn't recognize. Everything it remembers between
 //! events is in [`MappingState`], which serializes, so the ingest transaction can commit it
 //! with the entries it produced, the adapter's state and the spool cursor. The entries have
 //! no seq or timestamp: the ingest transaction assigns both.
 //!
-//! The requests that send and interrupt change the state too, through
-//! [`MappingState::user_message_accepted`] and [`MappingState::user_interrupted`]. A copy held
-//! across transactions would overwrite what they saved.
+//! The requests that send, interrupt, answer/dismiss requests, and change plan mode update the
+//! state too, through [`MappingState::user_message_accepted`],
+//! [`MappingState::user_interrupted`], [`MappingState::resolve_request`], and
+//! [`MappingState::expect_plan_mode`]. A copy held across transactions would overwrite what
+//! they saved.
 //!
-//! [`process_ended`] settles what the Harness leaves open when its process ends.
+//! [`process_ended`] settles what the Harness leaves open when its process ends, including
+//! cancelling open requests and clearing live Background work.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use stead_harness::{
-    Anchor, Attachment, Capabilities, Command, CommandId, ContentBlock, Event, EventKind,
-    MessageId, NativeSessionId, NoticeLevel, ReasoningId, SessionEvent, SubagentScope, SwitchCause,
-    ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
+use stead_harness::request::{
+    ApprovalOption, ApprovalOptionKind, Question, QuestionDefault, RequestId,
 };
-use stead_protocol::thread_log::limit::{TextBudget, cut_new_item};
+use stead_harness::{
+    AccessLevel as HarnessAccessLevel, Anchor, Attachment, BackgroundWork as HarnessBackgroundWork,
+    BackgroundWorkKind as HarnessBackgroundWorkKind,
+    BackgroundWorkReport as HarnessBackgroundWorkReport, Capabilities, Command, CommandId,
+    ContentBlock, Event, EventKind, HarnessCommand as HarnessCmd,
+    HarnessCommandKind as HarnessCmdKind, MessageId, NativeSessionId, NoticeLevel, PlanContent,
+    ReasoningId, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
+    TodoItem as HarnessTodoItem, TodoStatus as HarnessTodoStatus, ToolCallId, ToolCallStatus,
+    ToolKind, TurnCause as HarnessTurnCause, TurnOutcome,
+};
+use stead_protocol::thread::{
+    self as wire_thread, AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind,
+    BackgroundWorkReport, HarnessCommand, HarnessCommandKind, ThreadState,
+};
+use stead_protocol::thread_log::limit::{TextBudget, cut_new_item, cut_patch};
 use stead_protocol::thread_log::{
-    self as log, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus,
-    Origin, Patch, SubagentId, TurnId,
+    self as log, ApprovalAnswer, ApprovalDecision, ApprovalOptionId, ChoiceId, EntryBody,
+    HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
+    ItemStatus, Origin, Patch, PromptDefault, PromptId, QuestionAnswer, QuestionChoice,
+    QuestionPrompt, Resolution, SubagentId, Todo, TodoStatus, TurnCause, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -36,8 +54,14 @@ pub struct MappingState {
     session_index: u32,
     /// The running Turn.
     turn_id: Option<TurnId>,
+    /// Why the running Turn started, if one is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_cause: Option<TurnCause>,
     /// The Subagent id given to each of the Harness's scope ids.
     scopes: BTreeMap<SubagentScope, SubagentId>,
+    /// Known Subagents by Harness scope, for status, result fallback, and re-start tracking.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    subagents: BTreeMap<SubagentScope, TrackedSubagent>,
     /// The assistant messages still streaming.
     messages: BTreeMap<MessageId, OpenText>,
     /// The reasoning blocks still streaming.
@@ -54,8 +78,144 @@ pub struct MappingState {
     interrupt_requested: bool,
     /// The tool calls still running.
     tool_calls: BTreeMap<ToolCallId, OpenToolCall>,
+    /// Approvals and questions still waiting for an answer, keyed by Harness request id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    open_requests: BTreeMap<RequestId, OpenRequest>,
+    /// Live `plan` item ids for the current Turn, one per scope.
+    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
+    live_plans: LivePerScope,
+    /// Live `todo_list` item ids for the current Turn, one per scope.
+    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
+    live_todos: LivePerScope,
+    /// Live `context_usage` item ids for the current Turn, one per scope.
+    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
+    live_context_usage: LivePerScope,
+    /// Whether the Thread is waiting for a usage-limit reset.
+    #[serde(skip_serializing_if = "is_false")]
+    usage_limited: bool,
+    /// Whether the last Turn ended as `Interrupted`.
+    #[serde(skip_serializing_if = "is_false")]
+    last_turn_interrupted: bool,
+    /// What is known about the running process's Background work.
+    #[serde(skip_serializing_if = "is_not_reported")]
+    background_work: BackgroundWorkReport,
+    /// A plan-mode change Steady queued for this process that `mode_changed` hasn't confirmed yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_plan_mode: Option<bool>,
+    /// An access-level change Steady queued for this process that `mode_changed` hasn't confirmed yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_access_level: Option<AccessLevel>,
+    /// A model change Steady queued for this process that `model_changed` hasn't confirmed yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_model: Option<String>,
+    /// An effort change Steady queued for this process that `model_changed` hasn't confirmed yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_effort: Option<String>,
+    /// The access level and plan mode this process last reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reported_mode: Option<(Option<AccessLevel>, bool)>,
+    /// The model and effort this process last reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reported_model: Option<(String, Option<String>)>,
     /// How many events the adapter didn't recognize.
     unrecognized: u64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_not_reported(report: &BackgroundWorkReport) -> bool {
+    *report == BackgroundWorkReport::NotReported
+}
+
+fn default_tool_kind() -> log::ToolKind {
+    log::ToolKind::Other
+}
+
+/// One live item id per scope (root Thread or nested Subagent), JSON-safe because the root
+/// slot is stored separately from the string-keyed map.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct LivePerScope {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<ItemId>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    scoped: BTreeMap<SubagentScope, ItemId>,
+}
+
+impl LivePerScope {
+    fn is_empty(&self) -> bool {
+        self.root.is_none() && self.scoped.is_empty()
+    }
+
+    fn get(&self, scope: Option<&SubagentScope>) -> Option<&ItemId> {
+        match scope {
+            None => self.root.as_ref(),
+            Some(scope) => self.scoped.get(scope),
+        }
+    }
+
+    fn set(&mut self, scope: Option<&SubagentScope>, item_id: ItemId) {
+        match scope {
+            None => self.root = Some(item_id),
+            Some(scope) => {
+                self.scoped.insert(scope.clone(), item_id);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.root = None;
+        self.scoped.clear();
+    }
+}
+
+/// A Subagent tracked across its start, scoped events, finish, and possible re-start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TrackedSubagent {
+    item_id: ItemId,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    harness_ids: Vec<HarnessSubagentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<SubagentId>,
+    /// The Turn its item was created in, which it keeps when the item is created again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_id: Option<TurnId>,
+    /// The anchor its item was created with, which it keeps too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<HarnessAnchor>,
+    status: ItemStatus,
+    #[serde(default)]
+    has_assistant_message: bool,
+}
+
+impl TrackedSubagent {
+    fn is_running(&self) -> bool {
+        self.status == ItemStatus::InProgress
+    }
+}
+
+/// An open approval request or question in the mapper's state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OpenRequest {
+    item_id: ItemId,
+    kind: OpenRequestKind,
+    blocking: bool,
+}
+
+/// Whether an open request is an approval or a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenRequestKind {
+    /// An approval request.
+    Approval,
+    /// A question.
+    Question,
 }
 
 /// An assistant message or reasoning block that hasn't finished.
@@ -75,6 +235,12 @@ struct OpenText {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct OpenToolCall {
     item_id: ItemId,
+    /// The tool's name, remembered so an `approval_requested` citing `call_id` carries it.
+    #[serde(default)]
+    tool_name: String,
+    /// The tool's kind, remembered alongside `tool_name`.
+    #[serde(default = "default_tool_kind")]
+    tool_kind: log::ToolKind,
     /// Whether any output has streamed in.
     has_output: bool,
     /// How much more output fits in the item, as in [`OpenText::budget`].
@@ -127,6 +293,133 @@ pub struct SessionUpdate {
     pub capabilities: Capabilities,
 }
 
+/// What the Harness changed about the access level and plan mode, for the Thread to take over. It
+/// leaves out what Steady has asked the Harness to change and the Harness hasn't done yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModeUpdate {
+    /// The access level, or `None` if the Harness's mode matches none of the four.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<AccessLevel>,
+    /// Whether plan mode is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_mode: Option<bool>,
+}
+
+/// What the Harness changed about the model and effort of its own accord, for the Thread to take
+/// over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelUpdate {
+    /// The Harness's name for the new model, if that changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The Harness's name for the new effort level, if that changed. It is `Some(None)` for a
+    /// model that has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Option<String>>,
+}
+
+/// A usage limit hit reported by the Harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsageLimitUpdate {
+    /// The Harness's name for the limit, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
+    /// When the limit resets, if reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<Timestamp>,
+}
+
+/// A newly opened approval request or question to persist in `open_requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OpenedRequest {
+    /// An approval request.
+    Approval {
+        /// The Harness's stable id for the request.
+        request_id: RequestId,
+        /// The Thread log item created for the request.
+        item_id: ItemId,
+        /// The Harness-side options for validation when answering.
+        options: Vec<ApprovalOption>,
+    },
+    /// A question.
+    Question {
+        /// The Harness's stable id for the question.
+        request_id: RequestId,
+        /// The Thread log item created for the question.
+        item_id: ItemId,
+        /// Whether this question makes the Thread `waiting_on_user`.
+        blocking: bool,
+        /// The Harness-side questions for validation when answering.
+        questions: Vec<Question>,
+    },
+}
+
+/// How an event or process end changed the Thread's open requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RequestChange {
+    /// A new approval or question opened.
+    Opened {
+        /// The opened request.
+        request: OpenedRequest,
+    },
+    /// The Harness withdrew an open request.
+    Withdrawn {
+        /// The request id.
+        request_id: RequestId,
+    },
+    /// The process ended while the request was still open, cancelling it.
+    Cancelled {
+        /// The request id.
+        request_id: RequestId,
+    },
+}
+
+/// Non-log Thread and session state updates produced while mapping an event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StateUpdates {
+    /// A new title reported by the Harness (applied unless the user set the title).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// A live mode change reported by the Harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ModeUpdate>,
+    /// A live model/effort change reported by the Harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelUpdate>,
+    /// Live commands/skills advertised by the Harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<HarnessCommand>>,
+    /// Live Background work report, or cleared list on process end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_work: Option<BackgroundWorkReport>,
+    /// Usage limit hit, moving the Thread to `waiting_for_reset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<UsageLimitUpdate>,
+    /// Changes to open approval/question records.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestChange>,
+    /// Whether this event counts as activity from the owner (never true for Harness-started
+    /// Turns).
+    #[serde(skip_serializing_if = "is_false")]
+    pub owner_activity: bool,
+}
+
+impl StateUpdates {
+    /// Whether no non-log update was produced.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.mode.is_none()
+            && self.model.is_none()
+            && self.commands.is_none()
+            && self.background_work.is_none()
+            && self.usage_limit.is_none()
+            && self.requests.is_empty()
+            && !self.owner_activity
+    }
+}
+
 /// What one event, or the end of the process, maps to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mapped {
@@ -136,6 +429,8 @@ pub struct Mapped {
     pub entries: Vec<MappedEntry>,
     /// The change to the current Harness session's metadata, if any.
     pub session: Option<SessionUpdate>,
+    /// Non-log Thread and session state updates, if any.
+    pub updates: StateUpdates,
 }
 
 /// A Thread log entry from external catch-up, with the timestamp the Harness recorded or the
@@ -177,6 +472,11 @@ impl MappingState {
         self.session_index
     }
 
+    /// The running Turn's id, if a Turn is running.
+    pub fn current_turn_id(&self) -> Option<&TurnId> {
+        self.turn_id.as_ref()
+    }
+
     /// The `user_message` items whose echo hasn't arrived.
     pub fn accepted_items(&self) -> impl Iterator<Item = &ItemId> {
         self.accepted.values()
@@ -211,6 +511,8 @@ impl MappingState {
     /// Turn. Until then the message waits, over as many processes as it is kept for.
     pub fn user_message_accepted(&mut self, command_id: CommandId, item_id: ItemId) {
         self.turn_due = true;
+        self.usage_limited = false;
+        self.last_turn_interrupted = false;
         self.accepted.insert(command_id, item_id);
     }
 
@@ -221,14 +523,107 @@ impl MappingState {
         self.interrupt_requested |= self.turn_id.is_some() || self.is_turn_due();
     }
 
+    /// Records that a Fresh session was requested, clearing any sticky `interrupted` or
+    /// `waiting_for_reset` state.
+    pub fn clear_sticky_state(&mut self) {
+        self.usage_limited = false;
+        self.last_turn_interrupted = false;
+    }
+
+    /// Records that Steady sent a `SetPlanMode { enabled }` command to the running or launching
+    /// process, so an earlier `mode_changed` report doesn't clobber the Thread's plan mode before
+    /// the Harness executes it.
+    pub fn expect_plan_mode(&mut self, enabled: bool) {
+        self.pending_plan_mode = Some(enabled);
+    }
+
+    /// Records that Steady sent a `SetAccessLevel { level }` command to the running or launching
+    /// process, so an earlier `mode_changed` report doesn't clobber the Thread's access level.
+    pub fn expect_access_level(&mut self, level: AccessLevel) {
+        self.pending_access_level = Some(level);
+    }
+
+    /// Records that Steady sent a `SetModel { model }` command to the running or launching
+    /// process, so an earlier `model_changed` report doesn't clobber the Thread's model.
+    pub fn expect_model(&mut self, model: String) {
+        self.pending_model = Some(model);
+    }
+
+    /// Records that Steady sent a `SetEffort { effort }` command to the running or launching
+    /// process, so an earlier `model_changed` report doesn't clobber the Thread's effort.
+    pub fn expect_effort(&mut self, effort: String) {
+        self.pending_effort = Some(effort);
+    }
+
+    /// Records that an open approval or question was resolved by Steady, returning its Thread log
+    /// item id if it was open.
+    pub fn resolve_request(&mut self, request_id: &RequestId) -> Option<ItemId> {
+        self.open_requests.remove(request_id).map(|req| req.item_id)
+    }
+
+    /// Whether an approval request or a blocking question is still waiting on the user.
+    pub fn has_blocking_request(&self) -> bool {
+        self.open_requests.values().any(|req| req.blocking)
+    }
+
+    /// Whether any request (blocking or non-blocking) is still open.
+    pub fn has_open_requests(&self) -> bool {
+        !self.open_requests.is_empty()
+    }
+
+    /// Looks up the Harness scope for a Steady-assigned `SubagentId`.
+    pub fn subagent_scope(&self, subagent_id: &SubagentId) -> Option<&SubagentScope> {
+        self.scopes
+            .iter()
+            .find_map(|(scope, id)| (id == subagent_id).then_some(scope))
+    }
+
+    /// Whether the Subagent with this Harness scope is currently running.
+    pub fn is_subagent_running(&self, scope: &SubagentScope) -> bool {
+        self.subagents
+            .get(scope)
+            .is_some_and(TrackedSubagent::is_running)
+    }
+
+    /// What is currently known about this Thread's Background work.
+    pub fn background_work(&self) -> &BackgroundWorkReport {
+        &self.background_work
+    }
+
     /// Whether a Turn is running.
     pub fn is_in_turn(&self) -> bool {
         self.turn_id.is_some()
     }
 
+    /// Whether the currently running Turn was started by a user/owner message.
+    pub fn is_owner_turn(&self) -> bool {
+        matches!(self.turn_cause, None | Some(TurnCause::Message))
+    }
+
+    /// Whether the Harness has reached a usage limit since the last Turn started. While that Turn
+    /// still runs, the Thread isn't `waiting_for_reset` yet.
+    pub fn is_usage_limited(&self) -> bool {
+        self.usage_limited
+    }
+
     /// Whether a Turn is running, or an unscoped message has no Turn yet.
     pub fn is_working(&self) -> bool {
         self.turn_id.is_some() || self.is_message_waiting()
+    }
+
+    /// The M2 [`ThreadState`] implied by this mapping state.
+    pub fn thread_state(&self) -> ThreadState {
+        if self.has_blocking_request() {
+            ThreadState::WaitingOnUser
+        } else if self.is_working() {
+            ThreadState::Working
+        } else if self.usage_limited {
+            ThreadState::WaitingForReset
+        } else if self.last_turn_interrupted {
+            ThreadState::Interrupted
+        } else {
+            ThreadState::Idle
+        }
     }
 
     /// Whether a message still has a Turn to come.
@@ -251,12 +646,14 @@ pub fn map_event(state: MappingState, event: &Event, new_id: impl FnMut() -> Uli
         new_id,
         entries: Vec::new(),
         session: None,
+        updates: StateUpdates::default(),
     };
     mapper.map();
     Mapped {
         state: mapper.state,
         entries: mapper.entries,
         session: mapper.session,
+        updates: mapper.updates,
     }
 }
 
@@ -278,6 +675,7 @@ pub fn map_external_events(
     let mut ext_state = MappingState {
         session_index: state.session_index,
         scopes: std::mem::take(&mut state.scopes),
+        subagents: std::mem::take(&mut state.subagents),
         unrecognized: state.unrecognized,
         ..MappingState::default()
     };
@@ -302,6 +700,7 @@ pub fn map_external_events(
             new_id: &mut new_id,
             entries: Vec::new(),
             session: None,
+            updates: StateUpdates::default(),
         };
         mapper.map_external();
         ext_state = mapper.state;
@@ -316,9 +715,14 @@ pub fn map_external_events(
         || !ext_state.messages.is_empty()
         || !ext_state.reasoning.is_empty()
         || !ext_state.tool_calls.is_empty()
+        || !ext_state.open_requests.is_empty()
+        || ext_state
+            .subagents
+            .values()
+            .any(TrackedSubagent::is_running)
     {
         let dummy = Event::new(EventKind::TurnStarted {
-            cause: TurnCause::Message,
+            cause: HarnessTurnCause::Message,
         });
         let mut mapper = Mapper {
             state: ext_state,
@@ -327,6 +731,7 @@ pub fn map_external_events(
             new_id: &mut new_id,
             entries: Vec::new(),
             session: None,
+            updates: StateUpdates::default(),
         };
         mapper.close_open_items();
         if mapper.state.turn_id.is_some() {
@@ -363,6 +768,7 @@ pub fn map_external_events(
     }
 
     state.scopes = ext_state.scopes;
+    state.subagents = ext_state.subagents;
     state.unrecognized = ext_state.unrecognized;
     ExternalMapped {
         state,
@@ -372,7 +778,8 @@ pub fn map_external_events(
 }
 
 /// Maps the end of the Harness's process, after everything it reported. It finishes what is
-/// still open, with `outcome` for a running Turn.
+/// still open, cancels any still-open approvals and questions, clears live Background work, and
+/// finishes a running Turn with `outcome`.
 ///
 /// `kept` are the commands the next process will be sent. An accepted message that isn't one
 /// of them, or one echoed since the last Turn, gets no Turn from the Harness any more. So all
@@ -390,18 +797,20 @@ pub fn process_ended(
         state,
         // The Turn boundaries it writes are the Thread's own, with no scope or anchor.
         event: &Event::new(EventKind::TurnStarted {
-            cause: TurnCause::Message,
+            cause: HarnessTurnCause::Message,
         }),
         origin: Origin::Live,
         new_id,
         entries: Vec::new(),
         session: None,
+        updates: StateUpdates::default(),
     };
     mapper.end_process(outcome, kept, problem);
     Mapped {
         state: mapper.state,
         entries: mapper.entries,
         session: None,
+        updates: mapper.updates,
     }
 }
 
@@ -413,6 +822,7 @@ struct Mapper<'a, F> {
     new_id: F,
     entries: Vec<MappedEntry>,
     session: Option<SessionUpdate>,
+    updates: StateUpdates,
 }
 
 impl<F: FnMut() -> Ulid> Mapper<'_, F> {
@@ -429,14 +839,20 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     capabilities: capabilities.clone(),
                 });
             }
-            EventKind::TurnStarted { .. } => self.start_turn(),
+            EventKind::TurnStarted { cause } => self.start_turn(log_turn_cause(cause)),
             EventKind::TurnFinished { outcome } => {
-                let outcome = self.outcome(outcome);
+                let mut outcome = self.outcome(outcome);
+                if self.state.usage_limited {
+                    outcome = log::TurnOutcome::Failed;
+                }
                 // A request this Turn didn't use may still stop the one that is due.
                 if matches!(outcome, log::TurnOutcome::Interrupted { .. })
                     || !self.state.is_turn_due()
                 {
                     self.state.interrupt_requested = false;
+                }
+                if self.state.is_owner_turn() {
+                    self.updates.owner_activity = true;
                 }
                 self.finish_turn(outcome);
             }
@@ -445,6 +861,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 content,
             } => self.user_message(command_id.as_ref(), content),
             EventKind::AssistantMessageStarted { message_id } => {
+                if let Some(scope) = &self.event.scope
+                    && let Some(tracked) = self.state.subagents.get_mut(scope)
+                {
+                    tracked.has_assistant_message = true;
+                }
                 let open = self.open_text(ItemKind::AssistantMessage {
                     text: String::new(),
                 });
@@ -484,10 +905,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 input,
                 title,
             } => {
+                let kind = log_tool_kind(*tool_kind);
                 let (item_id, budget) = self.create_open(ItemKind::ToolCall {
                     call_id: log::ToolCallId::new(call_id.as_str()),
                     tool_name: tool_name.clone(),
-                    tool_kind: log_tool_kind(*tool_kind),
+                    tool_kind: kind,
                     input: input.clone(),
                     title: title.clone(),
                     output: String::new(),
@@ -495,6 +917,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 });
                 let open = OpenToolCall {
                     item_id,
+                    tool_name: tool_name.clone(),
+                    tool_kind: kind,
                     has_output: false,
                     budget,
                 };
@@ -535,6 +959,188 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     self.complete(open.item_id, status);
                 }
             }
+            EventKind::ApprovalRequested {
+                request_id,
+                call_id,
+                title,
+                reason,
+                input,
+                options,
+            } => {
+                if self.state.open_requests.contains_key(request_id) {
+                    return;
+                }
+                let (tool_name, tool_kind) = call_id
+                    .as_ref()
+                    .and_then(|id| self.state.tool_calls.get(id))
+                    .map(|open| (open.tool_name.clone(), open.tool_kind))
+                    .unwrap_or_else(|| (String::new(), log::ToolKind::Other));
+                let log_options: Vec<log::ApprovalOption> =
+                    options.iter().map(log_approval_option).collect();
+                let can_always_allow = log_options
+                    .iter()
+                    .any(|option| option.kind == log::ApprovalOptionKind::AllowAlways);
+                let item_id = self.create(ItemKind::ApprovalRequest {
+                    request_id: HarnessRequestId::new(request_id.as_str()),
+                    call_id: call_id.as_ref().map(|id| log::ToolCallId::new(id.as_str())),
+                    tool_name,
+                    tool_kind,
+                    input: input.clone(),
+                    title: title.clone(),
+                    can_always_allow,
+                    reason: reason.clone(),
+                    options: log_options,
+                });
+                self.state.open_requests.insert(
+                    request_id.clone(),
+                    OpenRequest {
+                        item_id: item_id.clone(),
+                        kind: OpenRequestKind::Approval,
+                        blocking: true,
+                    },
+                );
+                self.updates.requests.push(RequestChange::Opened {
+                    request: OpenedRequest::Approval {
+                        request_id: request_id.clone(),
+                        item_id,
+                        options: options.clone(),
+                    },
+                });
+            }
+            EventKind::QuestionAsked {
+                request_id,
+                call_id: _,
+                questions,
+                blocking,
+            } => {
+                if self.state.open_requests.contains_key(request_id) {
+                    return;
+                }
+                let prompts = questions.iter().map(log_question_prompt).collect();
+                let item_id = self.create(ItemKind::Question {
+                    request_id: HarnessRequestId::new(request_id.as_str()),
+                    prompts,
+                    blocking: *blocking,
+                });
+                self.state.open_requests.insert(
+                    request_id.clone(),
+                    OpenRequest {
+                        item_id: item_id.clone(),
+                        kind: OpenRequestKind::Question,
+                        blocking: *blocking,
+                    },
+                );
+                self.updates.requests.push(RequestChange::Opened {
+                    request: OpenedRequest::Question {
+                        request_id: request_id.clone(),
+                        item_id,
+                        blocking: *blocking,
+                        questions: questions.clone(),
+                    },
+                });
+            }
+            EventKind::RequestWithdrawn { request_id } => {
+                if let Some(open) = self.state.open_requests.remove(request_id) {
+                    self.resolve_cancelled(open);
+                    self.updates.requests.push(RequestChange::Withdrawn {
+                        request_id: request_id.clone(),
+                    });
+                }
+            }
+            EventKind::SubagentStarted {
+                subagent,
+                call_id,
+                description,
+                agent_type: _,
+                prompt: _,
+            } => self.start_subagent(subagent, call_id.as_ref(), description),
+            EventKind::SubagentFinished {
+                subagent,
+                outcome,
+                result,
+            } => self.finish_subagent(subagent, outcome, result.as_deref()),
+            EventKind::PlanUpdated { plan } => {
+                let text = plan_markdown(plan);
+                let scope = self.event.scope.as_ref();
+                if let Some(item_id) = self.state.live_plans.get(scope).cloned() {
+                    self.patch(item_id, cut_patch(Patch::SetPlan { text }));
+                } else {
+                    let item_id = self.create(ItemKind::Plan { text });
+                    self.state.live_plans.set(scope, item_id);
+                }
+            }
+            EventKind::TodoUpdated { items } => {
+                let todos: Vec<Todo> = items.iter().map(log_todo).collect();
+                let scope = self.event.scope.as_ref();
+                if let Some(item_id) = self.state.live_todos.get(scope).cloned() {
+                    self.patch(item_id, cut_patch(Patch::SetTodos { todos }));
+                } else {
+                    let item_id = self.create(ItemKind::TodoList { todos });
+                    self.state.live_todos.set(scope, item_id);
+                }
+            }
+            EventKind::ContextUsage {
+                used_tokens,
+                window_tokens,
+            } => {
+                let scope = self.event.scope.as_ref();
+                if let Some(item_id) = self.state.live_context_usage.get(scope).cloned() {
+                    self.patch(
+                        item_id,
+                        Patch::SetContextUsage {
+                            used_tokens: *used_tokens,
+                            window_tokens: *window_tokens,
+                        },
+                    );
+                } else {
+                    let item_id = self.create(ItemKind::ContextUsage {
+                        used_tokens: *used_tokens,
+                        window_tokens: *window_tokens,
+                    });
+                    self.state.live_context_usage.set(scope, item_id);
+                }
+            }
+            EventKind::UsageLimit { limit, resets_at } => {
+                self.state.usage_limited = true;
+                self.updates.usage_limit = Some(UsageLimitUpdate {
+                    limit: limit.clone(),
+                    resets_at: resets_at
+                        .and_then(|ts| Timestamp::from_unix_millis(ts.unix_millis())),
+                });
+            }
+            EventKind::TitleChanged { title } => {
+                if self.event.scope.is_none() && !title.trim().is_empty() {
+                    self.updates.title = Some(title.clone());
+                }
+            }
+            EventKind::ModeChanged {
+                access_level,
+                plan_mode,
+            } => {
+                if self.event.scope.is_some() {
+                    return;
+                }
+                self.change_mode(access_level.map(wire_access_level), *plan_mode);
+            }
+            EventKind::ModelChanged { model, effort } => {
+                if let Some(scope) = &self.event.scope {
+                    self.set_subagent_model(scope, model);
+                    return;
+                }
+                self.change_model(model, effort.as_ref());
+            }
+            EventKind::CommandsChanged { commands } => {
+                if self.event.scope.is_none() {
+                    self.updates.commands = Some(commands.iter().map(wire_command).collect());
+                }
+            }
+            EventKind::BackgroundWorkChanged { report } => {
+                if self.event.scope.is_none() {
+                    let report = wire_background_work_report(report);
+                    self.state.background_work = report.clone();
+                    self.updates.background_work = Some(report);
+                }
+            }
             EventKind::Notice { level, text } => {
                 self.create(ItemKind::Notice {
                     level: log_notice_level(*level),
@@ -546,20 +1152,20 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 cause: SwitchCause::Fork,
                 ..
             } => {}
-            EventKind::SessionSwitched { .. } => self.state.session_index += 1,
+            EventKind::SessionSwitched { .. } => {
+                self.state.session_index += 1;
+                self.state.live_plans.clear();
+                self.state.live_todos.clear();
+                self.state.live_context_usage.clear();
+            }
             EventKind::Unrecognized { wire_type, raw } => {
                 self.state.unrecognized += 1;
                 tracing::warn!(?wire_type, "unrecognized Harness message");
                 tracing::debug!(%raw, "the unrecognized Harness message");
             }
-            // Expected in every session, but nothing keeps them yet.
-            kind @ (EventKind::ModeChanged { .. }
-            | EventKind::ModelChanged { .. }
-            | EventKind::CommandsChanged { .. }
-            | EventKind::BackgroundWorkChanged { .. }
-            | EventKind::ContextUsage { .. }
-            | EventKind::TurnUsage { .. }) => {
-                tracing::debug!(?kind, "left out a change to the Harness session");
+            // Handled by later tickets (#187 steer withdrawal, #208 turn usage table).
+            kind @ (EventKind::TurnUsage { .. } | EventKind::SteerWithdrawalFinished { .. }) => {
+                tracing::debug!(?kind, "left out a Harness event for a later slice");
             }
             kind => {
                 tracing::warn!("a Harness event with no mapping");
@@ -571,13 +1177,20 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     fn map_external(&mut self) {
         match &self.event.kind {
             // Never change session metadata or follow a session switch from external storage.
-            EventKind::SessionStarted { .. } | EventKind::SessionSwitched { .. } => {}
-            EventKind::TurnStarted { .. } => {
+            EventKind::SessionStarted { .. }
+            | EventKind::SessionSwitched { .. }
+            | EventKind::ModeChanged { .. }
+            | EventKind::ModelChanged { .. }
+            | EventKind::CommandsChanged { .. }
+            | EventKind::BackgroundWorkChanged { .. }
+            | EventKind::TitleChanged { .. }
+            | EventKind::UsageLimit { .. } => {}
+            EventKind::TurnStarted { cause } => {
                 if self.state.turn_id.is_some() {
                     self.close_open_items();
                     self.finish_synthetic_turn(log::TurnOutcome::Failed);
                 }
-                self.start_turn();
+                self.start_turn(log_turn_cause(cause));
             }
             EventKind::TurnFinished { outcome } => {
                 if self.state.turn_id.is_none() {
@@ -592,20 +1205,228 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             }
             EventKind::UserMessage { content, .. } => {
                 if self.event.scope.is_none() && self.state.turn_id.is_none() {
-                    self.start_turn();
+                    self.start_turn(TurnCause::Message);
                 }
                 self.user_message(None, content);
             }
             EventKind::AssistantMessageStarted { .. }
             | EventKind::ReasoningStarted { .. }
-            | EventKind::ToolCallStarted { .. } => {
+            | EventKind::ToolCallStarted { .. }
+            | EventKind::SubagentStarted { .. }
+            | EventKind::PlanUpdated { .. }
+            | EventKind::TodoUpdated { .. } => {
                 if self.event.scope.is_none() && self.state.turn_id.is_none() {
-                    self.start_turn();
+                    self.start_turn(TurnCause::Message);
                 }
                 self.map();
             }
             _ => self.map(),
         }
+    }
+
+    /// Works out what a `mode_changed` changes about the Thread.
+    ///
+    /// The first report of a process is how it started, before it did what Steady had asked for.
+    /// A later one that confirms one of two changes that Steady asked for says nothing yet about
+    /// the other. Any other report is what the Harness settled on, whatever it was asked for: it
+    /// can refuse a change, and then says again what holds.
+    fn change_mode(&mut self, access_level: Option<AccessLevel>, plan_mode: bool) {
+        let before = self.state.reported_mode.replace((access_level, plan_mode));
+        let pending_level = self.state.pending_access_level;
+        let pending_plan = self.state.pending_plan_mode;
+        let confirms_level = pending_level.is_some() && access_level == pending_level;
+        let confirms_plan = pending_plan == Some(plan_mode);
+        let may_be_early = before.is_none() || confirms_level || confirms_plan;
+        let awaits_level = may_be_early && pending_level.is_some() && !confirms_level;
+        let awaits_plan = may_be_early && pending_plan.is_some() && !confirms_plan;
+        if !awaits_level {
+            self.state.pending_access_level = None;
+        }
+        if !awaits_plan {
+            self.state.pending_plan_mode = None;
+        }
+        let update = ModeUpdate {
+            access_level: access_level.filter(|_| !awaits_level),
+            plan_mode: (!awaits_plan).then_some(plan_mode),
+        };
+        if update.access_level.is_some() || update.plan_mode.is_some() {
+            self.updates.mode = Some(update);
+        }
+    }
+
+    /// Works out what a `model_changed` changes about the Thread.
+    ///
+    /// A Harness reports the full name of the model it runs, and the Thread may name it by an
+    /// alias, or leave it to the Harness. So the first report of a process only says what that
+    /// came to, and so does the one that answers a change Steady asked for. Any other change is
+    /// the Harness's own.
+    fn change_model(&mut self, model: &str, effort: Option<&String>) {
+        let reported = (model.to_owned(), effort.cloned());
+        let before = self.state.reported_model.replace(reported);
+        let Some((old_model, old_effort)) = before else {
+            self.state
+                .pending_model
+                .take_if(|expected| expected == model);
+            self.state
+                .pending_effort
+                .take_if(|expected| Some(&*expected) == effort);
+            return;
+        };
+        let was_asked = self.state.pending_model.take().is_some();
+        let new_model = (!was_asked && old_model != model).then(|| model.to_owned());
+        let was_asked = self.state.pending_effort.take().is_some();
+        let new_effort = (!was_asked && old_effort.as_ref() != effort).then(|| effort.cloned());
+        if new_model.is_some() || new_effort.is_some() {
+            self.updates.model = Some(ModelUpdate {
+                model: new_model,
+                effort: new_effort,
+            });
+        }
+    }
+
+    fn start_subagent(
+        &mut self,
+        subagent: &SubagentScope,
+        call_id: Option<&ToolCallId>,
+        description: &str,
+    ) {
+        let subagent_id = self.subagent(subagent);
+        let mut harness_ids = vec![HarnessSubagentId::new(subagent.as_str())];
+        if let Some(call_id) = call_id
+            && call_id.as_str() != subagent.as_str()
+        {
+            harness_ids.push(HarnessSubagentId::new(call_id.as_str()));
+        }
+        // One that was given more work goes on in the item it has, whose ULID says when it first
+        // started.
+        if let Some(tracked) = self.state.subagents.get_mut(subagent) {
+            tracked.status = ItemStatus::InProgress;
+            tracked.has_assistant_message = false;
+            let mut is_changed = false;
+            for id in harness_ids {
+                if !tracked.harness_ids.contains(&id) {
+                    tracked.harness_ids.push(id);
+                    is_changed = true;
+                }
+            }
+            if !description.is_empty() && tracked.description != description {
+                description.clone_into(&mut tracked.description);
+                is_changed = true;
+            }
+            if is_changed {
+                self.replace_subagent_item(subagent);
+            } else {
+                let item_id = tracked.item_id.clone();
+                self.complete(item_id, ItemStatus::InProgress);
+            }
+            return;
+        }
+        let parent = self.event.scope.as_ref().map(|scope| self.subagent(scope));
+        let item_id = self.create(ItemKind::SubagentStarted {
+            subagent_id,
+            description: description.to_owned(),
+            harness_ids: harness_ids.clone(),
+            model: None,
+            status: ItemStatus::InProgress,
+        });
+        self.state.subagents.insert(
+            subagent.clone(),
+            TrackedSubagent {
+                item_id,
+                description: description.to_owned(),
+                harness_ids,
+                model: None,
+                parent,
+                turn_id: self.state.turn_id.clone(),
+                anchor: self.event.anchor.as_ref().map(harness_anchor),
+                status: ItemStatus::InProgress,
+                has_assistant_message: false,
+            },
+        );
+    }
+
+    fn set_subagent_model(&mut self, subagent: &SubagentScope, model: &str) {
+        let Some(tracked) = self.state.subagents.get_mut(subagent) else {
+            return;
+        };
+        if tracked.model.as_deref() != Some(model) {
+            tracked.model = Some(model.to_owned());
+            self.replace_subagent_item(subagent);
+        }
+    }
+
+    /// Creates a Subagent's item again, with the same id and in the same Turn, to change what no
+    /// patch can.
+    fn replace_subagent_item(&mut self, subagent: &SubagentScope) {
+        let subagent_id = self.subagent(subagent);
+        let tracked = &self.state.subagents[subagent];
+        let item = Item {
+            id: tracked.item_id.clone(),
+            turn_id: None,
+            scope: tracked.parent.clone(),
+            session_index: self.state.session_index,
+            anchor: tracked.anchor.clone(),
+            origin: self.origin,
+            rewound_by: None,
+            resolution: None,
+            kind: ItemKind::SubagentStarted {
+                subagent_id,
+                description: tracked.description.clone(),
+                harness_ids: tracked.harness_ids.clone(),
+                model: tracked.model.clone(),
+                status: tracked.status,
+            },
+        };
+        self.entries.push(MappedEntry {
+            turn_id: tracked.turn_id.clone(),
+            body: EntryBody::Create {
+                item: cut_new_item(item).0,
+            },
+        });
+    }
+
+    fn finish_subagent(
+        &mut self,
+        subagent: &SubagentScope,
+        outcome: &SubagentOutcome,
+        result: Option<&str>,
+    ) {
+        let Some(tracked) = self.state.subagents.get_mut(subagent) else {
+            return;
+        };
+        let status = match outcome {
+            SubagentOutcome::Completed => ItemStatus::Completed,
+            SubagentOutcome::Stopped => ItemStatus::Stopped,
+            _ => ItemStatus::Failed,
+        };
+        tracked.status = status;
+        let item_id = tracked.item_id.clone();
+        let needs_result_message =
+            !tracked.has_assistant_message && result.is_some_and(|text| !text.trim().is_empty());
+        if needs_result_message {
+            tracked.has_assistant_message = true;
+        }
+        if needs_result_message && let Some(text) = result {
+            let scope = Some(self.subagent(subagent));
+            let msg_id = ItemId::new(self.id());
+            let item = Item {
+                id: msg_id.clone(),
+                turn_id: None,
+                scope,
+                session_index: self.state.session_index,
+                anchor: None,
+                origin: self.origin,
+                rewound_by: None,
+                resolution: None,
+                kind: ItemKind::AssistantMessage {
+                    text: text.to_owned(),
+                },
+            };
+            let (item, _) = cut_new_item(item);
+            self.push(EntryBody::Create { item });
+            self.complete(msg_id, ItemStatus::Completed);
+        }
+        self.complete(item_id, status);
     }
 
     fn close_open_items(&mut self) {
@@ -617,12 +1438,63 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         for open in std::mem::take(&mut self.state.tool_calls).into_values() {
             self.complete(open.item_id, ItemStatus::Failed);
         }
+        let running_subagents: Vec<ItemId> = self
+            .state
+            .subagents
+            .values_mut()
+            .filter_map(|tracked| {
+                if tracked.is_running() {
+                    tracked.status = ItemStatus::Failed;
+                    Some(tracked.item_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for item_id in running_subagents {
+            self.complete(item_id, ItemStatus::Failed);
+        }
+        for (request_id, open) in std::mem::take(&mut self.state.open_requests) {
+            self.resolve_cancelled(open);
+            self.updates
+                .requests
+                .push(RequestChange::Cancelled { request_id });
+        }
     }
 
-    fn start_turn(&mut self) {
+    fn resolve_cancelled(&mut self, open: OpenRequest) {
+        let answer = match open.kind {
+            OpenRequestKind::Approval => serde_json::to_value(ApprovalAnswer {
+                decision: ApprovalDecision::Cancelled,
+                option_id: None,
+                message: None,
+            })
+            .expect("ApprovalAnswer serializes"),
+            OpenRequestKind::Question => {
+                serde_json::to_value(QuestionAnswer::Cancelled).expect("QuestionAnswer serializes")
+            }
+        };
+        let resolution = Resolution {
+            answer,
+            device_id: None,
+            thread_id: None,
+        };
+        self.patch(open.item_id, Patch::Resolve { resolution });
+    }
+
+    fn start_turn(&mut self, cause: TurnCause) {
         self.state.turn_due = false;
+        self.state.usage_limited = false;
+        self.state.last_turn_interrupted = false;
+        self.state.live_plans.clear();
+        self.state.live_todos.clear();
+        self.state.live_context_usage.clear();
+        if cause == TurnCause::Message {
+            self.updates.owner_activity = true;
+        }
+        self.state.turn_cause = Some(cause.clone());
         self.state.turn_id = Some(TurnId::new(self.id()));
-        self.create(ItemKind::TurnStarted);
+        self.create(ItemKind::TurnStarted { cause });
         for item_id in std::mem::take(&mut self.state.echoed) {
             self.set_turn(item_id);
         }
@@ -631,6 +1503,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     fn finish_turn(&mut self, outcome: log::TurnOutcome) {
         self.create(ItemKind::TurnFinished { outcome });
         self.state.turn_id = None;
+        self.state.turn_cause = None;
+        self.state.live_plans.clear();
+        self.state.live_todos.clear();
+        self.state.live_context_usage.clear();
+        self.state.last_turn_interrupted = matches!(outcome, log::TurnOutcome::Interrupted { .. });
     }
 
     /// Closes an unclosed Turn with no scope or anchor so an incoming event's anchor isn't
@@ -650,6 +1527,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         let (item, _) = cut_new_item(item);
         self.push(EntryBody::Create { item });
         self.state.turn_id = None;
+        self.state.turn_cause = None;
+        self.state.live_plans.clear();
+        self.state.live_todos.clear();
+        self.state.live_context_usage.clear();
+        self.state.last_turn_interrupted = matches!(outcome, log::TurnOutcome::Interrupted { .. });
     }
 
     fn end_process(
@@ -671,7 +1553,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.echoed.extend(dropped.into_values());
         let has_failed = !self.state.echoed.is_empty();
         if has_failed {
-            self.start_turn();
+            self.start_turn(TurnCause::Message);
         }
         if let Some(problem) = problem {
             self.create(ItemKind::Notice {
@@ -684,6 +1566,25 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
         self.state.turn_due = !self.state.accepted.is_empty();
         self.state.interrupt_requested &= self.state.turn_due;
+        self.state.pending_plan_mode = None;
+        self.state.pending_access_level = None;
+        self.state.pending_model = None;
+        self.state.pending_effort = None;
+        self.state.reported_mode = None;
+        self.state.reported_model = None;
+        self.state.live_plans.clear();
+        self.state.live_todos.clear();
+        self.state.live_context_usage.clear();
+        if matches!(
+            self.state.background_work,
+            BackgroundWorkReport::Reported { ref entries } if !entries.is_empty()
+        ) {
+            let cleared = BackgroundWorkReport::Reported {
+                entries: Vec::new(),
+            };
+            self.state.background_work = cleared.clone();
+            self.updates.background_work = Some(cleared);
+        }
     }
 
     /// The Thread log's form of how a Turn ended.
@@ -709,6 +1610,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if let Some(item_id) = command_id.and_then(|id| self.state.accepted.remove(id)) {
             // Echoed between Turns, the message is about to get its own.
             self.state.turn_due |= self.state.turn_id.is_none();
+            self.updates.owner_activity = true;
             self.anchor(item_id.clone());
             if self.state.turn_id.is_some() {
                 self.set_turn(item_id);
@@ -736,8 +1638,13 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             attachments,
         });
         // A Subagent's message doesn't start the Thread's Turn.
-        if self.state.turn_id.is_none() && self.event.scope.is_none() {
-            self.state.echoed.push(item_id);
+        if self.event.scope.is_none() {
+            if self.state.is_owner_turn() {
+                self.updates.owner_activity = true;
+            }
+            if self.state.turn_id.is_none() {
+                self.state.echoed.push(item_id);
+            }
         }
     }
 
@@ -855,6 +1762,141 @@ fn log_notice_level(level: NoticeLevel) -> log::NoticeLevel {
         NoticeLevel::Info => log::NoticeLevel::Info,
         NoticeLevel::Error => log::NoticeLevel::Error,
         _ => log::NoticeLevel::Warning,
+    }
+}
+
+fn log_approval_option(option: &ApprovalOption) -> log::ApprovalOption {
+    log::ApprovalOption {
+        id: ApprovalOptionId::new(option.id.as_str()),
+        kind: match option.kind {
+            ApprovalOptionKind::AllowOnce => log::ApprovalOptionKind::AllowOnce,
+            ApprovalOptionKind::AllowAlways => log::ApprovalOptionKind::AllowAlways,
+            ApprovalOptionKind::DenyOnce => log::ApprovalOptionKind::DenyOnce,
+            ApprovalOptionKind::DenyAlways => log::ApprovalOptionKind::DenyAlways,
+            _ => log::ApprovalOptionKind::DenyOnce,
+        },
+        label: option.label.clone(),
+    }
+}
+
+fn log_question_prompt(question: &Question) -> QuestionPrompt {
+    QuestionPrompt {
+        id: PromptId::new(question.id.as_str()),
+        header: question.header.clone(),
+        text: question.text.clone(),
+        choices: question
+            .options
+            .iter()
+            .map(|option| QuestionChoice {
+                id: ChoiceId::new(option.id.as_str()),
+                label: option.label.clone(),
+                description: option.description.clone(),
+                preview: option.preview.clone(),
+            })
+            .collect(),
+        multi_select: question.multi_select,
+        free_text: question.free_text,
+        required: question.required,
+        default: question.default.as_ref().map(|default| match default {
+            QuestionDefault::Text { text } => PromptDefault::Text { text: text.clone() },
+            QuestionDefault::Options { selected } => PromptDefault::Choices {
+                choices: selected
+                    .iter()
+                    .map(|id| ChoiceId::new(id.as_str()))
+                    .collect(),
+            },
+        }),
+        min_choices: question.min_selected,
+        max_choices: question.max_selected,
+    }
+}
+
+fn log_todo(item: &HarnessTodoItem) -> Todo {
+    Todo {
+        text: item.text.clone(),
+        status: match item.status {
+            HarnessTodoStatus::Pending => TodoStatus::Pending,
+            HarnessTodoStatus::InProgress => TodoStatus::InProgress,
+            HarnessTodoStatus::Completed => TodoStatus::Completed,
+            _ => TodoStatus::Pending,
+        },
+    }
+}
+
+fn plan_markdown(plan: &PlanContent) -> String {
+    match plan {
+        PlanContent::Markdown { text } => text.clone(),
+        PlanContent::Steps { steps } => steps
+            .iter()
+            .map(|step| {
+                let mark = match step.status {
+                    HarnessTodoStatus::Completed => "x",
+                    HarnessTodoStatus::InProgress => "-",
+                    _ => " ",
+                };
+                format!("- [{mark}] {}", step.text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn log_turn_cause(cause: &HarnessTurnCause) -> TurnCause {
+    match cause {
+        HarnessTurnCause::Message => TurnCause::Message,
+        HarnessTurnCause::BackgroundWork { finished } => TurnCause::BackgroundWork {
+            finished: finished.iter().map(wire_background_work).collect(),
+        },
+        HarnessTurnCause::Harness => TurnCause::Harness,
+        _ => TurnCause::Harness,
+    }
+}
+
+fn wire_background_work(entry: &HarnessBackgroundWork) -> BackgroundWork {
+    BackgroundWork {
+        id: BackgroundWorkId::new(entry.id.as_str()),
+        kind: match entry.kind {
+            HarnessBackgroundWorkKind::Command => BackgroundWorkKind::Command,
+            HarnessBackgroundWorkKind::Monitor => BackgroundWorkKind::Monitor,
+            HarnessBackgroundWorkKind::Subagent => BackgroundWorkKind::Subagent,
+            _ => BackgroundWorkKind::Other,
+        },
+        description: entry.description.clone(),
+        started_at: entry
+            .started_at
+            .and_then(|ts| Timestamp::from_unix_millis(ts.unix_millis())),
+    }
+}
+
+fn wire_background_work_report(report: &HarnessBackgroundWorkReport) -> BackgroundWorkReport {
+    match report {
+        HarnessBackgroundWorkReport::NotReported => BackgroundWorkReport::NotReported,
+        HarnessBackgroundWorkReport::Reported { entries } => BackgroundWorkReport::Reported {
+            entries: entries.iter().map(wire_background_work).collect(),
+        },
+    }
+}
+
+fn wire_access_level(level: HarnessAccessLevel) -> AccessLevel {
+    match level {
+        HarnessAccessLevel::Supervised => AccessLevel::Supervised,
+        HarnessAccessLevel::AutoAcceptEdits => AccessLevel::AutoAcceptEdits,
+        HarnessAccessLevel::Auto => AccessLevel::Auto,
+        HarnessAccessLevel::FullAccess => AccessLevel::FullAccess,
+    }
+}
+
+fn wire_command(command: &HarnessCmd) -> HarnessCommand {
+    wire_thread::HarnessCommand {
+        name: command.name.clone(),
+        kind: match command.kind {
+            HarnessCmdKind::Command => HarnessCommandKind::Command,
+            HarnessCmdKind::Skill => HarnessCommandKind::Skill,
+            _ => HarnessCommandKind::Command,
+        },
+        description: command.description.clone(),
+        argument_hint: command.argument_hint.clone(),
     }
 }
 

@@ -87,7 +87,10 @@ pub fn decide(situation: &Situation<'_>) -> Replacement {
     let is_outdated = situation.wanted.is_some() && situation.runs_with != situation.wanted;
     if !is_outdated && !situation.is_leaving_session && !situation.is_stale {
         Replacement::NotNeeded
-    } else if situation.mapping.is_between_turns(situation.waiting) {
+    // A background Subagent can ask something between two Turns, and gets its answer first.
+    } else if situation.mapping.is_between_turns(situation.waiting)
+        && (situation.is_stale || !situation.mapping.has_open_requests())
+    {
         Replacement::Now
     } else {
         Replacement::AfterTurn
@@ -147,10 +150,14 @@ pub fn agenda(
 
 #[cfg(test)]
 mod tests {
-    use stead_harness::CommandId;
+    use serde_json::Value;
+    use stead_harness::request::RequestId;
+    use stead_harness::{CommandId, Event, EventKind};
+    use stead_protocol::Ulid;
     use stead_protocol::thread_log::ItemId;
 
     use super::*;
+    use crate::mapper::map_event;
 
     #[test]
     fn a_process_is_replaced_between_turns_once_it_runs_with_something_else() {
@@ -213,6 +220,19 @@ mod tests {
             );
         }
         assert_eq!(decide(same, true, false, &idle, &[]), Replacement::Now);
+        // A background Subagent asks something between two Turns.
+        let asked = Event::new(EventKind::ApprovalRequested {
+            request_id: RequestId::new("r"),
+            call_id: None,
+            title: String::new(),
+            reason: None,
+            input: Value::Null,
+            options: Vec::new(),
+        });
+        let asking = map_event(MappingState::new(0), &asked, || Ulid::from_u128(1)).state;
+        let after = Replacement::AfterTurn;
+        assert_eq!(decide(same, true, false, &asking, &[]), after);
+        assert_eq!(decide(same, false, true, &asking, &[]), Replacement::Now);
         assert_eq!(
             decide(None, true, false, &working, &[]),
             Replacement::AfterTurn

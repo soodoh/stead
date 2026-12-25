@@ -15,6 +15,7 @@ use std::path::Path;
 use stead_protocol::ControlFrame;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::settings::SettingsStatus;
+use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand};
 use stead_protocol::thread_log::{ApprovalAnswer, QuestionAnswer};
 use ts_rs::{Config, TS, TypeVisitor};
 
@@ -37,6 +38,8 @@ pub fn render() -> String {
     declarations.visit::<ControlFrame>();
     declarations.visit::<ApprovalAnswer>();
     declarations.visit::<QuestionAnswer>();
+    declarations.visit::<BackgroundWorkReport>();
+    declarations.visit::<HarnessCommand>();
     declarations.visit::<SettingsStatus>();
     declarations.visit::<ThreadLayout>();
     let mut module = HEADER.to_owned();
@@ -213,7 +216,7 @@ mod tests {
     fn the_answers_a_resolution_carries_as_json_are_declared() {
         assert_eq!(
             declaration("ApprovalAnswer"),
-            "export type ApprovalAnswer = { decision: ApprovalDecision, };"
+            "export type ApprovalAnswer = { decision: ApprovalDecision, option_id?: ApprovalOptionId | null, message?: string | null, };"
         );
         assert_eq!(
             declaration("QuestionAnswer"),

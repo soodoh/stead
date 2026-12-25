@@ -1,25 +1,45 @@
 //! The requests on Threads. [`check`] refuses what is wrong with a request in itself. The
 //! rest runs inside the transaction that records the response, and refuses before it changes
-//! anything. What a Thread runs on is in `options`.
+//! anything. What a Thread runs on is in `options`, and Environment index publishing is in
+//! [`index`].
 
 use std::path::Path;
 
 use rusqlite::Connection;
-use stead_harness::{Command, CommandId};
+use serde_json::Value;
+use stead_harness::request::{
+    AnswerError, ApprovalOption, ApprovalOptionKind, OptionId,
+    QuestionAnswer as HarnessQuestionAnswer, QuestionId, RequestId, check_answers,
+};
+use stead_harness::{
+    BackgroundWorkId as HarnessBackgroundWorkId, Capability, Command, CommandBody, CommandId,
+    ContentBlock,
+};
 use stead_protocol::request::{
     ErrorCode, MAX_MESSAGE_LEN, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
 };
-use stead_protocol::thread::{Thread, ThreadOptions, ThreadState};
-use stead_protocol::thread_log::{EntryBody, Item, ItemId, ItemKind, Origin, ThreadId};
+use stead_protocol::server::Principal;
+use stead_protocol::thread::{
+    BackgroundWorkId, BackgroundWorkReport, Thread, ThreadOptions, ThreadState,
+};
+use stead_protocol::thread_log::{
+    ApprovalAnswer, ApprovalDecision, ApprovalOptionId, EntryBody, HarnessRequestId, Item, ItemId,
+    ItemKind, Origin, Patch, PromptAnswer, QuestionAnswer, Resolution, SubagentId, ThreadId,
+};
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::database::harness_sessions::SessionStart;
+use crate::database::open_requests::{
+    self, RequestPayload, RequestStatus, ResolvedBy, StoredRequest,
+};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, outbox, projects as db_projects, threads};
+use crate::harnesses::adapter::HarnessAdapter;
 use crate::mapper::MappingState;
 use crate::profile::Profiles;
 use crate::{handoff, random};
 
+pub mod index;
 mod options;
 
 pub use options::{rename_profile, set as set_options};
@@ -54,8 +74,26 @@ pub fn check(
                 })
         }
         RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
-        RequestBody::ThreadSend { text, .. } => {
+        RequestBody::ThreadSend { text, .. } | RequestBody::SubagentSteer { text, .. } => {
             check_text(text, MAX_MESSAGE_LEN, "message", ErrorCode::InvalidMessage)
+        }
+        RequestBody::ApprovalAnswer { message, .. } => message
+            .as_deref()
+            .filter(|text| text.len() > MAX_MESSAGE_LEN)
+            .map(|_| RequestError {
+                code: ErrorCode::InvalidAnswer,
+                message: format!(
+                    "an approval message can't be longer than {MAX_MESSAGE_LEN} bytes"
+                ),
+            }),
+        RequestBody::QuestionAnswer { answers, .. } => {
+            let texts = answers.iter().filter_map(|answer| answer.other.as_deref());
+            (texts.map(str::len).sum::<usize>() > MAX_MESSAGE_LEN).then(|| RequestError {
+                code: ErrorCode::InvalidAnswer,
+                message: format!(
+                    "what is typed for a question can't be longer than {MAX_MESSAGE_LEN} bytes in all"
+                ),
+            })
         }
         _ => None,
     }
@@ -108,7 +146,9 @@ pub fn create(
         parent: None,
     };
     threads::create(tx, &thread)?;
+    threads::touch_activity(tx, &thread.id, now)?;
     harness_sessions::create_first(tx, &thread.id)?;
+    index::publish(tx, &thread.id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadCreated {
         thread: Box::new(thread),
     }))
@@ -121,6 +161,7 @@ pub fn send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: String,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
     if threads::state(tx, thread_id)?.is_none() {
@@ -134,29 +175,33 @@ pub fn send(
     let item_id = add_item(tx, thread_id, session_index, kind, now)?;
     let prompt = Command::prompt_text(fresh_command_id(now)?, text.as_str());
     outbox::push(tx, thread_id, &prompt)?;
-    harness_sessions::update_mapping(tx, thread_id, |mapping| {
-        mapping.user_message_accepted(prompt.id, item_id.clone());
-    })?;
-    threads::set_state(tx, thread_id, ThreadState::Working)?;
+    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+    mapping.user_message_accepted(prompt.id, item_id.clone());
+    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+    threads::set_state(tx, thread_id, mapping.thread_state())?;
+    threads::set_resets_at(tx, thread_id, None)?;
+    threads::touch_activity(tx, thread_id, now)?;
+    index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadSent { item_id }))
 }
 
 /// Answers `thread_interrupt`: it queues the command that interrupts the Harness. An idle
-/// Thread is refused, because the command would interrupt its next Turn instead.
+/// Thread is refused, because the command would interrupt its next Turn instead. A Thread that
+/// is `waiting_on_user` during a running Turn can still be interrupted.
 pub fn interrupt(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    match threads::state(tx, thread_id)? {
-        None => return Ok(unknown_thread()),
-        Some(ThreadState::Working) => {}
-        Some(_) => {
-            return Ok(refuse(
-                ErrorCode::ThreadNotWorking,
-                "the Thread has no Turn to interrupt",
-            ));
-        }
+    if threads::state(tx, thread_id)?.is_none() {
+        return Ok(unknown_thread());
+    }
+    let mapping = harness_sessions::mapping(tx, thread_id)?;
+    if !mapping.is_working() {
+        return Ok(refuse(
+            ErrorCode::ThreadNotWorking,
+            "the Thread has no Turn to interrupt",
+        ));
     }
     let interrupt = Command::interrupt(fresh_command_id(now)?);
     outbox::push(tx, thread_id, &interrupt)?;
@@ -169,22 +214,448 @@ pub fn interrupt(
 pub fn start_fresh_session(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    match threads::state(tx, thread_id)? {
-        None => return Ok(unknown_thread()),
-        Some(ThreadState::Working) => {
-            return Ok(refuse(
-                ErrorCode::ThreadWorking,
-                "the Thread is working; interrupt it or wait for it first",
-            ));
-        }
-        Some(_) => {}
+    if threads::state(tx, thread_id)?.is_none() {
+        return Ok(unknown_thread());
     }
+    let mapping = harness_sessions::mapping(tx, thread_id)?;
+    if mapping.is_working() || mapping.has_open_requests() {
+        return Ok(refuse(
+            ErrorCode::ThreadWorking,
+            "the Thread is working; interrupt it or wait for it first",
+        ));
+    }
+    harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;
+    threads::set_state(tx, thread_id, ThreadState::Idle)?;
+    threads::set_resets_at(tx, thread_id, None)?;
+    threads::touch_activity(tx, thread_id, now)?;
     leave_session(tx, thread_id, SessionStart::Fresh, now)?;
     let session_index = next_message_session(tx, thread_id)?;
     add_item(tx, thread_id, session_index, ItemKind::FreshSession, now)?;
+    index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadFreshSessionStarted))
+}
+
+/// Answers `approval_answer`. The first valid answer wins, and a later one is told who gave it.
+/// Only the owner answers an approval, never another Thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "all parameters come directly from the request handler context"
+)]
+pub fn answer_approval(
+    tx: &mut WriteTx<'_>,
+    principal: Principal,
+    thread_id: &ThreadId,
+    request_id: HarnessRequestId,
+    option_id: ApprovalOptionId,
+    message: Option<String>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let request = match open_request(tx, thread_id, &request_id)? {
+        Ok(request) => request,
+        Err(refusal) => return Ok(refusal),
+    };
+    let RequestPayload::Approval { options } = &request.payload else {
+        return Ok(invalid_answer(
+            "that request is a question, not an approval",
+        ));
+    };
+    let is_chosen = |option: &&ApprovalOption| option.id.as_str() == option_id.as_str();
+    let Some(chosen) = options.iter().find(is_chosen) else {
+        let message = format!("approval request \"{request_id}\" has no option \"{option_id}\"");
+        return Ok(invalid_answer(&message));
+    };
+    let answer = ApprovalAnswer {
+        decision: match chosen.kind {
+            ApprovalOptionKind::AllowOnce => ApprovalDecision::AllowOnce,
+            ApprovalOptionKind::AllowAlways => ApprovalDecision::AllowAlways,
+            _ => ApprovalDecision::Deny,
+        },
+        option_id: Some(option_id),
+        message: message.clone(),
+    };
+    let settled = Settled {
+        status: RequestStatus::Answered,
+        by: ResolvedBy::from_principal(principal),
+        answer: serde_json::to_value(answer).expect("an answer serializes"),
+        command: CommandBody::AnswerApproval {
+            request_id: request.request_id.clone(),
+            option_id: chosen.id.clone(),
+            message,
+        },
+    };
+    settle_request(tx, thread_id, request, settled, profiles, now)?;
+    Ok(Outcome::Result(ResponseBody::ApprovalAnswered))
+}
+
+/// Answers `question_answer`. An answer that doesn't fit its question is refused, and leaves it
+/// open and nothing recorded.
+pub fn answer_question(
+    tx: &mut WriteTx<'_>,
+    principal: Principal,
+    thread_id: &ThreadId,
+    request_id: HarnessRequestId,
+    answers: Vec<PromptAnswer>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let by = ResolvedBy::from_principal(principal);
+    answer_question_as(tx, by, thread_id, request_id, answers, profiles, now)
+}
+
+/// Does what [`answer_question`] does for another Thread, `answering_thread`, whose agent gives
+/// the answer. That is for a Delegated thread's parent (M4).
+pub fn answer_question_by_thread(
+    tx: &mut WriteTx<'_>,
+    answering_thread: ThreadId,
+    thread_id: &ThreadId,
+    request_id: HarnessRequestId,
+    answers: Vec<PromptAnswer>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let by = ResolvedBy::Thread {
+        thread_id: answering_thread,
+    };
+    answer_question_as(tx, by, thread_id, request_id, answers, profiles, now)
+}
+
+fn answer_question_as(
+    tx: &mut WriteTx<'_>,
+    by: ResolvedBy,
+    thread_id: &ThreadId,
+    request_id: HarnessRequestId,
+    answers: Vec<PromptAnswer>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let request = match open_request(tx, thread_id, &request_id)? {
+        Ok(request) => request,
+        Err(refusal) => return Ok(refusal),
+    };
+    let RequestPayload::Question { questions } = &request.payload else {
+        return Ok(not_a_question());
+    };
+    let to_harness = |answer: &PromptAnswer| HarnessQuestionAnswer {
+        question_id: QuestionId::new(answer.prompt_id.as_str()),
+        selected: answer
+            .choices
+            .iter()
+            .map(|id| OptionId::new(id.as_str()))
+            .collect(),
+        text: answer.other.clone(),
+    };
+    let harness_answers: Vec<_> = answers.iter().map(to_harness).collect();
+    if let Err(error) = check_answers(questions, &harness_answers) {
+        return Ok(invalid_answer(&error.to_string()));
+    }
+    // The adapter can have rules of its own, such as the format of a field in an ACP form.
+    if let Some(process) = harness_sessions::current(tx, thread_id)?.process
+        && let Ok(adapter) = HarnessAdapter::restore(&process.adapter_state)
+    {
+        match adapter.check_answers(&request.request_id, &harness_answers) {
+            Ok(()) | Err(AnswerError::NotOpen) => {}
+            Err(error) => return Ok(invalid_answer(&error.to_string())),
+        }
+    }
+    let settled = Settled {
+        status: RequestStatus::Answered,
+        by,
+        answer: serde_json::to_value(QuestionAnswer::Answered { answers })
+            .expect("an answer serializes"),
+        command: CommandBody::AnswerQuestion {
+            request_id: request.request_id.clone(),
+            answers: harness_answers,
+        },
+    };
+    settle_request(tx, thread_id, request, settled, profiles, now)?;
+    Ok(Outcome::Result(ResponseBody::QuestionAnswered))
+}
+
+/// Answers `question_dismiss`.
+pub fn dismiss_question(
+    tx: &mut WriteTx<'_>,
+    principal: Principal,
+    thread_id: &ThreadId,
+    request_id: HarnessRequestId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let request = match open_request(tx, thread_id, &request_id)? {
+        Ok(request) => request,
+        Err(refusal) => return Ok(refusal),
+    };
+    if !matches!(request.payload, RequestPayload::Question { .. }) {
+        return Ok(not_a_question());
+    }
+    let settled = Settled {
+        status: RequestStatus::Dismissed,
+        by: ResolvedBy::from_principal(principal),
+        answer: serde_json::to_value(QuestionAnswer::Dismissed).expect("an answer serializes"),
+        command: CommandBody::DismissQuestion {
+            request_id: request.request_id.clone(),
+        },
+    };
+    settle_request(tx, thread_id, request, settled, profiles, now)?;
+    Ok(Outcome::Result(ResponseBody::QuestionDismissed))
+}
+
+/// The open approval request or question that `request_id` names, or the refusal that says why
+/// it can't be answered.
+fn open_request(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+    request_id: &HarnessRequestId,
+) -> rusqlite::Result<Result<StoredRequest, Outcome>> {
+    if threads::state(tx, thread_id)?.is_none() {
+        return Ok(Err(unknown_thread()));
+    }
+    let request = open_requests::get(tx, thread_id, &RequestId::new(request_id.as_str()))?;
+    Ok(match request {
+        None => Err(refuse(
+            ErrorCode::UnknownRequestId,
+            "there is no such approval request or question on this Thread",
+        )),
+        Some(request) if request.status != RequestStatus::Open => Err(already_answered(&request)),
+        Some(request) => Ok(request),
+    })
+}
+
+/// How a request that was open is settled.
+struct Settled {
+    status: RequestStatus,
+    by: ResolvedBy,
+    /// The answer for the Thread log.
+    answer: Value,
+    /// What tells the Harness.
+    command: CommandBody,
+}
+
+/// Settles an open request: in the Thread log, in the Thread's state, and with the Harness.
+fn settle_request(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    request: StoredRequest,
+    settled: Settled,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Settled {
+        status,
+        by,
+        answer,
+        command,
+    } = settled;
+    let StoredRequest {
+        request_id,
+        item_id,
+        ..
+    } = request;
+    open_requests::resolve(tx, thread_id, &request_id, status, Some(&by))?;
+    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+    mapping.resolve_request(&request_id);
+    let resolution = Resolution {
+        answer,
+        device_id: by.device_id(),
+        thread_id: by.thread_id(),
+    };
+    let entry = NewEntry {
+        timestamp: now,
+        turn_id: mapping.current_turn_id().cloned(),
+        body: EntryBody::Patch {
+            item_id,
+            patch: Patch::Resolve { resolution },
+        },
+    };
+    thread_log::append(tx, thread_id, entry)?;
+    outbox::push(
+        tx,
+        thread_id,
+        &Command::new(fresh_command_id(now)?, command),
+    )?;
+    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+    threads::set_state(tx, thread_id, mapping.thread_state())?;
+    if !matches!(by, ResolvedBy::Thread { .. }) {
+        threads::touch_activity(tx, thread_id, now)?;
+    }
+    index::publish(tx, thread_id, profiles, now)
+}
+
+/// Stops one running Subagent on `thread_id` where live capabilities advertise
+/// [`Capability::StopSubagent`].
+pub fn stop_subagent(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    subagent_id: &SubagentId,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let scope = match running_subagent(tx, thread_id, subagent_id, Capability::StopSubagent)? {
+        Ok(scope) => scope,
+        Err(refusal) => return Ok(refusal),
+    };
+    let command = Command::new(
+        fresh_command_id(now)?,
+        CommandBody::StopSubagent { subagent: scope },
+    );
+    outbox::push(tx, thread_id, &command)?;
+    Ok(Outcome::Result(ResponseBody::SubagentStopRequested))
+}
+
+/// Moves one running Subagent on `thread_id` to the background where live capabilities advertise
+/// [`Capability::BackgroundSubagent`].
+pub fn background_subagent(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    subagent_id: &SubagentId,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let scope = match running_subagent(tx, thread_id, subagent_id, Capability::BackgroundSubagent)?
+    {
+        Ok(scope) => scope,
+        Err(refusal) => return Ok(refusal),
+    };
+    let command = Command::new(
+        fresh_command_id(now)?,
+        CommandBody::BackgroundSubagent { subagent: scope },
+    );
+    outbox::push(tx, thread_id, &command)?;
+    Ok(Outcome::Result(ResponseBody::SubagentBackgroundRequested))
+}
+
+/// Sends a steer message to one running Subagent on `thread_id` where live capabilities advertise
+/// [`Capability::SteerSubagent`].
+pub fn steer_subagent(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    subagent_id: &SubagentId,
+    text: String,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let scope = match running_subagent(tx, thread_id, subagent_id, Capability::SteerSubagent)? {
+        Ok(scope) => scope,
+        Err(refusal) => return Ok(refusal),
+    };
+    let command = Command::new(
+        fresh_command_id(now)?,
+        CommandBody::SteerSubagent {
+            subagent: scope,
+            content: vec![ContentBlock::text(text)],
+        },
+    );
+    outbox::push(tx, thread_id, &command)?;
+    threads::touch_activity(tx, thread_id, now)?;
+    index::publish(tx, thread_id, profiles, now)?;
+    Ok(Outcome::Result(ResponseBody::SubagentSteerRequested))
+}
+
+/// Stops one entry of Background work on `thread_id` where live capabilities advertise
+/// [`Capability::StopBackgroundWork`].
+pub fn stop_background_work(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    work_id: &BackgroundWorkId,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    if threads::state(tx, thread_id)?.is_none() {
+        return Ok(unknown_thread());
+    }
+    let session = harness_sessions::current(tx, thread_id)?;
+    let supported = session.process.is_some()
+        && session
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.supports(Capability::StopBackgroundWork));
+    if !supported {
+        return Ok(refuse(
+            ErrorCode::UnsupportedCapability,
+            "the running Harness does not support stopping Background work",
+        ));
+    }
+    let exists = matches!(
+        &session.background_work,
+        BackgroundWorkReport::Reported { entries }
+            if entries.iter().any(|entry| entry.id == *work_id)
+    );
+    if !exists {
+        return Ok(refuse(
+            ErrorCode::UnknownBackgroundWork,
+            "there is no such active Background work on this Thread",
+        ));
+    }
+    let command = Command::new(
+        fresh_command_id(now)?,
+        CommandBody::StopBackgroundWork {
+            work: HarnessBackgroundWorkId::new(work_id.as_str()),
+        },
+    );
+    outbox::push(tx, thread_id, &command)?;
+    Ok(Outcome::Result(ResponseBody::BackgroundWorkStopRequested))
+}
+
+/// Verifies the Thread exists, its live process advertises `capability`, and `subagent_id` names
+/// a currently running Subagent, returning its Harness scope.
+fn running_subagent(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+    subagent_id: &SubagentId,
+    capability: Capability,
+) -> rusqlite::Result<Result<stead_harness::SubagentScope, Outcome>> {
+    if threads::state(tx, thread_id)?.is_none() {
+        return Ok(Err(unknown_thread()));
+    }
+    let session = harness_sessions::current(tx, thread_id)?;
+    let supported = session.process.is_some()
+        && session
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.supports(capability));
+    if !supported {
+        return Ok(Err(refuse(
+            ErrorCode::UnsupportedCapability,
+            "the running Harness does not support this Subagent control",
+        )));
+    }
+    let mapping = harness_sessions::mapping(tx, thread_id)?;
+    let Some(scope) = mapping.subagent_scope(subagent_id).cloned() else {
+        return Ok(Err(refuse(
+            ErrorCode::UnknownSubagent,
+            "there is no such Subagent on this Thread",
+        )));
+    };
+    if !mapping.is_subagent_running(&scope) {
+        return Ok(Err(refuse(
+            ErrorCode::UnknownSubagent,
+            "that Subagent is no longer running",
+        )));
+    }
+    Ok(Ok(scope))
+}
+
+/// Refuses an answer to a request that has been settled, and says by whom.
+fn already_answered(request: &StoredRequest) -> Outcome {
+    let what = match request.payload {
+        RequestPayload::Approval { .. } => "approval request",
+        RequestPayload::Question { .. } => "question",
+    };
+    let how = match (request.status, &request.resolved_by) {
+        (RequestStatus::Dismissed, Some(by)) => format!("dismissed by {}", by.describe()),
+        (_, Some(by)) => format!("answered by {}", by.describe()),
+        (_, None) => "cancelled".to_owned(),
+    };
+    let message = format!("{what} \"{}\" was already {how}", request.request_id);
+    refuse(ErrorCode::AlreadyAnswered, &message)
+}
+
+fn not_a_question() -> Outcome {
+    invalid_answer("that request is an approval, not a question")
+}
+
+fn invalid_answer(message: &str) -> Outcome {
+    refuse(ErrorCode::InvalidAnswer, message)
 }
 
 /// Has a Thread go on in another Harness session, which starts with `start`: at once, or, while a

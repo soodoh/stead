@@ -17,7 +17,25 @@
 				"command": "cargo publish"
 			},
 			"title": "cargo publish",
-			"can_always_allow": true
+			"can_always_allow": true,
+			"reason": "Publishing pushes to crates.io",
+			"options": [
+				{
+					"id": "allow",
+					"kind": "allow_once",
+					"label": "Allow once"
+				},
+				{
+					"id": "allow_always",
+					"kind": "allow_always",
+					"label": "Always allow"
+				},
+				{
+					"id": "deny",
+					"kind": "deny_once",
+					"label": "Deny"
+				}
+			]
 		}
 	}
 }

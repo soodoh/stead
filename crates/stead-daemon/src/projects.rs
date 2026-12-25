@@ -390,6 +390,7 @@ impl Monitor {
             }
         });
 
+        let link_profiles = profiles.clone();
         let mut root_state = roots::WatchState::new(
             watcher,
             Arc::clone(&database),
@@ -406,8 +407,8 @@ impl Monitor {
             .name("steady-projects".to_owned())
             .spawn(move || {
                 // What can have changed while no Steady ran.
-                let caught_up =
-                    refresh_remotes(&database, clock()).and_then(|()| link_threads(&database));
+                let caught_up = refresh_remotes(&database, clock())
+                    .and_then(|()| link_threads(&database, &link_profiles, clock()));
                 if let Err(error) = caught_up {
                     tracing::warn!(%error, "cannot catch up with the Projects' repositories");
                 }
@@ -650,9 +651,14 @@ fn insert_project(
     Ok(Ok(project))
 }
 
-/// Links every Thread that is in no Project to the one its directory is in, if there is one. A
-/// Thread that is created from now on finds its Project itself.
-pub(crate) fn link_threads(database: &Database) -> rusqlite::Result<()> {
+/// Links every Thread that is in no Project to the one its directory is in, if there is one,
+/// and republishes each linked Thread's Environment index record. A Thread that is created from
+/// now on finds its Project itself.
+pub(crate) fn link_threads(
+    database: &Database,
+    profiles: &ProfileSource,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
     let (paths, unlinked) = database.read(|connection| {
         Ok((
             db_projects::paths(connection)?,
@@ -678,9 +684,12 @@ pub(crate) fn link_threads(database: &Database) -> rusqlite::Result<()> {
     if inside.is_empty() {
         return Ok(());
     }
+    let current_profiles = profiles.current();
     database.write(move |tx| {
         for (thread_id, repo) in &inside {
-            db_threads::link_to_project_at(tx, thread_id, repo)?;
+            if db_threads::link_to_project_at(tx, thread_id, repo)? {
+                crate::threads::index::publish(tx, thread_id, &current_profiles, now)?;
+            }
         }
         Ok(())
     })
@@ -709,7 +718,7 @@ fn add(
     })?;
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectAdded { .. })) {
         refresh_live_settings(ctx);
-        link_threads(&ctx.database)?;
+        link_threads(&ctx.database, &ctx.profiles, now)?;
     }
     Ok(outcome)
 }
@@ -979,7 +988,7 @@ fn move_project(
 
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectMoved { .. })) {
         refresh_live_settings(ctx);
-        link_threads(&ctx.database)?;
+        link_threads(&ctx.database, &ctx.profiles, now)?;
     }
     Ok(outcome)
 }
@@ -991,6 +1000,7 @@ fn remove(
     force: bool,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
+    let current_profiles = ctx.profiles.current();
     remove_or_delete(
         ctx,
         key,
@@ -1014,7 +1024,7 @@ fn remove(
             if thread_count > 0 && !force {
                 return Ok(project_has_threads(thread_count));
             }
-            db_projects::remove(tx, &project_id, now)?;
+            db_projects::remove(tx, &project_id, &current_profiles, now)?;
             Ok(Outcome::Result(ResponseBody::ProjectRemoved))
         },
     )

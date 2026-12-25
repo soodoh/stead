@@ -5,7 +5,7 @@ use stead_protocol::ControlFrame;
 use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::stream::ThreadLogSnapshotChunk;
 use stead_protocol::thread_log::limit::{MAX_ITEM_LEN, TextBudget, cut_item, cut_new_item};
-use stead_protocol::thread_log::{Item, ItemKind};
+use stead_protocol::thread_log::{Item, ItemKind, Resolution};
 
 // Spelled out rather than taken from `limit::CUT_MARKER`, so the tests pin what users see.
 const MARKER: &str = "\n[Steady cut this short: it was too long to send]";
@@ -158,4 +158,28 @@ fn an_item_cut_to_the_limit_fits_in_a_frame() {
         },
     ));
     assert!(length_prefixed::encode(&frame).is_ok());
+}
+
+#[test]
+fn an_answer_as_long_as_can_be_still_fits_beside_what_it_answers() {
+    use stead_protocol::request::MAX_MESSAGE_LEN;
+
+    let long = "x".repeat(MAX_ITEM_LEN - 1024);
+    let approval = json!({ "type": "approval_request", "request_id": "r", "tool_name": "Write",
+        "tool_kind": "edit", "input": { "content": long }, "title": "Write",
+        "can_always_allow": false });
+    let question = json!({ "type": "question", "request_id": "r", "blocking": true,
+        "prompts": [{ "id": "p", "text": long, "choices": [], "multi_select": false,
+            "free_text": true, "required": true }] });
+    // Each of these takes six bytes as JSON.
+    let answer = "\u{1}".repeat(MAX_MESSAGE_LEN);
+    for kind in [approval, question] {
+        let (mut item, _) = cut_new_item(item(kind));
+        item.resolution = Some(Resolution {
+            answer: json!({ "message": answer }),
+            device_id: None,
+            thread_id: None,
+        });
+        assert!(json_len(&item) <= MAX_ITEM_LEN);
+    }
 }

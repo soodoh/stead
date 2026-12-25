@@ -167,7 +167,13 @@ fn a_new_thread_launches_its_harness_as_its_profile_and_options_say() {
     thread.send("Hi");
     assert_eq!(
         shape(&thread.wait_for_turns(1)),
-        ["user: Hi", "started", "assistant: Hello", "completed"]
+        [
+            "user: Hi",
+            "started",
+            "assistant: Hello",
+            "context: 10/None",
+            "completed"
+        ]
     );
     let (_, args) = &claude.launches()[0];
     assert!(args.starts_with("--no-chrome "), "{args}");
@@ -311,7 +317,15 @@ fn a_switch_within_the_continuation_key_resumes_the_session_after_the_turn() {
         said[3..5],
         ["profile: claude to loud (Native)", "user: Next"]
     );
-    assert_eq!(said[6..], ["started", "assistant: Loud", "completed"]);
+    assert_eq!(
+        said[7..],
+        [
+            "started",
+            "assistant: Loud",
+            "context: 10/None",
+            "completed"
+        ]
+    );
     assert!(sessions(&items).iter().all(|&index| index == 0));
     assert_eq!(
         claude.received(),
@@ -359,14 +373,16 @@ fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
             "assistant: Working",
             "profile: claude to work (Handoff)",
             "user: Next",
+            "context: 10/None",
             "interrupted: User",
             "started",
             "assistant: Elsewhere",
+            "context: 10/None",
             "completed"
         ]
     );
     // The Turn that ran goes on in the old session.
-    assert_eq!(sessions(&items), [0, 0, 0, 1, 1, 0, 1, 1, 1]);
+    assert_eq!(sessions(&items), [0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1]);
     let launches = claude.launches();
     let session = |launch: usize| session_after(&launches[launch].1, "--session-id");
     assert!(session(1).is_some() && session(1) != session(0));
@@ -377,8 +393,8 @@ fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
     claude.script(&turns(&["Back"]));
     thread.send("Again");
     let items = thread.wait_for_turns(3);
-    assert_eq!(shape(&items)[9], "profile: work to claude (Handoff)");
-    assert_eq!(sessions(&items)[9..], [2; 5]);
+    assert_eq!(shape(&items)[11], "profile: work to claude (Handoff)");
+    assert_eq!(sessions(&items)[11..], [2; 6]);
     let launches = claude.launches();
     assert!(session_after(&launches[2].1, "--session-id").is_some());
 }
@@ -552,16 +568,17 @@ fn a_fresh_session_leaves_everything_before_it_behind() {
     thread.send("Hi");
     let items = thread.wait_for_turns(2);
     assert_eq!(
-        shape(&items)[4..],
+        shape(&items)[5..],
         [
             "fresh session",
             "user: Hi",
             "started",
             "assistant: Who are you?",
+            "context: 10/None",
             "completed"
         ]
     );
-    assert_eq!(sessions(&items), [0, 0, 0, 0, 1, 1, 1, 1, 1]);
+    assert_eq!(sessions(&items), [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
     let launches = claude.launches();
     assert_eq!(launches.len(), 2);
     let session = |launch: usize| session_after(&launches[launch].1, "--session-id");
@@ -575,7 +592,7 @@ fn a_fresh_session_leaves_everything_before_it_behind() {
     thread.send("Hi again");
     let items = thread.wait_for_turns(3);
     let current = items.last().unwrap().session_index;
-    assert!(sessions(&items)[11..].iter().all(|&index| index == current));
+    assert!(sessions(&items)[13..].iter().all(|&index| index == current));
     assert!(session_after(&claude.launches()[2].1, "--session-id").is_some());
 }
 
@@ -672,7 +689,7 @@ fn a_profile_that_moves_its_home_starts_another_session() {
     claude.script(&turns(&["Two"]));
     thread.send("Second");
     let items = thread.wait_for_turns(2);
-    assert_eq!(sessions(&items)[4..], [1; 4]);
+    assert_eq!(sessions(&items)[5..], [1; 5]);
     // The old home's sessions aren't there.
     assert!(session_after(&claude.launches()[1].1, "--session-id").is_some());
 }
@@ -758,7 +775,7 @@ fn a_thread_follows_its_harness_to_another_session() {
     let thread = Follower::of_a_new_thread(&home);
     thread.send("/clear");
     let items = thread.wait_for_turns(1);
-    assert_eq!(sessions(&items), [0, 0, 1, 1]);
+    assert_eq!(sessions(&items), [0, 0, 0, 0, 1, 1, 1]);
 
     let thread_id = thread.stop_with(steady);
     let (holder, _) = claude.launches()[0];
@@ -769,7 +786,7 @@ fn a_thread_follows_its_harness_to_another_session() {
     let thread = Follower::follow(home.connect().0, thread_id);
     thread.send("Hi");
     let items = thread.wait_for_turns(2);
-    assert_eq!(sessions(&items)[4..], [1; 4]);
+    assert_eq!(sessions(&items)[7..], [1; 5]);
     let resumed = session_after(&claude.launches()[1].1, "--resume");
     assert_eq!(resumed.as_deref(), Some(OTHER));
 }
@@ -1023,7 +1040,9 @@ fn pi_takes_a_new_model_with_a_new_process_and_an_interrupt_after_a_second() {
     thread.send("go");
     let has_started = |turns| {
         move |items: &[Item]| {
-            let started = items.iter().filter(|it| it.kind == ItemKind::TurnStarted);
+            let started = items
+                .iter()
+                .filter(|it| matches!(it.kind, ItemKind::TurnStarted { .. }));
             started.count() == turns
         }
     };
@@ -1051,7 +1070,9 @@ fn a_harness_that_cannot_change_its_model_gets_it_with_the_next_process() {
     let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
     thread.send("go");
     let started = |items: &[Item]| {
-        let started = items.iter().filter(|it| it.kind == ItemKind::TurnStarted);
+        let started = items
+            .iter()
+            .filter(|it| matches!(it.kind, ItemKind::TurnStarted { .. }));
         started.count()
     };
     thread.wait_until("the Turn", |items| started(items) == 1);
@@ -1241,7 +1262,7 @@ fn options_during_a_pending_switch_use_the_target_harness_and_do_not_widen_the_r
     let started = |items: &[Item]| {
         items
             .iter()
-            .filter(|it| it.kind == ItemKind::TurnStarted)
+            .filter(|it| matches!(it.kind, ItemKind::TurnStarted { .. }))
             .count()
     };
     thread.wait_until("the pi Turn", |items| started(items) == 2);
@@ -1473,7 +1494,7 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
             said[switch_at], "profile: pi to claude (Handoff)",
             "{first}: {said:?}"
         );
-        assert_eq!(sessions(&items)[switch_at..], [1; 5], "{first}: {items:?}");
+        assert_eq!(sessions(&items)[switch_at..], [1; 6], "{first}: {items:?}");
         assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
     }
 
@@ -1507,7 +1528,7 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
         said[switch_at], "profile: pi to claude (Handoff)",
         "{said:?}"
     );
-    assert_eq!(sessions(&items)[switch_at..], [2; 5], "{items:?}");
+    assert_eq!(sessions(&items)[switch_at..], [2; 6], "{items:?}");
     assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
 
     // Moving the profile's home after an unsaved refused prompt starts a Recovery Handoff too.
@@ -1554,7 +1575,7 @@ fn switching_from_acp_to_claude_after_refused_session_new_records_a_handoff() {
         said[switch_at], "profile: gemini to claude (Handoff)",
         "{said:?}"
     );
-    assert_eq!(sessions(&items)[switch_at..], [1; 5], "{items:?}");
+    assert_eq!(sessions(&items)[switch_at..], [1; 6], "{items:?}");
     assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
 }
 
@@ -1587,7 +1608,7 @@ fn switching_after_a_failed_launch_compares_with_the_old_profiles_continuation_k
     let items = work.wait_for_turns(2);
     let said = shape(&items);
     assert_eq!(said[4], "profile: work to claude (Handoff)", "{said:?}");
-    assert_eq!(sessions(&items)[4..], [1; 5], "{items:?}");
+    assert_eq!(sessions(&items)[4..], [1; 6], "{items:?}");
 
     // `same` shares `claude`'s Continuation key, so switching after a failed launch stays Native.
     let same = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("same")));

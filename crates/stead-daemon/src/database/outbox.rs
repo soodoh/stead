@@ -163,7 +163,8 @@ pub fn remove(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Result<
 /// No command outlives two processes that count, so one that no process takes can't start them
 /// forever.
 /// Nor does an interrupt outlive the message it was meant for, or a change to how the Harness
-/// runs its process: the next one is launched with what the Thread runs on.
+/// runs its process: the next one is launched with what the Thread runs on. What was for a
+/// request, a Subagent or Background work goes too, since those ended with the process.
 pub fn settle(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -191,7 +192,14 @@ pub fn settle(
             CommandBody::SetAccessLevel { .. }
             | CommandBody::SetPlanMode { .. }
             | CommandBody::SetModel { .. }
-            | CommandBody::SetEffort { .. } => true,
+            | CommandBody::SetEffort { .. }
+            | CommandBody::AnswerApproval { .. }
+            | CommandBody::AnswerQuestion { .. }
+            | CommandBody::DismissQuestion { .. }
+            | CommandBody::StopSubagent { .. }
+            | CommandBody::BackgroundSubagent { .. }
+            | CommandBody::SteerSubagent { .. }
+            | CommandBody::StopBackgroundWork { .. } => true,
             _ => false,
         };
         if is_over {

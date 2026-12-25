@@ -189,11 +189,13 @@ export function fold(items: readonly Item[], entry: Entry): Item[] {
 				return [...items];
 			}
 			const next = [...items];
-			next[at] = {
-				...target,
-				used_tokens: patch.used_tokens,
-				window_tokens: patch.window_tokens,
-			};
+			const updated = { ...target, used_tokens: patch.used_tokens };
+			if (patch.window_tokens != null) {
+				updated.window_tokens = patch.window_tokens;
+			} else {
+				delete updated.window_tokens;
+			}
+			next[at] = updated;
 			return next;
 		}
 		case "set_anchor": {

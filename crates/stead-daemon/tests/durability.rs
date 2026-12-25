@@ -364,10 +364,14 @@ fn arrives_exactly_once(
     }
 
     let items = client.thread.items();
-    let (messages, done): (Vec<_>, Vec<_>) = items
+    let (messages, rest): (Vec<_>, Vec<_>) = items
         .iter()
         .cloned()
         .partition(|item| matches!(item.kind, ItemKind::UserMessage { .. }));
+    let (context, done): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|item| matches!(item.kind, ItemKind::ContextUsage { .. }));
+    assert_eq!(context.len(), 1 + ROUNDS * POINTS.len());
     assert_eq!(shape(&done), scripted_items());
     let said: Vec<_> = sent.iter().map(|text| format!("user: {text}")).collect();
     assert_eq!(shape(&messages), said);

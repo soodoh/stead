@@ -97,6 +97,7 @@ pub(super) fn status_mark(status: ItemStatus) -> Span<'static> {
         ItemStatus::InProgress => ("●", Color::Yellow),
         ItemStatus::Completed => ("✓", Color::Green),
         ItemStatus::Failed => ("✗", Color::Red),
+        ItemStatus::Stopped => ("■", Color::Yellow),
     };
     gutter(mark).fg(color)
 }
@@ -459,10 +460,14 @@ impl Call<'_> {
             told.extend(field_in(self.input, PATH));
             told.extend(edit.told);
         } else {
-            rows.extend(in_full(&self.name(), bold, width));
+            let name = self.name();
+            if !name.is_empty() {
+                rows.extend(in_full(&name, bold, width));
+            }
             if !self.is_name(title) {
                 let is_given = self.is_given(title);
-                rows.extend(given_in_full(title, is_given, Style::new(), width));
+                let style = if name.is_empty() { bold } else { Style::new() };
+                rows.extend(given_in_full(title, is_given, style, width));
             }
         }
         match self.input {

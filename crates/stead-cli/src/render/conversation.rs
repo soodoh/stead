@@ -671,7 +671,7 @@ impl<'a> Conversation<'a> {
         match &item.kind {
             // The statusline has the place for the context window, and the others have blocks of
             // their own.
-            ItemKind::TurnStarted
+            ItemKind::TurnStarted { .. }
             | ItemKind::ContextUsage { .. }
             | ItemKind::Reasoning { .. }
             | ItemKind::ToolCall { .. }

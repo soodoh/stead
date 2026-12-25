@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use stead_harness::{Anchor, Capabilities, NativeSessionId, StateBlob};
 use stead_holder::paths::HolderId;
 use stead_protocol::Timestamp;
+use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand};
 use stead_protocol::thread_log::{HandoffReason, ThreadId};
 
 use super::holders::decode_id;
@@ -49,6 +50,10 @@ pub struct HarnessSession {
     pub continuation_key: Option<ContinuationKey>,
     /// What it supports, as the Harness last reported.
     pub capabilities: Option<Capabilities>,
+    /// Slash commands and skills advertised by the running Harness.
+    pub commands: Vec<HarnessCommand>,
+    /// Live Background work reported by the running Harness.
+    pub background_work: BackgroundWorkReport,
     /// The last Harness-native anchor seen on an unscoped event of this session.
     pub last_anchor: Option<Anchor>,
     /// A pending Claude Rewind cut that has not yet persisted a Turn to disk.
@@ -158,9 +163,11 @@ pub fn follow(
     tx.prepare_cached(current!(
         "INSERT INTO harness_sessions
          (thread_id, session_index, start, native_id, resumable, harness_version, capabilities,
-          mapping_state, holder_id, adapter_state, continuation_key, runs_with)
+          commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
+          runs_with)
          SELECT thread_id, session_index + 1, ?2, ?3, ?4, harness_version, capabilities,
-             mapping_state, holder_id, adapter_state, continuation_key, runs_with
+             commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
+             runs_with
          FROM harness_sessions"
     ))?
     .execute(params![
@@ -187,20 +194,21 @@ pub fn current_optional(
     connection
         .prepare_cached(current!(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
-                 last_anchor, pending_rewind, holder_id, adapter_state, runs_with, process_stale
+                 commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
+                 runs_with, process_stale
              FROM harness_sessions"
         ))?
         .query_row([thread_id.as_str()], |row| {
             let holder_id = row
-                .get::<_, Option<String>>(8)?
-                .map(|text| decode_id(text, 8))
+                .get::<_, Option<String>>(10)?
+                .map(|text| decode_id(text, 10))
                 .transpose()?;
             let process = match holder_id {
                 Some(holder_id) => Some(SessionProcess {
                     holder_id,
-                    adapter_state: json::get(row, 9)?,
-                    runs_with: json::get_optional(row, 10)?,
-                    stale: row.get(11)?,
+                    adapter_state: json::get(row, 11)?,
+                    runs_with: json::get_optional(row, 12)?,
+                    stale: row.get(13)?,
                 }),
                 None => None,
             };
@@ -211,8 +219,11 @@ pub fn current_optional(
                 resumable: row.get(3)?,
                 continuation_key: json::get_optional(row, 4)?,
                 capabilities: json::get_optional(row, 5)?,
-                last_anchor: json::get_optional(row, 6)?,
-                pending_rewind: json::get_optional(row, 7)?,
+                commands: json::get_optional::<Vec<HarnessCommand>>(row, 6)?.unwrap_or_default(),
+                background_work: json::get_optional::<BackgroundWorkReport>(row, 7)?
+                    .unwrap_or_default(),
+                last_anchor: json::get_optional(row, 8)?,
+                pending_rewind: json::get_optional(row, 9)?,
                 process,
             })
         })
@@ -263,11 +274,12 @@ pub fn start_process(
     continuation_key: &ContinuationKey,
     process: &SessionProcess,
 ) -> rusqlite::Result<()> {
-    // What it supports is known again once the Harness says so.
+    // What it supports, its commands and its Background work are known again once the Harness says so.
     tx.prepare_cached(current!(
         "UPDATE harness_sessions
-         SET native_id = ?2, continuation_key = ?3, capabilities = NULL, holder_id = ?4,
-             adapter_state = ?5, runs_with = ?6, process_stale = 0"
+         SET native_id = ?2, continuation_key = ?3, capabilities = NULL, commands = NULL,
+             background_work = NULL, holder_id = ?4, adapter_state = ?5, runs_with = ?6,
+             process_stale = 0"
     ))?
     .execute(params![
         thread_id.as_str(),
@@ -318,9 +330,35 @@ pub fn set_adapter_state(
 pub fn end_process(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     tx.prepare_cached(current!(
         "UPDATE harness_sessions
-         SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0"
+         SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0,
+             commands = NULL"
     ))?
     .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
+/// Records the slash commands and skills advertised by the running Harness.
+pub fn set_commands(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    commands: &[HarnessCommand],
+) -> rusqlite::Result<()> {
+    let encoded = (!commands.is_empty())
+        .then(|| json::encode(&commands))
+        .transpose()?;
+    tx.prepare_cached(current!("UPDATE harness_sessions SET commands = ?2"))?
+        .execute(params![thread_id.as_str(), encoded])?;
+    Ok(())
+}
+
+/// Records what is known about the running Harness's Background work.
+pub fn set_background_work(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    report: &BackgroundWorkReport,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!("UPDATE harness_sessions SET background_work = ?2"))?
+        .execute(params![thread_id.as_str(), json::encode(report)?])?;
     Ok(())
 }
 

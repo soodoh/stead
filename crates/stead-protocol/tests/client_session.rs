@@ -15,7 +15,7 @@ use stead_protocol::stream::{
     Cursor, Epoch, SubscriptionId, TerminalResync, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
 };
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::{Item, ItemId, ItemKind, Items, Origin, ThreadId};
+use stead_protocol::thread_log::{Item, ItemId, ItemKind, Items, Origin, ThreadId, TurnCause};
 use stead_protocol::{ControlFrame, Nonce};
 
 fn build() -> Build {
@@ -244,7 +244,9 @@ fn item(id: &str) -> Item {
         origin: Origin::Live,
         rewound_by: None,
         resolution: None,
-        kind: ItemKind::TurnStarted,
+        kind: ItemKind::TurnStarted {
+            cause: TurnCause::Message,
+        },
     }
 }
 
