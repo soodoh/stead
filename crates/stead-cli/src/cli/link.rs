@@ -1,6 +1,6 @@
 //! One command's use of the connection: requests, their responses and the events between.
 
-use std::io;
+use std::io::{self, Write};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,36 @@ impl Failure {
             };
         }
         Self::request(format!("can't write the output: {error}"))
+    }
+}
+
+/// Error returned when Steady responds with a variant a command does not expect.
+pub(super) fn unexpected_response() -> Failure {
+    Failure::request("Steady answered with something this stead doesn't expect")
+}
+
+/// Writes `line` followed by a newline and flushes `stdout`.
+pub(super) fn write_line(stdout: &mut impl Write, line: &str) -> Result<(), Failure> {
+    stdout
+        .write_all(line.as_bytes())
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush())
+        .map_err(|error| Failure::output(&error))
+}
+
+/// Prints a command outcome as JSON with `--json`, nothing with `--quiet`, or `plain` otherwise.
+pub(super) fn report_outcome(
+    cli: &super::Cli,
+    stdout: &mut impl Write,
+    json: &serde_json::Value,
+    plain: &str,
+) -> Result<(), Failure> {
+    if cli.json {
+        write_line(stdout, &json.to_string())
+    } else if cli.quiet {
+        Ok(())
+    } else {
+        write_line(stdout, plain)
     }
 }
 
@@ -129,20 +159,28 @@ impl<'a> Link<'a> {
     pub fn call(
         &mut self,
         body: RequestBody,
-        mut meanwhile: impl FnMut(ClientEvent),
+        meanwhile: impl FnMut(ClientEvent),
     ) -> Result<ResponseBody, Failure> {
+        match self.request_outcome(body, meanwhile)? {
+            Outcome::Result(response) => Ok(response),
+            Outcome::Error(error) => Err(Failure::request(error.message)),
+        }
+    }
+
+    /// Sends `body` and returns the raw [`Outcome`], handing every event that arrives first to
+    /// `meanwhile`.
+    pub fn request_outcome(
+        &mut self,
+        body: RequestBody,
+        mut meanwhile: impl FnMut(ClientEvent),
+    ) -> Result<Outcome, Failure> {
         let sent = self.client.request(body);
         loop {
             match self.next_event()? {
                 ClientEvent::Response {
                     request_id,
                     outcome,
-                } if request_id == sent => {
-                    return match outcome {
-                        Outcome::Result(response) => Ok(response),
-                        Outcome::Error(error) => Err(Failure::request(error.message)),
-                    };
-                }
+                } if request_id == sent => return Ok(outcome),
                 event => meanwhile(event),
             }
         }
