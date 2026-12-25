@@ -1,7 +1,7 @@
 //! Background git status publishing and fetch-while-viewed scheduling.
 //!
 //! Computes live `git_status` Environment index records (branch, dirty count, ahead/behind, and a
-//! preserved pull request badge slot) for every Project and Thread workspace, and runs `git fetch`
+//! preserved pull request badge slot) for every Project and Thread directory, and runs `git fetch`
 //! every `git.fetch_interval` (default 60 s) strictly for repositories with an active View in
 //! [`ViewActivityTracker`].
 
@@ -28,11 +28,19 @@ use crate::projects::git::{self, RepoStatus, ResolveError};
 use crate::settings::sections::Git;
 use crate::view_activity::ViewActivityTracker;
 
-/// How often local `git status` refreshes while at least one Project or Thread is viewed.
+/// How often local `git status` refreshes for a Project or Thread directory that is viewed.
 const VIEWED_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How often local `git status` refreshes when no target is viewed.
+/// How often local `git status` refreshes for an unviewed Project or Thread directory.
 const UNVIEWED_STATUS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Maximum number of concurrent background `git fetch` threads so one slow remote cannot stall
+/// other viewed repositories.
+const MAX_CONCURRENT_FETCHES: usize = 4;
+
+/// Canonical repository key used to deduplicate `git fetch` across a Project and its Worktrees.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RepoKey(PathBuf);
 
 /// Events that wake the [`Monitor`] thread.
 enum Event {
@@ -42,9 +50,9 @@ enum Event {
     ViewsChanged,
     /// `git.fetch_interval` changed in `steady.toml`.
     SettingsChanged,
-    /// A background `git fetch` completed (successfully or not) for this repository key.
-    FetchFinished(PathBuf),
-    /// Stop both background threads.
+    /// A background `git fetch` completed (successfully, failed, or cancelled) for this repo.
+    FetchFinished(RepoKey),
+    /// Stop the monitor and cancel all in-flight fetches.
     Stop,
 }
 
@@ -96,7 +104,7 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// Starts the git status monitor thread and its dedicated fetch worker thread.
+    /// Starts the git status monitor thread.
     pub fn start(
         database: Arc<Database>,
         clock: Clock,
@@ -129,37 +137,8 @@ impl Monitor {
         });
 
         let stopping = Arc::new(AtomicBool::new(false));
-        let worker_stopping = Arc::clone(&stopping);
-        let worker_home = (profiles.variables)("HOME");
-        let fetch_done_tx = tx.clone();
-        let (fetch_tx, fetch_rx) = mpsc::channel::<FetchJob>();
-        let fetch_thread = thread::Builder::new()
-            .name("steady-git-fetch".to_owned())
-            .spawn(move || {
-                while let Ok(job) = fetch_rx.recv() {
-                    if worker_stopping.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let is_stopping = || worker_stopping.load(Ordering::SeqCst);
-                    if let Err(error) = git::fetch(&job.dir, worker_home.as_deref(), &is_stopping)
-                        && !is_stopping()
-                    {
-                        tracing::debug!(
-                            dir = %job.dir.display(),
-                            %error,
-                            "background git fetch failed"
-                        );
-                    }
-                    if fetch_done_tx
-                        .send(Event::FetchFinished(job.repo_key))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })?;
-
         let loop_stopping = Arc::clone(&stopping);
+        let loop_tx = tx.clone();
         let thread = thread::Builder::new()
             .name("steady-git-status".to_owned())
             .spawn(move || {
@@ -168,14 +147,14 @@ impl Monitor {
                     clock,
                     profiles,
                     view_activity,
-                    fetch_tx: Some(fetch_tx),
+                    event_tx: loop_tx,
+                    stopping: loop_stopping,
                     last_fetch_attempt: BTreeMap::new(),
-                    in_flight: BTreeSet::new(),
+                    in_flight: BTreeMap::new(),
                     repo_keys_by_dir: BTreeMap::new(),
                 };
-                state.run(rx, &loop_stopping);
-                drop(state.fetch_tx.take());
-                let _ = fetch_thread.join();
+                state.run(rx);
+                state.cancel_and_join_all_fetches();
             })?;
 
         Ok(Self {
@@ -198,9 +177,9 @@ impl Drop for Monitor {
     }
 }
 
-struct FetchJob {
-    repo_key: PathBuf,
-    dir: PathBuf,
+struct InFlightFetch {
+    cancel: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -224,49 +203,73 @@ struct Target {
     missing: bool,
 }
 
+impl Target {
+    fn is_viewed(
+        &self,
+        viewed_projects: &BTreeSet<ProjectId>,
+        viewed_threads: &BTreeSet<ThreadId>,
+    ) -> bool {
+        match &self.key {
+            TargetKey::Project(id) => viewed_projects.contains(id),
+            TargetKey::Thread(id) => viewed_threads.contains(id),
+        }
+    }
+}
+
 struct MonitorState {
     database: Arc<Database>,
     clock: Clock,
     profiles: ProfileSource,
     view_activity: Arc<ViewActivityTracker>,
-    fetch_tx: Option<Sender<FetchJob>>,
+    event_tx: Sender<Event>,
+    stopping: Arc<AtomicBool>,
     /// When the last fetch attempt was dispatched per resolved repository key.
-    last_fetch_attempt: BTreeMap<PathBuf, Instant>,
-    /// Repositories with a fetch currently queued or running on the fetch worker.
-    in_flight: BTreeSet<PathBuf>,
-    /// Cached canonical common repo root per working directory, used to refresh all targets
-    /// sharing a repository after a fetch finishes.
-    repo_keys_by_dir: BTreeMap<PathBuf, PathBuf>,
+    last_fetch_attempt: BTreeMap<RepoKey, Instant>,
+    /// Repositories with a fetch currently running, paired with their cancellation handle.
+    in_flight: BTreeMap<RepoKey, InFlightFetch>,
+    /// Cached canonical common repo root per working directory, cleared when targets change so a
+    /// replaced directory is re-resolved.
+    repo_keys_by_dir: BTreeMap<PathBuf, RepoKey>,
 }
 
 impl MonitorState {
-    fn run(&mut self, rx: mpsc::Receiver<Event>, stopping: &AtomicBool) {
+    fn run(&mut self, rx: mpsc::Receiver<Event>) {
         let mut targets = self.load_targets();
-        self.refresh_statuses(&targets, None);
+        let now = Instant::now();
+        self.refresh_statuses(&targets, Filter::All);
+        let mut next_viewed_status: Option<Instant> = None;
+        let mut next_unviewed_status = now + UNVIEWED_STATUS_INTERVAL;
         let mut next_fetch = self.dispatch_due_fetches(&targets);
-        let mut next_status = Instant::now() + self.status_interval();
+        if self.has_live_viewed_target(&targets) {
+            next_viewed_status = now.checked_add(VIEWED_STATUS_INTERVAL);
+        }
 
         loop {
-            if stopping.load(Ordering::SeqCst) {
+            if self.stopping.load(Ordering::SeqCst) {
                 return;
             }
             let now = Instant::now();
-            let deadline = next_fetch.map_or(next_status, |fetch_at| fetch_at.min(next_status));
+            let deadline = [Some(next_unviewed_status), next_viewed_status, next_fetch]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(next_unviewed_status);
             let wait = deadline.saturating_duration_since(now);
             match rx.recv_timeout(wait) {
                 Ok(first) => {
-                    let mut refresh_all = false;
+                    let mut reload_targets = false;
+                    let mut refresh_viewed = false;
                     let mut check_fetches = false;
                     let mut finished_repos = BTreeSet::new();
                     let mut classify = |event| {
                         match event {
                             Event::Stop => return true,
                             Event::TargetsChanged => {
-                                refresh_all = true;
+                                reload_targets = true;
                                 check_fetches = true;
                             }
                             Event::ViewsChanged => {
-                                refresh_all = true;
+                                refresh_viewed = true;
                                 check_fetches = true;
                             }
                             Event::SettingsChanged => {
@@ -287,14 +290,33 @@ impl MonitorState {
                         }
                     }
                     for repo_key in &finished_repos {
-                        self.in_flight.remove(repo_key);
+                        if let Some(flight) = self.in_flight.remove(repo_key) {
+                            let _ = flight.handle.join();
+                        }
                     }
-                    if refresh_all {
+                    let after = Instant::now();
+                    if reload_targets {
+                        self.repo_keys_by_dir.clear();
                         targets = self.load_targets();
-                        self.refresh_statuses(&targets, None);
-                        next_status = Instant::now() + self.status_interval();
+                        self.refresh_statuses(&targets, Filter::All);
+                        next_unviewed_status = after + UNVIEWED_STATUS_INTERVAL;
+                        next_viewed_status = self
+                            .has_live_viewed_target(&targets)
+                            .then(|| after.checked_add(VIEWED_STATUS_INTERVAL))
+                            .flatten();
+                    } else if refresh_viewed {
+                        let (viewed_projects, viewed_threads) = self.view_activity.viewed_targets();
+                        self.refresh_statuses(
+                            &targets,
+                            Filter::Viewed(&viewed_projects, &viewed_threads),
+                        );
+                        next_viewed_status = targets
+                            .iter()
+                            .any(|t| t.is_viewed(&viewed_projects, &viewed_threads))
+                            .then(|| after.checked_add(VIEWED_STATUS_INTERVAL))
+                            .flatten();
                     } else if !finished_repos.is_empty() {
-                        self.refresh_statuses(&targets, Some(&finished_repos));
+                        self.refresh_statuses(&targets, Filter::Repos(&finished_repos));
                     }
                     if check_fetches || !finished_repos.is_empty() {
                         next_fetch = self.dispatch_due_fetches(&targets);
@@ -303,10 +325,28 @@ impl MonitorState {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
-                    if now >= next_status {
+                    if now >= next_unviewed_status {
                         targets = self.load_targets();
-                        self.refresh_statuses(&targets, None);
-                        next_status = Instant::now() + self.status_interval();
+                        self.refresh_statuses(&targets, Filter::All);
+                        next_unviewed_status = now + UNVIEWED_STATUS_INTERVAL;
+                        next_viewed_status = self
+                            .has_live_viewed_target(&targets)
+                            .then(|| now.checked_add(VIEWED_STATUS_INTERVAL))
+                            .flatten();
+                    } else if next_viewed_status.is_some_and(|at| now >= at) {
+                        let (viewed_projects, viewed_threads) = self.view_activity.viewed_targets();
+                        if targets
+                            .iter()
+                            .any(|t| t.is_viewed(&viewed_projects, &viewed_threads))
+                        {
+                            self.refresh_statuses(
+                                &targets,
+                                Filter::Viewed(&viewed_projects, &viewed_threads),
+                            );
+                            next_viewed_status = now.checked_add(VIEWED_STATUS_INTERVAL);
+                        } else {
+                            next_viewed_status = None;
+                        }
                     }
                     next_fetch = self.dispatch_due_fetches(&targets);
                 }
@@ -314,13 +354,18 @@ impl MonitorState {
         }
     }
 
-    fn status_interval(&self) -> Duration {
-        let (projects, threads) = self.view_activity.viewed_targets();
-        if projects.is_empty() && threads.is_empty() {
-            UNVIEWED_STATUS_INTERVAL
-        } else {
-            VIEWED_STATUS_INTERVAL
+    fn cancel_and_join_all_fetches(&mut self) {
+        for (_, flight) in std::mem::take(&mut self.in_flight) {
+            flight.cancel.store(true, Ordering::SeqCst);
+            let _ = flight.handle.join();
         }
+    }
+
+    fn has_live_viewed_target(&self, targets: &[Target]) -> bool {
+        let (viewed_projects, viewed_threads) = self.view_activity.viewed_targets();
+        targets
+            .iter()
+            .any(|target| target.is_viewed(&viewed_projects, &viewed_threads))
     }
 
     fn load_targets(&self) -> Vec<Target> {
@@ -350,7 +395,7 @@ impl MonitorState {
         targets
     }
 
-    fn refresh_statuses(&mut self, targets: &[Target], only_repos: Option<&BTreeSet<PathBuf>>) {
+    fn refresh_statuses(&mut self, targets: &[Target], filter: Filter<'_>) {
         let live_dirs: BTreeSet<&Path> =
             targets.iter().map(|target| target.dir.as_path()).collect();
         self.repo_keys_by_dir
@@ -360,14 +405,17 @@ impl MonitorState {
         let mut updates = Vec::new();
 
         for target in targets {
-            if let Some(repos) = only_repos {
-                let matches = self
-                    .repo_keys_by_dir
-                    .get(&target.dir)
-                    .is_some_and(|key| repos.contains(key));
-                if !matches {
-                    continue;
+            let selected = match filter {
+                Filter::All => true,
+                Filter::Viewed(projects, threads) => target.is_viewed(projects, threads),
+                Filter::Repos(repos) => {
+                    !target.missing
+                        && target.dir.is_dir()
+                        && repos.contains(&self.resolve_repo_key(&target.dir))
                 }
+            };
+            if !selected {
+                continue;
             }
 
             let outcome = if target.missing || !target.dir.is_dir() {
@@ -408,8 +456,9 @@ impl MonitorState {
         }
     }
 
-    /// Dispatches due `git fetch` jobs strictly for repositories currently viewed via
-    /// `view_activity`, and returns the earliest future instant when another fetch becomes due.
+    /// Cancels fetches for repos that are no longer viewed, dispatches due `git fetch` jobs
+    /// strictly for repositories currently viewed via `view_activity`, and returns the earliest
+    /// future instant when another fetch becomes due.
     fn dispatch_due_fetches(&mut self, targets: &[Target]) -> Option<Instant> {
         let interval = self
             .profiles
@@ -425,17 +474,12 @@ impl MonitorState {
             .retain(|_, last| now.duration_since(*last) < interval);
 
         let (viewed_projects, viewed_threads) = self.view_activity.viewed_targets();
-        if viewed_projects.is_empty() && viewed_threads.is_empty() {
-            return None;
-        }
-
-        let mut viewed_repos: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        let mut viewed_repos: BTreeMap<RepoKey, PathBuf> = BTreeMap::new();
         for target in targets {
-            let is_viewed = match &target.key {
-                TargetKey::Project(id) => viewed_projects.contains(id),
-                TargetKey::Thread(id) => viewed_threads.contains(id),
-            };
-            if !is_viewed || target.missing || !target.dir.is_dir() {
+            if !target.is_viewed(&viewed_projects, &viewed_threads)
+                || target.missing
+                || !target.dir.is_dir()
+            {
                 continue;
             }
             let repo_key = self.resolve_repo_key(&target.dir);
@@ -444,47 +488,86 @@ impl MonitorState {
                 .or_insert_with(|| target.dir.clone());
         }
 
+        // Cancel any in-flight fetch whose repository is no longer viewed.
+        for (repo_key, flight) in &self.in_flight {
+            if !viewed_repos.contains_key(repo_key) {
+                flight.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let home = (self.profiles.variables)("HOME");
         let mut next_due: Option<Instant> = None;
         for (repo_key, dir) in viewed_repos {
-            if self.in_flight.contains(&repo_key) {
+            if self.in_flight.contains_key(&repo_key) {
                 continue;
             }
-            if let Some(&last) = self.last_fetch_attempt.get(&repo_key) {
-                let due_at = last + interval;
-                if now < due_at {
-                    next_due = Some(next_due.map_or(due_at, |earliest| earliest.min(due_at)));
-                    continue;
-                }
-            }
-            if let Some(fetch_tx) = &self.fetch_tx
-                && fetch_tx
-                    .send(FetchJob {
-                        repo_key: repo_key.clone(),
-                        dir,
-                    })
-                    .is_ok()
+            if let Some(&last) = self.last_fetch_attempt.get(&repo_key)
+                && let Some(due_at) = last.checked_add(interval)
+                && now < due_at
             {
-                self.in_flight.insert(repo_key.clone());
-                self.last_fetch_attempt.insert(repo_key, now);
-                let due_at = now + interval;
                 next_due = Some(next_due.map_or(due_at, |earliest| earliest.min(due_at)));
+                continue;
+            }
+            if self.in_flight.len() >= MAX_CONCURRENT_FETCHES {
+                continue;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let job_cancel = Arc::clone(&cancel);
+            let job_stopping = Arc::clone(&self.stopping);
+            let job_done = self.event_tx.clone();
+            let job_key = repo_key.clone();
+            let job_home = home.clone();
+            match thread::Builder::new()
+                .name("steady-git-fetch".to_owned())
+                .spawn(move || {
+                    let is_stopping =
+                        || job_stopping.load(Ordering::SeqCst) || job_cancel.load(Ordering::SeqCst);
+                    if let Err(error) = git::fetch(&dir, job_home.as_deref(), &is_stopping)
+                        && !is_stopping()
+                    {
+                        tracing::debug!(
+                            dir = %dir.display(),
+                            %error,
+                            "background git fetch failed"
+                        );
+                    }
+                    let _ = job_done.send(Event::FetchFinished(job_key));
+                }) {
+                Ok(handle) => {
+                    self.in_flight
+                        .insert(repo_key.clone(), InFlightFetch { cancel, handle });
+                    self.last_fetch_attempt.insert(repo_key, now);
+                    if let Some(due_at) = now.checked_add(interval) {
+                        next_due = Some(next_due.map_or(due_at, |earliest| earliest.min(due_at)));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot spawn git fetch thread");
+                }
             }
         }
         next_due
     }
 
-    fn resolve_repo_key(&mut self, dir: &Path) -> PathBuf {
+    fn resolve_repo_key(&mut self, dir: &Path) -> RepoKey {
         if let Some(cached) = self.repo_keys_by_dir.get(dir) {
             return cached.clone();
         }
-        let key = git::resolve_repo(dir)
+        let path = git::resolve_repo(dir)
             .map(PathBuf::from)
             .ok()
             .or_else(|| std::fs::canonicalize(dir).ok())
             .unwrap_or_else(|| dir.to_path_buf());
+        let key = RepoKey(path);
         self.repo_keys_by_dir.insert(dir.to_path_buf(), key.clone());
         key
     }
+}
+
+enum Filter<'a> {
+    All,
+    Viewed(&'a BTreeSet<ProjectId>, &'a BTreeSet<ThreadId>),
+    Repos(&'a BTreeSet<RepoKey>),
 }
 
 #[derive(Clone)]

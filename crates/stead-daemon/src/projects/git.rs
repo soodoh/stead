@@ -139,16 +139,19 @@ pub fn parse_status(bytes: &[u8]) -> RepoStatus {
 }
 
 /// Runs `git fetch` in `dir`, using `home` as `HOME` when given so git reads that user's
-/// configuration without prompting. Skips repositories with no configured remote. Cuts the fetch
-/// short once `is_stopping` returns `true` or `FETCH_TIMEOUT` elapses.
+/// configuration without prompting. Skips repositories with no configured remote. When the
+/// current branch tracks an upstream remote, fetches that upstream; otherwise fetches `origin`,
+/// `upstream`, or the first configured remote. Cuts the fetch short once `is_stopping` returns
+/// `true` or `FETCH_TIMEOUT` elapses.
 pub fn fetch(
     dir: &Path,
     home: Option<&OsStr>,
     is_stopping: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    if !has_remote(dir, home) {
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let Some(remote_arg) = select_fetch_remote(dir, home, deadline, is_stopping)? else {
         return Ok(());
-    }
+    };
     let mut command = git_command(home);
     command
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
@@ -156,14 +159,64 @@ pub fn fetch(
         .args(["-c", "protocol.ext.allow=never", "-C"])
         .arg(dir)
         .arg("fetch");
-    run_cancellable_git(command, "git fetch", Some(FETCH_TIMEOUT), is_stopping)
+    if let Some(remote) = remote_arg {
+        command.arg("--").arg(remote);
+    }
+    run_cancellable_git(command, "git fetch", Some(deadline), false, is_stopping).map(drop)
 }
 
-fn has_remote(dir: &Path, home: Option<&OsStr>) -> bool {
-    let Ok(output) = git_command(home).arg("-C").arg(dir).arg("remote").output() else {
-        return false;
-    };
-    output.status.success() && !output.stdout.iter().all(u8::is_ascii_whitespace)
+/// Returns `Ok(None)` when no remote is configured, `Ok(Some(None))` when the current branch
+/// tracks an upstream (so plain `git fetch` picks the right remote), or `Ok(Some(Some(name)))`
+/// for a fallback remote name.
+fn select_fetch_remote(
+    dir: &Path,
+    home: Option<&OsStr>,
+    deadline: Instant,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<Option<Option<String>>, String> {
+    let mut list_cmd = git_command(home);
+    list_cmd.arg("-C").arg(dir).arg("remote");
+    let stdout = run_cancellable_git(list_cmd, "git remote", Some(deadline), true, is_stopping)?;
+    let remotes: Vec<String> = String::from_utf8_lossy(&stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if remotes.is_empty() {
+        return Ok(None);
+    }
+    let mut upstream_cmd = git_command(home);
+    upstream_cmd.arg("-C").arg(dir).args([
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{upstream}",
+    ]);
+    if run_cancellable_git(
+        upstream_cmd,
+        "git rev-parse",
+        Some(deadline),
+        false,
+        is_stopping,
+    )
+    .is_ok()
+    {
+        return Ok(Some(None));
+    }
+    if is_stopping() {
+        return Err("Steady is stopping".to_owned());
+    }
+    if Instant::now() >= deadline {
+        return Err("`git fetch` timed out".to_owned());
+    }
+    let fallback = remotes
+        .iter()
+        .find(|name| name.as_str() == "origin")
+        .or_else(|| remotes.iter().find(|name| name.as_str() == "upstream"))
+        .or_else(|| remotes.first())
+        .cloned();
+    Ok(fallback.map(Some))
 }
 
 /// A validated clone source and the directory name it defaults to under `project.clone_dir`.
@@ -470,16 +523,23 @@ fn run_clone(
         .args(["-c", "protocol.ext.allow=never", "clone", "--"])
         .arg(url)
         .arg(destination);
-    run_cancellable_git(command, "git clone", None, is_stopping)
+    run_cancellable_git(command, "git clone", None, false, is_stopping).map(drop)
 }
 
 fn run_cancellable_git(
     mut command: Command,
     label: &str,
-    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    capture_stdout: bool,
     is_stopping: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    command.stdout(Stdio::null()).stderr(Stdio::piped());
+) -> Result<Vec<u8>, String> {
+    command
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped());
     // SAFETY: the closure runs in the forked child before exec and calls only `setsid`, which is
     // async-signal-safe.
     unsafe {
@@ -491,13 +551,19 @@ fn run_cancellable_git(
     }
     let failed = |error: io::Error| format!("cannot run `{label}`: {error}");
     let mut git = command.spawn().map_err(failed)?;
+    let stdout_reader = git.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut stdout = Vec::new();
+            let _ = pipe.read_to_end(&mut stdout);
+            stdout
+        })
+    });
     let mut pipe = git.stderr.take().expect("it is piped");
     let reading = thread::spawn(move || {
         let mut stderr = Vec::new();
         let _ = pipe.read_to_end(&mut stderr);
         stderr
     });
-    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let status = loop {
         if let Some(status) = git.try_wait().map_err(failed)? {
             break status;
@@ -514,9 +580,12 @@ fn run_cancellable_git(
         }
         thread::sleep(POLL_INTERVAL);
     };
+    let stdout = stdout_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     let stderr = reading.join().unwrap_or_default();
     if status.success() {
-        return Ok(());
+        return Ok(stdout);
     }
     let stderr = String::from_utf8_lossy(&stderr);
     let reason = redact_credentials(stderr.trim());

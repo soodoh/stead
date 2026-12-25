@@ -309,7 +309,7 @@ name: string,
 is_shell: boolean, };
 
 /**
- * Live git status for a Project's repository or a Thread's workspace, published to the
+ * Live git status for a Project's repository or a Thread's directory, published to the
  * Environment index under [`GIT_STATUS_RECORD_KIND`].
  */
 export type GitStatusRecord = { 

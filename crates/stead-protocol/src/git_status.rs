@@ -1,4 +1,4 @@
-//! Live git status for a Project's repository or a Thread's workspace, published to the
+//! Live git status for a Project's repository or a Thread's directory, published to the
 //! Environment index under [`GIT_STATUS_RECORD_KIND`].
 
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ pub struct PullRequestBadge {
     pub state: PullRequestState,
 }
 
-/// Live git status for a Project's repository or a Thread's workspace, published to the
+/// Live git status for a Project's repository or a Thread's directory, published to the
 /// Environment index under [`GIT_STATUS_RECORD_KIND`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

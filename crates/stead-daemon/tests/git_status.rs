@@ -246,6 +246,27 @@ fn git_status_handles_unborn_branch_and_fetch_skips_repo_without_remote() {
     git::fetch(&repo, None, &|| false).unwrap();
 }
 
+#[test]
+fn git_fetch_handles_non_origin_remote_without_tracking_branch() {
+    let tmp = TempDir::new("upstream-only");
+    let (bare, seed, work) = init_bare_and_clone(tmp.path());
+    // Replace `origin` with `upstream` and remove tracking config so plain `git fetch` would fail.
+    run_git(&work, &["remote", "rename", "origin", "upstream"]);
+    run_git(&work, &["branch", "--unset-upstream", "main"]);
+    let before = run_git(&work, &["rev-parse", "refs/remotes/upstream/main"]);
+
+    fs::write(seed.join("upstream.txt"), "hi\n").unwrap();
+    run_git(&seed, &["add", "upstream.txt"]);
+    run_git(&seed, &["commit", "-m", "upstream commit"]);
+    let expected = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["push", bare.to_str().unwrap(), "main"]);
+
+    git::fetch(&work, None, &|| false).unwrap();
+    let after = run_git(&work, &["rev-parse", "refs/remotes/upstream/main"]);
+    assert_ne!(before, expected);
+    assert_eq!(after, expected);
+}
+
 // ---------------------------------------------------------------------------
 // Seam 1: real in-process Steady driven through `stead-client`
 // ---------------------------------------------------------------------------

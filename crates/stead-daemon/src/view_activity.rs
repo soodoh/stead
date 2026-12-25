@@ -68,11 +68,7 @@ impl ViewActivityTracker {
         }
         let notify = {
             let mut inner = self.lock();
-            let before = matches!(
-                object,
-                ViewedObject::Project { .. } | ViewedObject::Thread { .. }
-            )
-            .then(|| is_viewed_locked(&inner, &object));
+            let before = is_tracked(&object).then(|| is_viewed_locked(&inner, &object));
             let views = inner.by_connection.entry(conn).or_default();
             let state = match views.get(&object).copied() {
                 None => ViewState {
@@ -101,10 +97,7 @@ impl ViewActivityTracker {
     pub fn close(&self, conn: ConnectionId, object: &ViewedObject) {
         let notify = {
             let mut inner = self.lock();
-            let track = matches!(
-                object,
-                ViewedObject::Project { .. } | ViewedObject::Thread { .. }
-            );
+            let track = is_tracked(object);
             let (removed, empty) = match inner.by_connection.get_mut(&conn) {
                 Some(views) => (views.remove(object), views.is_empty()),
                 None => (None, false),
@@ -126,12 +119,9 @@ impl ViewActivityTracker {
             let Some(removed) = inner.by_connection.remove(&conn) else {
                 return;
             };
-            removed.keys().any(|object| {
-                matches!(
-                    object,
-                    ViewedObject::Project { .. } | ViewedObject::Thread { .. }
-                ) && !is_viewed_locked(&inner, object)
-            })
+            removed
+                .keys()
+                .any(|object| is_tracked(object) && !is_viewed_locked(&inner, object))
         };
         if notify {
             self.notify_listeners();
@@ -145,12 +135,30 @@ impl ViewActivityTracker {
 
     /// Every Project currently viewed by at least one connected client.
     pub fn viewed_projects(&self) -> BTreeSet<ProjectId> {
-        self.viewed_targets().0
+        let inner = self.lock();
+        inner
+            .by_connection
+            .values()
+            .flat_map(|views| views.keys())
+            .filter_map(|object| match object {
+                ViewedObject::Project { project_id } => Some(project_id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Every Thread currently viewed by at least one connected client.
     pub fn viewed_threads(&self) -> BTreeSet<ThreadId> {
-        self.viewed_targets().1
+        let inner = self.lock();
+        inner
+            .by_connection
+            .values()
+            .flat_map(|views| views.keys())
+            .filter_map(|object| match object {
+                ViewedObject::Thread { thread_id } => Some(thread_id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Snapshot of all Projects and Threads currently viewed by at least one connected client.
@@ -228,6 +236,13 @@ impl ViewActivityTracker {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn is_tracked(object: &ViewedObject) -> bool {
+    matches!(
+        object,
+        ViewedObject::Project { .. } | ViewedObject::Thread { .. }
+    )
 }
 
 fn is_viewed_locked(inner: &Inner, object: &ViewedObject) -> bool {
