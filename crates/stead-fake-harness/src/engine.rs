@@ -539,6 +539,9 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 }
                 cancelled.push(queued_entry_id(entry));
             }
+            if !cancelled.is_empty() {
+                self.persist_state()?;
+            }
             response_body["cancelled"] = json!(cancelled);
         } else {
             let still_queued: Vec<String> = self.queued_users.iter().map(queued_entry_id).collect();
@@ -592,6 +595,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 let response = match removed {
                     Some(uuid) => {
                         self.emit_command_lifecycle(&uuid, "cancelled")?;
+                        self.persist_state()?;
                         json!({ "cancelled": true, "message_uuid": uuid })
                     }
                     None => json!({ "cancelled": false }),
@@ -861,12 +865,19 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         message_id: &str,
         stop_reason: Option<&str>,
     ) -> Result<(), RunError> {
+        let usage = if self.active_subagent.is_none()
+            && let Some(spec) = &self.turn_usage
+        {
+            message_delta_usage(spec)
+        } else {
+            json!({ "output_tokens": 10 })
+        };
         self.write_stream_event(
             message_id,
             json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": stop_reason, "stop_sequence": null },
-                "usage": { "output_tokens": 10 }
+                "usage": usage,
             }),
         )?;
         self.write_stream_event(message_id, json!({ "type": "message_stop" }))
@@ -1811,6 +1822,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             }
         }
 
+        self.persist_state()?;
         Ok(None)
     }
 
@@ -1911,14 +1923,21 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 model: { "contextWindow": window }
             });
         }
+        // Persist updated sequence counters before writing `result` so an external kill right after
+        // the terminal frame never resumes with stale counters.
+        self.persist_state()?;
         self.write_stdout_json(&frame)?;
         let lifecycle_state = match spec.outcome {
             TurnOutcomeSpec::Interrupted => "cancelled",
             TurnOutcomeSpec::Completed | TurnOutcomeSpec::Failed => "completed",
         };
         let active = std::mem::take(&mut self.active_command_uuids);
+        let emitted_lifecycle = !active.is_empty();
         for uuid in active {
             self.emit_command_lifecycle(&uuid, lifecycle_state)?;
+        }
+        if emitted_lifecycle {
+            self.persist_state()?;
         }
         Ok(())
     }
@@ -2031,6 +2050,7 @@ where
         )? {
             return Ok(code);
         }
+        ctx.persist_state()?;
     }
 
     loop {
@@ -2095,6 +2115,42 @@ fn run_sign_in<R: Read, W: Write>(
     writeln!(stdout, "\n{}", spec.success_message)?;
     stdout.flush()?;
     Ok(spec.exit_code)
+}
+
+fn message_delta_usage(spec: &TurnUsageSpec) -> Value {
+    if let Some(used) = spec.context_used {
+        let sum = spec
+            .input_tokens
+            .saturating_add(spec.cache_read_tokens)
+            .saturating_add(spec.cache_write_tokens)
+            .saturating_add(spec.output_tokens);
+        if sum == used {
+            return json!({
+                "input_tokens": spec.input_tokens,
+                "cache_creation_input_tokens": spec.cache_write_tokens,
+                "cache_read_input_tokens": spec.cache_read_tokens,
+                "output_tokens": spec.output_tokens,
+            });
+        }
+        let output = spec.output_tokens.min(used);
+        let rem = used - output;
+        let cache_write = spec.cache_write_tokens.min(rem);
+        let rem = rem - cache_write;
+        let cache_read = spec.cache_read_tokens.min(rem);
+        let input = rem - cache_read;
+        return json!({
+            "input_tokens": input,
+            "cache_creation_input_tokens": cache_write,
+            "cache_read_input_tokens": cache_read,
+            "output_tokens": output,
+        });
+    }
+    json!({
+        "input_tokens": spec.input_tokens,
+        "cache_creation_input_tokens": spec.cache_write_tokens,
+        "cache_read_input_tokens": spec.cache_read_tokens,
+        "output_tokens": spec.output_tokens,
+    })
 }
 
 fn queued_entry_id(entry: &StdinLogEntry) -> String {

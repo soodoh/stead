@@ -418,29 +418,41 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 }
                 Ok(AcpFlow::Continue)
             }
-            Some("session/set_mode") => {
+            Some(
+                method @ ("session/set_mode" | "session/set_model" | "session/set_config_option"),
+            ) => {
                 let req_id = entry.raw.get("id").cloned().unwrap_or(Value::Null);
-                if let Some(mode) = entry.raw.pointer("/params/modeId").and_then(Value::as_str) {
-                    self.apply_mode(mode)?;
-                }
-                self.respond_result(&req_id, json!({}))?;
-                Ok(AcpFlow::Continue)
-            }
-            Some("session/set_model") => {
-                let req_id = entry.raw.get("id").cloned().unwrap_or(Value::Null);
-                if let Some(model) = entry.raw.pointer("/params/modelId").and_then(Value::as_str) {
-                    self.apply_model(model)?;
-                }
-                self.respond_result(&req_id, json!({}))?;
-                Ok(AcpFlow::Continue)
-            }
-            Some("session/set_config_option") => {
-                let req_id = entry.raw.get("id").cloned().unwrap_or(Value::Null);
-                self.apply_config_option(&entry.raw["params"])?;
-                self.respond_result(&req_id, json!({ "configOptions": self.config_options() }))?;
+                self.handle_session_setting(method, &req_id, &entry.raw["params"])?;
                 Ok(AcpFlow::Continue)
             }
             _ => Ok(AcpFlow::Continue),
+        }
+    }
+
+    fn handle_session_setting(
+        &mut self,
+        method: &str,
+        id: &Value,
+        params: &Value,
+    ) -> Result<(), RunError> {
+        match method {
+            "session/set_mode" => {
+                if let Some(mode) = params.get("modeId").and_then(Value::as_str) {
+                    self.apply_mode(mode)?;
+                }
+                self.respond_result(id, json!({}))
+            }
+            "session/set_model" => {
+                if let Some(model) = params.get("modelId").and_then(Value::as_str) {
+                    self.apply_model(model)?;
+                }
+                self.respond_result(id, json!({}))
+            }
+            "session/set_config_option" => {
+                self.apply_config_option(params)?;
+                self.respond_result(id, json!({ "configOptions": self.config_options() }))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -746,6 +758,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     input,
                     ..
                 } => {
+                    self.v1_tool_outputs.remove(tool_use_id);
                     let update_name = match self.version {
                         AcpVersion::V1 => "tool_call",
                         AcpVersion::V2 => "tool_call_update",
@@ -922,6 +935,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 actual: prompt.to_owned(),
             });
         }
+        self.v1_tool_outputs.clear();
         self.state.advance_turn(self.using_resume_turns);
         let msg_id = self.next_id("user");
         self.history.push(json!({
@@ -956,6 +970,9 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
             },
         };
 
+        // Persist updated sequence counters and turn state before writing the terminal frame so
+        // clean EOF exit or an external kill right after Turn end never resumes with stale IDs.
+        self.persist_state()?;
         let usage_opt = self.turn_usage.clone().map(|u| self.usage_payload(&u));
         match self.version {
             AcpVersion::V1 => {
@@ -1033,21 +1050,10 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
             }
             Some("session/fork") => self.handle_session_fork(&id, params)?,
             Some("session/rewind") => self.handle_session_rewind(&id, params)?,
-            Some("session/set_mode") => {
-                if let Some(mode) = params.get("modeId").and_then(Value::as_str) {
-                    self.apply_mode(mode)?;
-                }
-                self.respond_result(&id, json!({}))?;
-            }
-            Some("session/set_model") => {
-                if let Some(model) = params.get("modelId").and_then(Value::as_str) {
-                    self.apply_model(model)?;
-                }
-                self.respond_result(&id, json!({}))?;
-            }
-            Some("session/set_config_option") => {
-                self.apply_config_option(params)?;
-                self.respond_result(&id, json!({ "configOptions": self.config_options() }))?;
+            Some(
+                method @ ("session/set_mode" | "session/set_model" | "session/set_config_option"),
+            ) => {
+                self.handle_session_setting(method, &id, params)?;
             }
             Some("session/prompt") => {
                 let prompt = extract_acp_prompt_text(&entry.raw);

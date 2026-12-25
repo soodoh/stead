@@ -169,6 +169,46 @@ fn acp_v1_rejects_v2_init_streams_updates_permissions_plans_modes_models_command
         "mode"
     );
 
+    // Exercise v1-specific session/set_mode and session/set_model RPCs.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "session/set_mode",
+            "params": { "sessionId": "sess-v1", "modeId": "plan" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mode_frames = read_until(&mut stdout, |f| f["id"] == 20);
+    assert!(mode_frames.iter().any(|f| {
+        f["method"] == "session/update"
+            && f["params"]["update"]["sessionUpdate"] == "current_mode_update"
+            && f["params"]["update"]["currentModeId"] == "plan"
+    }));
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "session/set_model",
+            "params": { "sessionId": "sess-v1", "modelId": "fake-model-2" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let model_frames = read_until(&mut stdout, |f| f["id"] == 21);
+    assert!(model_frames.iter().any(|f| {
+        f["method"] == "session/update"
+            && f["params"]["update"]["sessionUpdate"] == "config_option_update"
+            && f["params"]["update"]["configOptions"][1]["id"] == "model"
+            && f["params"]["update"]["configOptions"][1]["currentValue"] == "fake-model-2"
+    }));
+
     writeln!(
         stdin,
         "{}",
@@ -459,28 +499,26 @@ fn acp_v2_negotiation_streaming_steering_cancel_rewind_and_usage() {
     assert_eq!(opened["result"]["configOptions"][0]["configId"], "mode");
     assert!(opened["result"]["configOptions"][0].get("id").is_none());
 
-    // Exercise session/set_mode, session/set_model, and session/set_config_option RPCs.
-    for (req_id, method, params) in [
-        (
-            10,
-            "session/set_mode",
-            json!({ "sessionId": "sess-v2", "modeId": "plan" }),
-        ),
-        (
-            11,
-            "session/set_model",
-            json!({ "sessionId": "sess-v2", "modelId": "fake-model-2" }),
-        ),
-        (
-            12,
-            "session/set_config_option",
-            json!({ "sessionId": "sess-v2", "configId": "mode", "value": "default" }),
-        ),
+    // Exercise canonical v2 session/set_config_option RPCs with `"type": "id"`.
+    for (req_id, config_id, value) in [
+        (10, "mode", "plan"),
+        (11, "model", "fake-model-2"),
+        (12, "mode", "default"),
     ] {
         writeln!(
             stdin,
             "{}",
-            json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params })
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": "sess-v2",
+                    "configId": config_id,
+                    "type": "id",
+                    "value": value
+                }
+            })
         )
         .unwrap();
         stdin.flush().unwrap();
@@ -913,6 +951,7 @@ fn acp_v2_accumulates_cost_and_preserves_unique_ids_across_crash_resume() {
                 .map(str::to_owned)
         })
         .collect();
+    assert!(!ids1.is_empty() && !ids2.is_empty());
     assert!(
         ids1.is_disjoint(&ids2),
         "resumed messageIds collided: {ids1:?} vs {ids2:?}"
@@ -990,4 +1029,285 @@ fn acp_delay_after_stdin_eof_sleeps_remaining_duration() {
         f["params"]["update"]["sessionUpdate"] == "agent_message"
             && f["params"]["update"]["content"][0]["text"] == "done"
     }));
+}
+
+#[test]
+fn acp_clean_turn_resume_preserves_disjoint_ids_without_text_or_cost() {
+    let dir = TempDir::new("acp-clean-resume");
+    let state_file = dir.path().join("state.json");
+    let mcp_log = dir.path().join("mcp.jsonl");
+    #[cfg(unix)]
+    let server_bin = support::write_fake_mcp_server(dir.path(), &mcp_log);
+
+    let make_actions = || {
+        let mut actions = vec![
+            json!({ "type": "thinking", "chunks": ["step a"] }),
+            json!({ "type": "thinking", "chunks": ["step b"] }),
+            json!({
+                "type": "approval",
+                "tool_use_id": "call-a",
+                "tool_name": "shell",
+                "input": { "command": "echo a" }
+            }),
+            json!({
+                "type": "approval",
+                "tool_use_id": "call-b",
+                "tool_name": "shell",
+                "input": { "command": "echo b" }
+            }),
+            json!({
+                "type": "child_session",
+                "session_id": "child-clean",
+                "actions": [{ "type": "text", "chunks": ["from child"] }]
+            }),
+        ];
+        #[cfg(unix)]
+        actions.push(json!({
+            "type": "mcp_call",
+            "server": "stead",
+            "tool": "submit_output",
+            "command": server_bin,
+            "arguments": { "value": "ok" }
+        }));
+        actions
+    };
+
+    let scenario = json!({
+        "wire": "acp_v2",
+        "session_id": "sess-clean",
+        "state_file": state_file,
+        "turns": [
+            { "actions": make_actions() },
+            { "actions": make_actions() }
+        ]
+    });
+
+    let run_one_turn = |resume: bool, prompt: &str| -> Vec<serde_json::Value> {
+        let (mut child, mut stdin, mut stdout) = spawn_acp(&scenario.to_string());
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": 2 } })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        read_until(&mut stdout, |f| f["id"] == 0);
+
+        let open_method = if resume {
+            "session/resume"
+        } else {
+            "session/new"
+        };
+        let open_params = if resume {
+            json!({ "sessionId": "sess-clean", "cwd": "/work" })
+        } else {
+            json!({ "cwd": "/work" })
+        };
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": open_method, "params": open_params })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        read_until(&mut stdout, |f| f["id"] == 1);
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": { "sessionId": "sess-clean", "prompt": [{ "type": "text", "text": prompt }] }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let chunk = read_until(&mut stdout, |f| f["method"] == "session/request_permission");
+            let perm_id = chunk.last().unwrap()["id"].clone();
+            frames.extend(chunk);
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "result": { "outcome": { "outcome": "selected", "optionId": "allow_once" } }
+                })
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+        }
+        frames.extend(read_until(&mut stdout, |f| {
+            f["method"] == "session/update"
+                && f["params"]["update"]["sessionUpdate"] == "state_update"
+                && f["params"]["update"]["state"] == "idle"
+        }));
+        drop(stdin);
+        frames.extend(read_ndjson_frames(stdout));
+        assert!(child.wait().unwrap().success());
+        frames
+    };
+
+    let f1 = run_one_turn(false, "first");
+    let f2 = run_one_turn(true, "second");
+
+    let collect_ids = |frames: &[serde_json::Value]| {
+        let msg_ids: std::collections::BTreeSet<String> = frames
+            .iter()
+            .filter_map(|f| {
+                f["params"]["update"]["messageId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        let perm_ids: std::collections::BTreeSet<String> = frames
+            .iter()
+            .filter(|f| f["method"] == "session/request_permission")
+            .filter_map(|f| f["id"].as_str().map(str::to_owned))
+            .collect();
+        let mcp_ids: std::collections::BTreeSet<String> = frames
+            .iter()
+            .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call_update")
+            .filter_map(|f| {
+                f["params"]["update"]["toolCallId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        (msg_ids, perm_ids, mcp_ids)
+    };
+
+    let (m1, p1, c1) = collect_ids(&f1);
+    let (m2, p2, c2) = collect_ids(&f2);
+    assert!(!m1.is_empty() && !m2.is_empty());
+    assert!(!p1.is_empty() && !p2.is_empty());
+    assert!(
+        m1.is_disjoint(&m2),
+        "clean ACP resume messageIds collided: {m1:?} vs {m2:?}"
+    );
+    assert!(
+        p1.is_disjoint(&p2),
+        "clean ACP resume perm ids collided: {p1:?} vs {p2:?}"
+    );
+    #[cfg(unix)]
+    {
+        assert!(!c1.is_empty() && !c2.is_empty());
+        assert!(
+            c1.is_disjoint(&c2),
+            "clean ACP resume mcp toolCallIds collided: {c1:?} vs {c2:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = (c1, c2);
+}
+
+#[test]
+fn acp_v1_cancelled_tool_output_does_not_leak_into_next_turn() {
+    let scenario = json!({
+        "wire": "acp_v1",
+        "session_id": "sess-v1-tool-reset",
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "tool_use",
+                        "tool_use_id": "call-reuse",
+                        "name": "shell",
+                        "input": { "command": "sleep 10" }
+                    },
+                    { "type": "tool_output", "tool_use_id": "call-reuse", "delta": "stale\n" },
+                    { "type": "wait_for_interrupt", "timeout_ms": 10000 }
+                ]
+            },
+            {
+                "actions": [
+                    {
+                        "type": "tool_use",
+                        "tool_use_id": "call-reuse",
+                        "name": "shell",
+                        "input": { "command": "echo fresh" }
+                    },
+                    { "type": "tool_output", "tool_use_id": "call-reuse", "delta": "fresh\n" },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-reuse",
+                        "content": "fresh\n",
+                        "is_error": false
+                    }
+                ]
+            }
+        ]
+    });
+
+    let (mut child, mut stdin, mut stdout) = spawn_acp(&scenario.to_string());
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": 1 } })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    read_until(&mut stdout, |f| f["id"] == 0);
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/prompt",
+            "params": { "sessionId": "sess-v1-tool-reset", "prompt": [{ "type": "text", "text": "first" }] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    read_until(&mut stdout, |f| {
+        f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            && f["params"]["update"]["content"][0]["content"]["text"] == "stale\n"
+    });
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "sess-v1-tool-reset" } })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let t1_end = read_until(&mut stdout, |f| f["id"] == 1).pop().unwrap();
+    assert_eq!(t1_end["result"]["stopReason"], "cancelled");
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": { "sessionId": "sess-v1-tool-reset", "prompt": [{ "type": "text", "text": "second" }] }
+        })
+    )
+    .unwrap();
+    drop(stdin);
+    let t2_frames = read_ndjson_frames(stdout);
+    assert!(child.wait().unwrap().success());
+
+    let t2_outputs: Vec<&str> = t2_frames
+        .iter()
+        .filter(|f| {
+            f["method"] == "session/update"
+                && f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && f["params"]["update"]["toolCallId"] == "call-reuse"
+                && f["params"]["update"]["content"].is_array()
+        })
+        .map(|f| {
+            f["params"]["update"]["content"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(t2_outputs, ["fresh\n"]);
 }

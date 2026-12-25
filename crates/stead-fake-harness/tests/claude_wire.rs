@@ -1762,6 +1762,21 @@ fn claude_subagent_and_turn_usage_actions_emit_scoped_frames_and_accumulate_cost
         200_000
     );
 
+    let msg_delta = frames
+        .iter()
+        .rfind(|f| {
+            f["type"] == "stream_event"
+                && f["parent_tool_use_id"].is_null()
+                && f["event"]["type"] == "message_delta"
+        })
+        .expect("top-level message_delta");
+    let delta_usage = &msg_delta["event"]["usage"];
+    let delta_sum = delta_usage["input_tokens"].as_u64().unwrap()
+        + delta_usage["cache_read_input_tokens"].as_u64().unwrap()
+        + delta_usage["cache_creation_input_tokens"].as_u64().unwrap()
+        + delta_usage["output_tokens"].as_u64().unwrap();
+    assert_eq!(delta_sum, 460);
+
     let usage_resp = frames
         .iter()
         .find(|f| f["type"] == "control_response" && f["response"]["request_id"] == "req_usage")
@@ -2042,6 +2057,8 @@ fn claude_crash_and_resume_advances_turn_cursor_and_preserves_cost_and_settings(
             "stream-json",
             "--input-format",
             "stream-json",
+            "--include-partial-messages",
+            "--replay-user-messages",
             "--resume",
             session_id,
             "--scenario-json",
@@ -2110,13 +2127,30 @@ fn claude_crash_and_resume_advances_turn_cursor_and_preserves_cost_and_settings(
         .iter()
         .filter_map(|f| f["api_message_id"].as_str().map(str::to_owned))
         .collect();
+    let first_assistant_msg_ids: std::collections::BTreeSet<String> = first_frames
+        .iter()
+        .filter(|f| f["type"] == "assistant")
+        .filter_map(|f| f["message"]["id"].as_str().map(str::to_owned))
+        .collect();
+    let second_assistant_msg_ids: std::collections::BTreeSet<String> = second_frames
+        .iter()
+        .filter(|f| f["type"] == "assistant")
+        .filter_map(|f| f["message"]["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(!first_uuids.is_empty() && !second_uuids.is_empty());
+    assert!(!first_msg_ids.is_empty() && !second_msg_ids.is_empty());
+    assert!(!first_assistant_msg_ids.is_empty() && !second_assistant_msg_ids.is_empty());
     assert!(
         first_uuids.is_disjoint(&second_uuids),
         "resumed uuids collided: {first_uuids:?} vs {second_uuids:?}"
     );
     assert!(
         first_msg_ids.is_disjoint(&second_msg_ids),
-        "resumed msg ids collided: {first_msg_ids:?} vs {second_msg_ids:?}"
+        "resumed api_message_ids collided: {first_msg_ids:?} vs {second_msg_ids:?}"
+    );
+    assert!(
+        first_assistant_msg_ids.is_disjoint(&second_assistant_msg_ids),
+        "resumed assistant message ids collided: {first_assistant_msg_ids:?} vs {second_assistant_msg_ids:?}"
     );
 
     // Also verify `resume_turns` works without a `state_file`.
@@ -2317,9 +2351,167 @@ fn claude_commands_action_emits_commands_changed_and_turn_usage_model_applies_to
         .find(|f| f["type"] == "system" && f["subtype"] == "init")
         .unwrap();
     assert_eq!(init["model"], "claude-opus-4-6");
+    let msg_delta = frames
+        .iter()
+        .find(|f| f["type"] == "stream_event" && f["event"]["type"] == "message_delta")
+        .expect("message_delta");
+    assert_eq!(msg_delta["event"]["usage"]["input_tokens"], 10);
+    assert_eq!(msg_delta["event"]["usage"]["output_tokens"], 5);
     assert!(frames.iter().any(|f| {
         f["type"] == "system"
             && f["subtype"] == "commands_changed"
             && f["commands"][0]["name"] == "review"
     }));
+}
+
+#[test]
+fn claude_clean_turn_resume_preserves_disjoint_uuids_message_and_request_ids() {
+    let dir = TempDir::new("claude-clean-resume");
+    let state_file = dir.path().join("state.json");
+    let scenario_json = serde_json::to_string(&json!({
+        "state_file": state_file,
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "approval",
+                        "tool_use_id": "toolu_clean_1",
+                        "tool_name": "Bash",
+                        "input": { "command": "echo 1" }
+                    },
+                    { "type": "text", "chunks": ["clean turn 0"] }
+                ]
+            },
+            {
+                "actions": [
+                    {
+                        "type": "approval",
+                        "tool_use_id": "toolu_clean_2",
+                        "tool_name": "Bash",
+                        "input": { "command": "echo 2" }
+                    },
+                    { "type": "text", "chunks": ["clean turn 1"] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let session_id = "16161616-1616-4161-8161-161616161616";
+    let run_one_turn = |resumed: bool, prompt: &str| -> Vec<Value> {
+        let session_flag = if resumed { "--resume" } else { "--session-id" };
+        let mut child = Command::new(bin())
+            .args([
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json",
+                "--include-partial-messages",
+                "--replay-user-messages",
+                session_flag,
+                session_id,
+                "--scenario-json",
+                &scenario_json,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "user", "message": { "role": "user", "content": prompt } })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+
+        let mut frames = read_until(&mut stdout, |f| {
+            f["type"] == "control_request" && f["request"]["subtype"] == "can_use_tool"
+        });
+        let req_id = frames.last().unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": req_id,
+                    "response": { "behavior": "allow", "updatedInput": {} }
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        frames.extend(read_until(&mut stdout, |f| f["type"] == "result"));
+        drop(stdin);
+        frames.extend(read_ndjson_frames(stdout));
+        assert!(child.wait().unwrap().success());
+        frames
+    };
+
+    let first_frames = run_one_turn(false, "Turn 0");
+    let second_frames = run_one_turn(true, "Turn 1");
+    assert!(
+        first_frames
+            .iter()
+            .any(|f| f["type"] == "result" && f["result"] == "clean turn 0")
+    );
+    assert!(
+        second_frames
+            .iter()
+            .any(|f| f["type"] == "result" && f["result"] == "clean turn 1")
+    );
+
+    let collect_ids = |frames: &[Value]| {
+        let uuids: std::collections::BTreeSet<String> = frames
+            .iter()
+            .filter_map(|f| f["uuid"].as_str().map(str::to_owned))
+            .collect();
+        let api_msg_ids: std::collections::BTreeSet<String> = frames
+            .iter()
+            .filter_map(|f| f["api_message_id"].as_str().map(str::to_owned))
+            .collect();
+        let assistant_msg_ids: std::collections::BTreeSet<String> = frames
+            .iter()
+            .filter(|f| f["type"] == "assistant")
+            .filter_map(|f| f["message"]["id"].as_str().map(str::to_owned))
+            .collect();
+        let req_ids: std::collections::BTreeSet<String> = frames
+            .iter()
+            .filter(|f| f["type"] == "control_request")
+            .filter_map(|f| f["request_id"].as_str().map(str::to_owned))
+            .collect();
+        (uuids, api_msg_ids, assistant_msg_ids, req_ids)
+    };
+
+    let (u1, m1, am1, r1) = collect_ids(&first_frames);
+    let (u2, m2, am2, r2) = collect_ids(&second_frames);
+    assert!(!u1.is_empty() && !u2.is_empty());
+    assert!(!m1.is_empty() && !m2.is_empty());
+    assert!(!am1.is_empty() && !am2.is_empty());
+    assert!(!r1.is_empty() && !r2.is_empty());
+    assert!(
+        u1.is_disjoint(&u2),
+        "clean resume uuids collided: {u1:?} vs {u2:?}"
+    );
+    assert!(
+        m1.is_disjoint(&m2),
+        "clean resume api_message_ids collided: {m1:?} vs {m2:?}"
+    );
+    assert!(
+        am1.is_disjoint(&am2),
+        "clean resume assistant message ids collided: {am1:?} vs {am2:?}"
+    );
+    assert!(
+        r1.is_disjoint(&r2),
+        "clean resume request_ids collided: {r1:?} vs {r2:?}"
+    );
 }

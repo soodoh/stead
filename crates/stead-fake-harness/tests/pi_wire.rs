@@ -592,8 +592,10 @@ fn pi_compact_new_session_rewind_fork_get_entries_and_crash_resume() {
             && f["message"]["role"] == "assistant"
             && f["message"]["content"][0]["text"] == "four-after-resume"
     }));
+    let mut resumed_entry_count = 0usize;
     for report in stead_reports(&t4) {
         if report["type"] == "entry" {
+            resumed_entry_count += 1;
             let id = report["id"].as_str().unwrap();
             assert!(
                 seen_ids.insert(id.to_owned()),
@@ -606,6 +608,10 @@ fn pi_compact_new_session_rewind_fork_get_entries_and_crash_resume() {
             );
         }
     }
+    assert!(
+        resumed_entry_count >= 2,
+        "expected user and assistant entry reports after resume, got {resumed_entry_count}"
+    );
 
     writeln!(stdin2, "{}", json!({ "id": "ns", "type": "new_session" })).unwrap();
     stdin2.flush().unwrap();
@@ -907,4 +913,74 @@ fn pi_idle_steer_echoes_command_and_delay_after_eof_sleeps() {
     assert!(frames.iter().any(|f| {
         f["id"] == "idle-st" && f["command"] == "steer" && f["data"]["disposition"] == "started"
     }));
+}
+
+#[test]
+fn pi_clean_turn_resume_preserves_unique_ids_and_monotonic_timestamps() {
+    let dir = TempDir::new("pi-clean-resume");
+    let state_file = dir.path().join("state.json");
+    let scenario = json!({
+        "wire": "pi",
+        "session_id": "00000000-0000-4000-8000-00000000d001",
+        "state_file": state_file,
+        "turns": [
+            { "actions": [{ "type": "notify", "message": "t0" }, { "type": "text", "chunks": ["clean-0"] }] },
+            { "actions": [{ "type": "notify", "message": "t1" }, { "type": "text", "chunks": ["clean-1"] }] }
+        ]
+    });
+
+    let (mut c1, mut in1, mut out1) = spawn_pi(&[], &scenario.to_string());
+    writeln!(
+        in1,
+        "{}",
+        json!({ "id": "p1", "type": "prompt", "message": "first" })
+    )
+    .unwrap();
+    in1.flush().unwrap();
+    let mut f1 = read_until(&mut out1, |f| f["type"] == "agent_settled");
+    drop(in1);
+    f1.extend(read_ndjson_frames(out1));
+    assert!(c1.wait().unwrap().success());
+
+    let ids1: std::collections::BTreeSet<String> = stead_reports(&f1)
+        .into_iter()
+        .filter(|r| r["type"] == "entry")
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    let max_ts1 = f1
+        .iter()
+        .filter_map(|f| f["message"]["timestamp"].as_i64())
+        .max()
+        .unwrap();
+    assert!(ids1.len() >= 2);
+
+    let (mut c2, mut in2, mut out2) = spawn_pi(
+        &["--session", "00000000-0000-4000-8000-00000000d001"],
+        &scenario.to_string(),
+    );
+    writeln!(
+        in2,
+        "{}",
+        json!({ "id": "p2", "type": "prompt", "message": "second" })
+    )
+    .unwrap();
+    in2.flush().unwrap();
+    let mut f2 = read_until(&mut out2, |f| f["type"] == "agent_settled");
+    drop(in2);
+    f2.extend(read_ndjson_frames(out2));
+    assert!(c2.wait().unwrap().success());
+
+    let mut ids2 = std::collections::BTreeSet::new();
+    for report in stead_reports(&f2) {
+        if report["type"] == "entry" {
+            ids2.insert(report["id"].as_str().unwrap().to_owned());
+            let ts = report["timestamp"].as_i64().unwrap();
+            assert!(ts > max_ts1, "timestamp regressed: {ts} <= {max_ts1}");
+        }
+    }
+    assert!(ids2.len() >= 2);
+    assert!(
+        ids1.is_disjoint(&ids2),
+        "clean pi resume entry ids collided: {ids1:?} vs {ids2:?}"
+    );
 }
