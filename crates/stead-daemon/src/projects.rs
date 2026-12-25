@@ -528,6 +528,7 @@ fn run_monitor_loop<W: notify::Watcher>(
                 if immediate_sync {
                     if clear_watch_saturation {
                         root_state.clear_watch_limit_saturation();
+                        root_state.clear_failed_watches();
                     }
                     timers.flush_sync(root_state, database, clock, rebuild_watches);
                 } else if saw_watch_event {

@@ -1785,3 +1785,165 @@ fn settings_change_without_new_root_clears_watch_limit_saturation() {
         BTreeSet::from([root_a, sub0, sub1, sub2])
     );
 }
+
+/// A `notify::Watcher` that rejects watches for any path in `denied` with a non-`MaxFilesWatch`
+/// permission-denied error, recording every `update_paths` call and active watch set.
+struct DenyingWatcher {
+    denied: Arc<Mutex<BTreeSet<PathBuf>>>,
+    active: Arc<Mutex<BTreeSet<PathBuf>>>,
+    update_count: Arc<AtomicUsize>,
+}
+
+impl Watcher for DenyingWatcher {
+    fn new<F: EventHandler>(_event_handler: F, _config: Config) -> notify::Result<Self> {
+        unreachable!("constructed directly in tests")
+    }
+
+    fn watch(&mut self, _path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+        unreachable!("Monitor uses update_paths")
+    }
+
+    fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
+        unreachable!("Monitor uses update_paths")
+    }
+
+    fn update_paths(&mut self, ops: Vec<PathOp>) -> Result<(), UpdatePathsError> {
+        self.update_count.fetch_add(1, Ordering::SeqCst);
+        let denied = self.denied.lock().unwrap();
+        let mut active = self.active.lock().unwrap();
+        let mut iter = ops.into_iter();
+        while let Some(op) = iter.next() {
+            match &op {
+                PathOp::Unwatch(path) => {
+                    active.remove(path);
+                }
+                PathOp::Watch(path, _) => {
+                    if denied.contains(path) {
+                        let remaining = iter.collect();
+                        let err = notify::Error::io(std::io::Error::from(
+                            std::io::ErrorKind::PermissionDenied,
+                        ))
+                        .add_path(path.clone());
+                        return Err(UpdatePathsError::new(err, Some(op), remaining));
+                    }
+                    active.insert(path.clone());
+                }
+                _ => unreachable!("unexpected PathOp variant"),
+            }
+        }
+        Ok(())
+    }
+
+    fn kind() -> WatcherKind {
+        WatcherKind::NullWatcher
+    }
+}
+
+#[test]
+fn non_limit_unwatchable_root_stops_monitor_interval_rescan_loop() {
+    let tree = TempTree::new();
+    let locked = tree.mkdir("locked");
+    let denied = Arc::new(Mutex::new(BTreeSet::from([locked.clone()])));
+    let active = Arc::new(Mutex::new(BTreeSet::new()));
+    let update_count = Arc::new(AtomicUsize::new(0));
+    let harness = start_monitor_with_watcher(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 1\n", locked),
+        DenyingWatcher {
+            denied,
+            active: Arc::clone(&active),
+            update_count: Arc::clone(&update_count),
+        },
+    );
+
+    assert!(active.lock().unwrap().is_empty());
+    let updates_after_start = update_count.load(Ordering::SeqCst);
+    assert_eq!(updates_after_start, 1);
+
+    // Non-removing WatchEvent while suppressed must not retry the failing root.
+    harness
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Create(CreateKind::Folder))))
+        .unwrap();
+    // Wait past two 1s MONITOR_INTERVAL ticks (and the 100 ms debounce window).
+    thread::sleep(Duration::from_millis(2400));
+    assert_eq!(
+        update_count.load(Ordering::SeqCst),
+        updates_after_start,
+        "monitor loop must not loop update_paths when a root fails with a non-limit error"
+    );
+}
+
+#[test]
+fn non_limit_unwatchable_root_retries_on_settings_rescan_replacement_and_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tree = TempTree::new();
+    let locked = tree.mkdir("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let denied = Arc::new(Mutex::new(BTreeSet::from([locked.clone()])));
+    let active = Arc::new(Mutex::new(BTreeSet::new()));
+    let update_count = Arc::new(AtomicUsize::new(0));
+    let harness = start_monitor_with_watcher(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 1\n", locked),
+        DenyingWatcher {
+            denied: Arc::clone(&denied),
+            active: Arc::clone(&active),
+            update_count: Arc::clone(&update_count),
+        },
+    );
+
+    let after_start = update_count.load(Ordering::SeqCst);
+    assert_eq!(after_start, 1);
+
+    // 1. SettingsChanged retries once even while still denied.
+    write_settings(
+        &harness.home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 1\nexclude = [\"nonexistent\"]\n",
+            locked
+        ),
+    );
+    wait_for("SettingsChanged to retry unwatchable root", || {
+        (update_count.load(Ordering::SeqCst) > after_start).then_some(())
+    });
+    let after_settings = update_count.load(Ordering::SeqCst);
+    assert_eq!(after_settings, after_start + 1);
+
+    // 2. RescanRequired retries once even while still denied.
+    harness
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)))
+        .unwrap();
+    wait_for("RescanRequired to retry unwatchable root", || {
+        (update_count.load(Ordering::SeqCst) > after_settings).then_some(())
+    });
+    let after_rescan = update_count.load(Ordering::SeqCst);
+    assert_eq!(after_rescan, after_settings + 1);
+
+    // 3. Replacing the directory (keeping the old directory parked so the new inode differs)
+    //    retries once on the next MONITOR_INTERVAL tick while still denied.
+    let parked = tree.path("locked-old");
+    fs::rename(&locked, &parked).unwrap();
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    wait_for("replaced root directory to trigger retry", || {
+        (update_count.load(Ordering::SeqCst) > after_rescan).then_some(())
+    });
+    let after_replace = update_count.load(Ordering::SeqCst);
+    assert_eq!(after_replace, after_rescan + 1);
+
+    // 4. Changing permissions in place (`chmod`) and allowing the watch triggers retry on the
+    //    next MONITOR_INTERVAL tick, installs the watch, and discovers a repo inside the root.
+    let repo = tree.init_repo("locked/recovered");
+    denied.lock().unwrap().remove(&locked);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_for("chmod on failed root to trigger retry and watch", || {
+        active.lock().unwrap().contains(&locked).then_some(())
+    });
+    wait_for("recovered root scan to discover repository", || {
+        harness
+            .database
+            .read(|c| db_projects::by_path(c, repo.to_str().unwrap()))
+            .unwrap()
+    });
+}
