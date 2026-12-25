@@ -103,11 +103,11 @@ struct CompactionRequest {
 }
 
 impl V1Message {
-    fn new(id: String, created: i64, data: &Value, parts: &[Value]) -> Self {
+    fn new(id: String, created: i64, data: &Value, parts: &[(i64, Value)]) -> Self {
         let kind = if data["role"] == "user" {
-            let request = parts.iter().find(|part| part["type"] == "compaction");
+            let request = parts.iter().find(|(_, part)| part["type"] == "compaction");
             V1Kind::User {
-                request: request.map(|part| CompactionRequest {
+                request: request.map(|(_, part)| CompactionRequest {
                     is_asked: part["auto"] == false,
                     tail_start: part["tail_start_id"].as_str().map(str::to_owned),
                 }),
@@ -216,7 +216,7 @@ struct AskedSummary {
     parent: String,
     asked_at: i64,
     data: Value,
-    parts: Vec<Value>,
+    parts: Vec<(i64, Value)>,
 }
 
 struct AskedSummaryMeta {
@@ -299,8 +299,14 @@ fn went_on_to_answer(
         .is_some_and(|(index, last)| last.request().is_none() || index < summary_index)
 }
 
-/// The parts of one message: when the last of them changed, and each one's data.
-type Parts = (i64, Vec<String>);
+/// One part row's creation time and raw JSON.
+struct PartRow {
+    created: i64,
+    data: String,
+}
+
+/// The parts of one message: when the last of them changed, and each one's row.
+type Parts = (i64, Vec<PartRow>);
 
 pub(super) struct Message {
     pub(super) id: String,
@@ -571,6 +577,8 @@ pub(super) struct Tool {
     pub(super) name: String,
     pub(super) input: Value,
     pub(super) state: ToolState,
+    /// When it started running (`state.time.start` or `part.time_created` in 1.x).
+    pub(super) started: Option<i64>,
     /// When it got its result.
     pub(super) ended: Option<i64>,
     pub(super) child: Option<Child>,
@@ -764,14 +772,14 @@ impl<'a> Database<'a> {
             (
                 "SELECT id, 0, time_created, time_updated, data, NULL FROM message \
                  WHERE session_id = ?1 ORDER BY time_created, id",
-                "SELECT message_id, time_updated, data FROM part \
+                "SELECT message_id, time_created, time_updated, data FROM part \
                  WHERE session_id = ?1 ORDER BY message_id, id",
             )
         } else {
             (
                 "SELECT id, seq, time_created, time_updated, data, type FROM session_message \
                  WHERE session_id = ?1 ORDER BY seq",
-                "SELECT message_id, time_updated, data FROM session_part \
+                "SELECT message_id, time_created, time_updated, data FROM session_part \
                  WHERE session_id = ?1 ORDER BY message_id, ordinal",
             )
         };
@@ -860,8 +868,8 @@ impl<'a> Database<'a> {
                 *completed = ended.into();
             }
             let parts = parts
-                .iter()
-                .map(|part| json(part))
+                .into_iter()
+                .map(|part| Ok((part.created, json(&part.data)?)))
                 .collect::<Result<Vec<_>, _>>()?;
             let (seq, body) = match kind {
                 Some(kind) => {
@@ -905,6 +913,7 @@ impl<'a> Database<'a> {
                             },
                         }
                     } else {
+                        let parts = parts.into_iter().map(|(_, data)| data).collect();
                         v2_body(kind, data, parts, v1_row.as_ref())
                     };
                     (seq, body)
@@ -1444,16 +1453,17 @@ impl<'a> Database<'a> {
         params: impl rusqlite::Params,
     ) -> Result<BTreeMap<String, Parts>, ReaderError> {
         let mut parts_of: BTreeMap<String, Parts> = BTreeMap::new();
-        for (message, updated, data) in self.rows(sql, params, |row| {
+        for (message, created, updated, data) in self.rows(sql, params, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })? {
             let (latest, parts) = parts_of.entry(message).or_default();
             *latest = (*latest).max(updated);
-            parts.push(data);
+            parts.push(PartRow { created, data });
         }
         Ok(parts_of)
     }
@@ -1492,7 +1502,7 @@ impl<'a> Database<'a> {
 
         let ids = Value::from_iter(commands.iter().cloned()).to_string();
         let mut parts_of = self.parts(
-            "SELECT message_id, time_updated, data FROM part WHERE session_id = ?1 \
+            "SELECT message_id, time_created, time_updated, data FROM part WHERE session_id = ?1 \
              AND message_id IN (SELECT id FROM message WHERE session_id = ?1 AND (\
              id IN (SELECT value FROM json_each(?2)) OR \
              CASE WHEN json_valid(data) THEN data ->> '$.parentID' END \
@@ -1527,7 +1537,7 @@ impl<'a> Database<'a> {
             if is_dropped(&row.id, &data, parts.unwrap_or_default(), &commands) {
                 if reverted_from.is_none() {
                     let (updated, mut parts) = parts_of.remove(&row.id).unwrap_or_default();
-                    parts.retain(|part| serde_json::from_str::<Value>(part).is_ok());
+                    parts.retain(|part| serde_json::from_str::<Value>(&part.data).is_ok());
                     dropped.push((row, (updated, parts)));
                 }
                 continue;
@@ -1638,10 +1648,10 @@ struct Revert {
 /// Whether 2.x's import leaves a 1.x message out for being part of a command that runs a
 /// Subagent. `commands` are the messages that hold a subtask. Such a message keeps its row if it
 /// also holds text that isn't ignored, a file, an agent or a compaction request.
-fn is_dropped(id: &str, data: &Value, parts: &[String], commands: &BTreeSet<String>) -> bool {
+fn is_dropped(id: &str, data: &Value, parts: &[PartRow], commands: &BTreeSet<String>) -> bool {
     let mut parts = parts
         .iter()
-        .filter_map(|part| serde_json::from_str::<Value>(part).ok());
+        .filter_map(|part| serde_json::from_str::<Value>(&part.data).ok());
     match data["role"].as_str() {
         Some("user") => {
             commands.contains(id)
@@ -2008,6 +2018,7 @@ fn v2_part(part: Value) -> Part {
             time,
         }) => Part::Tool(Tool {
             child: child(&name, &state.metadata),
+            started: None,
             ended: time["completed"].as_i64(),
             call_id: id,
             name,
@@ -2053,7 +2064,7 @@ impl From<V1Error> for Failure {
     }
 }
 
-fn v1_body(data: Value, parts: Vec<Value>) -> Body {
+fn v1_body(data: Value, parts: Vec<(i64, Value)>) -> Body {
     #[derive(Deserialize)]
     struct Step {
         finish: Option<String>,
@@ -2070,7 +2081,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             let mut is_report = false;
             let mut is_subtask = false;
             let mut is_overflow = false;
-            for part in &parts {
+            for (_, part) in &parts {
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
                 match part["type"].as_str() {
@@ -2103,8 +2114,11 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 // run ended, or that it still goes on. What it wrote isn't told.
                 let parts = if step.summary { Vec::new() } else { parts };
                 // Looked for before the parts are decoded, which drops it.
-                let by_the_model = parts.iter().any(|part| part["type"] == "step-start");
-                let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
+                let by_the_model = parts.iter().any(|(_, part)| part["type"] == "step-start");
+                let parts: Vec<Part> = parts
+                    .into_iter()
+                    .filter_map(|(created, part)| v1_part(created, part))
+                    .collect();
                 let error = step.error.map(Failure::from);
                 let error = error.or_else(|| interrupted_subtask(step.finish.as_deref(), &parts));
                 let step = Assistant {
@@ -2171,7 +2185,7 @@ fn interrupted_subtask(finish: Option<&str>, parts: &[Part]) -> Option<Failure> 
     })
 }
 
-fn v1_part(part: Value) -> Option<Part> {
+fn v1_part(created: i64, part: Value) -> Option<Part> {
     #[derive(Deserialize)]
     struct Call {
         tool: String,
@@ -2206,6 +2220,7 @@ fn v1_part(part: Value) -> Option<Part> {
                 state,
             }) => Part::Tool(Tool {
                 child: child(&tool, &state.metadata),
+                started: state.time["start"].as_i64().or(Some(created)),
                 ended: state.time["end"].as_i64(),
                 name: tool,
                 call_id,
