@@ -327,8 +327,14 @@ impl Recovery for Steady {
                 .settings()
                 .subscribe(move |settings| log_level.set(settings.get::<Log>().level));
         }
+        let reloader = watcher.reloader();
         self.settings = Some(watcher);
-        self.projects = Some(projects::Monitor::start(database, clock)?);
+        self.projects = Some(projects::Monitor::start(
+            database,
+            clock,
+            self.profiles(),
+            reloader,
+        )?);
         Ok(())
     }
 

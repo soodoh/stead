@@ -1,0 +1,854 @@
+//! Project roots: Seam 4 tests on real temp directory trees and Seam 1 tests through
+//! `stead-client` against a real Steady.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use common::{Home, next_event, outcome, wait_for};
+use notify::event::{AccessKind, CreateKind, Flag};
+use notify::{Config, Event, EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind};
+use stead_client::{Client, ClientEvent};
+use stead_daemon::database::{Database, MIGRATIONS, projects as db_projects};
+use stead_daemon::profile::ProfileSource;
+use stead_daemon::projects::Monitor;
+use stead_daemon::projects::roots::{MAX_DEPTH, scan_root};
+use stead_daemon::serve::Options;
+use stead_daemon::session::SteadyRequests;
+use stead_daemon::settings;
+use stead_daemon::settings::files::SettingsFiles;
+use stead_daemon::settings::watch::Watcher as SettingsWatcher;
+use stead_protocol::Timestamp;
+use stead_protocol::environment_index::{IndexChange, IndexRecords};
+use stead_protocol::project::{PROJECT_RECORD_KIND, Project};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::thread::Thread;
+
+/// A scratch directory of real git repositories that cleans up on drop.
+struct TempTree {
+    root: PathBuf,
+}
+
+impl TempTree {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "sr-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        Self { root }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn mkdir(&self, rel: &str) -> PathBuf {
+        let dir = self.path(rel);
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(&dir).unwrap()
+    }
+
+    fn init_repo(&self, rel: &str) -> PathBuf {
+        let dir = self.path(rel);
+        fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init"]);
+        run_git(&dir, &["config", "user.email", "test@stead.example"]);
+        run_git(&dir, &["config", "user.name", "Stead Test"]);
+        fs::write(dir.join("README.md"), "# test\n").unwrap();
+        run_git(&dir, &["add", "README.md"]);
+        run_git(&dir, &["commit", "-m", "init"]);
+        fs::canonicalize(&dir).unwrap()
+    }
+
+    fn add_worktree(&self, repo: &Path, rel: &str, branch: &str) -> PathBuf {
+        let dir = self.path(rel);
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        run_git(
+            repo,
+            &["worktree", "add", "-b", branch, dir.to_str().unwrap()],
+        );
+        fs::canonicalize(&dir).unwrap()
+    }
+}
+
+impl Drop for TempTree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed in {}: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn scan_root_enforces_depth_bounds_and_caps_at_three() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("root");
+    let d1 = tree.init_repo("root/d1");
+    let d2 = tree.init_repo("root/g1/d2");
+    let d3 = tree.init_repo("root/g1/g2/d3");
+    let _d4 = tree.init_repo("root/g1/g2/g3/d4");
+
+    assert_eq!(MAX_DEPTH, 3);
+    assert_eq!(scan_root(&root, 1, &[]).repos, vec![d1.clone()]);
+    assert_eq!(scan_root(&root, 2, &[]).repos, vec![d1.clone(), d2.clone()]);
+    assert_eq!(
+        scan_root(&root, 3, &[]).repos,
+        vec![d1.clone(), d2.clone(), d3.clone()]
+    );
+    // Depths beyond 3 are capped at 3; depth 0 defaults/clamps to 1.
+    assert_eq!(scan_root(&root, 5, &[]).repos, vec![d1.clone(), d2, d3]);
+    assert_eq!(scan_root(&root, 0, &[]).repos, vec![d1]);
+}
+
+#[test]
+fn scan_root_skips_git_files_dot_dirs_nested_repos_and_symlinks() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("root");
+    let outside = tree.init_repo("outside-repo");
+
+    // Regular git repo (with a nested repo inside it that must NOT be discovered).
+    let main_repo = tree.init_repo("root/main");
+    let _nested = tree.init_repo("root/main/nested");
+
+    // Linked worktree (`.git` file), plus a nested repo inside it that must NOT be discovered.
+    let wt = tree.add_worktree(&outside, "root/linked-wt", "wt-branch");
+    assert!(wt.join(".git").is_file());
+    let _nested_in_wt = tree.init_repo("root/linked-wt/subrepo");
+
+    // Standalone `.git` file (as a submodule has).
+    let sub_like = tree.mkdir("root/submodule-like");
+    fs::write(sub_like.join(".git"), "gitdir: /nowhere\n").unwrap();
+
+    // Dot-directories: directly a repo and holding a repo inside.
+    let _dot_repo = tree.init_repo("root/.hidden-repo");
+    let _inside_dot = tree.init_repo("root/.hidden/inside");
+
+    // Symlink to a repo outside the root.
+    symlink(&outside, root.join("symlinked-repo")).unwrap();
+
+    // Plain non-repo directory (must be watched, not reported as a repo).
+    let plain = tree.mkdir("root/plain");
+
+    let scan = scan_root(&root, 3, &[]);
+    assert_eq!(scan.repos, vec![main_repo.clone()]);
+    assert_eq!(scan.watch_dirs, BTreeSet::from([root.clone(), plain]));
+    assert!(!scan.watch_dirs.contains(&main_repo));
+    assert!(!scan.watch_dirs.contains(&wt));
+}
+
+#[test]
+fn scan_root_applies_relative_path_and_glob_excludes() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("root");
+    let kept_top = tree.init_repo("root/kept");
+    let _excluded_top = tree.init_repo("root/old");
+    let _excluded_under_top = tree.init_repo("root/old-dir/nested");
+    let _excluded_glob_prefix = tree.init_repo("root/tmp-scratch");
+    let _excluded_vendor = tree.init_repo("root/acme/vendor");
+    let kept_acme = tree.init_repo("root/acme/app");
+    let _excluded_exact_nested = tree.init_repo("root/acme/skip-me");
+    let _excluded_deep = tree.init_repo("root/a/b/scratch");
+    let _excluded_shallow_deepglob = tree.init_repo("root/scratch");
+    let kept_deep = tree.init_repo("root/a/b/real");
+
+    let excludes: Vec<String> = [
+        "old",
+        "old-dir/",
+        "tmp-*",
+        "*/vendor",
+        "acme/skip-me",
+        "**/scratch",
+        "[unclosed-glob",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let scan = scan_root(&root, 3, &excludes);
+    assert_eq!(scan.repos, vec![kept_deep, kept_acme, kept_top]);
+    assert!(!scan.watch_dirs.contains(&root.join("old-dir")));
+    assert!(!scan.watch_dirs.contains(&root.join("acme/vendor")));
+}
+
+/// A silent `notify::Watcher` that records watch/unwatch calls and delivers only events
+/// explicitly injected by the test.
+struct RecordingWatcher {
+    watched: Arc<Mutex<Vec<PathBuf>>>,
+    unwatched: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl Watcher for RecordingWatcher {
+    fn new<F: EventHandler>(_event_handler: F, _config: Config) -> notify::Result<Self> {
+        unreachable!("constructed directly in tests")
+    }
+
+    fn watch(&mut self, path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+        self.watched.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        self.unwatched.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn kind() -> WatcherKind {
+        WatcherKind::NullWatcher
+    }
+}
+
+fn options(home: &Home) -> Options {
+    Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    }
+}
+
+fn write_settings(home: &Home, text: &str) {
+    let path = home.paths().settings();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text).unwrap();
+    fs::rename(&tmp, &path).unwrap();
+}
+
+fn result(client: &Client, body: RequestBody) -> ResponseBody {
+    let id = client.request(body);
+    match outcome(client, id) {
+        Outcome::Result(body) => body,
+        Outcome::Error(error) => panic!("unexpected error: {error:?}"),
+    }
+}
+
+fn error(client: &Client, body: RequestBody) -> RequestError {
+    let id = client.request(body);
+    match outcome(client, id) {
+        Outcome::Error(error) => error,
+        Outcome::Result(body) => panic!("expected error, got {body:?}"),
+    }
+}
+
+fn list_projects(client: &Client) -> Vec<Project> {
+    let ResponseBody::ProjectList { projects } = result(client, RequestBody::ProjectList) else {
+        panic!("expected ProjectList");
+    };
+    projects
+}
+
+fn list_threads(client: &Client) -> Vec<Thread> {
+    let ResponseBody::ThreadList { threads } = result(client, RequestBody::ThreadList) else {
+        panic!("expected ThreadList");
+    };
+    threads
+}
+
+fn create_thread(client: &Client, cwd: &Path) -> Thread {
+    let ResponseBody::ThreadCreated { thread } = result(
+        client,
+        RequestBody::ThreadCreate {
+            cwd: cwd.to_str().unwrap().to_owned(),
+            title: None,
+            options: Default::default(),
+        },
+    ) else {
+        panic!("expected ThreadCreated");
+    };
+    *thread
+}
+
+fn subscribe_index(client: &Client) -> IndexRecords {
+    client.subscribe_environment_index();
+    loop {
+        if let ClientEvent::EnvironmentIndexSnapshot { records, .. } = next_event(client) {
+            return records;
+        }
+    }
+}
+
+fn next_project_change(client: &Client) -> IndexChange {
+    loop {
+        if let ClientEvent::EnvironmentIndexChange { change, .. } = next_event(client) {
+            let is_project = match &change {
+                IndexChange::Upsert { record } => record.kind == PROJECT_RECORD_KIND,
+                IndexChange::Delete { kind, .. } => kind == PROJECT_RECORD_KIND,
+            };
+            if is_project {
+                return change;
+            }
+        }
+    }
+}
+
+#[test]
+fn watch_overflow_and_errors_trigger_full_rescan_and_rebuild_watches() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("root");
+    let initial = tree.init_repo("root/initial");
+    let plain = tree.mkdir("root/plain");
+
+    let home = Home::new();
+    let paths = home.paths();
+    paths.prepare().unwrap();
+    write_settings(
+        &home,
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root),
+    );
+
+    let database = Arc::new(
+        Database::open(
+            &paths.database(),
+            &paths.progress_note(),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
+            |_| (),
+        )
+        .unwrap(),
+    );
+    let settings_files = Arc::new(SettingsFiles::new(
+        paths.settings(),
+        paths.secrets(),
+        settings::registry(),
+    ));
+    let settings_watcher = SettingsWatcher::start(Arc::clone(&settings_files), |_| ()).unwrap();
+    let profiles = ProfileSource {
+        settings: settings_watcher.settings().clone(),
+        files: Arc::clone(&settings_files),
+        variables: home.variables(),
+    };
+    let clock = home.options().clock;
+
+    let watched = Arc::new(Mutex::new(Vec::new()));
+    let unwatched = Arc::new(Mutex::new(Vec::new()));
+    let watched_ref = Arc::clone(&watched);
+    let unwatched_ref = Arc::clone(&unwatched);
+    let (inject_tx, inject_rx) = mpsc::channel::<notify::Result<Event>>();
+
+    let _monitor = Monitor::start_with_watcher(
+        Arc::clone(&database),
+        clock,
+        profiles,
+        settings_watcher.reloader(),
+        move |mut handler| {
+            thread::spawn(move || {
+                while let Ok(event) = inject_rx.recv() {
+                    handler(event);
+                }
+            });
+            Ok(RecordingWatcher {
+                watched: watched_ref,
+                unwatched: unwatched_ref,
+            })
+        },
+    )
+    .unwrap();
+
+    // Initial synchronous scan discovered `initial` and watched `root` + `plain`, not `initial`.
+    let initial_projects = database.read(db_projects::all).unwrap();
+    assert_eq!(initial_projects.len(), 1);
+    assert_eq!(initial_projects[0].path, initial.to_str().unwrap());
+    assert!(initial_projects[0].found_by_root);
+    {
+        let initial_watches = watched.lock().unwrap();
+        assert!(initial_watches.contains(&root));
+        assert!(initial_watches.contains(&plain));
+        assert!(!initial_watches.contains(&initial));
+    }
+
+    // Create a repo silently (NullWatcher emits no events): not discovered yet.
+    let after_overflow = tree.init_repo("root/after-overflow");
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(database.read(db_projects::all).unwrap().len(), 1);
+
+    // Inject `Flag::Rescan` (overflow): triggers full rescan and rebuilds watches.
+    let watches_before_overflow = watched.lock().unwrap().len();
+    inject_tx
+        .send(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)))
+        .unwrap();
+    wait_for("overflow rescan to discover new repo", || {
+        let all = database.read(db_projects::all).unwrap();
+        all.iter()
+            .find(|p| p.path == after_overflow.to_str().unwrap())
+            .cloned()
+    });
+    assert!(
+        watched.lock().unwrap().len() > watches_before_overflow,
+        "overflow rescan should rebuild watches"
+    );
+    assert!(!unwatched.lock().unwrap().is_empty());
+
+    // Create another repo silently and inject a watch error: triggers full rescan too.
+    let after_error = tree.init_repo("root/plain/after-error");
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        database
+            .read(|c| db_projects::by_path(c, after_error.to_str().unwrap()))
+            .unwrap()
+            .is_none()
+    );
+    inject_tx
+        .send(Err(notify::Error::generic("simulated watch failure")))
+        .unwrap();
+    let found = wait_for("watch error rescan to discover nested repo", || {
+        database
+            .read(|c| db_projects::by_path(c, after_error.to_str().unwrap()))
+            .unwrap()
+    });
+    assert!(found.found_by_root);
+
+    // Pure access events are ignored, while a burst of create events triggers a debounced rescan.
+    let debounced_repo = tree.init_repo("root/debounced");
+    inject_tx
+        .send(Ok(Event::new(EventKind::Access(AccessKind::Read))))
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        database
+            .read(|c| db_projects::by_path(c, debounced_repo.to_str().unwrap()))
+            .unwrap()
+            .is_none()
+    );
+    for _ in 0..10 {
+        inject_tx
+            .send(Ok(Event::new(EventKind::Create(CreateKind::Folder))))
+            .unwrap();
+    }
+    let debounced = wait_for("debounced watch burst to discover repo", || {
+        database
+            .read(|c| db_projects::by_path(c, debounced_repo.to_str().unwrap()))
+            .unwrap()
+    });
+    assert!(debounced.found_by_root);
+}
+
+#[test]
+fn startup_and_settings_reload_discover_roots_link_threads_and_apply_overrides() {
+    let tree = TempTree::new();
+    let home = Home::new();
+    let user_home = home.variables()("HOME").unwrap();
+    let tilde_root = PathBuf::from(&user_home).join("code");
+    fs::create_dir_all(&tilde_root).unwrap();
+    let tilde_root = fs::canonicalize(&tilde_root).unwrap();
+
+    // Create a git repo inside `~/code` and another inside a second root added later on reload.
+    let app = tilde_root.join("app");
+    fs::create_dir_all(&app).unwrap();
+    run_git(&app, &["init"]);
+    run_git(&app, &["config", "user.email", "test@stead.example"]);
+    run_git(&app, &["config", "user.name", "Stead Test"]);
+    run_git(
+        &app,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/soodoh/app.git",
+        ],
+    );
+    fs::write(app.join("README.md"), "hi\n").unwrap();
+    run_git(&app, &["add", "README.md"]);
+    run_git(&app, &["commit", "-m", "init"]);
+    let app = fs::canonicalize(&app).unwrap();
+
+    // Start Steady WITHOUT roots first so we can create an unlinked Thread in `app`.
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let pre_thread = create_thread(&client, &app);
+    assert_eq!(pre_thread.project_id, None);
+    drop((client, steady));
+
+    // Configure `~/code` root and a per-Project override before restarting Steady.
+    write_settings(
+        &home,
+        &format!(
+            "[[projects.roots]]\npath = \"~/code\"\n\n[projects.{:?}.threads]\ndefault_access = \"auto_accept_edits\"\n",
+            app.to_str().unwrap()
+        ),
+    );
+
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    // Startup scan discovered `app` immediately with `found_by_root: true` and linked the Thread.
+    let projects = list_projects(&client);
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].path, app.to_str().unwrap());
+    assert!(projects[0].found_by_root);
+    assert!(!projects[0].missing);
+    assert_eq!(
+        projects[0].remote_url.as_deref(),
+        Some("github.com/soodoh/app")
+    );
+    let threads = list_threads(&client);
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].project_id.as_ref(), Some(&projects[0].id));
+
+    // The per-Project override for the discovered repo is active on new Threads.
+    let new_thread = create_thread(&client, &app);
+    assert_eq!(new_thread.project_id.as_ref(), Some(&projects[0].id));
+    assert_eq!(
+        new_thread.access_level,
+        stead_protocol::thread::AccessLevel::AutoAcceptEdits
+    );
+
+    // Settings reload: add a second root on disk with depth 1 and an exclude, then raise depth
+    // and clear the exclude on another reload to verify both trigger rescans.
+    let extra_root = tree.mkdir("extra");
+    let extra_excluded = tree.init_repo("extra/skip");
+    let extra_repo = tree.init_repo("extra/team/service");
+    write_settings(
+        &home,
+        &format!(
+            "[[projects.roots]]\npath = \"~/code\"\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\nexclude = [\"skip\"]\n",
+            extra_root
+        ),
+    );
+    // Neither excluded `skip` nor depth-2 `team/service` is discovered yet; adding a depth-1 repo
+    // verifies the reload took effect.
+    let extra_top = tree.init_repo("extra/top");
+    wait_for(
+        "settings reload to discover top-level repo in second root",
+        || {
+            list_projects(&client)
+                .into_iter()
+                .find(|p| p.path == extra_top.to_str().unwrap())
+        },
+    );
+    let current_paths: BTreeSet<String> =
+        list_projects(&client).into_iter().map(|p| p.path).collect();
+    assert!(!current_paths.contains(extra_excluded.to_str().unwrap()));
+    assert!(!current_paths.contains(extra_repo.to_str().unwrap()));
+
+    write_settings(
+        &home,
+        &format!(
+            "[[projects.roots]]\npath = \"~/code\"\n\n[[projects.roots]]\npath = {:?}\ndepth = 2\n",
+            extra_root
+        ),
+    );
+    wait_for(
+        "settings reload to discover deeper and un-excluded repos",
+        || {
+            let projects = list_projects(&client);
+            let has_deep = projects
+                .iter()
+                .any(|p| p.path == extra_repo.to_str().unwrap() && p.found_by_root);
+            let has_unexcluded = projects
+                .iter()
+                .any(|p| p.path == extra_excluded.to_str().unwrap() && p.found_by_root);
+            (has_deep && has_unexcluded).then_some(())
+        },
+    );
+}
+
+#[test]
+fn notify_watches_detect_live_creation_nested_dirs_git_init_and_vanishing() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("watched");
+    let existing_plain = tree.mkdir("watched/preexisting");
+
+    let home = Home::new();
+    write_settings(
+        &home,
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 3\n", root),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let (viewer, _) = home.connect();
+    let snapshot = subscribe_index(&viewer);
+    assert!(snapshot.is_empty());
+
+    // 1. Live creation at depth 1.
+    let live_d1 = tree.init_repo("watched/live-one");
+    let IndexChange::Upsert { record } = next_project_change(&viewer) else {
+        panic!("expected upsert for live-one");
+    };
+    let proj_d1: Project = serde_json::from_value(record.value).unwrap();
+    assert_eq!(proj_d1.path, live_d1.to_str().unwrap());
+    assert!(proj_d1.found_by_root);
+    assert!(!proj_d1.missing);
+
+    // 2. Live creation of intermediate directories and a repo at depth 3.
+    let live_d3 = tree.init_repo("watched/org/team/deep-service");
+    let proj_d3 = wait_for("depth-3 repo to be discovered live", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.path == live_d3.to_str().unwrap())
+    });
+    assert!(proj_d3.found_by_root);
+
+    // 2b. Creating an intermediate directory first, waiting for watches to settle, then creating a
+    // repo inside it later at depth 3.
+    let _later_parent = tree.mkdir("watched/org2/team2");
+    thread::sleep(Duration::from_millis(250));
+    let later_d3 = tree.init_repo("watched/org2/team2/later-service");
+    let proj_later = wait_for("later depth-3 repo to be discovered live", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.path == later_d3.to_str().unwrap())
+    });
+    assert!(proj_later.found_by_root);
+
+    // 3. Running `git init` inside a pre-existing non-repo directory.
+    run_git(&existing_plain, &["init"]);
+    let proj_init = wait_for("git init in preexisting dir to be discovered live", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.path == existing_plain.to_str().unwrap())
+    });
+    assert!(proj_init.found_by_root);
+
+    // 4. Vanishing and reappearing root-found repo transitions missing <-> present, keeping Threads.
+    let thread = create_thread(&client, &live_d1);
+    assert_eq!(thread.project_id.as_ref(), Some(&proj_d1.id));
+
+    let parked = tree.path("parked-live-one");
+    fs::rename(&live_d1, &parked).unwrap();
+    let missing = wait_for("vanished repo to become missing", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.id == proj_d1.id && p.missing)
+    });
+    assert!(missing.missing);
+    assert_eq!(list_threads(&client), std::slice::from_ref(&thread));
+
+    fs::rename(&parked, &live_d1).unwrap();
+    let returned = wait_for("reappearing repo to become present", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.id == proj_d1.id && !p.missing)
+    });
+    assert!(!returned.missing);
+    assert_eq!(list_threads(&client), [thread]);
+}
+
+#[test]
+fn removing_or_deleting_root_found_project_excludes_it_and_prevents_rediscovery() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("root");
+    let removable = tree.init_repo("root/removable");
+    let nested_deletable = tree.init_repo("root/org/deletable");
+    let manual_repo = tree.init_repo("manual-outside");
+
+    let home = Home::new();
+    let initial_toml = format!(
+        "# Keep this comment\n[[projects.roots]]\npath = {:?}\ndepth = 2\nexclude = [\"preexisting\"] # keep\n",
+        root
+    );
+    write_settings(&home, &initial_toml);
+
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    let projects = list_projects(&client);
+    assert_eq!(projects.len(), 2);
+    let removable_proj = projects
+        .iter()
+        .find(|p| p.path == removable.to_str().unwrap())
+        .unwrap()
+        .clone();
+    let deletable_proj = projects
+        .iter()
+        .find(|p| p.path == nested_deletable.to_str().unwrap())
+        .unwrap()
+        .clone();
+    assert!(removable_proj.found_by_root);
+    assert!(deletable_proj.found_by_root);
+
+    // Add a Thread to `removable`: refused `project_remove` without `force` must NOT edit steady.toml.
+    let thread = create_thread(&client, &removable);
+    assert_eq!(thread.project_id.as_ref(), Some(&removable_proj.id));
+    assert_eq!(
+        error(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: removable_proj.id.clone(),
+                force: false,
+            },
+        )
+        .code,
+        ErrorCode::ProjectHasThreads
+    );
+    assert_eq!(
+        fs::read_to_string(home.paths().settings()).unwrap(),
+        initial_toml
+    );
+
+    // Forced remove appends `"removable"` to `exclude` via CAS while preserving comments.
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: removable_proj.id.clone(),
+                force: true,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    let after_remove = fs::read_to_string(home.paths().settings()).unwrap();
+    assert!(
+        after_remove.contains("# Keep this comment"),
+        "{after_remove}"
+    );
+    assert!(
+        after_remove.contains("exclude = [\"preexisting\", \"removable\"] # keep"),
+        "{after_remove}"
+    );
+
+    // Unconfirmed `project_delete` must NOT edit steady.toml.
+    let del_thread = create_thread(&client, &nested_deletable);
+    assert_eq!(del_thread.project_id.as_ref(), Some(&deletable_proj.id));
+    assert_eq!(
+        error(
+            &client,
+            RequestBody::ProjectDelete {
+                project_id: deletable_proj.id.clone(),
+                confirm: false,
+            },
+        )
+        .code,
+        ErrorCode::ConfirmationRequired
+    );
+    assert_eq!(
+        fs::read_to_string(home.paths().settings()).unwrap(),
+        after_remove
+    );
+
+    // Confirmed delete deletes Threads AND appends `"org/deletable"` to `exclude`.
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectDelete {
+                project_id: deletable_proj.id.clone(),
+                confirm: true,
+            },
+        ),
+        ResponseBody::ProjectDeleted { deleted_threads: 1 }
+    );
+    let after_delete = fs::read_to_string(home.paths().settings()).unwrap();
+    assert!(
+        after_delete
+            .contains("exclude = [\"preexisting\", \"removable\", \"org/deletable\"] # keep"),
+        "{after_delete}"
+    );
+    assert_eq!(list_projects(&client), []);
+
+    // Trigger a live watch event in `root` (creating a sibling repo) and restart Steady:
+    // excluded repos must NOT be rediscovered, while the new sibling IS discovered.
+    let sibling = tree.init_repo("root/sibling");
+    wait_for("sibling to be discovered", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.path == sibling.to_str().unwrap())
+    });
+    assert_eq!(list_projects(&client).len(), 1);
+
+    drop((client, steady));
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let after_restart = list_projects(&client);
+    assert_eq!(after_restart.len(), 1);
+    assert_eq!(after_restart[0].path, sibling.to_str().unwrap());
+
+    // Manually added Project (`found_by_root: false`) does NOT edit `steady.toml` on remove.
+    let ResponseBody::ProjectAdded { project: manual } = result(
+        &client,
+        RequestBody::ProjectAdd {
+            path: manual_repo.to_str().unwrap().to_owned(),
+            title: None,
+        },
+    ) else {
+        panic!("expected ProjectAdded");
+    };
+    assert!(!manual.found_by_root);
+    let before_manual_remove = fs::read_to_string(home.paths().settings()).unwrap();
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: manual.id,
+                force: false,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    assert_eq!(
+        fs::read_to_string(home.paths().settings()).unwrap(),
+        before_manual_remove
+    );
+}
+
+#[test]
+fn removing_project_under_overlapping_roots_excludes_it_in_every_matching_root() {
+    let tree = TempTree::new();
+    let outer = tree.mkdir("outer");
+    let inner = tree.mkdir("outer/org");
+    let shared = tree.init_repo("outer/org/shared");
+
+    let home = Home::new();
+    write_settings(
+        &home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 2\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            outer, inner
+        ),
+    );
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    let projects = list_projects(&client);
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].path, shared.to_str().unwrap());
+
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: projects[0].id.clone(),
+                force: false,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    let text = fs::read_to_string(home.paths().settings()).unwrap();
+    assert!(text.contains("exclude = [\"org/shared\"]"), "{text}");
+    assert!(text.contains("exclude = [\"shared\"]"), "{text}");
+
+    // Restarting Steady must not re-add `shared` from either root.
+    drop((client, steady));
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    assert_eq!(list_projects(&client), []);
+}

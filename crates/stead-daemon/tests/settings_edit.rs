@@ -869,6 +869,115 @@ archive.after_days = 10\r\n";
 }
 
 #[test]
+fn excluding_a_project_in_roots_appends_to_matching_entries_and_keeps_formatting() {
+    let text = "\u{feff}# Mine.\r\n\
+[[projects.roots]] # primary\r\n\
+path = \"/code\"\r\n\
+depth = 2 # two levels\r\n\
+\r\n\
+[[projects.roots]]\r\n\
+path = \"/work\"\r\n\
+exclude = [\"old\", \"*/vendor\"] # skip these\r\n\
+\r\n\
+[[projects.roots]]\r\n\
+path = \"/multi\"\r\n\
+exclude = [\r\n\
+  \"alpha\", # first\r\n\
+  \"beta\",\r\n\
+]\r\n\
+\r\n\
+[archive]\r\n\
+after_days = 7\r\n";
+
+    let expected = "\u{feff}# Mine.\r\n\
+[[projects.roots]] # primary\r\n\
+path = \"/code\"\r\n\
+depth = 2 # two levels\r\n\
+exclude = [\"org/app\"]\r\n\
+\r\n\
+[[projects.roots]]\r\n\
+path = \"/work\"\r\n\
+exclude = [\"old\", \"*/vendor\", \"scratch\"] # skip these\r\n\
+\r\n\
+[[projects.roots]]\r\n\
+path = \"/multi\"\r\n\
+exclude = [\r\n\
+  \"alpha\", # first\r\n\
+  \"beta\",\r\n\
+  \"gamma\",\r\n\
+]\r\n\
+\r\n\
+[archive]\r\n\
+after_days = 7\r\n";
+
+    let updated = registry()
+        .exclude_in_roots(text, &[(0, "org/app"), (1, "scratch"), (2, "gamma")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated, expected);
+    assert!(registry().load(&updated, &Default::default()).is_ok());
+
+    // Already excluded paths are a no-op (returns `None`).
+    assert_eq!(
+        registry()
+            .exclude_in_roots(&updated, &[(0, "org/app"), (1, "old")])
+            .unwrap(),
+        None
+    );
+
+    // Empty exclude list, multi-line without trailing comma, and inline-table roots.
+    for (input, index, rel, output) in [
+        (
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [] # none\n",
+            0,
+            "repo",
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\"repo\"] # none\n",
+        ),
+        (
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\n  \"one\"\n]\n",
+            0,
+            "two",
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\n  \"one\",\n  \"two\"\n]\n",
+        ),
+        (
+            "projects.roots = [{ path = \"/a\" }, { path = \"/b\", exclude = [\"x\"] }]\n",
+            0,
+            "repo",
+            "projects.roots = [{ path = \"/a\", exclude = [\"repo\"] }, { path = \"/b\", exclude = [\"x\"] }]\n",
+        ),
+        (
+            "projects.roots = [{ path = \"/a\" }, { path = \"/b\", exclude = [\"x\"] }]\n",
+            1,
+            "y",
+            "projects.roots = [{ path = \"/a\" }, { path = \"/b\", exclude = [\"x\", \"y\"] }]\n",
+        ),
+    ] {
+        let got = registry()
+            .exclude_in_roots(input, &[(index, rel)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, output, "{input}");
+        assert!(registry().load(&got, &Default::default()).is_ok(), "{got}");
+    }
+
+    // Out-of-bounds root index and absolute paths are refused.
+    assert_eq!(
+        registry()
+            .exclude_in_roots("[[projects.roots]]\npath = \"/a\"\n", &[(1, "repo")])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSettingsEdit
+    );
+    assert_eq!(
+        registry()
+            .exclude_in_roots("[[projects.roots]]\npath = \"/a\"\n", &[(0, "/abs")])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSettingsEdit
+    );
+}
+
+#[test]
 fn a_linked_file_stays_a_link_and_keeps_its_mode() {
     let home = Home::new();
     let paths = home.paths();

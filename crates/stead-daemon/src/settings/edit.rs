@@ -70,6 +70,36 @@ impl Registry {
         Ok(Some(format!("{mark}{new}")))
     }
 
+    /// Appends `(root_index, relative_path)` exclusions to the corresponding `[[projects.roots]]`
+    /// entries in `text`, keeping comments, key order and formatting. Returns `Ok(None)` when
+    /// `exclusions` is empty or every named root already lists its path.
+    pub fn exclude_in_roots(
+        &self,
+        text: &str,
+        exclusions: &[(usize, &str)],
+    ) -> Result<Option<String>, RequestError> {
+        let (mark, text) = split_mark(text);
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        parse(text)?;
+        if exclusions.is_empty() {
+            return Ok(None);
+        }
+        let mut new = text.to_owned();
+        let mut changed = false;
+        for &(root_index, relative_path) in exclusions {
+            if relative_path.is_empty() || relative_path.starts_with('/') {
+                return Err(cannot(
+                    "an excluded path must be relative to its Project root",
+                ));
+            }
+            if let Some(updated) = append_root_exclude(&new, root_index, relative_path, newline)? {
+                new = updated;
+                changed = true;
+            }
+        }
+        Ok(changed.then(|| format!("{mark}{new}")))
+    }
+
     fn edit_once(
         &self,
         text: &str,
@@ -613,4 +643,126 @@ fn leading_spaces(text: &str) -> usize {
 /// How many spaces and tabs `text` ends with.
 fn trailing_spaces(text: &str) -> usize {
     text.len() - text.trim_end_matches([' ', '\t']).len()
+}
+
+/// Appends `relative_path` to the `exclude` list of the `root_index`-th entry in `projects.roots`.
+/// Returns `Ok(None)` when that entry already lists `relative_path`.
+fn append_root_exclude(
+    text: &str,
+    root_index: usize,
+    relative_path: &str,
+    newline: &str,
+) -> Result<Option<String>, RequestError> {
+    let document = parse(text)?;
+    let missing = || {
+        cannot(format!(
+            "steady.toml has no Project root at index {root_index}"
+        ))
+    };
+    let roots = document
+        .get(PROJECTS)
+        .and_then(Item::as_table_like)
+        .and_then(|projects| projects.get("roots"));
+    let quoted = written(Value::from(relative_path));
+    match roots {
+        Some(Item::ArrayOfTables(tables)) => {
+            let table = tables.get(root_index).ok_or_else(missing)?;
+            if let Some(exclude) = table.get("exclude") {
+                let array = exclude
+                    .as_array()
+                    .ok_or_else(|| cannot("`projects.roots.exclude` has to be an array"))?;
+                if array
+                    .iter()
+                    .any(|item| item.as_str() == Some(relative_path))
+                {
+                    return Ok(None);
+                }
+                return Ok(Some(append_to_array(text, array, &quoted, newline)));
+            }
+            let line = format!("exclude = [{quoted}]");
+            let last = values_in(table).last().map(|span| span.end);
+            if let Some(last) = last {
+                return Ok(Some(add_line(
+                    text,
+                    end_of_line(text, last),
+                    &line,
+                    newline,
+                )));
+            }
+            let header = table.span().ok_or_else(missing)?;
+            Ok(Some(add_line(
+                text,
+                below_header(text, header.end),
+                &line,
+                newline,
+            )))
+        }
+        Some(Item::Value(Value::Array(roots))) => {
+            let entry = roots.get(root_index).ok_or_else(missing)?;
+            let inline = entry
+                .as_inline_table()
+                .ok_or_else(|| cannot("each entry in `projects.roots` has to be a table"))?;
+            if let Some(exclude) = inline.get("exclude") {
+                let array = exclude
+                    .as_array()
+                    .ok_or_else(|| cannot("`projects.roots.exclude` has to be an array"))?;
+                if array
+                    .iter()
+                    .any(|item| item.as_str() == Some(relative_path))
+                {
+                    return Ok(None);
+                }
+                return Ok(Some(append_to_array(text, array, &quoted, newline)));
+            }
+            let braces = inline.span().ok_or_else(missing)?;
+            let last = values_in(inline).last().map(|span| span.end);
+            let setting = format!("exclude = [{quoted}]");
+            Ok(Some(add_in_braces(text, &braces, last, &setting)))
+        }
+        _ => Err(missing()),
+    }
+}
+
+/// Inserts `quoted` as a new element at the end of `array` inside `text`, keeping single-line or
+/// multi-line formatting, indentation, comments and trailing-comma style.
+fn append_to_array(text: &str, array: &Array, quoted: &str, newline: &str) -> String {
+    let span = array.span().expect("a parsed array has a place");
+    let Some(last) = array.iter().last() else {
+        if text[span.start + 1..span.end - 1].contains('\n') {
+            let close_line_start = start_of_line(text, span.end - 1);
+            let indent_len = leading_spaces(&text[close_line_start..]);
+            let indent = &text[close_line_start..close_line_start + indent_len];
+            return replaced(
+                text,
+                close_line_start..close_line_start,
+                &format!("{indent}  {quoted},{newline}"),
+            );
+        }
+        return replaced(text, span, &format!("[{quoted}]"));
+    };
+    let last_span = last.span().expect("a parsed element has a place");
+    let last_line_start = start_of_line(text, last_span.start);
+    let close_line_start = start_of_line(text, span.end - 1);
+    if !text[span.start..span.end].contains('\n') || last_line_start == close_line_start {
+        return replaced(text, last_span.end..last_span.end, &format!(", {quoted}"));
+    }
+    let indent_len = leading_spaces(&text[last_line_start..]);
+    let indent = &text[last_line_start..last_line_start + indent_len];
+    let has_trailing_comma =
+        find_comma(text, last_span.end).is_some_and(|comma| comma < span.end - 1);
+    let insert_at = end_of_line(text, last_span.end);
+    if has_trailing_comma {
+        replaced(
+            text,
+            insert_at..insert_at,
+            &format!("{indent}{quoted},{newline}"),
+        )
+    } else {
+        let with_comma = replaced(text, last_span.end..last_span.end, ",");
+        replaced(
+            &with_comma,
+            insert_at + 1..insert_at + 1,
+            &format!("{indent}{quoted}{newline}"),
+        )
+    }
 }

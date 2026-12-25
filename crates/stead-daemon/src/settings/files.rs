@@ -162,6 +162,25 @@ impl Changing<'_> {
         self.write(&old, new).map(Some)
     }
 
+    /// Appends `(root_index, relative_path)` exclusions to the matching `[[projects.roots]]`
+    /// entries in `steady.toml` via compare-and-swap. Returns `Ok(None)` without touching the
+    /// file when no edit is needed.
+    pub fn exclude_in_roots(
+        &self,
+        base: &SettingsRevision,
+        exclusions: &[(usize, &str)],
+    ) -> Result<Option<SettingsRevision>, RequestError> {
+        let old = self.read_at(base)?;
+        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
+            code: ErrorCode::InvalidSettings,
+            message: error.to_string(),
+        })?;
+        let Some(new) = self.files.registry.exclude_in_roots(text, exclusions)? else {
+            return Ok(None);
+        };
+        self.write(&old, new).map(Some)
+    }
+
     /// The secret store.
     pub fn secrets(&self) -> &SecretStore {
         &self.files.secrets
