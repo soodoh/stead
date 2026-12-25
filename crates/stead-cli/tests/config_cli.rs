@@ -1022,6 +1022,10 @@ fn schema_defaults_and_whole_key_project_overrides_match_steady() {
 
     // Whole-key table overrides replace rather than merge with Environment tables.
     *text.lock().unwrap() = r#"
+[threads]
+default_access = "supervised"
+default_workspace = "worktree"
+
 [threads.default_model]
 profile = "claude"
 model = "opus"
@@ -1031,13 +1035,97 @@ options = { effort = "high" }
 profile = "claude"
 model = "haiku"
 
+[worktree]
+branch_prefix = "env/"
+fetch_base = false
+
+[archive]
+after_days = 14
+on_pr_close = false
+
+[projects."/repo".threads]
+default_access = "auto"
+
 [projects."/repo".threads.default_model]
 profile = "pi"
 
 [projects."/repo".text_generation]
 profile = "pi"
+
+[projects."/repo".worktree]
+setup_command = "bun i"
+
+[projects."/repo".archive]
+after_days = 3
 "#
     .to_owned();
+
+    // Section-table queries with `--project` merge Project overrides over Environment keys
+    // shallowly (1 level) while whole-key tables replace instead of merging.
+    let out = world.stead(&["config", "get", "worktree", "--project", "/repo", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "branch_prefix": "env/",
+            "fetch_base": false,
+            "setup_command": "bun i",
+        })
+    );
+
+    let out = world.stead(&["config", "get", "archive", "--project", "/repo", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "after_days": 3,
+            "on_pr_close": false,
+        })
+    );
+
+    let out = world.stead(&["config", "get", "threads", "--project", "/repo", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "default_access": "auto",
+            "default_workspace": "worktree",
+            "default_model": { "profile": "pi" },
+        })
+    );
+
+    let out = world.stead(&[
+        "config",
+        "get",
+        "text_generation",
+        "--project",
+        "/repo",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({ "profile": "pi" }));
+
+    let out = world.stead(&[
+        "config",
+        "get",
+        "threads.default_model",
+        "--project",
+        "/repo",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({ "profile": "pi" }));
+
+    // A Project without a section table falls back to the Environment section intact.
+    let out = world.stead(&["config", "get", "worktree", "--project", "/other", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "branch_prefix": "env/",
+            "fetch_base": false,
+        })
+    );
 
     let out = world.stead(&[
         "config",
@@ -1336,17 +1424,20 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
         "super-hidden-token"
     );
 
-    // Interrupting the hidden prompt with SIGINT restores terminal echo.
-    let mut pty = Pty::spawn(world.command(&["secret", "set", "interrupted"]), false);
-    pty.wait_until_shown("Secret value for 'interrupted':");
-    assert!(
-        wait_for(|| (!pty.is_cooked()).then_some(())).is_some(),
-        "echo was never disabled"
-    );
-    pty.interrupt();
-    let status = pty.wait();
-    assert!(!status.success());
-    assert!(pty.is_cooked());
+    // Interrupting or terminating the hidden prompt restores terminal echo and exits with the
+    // original signal.
+    for (name, sig) in [("interrupted", libc::SIGINT), ("terminated", libc::SIGTERM)] {
+        let mut pty = Pty::spawn(world.command(&["secret", "set", name]), false);
+        pty.wait_until_shown(&format!("Secret value for '{name}':"));
+        assert!(
+            wait_for(|| (!pty.is_cooked()).then_some(())).is_some(),
+            "echo was never disabled"
+        );
+        pty.signal(sig);
+        let status = pty.wait();
+        assert_eq!(status.signal(), Some(sig), "signal {sig} for {name}");
+        assert!(pty.is_cooked());
+    }
 
     // List and rm.
     let out = world.stead(&["secret", "list", "--json"]);

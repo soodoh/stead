@@ -170,20 +170,28 @@ pub(super) fn run_env(
             let project_path = project.as_deref().map(thread::absolute).transpose()?;
             let (lookup, raw_value) = if let Some(repo_path) = &project_path {
                 let info = require_schema_key(&schema, &segments, key, true)?;
-                let project_root = ["projects", repo_path.as_str()];
-                let mut project_path_segments: Vec<String> =
-                    project_root.iter().map(|s| (*s).to_owned()).collect();
+                let mut project_path_segments = Vec::with_capacity(2 + segments.len());
+                project_path_segments.push("projects".to_owned());
+                project_path_segments.push(repo_path.clone());
                 project_path_segments.extend(segments.iter().cloned());
                 let overridden = lookup_toml_json(doc.as_item(), &project_path_segments);
                 let table_overridden = info.override_depth.is_some_and(|depth| {
-                    depth < segments.len() && {
-                        let mut prefix: Vec<String> =
-                            project_root.iter().map(|s| (*s).to_owned()).collect();
-                        prefix.extend(segments[..depth].iter().cloned());
-                        has_toml_path(doc.as_item(), &prefix)
-                    }
+                    depth < segments.len()
+                        && has_toml_path(doc.as_item(), &project_path_segments[..2 + depth])
                 });
                 match overridden {
+                    Some(Json::Object(proj_map)) if info.override_depth.is_none() => {
+                        let merged = match lookup_toml_json(doc.as_item(), &segments) {
+                            Some(Json::Object(mut env_map)) => {
+                                for (entry_key, entry_val) in proj_map {
+                                    env_map.insert(entry_key, entry_val);
+                                }
+                                Json::Object(env_map)
+                            }
+                            _ => Json::Object(proj_map),
+                        };
+                        (Some(info), Some(merged))
+                    }
                     Some(value) => (Some(info), Some(value)),
                     None if info.project_only || table_overridden => (Some(info), None),
                     None => match lookup_toml_json(doc.as_item(), &segments) {
@@ -693,6 +701,47 @@ fn redact_value(root: &Json, node: &Json, value: &Json, inherited_sensitive: boo
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct WalkState<'a> {
+    sensitive: bool,
+    project_only: bool,
+    override_depth: Option<usize>,
+    default: Option<&'a Json>,
+    segment_depth: usize,
+    recursion_depth: usize,
+}
+
+impl<'a> WalkState<'a> {
+    fn absorb_metadata(&mut self, node: &Json) {
+        if is_sensitive_node(node) {
+            self.sensitive = true;
+        }
+        match node.get("x-project").and_then(Json::as_str) {
+            Some("only") => self.project_only = true,
+            Some("overridable") => {
+                self.override_depth = self.override_depth.or(Some(self.segment_depth));
+            }
+            _ => {}
+        }
+    }
+
+    fn descend(self, next_default: Option<&'a Json>) -> Self {
+        Self {
+            default: next_default,
+            segment_depth: self.segment_depth + 1,
+            recursion_depth: self.recursion_depth + 1,
+            ..self
+        }
+    }
+
+    fn enter_branch(self) -> Self {
+        Self {
+            recursion_depth: self.recursion_depth + 1,
+            ..self
+        }
+    }
+}
+
 fn schema_lookup(root: &Json, segments: &[String], project_scope: bool) -> Option<SchemaKeyInfo> {
     let start = if project_scope {
         root.get("properties")?
@@ -701,114 +750,69 @@ fn schema_lookup(root: &Json, segments: &[String], project_scope: bool) -> Optio
     } else {
         root
     };
-    schema_walk(root, start, segments, false, false, None, None, 0, 0)
+    schema_walk(root, start, segments, WalkState::default())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn schema_walk(
-    root: &Json,
-    node: &Json,
+fn schema_walk<'a>(
+    root: &'a Json,
+    node: &'a Json,
     segments: &[String],
-    mut sensitive: bool,
-    mut project_only: bool,
-    mut override_depth: Option<usize>,
-    inherited_default: Option<&Json>,
-    current_depth: usize,
-    recursion_depth: usize,
+    mut state: WalkState<'a>,
 ) -> Option<SchemaKeyInfo> {
-    if recursion_depth > 32 {
+    if state.recursion_depth > 32 {
         return None;
     }
-    // Read Draft 2020-12 sibling keywords before following `$ref`.
-    let mut default = node.get("default").or(inherited_default);
-    if is_sensitive_node(node) {
-        sensitive = true;
-    }
-    match node.get("x-project").and_then(Json::as_str) {
-        Some("only") => project_only = true,
-        Some("overridable") => override_depth = override_depth.or(Some(current_depth)),
-        _ => {}
-    }
+    // Read Draft 2020-12 sibling keywords before following `$ref`; `$ref` targets only supply a
+    // default when none is set yet.
+    state.default = node.get("default").or(state.default);
     let mut resolved = node;
-    for _ in 0..16 {
+    for hops in 0..=16 {
+        state.absorb_metadata(resolved);
+        if hops > 0 && state.default.is_none() {
+            state.default = resolved.get("default");
+        }
+        if hops == 16 {
+            break;
+        }
         let Some(target) = deref_once(root, resolved) else {
             break;
         };
-        if is_sensitive_node(target) {
-            sensitive = true;
-        }
-        match target.get("x-project").and_then(Json::as_str) {
-            Some("only") => project_only = true,
-            Some("overridable") => override_depth = override_depth.or(Some(current_depth)),
-            _ => {}
-        }
-        if default.is_none() {
-            default = target.get("default");
-        }
         resolved = target;
     }
     let Some((first, rest)) = segments.split_first() else {
         return Some(SchemaKeyInfo {
             node: node.clone(),
-            default: default.cloned(),
-            sensitive,
-            project_only,
-            override_depth,
+            default: state.default.cloned(),
+            sensitive: state.sensitive,
+            project_only: state.project_only,
+            override_depth: state.override_depth,
         });
     };
-    let next_default = default.and_then(|value| value.as_object()?.get(first));
+    let next_default = state
+        .default
+        .and_then(|value| value.as_object()?.get(first));
 
     if let Some(child) = resolved.get("properties").and_then(|p| p.get(first)) {
-        return schema_walk(
-            root,
-            child,
-            rest,
-            sensitive,
-            project_only,
-            override_depth,
-            next_default,
-            current_depth + 1,
-            recursion_depth + 1,
-        );
+        return schema_walk(root, child, rest, state.descend(next_default));
     }
     if let Some(additional) = resolved.get("additionalProperties") {
         if additional.is_object() {
-            return schema_walk(
-                root,
-                additional,
-                rest,
-                sensitive,
-                project_only,
-                override_depth,
-                next_default,
-                current_depth + 1,
-                recursion_depth + 1,
-            );
+            return schema_walk(root, additional, rest, state.descend(next_default));
         }
         if additional.as_bool() == Some(true) {
             return Some(SchemaKeyInfo {
                 node: additional.clone(),
                 default: next_default.and_then(|d| lookup_json(d, rest)).cloned(),
-                sensitive,
-                project_only,
-                override_depth,
+                sensitive: state.sensitive,
+                project_only: state.project_only,
+                override_depth: state.override_depth,
             });
         }
     }
     for combiner in ["anyOf", "oneOf", "allOf"] {
         if let Some(branches) = resolved.get(combiner).and_then(Json::as_array) {
             for branch in branches {
-                if let Some(info) = schema_walk(
-                    root,
-                    branch,
-                    segments,
-                    sensitive,
-                    project_only,
-                    override_depth,
-                    default,
-                    current_depth,
-                    recursion_depth + 1,
-                ) {
+                if let Some(info) = schema_walk(root, branch, segments, state.enter_branch()) {
                     return Some(info);
                 }
             }
