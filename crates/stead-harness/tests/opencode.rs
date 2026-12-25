@@ -4338,6 +4338,30 @@ fn a_later_runs_compaction_matches_1x_after_turned_down_cut_off_and_unended_step
                 expected,
                 "TurnedDown asked parent_on_prompt={parent_on_prompt}, {s_error:?}, {layout:?}"
             );
+            if !parent_on_prompt {
+                // `parent_is_waiting == false` stayed Quiet, leaving a later `auto: true` APIError
+                // active in both layouts.
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact2",
+                    time + 90,
+                    &json!({"type": "compaction", "auto": true}),
+                );
+                summarize_in_1x(
+                    &home,
+                    &main,
+                    ("summary2", "compact2"),
+                    time + 91,
+                    None,
+                    Some("APIError"),
+                );
+                assert_eq!(
+                    read_turns(&home, &main, layout),
+                    "first: interrupted | second: failed | third: completed",
+                    "TurnedDown quiet asked + auto, {s_error:?}, {layout:?}"
+                );
+            }
         }
     }
     // Dropped `/compact` on a waiting message (prompt text + compaction part) after `TurnedDown`:
@@ -4936,6 +4960,897 @@ fn a_later_runs_compaction_matches_1x_after_turned_down_cut_off_and_unended_step
             read_turns(&home, &main, layout),
             "first: interrupted | second: failed | third: completed",
             "Unended turned-down + quiet compact + auto, Imported"
+        );
+    }
+}
+
+/// Restored/kept unwritten compaction summaries (which decode as `Body::Assistant`) and
+/// `Compaction::Stopped` mutations keep `V1RunTracker` in sync with `open_turn_at_compaction`
+/// across all four unwritten summary kinds (`EndedRun`, `CutOff`, `Unended(NonAnswer)`,
+/// `Unended(EndedRun)`) when further compactions follow.
+#[test]
+fn unwritten_compaction_summaries_and_stopped_steps_keep_subsequent_compactions_in_sync_with_1x() {
+    let time = now() - 1000;
+    let day = 24 * 60 * 60 * 1000;
+    let read_turns = |home: &Home, main: &NativeSessionId, layout: Layout, updated_at: i64| {
+        if layout == Layout::V1 {
+            home.execute(&format!("UPDATE session SET time_updated = {updated_at}"));
+        }
+        let events = check_session(&home.reader(), main);
+        assert!(
+            layout == Layout::V1 || !texts(&events).iter().any(|t| t.starts_with("summary")),
+            "summary text leaked in {layout:?}"
+        );
+        turns_from(&events, "first")
+    };
+    let turn_errors =
+        |home: &Home, main: &NativeSessionId, layout: Layout, updated_at: i64| -> Vec<String> {
+            if layout == Layout::V1 {
+                home.execute(&format!("UPDATE session SET time_updated = {updated_at}"));
+            }
+            check_session(&home.reader(), main)
+                .into_iter()
+                .filter_map(|SessionEvent { event, .. }| match event.kind {
+                    EventKind::TurnFinished {
+                        outcome: TurnOutcome::Failed { error },
+                    } => Some(error),
+                    _ => None,
+                })
+                .collect()
+        };
+
+    let finish_with_quiet_compact_and_auto =
+        |home: &Home, main: &NativeSessionId, base: i64, layout: Layout| {
+            send_part_in_1x(
+                home,
+                main,
+                "compact2",
+                base + 80,
+                &json!({"type": "compaction", "auto": false}),
+            );
+            summarize_in_1x(
+                home,
+                main,
+                ("summary2", "compact2"),
+                base + 81,
+                Some("stop"),
+                None,
+            );
+            if layout == Layout::Imported {
+                add_to_2x(
+                    home,
+                    main,
+                    "compact2",
+                    "compaction",
+                    base + 80,
+                    &json!({"time": {"created": base + 80}}),
+                );
+            }
+            send_part_in_1x(
+                home,
+                main,
+                "compact3",
+                base + 90,
+                &json!({"type": "compaction", "auto": true}),
+            );
+            summarize_in_1x(
+                home,
+                main,
+                ("summary3", "compact3"),
+                base + 91,
+                None,
+                Some("APIError"),
+            );
+            say(home, main, "third", base + 200, layout);
+            answer(home, main, "ans3", base + 201, layout);
+        };
+    let add_tool_step = |home: &Home,
+                         main: &NativeSessionId,
+                         base: i64,
+                         ended: i64,
+                         layout: Layout| {
+        let v1_step = json!({
+            "role": "assistant", "finish": "tool-calls",
+            "time": {"created": base + 1, "completed": ended},
+        });
+        say_in_1x(home, main, "last", base + 1, &v1_step);
+        if layout == Layout::Imported {
+            add_to_2x(
+                home,
+                main,
+                "last",
+                "assistant",
+                base + 1,
+                &json!({"finish": "tool-calls", "content": [], "time": {"created": base + 1, "completed": ended}}),
+            );
+        }
+    };
+
+    // (a1) Unwritten failed/aborted summaries (`EndedRun`) in `AskedClassification::Unanswered`
+    // (`auto: false`) and `auto_requests` later-run (`auto: true`): a prompt before `summary1.ended`
+    // + quiet `/compact` (`parent: compact2`) must leave a trailing `auto: true` APIError active.
+    for is_auto in [true, false] {
+        for (err_name, turn2_outcome) in [
+            ("APIError", "failed"),
+            ("MessageAbortedError", "interrupted"),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = empty_home(layout);
+                say(&home, &main, "first", time, layout);
+                answer(&home, &main, "ans1", time + 1, layout);
+                say(&home, &main, "second", time + 10, layout);
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact1",
+                    time + 20,
+                    &json!({"type": "compaction", "auto": is_auto}),
+                );
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "summary1",
+                    Some("compact1"),
+                    (time + 21, Some(time + 60), time + 60),
+                    (None, Some(err_name)),
+                    &[],
+                );
+                say(&home, &main, "second2", time + 30, layout);
+                finish_with_quiet_compact_and_auto(&home, &main, time, layout);
+                let expected = format!(
+                    "first: completed | second: {turn2_outcome} | second2: failed | third: completed"
+                );
+                assert_eq!(
+                    read_turns(&home, &main, layout, time),
+                    expected,
+                    "(a1) is_auto={is_auto}, {err_name}, {layout:?}"
+                );
+                assert!(
+                    turn_errors(&home, &main, layout, time).contains(&"Overloaded".to_owned()),
+                    "(a1) error preserved: is_auto={is_auto}, {err_name}, {layout:?}"
+                );
+            }
+        }
+    }
+
+    // (a2) `Compaction::Stopped` mutating `ToolCalls` (`overflow: false`) or `CutOff`
+    // (`overflow: true`) in place, plus non-matching `Compaction::Stopped` on `EndedRun`.
+    for (case, finish, step_err, overflow) in [
+        ("tool_calls", Some("tool-calls"), None, false),
+        ("cutoff_overflow", None, None, true),
+        ("non_matching_ended_run", None, Some("APIError"), false),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = empty_home(layout);
+            say(&home, &main, "first", time, layout);
+            let step_end = if step_err.is_some() {
+                time + 60
+            } else {
+                time + 5
+            };
+            let v1_err = step_err.map(|n| json!({"name": n, "data": {"message": "Overloaded"}}));
+            let v1_step = json!({
+                "role": "assistant", "finish": finish, "error": v1_err,
+                "time": {"created": time + 1, "completed": step_end},
+            });
+            say_in_1x(&home, &main, "last", time + 1, &v1_step);
+            home.execute(&format!(
+                "INSERT INTO part VALUES ('prt_last_0', 'msg_last', '{main}', {}, {}, \
+                 '{{\"type\":\"step-start\"}}')",
+                time + 1,
+                time + 1,
+            ));
+            if layout == Layout::Imported {
+                let v2_step = json!({
+                    "finish": finish, "error": v2_error_json(step_err),
+                    "content": [],
+                    "time": {"created": time + 1, "completed": step_end + 5},
+                });
+                add_to_2x(&home, &main, "last", "assistant", time + 1, &v2_step);
+            }
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact1",
+                time + 10,
+                &json!({"type": "compaction", "auto": true, "overflow": overflow}),
+            );
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary1",
+                Some("compact1"),
+                (time + 11, Some(time + 60), time + 60),
+                (None, Some("APIError")),
+                &[],
+            );
+            say(&home, &main, "second2", time + 30, layout);
+            finish_with_quiet_compact_and_auto(&home, &main, time, layout);
+            assert_eq!(
+                read_turns(&home, &main, layout, time),
+                "first: failed | second2: failed | third: completed",
+                "(a2) {case}, {layout:?}"
+            );
+        }
+    }
+
+    // (a3) `restores_answer_summary`, `record_precomputed` (dropped & kept), and kept redone
+    // `auto: true` (`else` branch) unwritten summaries: each updates tracker as `AfterStep` so a
+    // `< summary.ended` prompt + quiet `/compact` keeps a trailing `auto: true` APIError active.
+    for case in [
+        "answer_auto",
+        "tool_asked_dropped",
+        "tool_asked_kept",
+        "kept_redone_auto",
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = empty_home(layout);
+            say(&home, &main, "first", time, layout);
+            match case {
+                "answer_auto" => {
+                    answer(&home, &main, "ans1", time + 1, layout);
+                    send_part_in_1x(
+                        &home,
+                        &main,
+                        "compact1",
+                        time + 10,
+                        &json!({"type": "compaction", "auto": true}),
+                    );
+                    add_1x_summary_row(
+                        &home,
+                        &main,
+                        "summary1",
+                        Some("compact1"),
+                        (time + 11, Some(time + 60), time + 60),
+                        (None, Some("APIError")),
+                        &[],
+                    );
+                }
+                "tool_asked_dropped" | "tool_asked_kept" => {
+                    add_tool_step(&home, &main, time, time + 10, layout);
+                    send_part_in_1x(
+                        &home,
+                        &main,
+                        "compact1",
+                        time + 5,
+                        &json!({"type": "compaction", "auto": false}),
+                    );
+                    let parent = if case == "tool_asked_kept" {
+                        add_synthetic_to_1x(&home, &main, "cont1", time + 6, "Continue");
+                        if layout == Layout::Imported {
+                            add_synthetic_to_2x(&home, &main, "cont1", time + 6, "Continue");
+                        }
+                        "cont1"
+                    } else {
+                        "compact1"
+                    };
+                    add_1x_summary_row(
+                        &home,
+                        &main,
+                        "summary1",
+                        Some(parent),
+                        (time + 11, Some(time + 60), time + 60),
+                        (None, Some("APIError")),
+                        &[],
+                    );
+                    if layout == Layout::Imported && case == "tool_asked_kept" {
+                        add_kept_summary_to_2x(
+                            &home,
+                            &main,
+                            "summary1",
+                            (time + 11, time + 60),
+                            (None, Some("APIError")),
+                        );
+                    }
+                }
+                "kept_redone_auto" => {
+                    answer(&home, &main, "ans1", time + 1, layout);
+                    send_part_in_1x(
+                        &home,
+                        &main,
+                        "compact0",
+                        time + 6,
+                        &json!({"type": "compaction", "auto": true}),
+                    );
+                    summarize_in_1x(
+                        &home,
+                        &main,
+                        ("summary0", "compact0"),
+                        time + 7,
+                        None,
+                        Some("APIError"),
+                    );
+                    say(&home, &main, "second", time + 10, layout);
+                    add_1x_summary_row(
+                        &home,
+                        &main,
+                        "summary1",
+                        Some("second"),
+                        (time + 11, Some(time + 60), time + 60),
+                        (None, Some("APIError")),
+                        &[],
+                    );
+                    if layout == Layout::Imported {
+                        add_kept_summary_to_2x(
+                            &home,
+                            &main,
+                            "summary1",
+                            (time + 11, time + 60),
+                            (None, Some("APIError")),
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            say(&home, &main, "second2", time + 30, layout);
+            finish_with_quiet_compact_and_auto(&home, &main, time, layout);
+            let expected = if case == "kept_redone_auto" {
+                "first: failed | second: failed | second2: failed | third: completed"
+            } else {
+                "first: failed | second2: failed | third: completed"
+            };
+            assert_eq!(
+                read_turns(&home, &main, layout, time),
+                expected,
+                "(a3) {case}, {layout:?}"
+            );
+        }
+    }
+
+    // (b) Cut-off (`CutOff`) unwritten summary (`auto: true`, `auto: false`, and mutated
+    // `ToolCalls`) followed by a dropped written `auto: true` summary advancing `seen_at`:
+    // both the `second2(t+30)` + `compact2(t+40)` (`Quiet`) and `second2(t+22)` + `compact2(t+32)`
+    // (active `APIError`) timings match 1.x.
+    for is_auto in [true, false] {
+        for (case, second2_at, compact2_at, expected) in [
+            (
+                "after_seen_quiet",
+                time + 30,
+                time + 40,
+                "first: completed | second: interrupted | second2 third: completed",
+            ),
+            (
+                "before_seen_active",
+                time + 22,
+                time + 32,
+                "first: completed | second second2: failed | third: completed",
+            ),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = empty_home(layout);
+                say(&home, &main, "first", time, layout);
+                answer(&home, &main, "ans1", time + 1, layout);
+                say(&home, &main, "second", time + 10, layout);
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact1",
+                    time + 20,
+                    &json!({"type": "compaction", "auto": is_auto}),
+                );
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "summary1",
+                    Some("compact1"),
+                    (time + 21, Some(time + 25), time + 25),
+                    (None, None),
+                    &[],
+                );
+                if second2_at < time + 25 {
+                    say(&home, &main, "second2", second2_at, layout);
+                }
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "written_req",
+                    time + 25,
+                    &json!({"type": "compaction", "auto": true}),
+                );
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "written_sum",
+                    Some("written_req"),
+                    (time + 26, Some(time + 35), time + 35),
+                    (Some("stop"), None),
+                    &[],
+                );
+                if layout == Layout::Imported {
+                    add_to_2x(
+                        &home,
+                        &main,
+                        "written_req",
+                        "compaction",
+                        time + 25,
+                        &json!({"time": {"created": time + 25}}),
+                    );
+                }
+                if second2_at >= time + 25 {
+                    say(&home, &main, "second2", second2_at, layout);
+                }
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact2",
+                    compact2_at,
+                    &json!({"type": "compaction", "auto": false}),
+                );
+                summarize_in_1x(
+                    &home,
+                    &main,
+                    ("summary2", "compact2"),
+                    time + 41,
+                    None,
+                    Some("APIError"),
+                );
+                say(&home, &main, "third", time + 200, layout);
+                answer(&home, &main, "ans3", time + 201, layout);
+                assert_eq!(
+                    read_turns(&home, &main, layout, time),
+                    expected,
+                    "(b) is_auto={is_auto}, {case}, {layout:?}"
+                );
+            }
+        }
+    }
+    // Mutated `ToolCalls` -> `CutOff` via `Compaction::Stopped { error: None }` + written summary
+    // advancing `seen_at` -> `compact2` stays `Body::Quiet`.
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = empty_home(layout);
+        say(&home, &main, "first", time, layout);
+        add_tool_step(&home, &main, time, time + 5, layout);
+        send_part_in_1x(
+            &home,
+            &main,
+            "compact1",
+            time + 10,
+            &json!({"type": "compaction", "auto": true}),
+        );
+        add_1x_summary_row(
+            &home,
+            &main,
+            "summary1",
+            Some("compact1"),
+            (time + 11, Some(time + 25), time + 25),
+            (None, None),
+            &[],
+        );
+        send_part_in_1x(
+            &home,
+            &main,
+            "written_req",
+            time + 25,
+            &json!({"type": "compaction", "auto": true}),
+        );
+        add_1x_summary_row(
+            &home,
+            &main,
+            "written_sum",
+            Some("written_req"),
+            (time + 26, Some(time + 35), time + 35),
+            (Some("stop"), None),
+            &[],
+        );
+        if layout == Layout::Imported {
+            add_to_2x(
+                &home,
+                &main,
+                "written_req",
+                "compaction",
+                time + 25,
+                &json!({"time": {"created": time + 25}}),
+            );
+        }
+        say(&home, &main, "second2", time + 30, layout);
+        send_part_in_1x(
+            &home,
+            &main,
+            "compact2",
+            time + 40,
+            &json!({"type": "compaction", "auto": false}),
+        );
+        summarize_in_1x(
+            &home,
+            &main,
+            ("summary2", "compact2"),
+            time + 41,
+            None,
+            Some("APIError"),
+        );
+        say(&home, &main, "third", time + 200, layout);
+        answer(&home, &main, "ans3", time + 201, layout);
+        assert_eq!(
+            read_turns(&home, &main, layout, time),
+            "first: interrupted | second2 third: completed",
+            "(b) mutated ToolCalls -> CutOff advanced seen, {layout:?}"
+        );
+    }
+
+    // (c) Unended `Died` (`Unended(NonAnswer)`) unwritten summary (`ended: None, updated: t+60`)
+    // across `auto: true`, `auto: false`, and `!overflow && target.is_tool_calls`: a waiting
+    // message at `t+30 < t+60` + quiet `/compact(t+80 >= t+60)` leaves a trailing `auto: true`
+    // APIError active with `"Overloaded"` preserved.
+    let old = now() - day;
+    for case in ["later_auto", "later_asked", "tool_calls_unended_auto"] {
+        for wait_kind in [Next::Report, Next::Prompt] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = empty_home(layout);
+                say(&home, &main, "first", old, layout);
+                if case == "tool_calls_unended_auto" {
+                    add_tool_step(&home, &main, old, old + 5, layout);
+                } else {
+                    answer(&home, &main, "ans1", old + 1, layout);
+                    say(&home, &main, "second", old + 10, layout);
+                }
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact1",
+                    old + 20,
+                    &json!({"type": "compaction", "auto": case != "later_asked"}),
+                );
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "summary1",
+                    Some("compact1"),
+                    (old + 21, None, old + 60),
+                    (None, None),
+                    &[],
+                );
+                match wait_kind {
+                    Next::Report => report(&home, &main, "rep", old + 30, layout),
+                    Next::Prompt => {
+                        say(&home, &main, "second2", old + 30, layout);
+                        // Keep `second2.updated >= summary1.updated` so 1.x's `last_written`
+                        // doesn't fold `second2` into Turn 2 while still exercising
+                        // `open_turn_at_compaction`'s `sent < updated` guard.
+                        home.execute(&format!(
+                            "UPDATE message SET time_updated = {} WHERE id = 'msg_second2'",
+                            old + 60
+                        ));
+                    }
+                    Next::Command => unreachable!(),
+                }
+                finish_with_quiet_compact_and_auto(&home, &main, old, layout);
+                let expected = match (case, wait_kind) {
+                    ("tool_calls_unended_auto", Next::Report) => "first: failed | third: completed",
+                    ("tool_calls_unended_auto", Next::Prompt) => {
+                        "first: interrupted | second2: failed | third: completed"
+                    }
+                    (_, Next::Report) => "first: completed | second: failed | third: completed",
+                    (_, Next::Prompt) => {
+                        "first: completed | second: interrupted | second2: failed | third: completed"
+                    }
+                    (_, Next::Command) => unreachable!(),
+                };
+                assert_eq!(
+                    read_turns(&home, &main, layout, old),
+                    expected,
+                    "(c) {case}, {wait_kind:?}, {layout:?}"
+                );
+                assert!(
+                    turn_errors(&home, &main, layout, old).contains(&"Overloaded".to_owned()),
+                    "(c) error preserved: {case}, {wait_kind:?}, {layout:?}"
+                );
+            }
+        }
+    }
+
+    // (d) Unended with error (`Unended(EndedRun)`) unwritten summary (`ended: None, APIError`):
+    // `second2(t+70)` + quiet `/compact(parent: compact2)` leaves a trailing `auto: true` APIError
+    // active instead of dropping it and merging `second2` into `third`.
+    for is_auto in [true, false] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = empty_home(layout);
+            say(&home, &main, "first", time, layout);
+            answer(&home, &main, "ans1", time + 1, layout);
+            say(&home, &main, "second", time + 10, layout);
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact1",
+                time + 20,
+                &json!({"type": "compaction", "auto": is_auto}),
+            );
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary1",
+                Some("compact1"),
+                (time + 21, None, time + 21),
+                (None, Some("APIError")),
+                &[],
+            );
+            say(&home, &main, "second2", time + 70, layout);
+            finish_with_quiet_compact_and_auto(&home, &main, time, layout);
+            assert_eq!(
+                read_turns(&home, &main, layout, time),
+                "first: completed | second: failed | second2: failed | third: completed",
+                "(d) is_auto={is_auto}, {layout:?}"
+            );
+        }
+    }
+}
+
+/// A 1.x `!command` row decodes as `Body::Shell` outside any Turn, so `Database::v1_rows` must
+/// skip it rather than misclassifying it as `StepKind::CutOff` and wiping the prior step or
+/// waiting state before a subsequent dropped compaction. A cut-off model step calling only `bash`
+/// (with `step-start`) still counts as a step.
+#[test]
+fn a_1x_shell_command_does_not_wipe_compaction_tracking_on_import() {
+    let time = now() - 1000;
+    let add_shell_cmd = |home: &Home,
+                         main: &NativeSessionId,
+                         tool: &str,
+                         status: &str,
+                         with_step_start: bool,
+                         at: i64,
+                         layout: Layout| {
+        let user_text = "The following tool was executed by the user";
+        home.execute(&format!(
+            "INSERT INTO message VALUES ('msg_cmd', '{main}', {at}, {at}, \
+             '{{\"role\":\"user\",\"time\":{{\"created\":{at}}}}}'); \
+             INSERT INTO part VALUES ('prt_cmd', 'msg_cmd', '{main}', {at}, {at}, \
+             '{{\"type\":\"text\",\"synthetic\":true,\"text\":\"{user_text}\"}}'); \
+             INSERT INTO message VALUES ('msg_ran', '{main}', {}, {}, \
+             '{{\"role\":\"assistant\",\"time\":{{\"created\":{},\"completed\":{}}}}}');",
+            at + 1,
+            at + 1,
+            at + 1,
+            at + 1,
+        ));
+        if with_step_start {
+            home.execute(&format!(
+                "INSERT INTO part VALUES ('prt_ran_0', 'msg_ran', '{main}', {}, {}, \
+                 '{{\"type\":\"step-start\"}}')",
+                at + 1,
+                at + 1,
+            ));
+        }
+        let v1_state = if status == "error" {
+            json!({"status": "error", "input": {"command": "ls"}, "error": "boom"})
+        } else {
+            json!({"status": "completed", "input": {"command": "ls"}, "output": "notes.txt"})
+        };
+        let v1_part =
+            json!({"type": "tool", "tool": tool, "callID": "call_ran", "state": v1_state});
+        home.execute(&format!(
+            "INSERT INTO part VALUES ('prt_ran_1', 'msg_ran', '{main}', {}, {}, '{v1_part}')",
+            at + 1,
+            at + 1,
+        ));
+        if layout == Layout::Imported {
+            add_synthetic_to_2x(home, main, "cmd", at, user_text);
+            let v2_state = if status == "error" {
+                json!({
+                    "status": "error", "input": {"command": "ls"},
+                    "error": {"type": "tool.execution", "message": "boom"},
+                })
+            } else {
+                json!({
+                    "status": "completed", "input": {"command": "ls"},
+                    "content": [{"type": "text", "text": "notes.txt"}],
+                })
+            };
+            let v2_step = json!({
+                "time": {"created": at + 1, "completed": at + 1},
+                "content": [{"type": "tool", "id": "call_ran", "name": tool, "state": v2_state}],
+            });
+            add_to_2x(home, main, "ran", "assistant", at + 1, &v2_step);
+        }
+    };
+
+    // 1. `!command` between `second` and a dropped `auto: true` APIError or dropped written
+    // `/compact` (covering completed/errored `bash` and `shell`).
+    for (tool, status) in [
+        ("bash", "completed"),
+        ("bash", "error"),
+        ("shell", "completed"),
+    ] {
+        for (is_auto, s_finish, s_error, expected) in [
+            (
+                true,
+                None,
+                Some("APIError"),
+                "first: completed | second: failed | third: completed",
+            ),
+            (
+                false,
+                Some("stop"),
+                None,
+                "first: completed | second: interrupted | third: completed",
+            ),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = empty_home(layout);
+                say(&home, &main, "first", time, layout);
+                answer(&home, &main, "ans1", time + 1, layout);
+                say(&home, &main, "second", time + 10, layout);
+                add_shell_cmd(&home, &main, tool, status, false, time + 15, layout);
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact",
+                    time + 20,
+                    &json!({"type": "compaction", "auto": is_auto}),
+                );
+                summarize_in_1x(
+                    &home,
+                    &main,
+                    ("summary", "compact"),
+                    time + 21,
+                    s_finish,
+                    s_error,
+                );
+                if layout == Layout::Imported && s_error.is_none() {
+                    add_to_2x(
+                        &home,
+                        &main,
+                        "compact",
+                        "compaction",
+                        time + 20,
+                        &json!({"time": {"created": time + 20}}),
+                    );
+                }
+                say(&home, &main, "third", time + 200, layout);
+                answer(&home, &main, "ans3", time + 201, layout);
+                if layout == Layout::V1 {
+                    set_1x_updated(&home, time);
+                }
+                let events = check_session(&home.reader(), &main);
+                assert_eq!(
+                    turns_from(&events, "first"),
+                    expected,
+                    "after second: {tool}/{status}, is_auto={is_auto}, {layout:?}"
+                );
+                if s_error.is_some() {
+                    assert!(
+                        events.iter().any(|SessionEvent { event, .. }| matches!(
+                            &event.kind,
+                            EventKind::TurnFinished {
+                                outcome: TurnOutcome::Failed { error }
+                            } if error == "Overloaded"
+                        )),
+                        "error preserved: {tool}/{status}, {layout:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. `!command` after `ToolCalls` (followed by dropped `auto: true` APIError or `/compact`
+    // asked during the tool call) vs a cut-off model step calling only `bash` (with `step-start`).
+    // For `/compact`, place `!command` before the request (`t+12` vs `t+15 < step.ended = t+20`)
+    // so `!command`'s synthetic user row precedes `parent = compact` and doesn't trigger
+    // `went_on_to_answer`.
+    for (with_step_start, is_auto, expected) in [
+        (false, true, "first: failed | third: completed"),
+        (false, false, "first: completed | third: completed"),
+        (true, false, "first: interrupted | third: completed"),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = empty_home(layout);
+            say(&home, &main, "first", time, layout);
+            let step_end = if is_auto { time + 10 } else { time + 20 };
+            let v1_step = json!({
+                "role": "assistant", "finish": "tool-calls",
+                "time": {"created": time + 1, "completed": step_end},
+            });
+            say_in_1x(&home, &main, "last", time + 1, &v1_step);
+            if layout == Layout::Imported {
+                add_to_2x(
+                    &home,
+                    &main,
+                    "last",
+                    "assistant",
+                    time + 1,
+                    &json!({"finish": "tool-calls", "content": [], "time": {"created": time + 1, "completed": step_end}}),
+                );
+            }
+            let cmd_at = if is_auto { time + 15 } else { time + 12 };
+            add_shell_cmd(
+                &home,
+                &main,
+                "bash",
+                "completed",
+                with_step_start,
+                cmd_at,
+                layout,
+            );
+            let compact_at = if is_auto { time + 20 } else { time + 15 };
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact",
+                compact_at,
+                &json!({"type": "compaction", "auto": is_auto}),
+            );
+            let (s_finish, s_error) = if is_auto {
+                (None, Some("APIError"))
+            } else {
+                (Some("stop"), None)
+            };
+            summarize_in_1x(
+                &home,
+                &main,
+                ("summary", "compact"),
+                time + 21,
+                s_finish,
+                s_error,
+            );
+            if layout == Layout::Imported && s_error.is_none() {
+                add_to_2x(
+                    &home,
+                    &main,
+                    "compact",
+                    "compaction",
+                    compact_at,
+                    &json!({"time": {"created": compact_at}}),
+                );
+            }
+            say(&home, &main, "third", time + 200, layout);
+            answer(&home, &main, "ans3", time + 201, layout);
+            if layout == Layout::V1 {
+                set_1x_updated(&home, time);
+            }
+            let events = check_session(&home.reader(), &main);
+            assert_eq!(
+                turns_from(&events, "first"),
+                expected,
+                "after ToolCalls: step_start={with_step_start}, is_auto={is_auto}, {layout:?}"
+            );
+        }
+    }
+
+    // 3. `!command` after `Answer` with an in-step waiting message, followed by dropped
+    // `auto: true` APIError.
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = empty_home(layout);
+        say(&home, &main, "first", time, layout);
+        let v1_step = json!({
+            "role": "assistant", "finish": "stop",
+            "time": {"created": time + 1, "completed": time + 10},
+        });
+        say_in_1x(&home, &main, "ans1", time + 1, &v1_step);
+        if layout == Layout::Imported {
+            add_to_2x(
+                &home,
+                &main,
+                "ans1",
+                "assistant",
+                time + 1,
+                &json!({"finish": "stop", "content": [], "time": {"created": time + 1, "completed": time + 10}}),
+            );
+        }
+        say(&home, &main, "meanwhile", time + 5, layout);
+        add_shell_cmd(&home, &main, "bash", "completed", false, time + 15, layout);
+        send_part_in_1x(
+            &home,
+            &main,
+            "compact",
+            time + 20,
+            &json!({"type": "compaction", "auto": true}),
+        );
+        summarize_in_1x(
+            &home,
+            &main,
+            ("summary", "compact"),
+            time + 21,
+            None,
+            Some("APIError"),
+        );
+        say(&home, &main, "third", time + 200, layout);
+        answer(&home, &main, "ans3", time + 201, layout);
+        if layout == Layout::V1 {
+            set_1x_updated(&home, time);
+        }
+        let events = check_session(&home.reader(), &main);
+        assert_eq!(
+            turns_from(&events, "first"),
+            "first meanwhile: failed | third: completed",
+            "after Answer + in-step prompt + !command, {layout:?}"
         );
     }
 }
@@ -6241,10 +7156,7 @@ fn a_later_runs_compaction_leaves_an_imported_step_that_stopped_opencode_as_it_e
                 let read = turns_after_compaction(&home, &main, time, false, layout);
                 let (first, later) = read.split_once(" | ").unwrap();
                 assert_eq!(first, "first: interrupted", "{case}");
-                // The import keeps no summary step to end the later Turn as 1.x does.
-                if layout == Layout::V1 {
-                    assert_eq!(later, format!("next: {outcome}"), "{case}");
-                }
+                assert_eq!(later, format!("next: {outcome}"), "{case}");
             }
         }
     }
