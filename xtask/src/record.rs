@@ -10,7 +10,9 @@
 //! Harness, so a replay of the transcript must write the same bytes. The format is
 //! described in `crates/stead-harness/tests/replay/mod.rs`.
 //!
-//! Recording Claude spends real tokens, on a cheap model, with the user's own login.
+//! Recording Claude spends real tokens, on a cheap model, with the user's own login. Its
+//! version must be in `ClaudeAdapter::tested_versions`; any other is refused before anything
+//! is recorded.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
-use stead_harness::capabilities::AccessLevel;
+use stead_harness::capabilities::{AccessLevel, TestedVersionRange, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
@@ -712,6 +714,8 @@ fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
             format!("unknown scenario {scenario:?}; known: {}", known.join(", "))
         })?;
     let version = claude_version()?;
+    let tested = ClaudeAdapter::new(NativeSessionId::new("unused")).tested_versions();
+    check_claude_version(&version, &tested, scenario.name)?;
 
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
     let work = scratch.join("work");
@@ -850,6 +854,34 @@ fn claude_version() -> Result<String, String> {
         .filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
         .map(str::to_owned)
         .ok_or_else(|| format!("claude --version printed {printed:?}"))
+}
+
+/// Refuses to record with a Claude version outside `ClaudeAdapter`'s tested range.
+fn check_claude_version(
+    version: &str,
+    tested: &TestedVersionRange,
+    scenario: &str,
+) -> Result<(), String> {
+    if tested.check_str(version) == VersionCheck::Tested {
+        return Ok(());
+    }
+    let mut message =
+        format!("claude {version} is not in ClaudeAdapter's tested versions ({tested}).");
+    if let TestedVersionRange::Range { min, max } = tested {
+        let target = max.as_ref().unwrap_or(min);
+        message.push_str(&format!(
+            "\nRun with a tested version: \
+             PATH=\"$(mise where aqua:anthropics/claude-code@{target}):$PATH\" \
+             cargo xtask record-harness claude {scenario}\
+             \nIf it is missing, install it with: \
+             mise install aqua:anthropics/claude-code@{target}"
+        ));
+    }
+    message.push_str(
+        "\nTo move to a new version, update ClaudeAdapter::tested_versions \
+         and re-record every scenario.",
+    );
+    Err(message)
 }
 
 /// Runs the scenario's processes and returns the unscrubbed transcript.
@@ -1471,7 +1503,9 @@ pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Resu
 mod tests {
     use std::path::Path;
 
-    use super::literals;
+    use stead_harness::capabilities::{HarnessVersion, TestedVersionRange};
+
+    use super::{check_claude_version, literals};
     use crate::scrub::transcript;
 
     fn scrubbed(text: &str, environment: &[(&str, &str)]) -> String {
@@ -1519,5 +1553,35 @@ mod tests {
             scrubbed("assistant colemak-dh opaque-value", &environment),
             "assistant colemak-dh <secret>"
         );
+    }
+
+    #[test]
+    fn claude_version_outside_the_tested_range_is_refused() {
+        let tested =
+            TestedVersionRange::bounded(HarnessVersion::new(1, 0, 1), HarnessVersion::new(1, 0, 3))
+                .unwrap();
+
+        for inside in ["1.0.1", "1.0.2", "1.0.3"] {
+            assert_eq!(check_claude_version(inside, &tested, "streaming"), Ok(()));
+        }
+
+        for outside in ["1.0.0", "1.0.4"] {
+            let err = check_claude_version(outside, &tested, "streaming").unwrap_err();
+            assert!(err.contains(outside), "{err}");
+            assert!(err.contains("1.0.1 to 1.0.3"), "{err}");
+            assert!(
+                err.contains(
+                    "PATH=\"$(mise where aqua:anthropics/claude-code@1.0.3):$PATH\" \
+                     cargo xtask record-harness claude streaming"
+                ),
+                "{err}"
+            );
+            assert!(
+                err.contains("mise install aqua:anthropics/claude-code@1.0.3"),
+                "{err}"
+            );
+            assert!(err.contains("tested_versions"), "{err}");
+            assert!(err.contains("re-record every scenario"), "{err}");
+        }
     }
 }
