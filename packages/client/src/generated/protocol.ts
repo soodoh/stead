@@ -1743,8 +1743,8 @@ size: TerminalSize,
  */
 state: TerminalState, 
 /**
- * Whether clients can attach to this Terminal. `false` during M2 when startup recovery
- * finds an incompatible holder, which Steady leaves running.
+ * Whether clients can attach to this Terminal. They can't when Steady can't speak to its
+ * holder, as during M2 to one of an incompatible version, which it leaves running.
  */
 attachable: boolean, 
 /**
@@ -1752,15 +1752,16 @@ attachable: boolean,
  */
 bell_count: number, 
 /**
- * How much output Steady has seen from the current process, in bytes. It is updated at most
- * about once a second, and starts again from 0 with a Restart.
+ * How much output Steady has seen from the current process, in bytes. The first output after
+ * a pause is counted at once, and more that follows within 10 seconds or so. A Restart starts
+ * it from 0 again.
  */
 output_count: number, };
 
 /**
- * The View starts over from a fresh snapshot, whose bytes follow in binary frames. Either the
- * Terminal's size changed, or the client fell behind and the server dropped output, in which
- * case the size can be the same as before.
+ * The View starts over from a fresh snapshot, whose bytes follow in binary frames. The
+ * Terminal's size changed, it was restarted, or output was lost on the way, for example because
+ * the client fell behind. The size can be the same as before.
  */
 export type TerminalResync = { 
 /**

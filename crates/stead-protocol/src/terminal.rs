@@ -113,12 +113,12 @@ pub enum TerminalEndReason {
         /// The signal number.
         signal: i32,
     },
-    /// Steady could not start the holder or the Terminal's program.
+    /// Steady started its holder in a Restart, but couldn't serve it.
     SpawnFailed {
         /// Why it failed, for people rather than programs.
         message: String,
     },
-    /// The Terminal's holder disappeared before reporting an exit.
+    /// The Terminal's holder ended before it could report how the program did.
     HolderLost,
     /// An ephemeral Terminal ended automatically after 10 minutes with no View attached.
     IdleTimeout,
@@ -159,13 +159,14 @@ pub struct TerminalRecord {
     pub size: TerminalSize,
     /// Whether the Terminal is running or has ended, and why.
     pub state: TerminalState,
-    /// Whether clients can attach to this Terminal. `false` during M2 when startup recovery
-    /// finds an incompatible holder, which Steady leaves running.
+    /// Whether clients can attach to this Terminal. They can't when Steady can't speak to its
+    /// holder, as during M2 to one of an incompatible version, which it leaves running.
     pub attachable: bool,
     /// How many times the program has rung the bell since the current process started.
     pub bell_count: u64,
-    /// How much output Steady has seen from the current process, in bytes. It is updated at most
-    /// about once a second, and starts again from 0 with a Restart.
+    /// How much output Steady has seen from the current process, in bytes. The first output after
+    /// a pause is counted at once, and more that follows within 10 seconds or so. A Restart starts
+    /// it from 0 again.
     pub output_count: u64,
 }
 

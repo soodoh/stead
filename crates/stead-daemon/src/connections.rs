@@ -43,7 +43,7 @@ pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 /// Steady's identifier for one live client connection, used to scope per-connection
 /// [`TerminalViewId`]s and outer terminal palettes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConnectionId(pub u64);
+pub struct ConnectionId(u64);
 
 /// Non-blocking handle used by [`Terminals`] to deliver live PTY output and size resyncs to one
 /// client connection's session thread.

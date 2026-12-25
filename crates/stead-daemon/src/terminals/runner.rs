@@ -3,7 +3,7 @@
 //! publishes holder reports and output counters to the Environment index, and enforces the
 //! 10-minute idle timeout on ephemeral Terminals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -27,19 +27,24 @@ use stead_protocol::terminal::{
 };
 
 use crate::connections::{ConnectionId, ViewSink};
+use crate::database::WriteTx;
 use crate::database::holders::{self, Holder, HolderState};
 use crate::database::terminals::{self as db_terminals, StoredTerminal};
 use crate::random;
 
 use super::parked::ParkedViews;
-use super::{Context, EPHEMERAL_IDLE_TIMEOUT, OnEnded};
+use super::{Context, EPHEMERAL_IDLE_TIMEOUT, OnEnded, not_attachable, unknown_terminal};
 
 /// How many `InputWritten` records accumulate before flushing a batched `Acknowledge`.
 const INPUT_ACK_BATCH: usize = 64;
 /// How long an unacknowledged `InputWritten` waits before flushing a batched `Acknowledge`.
 const INPUT_ACK_DELAY: Duration = Duration::from_secs(1);
-/// Minimum interval between `output_count`-only Environment index updates while output streams.
-const OUTPUT_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+/// How often a Terminal that keeps printing publishes its output count. The Environment index
+/// keeps every change for a week, and the first output after a pause is published at once.
+const OUTPUT_PUBLISH_INTERVAL: Duration = Duration::from_secs(10);
+/// How often a Terminal publishes its title, directory, program, bells and size when they keep
+/// changing, as an animated title does.
+const REPORT_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 /// How long to wait after `SIGHUP` before escalating to `SIGKILL` when closing a Terminal.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// How often a detached ephemeral runner checks Steady's clock against [`EPHEMERAL_IDLE_TIMEOUT`].
@@ -50,12 +55,14 @@ const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SPAWN_POLL: Duration = Duration::from_millis(10);
 /// Grace window for a holder recorded as `Spawning` before a crash to bind its socket.
 pub(super) const SPAWN_GRACE: Duration = Duration::from_secs(2);
-/// How often in a row to connect to a holder anew that drops the connection before it gives a
-/// snapshot, such as one that can't take any.
+/// How often in a row a holder may drop the connection before it gives a snapshot, as one does
+/// that can't take any.
 const MAX_RECONNECTS: u32 = 3;
+/// How many messages from the holder may wait for the runner. Past that it stops reading, and the
+/// holder keeps to its own limit.
+const MAX_WAITING_MESSAGES: usize = 16;
 
 /// One View attached to a Terminal.
-#[derive(Clone)]
 pub(super) struct AttachedView {
     pub(super) conn: ConnectionId,
     pub(super) view: TerminalViewId,
@@ -128,7 +135,6 @@ pub(super) enum RunnerEvent {
 }
 
 /// Handle held by [`super::Terminals`] for a running or ended-with-holder Terminal.
-#[derive(Clone)]
 pub(super) struct RunnerHandle {
     id: u64,
     tx: Sender<RunnerEvent>,
@@ -153,6 +159,8 @@ pub(super) enum RunnerOutcome {
         /// Told once the Terminal is registered as restarting, if that is why it was parked.
         restart: Option<SyncSender<Result<(), RequestError>>>,
     },
+    /// Its holder is still there, but Steady can't speak to it.
+    Unreachable,
     /// The Terminal is gone, or Steady is stopping.
     Removed,
 }
@@ -187,9 +195,8 @@ pub(super) fn spawn_runner(
         tx: tx.clone(),
     };
     let (reader, writer) = init.client.split();
-    let reader_thread = spawn_reader(reader, &tx)?;
+    let reader = spawn_reader(reader, &tx)?;
     let holder_size = init.record.size;
-    let needs_resync_existing_views = !init.initial_views.is_empty();
     let next_activity = init
         .initial_views
         .iter()
@@ -201,7 +208,7 @@ pub(super) fn spawn_runner(
     let runner = PtyRunner {
         context: init.context,
         writer,
-        reader_thread: Some(reader_thread),
+        reader: Some(reader),
         holder_id: init.holder_id,
         holder_paths: init.holder_paths,
         acked_cursor: init.acked_cursor,
@@ -212,10 +219,10 @@ pub(super) fn spawn_runner(
         record: init.record,
         stored: init.stored,
         holder_size,
-        resize_in_flight: None,
-        snapshot_pending: true,
-        rejected_resize: None,
-        needs_resync_existing_views,
+        snapshot_owed: true,
+        requested_size: None,
+        rejected_size: None,
+        must_resync: true,
         snapshot_buf: Vec::new(),
         live_views: init.initial_views,
         pending_attaches: Vec::new(),
@@ -223,9 +230,10 @@ pub(super) fn spawn_runner(
         next_activity,
         input_prefix,
         next_input_seq: 0,
-        last_output_publish: None,
-        output_dirty: false,
-        output_publish_due: None,
+        unwritten: VecDeque::new(),
+        palette: None,
+        last_publish: None,
+        publish_due: None,
         detached_since: init.detached_since,
         closing: None,
         on_ended: init.on_ended,
@@ -246,10 +254,28 @@ struct Closing {
     done: Vec<SyncSender<()>>,
 }
 
+/// The thread that passes on what a holder sends.
+struct Reader {
+    thread: JoinHandle<()>,
+    /// Holds one entry for each message the runner hasn't handled. Dropping it ends the thread.
+    waiting: Receiver<()>,
+}
+
+/// What became of a holder whose connection dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    /// Steady is connected to it again.
+    Reconnected,
+    /// It has ended.
+    Gone,
+    /// It is there, but Steady can't speak to it.
+    Unreachable,
+}
+
 struct PtyRunner {
     context: Arc<Context>,
     writer: HolderWriter,
-    reader_thread: Option<JoinHandle<()>>,
+    reader: Option<Reader>,
     holder_id: HolderId,
     holder_paths: HolderPaths,
     acked_cursor: Seq,
@@ -260,16 +286,17 @@ struct PtyRunner {
     record: TerminalRecord,
     stored: Option<StoredTerminal>,
     holder_size: TerminalSize,
-    /// Target size of an in-flight `Resize`, paired with how many stale snapshots from prior
-    /// requests may arrive before accepting whatever size the holder reports (so a failed
-    /// `emulator.resize` cannot wedge pending callers).
-    resize_in_flight: Option<(TerminalSize, u8)>,
-    /// Whether at least one `Attach` or `Resize` snapshot is currently owed by the holder.
-    snapshot_pending: bool,
-    /// A target size that the holder just declined to apply (e.g. emulator resize failure);
-    /// cleared once `desired_size()` changes.
-    rejected_resize: Option<TerminalSize>,
-    needs_resync_existing_views: bool,
+    /// Whether a snapshot that the runner asked for is still to come. It asks for one at a time,
+    /// so that it knows which request a snapshot answers.
+    snapshot_owed: bool,
+    /// The size that request asks for, if it is a resize.
+    requested_size: Option<TerminalSize>,
+    /// The size the holder last declined, which happens when its emulator has no memory for it.
+    /// It isn't asked for again until the Views want another.
+    rejected_size: Option<TerminalSize>,
+    /// Whether every View has to start over from the next snapshot, because the output before
+    /// it doesn't lead up to it.
+    must_resync: bool,
     snapshot_buf: Vec<u8>,
     live_views: Vec<AttachedView>,
     pending_attaches: Vec<PendingAttach>,
@@ -277,14 +304,18 @@ struct PtyRunner {
     next_activity: u64,
     input_prefix: String,
     next_input_seq: u64,
-    last_output_publish: Option<Instant>,
-    output_dirty: bool,
-    output_publish_due: Option<Instant>,
+    /// The inputs that the holder hasn't said it wrote, which a new connection sends again.
+    unwritten: VecDeque<(CommandId, Vec<u8>)>,
+    /// The last palette sent to the holder.
+    palette: Option<Box<Palette>>,
+    last_publish: Option<Instant>,
+    /// When to publish the record, if it changed since it last was.
+    publish_due: Option<Instant>,
     detached_since: Option<Timestamp>,
     closing: Option<Closing>,
     on_ended: Option<OnEnded>,
     on_finish: Option<OnFinish>,
-    /// Connections to the holder that dropped since it last gave a snapshot.
+    /// How often Steady connected anew since the holder last gave a snapshot.
     reconnects: u32,
     /// Feeds `inbox`, for the thread that reads from the holder.
     events: Sender<RunnerEvent>,
@@ -317,28 +348,43 @@ impl PtyRunner {
                         break;
                     }
                 },
-                RunnerEvent::Holder(message) => match self.handle_holder(message) {
-                    LoopAction::Continue => {}
-                    LoopAction::Exit(outcome) => {
-                        finish_outcome = outcome;
-                        break;
+                RunnerEvent::Holder(message) => {
+                    self.message_taken();
+                    match self.handle_holder(message) {
+                        LoopAction::Continue => {}
+                        LoopAction::Exit(outcome) => {
+                            finish_outcome = outcome;
+                            break;
+                        }
                     }
-                },
+                }
                 RunnerEvent::HolderDisconnected => {
-                    if self.reconnect() {
-                        continue;
+                    match self.reconnect() {
+                        Dropped::Reconnected => continue,
+                        dropped => finish_outcome = self.handle_disconnected(dropped),
                     }
-                    finish_outcome = self.handle_disconnected();
                     break;
                 }
             }
         }
-        self.writer.shutdown();
-        if let Some(reader) = self.reader_thread.take() {
-            let _ = reader.join();
-        }
+        self.disconnect();
         if let Some(on_finish) = self.on_finish.take() {
             on_finish(finish_outcome, &self.inbox);
+        }
+    }
+
+    /// Lets the reader pass on another message.
+    fn message_taken(&self) {
+        if let Some(reader) = &self.reader {
+            let _ = reader.waiting.try_recv();
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.writer.shutdown();
+        if let Some(Reader { thread, waiting }) = self.reader.take() {
+            drop(waiting);
+            let _ = thread.join();
         }
     }
 
@@ -354,7 +400,7 @@ impl PtyRunner {
         if let Some(due) = self.input_ack_due {
             consider(due.saturating_duration_since(now));
         }
-        if let Some(due) = self.output_publish_due {
+        if let Some(due) = self.publish_due {
             consider(due.saturating_duration_since(now));
         }
         if let Some(closing) = &self.closing
@@ -374,8 +420,8 @@ impl PtyRunner {
         if self.input_ack_due.is_some_and(|due| due <= now) {
             self.flush_input_ack();
         }
-        if self.output_publish_due.is_some_and(|due| due <= now) {
-            self.flush_output_publish();
+        if self.publish_due.is_some_and(|due| due <= now) {
+            self.persist_and_publish();
         }
         if let Some(closing) = &mut self.closing
             && closing.kill_at.is_some_and(|at| at <= now)
@@ -410,10 +456,7 @@ impl PtyRunner {
                 reply,
             } => {
                 if self.closing.is_some() {
-                    let _ = reply.send(Err(RequestError {
-                        code: ErrorCode::UnknownTerminal,
-                        message: "there is no such Terminal".to_owned(),
-                    }));
+                    let _ = reply.send(Err(unknown_terminal()));
                     return LoopAction::Continue;
                 }
                 self.next_activity += 1;
@@ -429,7 +472,7 @@ impl PtyRunner {
                     view: attached,
                     reply,
                 });
-                self.sync_size(true);
+                self.update_holder();
                 LoopAction::Continue
             }
             RunnerCommand::ResizeView { conn, view, size } => {
@@ -439,7 +482,7 @@ impl PtyRunner {
                     v.size = size;
                     v.last_activity = activity;
                 }) {
-                    self.sync_size(false);
+                    self.update_holder();
                 }
                 LoopAction::Continue
             }
@@ -450,15 +493,15 @@ impl PtyRunner {
                     v.last_activity = activity;
                 }) {
                     // Resize before writing input so the program observes the active View's size.
-                    self.sync_size(false);
+                    self.update_holder();
                 }
                 if self.exit_seq.is_none() && self.closing.is_none() && !bytes.is_empty() {
                     self.next_input_seq += 1;
                     let command_id =
                         CommandId::new(format!("{}-{}", self.input_prefix, self.next_input_seq));
-                    if let Err(error) = self.writer.write_input(command_id, &bytes) {
-                        tracing::debug!(terminal_id = %self.record.id, %error, "cannot write Terminal input");
-                    }
+                    // If this fails, the next connection sends it again.
+                    let _ = self.writer.write_input(command_id.clone(), &bytes);
+                    self.unwritten.push_back((command_id, bytes));
                 }
                 LoopAction::Continue
             }
@@ -478,11 +521,7 @@ impl PtyRunner {
                         view: existing,
                         reply,
                     });
-                    // Backpressure resync is not activity, so it never changes the size.
-                    if self.resize_in_flight.is_none() {
-                        self.snapshot_pending = true;
-                        let _ = self.writer.attach();
-                    }
+                    self.update_holder();
                 } else {
                     let _ = reply.send(None);
                 }
@@ -499,11 +538,9 @@ impl PtyRunner {
                 LoopAction::Continue
             }
             RunnerCommand::SetPalette(palette) => {
-                if self.closing.is_none()
-                    && let Err(error) = self.writer.set_palette(&palette)
-                {
-                    tracing::debug!(terminal_id = %self.record.id, %error, "cannot push palette to PTY holder");
-                }
+                // If this fails, the next connection sends it again.
+                let _ = self.writer.set_palette(&palette);
+                self.palette = Some(palette);
                 LoopAction::Continue
             }
             RunnerCommand::Close { reason, done } => {
@@ -523,8 +560,9 @@ impl PtyRunner {
                 };
                 let _ = self.writer.acknowledge(exit_seq);
                 let mut views = self.park_views();
-                self.wait_holder_eof(|command| views.apply(command));
-                remove_holder_files(&self.holder_paths);
+                if self.wait_holder_eof(|command| views.apply(command)) {
+                    remove_holder_files(&self.holder_paths);
+                }
                 LoopAction::Exit(RunnerOutcome::Parked {
                     views,
                     restart: Some(reply),
@@ -532,8 +570,8 @@ impl PtyRunner {
             }
             RunnerCommand::Stop => {
                 self.flush_input_ack();
-                if self.output_dirty {
-                    self.flush_output_publish();
+                if self.publish_due.is_some() {
+                    self.persist_and_publish();
                 }
                 if self.record.ephemeral {
                     // Ephemeral Terminals are not persisted across Steady restarts; stop their
@@ -568,7 +606,7 @@ impl PtyRunner {
                     }
                     self.record.output_count =
                         self.record.output_count.saturating_add(bytes.len() as u64);
-                    self.note_output_published();
+                    self.publish_within(OUTPUT_PUBLISH_INTERVAL);
                 }
                 LoopAction::Continue
             }
@@ -593,42 +631,21 @@ impl PtyRunner {
         self.reconnects = 0;
         let size_changed = size != self.holder_size;
         self.holder_size = size;
-        if size_changed || self.record.size != size {
+        if self.record.size != size {
             self.record.size = size;
-            self.persist_and_publish();
+            self.publish_within(REPORT_PUBLISH_INTERVAL);
         }
+        self.snapshot_owed = false;
+        self.rejected_size = self.requested_size.take().filter(|asked| *asked != size);
         let snapshot = TerminalSnapshot { size, bytes };
-        let satisfies_resize = match self.resize_in_flight {
-            None => {
-                self.snapshot_pending = false;
-                true
-            }
-            Some((target, _)) if target == size => {
-                self.resize_in_flight = None;
-                self.rejected_resize = None;
-                self.snapshot_pending = false;
-                true
-            }
-            Some((target, 0)) => {
-                // The holder answered our resize with a different size (e.g. emulator resize
-                // failed). Accept the holder's reported size so pending callers cannot wedge.
-                self.resize_in_flight = None;
-                self.rejected_resize = Some(target);
-                self.snapshot_pending = false;
-                true
-            }
-            Some((target, allow_stale)) => {
-                self.resize_in_flight = Some((target, allow_stale - 1));
-                false
-            }
-        };
-        if resync || size_changed || self.needs_resync_existing_views {
-            self.needs_resync_existing_views = false;
+        if resync || size_changed || std::mem::take(&mut self.must_resync) {
+            self.must_resync = false;
             for view in &self.live_views {
                 view.sink.send_resync(view.view, snapshot.clone());
             }
         }
-        if satisfies_resize {
+        // While another resize is due, those that wait get the snapshot after it.
+        if self.size_to_ask_for().is_none() {
             for pending in std::mem::take(&mut self.pending_attaches) {
                 let _ = pending.reply.send(Ok(snapshot.clone()));
                 self.live_views.push(pending.view);
@@ -637,9 +654,8 @@ impl PtyRunner {
                 let _ = pending.reply.send(Some(snapshot.clone()));
                 self.live_views.push(pending.view);
             }
-            // A View may have changed or detached while the snapshot was in flight.
-            self.sync_size(false);
         }
+        self.update_holder();
     }
 
     fn handle_report(&mut self, report: TerminalReport) {
@@ -681,13 +697,17 @@ impl PtyRunner {
             }
         };
         if changed {
-            self.persist_and_publish();
+            self.publish_within(REPORT_PUBLISH_INTERVAL);
         }
     }
 
     fn handle_record(&mut self, seq: Seq, record: Record) -> LoopAction {
         match record {
-            Record::InputWritten { .. } => {
+            Record::InputWritten { command_id } => {
+                // The holder writes them in order, so any before it are written too.
+                if let Some(at) = self.unwritten.iter().position(|(id, _)| *id == command_id) {
+                    self.unwritten.drain(..=at);
+                }
                 if self.exit_seq.is_none() && seq > self.acked_cursor {
                     self.pending_input_ack = Some(seq);
                     self.unacked_inputs += 1;
@@ -704,6 +724,7 @@ impl PtyRunner {
                 self.pending_input_ack = None;
                 self.unacked_inputs = 0;
                 self.input_ack_due = None;
+                self.unwritten.clear();
                 if self.closing.is_some() {
                     self.finish_close();
                     return LoopAction::Exit(RunnerOutcome::Removed);
@@ -712,7 +733,7 @@ impl PtyRunner {
                 if self.record.on_exit == TerminalOnExit::Close
                     || self.record.kind == TerminalKind::SignIn
                 {
-                    self.teardown_and_remove(reason, Vec::new());
+                    self.end_holder_and_remove(reason, Vec::new());
                     return LoopAction::Exit(RunnerOutcome::Removed);
                 }
                 // Keep the holder alive (do NOT acknowledge `exit_seq`) so late attaches and
@@ -731,57 +752,76 @@ impl PtyRunner {
     }
 
     /// Connects to the holder anew after the connection dropped, if the holder is still there.
-    /// Returns whether it did.
-    fn reconnect(&mut self) -> bool {
+    fn reconnect(&mut self) -> Dropped {
+        let until = Instant::now() + TEARDOWN_TIMEOUT;
+        let client = loop {
+            match HolderClient::connect(&self.holder_paths.socket) {
+                Ok(client) if client.protocol_version() == PROTOCOL_VERSION => break client,
+                Err(error) if is_gone(&error) => return Dropped::Gone,
+                // One that is ending may still take a connection, and drop it.
+                Err(ClientError::Io(_) | ClientError::UnexpectedEof) if Instant::now() < until => {
+                    thread::sleep(SPAWN_POLL);
+                }
+                Ok(_) | Err(_) => return Dropped::Unreachable,
+            }
+        };
         self.reconnects += 1;
         if self.reconnects > MAX_RECONNECTS {
-            return false;
+            return Dropped::Unreachable;
         }
-        let client = match HolderClient::connect(&self.holder_paths.socket) {
-            Ok(client) if client.protocol_version() == PROTOCOL_VERSION => client,
-            _ => return false,
-        };
+        self.disconnect();
         let (reader, writer) = client.split();
-        if let Some(ended) = self.reader_thread.take() {
-            let _ = ended.join();
-        }
         match spawn_reader(reader, &self.events) {
-            Ok(thread) => self.reader_thread = Some(thread),
+            Ok(reader) => self.reader = Some(reader),
             Err(error) => {
                 tracing::error!(terminal_id = %self.record.id, %error, "cannot read from a PTY holder");
-                return false;
+                return Dropped::Unreachable;
             }
         }
         tracing::warn!(terminal_id = %self.record.id, "connected to a PTY holder anew");
         self.writer = writer;
         self.snapshot_buf.clear();
-        self.resize_in_flight = None;
-        self.snapshot_pending = false;
-        self.needs_resync_existing_views = true;
-        // The exit's record is read, but not acknowledged, so it isn't asked for again.
+        self.snapshot_owed = false;
+        self.requested_size = None;
+        self.must_resync = true;
+        if let Some(palette) = &self.palette {
+            let _ = self.writer.set_palette(palette);
+        }
+        // The holder writes each of them once at most, whatever it already got.
+        for (command_id, bytes) in &self.unwritten {
+            let _ = self.writer.write_input(command_id.clone(), bytes);
+        }
+        // The exit's record was read, but isn't acknowledged, so it isn't asked for again.
         let read = self.exit_seq.unwrap_or(self.acked_cursor);
         let _ = self.writer.read_from(read);
         if let Some(closing) = &self.closing {
-            let signal = if closing.kill_at.is_some() {
-                Signal::Hangup
-            } else {
-                Signal::Kill
+            let signal = match closing.kill_at {
+                Some(_) => Signal::Hangup,
+                None => Signal::Kill,
             };
             let _ = self.writer.signal(signal);
         }
-        self.sync_size(true);
-        true
+        self.update_holder();
+        Dropped::Reconnected
     }
 
-    fn handle_disconnected(&mut self) -> RunnerOutcome {
-        // A holder that is there but of no use would keep a program that nobody can reach.
-        let ended = stop_pty_holder_socket(&self.holder_paths, self.exit_seq);
-        if let Err(error) = &ended {
-            tracing::error!(terminal_id = %self.record.id, %error, "cannot end a PTY holder");
-        }
-        if self.closing.is_some() {
-            self.finish_close();
+    fn handle_disconnected(&mut self, dropped: Dropped) -> RunnerOutcome {
+        let closing = self.closing.take();
+        if closing.is_some() || self.record.ephemeral {
+            let (reason, done) = closing.map_or_else(
+                || (TerminalEndReason::HolderLost, Vec::new()),
+                |closing| (closing.reason, closing.done),
+            );
+            if self.remove_terminal(&reason) {
+                let ended = dropped == Dropped::Gone
+                    || stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
+                self.forget_holder(ended);
+            }
+            self.tell_removed(reason, done);
             return RunnerOutcome::Removed;
+        }
+        if dropped == Dropped::Unreachable {
+            return self.leave_holder();
         }
         let now = (self.context.clock)();
         let already_ended = matches!(self.record.state, TerminalState::Ended { .. });
@@ -790,35 +830,62 @@ impl PtyRunner {
                 reason: TerminalEndReason::HolderLost,
             };
         }
-        if self.record.ephemeral {
-            self.teardown_and_remove(TerminalEndReason::HolderLost, Vec::new());
-            return RunnerOutcome::Removed;
-        }
-        let mut exists = true;
-        if let Some(stored) = &mut self.stored {
-            sync_stored(stored, &self.record);
-            let stored_snapshot = stored.clone();
-            let holder_id = self.holder_id.clone();
-            exists = self
-                .context
-                .database
-                .write(move |tx| {
-                    holders::ended(tx, &holder_id, HolderState::Lost)?;
-                    db_terminals::update_live(tx, &stored_snapshot, now)
-                })
-                .unwrap_or(true);
-        }
+        remove_holder_files(&self.holder_paths);
+        let holder_id = self.holder_id.clone();
+        let exists = self.update_stored(move |tx, stored| {
+            holders::ended(tx, &holder_id, HolderState::Lost)?;
+            db_terminals::update_live(tx, stored, now)
+        });
         if !already_ended {
             self.fire_on_ended(TerminalEndReason::HolderLost);
         }
         if !exists {
             // Its Project or Thread was deleted.
-            self.fail_pending_views_for_removal();
+            self.fail_pending_views(unknown_terminal);
             return RunnerOutcome::Removed;
         }
         RunnerOutcome::Parked {
             views: self.park_views(),
             restart: None,
+        }
+    }
+
+    /// Leaves a holder running that Steady can't speak to, as recovery does. The next Steady
+    /// tries it again.
+    fn leave_holder(&mut self) -> RunnerOutcome {
+        tracing::error!(
+            terminal_id = %self.record.id,
+            holder_id = %self.holder_id,
+            "cannot speak to a Terminal's holder; leaving it running as not attachable"
+        );
+        let now = (self.context.clock)();
+        self.record.attachable = false;
+        let holder_id = self.holder_id.clone();
+        self.update_stored(move |tx, stored| {
+            holders::incompatible(tx, &holder_id, None)?;
+            db_terminals::update_live(tx, stored, now)
+        });
+        self.fail_pending_views(not_attachable);
+        RunnerOutcome::Unreachable
+    }
+
+    /// Brings the stored Terminal up to date and hands it to `write`, which says whether it is
+    /// still there. An ephemeral one isn't stored.
+    fn update_stored(
+        &mut self,
+        write: impl FnOnce(&mut WriteTx<'_>, &StoredTerminal) -> rusqlite::Result<bool> + Send + 'static,
+    ) -> bool {
+        let Some(stored) = &mut self.stored else {
+            return false;
+        };
+        sync_stored(stored, &self.record);
+        let stored = stored.clone();
+        match self.context.database.write(move |tx| write(tx, &stored)) {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(terminal_id = %self.record.id, %error, "cannot store a Terminal");
+                true
+            }
         }
     }
 
@@ -866,38 +933,69 @@ impl PtyRunner {
         let Some(closing) = self.closing.take() else {
             return;
         };
-        self.teardown_and_remove(closing.reason, closing.done);
+        self.end_holder_and_remove(closing.reason, closing.done);
     }
 
-    /// Lets the holder go, removes the Terminal with its last state, and tells whoever waits.
-    fn teardown_and_remove(&mut self, reason: TerminalEndReason, done: Vec<SyncSender<()>>) {
-        if let Some(exit_seq) = self.exit_seq {
-            let _ = self.writer.acknowledge(exit_seq);
-            self.wait_holder_eof(drop);
+    /// Removes a Terminal whose program has exited, and then lets its holder go. In that order,
+    /// a crash in between leaves a holder without a Terminal, which the next Steady ends.
+    fn end_holder_and_remove(&mut self, reason: TerminalEndReason, mut done: Vec<SyncSender<()>>) {
+        if self.remove_terminal(&reason) {
+            if let Some(exit_seq) = self.exit_seq {
+                let _ = self.writer.acknowledge(exit_seq);
+            }
+            let ended = self.wait_holder_eof(|command| {
+                if let RunnerCommand::Close {
+                    done: Some(waiter), ..
+                } = command
+                {
+                    done.push(waiter);
+                }
+            });
+            self.forget_holder(ended);
         }
-        remove_holder_files(&self.holder_paths);
+        self.tell_removed(reason, done);
+    }
+
+    /// Publishes why the Terminal ended, and removes all but its holder. Returns whether it
+    /// could.
+    fn remove_terminal(&mut self, reason: &TerminalEndReason) -> bool {
         let now = (self.context.clock)();
         self.record.state = TerminalState::Ended {
             reason: reason.clone(),
         };
         let record = self.record.clone();
-        let id = self.record.id.clone();
-        let holder_id = self.holder_id.clone();
         let removed = self.context.database.write(move |tx| {
-            // Subscribers see why it ended before its record goes.
             if record.ephemeral {
                 db_terminals::publish_record(tx, &record, now)?;
-                db_terminals::delete_index_record(tx, &id, now)?;
-            } else if db_terminals::get(tx, &id)?.is_some() {
+                db_terminals::delete_index_record(tx, &record.id, now)?;
+            } else if db_terminals::get(tx, &record.id)?.is_some() {
                 db_terminals::publish_record(tx, &record, now)?;
-                db_terminals::delete(tx, &id, now)?;
+                db_terminals::delete(tx, &record.id, now)?;
             }
-            holders::delete(tx, &holder_id)
+            Ok(())
         });
-        if let Err(error) = removed {
+        if let Err(error) = &removed {
             tracing::warn!(terminal_id = %self.record.id, %error, "cannot remove a Terminal");
         }
-        self.fail_pending_views_for_removal();
+        removed.is_ok()
+    }
+
+    /// Forgets the holder if it `ended`. If not, the next Steady ends it.
+    fn forget_holder(&self, ended: bool) {
+        if !ended {
+            tracing::warn!(holder_id = %self.holder_id, "a Terminal's holder hasn't ended");
+            return;
+        }
+        remove_holder_files(&self.holder_paths);
+        let holder_id = self.holder_id.clone();
+        let _ = self
+            .context
+            .database
+            .write(move |tx| holders::delete(tx, &holder_id));
+    }
+
+    fn tell_removed(&mut self, reason: TerminalEndReason, done: Vec<SyncSender<()>>) {
+        self.fail_pending_views(unknown_terminal);
         self.fire_on_ended(reason);
         for waiter in done {
             let _ = waiter.send(());
@@ -905,44 +1003,37 @@ impl PtyRunner {
     }
 
     fn stop_ephemeral_on_shutdown(&mut self) {
-        self.writer.shutdown();
-        if let Some(reader) = self.reader_thread.take() {
-            let _ = reader.join();
-        }
-        let stopped = stop_pty_holder_socket(&self.holder_paths, self.exit_seq);
+        self.disconnect();
+        let ended = stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
         let now = (self.context.clock)();
         let id = self.record.id.clone();
-        let holder_id = self.holder_id.clone();
-        let _ = self.context.database.write(move |tx| {
-            db_terminals::delete_index_record(tx, &id, now)?;
-            // The next Steady ends one that is still there.
-            if stopped.is_ok() {
-                holders::delete(tx, &holder_id)?;
-            }
-            Ok(())
-        });
-        self.fail_pending_views_for_removal();
+        let _ = self
+            .context
+            .database
+            .write(move |tx| db_terminals::delete_index_record(tx, &id, now));
+        self.forget_holder(ended);
+        self.fail_pending_views(unknown_terminal);
     }
 
     /// Waits for the holder to close the connection, once its exit is acknowledged, and hands
-    /// the commands that come meanwhile to `command`.
-    fn wait_holder_eof(&mut self, mut command: impl FnMut(RunnerCommand)) {
+    /// the commands that come meanwhile to `command`. Returns whether it did in time.
+    fn wait_holder_eof(&mut self, mut command: impl FnMut(RunnerCommand)) -> bool {
         let deadline = Instant::now() + TEARDOWN_TIMEOUT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.inbox.recv_timeout(left) {
                 Ok(RunnerEvent::Command(it)) => command(it),
-                Ok(RunnerEvent::Holder(_)) => {}
-                Ok(RunnerEvent::HolderDisconnected) | Err(_) => break,
+                Ok(RunnerEvent::Holder(_)) => self.message_taken(),
+                Ok(RunnerEvent::HolderDisconnected) => return true,
+                Err(_) => break,
             }
         }
+        false
     }
 
-    fn fail_pending_views_for_removal(&mut self) {
+    /// Answers the Views that wait for a snapshot that there is none, for the reason `error`.
+    fn fail_pending_views(&mut self, error: impl Fn() -> RequestError) {
         for pending in std::mem::take(&mut self.pending_attaches) {
-            let _ = pending.reply.send(Err(RequestError {
-                code: ErrorCode::UnknownTerminal,
-                message: "the Terminal has ended".to_owned(),
-            }));
+            let _ = pending.reply.send(Err(error()));
         }
         for pending in std::mem::take(&mut self.pending_resyncs) {
             let _ = pending.reply.send(None);
@@ -964,30 +1055,30 @@ impl PtyRunner {
             .map(|view| view.size)
     }
 
-    fn sync_size(&mut self, force_attach_snapshot: bool) {
-        let current_target = self
-            .resize_in_flight
-            .map_or(self.holder_size, |(target, _)| target);
-        if let Some(desired) = self.desired_size() {
-            if self.rejected_resize != Some(desired) {
-                self.rejected_resize = None;
-            }
-            if desired != current_target && self.rejected_resize != Some(desired) {
-                let allow_stale = u8::from(self.snapshot_pending);
-                self.resize_in_flight = Some((desired, allow_stale));
-                self.snapshot_pending = true;
-                if let Err(error) = self.writer.resize(pty_size(desired)) {
-                    tracing::debug!(terminal_id = %self.record.id, %error, "cannot resize PTY holder");
-                }
-                return;
-            }
+    /// The size to resize the holder to, if it should have another.
+    fn size_to_ask_for(&self) -> Option<TerminalSize> {
+        self.desired_size()
+            .filter(|size| *size != self.holder_size && Some(*size) != self.rejected_size)
+    }
+
+    /// Asks the holder for the size and the snapshot that the Views need, if they need any.
+    /// While it owes a snapshot already, that has to come first, and then this is called again.
+    fn update_holder(&mut self) {
+        if self.snapshot_owed {
+            return;
         }
-        if force_attach_snapshot && self.resize_in_flight.is_none() {
-            self.snapshot_pending = true;
-            if let Err(error) = self.writer.attach() {
-                tracing::debug!(terminal_id = %self.record.id, %error, "cannot attach to PTY holder");
-            }
+        let resize = self.size_to_ask_for();
+        let views_wait = !self.pending_attaches.is_empty() || !self.pending_resyncs.is_empty();
+        if resize.is_none() && !views_wait && !self.must_resync {
+            return;
         }
+        // If this fails, the next connection asks again.
+        let _ = match resize {
+            Some(size) => self.writer.resize(pty_size(size)),
+            None => self.writer.attach(),
+        };
+        self.snapshot_owed = true;
+        self.requested_size = resize;
     }
 
     fn update_view(
@@ -1071,7 +1162,7 @@ impl PtyRunner {
 
     fn after_view_removed(&mut self) {
         if self.has_any_views() {
-            self.sync_size(false);
+            self.update_holder();
         } else if self.record.ephemeral && self.detached_since.is_none() {
             self.detached_since = Some((self.context.clock)());
         }
@@ -1096,33 +1187,19 @@ impl PtyRunner {
         }
     }
 
-    fn note_output_published(&mut self) {
+    /// Publishes the record once `interval` has passed since it last was.
+    fn publish_within(&mut self, interval: Duration) {
         let now = Instant::now();
-        let should_publish_now = match self.last_output_publish {
-            None => true,
-            Some(last) => now.duration_since(last) >= OUTPUT_PUBLISH_INTERVAL,
-        };
-        if should_publish_now {
-            self.flush_output_publish();
+        let due = self.last_publish.map_or(now, |last| last + interval);
+        if due <= now {
+            self.persist_and_publish();
         } else {
-            self.output_dirty = true;
-            if self.output_publish_due.is_none() {
-                let last = self.last_output_publish.unwrap_or(now);
-                self.output_publish_due = Some(last + OUTPUT_PUBLISH_INTERVAL);
-            }
+            self.publish_due = Some(self.publish_due.map_or(due, |already| already.min(due)));
         }
     }
 
-    fn flush_output_publish(&mut self) {
-        self.output_dirty = false;
-        self.output_publish_due = None;
-        self.last_output_publish = Some(Instant::now());
-        self.persist_and_publish();
-    }
-
     fn persist_and_publish(&mut self) {
-        self.output_dirty = false;
-        self.output_publish_due = None;
+        self.published();
         let now = (self.context.clock)();
         if let Some(stored) = &mut self.stored {
             sync_stored(stored, &self.record);
@@ -1146,9 +1223,13 @@ impl PtyRunner {
         }
     }
 
+    fn published(&mut self) {
+        self.last_publish = Some(Instant::now());
+        self.publish_due = None;
+    }
+
     fn persist_exit(&mut self, exit_seq: Seq) {
-        self.output_dirty = false;
-        self.output_publish_due = None;
+        self.published();
         let now = (self.context.clock)();
         if let Some(stored) = &mut self.stored {
             sync_stored(stored, &self.record);
@@ -1188,18 +1269,21 @@ fn sync_stored(stored: &mut StoredTerminal, record: &TerminalRecord) {
     stored.output_count = record.output_count;
 }
 
-fn spawn_reader(reader: HolderReader, tx: &Sender<RunnerEvent>) -> io::Result<JoinHandle<()>> {
-    let tx = tx.clone();
-    thread::Builder::new()
+fn spawn_reader(reader: HolderReader, events: &Sender<RunnerEvent>) -> io::Result<Reader> {
+    let events = events.clone();
+    let (slots, waiting) = mpsc::sync_channel(MAX_WAITING_MESSAGES);
+    let thread = thread::Builder::new()
         .name("steady-pty-reader".to_owned())
-        .spawn(move || forward_holder(reader, &tx))
+        .spawn(move || forward_holder(reader, &events, &slots))?;
+    Ok(Reader { thread, waiting })
 }
 
-fn forward_holder(mut reader: HolderReader, tx: &Sender<RunnerEvent>) {
+fn forward_holder(mut reader: HolderReader, tx: &Sender<RunnerEvent>, slots: &SyncSender<()>) {
     loop {
         match reader.next_message() {
             Ok(Some(message)) => {
-                if tx.send(RunnerEvent::Holder(message)).is_err() {
+                // Waits while the runner has too much to handle.
+                if slots.send(()).is_err() || tx.send(RunnerEvent::Holder(message)).is_err() {
                     return;
                 }
             }
@@ -1220,7 +1304,7 @@ pub(super) fn pty_size(size: TerminalSize) -> PtySize {
     }
 }
 
-pub(super) fn terminal_size(size: PtySize) -> TerminalSize {
+fn terminal_size(size: PtySize) -> TerminalSize {
     TerminalSize {
         columns: size.columns,
         rows: size.rows,
@@ -1258,100 +1342,97 @@ pub(super) fn connect_with_grace(
     }
 }
 
-/// Stops a PTY holder (sending `SIGHUP`, escalating to `SIGKILL` after [`CLOSE_GRACE`], then
-/// acknowledging its `Exit` record) and removes any leftover socket/spool files.
+/// Ends a PTY holder and the program in it, as [`stop_pty_holder_socket`] does.
 pub(super) fn stop_pty_holder(holder: &Holder) -> Result<(), ClientError> {
     let grace = match holder.state {
         HolderState::Spawning => SPAWN_GRACE,
         _ => Duration::ZERO,
     };
-    let mut client = match connect_with_grace(&holder.paths.socket, grace) {
-        Ok(client) => client,
-        Err(error) if is_gone(&error) => {
-            remove_holder_files(&holder.paths);
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    stop_connected_pty_holder(&mut client, &holder.paths, None)
+    end_holder(&holder.paths, grace, None)
 }
 
-/// Stops a PTY holder by its paths (used for ephemeral shutdown or Restart cleanup).
+/// Ends a PTY holder by its paths. The program gets a `SIGHUP`, and a `SIGKILL` after
+/// [`CLOSE_GRACE`]. Once this succeeds, the holder is gone and so are its files.
 pub(super) fn stop_pty_holder_socket(
     paths: &HolderPaths,
     known_exit_seq: Option<Seq>,
 ) -> Result<(), ClientError> {
-    let mut client = match HolderClient::connect(&paths.socket) {
-        Ok(client) => client,
-        Err(error) if is_gone(&error) => {
-            remove_holder_files(paths);
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    stop_connected_pty_holder(&mut client, paths, known_exit_seq)
+    end_holder(paths, Duration::ZERO, known_exit_seq)
 }
 
-fn stop_connected_pty_holder(
-    client: &mut HolderClient,
+fn end_holder(
     paths: &HolderPaths,
-    known_exit_seq: Option<Seq>,
+    mut grace: Duration,
+    mut exit_seq: Option<Seq>,
 ) -> Result<(), ClientError> {
-    if let Some(exit_seq) = known_exit_seq {
-        let _ = client.acknowledge(exit_seq);
-        let _ = drain_until_eof(client, TEARDOWN_TIMEOUT);
-        remove_holder_files(paths);
-        return Ok(());
+    let kill_at = Instant::now() + grace + CLOSE_GRACE;
+    let deadline = kill_at + TEARDOWN_TIMEOUT;
+    // The connection also drops when a newer one replaces it, so only a holder that takes none
+    // is known to be gone.
+    loop {
+        match connect_with_grace(&paths.socket, grace) {
+            Ok(client) if client.protocol_version() == PROTOCOL_VERSION => {
+                end_connected_holder(client, kill_at, deadline, &mut exit_seq);
+            }
+            Ok(client) => {
+                return Err(ClientError::Rejected {
+                    protocol_version: client.protocol_version(),
+                    reason: "it speaks another holder protocol version".to_owned(),
+                });
+            }
+            Err(error) if is_gone(&error) => {
+                remove_holder_files(paths);
+                return Ok(());
+            }
+            Err(ClientError::Io(_) | ClientError::UnexpectedEof) => {}
+            Err(error) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Err(ClientError::TimedOut);
+        }
+        grace = Duration::ZERO;
+        thread::sleep(SPAWN_POLL);
     }
-    let _ = client.signal(Signal::Hangup);
-    let _ = client.read_from(0);
-    let kill_at = Instant::now() + CLOSE_GRACE;
-    let mut killed = false;
-    let deadline = Instant::now() + CLOSE_GRACE + TEARDOWN_TIMEOUT;
+}
+
+/// Ends the program over one connection, until that drops or the `deadline` is past.
+fn end_connected_holder(
+    mut client: HolderClient,
+    kill_at: Instant,
+    deadline: Instant,
+    exit_seq: &mut Option<Seq>,
+) {
+    if let Some(seq) = *exit_seq {
+        let _ = client.acknowledge(seq);
+    } else {
+        let _ = client.signal(Signal::Hangup);
+        let _ = client.read_from(0);
+    }
+    let mut kill_at = Some(kill_at);
     loop {
         let now = Instant::now();
         if now >= deadline {
-            break;
+            return;
         }
-        if !killed && now >= kill_at {
+        if exit_seq.is_none() && kill_at.take_if(|at| *at <= now).is_some() {
             let _ = client.signal(Signal::Kill);
-            killed = true;
         }
-        let step_deadline = if !killed { kill_at } else { deadline };
-        let wait = step_deadline.saturating_duration_since(now);
-        match client.next_message_timeout(wait.max(Duration::from_millis(1))) {
+        let until = kill_at.filter(|at| *at > now).unwrap_or(deadline);
+        match client.next_message_timeout(until - now) {
             Ok(Some(HolderMessage::Record(SpooledRecord {
                 seq,
                 record: Record::Exit { .. },
             }))) => {
+                *exit_seq = Some(seq);
                 let _ = client.acknowledge(seq);
-                let _ = drain_until_eof(client, TEARDOWN_TIMEOUT);
-                break;
             }
             Ok(Some(HolderMessage::CursorOutOfRange { acknowledged, .. })) => {
                 let _ = client.read_from(acknowledged);
             }
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(ClientError::TimedOut) => {}
-            Err(error) => return Err(error),
+            Ok(Some(_)) | Err(ClientError::TimedOut) => {}
+            Ok(None) | Err(_) => return,
         }
     }
-    remove_holder_files(paths);
-    Ok(())
-}
-
-fn drain_until_eof(client: &mut HolderClient, timeout: Duration) -> Result<(), ClientError> {
-    let deadline = Instant::now() + timeout;
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        match client.next_message_timeout(left) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Ok(()),
-            Err(ClientError::TimedOut) => return Ok(()),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 /// Removes a holder's socket, spool, and temporary spool files if they still exist on disk.
@@ -1377,6 +1458,16 @@ pub(super) fn terminal_environment(
     let remove = vec![
         "TERM_PROGRAM".to_owned(),
         "TERM_PROGRAM_VERSION".to_owned(),
+        // A program that sees a multiplexer's variables takes the Terminal for one of its panes.
+        "TMUX".to_owned(),
+        "TMUX_PANE".to_owned(),
+        "ZELLIJ".to_owned(),
+        "ZELLIJ_SESSION_NAME".to_owned(),
+        "ZELLIJ_PANE_ID".to_owned(),
+        "HERDR_ENV".to_owned(),
+        "HERDR_PANE_ID".to_owned(),
+        "HERDR_SOCKET_PATH".to_owned(),
+        "STY".to_owned(),
         "STEAD_THREAD".to_owned(),
         "STEAD_PROJECT".to_owned(),
         "STEAD_TERMINAL".to_owned(),

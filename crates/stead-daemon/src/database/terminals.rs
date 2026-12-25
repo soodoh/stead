@@ -1,6 +1,6 @@
 //! The non-ephemeral Terminals' table and Environment index publishing.
 //!
-//! Ephemeral Terminals (`sign_in` and popup kinds) are kept only in memory and never stored here,
+//! Ephemeral Terminals (popups and sign-in Terminals) are kept only in memory and never stored here,
 //! though their holders are in the [registry](super::holders) and they still publish and delete their `terminal` Environment index records through
 //! [`publish_record`] and [`delete_index_record`].
 
@@ -237,16 +237,8 @@ pub fn delete_by_project(
     project_id: &ProjectId,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let ids: Vec<TerminalId> = tx
-        .prepare_cached("SELECT id FROM terminals WHERE project_id = ?1 ORDER BY position")?
-        .query_map([project_id.as_str()], |row| {
-            Ok(TerminalId::new(row.get::<_, String>(0)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    for id in &ids {
-        delete(tx, id, now)?;
-    }
-    Ok(())
+    let sql = "SELECT id FROM terminals WHERE project_id = ?1 ORDER BY position";
+    delete_selected(tx, sql, project_id.as_str(), now)
 }
 
 /// Deletes every persisted Terminal belonging to `thread_id`.
@@ -255,14 +247,23 @@ pub fn delete_by_thread(
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let ids: Vec<TerminalId> = tx
-        .prepare_cached("SELECT id FROM terminals WHERE thread_id = ?1 ORDER BY position")?
-        .query_map([thread_id.as_str()], |row| {
-            Ok(TerminalId::new(row.get::<_, String>(0)?))
-        })?
+    let sql = "SELECT id FROM terminals WHERE thread_id = ?1 ORDER BY position";
+    delete_selected(tx, sql, thread_id.as_str(), now)
+}
+
+/// Deletes the Terminals whose ids `sql` selects for `owner`.
+fn delete_selected(
+    tx: &mut WriteTx<'_>,
+    sql: &str,
+    owner: &str,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let ids: Vec<String> = tx
+        .prepare_cached(sql)?
+        .query_map([owner], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    for id in &ids {
-        delete(tx, id, now)?;
+    for id in ids {
+        delete(tx, &TerminalId::new(id), now)?;
     }
     Ok(())
 }

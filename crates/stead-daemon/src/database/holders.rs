@@ -63,8 +63,8 @@ pub enum HolderState {
     Exited,
     /// It never started, or Steady lost it before its process was known to have exited.
     Lost,
-    /// During M2, it speaks an incompatible holder protocol version; Steady left it running and
-    /// marked its Terminal not attachable.
+    /// Steady couldn't speak to it, as happens during M2 when it speaks an incompatible holder
+    /// protocol version. It was left running, and its Terminal marked not attachable.
     Incompatible,
 }
 
@@ -97,14 +97,18 @@ impl Holder {
             HolderOwner::Terminal(_) => None,
         }
     }
+}
 
-    /// The Terminal this holder belongs to, if it is a Terminal's PTY holder.
-    pub fn terminal_id(&self) -> Option<&TerminalId> {
-        match &self.owner {
-            HolderOwner::Terminal(id) => Some(id),
-            HolderOwner::Thread(_) => None,
-        }
-    }
+/// Selects the columns that [`decode`] reads.
+macro_rules! select {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, kind, owner_kind, owner_id, socket, spool, pid, protocol_version, state,
+                    cursor
+             FROM holders ",
+            $rest
+        )
+    };
 }
 
 /// Adds a holder.
@@ -135,40 +139,28 @@ pub fn insert(tx: &mut WriteTx<'_>, holder: &Holder) -> rusqlite::Result<()> {
 /// The holder with this id, if there is one.
 pub fn get(connection: &Connection, id: &HolderId) -> rusqlite::Result<Option<Holder>> {
     connection
-        .prepare_cached(
-            "SELECT id, kind, owner_kind, owner_id, socket, spool, pid, protocol_version, state,
-                    cursor
-             FROM holders WHERE id = ?1",
-        )?
+        .prepare_cached(select!("WHERE id = ?1"))?
         .query_row([id.as_str()], decode)
         .optional()
 }
 
 /// The Thread Harness holders whose processes have exited.
 pub fn exited_for_threads(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
-    in_state_for_owner(connection, "thread", HolderState::Exited)
+    threads_in_state(connection, HolderState::Exited)
 }
 
 /// The Thread Harness holders that may still be there: those that were being started, and those
 /// that had started.
 pub fn open_for_threads(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
-    let mut open = in_state_for_owner(connection, "thread", HolderState::Spawning)?;
-    open.extend(in_state_for_owner(
-        connection,
-        "thread",
-        HolderState::Running,
-    )?);
+    let mut open = threads_in_state(connection, HolderState::Spawning)?;
+    open.extend(threads_in_state(connection, HolderState::Running)?);
     Ok(open)
 }
 
 /// Every holder of a Thread, whatever has become of it.
 pub fn of_thread(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<Vec<Holder>> {
     connection
-        .prepare_cached(
-            "SELECT id, kind, owner_kind, owner_id, socket, spool, pid, protocol_version, state,
-                    cursor
-             FROM holders WHERE owner_kind = 'thread' AND owner_id = ?1",
-        )?
+        .prepare_cached(select!("WHERE owner_kind = 'thread' AND owner_id = ?1"))?
         .query_map([thread_id.as_str()], decode)?
         .collect()
 }
@@ -179,11 +171,7 @@ pub fn of_terminal(
     terminal_id: &TerminalId,
 ) -> rusqlite::Result<Vec<Holder>> {
     connection
-        .prepare_cached(
-            "SELECT id, kind, owner_kind, owner_id, socket, spool, pid, protocol_version, state,
-                    cursor
-             FROM holders WHERE owner_kind = 'terminal' AND owner_id = ?1",
-        )?
+        .prepare_cached(select!("WHERE owner_kind = 'terminal' AND owner_id = ?1"))?
         .query_map([terminal_id.as_str()], decode)?
         .collect()
 }
@@ -203,13 +191,10 @@ pub fn deleted_threads(connection: &Connection) -> rusqlite::Result<BTreeSet<Thr
 /// that a Restart was starting when Steady ended.
 pub fn abandoned_by_terminals(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
     connection
-        .prepare_cached(
-            "SELECT id, kind, owner_kind, owner_id, socket, spool, pid, protocol_version, state,
-                    cursor
-             FROM holders
-             WHERE owner_kind = 'terminal'
-               AND id NOT IN (SELECT holder_id FROM terminals WHERE holder_id IS NOT NULL)",
-        )?
+        .prepare_cached(select!(
+            "WHERE owner_kind = 'terminal'
+               AND id NOT IN (SELECT holder_id FROM terminals WHERE holder_id IS NOT NULL)"
+        ))?
         .query_map([], decode)?
         .collect()
 }
@@ -221,18 +206,10 @@ pub fn delete(tx: &mut WriteTx<'_>, id: &HolderId) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn in_state_for_owner(
-    connection: &Connection,
-    owner_kind: &str,
-    state: HolderState,
-) -> rusqlite::Result<Vec<Holder>> {
+fn threads_in_state(connection: &Connection, state: HolderState) -> rusqlite::Result<Vec<Holder>> {
     connection
-        .prepare_cached(
-            "SELECT id, kind, owner_kind, owner_id, socket, spool, pid, protocol_version, state,
-                    cursor
-             FROM holders WHERE owner_kind = ?1 AND state = ?2",
-        )?
-        .query_map([owner_kind, &json::encode(&state)?], decode)?
+        .prepare_cached(select!("WHERE owner_kind = 'thread' AND state = ?1"))?
+        .query_map([json::encode(&state)?], decode)?
         .collect()
 }
 
@@ -298,7 +275,8 @@ pub fn answered(
     Ok(())
 }
 
-/// Records that a holder speaks an incompatible protocol version during M2 and was left running.
+/// Records that Steady couldn't speak to a holder and left it running, with the protocol version
+/// it speaks if it said so.
 pub fn incompatible(
     tx: &mut WriteTx<'_>,
     id: &HolderId,

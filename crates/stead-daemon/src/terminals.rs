@@ -7,14 +7,15 @@
 //! restarts. During M2, any recovered PTY holder speaking an incompatible holder protocol
 //! version is left running and marked not attachable.
 //!
-//! Ephemeral Terminals (`sign_in` and popup kinds) may belong to no Project or Thread, are never
+//! Ephemeral Terminals (popups and sign-in Terminals) may belong to no Project or Thread, are never
 //! persisted in SQLite or added to Open items, and end automatically after 10 minutes with no
 //! View attached. Their holders are registered like any other, so that the next Steady ends one
 //! that a crash or an upgrade left behind.
 //!
-//! Locks are taken in this order: `palettes`, `entries`, `runner_threads`. A command for a runner
-//! is sent while `entries` is locked, and a runner that ends handles what is left in its inbox
-//! under that lock too. So no command is lost while a Terminal passes from one runner to the next.
+//! Locks are taken in this order: `palettes`, `entries`, `runner_threads`. What a View does is
+//! sent to its Terminal's runner while `entries` is locked, and a runner that ends handles what is
+//! left in its inbox under that lock too. So nothing is lost while a Terminal passes from one
+//! runner to the next.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -61,12 +62,12 @@ use runner::{
 pub const EPHEMERAL_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Default PTY size when a spawn caller does not specify one: 80 columns by 24 rows.
-pub fn default_terminal_size() -> TerminalSize {
+fn default_terminal_size() -> TerminalSize {
     TerminalSize::new(80, 24).expect("80x24 is non-zero")
 }
 
-/// Callback invoked once a Terminal ends (for example, so `profile_sign_in` can re-probe a
-/// Harness profile).
+/// Callback invoked once a Terminal ends, for example to look at a Harness profile again after a
+/// sign-in.
 pub type OnEnded = Box<dyn FnOnce(TerminalEndReason) + Send + 'static>;
 
 /// What the Terminals subsystem works with.
@@ -150,8 +151,8 @@ enum TerminalEntry {
     Live(RunnerHandle),
     /// It has ended, and its holder is gone.
     EndedWithoutHolder(ParkedViews),
-    /// Its next holder is being started.
-    Restarting(ParkedViews),
+    /// Its holder is being started, for the first time or by a Restart.
+    Starting(ParkedViews),
     /// Steady can't speak to its holder.
     Incompatible,
 }
@@ -168,10 +169,12 @@ struct PaletteTracker {
 struct ClientPaletteState {
     palette: Option<Palette>,
     palette_seq: u64,
-    /// Last `view_activity.last_input` value reported by this client, used only to detect when
-    /// the client actually saw new input (never compared across different clients' clocks).
+    /// The last `view_activity.last_input` this client reported, on its own clock. A later one
+    /// means that there was new input.
     view_activity_last_input: Option<Timestamp>,
-    /// Most recent user input stamped on Steady's own clock plus a monotonic tie-breaker.
+    /// When its user's last input was, and a number that tells inputs at the same time apart.
+    /// The time is on Steady's clock, but for input from before the client's first report, which
+    /// only the client's clock can tell.
     input_activity: Option<(Timestamp, u64)>,
 }
 
@@ -225,11 +228,6 @@ impl PaletteTracker {
         self.note_input(conn, at)
     }
 
-    fn remove_client(&mut self, conn: ConnectionId) -> Option<Palette> {
-        self.clients.remove(&conn);
-        self.recompute()
-    }
-
     fn current(&self) -> Option<Palette> {
         self.active.clone()
     }
@@ -262,8 +260,8 @@ struct Inner {
     events: Sender<SupervisorEvent>,
     entries: Mutex<BTreeMap<TerminalId, TerminalEntry>>,
     palettes: Mutex<PaletteTracker>,
-    restarting: Mutex<HashSet<TerminalId>>,
-    restart_done: Condvar,
+    starting: Mutex<HashSet<TerminalId>>,
+    start_done: Condvar,
     /// Runner threads spawned while Steady runs, joined when their runner ends or on shutdown.
     runner_threads: Mutex<BTreeMap<u64, JoinHandle<()>>>,
     next_runner_id: Mutex<u64>,
@@ -297,7 +295,7 @@ impl Inner {
         self.send_to_all(|| RunnerCommand::SetPalette(Box::new(palette.clone())));
     }
 
-    /// Starts a runner for a Terminal, which takes over the Views of one that is restarting.
+    /// Starts a runner for a Terminal, which takes over the Views of one that is starting.
     fn register_runner(
         self: &Arc<Self>,
         terminal_id: TerminalId,
@@ -320,7 +318,7 @@ impl Inner {
         // Held, so that the runner can't end before it is registered.
         let mut entries = self.entries();
         let views = match entries.remove(&terminal_id) {
-            Some(TerminalEntry::Restarting(parked)) => parked.into_views(),
+            Some(TerminalEntry::Starting(parked)) => parked.into_views(),
             _ => Vec::new(),
         };
         let (handle, thread) = spawn_runner(runner_id, init_builder(views, on_finish))?;
@@ -354,11 +352,14 @@ impl Inner {
                         }
                     }
                     if let Some(restart) = restart {
-                        entries.insert(terminal_id, TerminalEntry::Restarting(views));
+                        entries.insert(terminal_id, TerminalEntry::Starting(views));
                         let _ = restart.send(Ok(()));
                     } else {
                         entries.insert(terminal_id, TerminalEntry::EndedWithoutHolder(views));
                     }
+                }
+                RunnerOutcome::Unreachable => {
+                    entries.insert(terminal_id, TerminalEntry::Incompatible);
                 }
                 RunnerOutcome::Removed => {
                     entries.remove(&terminal_id);
@@ -400,8 +401,8 @@ impl TerminalsRuntime {
             events: notifier.0.clone(),
             entries: Mutex::new(BTreeMap::new()),
             palettes: Mutex::new(PaletteTracker::default()),
-            restarting: Mutex::new(HashSet::new()),
-            restart_done: Condvar::new(),
+            starting: Mutex::new(HashSet::new()),
+            start_done: Condvar::new(),
             runner_threads: Mutex::new(BTreeMap::new()),
             next_runner_id: Mutex::new(0),
         });
@@ -542,10 +543,7 @@ fn clean_up_deleted(inner: &Inner, entry: Option<TerminalEntry>, terminal_id: &T
 /// Ends holders that no Terminal uses, and forgets those that ended.
 fn end_holders(inner: &Inner, holders: impl IntoIterator<Item = Holder>) {
     for holder in holders {
-        if holder.state == HolderState::Incompatible {
-            // During M2, leave incompatible holders running rather than killing them.
-            continue;
-        }
+        // During M2, this leaves an incompatible one running. A Steady that can speak to it ends it.
         if let Err(error) = stop_pty_holder(&holder) {
             tracing::warn!(holder_id = %holder.id, %error, "cannot stop an unused Terminal holder");
             continue;
@@ -811,6 +809,12 @@ impl Terminals {
         });
         let holder = spawning_holder(&holder_id, &terminal_id, &paths);
         let to_create = stored.clone();
+        // From here on clients know of it. One that attaches already waits until it has started.
+        let _guard = self.begin_start(terminal_id.clone());
+        self.inner.entries().insert(
+            terminal_id.clone(),
+            TerminalEntry::Starting(ParkedViews::new(size, Vec::new())),
+        );
         self.inner
             .context
             .database
@@ -821,7 +825,10 @@ impl Terminals {
                     None => Ok(()),
                 }
             })
-            .map_err(|error| spawn_failed(format!("cannot persist Terminal: {error}")))?;
+            .map_err(|error| {
+                self.inner.entries().remove(&terminal_id);
+                spawn_failed(format!("cannot persist Terminal: {error}"))
+            })?;
 
         let holder_request = HolderSpawnRequest::new(
             &self.inner.context.steady_binary,
@@ -864,9 +871,14 @@ impl Terminals {
                         on_ended: request.on_ended,
                         on_finish,
                     })
-                    .map_err(|error| format!("cannot start Terminal runner: {error}"))
+                    .map_err(|error| format!("cannot start Terminal runner: {error}"))?;
+                if self.close_if_deleted(&terminal_id, request.ephemeral) {
+                    return Err("its Project or Thread was deleted".to_owned());
+                }
+                Ok(())
             });
         if let Err(message) = started {
+            self.inner.entries().remove(&terminal_id);
             let id = terminal_id;
             let _ = self.inner.context.database.write(move |tx| {
                 if !db_terminals::delete(tx, &id, now)? {
@@ -878,6 +890,26 @@ impl Terminals {
             return Err(spawn_failed(message));
         }
         Ok(record)
+    }
+
+    /// Closes a Terminal that was deleted while its holder was being started, when the supervisor
+    /// found no runner to end. Returns whether it was.
+    fn close_if_deleted(&self, terminal_id: &TerminalId, ephemeral: bool) -> bool {
+        let stored = self
+            .inner
+            .context
+            .database
+            .read(|connection| db_terminals::get(connection, terminal_id));
+        if ephemeral || !matches!(stored, Ok(None)) {
+            return false;
+        }
+        if let Some(TerminalEntry::Live(handle)) = self.inner.entries().remove(terminal_id) {
+            handle.send(RunnerCommand::Close {
+                reason: TerminalEndReason::Closed,
+                done: None,
+            });
+        }
+        true
     }
 
     /// Has a holder ended that no Terminal uses, which may not even have started.
@@ -893,7 +925,7 @@ impl Terminals {
     pub fn close(&self, terminal_id: &TerminalId) -> Result<(), RequestError> {
         let mut asked = false;
         loop {
-            self.wait_while_restarting(terminal_id);
+            self.wait_while_starting(terminal_id);
             let mut entries = self.inner.entries();
             match entries.get(terminal_id) {
                 Some(TerminalEntry::Live(handle)) => {
@@ -912,7 +944,7 @@ impl Terminals {
                     }
                     // Its holder ended first, so what it left is still to be removed.
                 }
-                Some(TerminalEntry::Restarting(_)) => {}
+                Some(TerminalEntry::Starting(_)) => {}
                 Some(TerminalEntry::EndedWithoutHolder(_) | TerminalEntry::Incompatible) => {
                     entries.remove(terminal_id);
                     drop(entries);
@@ -924,7 +956,8 @@ impl Terminals {
         }
     }
 
-    /// Deletes a Terminal that has no runner. The supervisor ends any holder it still has.
+    /// Deletes a Terminal that has no runner. The supervisor then ends any holder it still has,
+    /// unless Steady can't speak to it.
     fn delete_closed(&self, terminal_id: &TerminalId) -> Result<(), RequestError> {
         let now = (self.inner.context.clock)();
         let id = terminal_id.clone();
@@ -947,7 +980,7 @@ impl Terminals {
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let _holding_off = self.inner.context.upgrader.hold_off();
-        let _guard = self.begin_restart(terminal_id.clone());
+        let _guard = self.begin_start(terminal_id.clone());
         if let Some(recorded) = self
             .inner
             .context
@@ -1012,7 +1045,7 @@ impl Terminals {
         }
 
         let launch_size = match self.inner.entries().get(terminal_id) {
-            Some(TerminalEntry::Restarting(parked)) => parked.latest_size(),
+            Some(TerminalEntry::Starting(parked)) => parked.latest_size(),
             _ => stored.size,
         };
 
@@ -1032,8 +1065,7 @@ impl Terminals {
             &new_holder_id,
         );
 
-        // Commit the `Spawning` holder row BEFORE starting the detached process (ADR 0007), and
-        // confirm the Terminal row has not been deleted by a concurrent Project/Thread delete.
+        // The holder is registered before it starts, unless the Terminal was deleted meanwhile.
         let new_holder = spawning_holder(&new_holder_id, terminal_id, &new_paths);
         let tid_check = terminal_id.clone();
         let still_exists = self.inner.context.database.write(move |tx| {
@@ -1161,10 +1193,11 @@ impl Terminals {
                 .write(move |tx| db_terminals::update_live(tx, &ended, now))?;
             self.abandon_holder(new_holder_id);
         }
+        self.close_if_deleted(terminal_id, false);
         Ok(outcome)
     }
 
-    /// Registers an ended Terminal as restarting, with its Views, once its last holder is gone.
+    /// Registers an ended Terminal as starting, with its Views, once its last holder is gone.
     fn park_for_restart(
         &self,
         terminal_id: &TerminalId,
@@ -1177,7 +1210,7 @@ impl Terminals {
                     let (reply, parked) = mpsc::sync_channel(1);
                     if !handle.send(RunnerCommand::ParkForRestart { reply }) {
                         let none = ParkedViews::new(size, Vec::new());
-                        entries.insert(terminal_id.clone(), TerminalEntry::Restarting(none));
+                        entries.insert(terminal_id.clone(), TerminalEntry::Starting(none));
                         return Ok(());
                     }
                     entries.insert(terminal_id.clone(), TerminalEntry::Live(handle));
@@ -1188,15 +1221,15 @@ impl Terminals {
                     // Its holder ended first, and left something else here.
                 }
                 Some(TerminalEntry::EndedWithoutHolder(parked)) => {
-                    entries.insert(terminal_id.clone(), TerminalEntry::Restarting(parked));
+                    entries.insert(terminal_id.clone(), TerminalEntry::Starting(parked));
                     return Ok(());
                 }
                 Some(entry @ TerminalEntry::Incompatible) => {
                     entries.insert(terminal_id.clone(), entry);
                     return Err(not_attachable());
                 }
-                // Only the one Restart that is under way registers it as restarting.
-                Some(TerminalEntry::Restarting(_)) | None => return Err(unknown_terminal()),
+                // Only the one Restart that is under way registers it as starting.
+                Some(TerminalEntry::Starting(_)) | None => return Err(unknown_terminal()),
             }
         }
     }
@@ -1211,7 +1244,7 @@ impl Terminals {
         size: TerminalSize,
     ) -> Result<TerminalSnapshot, RequestError> {
         let attached = loop {
-            self.wait_while_restarting(terminal_id);
+            self.wait_while_starting(terminal_id);
             match self.inner.entries().get_mut(terminal_id) {
                 Some(TerminalEntry::Live(handle)) => {
                     let (reply, attached) = mpsc::sync_channel(1);
@@ -1223,7 +1256,7 @@ impl Terminals {
                     });
                     break attached;
                 }
-                Some(TerminalEntry::Restarting(_)) => {}
+                Some(TerminalEntry::Starting(_)) => {}
                 Some(TerminalEntry::EndedWithoutHolder(parked)) => {
                     return Ok(parked.attach(sink, view, size));
                 }
@@ -1246,7 +1279,7 @@ impl Terminals {
             Some(TerminalEntry::Live(handle)) => {
                 handle.send(RunnerCommand::ResizeView { conn, view, size });
             }
-            Some(TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Restarting(parked)) => {
+            Some(TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Starting(parked)) => {
                 parked.resize(conn, view, size);
             }
             Some(TerminalEntry::Incompatible) | None => {}
@@ -1278,7 +1311,7 @@ impl Terminals {
         terminal_id: &TerminalId,
     ) -> Option<TerminalSnapshot> {
         let snapshot = loop {
-            self.wait_while_restarting(terminal_id);
+            self.wait_while_starting(terminal_id);
             match self.inner.entries().get_mut(terminal_id) {
                 Some(TerminalEntry::Live(handle)) => {
                     let (reply, snapshot) = mpsc::sync_channel(1);
@@ -1290,7 +1323,7 @@ impl Terminals {
                     });
                     break snapshot;
                 }
-                Some(TerminalEntry::Restarting(_)) => {}
+                Some(TerminalEntry::Starting(_)) => {}
                 Some(TerminalEntry::EndedWithoutHolder(parked)) => {
                     return parked.resync(conn, old_view, renewed);
                 }
@@ -1306,7 +1339,7 @@ impl Terminals {
             Some(TerminalEntry::Live(handle)) => {
                 handle.send(RunnerCommand::Detach { conn, view });
             }
-            Some(TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Restarting(parked)) => {
+            Some(TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Starting(parked)) => {
                 parked.detach(conn, view);
             }
             Some(TerminalEntry::Incompatible) | None => {}
@@ -1340,7 +1373,7 @@ impl Terminals {
 
     /// Notes interactive Terminal input from `conn` on Steady's clock and pushes `conn`'s palette
     /// to every PTY holder if `conn` now has the most recent input.
-    pub fn note_client_input(&self, conn: ConnectionId) {
+    fn note_client_input(&self, conn: ConnectionId) {
         let steady_now = (self.inner.context.clock)();
         let mut palettes = self.inner.palettes();
         if let Some(next) = palettes.note_input(conn, steady_now) {
@@ -1348,8 +1381,8 @@ impl Terminals {
         }
     }
 
-    /// Notes a `view_activity` report from `conn`, advancing its input recency on Steady's clock
-    /// only when the client's `last_input` value actually increased.
+    /// Notes a `view_activity` report from `conn`, which counts as input only when the client's
+    /// `last_input` is later than in its last report.
     pub fn note_view_activity(&self, conn: ConnectionId, client_last_input: Timestamp) {
         let steady_now = (self.inner.context.clock)();
         let mut palettes = self.inner.palettes();
@@ -1365,28 +1398,26 @@ impl Terminals {
                 TerminalEntry::Live(handle) => {
                     handle.send(RunnerCommand::ConnectionClosed { conn });
                 }
-                TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Restarting(parked) => {
+                TerminalEntry::EndedWithoutHolder(parked) | TerminalEntry::Starting(parked) => {
                     parked.connection_closed(conn);
                 }
                 TerminalEntry::Incompatible => {}
             }
         }
-        let mut palettes = self.inner.palettes();
-        if let Some(next) = palettes.remove_client(conn) {
-            self.inner.push_palette_to_all(next);
-        }
+        // The palette in use stays, until another client has input or sends its own.
+        self.inner.palettes().clients.remove(&conn);
     }
 
-    fn wait_while_restarting(&self, terminal_id: &TerminalId) {
-        let restarting = self
+    fn wait_while_starting(&self, terminal_id: &TerminalId) {
+        let starting = self
             .inner
-            .restarting
+            .starting
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let _restarting = self
+        let _starting = self
             .inner
-            .restart_done
-            .wait_while(restarting, |set| set.contains(terminal_id))
+            .start_done
+            .wait_while(starting, |set| set.contains(terminal_id))
             .unwrap_or_else(PoisonError::into_inner);
     }
 
@@ -1404,47 +1435,47 @@ impl Terminals {
         Ok(outcome)
     }
 
-    fn begin_restart(&self, terminal_id: TerminalId) -> Restarting<'_> {
-        let mut restarting = self
+    fn begin_start(&self, terminal_id: TerminalId) -> Starting<'_> {
+        let mut starting = self
             .inner
-            .restarting
+            .starting
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        restarting = self
+        starting = self
             .inner
-            .restart_done
-            .wait_while(restarting, |set| set.contains(&terminal_id))
+            .start_done
+            .wait_while(starting, |set| set.contains(&terminal_id))
             .unwrap_or_else(PoisonError::into_inner);
-        restarting.insert(terminal_id.clone());
-        Restarting {
+        starting.insert(terminal_id.clone());
+        Starting {
             inner: &self.inner,
             terminal_id,
         }
     }
 }
 
-struct Restarting<'a> {
+struct Starting<'a> {
     inner: &'a Inner,
     terminal_id: TerminalId,
 }
 
-impl Drop for Restarting<'_> {
+impl Drop for Starting<'_> {
     fn drop(&mut self) {
-        // A Restart that failed leaves the Terminal ended.
+        // A Restart that failed leaves the Terminal ended. A first start removes it instead.
         let mut entries = self.inner.entries();
-        if let Some(TerminalEntry::Restarting(_)) = entries.get(&self.terminal_id)
-            && let Some(TerminalEntry::Restarting(parked)) = entries.remove(&self.terminal_id)
+        if let Some(TerminalEntry::Starting(_)) = entries.get(&self.terminal_id)
+            && let Some(TerminalEntry::Starting(parked)) = entries.remove(&self.terminal_id)
         {
             let ended = TerminalEntry::EndedWithoutHolder(parked);
             entries.insert(self.terminal_id.clone(), ended);
         }
         drop(entries);
         self.inner
-            .restarting
+            .starting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.terminal_id);
-        self.inner.restart_done.notify_all();
+        self.inner.start_done.notify_all();
     }
 }
 

@@ -547,9 +547,9 @@ fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
     write_script(
         &custom_shell,
         &format!(
-            "printf 'SHELL=custom\\nTERM=%s\\nCOLORTERM=%s\\nTERM_PROGRAM=%s\\nTERM_PROGRAM_VERSION=%s\\nSTEAD_PROJECT=%s\\nSTEAD_THREAD=%s\\nSTEAD_TERMINAL=%s\\n' \
+            "printf 'SHELL=custom\\nTERM=%s\\nCOLORTERM=%s\\nTERM_PROGRAM=%s\\nTERM_PROGRAM_VERSION=%s\\nSTEAD_PROJECT=%s\\nSTEAD_THREAD=%s\\nSTEAD_TERMINAL=%s\\nTMUX=%s\\n' \
              \"${{TERM-unset}}\" \"${{COLORTERM-unset}}\" \"${{TERM_PROGRAM-unset}}\" \"${{TERM_PROGRAM_VERSION-unset}}\" \
-             \"${{STEAD_PROJECT-unset}}\" \"${{STEAD_THREAD-unset}}\" \"${{STEAD_TERMINAL-unset}}\" > '{}.tmp'
+             \"${{STEAD_PROJECT-unset}}\" \"${{STEAD_THREAD-unset}}\" \"${{STEAD_TERMINAL-unset}}\" \"${{TMUX-unset}}\" > '{}.tmp'
              mv '{}.tmp' '{}'
              sleep 60",
             shell_dump.display(),
@@ -581,7 +581,20 @@ fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
     )
     .unwrap();
 
-    let steady = home.start(steady_options(&home));
+    // Holders inherit what a Steady started in another terminal or multiplexer has.
+    let inheriting = home.paths().data.join("inheriting-steady");
+    write_script(
+        &inheriting,
+        &format!(
+            "export TERM_PROGRAM=other TERM_PROGRAM_VERSION=1 TMUX=/tmp/tmux STEAD_THREAD=other STEAD_PROJECT=other STEAD_TERMINAL=other
+             exec '{}' \"$@\"",
+            env!("CARGO_BIN_EXE_steady")
+        ),
+    );
+    let steady = home.start(Options {
+        steady_binary: inheriting,
+        ..steady_options(&home)
+    });
     let (client, _) = home.connect();
     let project_id = add_project(&client, &repo);
     let thread_id = create_thread(&client, &repo);
@@ -604,7 +617,7 @@ fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
 
     let env_text = wait_for_file(&out_dir, "shell-env");
     let expected = format!(
-        "SHELL=custom\nTERM=xterm-256color\nCOLORTERM=truecolor\nTERM_PROGRAM=stead\nTERM_PROGRAM_VERSION=unset\nSTEAD_PROJECT={}\nSTEAD_THREAD={}\nSTEAD_TERMINAL={}\n",
+        "SHELL=custom\nTERM=xterm-256color\nCOLORTERM=truecolor\nTERM_PROGRAM=stead\nTERM_PROGRAM_VERSION=unset\nSTEAD_PROJECT={}\nSTEAD_THREAD={}\nSTEAD_TERMINAL={}\nTMUX=unset\n",
         project_id.as_str(),
         thread_id.as_str(),
         shell_term.id.as_str(),
@@ -1191,10 +1204,11 @@ fn ended_terminal_keeps_last_screen_and_restarts_cleanly() {
         view.text()
     );
     let running_again = wait_for_index_record(&client, index_sub, &terminal.id, "run-2", |r| {
-        r.state == TerminalState::Running && r.title.as_deref() == Some("run-2")
+        r.state == TerminalState::Running
+            && r.title.as_deref() == Some("run-2")
+            && r.bell_count == 1
     });
     assert_eq!(running_again.cwd, repo.to_string_lossy());
-    assert_eq!(running_again.bell_count, 1);
 
     // Repeating the same client_request_id is deduped and does NOT start a third run.
     let repeat_req = client.request_with_client_request_id(
@@ -1874,4 +1888,246 @@ fn a_terminal_goes_on_when_the_connection_to_its_holder_drops() {
     assert_eq!(record.state, TerminalState::Running);
     assert_eq!(home.holder_sockets(), sockets);
     steady.terminals().close(&terminal.id).unwrap();
+}
+
+#[test]
+fn an_attach_is_answered_at_the_size_it_asks_for() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let terminal = steady
+        .terminals()
+        .spawn(command(&project_id, &repo, "sleep 60"))
+        .unwrap();
+    let first = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    for round in 0..20 {
+        // Snapshots for these are still under way when the attach comes.
+        client.resize_terminal(first.sub, size(90 + round, 24));
+        client.resize_terminal(first.sub, size(90 + round, 30));
+        let asked = size(120 + round, 40);
+        let view = ViewMirror::attach(&client, &terminal.id, asked);
+        assert_eq!(view.size, asked, "round {round}");
+        client.unsubscribe(view.sub);
+    }
+    steady.terminals().close(&terminal.id).unwrap();
+}
+
+#[test]
+fn an_ephemeral_terminal_ends_after_the_client_that_showed_it_is_gone() {
+    let home = Home::new();
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let (ended, reason) = mpsc::channel();
+    let popup = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: None,
+            ephemeral: true,
+            on_ended: Some(Box::new(move |reason| ended.send(reason).unwrap())),
+            ..command(&ProjectId::new("none"), &home.paths().data, "sleep 60")
+        })
+        .unwrap();
+    ViewMirror::attach(&client, &popup.id, size(80, 24));
+
+    // The client crashes without detaching its View.
+    drop(client);
+    wait_for("the timeout", || {
+        // The time without a View only starts once Steady notices.
+        home.advance_clock(EPHEMERAL_IDLE_TIMEOUT);
+        reason.recv_timeout(Duration::from_millis(100)).ok()
+    });
+}
+
+#[test]
+fn a_terminal_whose_holder_died_restarts_at_the_size_of_its_view() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index = client.subscribe_environment_index();
+    let terminal = steady
+        .terminals()
+        .spawn(command(&project_id, &repo, "stty size; sleep 60"))
+        .unwrap();
+    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+
+    let holder = registered(&home, &terminal.id).pop().unwrap();
+    let killed = Command::new("kill")
+        .args(["-9", &holder.pid.unwrap().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    wait_for_index_record(&client, index, &terminal.id, "the loss", |r| {
+        r.state
+            == TerminalState::Ended {
+                reason: TerminalEndReason::HolderLost,
+            }
+    });
+
+    // Its View is still attached, and is resized meanwhile.
+    client.resize_terminal(view.sub, size(101, 31));
+    let restart = client.request(RequestBody::TerminalRestart {
+        terminal_id: terminal.id.clone(),
+    });
+    assert_eq!(
+        outcome(&client, restart),
+        Outcome::Result(ResponseBody::TerminalRestarted)
+    );
+    view.until(&client, "the new program", |v| {
+        v.size == size(101, 31) && v.text().contains("31 101")
+    });
+    assert_eq!(registered(&home, &terminal.id).len(), 1);
+    steady.terminals().close(&terminal.id).unwrap();
+}
+
+#[test]
+fn a_restart_that_cannot_start_the_program_leaves_the_terminal_ended() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let program = home.paths().data.join("program");
+    write_script(&program, "echo ran; exit 0");
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index = client.subscribe_environment_index();
+    let terminal = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            command: TerminalCommand::Exec {
+                program: program.clone(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            ..command(&project_id, &repo, "")
+        })
+        .unwrap();
+    let ended = TerminalState::Ended {
+        reason: TerminalEndReason::Exited { code: 0 },
+    };
+    wait_for_index_record(&client, index, &terminal.id, "the exit", |r| {
+        r.state == ended
+    });
+    let restart = || {
+        let request = client.request(RequestBody::TerminalRestart {
+            terminal_id: terminal.id.clone(),
+        });
+        outcome(&client, request)
+    };
+
+    fs::remove_file(&program).unwrap();
+    match restart() {
+        Outcome::Error(error) => assert_eq!(error.code, ErrorCode::TerminalSpawnFailed),
+        other => panic!("expected TerminalSpawnFailed, got {other:?}"),
+    }
+    let record = terminal_record_from_index(&client, index, &terminal.id).unwrap();
+    assert_eq!(record.state, ended);
+    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+
+    // Once the program is back, so is the Terminal.
+    write_script(&program, "echo ran again; sleep 60");
+    assert_eq!(restart(), Outcome::Result(ResponseBody::TerminalRestarted));
+    view.until(&client, "the new program", |v| {
+        v.text().contains("ran again")
+    });
+    steady.terminals().close(&terminal.id).unwrap();
+    wait_for("every holder to end", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+}
+
+#[test]
+fn an_exit_while_steady_is_down_is_taken_in_on_recovery() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let gate = home.paths().data.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let script = |code: u8| {
+        let wait = wait_file_script(&gate, "go");
+        format!(
+            "{wait}; echo last words; touch '{}/{code}'; exit {code}",
+            gate.display()
+        )
+    };
+    let kept = steady
+        .terminals()
+        .spawn(command(&project_id, &repo, &script(3)))
+        .unwrap();
+    let one_shot = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            on_exit: TerminalOnExit::Close,
+            ..command(&project_id, &repo, &script(4))
+        })
+        .unwrap();
+    drop(client);
+    drop(steady);
+    fs::write(gate.join("go"), "").unwrap();
+    wait_for_file(&gate, "3");
+    wait_for_file(&gate, "4");
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    wait_for_index_record(&client, index, &kept.id, "the exit", |r| {
+        r.state
+            == TerminalState::Ended {
+                reason: TerminalEndReason::Exited { code: 3 },
+            }
+    });
+    let view = ViewMirror::attach(&client, &kept.id, size(80, 24));
+    assert!(view.text().contains("last words"), "{}", view.text());
+    wait_for_index_record_absent(&client, index, &one_shot.id, "the one-shot to close");
+    steady.terminals().close(&kept.id).unwrap();
+    wait_for("every holder to end", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+}
+
+#[test]
+fn a_terminal_whose_project_is_deleted_while_it_starts_leaves_nothing_behind() {
+    let home = Home::new();
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    for round in 0..8 {
+        let repo = home.paths().data.join(format!("repo-{round}"));
+        init_git_repo(&repo);
+        let project_id = add_project(&client, &repo);
+        thread::scope(|scope| {
+            let spawning = scope.spawn(|| {
+                // It ignores SIGHUP, as a program does that started before anyone could end it.
+                let script = "trap '' HUP; sleep 1";
+                steady
+                    .terminals()
+                    .spawn(command(&project_id, &repo, script))
+            });
+            thread::sleep(Duration::from_millis(4 * round));
+            let delete = client.request(RequestBody::ProjectDelete {
+                project_id: project_id.clone(),
+                confirm: true,
+            });
+            assert!(matches!(
+                outcome(&client, delete),
+                Outcome::Result(ResponseBody::ProjectDeleted { .. })
+            ));
+            // Whether it came first or not, its Project is gone.
+            let _ = spawning.join().unwrap();
+        });
+    }
+    wait_for("every holder to end", || {
+        (home.holder_sockets().is_empty() && home.spools().is_empty()).then_some(())
+    });
+    let left: Vec<Holder> = open_database(&home)
+        .read(holders::abandoned_by_terminals)
+        .unwrap();
+    assert_eq!(left, []);
 }

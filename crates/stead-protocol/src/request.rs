@@ -840,8 +840,8 @@ pub enum ErrorCode {
     UnknownSubagent,
     /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
     UnknownBackgroundWork,
-    /// A Terminal's holder speaks an incompatible protocol version (during M2) and cannot be
-    /// attached to or restarted while it runs.
+    /// Steady can't speak to a Terminal's holder, as during M2 to one of an incompatible version,
+    /// so the Terminal can't be attached to or restarted.
     TerminalNotAttachable,
     /// A `terminal_restart` names a Terminal that is still running.
     TerminalRunning,
