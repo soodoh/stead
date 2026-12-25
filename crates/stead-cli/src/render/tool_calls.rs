@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::folding::has_ended;
 use super::gutter;
+use super::motion::Pulse;
 use super::rows::{Piece, Row, cut, cut_address, in_full, marked, plain, wrapped};
 use crate::text::{counted, exact, one_line, truncate, truncate_start};
 
@@ -91,10 +92,10 @@ impl<'a> Call<'a> {
 }
 
 /// The mark of work that has got this far.
-pub(super) fn status_mark(status: ItemStatus) -> Span<'static> {
+pub(super) fn status_mark(status: ItemStatus, pulse: Pulse) -> Span<'static> {
     let (mark, color) = match status {
         ItemStatus::Pending => ("○", Color::Yellow),
-        ItemStatus::InProgress => ("●", Color::Yellow),
+        ItemStatus::InProgress => (pulse.spinner(), Color::Yellow),
         ItemStatus::Completed => ("✓", Color::Green),
         ItemStatus::Failed => ("✗", Color::Red),
         ItemStatus::Stopped => ("■", Color::Yellow),
@@ -121,15 +122,20 @@ pub(super) fn tool_call(
     output: &str,
     status: ItemStatus,
     detail: Detail,
+    pulse: Pulse,
     width: usize,
 ) -> Vec<Row> {
     let changes = call.changes();
-    let mut rows = vec![call.summary_with(&changes, width)];
-    let output = output.trim_end();
-    // With nothing left out, no line is cut short either.
+    let mut summary = call.summary_with(&changes, width);
     let in_full_lines = detail == Detail::Open(usize::MAX);
+    if status == ItemStatus::InProgress && !in_full_lines {
+        summary = pulse.shimmer(summary);
+    }
+    let mut rows = vec![summary];
+    let output = output.trim_end();
+    let mark = status_mark(status, pulse);
     let output_lines = match detail {
-        Detail::Row => return marked(status_mark(status), rows),
+        Detail::Row => return marked(mark, rows),
         Detail::Output(lines) => lines,
         Detail::Open(lines) => {
             let command = call.command();
@@ -179,7 +185,7 @@ pub(super) fn tool_call(
         });
         rows.extend(lines.map(|row| row.after(rail())));
     }
-    marked(status_mark(status), rows)
+    marked(mark, rows)
 }
 
 /// The whole of a command, after a prompt.
@@ -794,6 +800,7 @@ mod tests {
     use stead_protocol::thread_log::{ItemStatus, ToolKind};
 
     use super::{Call, Detail, Row, tool_call};
+    use crate::render::motion::STILL_PULSE;
 
     #[test]
     fn what_a_tool_is_given_links_as_a_whole() {
@@ -824,7 +831,14 @@ mod tests {
                 input,
                 title,
             };
-            let row = tool_call(call, "", ItemStatus::Completed, Detail::Row, 60);
+            let row = tool_call(
+                call,
+                "",
+                ItemStatus::Completed,
+                Detail::Row,
+                STILL_PULSE,
+                60,
+            );
             assert_eq!(links(&row), [url], "{tool_name} {title}");
             assert_eq!(links(&call.detail(60)), [url], "{tool_name} {title}");
         }
@@ -836,7 +850,14 @@ mod tests {
             title: url,
         };
         let said = "https://a.dev/x，然后继续";
-        let rows = tool_call(call, said, ItemStatus::Completed, Detail::Output(1), 60);
+        let rows = tool_call(
+            call,
+            said,
+            ItemStatus::Completed,
+            Detail::Output(1),
+            STILL_PULSE,
+            60,
+        );
         assert_eq!(links(&rows), [url, "https://a.dev/x"]);
     }
 }

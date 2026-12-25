@@ -117,6 +117,8 @@ actions! {
         ImplementPlan "implement_plan" "Implement the plan",
         OpenAll "open_all" "Open or fold every finished Turn",
         Peek "peek" "Peek at a Subagent",
+        MoreOutputLines "more_output_lines" "More lines of live output",
+        FewerOutputLines "fewer_output_lines" "Fewer lines of live output",
         LeaveSubagent "leave_subagent" "Leave the Subagent View",
         StopSubagent "stop_subagent" "Stop the Subagent",
         BackgroundSubagent "background_subagent" "Move the Subagent to the background",

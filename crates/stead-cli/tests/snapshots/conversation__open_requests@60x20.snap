@@ -31,8 +31,6 @@ source: crates/stead-cli/tests/conversation.rs
  │ What should the crate be called?                        │
  │ ○ stead-store                                           │
 ~~~ next page ~~~
- │ github · create_issue                                   │
- │ title: A bug                                            │
  │ labels: ["bug"]                                         │
  ╰─────────────────────────────────────────────────────────╯
 
@@ -45,3 +43,5 @@ source: crates/stead-cli/tests/conversation.rs
  │ ○ stead-store                                           │
  │ Or answer in your own words                             │
  ╰─────────────────────────────────────────────────────────╯
+
+ ⠋ Working

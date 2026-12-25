@@ -10,7 +10,8 @@ use stead_protocol::thread_log::{
 };
 
 use crate::config::{
-    Conversation as Settings, FinishedTurns, Messages, Subagents, Thinking, ToolCalls,
+    CommandOutput, Conversation as Settings, FinishedTurns, Messages, Subagents, Thinking,
+    ToolCalls,
 };
 use crate::text::created_at;
 
@@ -75,8 +76,10 @@ pub(crate) struct Folds {
     /// The Turns that were running then, which count while `held` is there. They are known by
     /// their ids, since loading older items changes which item a Turn starts with.
     pub(crate) held_turns: HashSet<TurnId>,
-    /// When each Subagent ended, as far as it was seen to.
+    /// When each Subagent and tool call ended, as far as it was seen to.
     pub(crate) ended: HashMap<ItemId, Timestamp>,
+    /// The commands that ended a moment ago, whose output still shows, and when it goes.
+    pub(crate) lingering: HashMap<ItemId, Timestamp>,
     /// The block that the cursor was put on.
     pub(crate) cursor: Option<BlockId>,
     /// The item that find went to, and the Subagents it is in. No setting hides them, and all of
@@ -85,7 +88,7 @@ pub(crate) struct Folds {
 }
 
 impl Folds {
-    /// With nothing opened yet, what a View starts with that has seen these Subagents end.
+    /// With nothing opened yet, what a View starts with that has seen this work end.
     pub(crate) fn that_saw_end(ended: HashMap<ItemId, Timestamp>) -> Self {
         Self {
             ended,
@@ -175,7 +178,7 @@ pub(super) enum BlockKind {
         counted: Vec<usize>,
         open: bool,
     },
-    /// A tool call, which is `live` while it runs or is held as if it did.
+    /// A tool call, which is `live` while it runs or shows as if it did.
     Call { live: bool, open: bool },
     /// A Subagent, in a box or on a line, which may show the last of what it did under that.
     Subagent { boxed: bool, open: bool, peek: bool },
@@ -685,10 +688,12 @@ impl<'a> Builder<'a> {
         shows(item) && (within.all || by_setting || self.folds.found.contains(&item.id))
     }
 
-    /// Whether a call is running, or is held as if it were.
+    /// Whether a call is running, or shows as if it were: it is held, or its output lingers.
     fn is_running(&self, at: usize, within: &Within) -> bool {
         let item = &self.items[at];
-        !within.over && !is_done(item) || self.folds.is_held(&item.id)
+        let lingers = self.settings.output == CommandOutput::Inline
+            && self.folds.lingering.contains_key(&item.id);
+        !within.over && (!is_done(item) || lingers) || self.folds.is_held(&item.id)
     }
 
     /// Whether the user opened the item, the run of calls it was in, or something that is in it.
@@ -910,6 +915,22 @@ pub(crate) fn has_ended(status: ItemStatus) -> bool {
 
 pub(super) fn has_failed(item: &Item) -> bool {
     status(item) == Some(ItemStatus::Failed)
+}
+
+/// Where the Turn of the Thread starts that is running, if one is: at its start, or if that isn't
+/// among `items` at the first of them. `is_cut` says that items before these may be missing.
+pub(crate) fn running_turn(items: &[Item], is_cut: bool) -> Option<usize> {
+    let is_start = |item: &Item| matches!(item.kind, ItemKind::TurnStarted { .. });
+    let is_end = |item: &Item| matches!(item.kind, ItemKind::TurnFinished { .. });
+    // A Subagent's items say nothing about the Thread's Turn.
+    let last_boundary = items
+        .iter()
+        .rposition(|item| item.scope.is_none() && (is_start(item) || is_end(item)));
+    match last_boundary {
+        Some(at) => is_start(&items[at]).then_some(at),
+        // It began before what is held, and nothing here has ended it.
+        None => (is_cut && items.iter().any(|item| item.turn_id.is_some())).then_some(0),
+    }
 }
 
 /// What the agent did after the thought at `at`, which ended it.

@@ -44,10 +44,8 @@ source: crates/stead-cli/tests/folding.rs
                │ it.                                       │
                ╰───────────────────────────────────────────╯
 
- ● Review the change  Waiting for Check the tests     8m 21s
+ ⠋ Review the change  Waiting for Check the tests     8m 21s
 ~~~ next page ~~~
-     Waiting for the exit event is better than a sleep.
- ✓ Edit crates/stead-daemon/src/archive.rs +1
  ✓ $ cargo test archive
 
    The test passes now.
@@ -57,6 +55,8 @@ source: crates/stead-cli/tests/folding.rs
                │ it.                                       │
                ╰───────────────────────────────────────────╯
 
- ● Review the change  Waiting for Check the tests     8m 21s
-   ● Check the tests  $ cargo test archive            8m 19s
- ● $ cargo clippy
+ ⠋ Review the change  Waiting for Check the tests     8m 21s
+   ⠋ Check the tests  $ cargo test archive            8m 19s
+ ⠋ $ cargo clippy
+
+ ⠋ Working · 9m 00s

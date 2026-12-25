@@ -58,6 +58,7 @@ use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
 };
 use crate::request::{OptionId, RequestId};
+use crate::retry::Retry;
 use crate::tool_output::output_text;
 use crate::version_notice::SessionVersionNotice;
 
@@ -331,6 +332,26 @@ impl ClaudeAdapter {
         self.emit(None, None, EventKind::Notice { level, text });
     }
 
+    fn handle_api_retry(&mut self, retry: wire::ApiRetry) {
+        // When the first request of a Turn is retried, `api_retry` arrives before the `user`
+        // replay, so start the Turn now so the notice belongs to it and folds with its work.
+        self.ensure_turn(None);
+        let reason = match (retry.error.as_deref(), retry.error_status) {
+            (Some("overloaded"), _) | (_, Some(529)) => "Claude is overloaded".to_owned(),
+            (Some("rate_limit"), _) | (_, Some(429)) => "Claude hit a rate limit".to_owned(),
+            (_, Some(status)) => format!("Claude's API returned {status}"),
+            (Some("server_error"), None) => "Claude's API returned a server error".to_owned(),
+            (_, None) => "Claude couldn't reach the API".to_owned(),
+        };
+        let text = Retry {
+            delay_ms: retry.retry_delay_ms,
+            attempt: retry.attempt,
+            most: retry.max_retries,
+        }
+        .notice(&reason);
+        self.emit_notice(NoticeLevel::Warning, text);
+    }
+
     fn emit_unrecognized(&mut self, wire_type: Option<String>, raw: Value) {
         self.emit(None, None, EventKind::Unrecognized { wire_type, raw });
     }
@@ -395,6 +416,7 @@ impl ClaudeAdapter {
                     self.report_context(tokens);
                 }
             }
+            wire::Message::System(wire::System::ApiRetry(retry)) => self.handle_api_retry(retry),
             wire::Message::ConversationReset { user_message_uuid } => {
                 self.reset_conversation(user_message_uuid.as_deref());
             }
