@@ -11,7 +11,7 @@ use std::thread;
 use common::app_driver::AppDriver;
 use common::e2e::{E2e, HolderEvent, HolderExit, PtyHolder, kill};
 use common::probe_app::ProbeApp;
-use common::{Scratch, wait_for, write_script};
+use common::{PATIENCE, Scratch, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_client::ClientEvent;
 use stead_fake_harness::{Scenario, SignInSpec, WireProtocol};
@@ -244,10 +244,31 @@ fn a_pty_holder_serves_snapshot_input_resize_and_reconnect() {
     holder.resize(100, 30);
     wait_for_holder_text(&mut holder, &mut parser, "30 100");
 
-    // A fresh connection sees the same running Terminal and can send input.
+    // A fresh connection receives a resync snapshot of the resized, still-running Terminal.
     holder.reconnect();
+    parser = new_parser(24, 80);
     holder.attach();
-    wait_for_holder_text(&mut holder, &mut parser, "30 100");
+    let reattached = wait_for_holder_event(&mut holder, &mut parser, |event, _| {
+        matches!(
+            event,
+            Some(HolderEvent::Snapshot {
+                columns: 100,
+                rows: 30,
+                resync: true,
+                ..
+            })
+        )
+        .then_some(())
+    });
+    assert!(
+        reattached.is_some(),
+        "reconnect never delivered a 100x30 resync snapshot"
+    );
+    assert!(
+        parser.screen().contents().contains("30 100"),
+        "{}",
+        parser.screen().contents()
+    );
     holder.write_input(b"hello\n");
     wait_for_holder_text(&mut holder, &mut parser, "echo:hello");
 
@@ -280,6 +301,7 @@ fn a_sign_in_screen_runs_inside_a_real_pty_holder_and_exits_on_keypress() {
             .contains(&default_spec.success_message)
     );
     default_holder.acknowledge(seq);
+    assert_eq!(default_holder.next_event(PATIENCE), None);
 
     let mut custom = Scenario::sign_in();
     custom.wire = WireProtocol::SignIn;
@@ -303,4 +325,5 @@ fn a_sign_in_screen_runs_inside_a_real_pty_holder_and_exits_on_keypress() {
     assert_eq!(status, HolderExit::Code(3));
     assert!(custom_parser.screen().contents().contains("Signed in!"));
     custom_holder.acknowledge(seq);
+    assert_eq!(custom_holder.next_event(PATIENCE), None);
 }

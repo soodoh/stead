@@ -445,7 +445,7 @@ impl PtyHolder {
             if remaining.is_zero() {
                 return None;
             }
-            self.stream.set_read_timeout(Some(remaining)).unwrap();
+            set_read_timeout(&self.stream, remaining);
             let mut chunk = [0; 64 * 1024];
             match self.stream.read(&mut chunk) {
                 Ok(0) => return None,
@@ -544,9 +544,19 @@ fn send_holder_frame(stream: &mut UnixStream, tag: u8, body: &[u8]) {
     stream.write_all(body).unwrap();
 }
 
+fn set_read_timeout(stream: &UnixStream, timeout: Duration) {
+    match stream.set_read_timeout(Some(timeout)) {
+        Ok(()) => {}
+        // macOS refuses socket options once the holder has closed the connection, even with
+        // messages still buffered. Reads can't block then, so no timeout is needed.
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
+        Err(err) => panic!("cannot set holder socket read timeout: {err}"),
+    }
+}
+
 fn connect_holder(socket: &Path) -> UnixStream {
     let mut stream = UnixStream::connect(socket).expect("connect to holder socket");
-    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    set_read_timeout(&stream, PATIENCE);
     // Hello: protocol_version = 0 (u32), role = Steady (0u8).
     send_holder_frame(&mut stream, TAG_HELLO, &[0, 0, 0, 0, 0]);
     let mut len_buf = [0; 4];
