@@ -14,6 +14,7 @@ use stead_daemon::database::{Database, MIGRATIONS};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::Scenario;
+use stead_harness::CommandBody;
 use stead_protocol::Timestamp;
 use stead_protocol::thread::ThreadOptions;
 use stead_protocol::thread_log::{Item, ItemKind, Origin, ThreadId};
@@ -231,6 +232,32 @@ fn set_pending_rewind(home: &Home, thread_id: &ThreadId, anchor_uuid: &str) {
         rusqlite::params![thread_id.as_str(), payload],
     )
     .unwrap();
+}
+
+fn queue_outbox_command(home: &Home, thread_id: &ThreadId, command_id: &str, body: &CommandBody) {
+    let db = rusqlite::Connection::open(home.paths().database()).unwrap();
+    db.busy_timeout(PATIENCE).unwrap();
+    let payload = serde_json::to_string(body).unwrap();
+    db.execute(
+        "INSERT INTO outbox (command_id, thread_id, body) VALUES (?1, ?2, ?3)",
+        rusqlite::params![command_id, thread_id.as_str(), payload],
+    )
+    .unwrap();
+}
+
+fn wait_for_empty_outbox(home: &Home, thread_id: &ThreadId) {
+    wait_for("the outbox to drain", || {
+        let db = rusqlite::Connection::open(home.paths().database()).ok()?;
+        let _ = db.busy_timeout(PATIENCE);
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE thread_id = ?1",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .ok()?;
+        (count == 0).then_some(())
+    });
 }
 
 /// Installs `stead-fake-harness` as `pi` in `home`, logging every launch's args.
@@ -861,6 +888,131 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
             "pending rewind cut must stay cleared so the next Turn keeps the external Turn"
         );
     }
+
+    // 4. A live idle Claude process ALREADY launched with `--resume-session-at <a1>` before an
+    //    external Turn arrives: View open imports the external Turn, replaces the live
+    //    `--resume-session-at` process without its exit re-arming `pending_rewind`, and the next
+    //    Turn launches WITHOUT `--resume-session-at`.
+    {
+        let home = Home::new();
+        let mut scenario = Scenario::claude()
+            .with_turn(says("One"))
+            .with_turn(says("Two"));
+        scenario.exit_after_turns = true;
+        let claude = FakeClaude::install(&home, &scenario);
+        let steady = home.start(options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        let thread_id = thread.thread_id.clone();
+
+        thread.send("First");
+        let after_1 = thread.wait_for_turns(1);
+        thread.send("Second");
+        let after_2 = thread.wait_for_turns(2);
+        wait_for_no_process(&home);
+
+        let session_id = session_after(&claude.launches()[0].1, "--session-id").unwrap();
+        let u1 = anchor_of(&after_1, |k| matches!(k, ItemKind::UserMessage { .. }));
+        let a1 = anchor_of(&after_1, |k| matches!(k, ItemKind::AssistantMessage { .. }));
+        let u2 = anchor_of(&after_2, |k| matches!(k, ItemKind::UserMessage { .. }));
+        let a2 = anchor_of(&after_2, |k| matches!(k, ItemKind::AssistantMessage { .. }));
+        write_jsonl(
+            &claude_transcript_path(&home, &session_id),
+            &[
+                claude_user(&session_id, &u1, None, 1, "First"),
+                claude_assistant(&session_id, &a1, &u1, 2, "msg_1", "One"),
+                claude_user(&session_id, &u2, Some(&a1), 3, "Second"),
+                claude_assistant(&session_id, &a2, &u2, 4, "msg_2", "Two"),
+            ],
+        );
+
+        // Restart Steady with a pending Rewind cut and a non-prompt command so Steady launches a
+        // live idle Claude process with `--resume-session-at <a1>` without starting a Turn.
+        drop(thread);
+        drop(steady);
+        set_pending_rewind(&home, &thread_id, &a1);
+        queue_outbox_command(
+            &home,
+            &thread_id,
+            "cmd-launch-at-cut",
+            &CommandBody::SetModel {
+                model: "claude-sonnet-4-6".to_owned(),
+            },
+        );
+        claude.script(&Scenario::claude());
+        let _steady = home.start(options(&home));
+
+        wait_for(
+            "the `--resume-session-at` process to launch and go idle",
+            || (claude.launches().len() == 2 && home.holder_sockets().len() == 1).then_some(()),
+        );
+        wait_for_empty_outbox(&home, &thread_id);
+        assert_eq!(
+            session_after(&claude.launches()[1].1, "--resume-session-at").as_deref(),
+            Some(a1.as_str()),
+            "second process must already be running with `--resume-session-at`"
+        );
+
+        // Another program writes an external Turn to the session file while the `--resume-session-at`
+        // process sits idle.
+        write_jsonl(
+            &claude_transcript_path(&home, &session_id),
+            &[
+                claude_user(&session_id, &u1, None, 1, "First"),
+                claude_assistant(&session_id, &a1, &u1, 2, "msg_1", "One"),
+                claude_user(&session_id, &u2, Some(&a1), 3, "Second"),
+                claude_assistant(&session_id, &a2, &u2, 4, "msg_2", "Two"),
+                claude_user(
+                    &session_id,
+                    "u-ext-live-rw",
+                    Some(&a2),
+                    10,
+                    "External while cut live",
+                ),
+                claude_assistant(
+                    &session_id,
+                    "a-ext-live-rw",
+                    "u-ext-live-rw",
+                    11,
+                    "msg_ext_live_rw",
+                    "External kept",
+                ),
+            ],
+        );
+
+        // Opening a View imports the external Turn and replaces the live `--resume-session-at`
+        // process.
+        let (viewer, _) = home.connect();
+        let thread = Follower::follow(viewer, thread_id);
+        let caught_up = thread.wait_for_turns(3);
+        assert_eq!(
+            shape(&caught_up)[8..],
+            [
+                "ExternalCatchUp",
+                "started",
+                "user: External while cut live",
+                "assistant: External kept",
+                "completed",
+            ]
+        );
+        wait_for_no_process(&home);
+
+        // The next Turn must launch WITHOUT `--resume-session-at`: the dying adapter must not have
+        // re-armed the pending Rewind cut.
+        claude.script(&Scenario::claude().with_turn(says("After live cut replacement")));
+        thread.send("Third turn");
+        thread.wait_for_turns(4);
+        let launches = claude.launches();
+        assert_eq!(launches.len(), 3);
+        assert_eq!(
+            session_after(&launches[2].1, "--resume").as_deref(),
+            Some(session_id.as_str())
+        );
+        assert_eq!(
+            session_after(&launches[2].1, "--resume-session-at"),
+            None,
+            "replacing a live `--resume-session-at` process must leave the cut cleared"
+        );
+    }
 }
 
 #[test]
@@ -919,6 +1071,41 @@ fn a_turn_the_harness_started_itself_is_not_external() {
             .any(|item| item.kind == ItemKind::ExternalCatchUp)
     );
     assert_eq!(claude.launches().len(), 1);
+
+    // Same for pi: a self-started Turn (assistant message with no external user prompt, which
+    // PiReader maps as `TurnStarted { cause: Message }`) must not be treated as external while
+    // Stead's own live pi process is running.
+    let pi = FakePi::install(&home, &pi_scenario(&["Pi one", "Pi two"]));
+    let pi_options = ThreadOptions {
+        profile: Some("pi".to_owned()),
+        ..ThreadOptions::default()
+    };
+    let pi_thread = Follower::of_a_new_thread_with(home.connect().0, Some(pi_options));
+    pi_thread.send("Pi first");
+    let pi_1 = pi_thread.wait_for_turns(1);
+    let pi_session = session_after(&pi.launches()[0].1, "--session-id").unwrap();
+    let pu1 = anchor_of(&pi_1, |k| matches!(k, ItemKind::UserMessage { .. }));
+    let pa1 = anchor_of(&pi_1, |k| matches!(k, ItemKind::AssistantMessage { .. }));
+    write_jsonl(
+        &pi_session_path(&home, &pi_session),
+        &[
+            pi_header(&pi_session, None),
+            pi_user(&pu1, None, "Pi first"),
+            pi_assistant_text(&pa1, &pu1, "Pi one"),
+            pi_assistant_text("pa-self-2", &pa1, "Pi extension wake-up"),
+        ],
+    );
+    let (pi_viewer, _) = home.connect();
+    let pi_viewed = Follower::follow(pi_viewer, pi_thread.thread_id.clone()).wait_for_turns(1);
+    assert_eq!(pi_viewed, pi_1);
+    pi_thread.send("Pi second");
+    let pi_2 = pi_thread.wait_for_turns(2);
+    assert!(
+        !pi_2
+            .iter()
+            .any(|item| item.kind == ItemKind::ExternalCatchUp)
+    );
+    assert_eq!(pi.launches().len(), 1);
 }
 
 #[test]

@@ -23,7 +23,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stead_harness::catalogue::{self, Harness, Protocol};
 use stead_harness::launch::LaunchProfile;
-use stead_harness::{AgyReader, ClaudeReader, GrowthCheck, PiReader};
+use stead_harness::{ClaudeReader, GrowthCheck, PiReader};
 use stead_protocol::request::{ErrorCode, RequestError};
 
 use crate::settings::Settings;
@@ -218,9 +218,6 @@ impl Profiles {
                 }
                 Some(Box::new(reader))
             }
-            "agy" => Some(Box::new(AgyReader::new(
-                key.home_dir.join(".gemini/antigravity-cli"),
-            ))),
             _ => None,
         }
     }
@@ -825,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn growth_reader_covers_claude_pi_and_agy_with_their_configured_homes() {
+    fn growth_reader_covers_claude_and_pi_with_their_configured_homes() {
         let scratch = Scratch::new();
         let pi_sessions = scratch.0.join("custom-pi-sessions");
         let profiles = scratch.profiles(&format!(
@@ -836,14 +833,14 @@ mod tests {
             "#,
             pi_sessions.display()
         ));
-        for slug in ["claude", "pi", "pi-custom", "agy"] {
+        for slug in ["claude", "pi", "pi-custom"] {
             let key = profiles.continuation_key(&profiles.find(slug).unwrap());
             assert!(
                 profiles.growth_reader(&key, slug).is_some(),
                 "expected a GrowthCheck reader for {slug}"
             );
         }
-        for slug in ["gemini", "codex", "opencode", "copilot"] {
+        for slug in ["agy", "gemini", "codex", "opencode", "copilot"] {
             let key = profiles.continuation_key(&profiles.find(slug).unwrap());
             assert!(
                 profiles.growth_reader(&key, slug).is_none(),

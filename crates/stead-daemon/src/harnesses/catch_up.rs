@@ -14,9 +14,7 @@
 //! wake-up) arrive on the live wire and are not external.
 
 use rusqlite::Connection;
-use stead_harness::{
-    Anchor, EventKind, GrowthCheck, NativeSessionId, ReaderError, SessionEvent, TurnCause,
-};
+use stead_harness::{Anchor, EventKind, GrowthCheck, NativeSessionId, ReaderError, SessionEvent};
 use stead_protocol::thread_log::ThreadId;
 
 use super::ingest::Ids;
@@ -70,34 +68,7 @@ pub fn check_thread(
         return Ok(CatchUpOutcome::NoChange);
     };
 
-    let events = match reader.has_grown(&snapshot.native_id, &snapshot.last_anchor) {
-        Ok(false) => return Ok(CatchUpOutcome::NoChange),
-        Ok(true) => match reader.read(&snapshot.native_id, Some(&snapshot.last_anchor)) {
-            Ok(events) => events,
-            Err(ReaderError::AnchorNotFound(_)) => read_after_truncation(
-                database,
-                thread_id,
-                snapshot.session_index,
-                &*reader,
-                &snapshot.native_id,
-            )?,
-            Err(error) => {
-                log_reader_error(thread_id, &snapshot.native_id, &error);
-                return Ok(CatchUpOutcome::NoChange);
-            }
-        },
-        Err(ReaderError::AnchorNotFound(_)) => read_after_truncation(
-            database,
-            thread_id,
-            snapshot.session_index,
-            &*reader,
-            &snapshot.native_id,
-        )?,
-        Err(error) => {
-            log_reader_error(thread_id, &snapshot.native_id, &error);
-            return Ok(CatchUpOutcome::NoChange);
-        }
-    };
+    let events = read_growth(database, thread_id, &snapshot, &*reader)?;
     if events.is_empty() {
         return Ok(CatchUpOutcome::NoChange);
     }
@@ -138,7 +109,25 @@ pub fn check_thread(
         let mapped = mapper::map_external_events(state, &events, now, || ids.next());
         ids.check()?;
         let has_entries = !mapped.entries.is_empty();
-        if !has_entries && mapped.last_anchor.is_none() {
+        let Some(new_anchor) = &mapped.last_anchor else {
+            if has_entries {
+                tracing::warn!(
+                    %thread_id,
+                    native_id = %expected_native_id,
+                    "skipping external catch-up batch with no advancing anchor"
+                );
+            }
+            return Ok(CatchUpOutcome::NoChange);
+        };
+        if new_anchor == &expected_anchor {
+            if has_entries {
+                tracing::warn!(
+                    %thread_id,
+                    native_id = %expected_native_id,
+                    anchor = %expected_anchor.value,
+                    "skipping external catch-up batch whose anchor did not advance"
+                );
+            }
             return Ok(CatchUpOutcome::NoChange);
         }
         for entry in mapped.entries {
@@ -149,9 +138,7 @@ pub fn check_thread(
             };
             thread_log::append(tx, &thread_id, new_entry)?;
         }
-        if let Some(anchor) = &mapped.last_anchor {
-            harness_sessions::set_last_anchor(tx, &thread_id, anchor)?;
-        }
+        harness_sessions::set_last_anchor(tx, &thread_id, new_anchor)?;
         if has_entries {
             if session.pending_rewind.is_some() {
                 harness_sessions::set_pending_rewind(tx, &thread_id, None)?;
@@ -196,16 +183,41 @@ fn read_snapshot(
     }))
 }
 
+/// Reads any events added to the session past `snapshot.last_anchor`, falling back to a full
+/// session read if the anchor was truncated away.
+fn read_growth(
+    database: &Database,
+    thread_id: &ThreadId,
+    snapshot: &Snapshot,
+    reader: &dyn GrowthCheck,
+) -> rusqlite::Result<Vec<SessionEvent>> {
+    let read = match reader.has_grown(&snapshot.native_id, &snapshot.last_anchor) {
+        Ok(false) => return Ok(Vec::new()),
+        Ok(true) => reader.read(&snapshot.native_id, Some(&snapshot.last_anchor)),
+        Err(error) => Err(error),
+    };
+    match read {
+        Ok(events) => Ok(events),
+        Err(ReaderError::AnchorNotFound(_)) => {
+            read_after_truncation(database, thread_id, snapshot, reader)
+        }
+        Err(error) => {
+            log_reader_error(thread_id, &snapshot.native_id, &error);
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// Falls back to reading the whole session when the last known anchor is no longer present (for
 /// example after Claude truncated the transcript in place), skipping through the last event whose
 /// anchor is already recorded in the Thread log for this session.
 fn read_after_truncation(
     database: &Database,
     thread_id: &ThreadId,
-    session_index: u32,
+    snapshot: &Snapshot,
     reader: &dyn GrowthCheck,
-    native_id: &NativeSessionId,
 ) -> rusqlite::Result<Vec<SessionEvent>> {
+    let native_id = &snapshot.native_id;
     tracing::warn!(
         %thread_id,
         %native_id,
@@ -221,8 +233,9 @@ fn read_after_truncation(
     if all.is_empty() {
         return Ok(Vec::new());
     }
-    let known = database
-        .read(|connection| thread_log::session_anchors(connection, thread_id, session_index))?;
+    let known = database.read(|connection| {
+        thread_log::session_anchors(connection, thread_id, snapshot.session_index)
+    })?;
     let start = all
         .iter()
         .rposition(|se| {
@@ -237,18 +250,14 @@ fn read_after_truncation(
     Ok(all.into_iter().skip(start).collect())
 }
 
-/// Whether events read from storage while Steady's own Harness process is alive represent a Turn
-/// (or background-work completion) the Harness started itself rather than an external user prompt.
+/// Whether events read from storage while Steady's own Harness process is alive represent Turn or
+/// Subagent work the Harness started itself rather than an external user prompt.
+///
+/// Readers such as `PiReader` emit `TurnStarted { cause: TurnCause::Message }` even for Turns
+/// with no user message, so an external prompt is identified by an unscoped `UserMessage` event.
 fn is_harness_initiated(events: &[SessionEvent]) -> bool {
     let has_external_prompt = events.iter().any(|se| {
-        se.event.scope.is_none()
-            && matches!(
-                se.event.kind,
-                EventKind::UserMessage { .. }
-                    | EventKind::TurnStarted {
-                        cause: TurnCause::Message
-                    }
-            )
+        se.event.scope.is_none() && matches!(se.event.kind, EventKind::UserMessage { .. })
     });
     if has_external_prompt {
         return false;
@@ -257,9 +266,12 @@ fn is_harness_initiated(events: &[SessionEvent]) -> bool {
         se.event.scope.is_none()
             && matches!(
                 se.event.kind,
-                EventKind::TurnStarted {
-                    cause: TurnCause::BackgroundWork { .. } | TurnCause::Harness
-                } | EventKind::SubagentFinished { .. }
+                EventKind::TurnStarted { .. }
+                    | EventKind::AssistantMessageStarted { .. }
+                    | EventKind::ReasoningStarted { .. }
+                    | EventKind::ToolCallStarted { .. }
+                    | EventKind::SubagentStarted { .. }
+                    | EventKind::SubagentFinished { .. }
             )
     })
 }
@@ -272,5 +284,69 @@ fn log_reader_error(thread_id: &ThreadId, native_id: &NativeSessionId, error: &R
         _ => {
             tracing::warn!(%thread_id, %native_id, %error, "cannot check Harness session for external writes");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stead_harness::{ContentBlock, Event, MessageId, TurnCause};
+
+    use super::*;
+
+    fn unscoped(kind: EventKind) -> SessionEvent {
+        SessionEvent {
+            event: Event {
+                scope: None,
+                anchor: None,
+                kind,
+            },
+            timestamp: None,
+        }
+    }
+
+    #[test]
+    fn harness_initiated_distinguishes_self_started_turns_from_external_prompts() {
+        // Claude background-work completion without a user prompt.
+        assert!(is_harness_initiated(&[
+            unscoped(EventKind::TurnStarted {
+                cause: TurnCause::BackgroundWork {
+                    finished: Vec::new(),
+                },
+            }),
+            unscoped(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("m-1"),
+            }),
+        ]));
+
+        // pi extension/self-started Turn: PiReader emits `TurnCause::Message` with no UserMessage.
+        assert!(is_harness_initiated(&[
+            unscoped(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            }),
+            unscoped(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("m-1"),
+            }),
+        ]));
+
+        // External prompt in Claude or pi always includes an unscoped UserMessage.
+        assert!(!is_harness_initiated(&[
+            unscoped(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            }),
+            unscoped(EventKind::UserMessage {
+                command_id: None,
+                content: vec![ContentBlock::text("hello from terminal")],
+            }),
+            unscoped(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("m-1"),
+            }),
+        ]));
+
+        // Metadata-only events are not treated as harness-initiated Turns.
+        assert!(!is_harness_initiated(&[unscoped(
+            EventKind::TitleChanged {
+                title: "Renamed".to_owned(),
+            }
+        )]));
     }
 }

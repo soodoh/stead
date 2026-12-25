@@ -311,7 +311,6 @@ pub const MIGRATIONS: &[&str] = &[
             CASE coalesce(harness_sessions.continuation_key ->> '$.harness', 'claude')
                 WHEN 'claude' THEN 'claude_uuid'
                 WHEN 'pi' THEN 'pi_entry_id'
-                WHEN 'agy' THEN 'agy_step_index'
             END,
             'value',
             anchor_value
@@ -323,6 +322,13 @@ pub const MIGRATIONS: &[&str] = &[
                     CASE WHEN tl.entry ->> '$.body.type' = 'create'
                          AND tl.entry ->> '$.body.item.scope' IS NULL
                          AND tl.entry ->> '$.body.item.session_index' = harness_sessions.session_index
+                         AND NOT EXISTS (
+                             SELECT 1 FROM thread_log AS moved
+                             WHERE moved.thread_id = tl.thread_id
+                               AND moved.seq > tl.seq
+                               AND moved.entry ->> '$.body.type' = 'create'
+                               AND moved.entry ->> '$.body.item.id' = tl.entry ->> '$.body.item.id'
+                         )
                          THEN tl.entry ->> '$.body.item.anchor' END,
                     CASE WHEN tl.entry ->> '$.body.type' = 'patch'
                          AND tl.entry ->> '$.body.patch.type' = 'set_anchor'
@@ -333,6 +339,13 @@ pub const MIGRATIONS: &[&str] = &[
                                AND created.entry ->> '$.body.item.id' = tl.entry ->> '$.body.item_id'
                                AND created.entry ->> '$.body.item.scope' IS NULL
                                AND created.entry ->> '$.body.item.session_index' = harness_sessions.session_index
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM thread_log AS moved
+                                   WHERE moved.thread_id = created.thread_id
+                                     AND moved.seq > created.seq
+                                     AND moved.entry ->> '$.body.type' = 'create'
+                                     AND moved.entry ->> '$.body.item.id' = created.entry ->> '$.body.item.id'
+                               )
                          )
                          THEN tl.entry ->> '$.body.patch.anchor' END
                 ) AS anchor_value
@@ -343,7 +356,7 @@ pub const MIGRATIONS: &[&str] = &[
         ORDER BY seq DESC
         LIMIT 1
     )
-    WHERE coalesce(continuation_key ->> '$.harness', 'claude') IN ('claude', 'pi', 'agy');
+    WHERE coalesce(continuation_key ->> '$.harness', 'claude') IN ('claude', 'pi');
 ",
 ];
 

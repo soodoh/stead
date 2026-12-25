@@ -43,7 +43,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::adapter::HarnessAdapter;
 use super::catch_up::{self, CatchUpOutcome};
-use super::ingest::{self, Batch, ProcessEnd};
+use super::ingest::{self, Batch, PendingRewindChange, ProcessEnd};
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, launch};
 use crate::database::holders::{Holder, HolderState};
@@ -346,9 +346,6 @@ impl Runner {
                 let records = std::mem::take(&mut arrived.records);
                 self.ingest(&mut process, records, before_prompt, writer)?;
                 progress.retry = FIRST_RETRY;
-                if arrived.exited {
-                    return Ok(Attempt::Done);
-                }
                 if arrived.disconnected {
                     return Ok(Attempt::Disconnected);
                 }
@@ -756,6 +753,14 @@ impl Process {
             }
         }
         let rewind_after = self.adapter.pending_rewind().cloned();
+        let pending_rewind = if rewind_after == rewind_before {
+            PendingRewindChange::Unchanged
+        } else {
+            match rewind_after {
+                Some(cut) => PendingRewindChange::Set(cut),
+                None => PendingRewindChange::Cleared,
+            }
+        };
         Ok(Batch {
             cursor: self.cursor,
             written,
@@ -765,7 +770,7 @@ impl Process {
             events,
             inputs,
             adapter_state: self.adapter.save_state()?,
-            pending_rewind: (rewind_after != rewind_before).then_some(rewind_after),
+            pending_rewind,
             end,
             exit_request,
         })

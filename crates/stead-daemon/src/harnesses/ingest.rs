@@ -19,6 +19,17 @@ use crate::database::{WriteTx, harness_sessions, threads};
 use crate::mapper::{self, MappedEntry, MappingState};
 use crate::{handoff, random};
 
+/// How a batch changed a session's pending Claude Rewind cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingRewindChange {
+    /// The adapter's pending Rewind cut did not change during this batch.
+    Unchanged,
+    /// The adapter staged or updated a pending Rewind cut.
+    Set(Anchor),
+    /// The adapter settled or cancelled its pending Rewind cut.
+    Cleared,
+}
+
 /// What spool records and commands led to, to be committed together.
 pub struct Batch {
     /// The seq of the last record read.
@@ -37,9 +48,8 @@ pub struct Batch {
     pub inputs: Vec<Input>,
     /// The adapter's state after all of it.
     pub adapter_state: StateBlob,
-    /// Change to a Claude pending Rewind cut during this batch: `Some(Some(cut))` when staged or
-    /// updated, `Some(None)` when settled or cancelled, `None` when unchanged.
-    pub pending_rewind: Option<Option<Anchor>>,
+    /// Change to a Claude pending Rewind cut during this batch.
+    pub pending_rewind: PendingRewindChange,
     /// How the process ended, if it has.
     pub end: Option<ProcessEnd>,
     /// The adapter's request to end the process, which is carried out after the commit.
@@ -83,8 +93,14 @@ pub fn apply(
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
     record_events(tx, thread_id, &batch.events, batch.saves_session, now)?;
-    if let Some(cut) = &batch.pending_rewind {
-        harness_sessions::set_pending_rewind(tx, thread_id, cut.as_ref())?;
+    match &batch.pending_rewind {
+        PendingRewindChange::Unchanged => {}
+        PendingRewindChange::Set(cut) => {
+            harness_sessions::set_pending_rewind(tx, thread_id, Some(cut))?;
+        }
+        PendingRewindChange::Cleared => {
+            harness_sessions::set_pending_rewind(tx, thread_id, None)?;
+        }
     }
     if let Some(end) = batch.end {
         settle(tx, thread_id, Some(holder_id), end, None, now)?;
