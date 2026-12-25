@@ -247,9 +247,22 @@ fn emulate(mut controller: File, output: &Mutex<Output>, enhances_keyboard: bool
             let asks_keyboard = find(&new[..at], KEYBOARD_QUERY).is_some();
             output.answered += at + DEVICE_QUERY.len();
             if asks_keyboard && enhances_keyboard {
-                controller.write_all(KEYBOARD_REPLY).unwrap();
+                write_reply(&mut controller, KEYBOARD_REPLY);
             }
-            controller.write_all(DEVICE_REPLY).unwrap();
+            write_reply(&mut controller, DEVICE_REPLY);
+        }
+    }
+}
+
+fn write_reply(controller: &mut File, reply: &[u8]) {
+    if let Err(error) = controller.write_all(reply) {
+        // The child may have exited and closed the terminal end before this query was read.
+        let closed = matches!(
+            error.raw_os_error(),
+            Some(libc::EIO | libc::EPIPE | libc::ENXIO)
+        );
+        if !closed {
+            panic!("failed to reply to terminal query: {error}");
         }
     }
 }

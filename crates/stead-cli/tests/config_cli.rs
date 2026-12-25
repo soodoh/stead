@@ -1491,9 +1491,11 @@ fn pty_wait_drains_output_written_right_before_exit() {
     const IN_PTY: &str = "STEAD_TEST_PTY_FINAL_OUTPUT";
     if std::env::var_os(IN_PTY).is_some() {
         let mut stdout = std::io::stdout().lock();
-        // Write more than one emulator read chunk so bytes remain buffered when we exit.
+        // Write more than one emulator read chunk so bytes remain buffered when we exit,
+        // including terminal queries that `emulate` may read after the slave fd closes.
         let padding = vec![b'.'; 64 * 1024];
         stdout.write_all(&padding).unwrap();
+        stdout.write_all(b"\x1b[?u\x1b[c").unwrap();
         writeln!(stdout, "\n{MARKER}").unwrap();
         stdout.flush().unwrap();
         std::process::exit(0);
@@ -1507,7 +1509,7 @@ fn pty_wait_drains_output_written_right_before_exit() {
             "pty_wait_drains_output_written_right_before_exit",
         ])
         .env(IN_PTY, "1");
-    let mut pty = Pty::spawn(command, false);
+    let mut pty = Pty::spawn(command, true);
     let status = pty.wait();
     assert_eq!(status.code(), Some(0));
     let screen = pty.screen().contents();
