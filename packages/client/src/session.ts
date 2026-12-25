@@ -382,6 +382,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "project_list":
 		case "project_resolve":
 		case "view_activity":
+		case "view_close":
 		case "unsupported":
 			return false;
 		case "thread_create":

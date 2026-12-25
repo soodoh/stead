@@ -33,6 +33,7 @@ use crate::settings::{self, requests as settings_requests};
 use crate::terminals::Terminals;
 use crate::threads;
 use crate::upgrade::{self, Upgrader};
+use crate::view_activity::ViewActivityTracker;
 
 /// The requests Steady answers.
 pub trait Requests: Send + Sync {
@@ -169,10 +170,6 @@ impl Requests for SteadyRequests {
             RequestBody::SettingsSchema => Ok(Outcome::Result(ResponseBody::SettingsSchema {
                 schema: settings::registry().schema().clone(),
             })),
-            // Nothing in Steady goes by what is viewed yet (#197).
-            RequestBody::ViewActivity { .. } => {
-                Ok(Outcome::Result(ResponseBody::ViewActivityNoted))
-            }
             _ => Ok(unknown_request()),
         }
     }
@@ -287,6 +284,8 @@ pub struct SteadyCore {
     pub projects: ProjectContext,
     /// Steady's Terminals manager.
     pub terminals: Arc<Terminals>,
+    /// Tracks open Views across connected clients.
+    pub view_activity: Arc<ViewActivityTracker>,
     /// This connection's unique id inside Steady.
     pub connection_id: ConnectionId,
     /// Delivers Terminal output and resyncs back to this connection's session thread.
@@ -308,6 +307,7 @@ pub struct SteadyCore {
 impl Drop for SteadyCore {
     fn drop(&mut self) {
         self.terminals.connection_closed(self.connection_id);
+        self.view_activity.connection_closed(self.connection_id);
     }
 }
 
@@ -371,9 +371,21 @@ impl RequestHandler for SteadyCore {
                     Err(error) => Outcome::Error(error),
                 };
             }
-            if let RequestBody::ViewActivity { last_input, .. } = &body {
+            if let RequestBody::ViewActivity {
+                object,
+                focused,
+                last_input,
+            } = body
+            {
                 self.terminals
-                    .note_view_activity(self.connection_id, *last_input);
+                    .note_view_activity(self.connection_id, last_input);
+                self.view_activity
+                    .report(self.connection_id, object, focused, last_input, now);
+                return Outcome::Result(ResponseBody::ViewActivityNoted);
+            }
+            if let RequestBody::ViewClose { object } = body {
+                self.view_activity.close(self.connection_id, &object);
+                return Outcome::Result(ResponseBody::ViewClosed);
             }
             if let Some(outcome) = settings_requests::answer(&self.settings, &body) {
                 return outcome;
