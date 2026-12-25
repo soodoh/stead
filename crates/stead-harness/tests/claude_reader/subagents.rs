@@ -633,10 +633,101 @@ fn a_notification_from_before_a_subagent_started_again_does_not_end_it() {
         queued_notification("n2", 9, &second),
     ]);
     assert_eq!(
-        told(&home.read(Some("a3"))),
-        ["spawned toolu_1 @r3", "ended toolu_1 completed @n2"]
+        told(&home.read(None)),
+        [
+            "spawned toolu_1 @a1",
+            "spawned toolu_2 @a2",
+            "ended toolu_1 completed @r3",
+            "spawned toolu_1 @r3",
+            "ended toolu_1 completed @n2",
+        ]
     );
-    assert_eq!(endings(home.read(None)), [completed("Second")]);
+    assert_eq!(
+        told(&home.read(Some("a3"))),
+        [
+            "ended toolu_1 completed @r3",
+            "spawned toolu_1 @r3",
+            "ended toolu_1 completed @n2",
+        ]
+    );
+    assert_eq!(
+        told(&home.read(Some("r3"))),
+        ["ended toolu_1 completed @n2"]
+    );
+    assert_eq!(
+        told(&home.read(Some("n1"))),
+        ["ended toolu_1 completed @n2"]
+    );
+    assert_eq!(
+        endings(home.read(None)),
+        [completed("First"), completed("Second")]
+    );
+    assert_eq!(endings(home.read(Some("r3"))), [completed("Second")]);
+}
+
+#[test]
+fn an_early_resume_keeps_a_failed_first_run_and_defaults_without_a_notification() {
+    let failed_note = note("abc", Some("toolu_1"), "failed", "ignored")
+        .replace("Agent \"One\" finished", "Agent \"One\" failed: Overloaded");
+    let second = note("abc", Some("toolu_3"), "completed", "Second");
+    let home = in_background(vec![
+        send_message("a4", 6, "toolu_3", "abc", "Retry"),
+        resumed("r3", 7, "toolu_3", "abc"),
+        queued_notification("n1", 8, &failed_note),
+        queued_notification("n2", 9, &second),
+    ]);
+    assert_eq!(
+        told(&home.read(Some("a3"))),
+        [
+            "ended toolu_1 failed @r3",
+            "spawned toolu_1 @r3",
+            "ended toolu_1 completed @n2",
+        ]
+    );
+    assert_eq!(
+        endings(home.read(None)),
+        [
+            (
+                SubagentOutcome::Failed {
+                    error: "Overloaded".to_owned(),
+                },
+                None,
+            ),
+            completed("Second"),
+        ]
+    );
+
+    // Without a real notification (a user-quoted one does not count), the first run completes
+    // without a result.
+    let quoted = note("abc", Some("toolu_1"), "completed", "Quoted");
+    let home = in_background(vec![
+        send_message("a4", 6, "toolu_3", "abc", "Again"),
+        resumed("r3", 7, "toolu_3", "abc"),
+        prompt("u2", 8, &quoted),
+        queued_notification("n2", 9, &second),
+    ]);
+    assert_eq!(
+        told(&home.read(None)),
+        [
+            "spawned toolu_1 @a1",
+            "spawned toolu_2 @a2",
+            "ended toolu_1 completed @r3",
+            "spawned toolu_1 @r3",
+            "ended toolu_1 completed @n2",
+        ]
+    );
+    assert_eq!(
+        told(&home.read(Some("a3"))),
+        [
+            "ended toolu_1 completed @r3",
+            "spawned toolu_1 @r3",
+            "ended toolu_1 completed @n2",
+        ]
+    );
+    assert_eq!(
+        endings(home.read(None)),
+        [(SubagentOutcome::Completed, None), completed("Second")]
+    );
 }
 
 /// A session whose Subagent `abc` has done `records`, and started `deep` with the call `toolu_2`.
@@ -735,4 +826,63 @@ fn a_subagent_can_send_its_own_subagent_a_message_after_it_ended() {
         ]
     );
     assert_eq!(endings(events), [completed("49"), completed("heron")]);
+}
+
+#[test]
+fn a_subagent_can_resume_its_own_subagent_before_the_first_notification() {
+    // Without the outcome, only the text of the result names the Subagent.
+    let answer = json!({"success": true, "resumedAgentId": "deep"}).to_string();
+    let first = note("deep", Some("toolu_2"), "completed", "First");
+    let second = note("deep", Some("toolu_3"), "completed", "Second");
+    let start = [
+        tool_use("s1", 2, "toolu_2", "Agent", json!({"description": "One"})),
+        launched_by_subagent("s2", 3, "toolu_2", "deep"),
+        send_message("s3", 4, "toolu_3", "deep", "Again"),
+        tool_result("s4", 5, "toolu_3", &answer),
+    ];
+
+    // Both notifications in the parent Subagent's own transcript.
+    let mut own = start.to_vec();
+    own.push(queued_notification("s5", 6, &first));
+    own.push(queued_notification("s6", 7, &second));
+    let home = nested(&own, &[]);
+    let session = agent_session("abc");
+    let events = home.read_of(&session, None);
+    assert_eq!(
+        told(&events),
+        [
+            "[toolu_1] spawned toolu_2 @s1",
+            "[toolu_1] ended toolu_2 completed @s4",
+            "[toolu_1] spawned toolu_2 @s4",
+            "[toolu_1] ended toolu_2 completed @s6",
+        ]
+    );
+    assert_eq!(endings(events), [completed("First"), completed("Second")]);
+    assert_eq!(
+        told(&home.read_of(&session, Some("s4"))),
+        ["[toolu_1] ended toolu_2 completed @s6"]
+    );
+
+    // Late notifications delivered to the root session's transcript after `abc` ended.
+    let later = [
+        agent_result("r1", 6, "toolu_1", "abc"),
+        notifying(prompt("n1", 7, &first)),
+        notifying(prompt("n2", 8, &second)),
+    ];
+    let home = nested(&start, &later);
+    let events = home.read_of(&session, None);
+    assert_eq!(
+        told(&events),
+        [
+            "[toolu_1] spawned toolu_2 @s1",
+            "[toolu_1] ended toolu_2 completed @s4",
+            "[toolu_1] spawned toolu_2 @s4",
+            "[toolu_1] ended toolu_2 completed @n2",
+        ]
+    );
+    assert_eq!(endings(events), [completed("First"), completed("Second")]);
+    assert_eq!(
+        told(&home.read_of(&session, Some("s4"))),
+        ["[toolu_1] ended toolu_2 completed @n2"]
+    );
 }
