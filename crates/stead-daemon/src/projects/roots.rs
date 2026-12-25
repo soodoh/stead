@@ -477,11 +477,7 @@ struct DirIdentity {
 }
 
 fn dir_identity(path: &Path) -> Option<DirIdentity> {
-    let meta = fs::metadata(path).ok()?;
-    meta.is_dir().then_some(DirIdentity {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    })
+    dir_signature(path).map(|sig| sig.identity)
 }
 
 /// Directory identity and Unix ownership/permission metadata used to suppress repeated retries
@@ -707,12 +703,15 @@ impl<W: Watcher> WatchState<W> {
             .filter(|(path, id)| {
                 watch_depths.get(*path) == Some(&ROOT_DEPTH)
                     && self.active_watches.get(*path) != Some(*id)
+                    && !self.is_unchanged_failed(path, **id)
             })
             .map(|(path, _)| path.clone())
             .collect();
         let attempted_unwatched = desired_ids
             .iter()
-            .filter(|(path, id)| self.active_watches.get(*path) != Some(*id))
+            .filter(|(path, id)| {
+                self.active_watches.get(*path) != Some(*id) && !self.is_unchanged_failed(path, **id)
+            })
             .map(|(path, id)| (path.clone(), *id))
             .collect();
         self.watch_limit_saturation = Some(WatchLimitSaturation {
@@ -784,6 +783,13 @@ impl<W: Watcher> WatchState<W> {
                 return changed;
             }
 
+            let pre_add_sigs: HashMap<PathBuf, DirSignature> = to_add
+                .iter()
+                .filter_map(|(path, id)| {
+                    let sig = dir_signature(path)?;
+                    (sig.identity == *id).then_some((path.clone(), sig))
+                })
+                .collect();
             let update = apply_watch_updates(&mut self.watcher, &to_remove, &to_add);
             changed |= !update.removed.is_empty() || !update.added.is_empty();
             for path in update.removed {
@@ -793,11 +799,9 @@ impl<W: Watcher> WatchState<W> {
                 self.failed_watches.remove(&path);
                 self.active_watches.insert(path, id);
             }
-            for (path, id) in update.failed_adds {
-                if let Some(sig) = dir_signature(&path)
-                    && sig.identity == id
-                {
-                    self.failed_watches.insert(path, sig);
+            for (path, _id) in update.failed_adds {
+                if let Some(sig) = pre_add_sigs.get(&path) {
+                    self.failed_watches.insert(path, *sig);
                 }
             }
 
@@ -1711,25 +1715,18 @@ mod tests {
         assert_eq!(state.watcher.calls, 2);
     }
 
-    #[test]
-    fn failed_root_skips_followup_scan_and_prunes_when_removed() {
-        let scratch = Scratch::new();
-        let ok_root = scratch.mkdir("ok");
-        let denied_root = scratch.mkdir("denied");
+    fn test_watch_state<W: Watcher>(
+        scratch: &Scratch,
+        settings_toml: &str,
+        watcher: W,
+    ) -> (WatchState<W>, crate::settings::watch::Watcher) {
         let temp_home = scratch.mkdir("home");
         let settings_files = Arc::new(crate::settings::files::SettingsFiles::new(
             temp_home.join("steady.toml"),
             temp_home.join("secrets.toml"),
             crate::settings::registry(),
         ));
-        fs::write(
-            temp_home.join("steady.toml"),
-            format!(
-                "[[projects.roots]]\npath = {:?}\ndepth = 1\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
-                ok_root, denied_root
-            ),
-        )
-        .unwrap();
+        fs::write(temp_home.join("steady.toml"), settings_toml).unwrap();
         let settings_watcher =
             crate::settings::watch::Watcher::start(Arc::clone(&settings_files), |_| ()).unwrap();
         let profiles = ProfileSource {
@@ -1749,19 +1746,34 @@ mod tests {
         );
         let clock: Clock =
             Arc::new(|| stead_protocol::Timestamp::from_unix_millis(1_700_000_000_000).unwrap());
-
-        let watcher = ScriptedWatcher::new([notify::UpdatePathsError::new(
-            notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-            Some(PathOp::watch_non_recursive(&denied_root)),
-            vec![PathOp::watch_non_recursive(&ok_root)],
-        )]);
-        let mut state = WatchState::new(
+        let state = WatchState::new(
             watcher,
             database,
             clock,
             profiles,
             settings_watcher.reloader(),
             Arc::default(),
+        );
+        (state, settings_watcher)
+    }
+
+    #[test]
+    fn failed_root_skips_followup_scan_and_prunes_when_removed() {
+        let scratch = Scratch::new();
+        let ok_root = scratch.mkdir("ok");
+        let denied_root = scratch.mkdir("denied");
+        let settings_toml = format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 1\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            ok_root, denied_root
+        );
+        let (mut state, _settings_watcher) = test_watch_state(
+            &scratch,
+            &settings_toml,
+            ScriptedWatcher::new([notify::UpdatePathsError::new(
+                notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                Some(PathOp::watch_non_recursive(&denied_root)),
+                vec![PathOp::watch_non_recursive(&ok_root)],
+            )]),
         );
 
         // `ok_root` succeeds while `denied_root` fails in the same batch; the follow-up MAX_DEPTH
@@ -1802,77 +1814,115 @@ mod tests {
 
     #[test]
     fn non_limit_failed_shallow_dir_does_not_trigger_priority_rebuild_on_watch_limit() {
+        use std::os::unix::fs::PermissionsExt;
+
         let scratch = Scratch::new();
         let root = scratch.mkdir("aaa");
         let denied = scratch.mkdir("aaa/denied");
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).unwrap();
         let s00 = scratch.mkdir("aaa/s00");
         let s00_x = scratch.mkdir("aaa/s00/x");
         let s01 = scratch.mkdir("aaa/s01");
         let s01_y = scratch.mkdir("aaa/s01/y");
-        let temp_home = scratch.mkdir("home");
-        let settings_files = Arc::new(crate::settings::files::SettingsFiles::new(
-            temp_home.join("steady.toml"),
-            temp_home.join("secrets.toml"),
-            crate::settings::registry(),
-        ));
-        fs::write(
-            temp_home.join("steady.toml"),
-            format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root),
-        )
-        .unwrap();
-        let settings_watcher =
-            crate::settings::watch::Watcher::start(Arc::clone(&settings_files), |_| ()).unwrap();
-        let profiles = ProfileSource {
-            settings: settings_watcher.settings().clone(),
-            files: Arc::clone(&settings_files),
-            variables: Arc::new(|_| None),
-        };
-        let database = Arc::new(
-            Database::open(
-                &temp_home.join("db.sqlite"),
-                &temp_home.join("progress"),
-                crate::database::MIGRATIONS,
-                stead_protocol::Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
-                |_| (),
-            )
-            .unwrap(),
+        let settings_toml = format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root);
+        let (mut state, _settings_watcher) = test_watch_state(
+            &scratch,
+            &settings_toml,
+            ScriptedWatcher::new([
+                notify::UpdatePathsError::new(
+                    notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                    Some(PathOp::watch_non_recursive(&denied)),
+                    vec![
+                        PathOp::watch_non_recursive(&s00),
+                        PathOp::watch_non_recursive(&s01),
+                        PathOp::watch_non_recursive(&s00_x),
+                        PathOp::watch_non_recursive(&s01_y),
+                    ],
+                ),
+                notify::UpdatePathsError::new(
+                    notify::Error::new(ErrorKind::MaxFilesWatch),
+                    Some(PathOp::watch_non_recursive(&s01_y)),
+                    Vec::new(),
+                ),
+            ]),
         );
-        let clock: Clock =
-            Arc::new(|| stead_protocol::Timestamp::from_unix_millis(1_700_000_000_000).unwrap());
 
-        let watcher = ScriptedWatcher::new([notify::UpdatePathsError::new(
-            notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-            Some(PathOp::watch_non_recursive(&denied)),
-            vec![
-                PathOp::watch_non_recursive(&s00),
-                PathOp::watch_non_recursive(&s01),
-                PathOp::watch_non_recursive(&s00_x),
-                PathOp::watch_non_recursive(&s01_y),
-            ],
-        )]);
-        let mut state = WatchState::new(
-            watcher,
-            database,
-            clock,
-            profiles,
-            settings_watcher.reloader(),
-            Arc::default(),
-        );
         // `denied` fails with a non-limit error and then `s01/y` hits MaxFilesWatch in the same
-        // batch while `s00/x` (depth 2) is active: `denied` must not trigger a priority rebuild.
-        state
-            .watcher
-            .errors
-            .push_back(notify::UpdatePathsError::new(
-                notify::Error::new(ErrorKind::MaxFilesWatch),
-                Some(PathOp::watch_non_recursive(&s01_y)),
-                Vec::new(),
-            ));
+        // batch while `s00/x` (depth 2) is active: `denied` must not trigger a priority rebuild,
+        // and must stay out of `attempted_unwatched` so a later `chmod` can retry it.
         state.sync(false, &BTreeSet::new()).unwrap();
         assert_eq!(state.watcher.batches.len(), 2);
         assert!(state.failed_watches.contains_key(&denied));
         assert!(state.active_watches.contains_key(&s00_x));
-        assert!(state.watch_limit_saturation.is_some());
+        let sat = state.watch_limit_saturation.as_ref().unwrap();
+        assert!(!sat.attempted_unwatched.contains_key(&denied));
+
+        // Changing permissions on `denied` while saturated allows priority retry on the next sync.
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(state.active_watches.contains_key(&denied));
+        assert!(!state.failed_watches.contains_key(&denied));
+    }
+
+    #[test]
+    fn chmod_racing_with_failed_watch_update_is_not_cached_as_failed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ChmodOnFailWatcher {
+            target: Option<PathBuf>,
+        }
+
+        impl Watcher for ChmodOnFailWatcher {
+            fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+                unreachable!()
+            }
+            fn watch(&mut self, _: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+                unreachable!()
+            }
+            fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+                unreachable!()
+            }
+            fn update_paths(
+                &mut self,
+                ops: Vec<PathOp>,
+            ) -> std::result::Result<(), notify::UpdatePathsError> {
+                if let Some(target) = self.target.take() {
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+                    return Err(notify::UpdatePathsError::new(
+                        notify::Error::io(std::io::Error::from(
+                            std::io::ErrorKind::PermissionDenied,
+                        )),
+                        ops.into_iter().next(),
+                        Vec::new(),
+                    ));
+                }
+                Ok(())
+            }
+            fn kind() -> notify::WatcherKind {
+                notify::WatcherKind::NullWatcher
+            }
+        }
+
+        let scratch = Scratch::new();
+        let root = scratch.mkdir("locked");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let settings_toml = format!("[[projects.roots]]\npath = {:?}\ndepth = 1\n", root);
+        let (mut state, _settings_watcher) = test_watch_state(
+            &scratch,
+            &settings_toml,
+            ChmodOnFailWatcher {
+                target: Some(root.clone()),
+            },
+        );
+
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(!state.active_watches.contains_key(&root));
+        assert_eq!(state.failed_watches.get(&root).unwrap().mode & 0o777, 0o700);
+        assert!(state.has_unwatched_existing_root());
+
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(state.active_watches.contains_key(&root));
+        assert!(state.failed_watches.is_empty());
     }
 
     #[test]

@@ -1931,6 +1931,12 @@ fn non_limit_unwatchable_root_retries_on_settings_rescan_replacement_and_chmod()
     });
     let after_replace = update_count.load(Ordering::SeqCst);
     assert_eq!(after_replace, after_rescan + 1);
+    thread::sleep(Duration::from_millis(1300));
+    assert_eq!(
+        update_count.load(Ordering::SeqCst),
+        after_replace,
+        "replaced root that still fails must stay suppressed past MONITOR_INTERVAL"
+    );
 
     // 4. Changing permissions in place (`chmod`) and allowing the watch triggers retry on the
     //    next MONITOR_INTERVAL tick, installs the watch, and discovers a repo inside the root.
