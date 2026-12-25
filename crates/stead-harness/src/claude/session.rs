@@ -8,11 +8,26 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::{ClaudeAdapter, wire};
+use crate::adapter::AdapterOutput;
 use crate::command::CommandId;
-use crate::event::{EventKind, NativeSessionId, SwitchCause};
+use crate::event::{Anchor, AnchorKind, EventKind, NativeSessionId, NoticeLevel, SwitchCause};
 
 /// What a Fresh session sends.
 const CLEAR: &str = "/clear";
+
+/// A Rewind cut waiting to be settled in Claude's stored transcript.
+///
+/// Claude rewinds by launching again with `--resume <session> --resume-session-at <anchor>`,
+/// and writes nothing to its transcript until a prompt starts a Turn. Keeping the cut in
+/// serialized state ensures a restart before that Turn still launches at `anchor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingRewind {
+    anchor: Anchor,
+    /// Whether the current process holds pre-rewind history and must exit so the next process
+    /// launches at `anchor`. `false` once this process was itself launched at `anchor`.
+    #[serde(default)]
+    needs_restart: bool,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +38,61 @@ pub(super) struct Identity {
     fresh_prompts: BTreeSet<String>,
     /// Why the next `init` names another session, once the conversation was discarded.
     switching: Option<SwitchCause>,
+    /// The parent session this process forks from, cleared once `SessionSwitched` is emitted.
+    fork_origin: Option<NativeSessionId>,
+    /// A Rewind cut waiting for restart or for the resumed process to persist a new Turn.
+    pending_rewind: Option<PendingRewind>,
+    /// Set if a session switch cancelled a staged Rewind while commands were already held, so the
+    /// process still exits once idle and Steady hands those commands to the next process.
+    restart_for_held: bool,
+    /// Whether [`AdapterOutput::RequestExit`] has already been emitted for this process.
+    exit_requested: bool,
+}
+
+impl Identity {
+    pub(super) fn set_fork_origin(&mut self, parent: NativeSessionId) {
+        self.fork_origin = Some(parent);
+    }
+
+    pub(super) fn fork_origin(&self) -> Option<&NativeSessionId> {
+        self.fork_origin.as_ref()
+    }
+
+    pub(super) fn take_fork_origin(&mut self) -> Option<NativeSessionId> {
+        self.fork_origin.take()
+    }
+
+    pub(super) fn set_pending_rewind(&mut self, anchor: Anchor) {
+        self.pending_rewind = Some(PendingRewind {
+            anchor,
+            needs_restart: false,
+        });
+    }
+
+    pub(super) fn pending_rewind(&self) -> Option<&Anchor> {
+        self.pending_rewind.as_ref().map(|cut| &cut.anchor)
+    }
+
+    fn has_staged_rewind(&self) -> bool {
+        self.pending_rewind
+            .as_ref()
+            .is_some_and(|cut| cut.needs_restart)
+    }
+
+    pub(super) fn needs_rewind_restart(&self) -> bool {
+        self.has_staged_rewind() || self.restart_for_held || self.exit_requested
+    }
+
+    /// Clears a pending Rewind once a resumed process launched at the cut has persisted a Turn.
+    pub(super) fn settle_rewind(&mut self) {
+        if self
+            .pending_rewind
+            .as_ref()
+            .is_some_and(|cut| !cut.needs_restart)
+        {
+            self.pending_rewind = None;
+        }
+    }
 }
 
 impl ClaudeAdapter {
@@ -70,7 +140,77 @@ impl ClaudeAdapter {
         }
         if let Some(cause) = self.identity.switching.take() {
             let from = std::mem::replace(&mut self.session_id, to.clone());
+            let staged_rewind = self.identity.has_staged_rewind();
+            if staged_rewind {
+                self.identity.pending_rewind = None;
+                self.emit_notice(
+                    NoticeLevel::Warning,
+                    "Skipped the pending Rewind because Claude switched to a new session."
+                        .to_owned(),
+                );
+            } else {
+                self.identity.settle_rewind();
+            }
             self.emit(None, None, EventKind::SessionSwitched { from, to, cause });
+            if staged_rewind && !self.held_commands.is_empty() {
+                self.identity.restart_for_held = true;
+                self.maybe_request_rewind_exit();
+            }
         }
+    }
+
+    /// Stages a native Rewind to `anchor` and asks the process to exit once idle so the next
+    /// process launches with `--resume-session-at`.
+    pub(super) fn rewind_to(&mut self, anchor: Anchor) -> Result<(), String> {
+        if anchor.kind != AnchorKind::ClaudeUuid {
+            return Err(format!(
+                "Claude cannot rewind to a {:?} anchor.",
+                anchor.kind
+            ));
+        }
+        if anchor.value.is_empty() {
+            return Err("Claude rewind anchor must not be empty.".to_owned());
+        }
+        let idle = !self.turn_active && self.pending_prompts.is_empty();
+        if idle
+            && !self.identity.needs_rewind_restart()
+            && self
+                .identity
+                .pending_rewind
+                .as_ref()
+                .is_some_and(|cut| !cut.needs_restart && cut.anchor == anchor)
+        {
+            return Ok(());
+        }
+        self.identity.restart_for_held = false;
+        self.identity.pending_rewind = Some(PendingRewind {
+            anchor,
+            needs_restart: true,
+        });
+        self.maybe_request_rewind_exit();
+        Ok(())
+    }
+
+    /// Emits [`AdapterOutput::RequestExit`] once the process is idle and a Rewind restart (or
+    /// held-command flush after a cancelled Rewind) is still waiting to be requested.
+    pub(super) fn maybe_request_rewind_exit(&mut self) {
+        if self.identity.exit_requested || self.turn_active || !self.pending_prompts.is_empty() {
+            return;
+        }
+        let reason = if let Some(cut) = self
+            .identity
+            .pending_rewind
+            .as_ref()
+            .filter(|cut| cut.needs_restart)
+        {
+            format!("rewinding Claude session to {}", cut.anchor.value)
+        } else if self.identity.restart_for_held {
+            "restarting Claude to deliver commands held during a cancelled Rewind".to_owned()
+        } else {
+            return;
+        };
+        self.identity.exit_requested = true;
+        self.outputs
+            .push_back(AdapterOutput::request_exit(reason, false));
     }
 }

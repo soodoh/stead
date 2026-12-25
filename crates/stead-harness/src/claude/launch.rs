@@ -6,7 +6,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::modes;
-use crate::event::NativeSessionId;
+use crate::event::{Anchor, AnchorKind, NativeSessionId};
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
@@ -43,27 +43,12 @@ const QUESTION_PREVIEWS: (&str, &str) = ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", 
 /// Builds the launch spec for the session `own_id` that the adapter was created for.
 pub(super) fn headless(
     own_id: &NativeSessionId,
+    fork_origin: Option<&NativeSessionId>,
+    pending_rewind: Option<&Anchor>,
     request: &HeadlessLaunchRequest,
 ) -> Result<LaunchSpec, LaunchError> {
-    let (flag, requested_id) = match &request.session {
-        HeadlessSession::New { session_id } => ("--session-id", session_id.as_ref()),
-        HeadlessSession::Resume { session_id } => ("--resume", Some(session_id)),
-        HeadlessSession::Fork { .. } => {
-            return Err(LaunchError::Unsupported("native Fork".to_owned()));
-        }
-    };
-    if let Some(requested) = requested_id
-        && requested != own_id
-    {
-        return Err(LaunchError::InvalidRequest(format!(
-            "the adapter drives session {own_id}, not {requested}"
-        )));
-    }
-    if Uuid::try_parse(own_id.as_str()).is_err() {
-        return Err(LaunchError::InvalidRequest(format!(
-            "Claude session ids are UUIDs, but got {own_id:?}"
-        )));
-    }
+    check_session_uuid(own_id)?;
+    let session_args = session_args(own_id, fork_origin, pending_rewind, &request.session)?;
 
     let mut spec = base(&request.cwd, &request.profile)?;
     // Claude lets the last repeated flag win, so a profile can't change the wire or the level.
@@ -76,11 +61,127 @@ pub(super) fn headless(
             spec.args.extend([flag.to_owned(), value.clone()]);
         }
     }
-    spec.args.extend([flag.to_owned(), own_id.to_string()]);
+    spec.args.extend(session_args);
     // The question model holds Markdown, so a profile can't ask for another format.
     let (name, format) = QUESTION_PREVIEWS;
     spec.env.insert(name.to_owned(), format.to_owned());
     Ok(spec)
+}
+
+fn check_session_uuid(id: &NativeSessionId) -> Result<(), LaunchError> {
+    if Uuid::try_parse(id.as_str()).is_err() {
+        return Err(LaunchError::InvalidRequest(format!(
+            "Claude session ids are UUIDs, but got {id:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_target_id(
+    own_id: &NativeSessionId,
+    requested: Option<&NativeSessionId>,
+) -> Result<(), LaunchError> {
+    if let Some(requested) = requested
+        && requested != own_id
+    {
+        return Err(LaunchError::InvalidRequest(format!(
+            "the adapter drives session {own_id}, not {requested}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_claude_anchor(anchor: &Anchor, what: &str) -> Result<(), LaunchError> {
+    if anchor.kind != AnchorKind::ClaudeUuid {
+        return Err(LaunchError::Unsupported(format!(
+            "{what} at a {:?} anchor",
+            anchor.kind
+        )));
+    }
+    if anchor.value.is_empty() {
+        return Err(LaunchError::InvalidRequest(format!(
+            "{what} anchor must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+fn session_args(
+    own_id: &NativeSessionId,
+    fork_origin: Option<&NativeSessionId>,
+    pending_rewind: Option<&Anchor>,
+    session: &HeadlessSession,
+) -> Result<Vec<String>, LaunchError> {
+    match session {
+        HeadlessSession::New { session_id } => {
+            if let Some(parent) = fork_origin {
+                return Err(LaunchError::InvalidRequest(format!(
+                    "the adapter forks session {parent}, so it cannot launch a new session"
+                )));
+            }
+            if pending_rewind.is_some() {
+                return Err(LaunchError::InvalidRequest(
+                    "cannot apply a pending rewind cut to a new session".to_owned(),
+                ));
+            }
+            check_target_id(own_id, session_id.as_ref())?;
+            Ok(vec!["--session-id".to_owned(), own_id.to_string()])
+        }
+        HeadlessSession::Resume { session_id } => {
+            if let Some(parent) = fork_origin {
+                return Err(LaunchError::InvalidRequest(format!(
+                    "the adapter forks session {parent}, so it cannot resume without forking"
+                )));
+            }
+            check_target_id(own_id, Some(session_id))?;
+            let mut args = vec!["--resume".to_owned(), own_id.to_string()];
+            if let Some(anchor) = pending_rewind {
+                check_claude_anchor(anchor, "native Rewind")?;
+                args.extend(["--resume-session-at".to_owned(), anchor.value.clone()]);
+            }
+            Ok(args)
+        }
+        HeadlessSession::Fork {
+            parent_session_id,
+            at,
+            session_id,
+        } => {
+            if pending_rewind.is_some() {
+                return Err(LaunchError::InvalidRequest(
+                    "cannot apply a pending rewind cut to a forked session".to_owned(),
+                ));
+            }
+            check_target_id(own_id, session_id.as_ref())?;
+            let Some(expected) = fork_origin else {
+                return Err(LaunchError::InvalidRequest(format!(
+                    "construct the adapter with ClaudeAdapter::with_fork_origin({parent_session_id}) \
+                     to launch a native Fork"
+                )));
+            };
+            if expected != parent_session_id {
+                return Err(LaunchError::InvalidRequest(format!(
+                    "the adapter forks session {expected}, not {parent_session_id}"
+                )));
+            }
+            check_session_uuid(parent_session_id)?;
+            if parent_session_id == own_id {
+                return Err(LaunchError::InvalidRequest(format!(
+                    "a forked Claude session needs a new session id, not {own_id}"
+                )));
+            }
+            let mut args = vec![
+                "--resume".to_owned(),
+                parent_session_id.to_string(),
+                "--fork-session".to_owned(),
+            ];
+            if let Some(anchor) = at {
+                check_claude_anchor(anchor, "native Fork")?;
+                args.extend(["--resume-session-at".to_owned(), anchor.value.clone()]);
+            }
+            args.extend(["--session-id".to_owned(), own_id.to_string()]);
+            Ok(args)
+        }
+    }
 }
 
 /// Flags that keep a one-shot to answering its prompt: nothing set up for the project or the
