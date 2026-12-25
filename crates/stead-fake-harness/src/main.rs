@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::process::ExitCode;
 
-use stead_fake_harness::{CliOptions, run};
+use stead_fake_harness::{CliOptions, ConfigError, Scenario, run};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,6 +24,7 @@ fn main() -> ExitCode {
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let scenario = match cli.load_scenario(&env) {
         Ok(scenario) => scenario,
+        Err(ConfigError::MissingScenario) if cli.sign_in => Scenario::sign_in(),
         Err(err) => {
             eprintln!("stead-fake-harness: {err}");
             return ExitCode::from(2);
