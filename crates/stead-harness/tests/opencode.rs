@@ -1535,6 +1535,209 @@ fn a_1x_subagent_completed_step_after_prompt_survives_rewritten_updated_times() 
     check_home(&home.reader());
 }
 
+#[test]
+fn a_1x_subagent_step_or_summary_completing_after_a_queued_direct_action_keeps_the_turn_open() {
+    // A running child step completing at `time + 5` after `next` at `time + 3` still counts when
+    // a direct prompt or `/compact` was saved to the Subagent while the step ran (`time + 4`).
+    for queued_part in [
+        json!({"type": "text", "text": "direct"}),
+        json!({"type": "compaction", "auto": false}),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, child) = home.main_and_child();
+        let time = now() - 2 * 60 * 60 * 1000;
+        prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+        home.execute(&format!(
+            "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+             UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+            time + 3,
+            time + 3,
+        ));
+        say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+        let completed = json!({
+            "role": "assistant", "parentID": "msg_work", "finish": "stop",
+            "time": {"created": time + 2, "completed": time + 5},
+        });
+        say_in_1x(&home, &child, "child_done", time + 2, &completed);
+        send_part_in_1x(&home, &child, "queued", time + 4, &queued_part);
+        set_1x_updated(&home, time + 1000);
+        assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+        say_in_1x(&home, &main, "third", time + 6, &json!({"role": "user"}));
+        set_1x_updated(&home, time + 1000);
+        assert_eq!(
+            turns_from(&home.read(&main), "first"),
+            "first next: interrupted | third: open"
+        );
+        check_home(&home.reader());
+    }
+
+    // Same for an overflow compaction's `SummaryInRun` completing at `time + 6` after `next` at
+    // `time + 4`, when a `/compact` or direct prompt was saved while the summary ran (`time + 5`).
+    for queued_part in [
+        json!({"type": "compaction", "auto": false}),
+        json!({"type": "text", "text": "direct"}),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, child) = home.main_and_child();
+        let time = now() - 2 * 60 * 60 * 1000;
+        prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+        home.execute(&format!(
+            "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+             UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+            time + 4,
+            time + 4,
+        ));
+        say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+        send_part_in_1x(
+            &home,
+            &child,
+            "ovf",
+            time + 2,
+            &json!({"type": "compaction", "auto": true, "overflow": true}),
+        );
+        let summary = json!({
+            "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+            "time": {"created": time + 3, "completed": time + 6},
+        });
+        say_in_1x(&home, &child, "summary", time + 3, &summary);
+        send_part_in_1x(&home, &child, "queued", time + 5, &queued_part);
+        set_1x_updated(&home, time + 1000);
+        assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+        say_in_1x(&home, &main, "third", time + 7, &json!({"role": "user"}));
+        set_1x_updated(&home, time + 1000);
+        assert_eq!(
+            turns_from(&home.read(&main), "first"),
+            "first next: interrupted | third: open"
+        );
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_subagent_overflow_without_replay_does_not_accept_a_later_same_text_direct_prompt() {
+    // Brand-new Subagent overflow compaction writes a synthetic continuation (`Body::Quiet`)
+    // instead of replaying the prompt. If opencode dies before the next step, a later direct
+    // prompt with the same text as `state.input.prompt` must not count as a replay.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    home.execute(&format!(
+        "UPDATE message SET time_created = {}, time_updated = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {}, time_updated = {} WHERE id = 'prt_next'",
+        time + 6,
+        time + 6,
+        time + 6,
+        time + 6,
+    ));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let overflowed = json!({
+        "role": "assistant", "parentID": "msg_work",
+        "time": {"created": time + 2, "completed": time + 2},
+    });
+    say_in_1x(&home, &child, "overflowed", time + 2, &overflowed);
+    send_part_in_1x(
+        &home,
+        &child,
+        "ovf",
+        time + 3,
+        &json!({"type": "compaction", "auto": true, "overflow": true}),
+    );
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+        "time": {"created": time + 4, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "summary", time + 4, &summary);
+    add_synthetic_to_1x(
+        &home,
+        &child,
+        "continue",
+        time + 5,
+        "Continue if you have next steps.",
+    );
+    send_part_in_1x(
+        &home,
+        &child,
+        "direct",
+        time + 100,
+        &json!({"type": "text", "text": "work"}),
+    );
+    let reply =
+        json!({"role": "assistant", "parentID": "msg_direct", "time": {"created": time + 101}});
+    say_in_1x(&home, &child, "reply", time + 101, &reply);
+
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+
+    // An aborted/failed overflow compaction summary (`Body::Assistant`) clears the overflow state
+    // so a later non-overflow `SummaryInRun` does not arm prompt replay for a same-text direct
+    // prompt.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    home.execute(&format!(
+        "UPDATE message SET time_created = {}, time_updated = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {}, time_updated = {} WHERE id = 'prt_next'",
+        time + 7,
+        time + 7,
+        time + 7,
+        time + 7,
+    ));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let overflowed = json!({
+        "role": "assistant", "parentID": "msg_work",
+        "time": {"created": time + 2, "completed": time + 2},
+    });
+    say_in_1x(&home, &child, "overflowed", time + 2, &overflowed);
+    send_part_in_1x(
+        &home,
+        &child,
+        "ovf",
+        time + 3,
+        &json!({"type": "compaction", "auto": true, "overflow": true}),
+    );
+    let failed_summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true,
+        "error": {"name": "MessageAbortedError", "data": {"message": "Aborted"}},
+        "time": {"created": time + 4, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "failed_summary", time + 4, &failed_summary);
+    send_part_in_1x(
+        &home,
+        &child,
+        "auto_compact",
+        time + 5,
+        &json!({"type": "compaction", "auto": true}),
+    );
+    let auto_summary = json!({
+        "role": "assistant", "parentID": "msg_auto_compact", "summary": true, "finish": "stop",
+        "time": {"created": time + 6, "completed": time + 6},
+    });
+    say_in_1x(&home, &child, "auto_summary", time + 6, &auto_summary);
+    send_part_in_1x(
+        &home,
+        &child,
+        "direct",
+        time + 100,
+        &json!({"type": "text", "text": "work"}),
+    );
+    let reply =
+        json!({"role": "assistant", "parentID": "msg_direct", "time": {"created": time + 101}});
+    say_in_1x(&home, &child, "reply", time + 101, &reply);
+
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
 /// How the read of `session` says that Subagents ended, with the scope and anchor of each.
 fn finished(home: &Home, session: &NativeSessionId) -> Vec<(Event, SubagentOutcome)> {
     home.read(session)

@@ -293,7 +293,7 @@ struct LastActivity {
     /// Latest immutable timestamp (`time_created`, `step.completed_at`, or `SummaryInRun.ended_at`)
     /// of a message belonging to a running `task` call's Subagent tree, which fork, import and
     /// pruning never rewrite.
-    created: Option<i64>,
+    immutable: Option<i64>,
     /// Latest mutable `time_updated` of the abandoned step itself or of an unfinished Subagent
     /// step, when not rewritten after its bounding message.
     updated: Option<i64>,
@@ -304,8 +304,8 @@ impl LastActivity {
         *slot = Some(slot.map_or(at, |cur| cur.max(at)));
     }
 
-    fn record_created(&mut self, at: i64) {
-        Self::record_max(&mut self.created, at);
+    fn record_immutable(&mut self, at: i64) {
+        Self::record_max(&mut self.immutable, at);
     }
 
     fn record_updated(&mut self, at: i64) {
@@ -313,8 +313,8 @@ impl LastActivity {
     }
 
     fn merge(&mut self, other: Self) {
-        if let Some(at) = other.created {
-            self.record_created(at);
+        if let Some(at) = other.immutable {
+            self.record_immutable(at);
         }
         if let Some(at) = other.updated {
             self.record_updated(at);
@@ -323,11 +323,25 @@ impl LastActivity {
 
     /// Whether any recorded activity shows opencode was still working after `next`.
     fn after(self, next: &Message) -> bool {
-        self.created.is_some_and(|at| next.created < at)
+        self.immutable.is_some_and(|at| next.created < at)
             || self
                 .updated
                 .is_some_and(|at| next.created.max(next.updated) < at)
     }
+}
+
+/// What `SubagentWalk::call_activity` has seen so far in one `task` call's run.
+#[derive(Clone, Copy)]
+enum RunPhase {
+    /// Before the call's prompt or any step of its run.
+    BeforePrompt,
+    /// Inside the call's run.
+    Running,
+    /// After `Body::OverflowCompaction`, waiting for its `Body::SummaryInRun`.
+    AfterOverflow,
+    /// Immediately after an overflow compaction's `Body::SummaryInRun`, where 1.x may replay the
+    /// call's prompt once instead of writing a synthetic continuation (`Body::Quiet`).
+    ExpectReplay,
 }
 
 /// Traversal state for walking running, waited-for `task` calls in 1.x Subagent sessions.
@@ -386,10 +400,7 @@ impl<'a> SubagentWalk<'a> {
         let start = messages.partition_point(|message| message.created < call_start);
         let mut end = messages.len();
         let mut bound = upper_bound;
-        let mut seen_call_prompt = false;
-        let mut seen_step = false;
-        let mut saw_overflow = false;
-        let mut expect_replay = false;
+        let mut phase = RunPhase::BeforePrompt;
         for (offset, message) in messages[start..].iter().enumerate() {
             if upper_bound.is_some_and(|at| message.created >= at) {
                 end = start + offset;
@@ -397,7 +408,7 @@ impl<'a> SubagentWalk<'a> {
             }
             match &message.body {
                 Body::User(blocks)
-                    if ((!seen_call_prompt && !seen_step) || expect_replay)
+                    if matches!(phase, RunPhase::BeforePrompt | RunPhase::ExpectReplay)
                         && expected_prompt.is_some_and(|prompt| {
                             blocks.iter().find_map(|block| match block {
                                 ContentBlock::Text { text } => Some(text.as_str()),
@@ -405,10 +416,7 @@ impl<'a> SubagentWalk<'a> {
                             }) == Some(prompt)
                         }) =>
                 {
-                    if !seen_call_prompt && !seen_step {
-                        seen_call_prompt = true;
-                    }
-                    expect_replay = false;
+                    phase = RunPhase::Running;
                 }
                 Body::User(_)
                 | Body::Subtask
@@ -420,20 +428,24 @@ impl<'a> SubagentWalk<'a> {
                     break;
                 }
                 Body::Assistant(_) => {
-                    seen_step = true;
-                    expect_replay = false;
+                    phase = RunPhase::Running;
                 }
                 Body::OverflowCompaction => {
-                    saw_overflow = true;
+                    phase = RunPhase::AfterOverflow;
                 }
                 Body::SummaryInRun { .. } => {
-                    if saw_overflow {
-                        saw_overflow = false;
-                        expect_replay = true;
+                    phase = match phase {
+                        RunPhase::AfterOverflow => RunPhase::ExpectReplay,
+                        RunPhase::BeforePrompt => RunPhase::BeforePrompt,
+                        RunPhase::Running | RunPhase::ExpectReplay => RunPhase::Running,
+                    };
+                }
+                Body::Quiet => {
+                    if matches!(phase, RunPhase::AfterOverflow | RunPhase::ExpectReplay) {
+                        phase = RunPhase::Running;
                     }
                 }
                 Body::Report
-                | Body::Quiet
                 | Body::ModelSwitched { .. }
                 | Body::Idle(_)
                 | Body::Unknown { .. } => {}
@@ -453,25 +465,21 @@ impl<'a> SubagentWalk<'a> {
             if !counts {
                 continue;
             }
-            let next_step = next_step_after(&run[index + 1..]);
-            let step_bound = match (bound, next_step) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            activity.record_created(message.created);
+            activity.record_immutable(message.created);
             match &message.body {
                 Body::SummaryInRun { ended_at } => {
-                    if step_bound.is_none_or(|at| *ended_at <= at) {
-                        activity.record_created(*ended_at);
-                    }
+                    activity.record_immutable(*ended_at);
                 }
                 Body::Assistant(step) => match step.completed_at {
                     Some(ended_at) => {
-                        if step_bound.is_none_or(|at| ended_at <= at) {
-                            activity.record_created(ended_at);
-                        }
+                        activity.record_immutable(ended_at);
                     }
                     None => {
+                        let next_step = next_step_after(&run[index + 1..]);
+                        let step_bound = match (bound, next_step) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
                         if step_bound.is_none_or(|at| message.updated <= at) {
                             activity.record_updated(message.updated);
                         }
