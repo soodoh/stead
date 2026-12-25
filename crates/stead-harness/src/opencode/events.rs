@@ -95,13 +95,16 @@ pub(super) fn open_turn_at_compaction(
     let overflowed = after
         .iter()
         .any(|message| matches!(message.body, Body::OverflowCompaction));
+    // 2.x's import fills `time.completed` from `time_updated` even when 1.x recorded no end.
+    let step_end = step
+        .completed_at
+        .filter(|_| !matches!(step.v1_end, Some(V1End::Unrecorded)));
     // A summary step after a prompt or report that came once the step had ended can be of the run
     // that one started, so it doesn't show that the step's run was still going.
     let summarized = after
         .iter()
         .take_while(|message| {
-            !(awaits_answer(&message.body)
-                && step.completed_at.is_some_and(|end| message.created >= end))
+            !(awaits_answer(&message.body) && step_end.is_some_and(|end| message.created >= end))
         })
         .filter_map(|message| match message.body {
             Body::SummaryInRun { ended_at } => Some(ended_at),
@@ -109,9 +112,7 @@ pub(super) fn open_turn_at_compaction(
         })
         .max();
     // When the run was last seen going: at the end of its step, or of a later summary step.
-    let seen = step
-        .completed_at
-        .map(|end| summarized.unwrap_or(end).max(end));
+    let seen = step_end.map(|end| summarized.unwrap_or(end).max(end));
     let goes_on = step.goes_on_after_its_calls() || overflowed && step.ended_without_a_reason();
     if goes_on
         && let Some(seen) = seen
@@ -122,7 +123,7 @@ pub(super) fn open_turn_at_compaction(
     }
     let sent = waiting?;
     if is_answer(step) {
-        if step.completed_at.is_some_and(|end| sent >= end) {
+        if step_end.is_some_and(|end| sent >= end) {
             return Some(unanswered);
         }
         // A step that failed, or whose call the user turned down, ended its run.
@@ -130,7 +131,7 @@ pub(super) fn open_turn_at_compaction(
         // So did one that recorded no end, as opencode died in it. A summary step taken after any
         // of these on a prompt or report is of a run that this one started, even if it is dated
         // before the step ended.
-        let started_a_run = (ended_its_run || step.completed_at.is_none())
+        let started_a_run = (ended_its_run || step_end.is_none())
             && after
                 .iter()
                 .any(|message| message.id == parent && awaits_answer(&message.body));
