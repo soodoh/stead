@@ -665,4 +665,109 @@ mod tests {
             others.push(other);
         }
     }
+
+    #[test]
+    fn every_catalogue_acp_harness_activates_on_path_with_its_own_continuation_key() {
+        let harnesses = [
+            ("gemini", "gemini", &["--acp"][..], None),
+            ("opencode", "opencode", &["acp"][..], None),
+            ("copilot", "copilot", &["--acp"][..], None),
+            ("grok", "grok", &["agent", "stdio"][..], None),
+            ("freehand", "freehand", &["acp"][..], None),
+            ("amp", "amp-acp", &[][..], None),
+            ("codex", "codex-acp", &[][..], None),
+            ("cursor", "cursor-agent", &["acp"][..], None),
+            (
+                "muse",
+                "muse",
+                &["acp"][..],
+                Some(("MUSE_EXPERIMENTAL_ACP", "on")),
+            ),
+            ("kiro", "kiro-cli", &["acp"][..], None),
+            ("fx", "fx", &["acp"][..], None),
+            ("devin", "devin", &["acp"][..], None),
+            (
+                "droid",
+                "droid",
+                &["exec", "--output-format", "acp-daemon"][..],
+                None,
+            ),
+            ("kimi", "kimi", &["acp"][..], None),
+            ("omp", "omp", &["acp"][..], None),
+        ];
+        let scratch = Scratch::new();
+        assert!(slugs(&scratch.profiles("")).is_empty());
+
+        for (_, binary, _, _) in harnesses {
+            scratch.install(binary);
+        }
+        let profiles = scratch.profiles("");
+        let offered = slugs(&profiles);
+        let mut keys = Vec::new();
+        for (id, binary, args, env) in harnesses {
+            assert!(offered.contains(&id.to_owned()), "missing {id}");
+            let profile = profiles.offered(id).unwrap();
+            let launch = profiles.resolve(&profile).unwrap();
+            assert_eq!(
+                launch.binary,
+                Some(scratch.0.join("bin").join(binary)),
+                "{id}"
+            );
+            assert_eq!(launch.extra_args, args, "{id}");
+            if let Some((var, value)) = env {
+                assert_eq!(launch.env.get(var).map(String::as_str), Some(value), "{id}");
+            } else {
+                assert!(launch.env.is_empty(), "{id}: {:?}", launch.env);
+            }
+            let key = profiles.continuation_key(&profile);
+            assert!(!keys.contains(&key), "duplicate continuation key for {id}");
+            keys.push(key);
+        }
+        // Plain `acp` has no built-in binary and is never offered implicitly.
+        assert!(!offered.contains(&"acp".to_owned()));
+    }
+
+    #[test]
+    fn plain_acp_profile_supplies_its_own_binary_args_and_env() {
+        let scratch = Scratch::new();
+        let binary = scratch.install("my-acp-agent");
+        let profiles = scratch.profiles(&format!(
+            r#"
+            [profiles.custom]
+            harness = "acp"
+            binary_path = "{}"
+            args = ["--stdio", "--quiet"]
+            env = {{ CUSTOM_FLAG = "yes" }}
+            "#,
+            binary.display()
+        ));
+        let profile = profiles.offered("custom").unwrap();
+        let launch = profiles.resolve(&profile).unwrap();
+        assert_eq!(launch.binary, Some(binary));
+        assert_eq!(launch.extra_args, ["--stdio", "--quiet"]);
+        assert_eq!(launch.env["CUSTOM_FLAG"], "yes");
+        assert_eq!(launch.home_dir, None);
+    }
+
+    #[test]
+    fn fx_home_maps_into_fx_home_env_and_separates_continuation_keys() {
+        let scratch = Scratch::new();
+        scratch.install("fx");
+        let profiles = scratch.profiles(
+            r#"
+            [profiles.fx-work]
+            harness = "fx"
+            home = "~/.fx-work"
+            "#,
+        );
+        let default_key = profiles.continuation_key(&profiles.offered("fx").unwrap());
+        let work_profile = profiles.offered("fx-work").unwrap();
+        let work_key = profiles.continuation_key(&work_profile);
+        let launch = profiles.resolve(&work_profile).unwrap();
+        assert_eq!(launch.env["FX_HOME"], "/home/dev/.fx-work");
+        assert_eq!(launch.home_dir, None);
+        assert_eq!(default_key.home_dir, Path::new("/home/dev/.fx"));
+        assert_eq!(work_key.home_dir, Path::new("/home/dev/.fx-work"));
+        assert_ne!(default_key, work_key);
+    }
 }

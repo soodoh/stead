@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use stead_harness::catalogue::Harness;
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, StateFile};
 use stead_harness::{
     Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec, NativeSessionId,
@@ -18,7 +19,7 @@ use super::runner::{Error, Process};
 use super::{Context, ingest};
 use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, SessionStart};
 use crate::database::holders::{self, Holder, HolderKind, HolderState};
-use crate::database::{outbox, thread_log, threads};
+use crate::database::{outbox, thread_log, threads, untested_notices};
 use crate::profile::{ContinuationKey, Profiles};
 use crate::{handoff, random};
 
@@ -42,10 +43,13 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         continuation_key,
         runs_with,
         plan_mode,
+        profile_slug,
+        harness,
     } = match prepare(context, thread_id)? {
         Ok(prepared) => prepared,
         Err(problem) => return give_up(context, thread_id, None, &*problem),
     };
+    let tested_versions = adapter.tested_versions();
     let mut process = Process::new(holder_id.clone(), paths.socket.clone(), adapter, 0);
 
     // What the adapter opens with is in the outbox before the holder exists, so whichever
@@ -97,7 +101,16 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
     match spawn_detached(&request) {
         Ok(spawned) => {
             tracing::info!(%thread_id, %holder_id, pid = spawned.pid, "started a Harness");
-            database.write(move |tx| holders::started(tx, &holder_id, spawned.pid))?;
+            let thread_id = thread_id.clone();
+            database.write(move |tx| {
+                holders::started(tx, &holder_id, spawned.pid)?;
+                if let Some(notice) =
+                    untested_notices::take(tx, &profile_slug, harness, &tested_versions)?
+                {
+                    ingest::record_events(tx, &thread_id, &[notice], false, now)?;
+                }
+                Ok(())
+            })?;
             Ok(Some(process))
         }
         Err(error) => give_up(context, thread_id, Some(holder_id), &error),
@@ -126,6 +139,8 @@ struct Prepared {
     continuation_key: ContinuationKey,
     runs_with: RunsWith,
     plan_mode: bool,
+    profile_slug: String,
+    harness: &'static Harness,
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
@@ -199,6 +214,8 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
         continuation_key,
         runs_with: RunsWith::of(&thread, &profile),
         plan_mode: thread.plan_mode,
+        profile_slug: profile.slug,
+        harness: profile.harness,
     }))
 }
 
