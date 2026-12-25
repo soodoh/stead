@@ -110,7 +110,12 @@ pub(super) struct Form {
 /// It must be shown exactly or not at all: a rule that Stead left out would let the user send
 /// something that the agent can't take.
 pub(super) fn form(params: &Value) -> Result<Form, String> {
-    let request = acp::CreateElicitationRequest::deserialize(params)
+    let mut params = params.clone();
+    // It can be left out in v1.
+    if let Some(schema) = params["requestedSchema"].as_object_mut() {
+        schema.entry("type").or_insert_with(|| "object".into());
+    }
+    let request = acp::CreateElicitationRequest::deserialize(&params)
         .map_err(|err| format!("contents that make no sense ({err})"))?;
     let (session_id, call_id) = match request.scope() {
         acp::ElicitationScope::Session(scope) => (
@@ -189,6 +194,11 @@ fn check_keywords(schema: &Value, known: &[&str]) -> Result<(), String> {
     }
 }
 
+fn check_choices(choices: &Value) -> Result<(), String> {
+    let mut choices = choices.as_array().into_iter().flatten();
+    choices.try_for_each(|choice| check_keywords(choice, &["const"]))
+}
+
 /// The question that asks for a field, and what the answer has to be turned into.
 fn question(
     name: &str,
@@ -221,6 +231,7 @@ fn question(
                 }
             };
             check_keywords(raw, &["default", "enum", "oneOf"])?;
+            check_choices(&raw["oneOf"])?;
             let default = field.default.into_iter().collect();
             let (question, values) = offer(question, options, default)?;
             Ok((question, FieldKind::Choice { values }))
@@ -277,6 +288,7 @@ fn question(
                 &["default", "items", "minItems", "maxItems", "uniqueItems"],
             )?;
             check_keywords(&raw["items"], &["enum", "anyOf"])?;
+            check_choices(&raw["items"]["anyOf"])?;
             let options = match field.items {
                 acp::MultiSelectItems::String(items) => untitled(items.values),
                 acp::MultiSelectItems::Titled(items) => items.options,

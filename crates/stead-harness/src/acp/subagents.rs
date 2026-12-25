@@ -1,7 +1,7 @@
 //! The child sessions that an agent delegates work to, which are its Subagents.
 //!
-//! A child works like any session, and its session id is the scope of its events. It can be
-//! given work again after it finished, and then starts again.
+//! A child works like any session, and its session id is the scope of its events. It starts
+//! when it works, not when it is announced, and starts again when it is given more work.
 
 use std::collections::BTreeMap;
 
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::plans::Plans;
 use super::transcript::Transcript;
 use super::wire::{Background, Patch};
-use crate::event::{Event, EventKind, SubagentOutcome, SubagentScope, TurnOutcome};
+use crate::event::{Event, EventKind, SubagentOutcome, SubagentScope, ToolCallId, TurnOutcome};
 
 /// What one `subagent_update` says.
 pub(super) struct SubagentPatch {
@@ -22,13 +22,11 @@ pub(super) struct SubagentPatch {
     pub(super) activity: Option<Activity>,
 }
 
-pub(super) enum Activity {
-    Working,
-    Idle {
-        outcome: TurnOutcome,
-        /// What goes on without it, or `None` when the agent doesn't say.
-        background: Option<Background>,
-    },
+pub(super) struct Activity {
+    /// How its work ended, or `None` while it works.
+    pub(super) outcome: Option<TurnOutcome>,
+    /// What goes on beside its own work, or `None` when the agent doesn't say.
+    pub(super) background: Option<Background>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,6 +42,10 @@ struct Child {
     description: Option<String>,
     can_cancel: bool,
     is_running: bool,
+    /// Whether the agent says when it works, so that nothing else has to tell.
+    reports_activity: bool,
+    /// What goes on beside its own work, or `None` when the agent doesn't say.
+    background: Option<Background>,
     transcript: Transcript,
     plans: Plans,
 }
@@ -96,6 +98,21 @@ impl Subagents {
         text.map_or_else(|| "Subagent".to_owned(), Clone::clone)
     }
 
+    /// Whether a call of a child's, or a terminal, goes on beside the child's own work.
+    pub(super) fn is_in_background(
+        &self,
+        subagent: &SubagentScope,
+        call_id: Option<&ToolCallId>,
+        terminal_id: Option<&str>,
+    ) -> bool {
+        self.children.get(subagent).is_some_and(|child| {
+            let background = child.background.as_ref();
+            child
+                .transcript
+                .is_in_background(call_id, terminal_id, background)
+        })
+    }
+
     pub(super) fn transcript(&mut self, subagent: &SubagentScope) -> Option<&mut Transcript> {
         let child = self.children.get_mut(subagent);
         child.map(|child| &mut child.transcript)
@@ -106,8 +123,43 @@ impl Subagents {
         child.map(|child| &mut child.plans)
     }
 
-    /// Reports that a child works, unless it was working already.
-    pub(super) fn start(&mut self, subagent: &SubagentScope, events: &mut Vec<Event>) {
+    /// Reports that a child works because it did something, unless its agent says when it works.
+    /// What it started earlier can still go on after its work ended.
+    pub(super) fn infer_start(&mut self, subagent: &SubagentScope, events: &mut Vec<Event>) {
+        let child = self.children.get(subagent);
+        if child.is_some_and(|child| !child.reports_activity) {
+            self.start(subagent, events);
+        }
+    }
+
+    /// Takes what the agent says that a child does. It says so more than once, in the updates of
+    /// the child and of its parent. Returns whether the child was stopped by this one.
+    pub(super) fn take_activity(
+        &mut self,
+        subagent: &SubagentScope,
+        activity: Activity,
+        events: &mut Vec<Event>,
+    ) -> bool {
+        let Some(child) = self.children.get_mut(subagent) else {
+            return false;
+        };
+        child.reports_activity = true;
+        child.background = activity.background;
+        let was_running = child.is_running;
+        match activity.outcome {
+            None => {
+                self.start(subagent, events);
+                false
+            }
+            Some(outcome) => {
+                let is_stopped = outcome == TurnOutcome::Interrupted;
+                self.finish(subagent, outcome, events);
+                was_running && is_stopped
+            }
+        }
+    }
+
+    fn start(&mut self, subagent: &SubagentScope, events: &mut Vec<Event>) {
         let description = self.describe(subagent);
         let Some(child) = self.children.get_mut(subagent) else {
             return;
@@ -127,44 +179,34 @@ impl Subagents {
         }
     }
 
-    /// Reports that a child stopped working, and returns whether it had been. Its agent repeats
-    /// that in the updates of the parent.
-    pub(super) fn finish(
-        &mut self,
-        subagent: &SubagentScope,
-        outcome: TurnOutcome,
-        background: Option<&Background>,
-        events: &mut Vec<Event>,
-    ) -> bool {
+    fn finish(&mut self, subagent: &SubagentScope, outcome: TurnOutcome, events: &mut Vec<Event>) {
         let Some(child) = self.children.get_mut(subagent) else {
-            return false;
+            return;
         };
         let mut own = Vec::new();
         child.transcript.close_text(&mut own);
-        if let Some(background) = background {
+        if let Some(background) = &child.background {
             child.transcript.abandon_calls(background, &mut own);
         }
         events.extend(
             own.into_iter()
                 .map(|event| event.with_scope(subagent.clone())),
         );
-        if !std::mem::take(&mut child.is_running) {
-            return false;
-        }
-        events.push(Event {
-            scope: child.parent.clone(),
-            anchor: None,
-            kind: EventKind::SubagentFinished {
-                subagent: subagent.clone(),
-                outcome: match outcome {
-                    TurnOutcome::Completed => SubagentOutcome::Completed,
-                    TurnOutcome::Failed { error } => SubagentOutcome::Failed { error },
-                    TurnOutcome::Interrupted => SubagentOutcome::Stopped,
+        if std::mem::take(&mut child.is_running) {
+            events.push(Event {
+                scope: child.parent.clone(),
+                anchor: None,
+                kind: EventKind::SubagentFinished {
+                    subagent: subagent.clone(),
+                    outcome: match outcome {
+                        TurnOutcome::Completed => SubagentOutcome::Completed,
+                        TurnOutcome::Failed { error } => SubagentOutcome::Failed { error },
+                        TurnOutcome::Interrupted => SubagentOutcome::Stopped,
+                    },
+                    result: None,
                 },
-                result: None,
-            },
-        });
-        true
+            });
+        }
     }
 
     /// Ends every child with the process, and those that others started first.
@@ -173,8 +215,10 @@ impl Subagents {
         subagents.sort_by_key(|subagent| std::cmp::Reverse(self.depth(subagent)));
         for subagent in subagents {
             let error = "The Harness's output ended before the Subagent finished".to_owned();
-            let outcome = TurnOutcome::Failed { error };
-            self.finish(&subagent, outcome, Some(&Background::default()), events);
+            if let Some(child) = self.children.get_mut(&subagent) {
+                child.background = Some(Background::default());
+            }
+            self.finish(&subagent, TurnOutcome::Failed { error }, events);
         }
     }
 

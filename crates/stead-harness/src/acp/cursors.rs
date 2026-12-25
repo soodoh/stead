@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use super::wire::Patch;
 
-/// How many of the latest messages, tool calls and cursors are remembered. The state is saved
-/// again and again, so it can't keep them all.
+/// How many of the latest messages, tool calls and cursors of a running session are remembered.
+/// The state is saved again and again, so it can't keep them all.
 const REMEMBERED: usize = 512;
 
 /// What one `cursor_update` says.
@@ -63,6 +63,8 @@ pub(super) struct Cursors {
     /// The conversation, oldest first.
     timeline: VecDeque<Entity>,
     cursors: VecDeque<Cursor>,
+    /// Whether nothing is forgotten.
+    keeps_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,11 +75,20 @@ struct Cursor {
 }
 
 impl Cursors {
+    /// For a session that is only replayed to find one point in it, which can be far back.
+    pub(super) fn of_a_replay() -> Self {
+        Self {
+            keeps_all: true,
+            ..Self::default()
+        }
+    }
+
     /// Takes note of something the agent reported, which comes last if it is new.
     pub(super) fn saw(&mut self, entity: Entity) {
         // Most updates are about something recent.
         if !self.timeline.iter().rev().any(|seen| *seen == entity) {
-            remember(&mut self.timeline, entity);
+            self.timeline.push_back(entity);
+            self.forget_oldest();
         }
     }
 
@@ -89,7 +100,8 @@ impl Cursors {
                 place: None,
                 uses: Uses::default(),
             };
-            remember(&mut self.cursors, cursor);
+            self.cursors.push_back(cursor);
+            self.forget_oldest();
             self.cursors.len() - 1
         });
         let cursor = &mut self.cursors[index];
@@ -97,6 +109,14 @@ impl Cursors {
         cursor.place = cursor.place.take().or(patch.place);
         if let Some(uses) = patch.uses {
             cursor.uses = uses.unwrap_or_default();
+        }
+    }
+
+    fn forget_oldest(&mut self) {
+        if !self.keeps_all {
+            let excess = |len: usize| len.saturating_sub(REMEMBERED);
+            self.timeline.drain(..excess(self.timeline.len()));
+            self.cursors.drain(..excess(self.cursors.len()));
         }
     }
 
@@ -167,12 +187,4 @@ impl Cursors {
         let mut before = self.timeline.iter().take(kept);
         before.any(|entity| !matches!(entity, Entity::ToolCall(_)))
     }
-}
-
-/// Adds something to the latest ones, in place of the oldest if there are too many.
-fn remember<T>(latest: &mut VecDeque<T>, new: T) {
-    if latest.len() == REMEMBERED {
-        latest.pop_front();
-    }
-    latest.push_back(new);
 }

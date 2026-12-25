@@ -376,11 +376,16 @@ fn cursor(update: acp::CursorUpdate) -> Update {
 
 pub(super) fn subagent(update: acp::SubagentUpdate) -> Update {
     let activity = match update.state.take() {
-        Some(acp::StateUpdate::Running(_) | acp::StateUpdate::RequiresAction(_)) => {
-            Some(Activity::Working)
-        }
-        Some(acp::StateUpdate::Idle(idle)) => Some(Activity::Idle {
-            outcome: outcome(idle.stop_reason),
+        Some(acp::StateUpdate::Running(state)) => Some(Activity {
+            outcome: None,
+            background: state.background.map(background),
+        }),
+        Some(acp::StateUpdate::RequiresAction(state)) => Some(Activity {
+            outcome: None,
+            background: state.background.map(background),
+        }),
+        Some(acp::StateUpdate::Idle(idle)) => Some(Activity {
+            outcome: Some(outcome(idle.stop_reason)),
             background: idle.background.map(background),
         }),
         // Not known, which is no reason to say that it started or stopped.

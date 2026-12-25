@@ -54,6 +54,13 @@ struct OpenText {
     anchor: Option<Anchor>,
 }
 
+/// What to tell the user about a tool call.
+pub(super) struct CallSummary {
+    pub(super) kind: ToolKind,
+    pub(super) title: String,
+    pub(super) input: Value,
+}
+
 /// A tool call without a result yet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Call {
@@ -158,18 +165,31 @@ impl Transcript {
         while let Some(index) = self
             .calls
             .iter()
-            .position(|call| !self.is_in_background(&call.id, background))
+            .position(|call| !self.is_in_background(Some(&call.id), None, Some(background)))
         {
             self.finish_call(index, ToolCallStatus::Failed, events);
         }
     }
 
-    /// Whether a call goes on in the `background`, by itself or in a terminal it shows.
-    pub(super) fn is_in_background(&self, call_id: &ToolCallId, background: &Background) -> bool {
+    /// Whether a terminal goes on in the `background`, or a call does, by itself or in a terminal
+    /// it shows.
+    pub(super) fn is_in_background(
+        &self,
+        call_id: Option<&ToolCallId>,
+        terminal_id: Option<&str>,
+        background: Option<&Background>,
+    ) -> bool {
+        let Some(background) = background else {
+            return false;
+        };
         let mut terminals = self.terminals.iter();
-        background.has_call(call_id)
-            || terminals.any(|terminal| {
-                terminal.call_id.as_ref() == Some(call_id) && background.has_terminal(&terminal.id)
+        terminal_id.is_some_and(|id| background.has_terminal(id))
+            || call_id.is_some_and(|call_id| {
+                background.has_call(call_id)
+                    || terminals.any(|terminal| {
+                        terminal.call_id.as_ref() == Some(call_id)
+                            && background.has_terminal(&terminal.id)
+                    })
             })
     }
 
@@ -180,11 +200,14 @@ impl Transcript {
         }
     }
 
-    /// The kind, title and input of a call that isn't over.
-    pub(super) fn describe_call(&self, call_id: &ToolCallId) -> Option<(ToolKind, String, Value)> {
+    /// Describes a call that isn't over.
+    pub(super) fn describe_call(&self, call_id: &ToolCallId) -> Option<CallSummary> {
         let call = self.calls.iter().find(|call| call.id == *call_id)?;
-        let input = call.input.clone().unwrap_or_default();
-        Some((call.kind.kind, call.title().to_owned(), input))
+        Some(CallSummary {
+            kind: call.kind.kind,
+            title: call.title().to_owned(),
+            input: call.input.clone().unwrap_or_default(),
+        })
     }
 
     /// The title of the call that shows a terminal, even if that is over.
@@ -193,7 +216,7 @@ impl Transcript {
         let running = terminal.call_id.as_ref();
         let running = running.and_then(|call_id| self.describe_call(call_id));
         running
-            .map(|(_, title, _)| title)
+            .map(|call| call.title)
             .or_else(|| terminal.title.clone())
     }
 

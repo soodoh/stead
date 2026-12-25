@@ -74,11 +74,11 @@ use plans::Plans;
 use requests::{Pending, PendingKind};
 use rpc::{Connection, Incoming};
 use subagents::{Activity, SubagentPatch, Subagents};
-use transcript::Transcript;
+use transcript::{CallSummary, Transcript};
 use usage::{Meter, TokenUsage};
 use wire::{
-    Agent, Background, Change, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Subject, Update,
-    Work,
+    Agent, Background, Change, Opened, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Subject,
+    Update, Work,
 };
 
 /// Drives one process of a Harness that speaks ACP over stdio.
@@ -222,14 +222,20 @@ struct Ending {
 type Scope = Option<SubagentScope>;
 
 impl Ending {
-    /// The end of a Turn that leaves nothing behind.
-    fn complete(outcome: TurnOutcome, usage: Option<TokenUsage>) -> Self {
+    /// The end of a Turn whose agent doesn't say what goes on after it.
+    fn unspecified(outcome: TurnOutcome, usage: Option<TokenUsage>) -> Self {
         Self {
+            background: background_after(&outcome),
             outcome,
             usage,
-            background: Some(Background::default()),
         }
     }
+}
+
+/// What goes on after work that ended, where v1 never says. After work that was completed there
+/// is no telling, and output can still come. Work that was cut short leaves nothing behind.
+fn background_after(outcome: &TurnOutcome) -> Option<Background> {
+    (*outcome != TurnOutcome::Completed).then(Background::default)
 }
 
 impl AcpAdapter {
@@ -445,8 +451,11 @@ impl AcpAdapter {
                 if method == CLIENT_METHOD_NAMES.session_update {
                     self.handle_session_update(params);
                 } else if method == PROTOCOL_LEVEL_METHOD_NAMES.cancel_request {
-                    if let Ok(cancelled) = CancelRequestNotification::deserialize(params) {
-                        self.withdraw(|_, request| request.rpc_id == cancelled.request_id);
+                    match CancelRequestNotification::deserialize(params) {
+                        Ok(cancelled) => {
+                            self.withdraw(|_, request| request.rpc_id == cancelled.request_id);
+                        }
+                        Err(_) => self.unrecognized(Some(method), raw),
                     }
                 } else if ![
                     CLIENT_METHOD_NAMES.auth_status_update,
@@ -489,9 +498,10 @@ impl AcpAdapter {
                     transcript.tool_call(patch, events);
                     transcript.start_waiting(&call_id, events);
                 });
+                // One that is over isn't known any more.
                 let known = self.describe_call(&scope, &call_id);
                 let (title, input) =
-                    known.map_or(told, |(_, title, input)| (Some(title), Some(input)));
+                    known.map_or(told, |call| (Some(call.title), Some(call.input)));
                 call_title = title;
                 (Some(call_id), None, input.unwrap_or_default())
             }
@@ -601,11 +611,7 @@ impl AcpAdapter {
         }
     }
 
-    fn describe_call(
-        &mut self,
-        scope: &Scope,
-        call_id: &ToolCallId,
-    ) -> Option<(ToolKind, String, Value)> {
+    fn describe_call(&mut self, scope: &Scope, call_id: &ToolCallId) -> Option<CallSummary> {
         let transcript = match scope {
             None => &self.transcript,
             Some(subagent) => self.subagents.transcript(subagent)?,
@@ -629,28 +635,36 @@ impl AcpAdapter {
         }
     }
 
-    /// Whether a request is about work that goes on beside the agent's own, which stopping a
-    /// Turn leaves alone.
+    /// Whether a request is about work that goes on beside that of the session that asks, which
+    /// stopping the session leaves alone.
     fn is_for_background(&self, request: &Pending) -> bool {
-        let Some(background) = &self.background else {
-            return false;
-        };
         let (EventKind::ApprovalRequested { call_id, .. }
         | EventKind::QuestionAsked { call_id, .. }) = &request.asked.kind
         else {
             return false;
         };
-        let has_terminal = match &request.kind {
-            PendingKind::Permission { terminal_id } => {
-                let terminal_id = terminal_id.as_ref();
-                terminal_id.is_some_and(|id| background.has_terminal(id))
-            }
-            PendingKind::Form { .. } => false,
+        let call_id = call_id.as_ref();
+        let terminal_id = match &request.kind {
+            PendingKind::Permission { terminal_id } => terminal_id.as_deref(),
+            PendingKind::Form { .. } => None,
         };
-        has_terminal
-            || call_id
-                .as_ref()
-                .is_some_and(|call_id| self.transcript.is_in_background(call_id, background))
+        match &request.asked.scope {
+            None => {
+                let background = self.background.as_ref();
+                self.transcript
+                    .is_in_background(call_id, terminal_id, background)
+            }
+            Some(subagent) => self
+                .subagents
+                .is_in_background(subagent, call_id, terminal_id),
+        }
+    }
+
+    /// Cancels what a session that was stopped has asked the user.
+    fn withdraw_from(&mut self, scope: &Scope) {
+        self.withdraw(|adapter, request| {
+            request.asked.scope == *scope && !adapter.is_for_background(request)
+        });
     }
 
     /// Takes the open request that a command answers, if `is_expected` is true for it.
@@ -682,21 +696,10 @@ impl AcpAdapter {
         request_id: &RequestId,
         option_id: &OptionId,
     ) {
-        let is_open = self
-            .requests
-            .iter()
-            .any(|request| request.id == *request_id);
-        let is_answer = |request: &Pending| match &request.asked.kind {
-            EventKind::ApprovalRequested { options, .. } => {
-                options.iter().any(|option| option.id == *option_id)
-            }
-            _ => false,
-        };
-        if is_open
-            && !self
-                .requests
-                .iter()
-                .any(|it| it.id == *request_id && is_answer(it))
+        let mut requests = self.requests.iter();
+        let request = requests.find(|request| request.id == *request_id);
+        if let Some(EventKind::ApprovalRequested { options, .. }) = request.map(|it| &it.asked.kind)
+            && !options.iter().any(|option| option.id == *option_id)
         {
             let text = format!(
                 "{} doesn't offer the answer \"{option_id}\" and still waits for one.",
@@ -704,7 +707,9 @@ impl AcpAdapter {
             );
             return self.notice(NoticeLevel::Warning, text);
         }
-        if let Some(request) = self.take_request(request_id, is_answer) {
+        let is_permission =
+            |request: &Pending| matches!(request.kind, PendingKind::Permission { .. });
+        if let Some(request) = self.take_request(request_id, is_permission) {
             let answer = requests::permission_answer(Some(option_id));
             self.write_answer(command_id, request.rpc_id, answer);
         }
@@ -813,7 +818,8 @@ impl AcpAdapter {
         self.report_config();
     }
 
-    /// Reports what is set now, if that changed.
+    /// Reports what is set now, if that changed. If plan mode is over, this also sets the access
+    /// level that was chosen meanwhile.
     fn report_config(&mut self) {
         let overdue = self.config.overdue_access();
         for change in self.config.changes() {
@@ -866,11 +872,11 @@ impl AcpAdapter {
         let (id, kind, description) = match &all[index] {
             Work::Call { id } => {
                 let call = self.transcript.describe_call(id);
-                let kind = match call {
-                    Some((ToolKind::Command, ..)) => BackgroundWorkKind::Command,
+                let kind = match &call {
+                    Some(call) if call.kind == ToolKind::Command => BackgroundWorkKind::Command,
                     _ => BackgroundWorkKind::Other,
                 };
-                let title = call.map_or_else(|| "Tool call".to_owned(), |(_, title, _)| title);
+                let title = call.map_or_else(|| "Tool call".to_owned(), |call| call.title);
                 (id.to_string(), kind, title)
             }
             Work::Terminal { id } => {
@@ -913,6 +919,7 @@ impl AcpAdapter {
                 .protocol
                 .open(&self.cwd, &Setup::Replayed(&fork.parent));
             self.phase = Phase::FindingForkPoint;
+            self.cursors = Cursors::of_a_replay();
             return self.request(replay, Request::ReplayParent);
         }
         let setup = match (&self.session_id, self.agent.reopens) {
@@ -954,13 +961,21 @@ impl AcpAdapter {
                 return self.fail(format!("can't open the session: {error}"));
             }
         };
-        let new_id = opened.session_id.map(NativeSessionId::new);
+        let new_id = opened.session_id.as_deref().map(NativeSessionId::new);
         let Some(session_id) = self.session_id.clone().or(new_id) else {
             self.unrecognized(None, raw);
             return self.fail("didn't name the session it opened".to_owned());
         };
         self.session_id = Some(session_id.clone());
-        self.config.take_options(opened.options);
+        // What came before the answer is older than what is in it.
+        let early = std::mem::take(&mut self.early);
+        self.early = early
+            .into_iter()
+            .filter(|params| !self.is_outdated(params, &opened))
+            .collect();
+        if !opened.options.is_empty() {
+            self.config.take_options(opened.options);
+        }
         if let Some((mode, modes)) = opened.modes {
             self.config.take_modes(mode, modes);
         }
@@ -989,6 +1004,26 @@ impl AcpAdapter {
         }
         for command in std::mem::take(&mut self.waiting) {
             self.handle_command(command);
+        }
+    }
+
+    /// Whether the answer that opened the session says all that an earlier update does. This takes
+    /// the config options from one, for an answer without any.
+    fn is_outdated(&mut self, params: &Value, opened: &Opened) -> bool {
+        let Ok(update) = self.protocol.session_update(params) else {
+            return false;
+        };
+        if self.session_id.as_ref() != Some(&update.session_id) {
+            return false;
+        }
+        match update.update {
+            Update::Options(options) => {
+                self.config.take_options(options);
+                true
+            }
+            Update::Mode(_) => true,
+            Update::Commands(_) => !opened.commands.is_empty(),
+            _ => false,
         }
     }
 
@@ -1231,7 +1266,7 @@ impl AcpAdapter {
         if let Some(prompt) = unreported {
             self.report_prompt(prompt, None);
         }
-        self.finish_turn(Ending::complete(outcome, usage));
+        self.finish_turn(Ending::unspecified(outcome, usage));
     }
 
     /// How a prompt ended that the agent answered with an error.
@@ -1317,11 +1352,12 @@ impl AcpAdapter {
     /// already, but not how the session is set up now.
     fn handle_replayed(&mut self, session_id: &NativeSessionId, update: Update, params: Value) {
         match update {
-            Update::Options(_) | Update::Mode(_) | Update::Commands(_) | Update::Title(_) => {
+            Update::Options(_) | Update::Commands(_) | Update::Title(_) => {
                 self.early.push(params);
             }
-            // The agent may give it work again.
-            Update::Subagent(patch) => {
+            // The agent may give it work again, and then says again whether it can be stopped.
+            Update::Subagent(mut patch) => {
+                patch.can_cancel = None;
                 let parent = self.scope_of(session_id).flatten();
                 self.subagents.update(parent.as_ref(), patch);
             }
@@ -1343,7 +1379,7 @@ impl AcpAdapter {
         match scope {
             None => self.start_prompted_turn(),
             Some(subagent) => {
-                self.with_subagents(|subagents, events| subagents.start(subagent, events));
+                self.with_subagents(|subagents, events| subagents.infer_start(subagent, events));
             }
         }
     }
@@ -1425,13 +1461,16 @@ impl AcpAdapter {
                 None => self.handle_own_update(update),
                 Some(subagent) => {
                     let activity = match update {
-                        Update::Working { .. } => Activity::Working,
+                        Update::Working { background } => Activity {
+                            outcome: None,
+                            background,
+                        },
                         Update::Idle {
                             outcome,
                             background,
                             ..
-                        } => Activity::Idle {
-                            outcome,
+                        } => Activity {
+                            outcome: Some(outcome),
                             background,
                         },
                         // How a Subagent is set up and what it uses has no Harness event.
@@ -1460,33 +1499,16 @@ impl AcpAdapter {
         self.report_capabilities();
     }
 
-    /// Takes what a Subagent does now, which the agent can report more than once.
-    fn handle_activity(&mut self, subagent: &SubagentScope, activity: Activity) {
-        match activity {
-            Activity::Working => self.begin_work(&Some(subagent.clone())),
-            Activity::Idle {
-                outcome,
-                background,
-            } => {
-                let is_stopped = outcome == TurnOutcome::Interrupted;
-                // As after a v1 Turn, nothing goes on that v1 could tell of.
-                let background = match self.protocol {
-                    Protocol::V1 => Some(Background::default()),
-                    Protocol::V2 => background,
-                };
-                let was_running = self.with_subagents(|subagents, events| {
-                    subagents.finish(subagent, outcome, background.as_ref(), events)
-                });
-                if was_running && is_stopped {
-                    self.withdraw_from(subagent);
-                }
-            }
+    fn handle_activity(&mut self, subagent: &SubagentScope, mut activity: Activity) {
+        if self.protocol == Protocol::V1 {
+            activity.background = activity.outcome.as_ref().and_then(background_after);
         }
-    }
-
-    /// Cancels what a Subagent asked the user.
-    fn withdraw_from(&mut self, subagent: &SubagentScope) {
-        self.withdraw(|_, request| request.asked.scope.as_ref() == Some(subagent));
+        let is_stopped = self.with_subagents(|subagents, events| {
+            subagents.take_activity(subagent, activity, events)
+        });
+        if is_stopped {
+            self.withdraw_from(&Some(subagent.clone()));
+        }
     }
 
     /// Takes an update that only matters for the session itself.
@@ -1781,9 +1803,7 @@ impl Adapter for AcpAdapter {
             CommandBody::Interrupt => {
                 self.interrupted = self.turn_active || !self.in_flight.is_empty();
                 self.cancel(command_id, &session_id);
-                self.withdraw(|adapter, request| {
-                    request.asked.scope.is_none() && !adapter.is_for_background(request)
-                });
+                self.withdraw_from(&None);
             }
             CommandBody::AnswerApproval {
                 request_id,
@@ -1833,7 +1853,7 @@ impl Adapter for AcpAdapter {
                     self.notice(NoticeLevel::Info, text);
                 } else if self.subagents.can_cancel(&subagent) {
                     self.cancel(command_id, &NativeSessionId::new(subagent.as_str()));
-                    self.withdraw_from(&subagent);
+                    self.withdraw_from(&Some(subagent));
                 } else {
                     self.unsupported("a way to stop that Subagent");
                 }
@@ -1886,7 +1906,7 @@ impl Adapter for AcpAdapter {
         if self.turn_active {
             let ending = self.ending.take().unwrap_or_else(|| {
                 let error = "The Harness's output ended before the Turn finished".to_owned();
-                Ending::complete(TurnOutcome::Failed { error }, None)
+                Ending::unspecified(TurnOutcome::Failed { error }, None)
             });
             self.finish_turn(ending);
         }

@@ -2271,7 +2271,7 @@ fn v1_and_v2_permission_requests_start_pending_calls_and_survive_restarts() {
         }]
     ));
 
-    // v2: tool_call subject, string JSON-RPC id, flat selected outcome.
+    // v2 names what it asks about, and can use a string as the id.
     let mut v2 = working_v2();
     feed(
         &mut v2,
@@ -2883,6 +2883,18 @@ fn form_elicitation_dismiss_interrupt_cancel_and_unrecognized_forms() {
                 "requestedSchema": {
                     "type": "object",
                     "properties": {"code": {"type": "string", "pattern": "^[A-Z]+$"}},
+                },
+            }),
+        ),
+        (
+            55,
+            json!({
+                "sessionId": "sess-1", "mode": "form", "message": "Choice",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"color": {"type": "string", "oneOf": [
+                        {"const": "red", "title": "Red", "deprecated": true},
+                    ]}},
                 },
             }),
         ),
@@ -3509,13 +3521,15 @@ fn v1_legacy_modes_models_and_session_load_metadata_work() {
             result(&load, &json!({})),
         ],
     );
-    let mut evs = events(&mut resumed);
-    // The model is news about what the session supports.
-    let news = evs.pop().unwrap();
-    assert!(capabilities(&[news]).supports(Capability::SetModel));
+    let evs = events(&mut resumed);
+    assert!(capabilities(&evs).supports(Capability::SetModel));
     assert_eq!(
         evs[1..],
         [
+            Event::new(EventKind::ModelChanged {
+                model: "large-1".to_owned(),
+                effort: None,
+            }),
             Event::new(EventKind::CommandsChanged {
                 commands: vec![HarnessCommand {
                     name: "help".to_owned(),
@@ -3526,10 +3540,6 @@ fn v1_legacy_modes_models_and_session_load_metadata_work() {
             }),
             Event::new(EventKind::TitleChanged {
                 title: "Loaded title".to_owned(),
-            }),
-            Event::new(EventKind::ModelChanged {
-                model: "large-1".to_owned(),
-                effort: None,
             }),
         ]
     );
@@ -3593,6 +3603,35 @@ fn a_session_starts_at_its_access_level_if_the_agent_has_a_mode_for_it() {
     let evs = events(&mut unsupervised);
     assert_eq!(notices(&evs)[0].0, NoticeLevel::Warning);
     assert!(!capabilities(&evs).supports(Capability::SupervisedAccess));
+}
+
+#[test]
+fn the_answer_that_opens_a_session_outdates_the_updates_before_it() {
+    let earlier = AcpAdapter::new("/work", resumed("sess-1")).unwrap();
+    let mut adapter = earlier.with_access_level(AccessLevel::Supervised);
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v1_agent())]);
+    let load = written(&mut adapter);
+    let options = |mode| {
+        let mut option = mode_option(mode, &["default", "yolo"]);
+        option["id"] = json!("mode");
+        json!([option])
+    };
+    let replayed = [
+        json!({"sessionUpdate": "config_option_update", "configOptions": options("default")}),
+        json!({
+            "sessionUpdate": "subagent_update", "sessionId": "child-1",
+            "capabilities": {"cancel": {}},
+        }),
+    ];
+    feed(&mut adapter, &replayed.map(|it| update(&it)));
+    let opened = json!({"configOptions": options("yolo")});
+    feed(&mut adapter, &[result(&load, &opened)]);
+    // The session is at full access, so it has to be told.
+    let drained = drain(&mut adapter);
+    assert_eq!(drained.writes[0].1["params"]["value"], "default");
+    let live = capabilities(&drained.events);
+    assert!(!live.supports(Capability::StopSubagent), "{live:?}");
 }
 
 #[test]
@@ -3801,6 +3840,27 @@ fn a_fork_after_a_message_takes_the_cursor_at_its_end() {
             })
         );
     }
+}
+
+#[test]
+fn a_fork_can_be_far_back() {
+    let mut agent = v2_agent();
+    agent["capabilities"]["session"]["fork"] = json!({});
+    let (mut adapter, drained) = fork_after("agent-0", &agent);
+    for turn in 0..600 {
+        let id = format!("agent-{turn}");
+        let at_end = cursor(
+            &format!("cur-{turn}"),
+            "after",
+            "agent_message",
+            &id,
+            &json!({"fork": {}}),
+        );
+        let replayed = [whole_message("agent_message", &id), at_end];
+        feed(&mut adapter, &replayed.map(|it| update_in("parent-1", &it)));
+    }
+    feed(&mut adapter, &[result(&drained.writes[0].1, &json!({}))]);
+    assert_eq!(written(&mut adapter)["params"]["cursorId"], "cur-0");
 }
 
 #[test]
@@ -4201,6 +4261,56 @@ fn child_sessions_scope_events_gate_stop_subagent_and_survive_restarts() {
     assert_eq!(finished, ["grand-1", "child-1", "child-2"]);
 }
 
+#[test]
+fn an_idle_subagent_is_not_started_again_by_what_it_left_running() {
+    let mut adapter = working_v2();
+    let call = |status: &str| {
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "watch", "title": "Watch",
+            "status": status,
+        })
+    };
+    let child = json!({
+        "sessionUpdate": "subagent_update", "sessionId": "child-1", "title": "Reviewer",
+        "capabilities": {"cancel": {}}, "state": {"state": "running"},
+    });
+    let state = |state: &str| {
+        json!({
+            "sessionUpdate": "state_update", "state": state, "stopReason": "cancelled",
+            "background": [{"type": "tool_call", "toolCallId": "watch"}],
+        })
+    };
+    let of_call = json!({"type": "tool_call", "toolCall": {"toolCallId": "watch"}});
+    feed(
+        &mut adapter,
+        &[
+            update(&child),
+            update_in("child-1", &call("in_progress")),
+            update_in("child-1", &state("running")),
+            permission_in("child-1", 1, &of_call),
+            permission_in("child-1", 2, &Value::Null),
+        ],
+    );
+    drain(&mut adapter);
+    let stop = CommandBody::StopSubagent {
+        subagent: SubagentScope::new("child-1"),
+    };
+    adapter.handle_command(Command::new(CommandId::new("stop"), stop));
+    assert_eq!(cancelled(&drain(&mut adapter)), [2]);
+
+    feed(&mut adapter, &[update_in("child-1", &state("idle"))]);
+    let drained = drain(&mut adapter);
+    assert_eq!(cancelled(&drained), Vec::<&Value>::new());
+    assert_eq!(drained.events.len(), 1, "{:?}", drained.events);
+    let mut adapter = round_trip(&adapter);
+    feed(&mut adapter, &[update_in("child-1", &call("completed"))]);
+    let finished = call_finished("watch", ToolCallStatus::Completed, None);
+    assert_eq!(
+        events(&mut adapter),
+        [finished.with_scope(SubagentScope::new("child-1"))]
+    );
+}
+
 fn permission_in(session: &str, id: u64, subject: &Value) -> Value {
     json!({
         "jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
@@ -4447,8 +4557,26 @@ fn v2_running_without_prompt_starts_turn_and_repeated_idle_is_not_a_new_end() {
 #[test]
 fn v1_output_after_prompt_response_attaches_to_last_turn_and_never_starts_one() {
     let (mut v1, req) = working_v1();
-    feed(&mut v1, &[result(&req, &json!({"stopReason": "end_turn"}))]);
+    let open = json!({
+        "sessionUpdate": "tool_call", "toolCallId": "open-call", "title": "Watch",
+        "status": "in_progress",
+    });
+    let answer = result(&req, &json!({"stopReason": "end_turn"}));
+    feed(&mut v1, &[update(&open), answer]);
     events(&mut v1);
+
+    let mut done = open;
+    done["sessionUpdate"] = json!("tool_call_update");
+    done["status"] = json!("completed");
+    done["content"] = json!([text_content("built")]);
+    feed(&mut v1, &[update(&done)]);
+    assert_eq!(
+        events(&mut v1),
+        [
+            output("open-call", "built"),
+            call_finished("open-call", ToolCallStatus::Completed, None),
+        ]
+    );
 
     feed(
         &mut v1,

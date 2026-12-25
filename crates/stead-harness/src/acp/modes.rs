@@ -299,7 +299,7 @@ impl SessionConfig {
         }
     }
 
-    /// Sets the model or the effort.
+    /// The change that gives a setting a new value.
     pub(super) fn set(&self, setting: Setting, value: String) -> Action {
         let choice = match setting {
             Setting::Mode => &self.mode,

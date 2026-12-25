@@ -72,6 +72,7 @@ pub(super) fn open(cwd: &Path, setup: &Setup<'_>) -> Outgoing {
             METHODS.session_resume,
             acp::ResumeSessionRequest::new(id.to_string(), cwd),
         ),
+        // Loading always replays the session.
         Setup::Existing(id, Reopen::Load) | Setup::Replayed(id) => Outgoing::new(
             METHODS.session_load,
             acp::LoadSessionRequest::new(id.to_string(), cwd),
