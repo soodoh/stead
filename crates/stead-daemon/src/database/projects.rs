@@ -65,13 +65,6 @@ pub fn paths(connection: &Connection) -> rusqlite::Result<BTreeSet<String>> {
         .collect()
 }
 
-/// Whether there is at least one Project.
-pub fn has_any(connection: &Connection) -> rusqlite::Result<bool> {
-    connection
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM projects)")?
-        .query_row([], |row| row.get(0))
-}
-
 /// The Project with this id, if there is one.
 pub fn get(connection: &Connection, project_id: &ProjectId) -> rusqlite::Result<Option<Project>> {
     connection

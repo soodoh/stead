@@ -62,15 +62,6 @@ impl SettingsFiles {
             .contains(repo_path)
     }
 
-    /// Whether Steady has any known Projects.
-    pub fn has_projects(&self) -> bool {
-        !self
-            .projects
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    }
-
     /// Where `steady.toml` is.
     pub fn path(&self) -> &Path {
         &self.path

@@ -290,6 +290,7 @@ impl Requests for Say {
         _: Principal,
         body: RequestBody,
         _: &Profiles,
+        _: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         assert_eq!(body, RequestBody::TestIncrement);

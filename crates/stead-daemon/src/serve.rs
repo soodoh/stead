@@ -8,9 +8,9 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +27,7 @@ use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
 use crate::paths::{Paths, effective_uid};
 use crate::profile::{self, ProfileSource, Variables};
-use crate::projects;
+use crate::projects::{self, ProjectContext};
 use crate::session::{Requests, SteadyRequests};
 use crate::settings::files::SettingsFiles;
 use crate::settings::sections::Log;
@@ -241,8 +241,6 @@ struct Steady {
     inherited_listener: Option<OwnedFd>,
     /// Holds the single-instance lock.
     upgrader: Arc<Upgrader>,
-    /// Serialises `project_clone` across concurrent connections.
-    clone_lock: Arc<Mutex<()>>,
 }
 
 impl Steady {
@@ -266,7 +264,6 @@ impl Steady {
             log_level: None,
             inherited_listener: None,
             upgrader: Arc::new(Upgrader::new(lock)),
-            clone_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -360,11 +357,15 @@ impl Recovery for Steady {
 
     fn accept(&mut self) -> io::Result<()> {
         let database = self.database.as_ref().expect("the database is open");
-        let settings_reloader = self
-            .settings
-            .as_ref()
-            .expect("the settings are loaded")
-            .reloader();
+        let settings = self.settings.as_ref().expect("the settings are loaded");
+        let projects = ProjectContext {
+            database: Arc::clone(database),
+            settings: Arc::clone(&self.settings_files),
+            profiles: self.profiles(),
+            settings_reloader: settings.reloader(),
+            clone_lock: Arc::default(),
+            upgrader: Arc::clone(&self.upgrader),
+        };
         let mut handler = Handler {
             sessions: Sessions::new(connections::Context {
                 build: self.options.build.clone(),
@@ -372,8 +373,7 @@ impl Recovery for Steady {
                 requests: Arc::clone(&self.options.requests),
                 database: Arc::clone(database),
                 settings: Arc::clone(&self.settings_files),
-                settings_reloader,
-                clone_lock: Arc::clone(&self.clone_lock),
+                projects,
                 profiles: self.profiles(),
                 connections: self.connections.clone(),
                 upgrader: Arc::clone(&self.upgrader),

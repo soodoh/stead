@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use stead_protocol::Timestamp;
 use stead_protocol::codec::{Frame, ProtocolError, length_prefixed};
 use stead_protocol::handshake::{Build, Capabilities};
+use stead_protocol::request::Outcome;
 use stead_protocol::server::{
     DEFAULT_OUTBOUND_QUEUE_BYTES, DEFAULT_SNAPSHOT_CHUNK_BYTES, Listener, Output, ServerConfig,
     ServerSession,
@@ -26,10 +27,10 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::database::Database;
 use crate::profile::ProfileSource;
+use crate::projects::ProjectContext;
 use crate::random;
-use crate::session::{Requests, SteadyCore, StorageFailure};
+use crate::session::{BegunRequests, Requests, SteadyCore, StorageFailure};
 use crate::settings::files::SettingsFiles;
-use crate::settings::watch::SettingsReloader;
 use crate::upgrade::Upgrader;
 
 /// About how many bytes the session hands the writer at a time.
@@ -52,6 +53,8 @@ enum Input {
     Closed,
     /// The writer wrote what it was given last, or failed to.
     Written(io::Result<()>),
+    /// The outcome of the request with this id, which the session didn't wait for.
+    Answered(u64, rusqlite::Result<Outcome>),
 }
 
 /// The open connections, which hear of every change to a Thread's log and to the Environment
@@ -135,10 +138,8 @@ pub struct Context {
     pub database: Arc<Database>,
     /// `steady.toml` and the secret store.
     pub settings: Arc<SettingsFiles>,
-    /// Wakes the settings watcher when Steady's Projects change.
-    pub settings_reloader: SettingsReloader,
-    /// Serialises `project_clone` across concurrent connections.
-    pub clone_lock: Arc<Mutex<()>>,
+    /// What the requests on Projects reach Steady through.
+    pub projects: ProjectContext,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// The open connections, which hear of the database's commits.
@@ -181,8 +182,7 @@ impl Sessions {
         let database = Arc::clone(&context.database);
         let requests = Arc::clone(&context.requests);
         let settings = Arc::clone(&context.settings);
-        let settings_reloader = context.settings_reloader.clone();
-        let clone_lock = Arc::clone(&context.clone_lock);
+        let projects = context.projects.clone();
         let profiles = context.profiles.clone();
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
@@ -190,6 +190,7 @@ impl Sessions {
         let (inputs, inbox) = mpsc::channel();
         // Registered before the session reads any log or the index, so it hears of every later
         // change.
+        let answers = inputs.clone();
         let registered = context
             .connections
             .register(inputs.clone(), Arc::clone(&stream));
@@ -223,8 +224,11 @@ impl Sessions {
                     database,
                     requests,
                     settings,
-                    settings_reloader,
-                    clone_lock,
+                    projects,
+                    begun: BegunRequests::new(move |id, outcome| {
+                        // It fails only when the session has ended.
+                        let _ = answers.send(Input::Answered(id, outcome));
+                    }),
                     profiles,
                     failure: failure.clone(),
                     build,
@@ -333,7 +337,7 @@ fn run_session(
                 writing = true;
             } else if let Some(end) = end {
                 return end;
-            } else if reader == Reader::Done {
+            } else if reader == Reader::Done && !session.owes_answers() {
                 return Ok(());
             }
         }
@@ -381,6 +385,11 @@ fn run_session(
             Input::Written(written) => {
                 written?;
                 writing = false;
+            }
+            Input::Answered(id, outcome) => {
+                if let Some(outcome) = failure.check(outcome) {
+                    session.answer_later(id, outcome);
+                }
             }
         }
         if failure.happened() {

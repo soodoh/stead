@@ -66,6 +66,8 @@ pub struct CloneSpec {
 /// of the repository's main working tree, via `git rev-parse --git-common-dir`.
 pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
     let output = git_command(None)
+        // The message below is git's, which it translates.
+        .env("LC_ALL", "C")
         .arg("-C")
         .arg(dir)
         .args([
@@ -77,7 +79,13 @@ pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
         .output()
         .map_err(ResolveError::Io)?;
     if !output.status.success() {
-        return Err(ResolveError::NotAGitRepository);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("not a git repository") {
+            return Err(ResolveError::NotAGitRepository);
+        }
+        // Such as a repository of another user, which `git init` wouldn't help with.
+        let reason = stderr.lines().next().unwrap_or_default().to_owned();
+        return Err(ResolveError::Io(io::Error::other(reason)));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines = stdout.lines();

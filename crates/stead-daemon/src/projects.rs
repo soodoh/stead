@@ -1,7 +1,7 @@
 //! Projects: git repository lifecycle, cwd resolution via `git rev-parse --git-common-dir`,
 //! remote URL normalization, and missing/restored directory tracking.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -33,27 +33,28 @@ pub mod git;
 
 /// How often the background monitor checks whether any registered Project's directory vanished
 /// or returned.
-const MONITOR_INTERVAL: Duration = Duration::from_millis(250);
+const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many times `project_move` retries an internal `steady.toml` CAS rewrite after an external
 /// edit races with it.
 const MOVE_CAS_ATTEMPTS: usize = 3;
 
-/// What mutating Project requests need from Steady.
-pub struct ProjectContext<'a> {
+/// What the mutating Project requests reach Steady through.
+#[derive(Clone)]
+pub struct ProjectContext {
     /// The database.
-    pub database: &'a Database,
+    pub database: Arc<Database>,
     /// `steady.toml` and the secret store.
-    pub settings: &'a SettingsFiles,
+    pub settings: Arc<SettingsFiles>,
     /// Live settings and environment variables.
-    pub profiles: &'a ProfileSource,
+    pub profiles: ProfileSource,
     /// Wakes the settings watcher after Project changes.
-    pub settings_reloader: &'a SettingsReloader,
-    /// Serialises `project_clone` so a concurrent retry with the same `client_request_id`
-    /// waits for the in-flight clone rather than racing and poisoning dedupe.
-    pub clone_lock: &'a Mutex<()>,
-    /// Prevents an execve upgrade mid-clone or mid-settings-rewrite.
-    pub upgrader: &'a Upgrader,
+    pub settings_reloader: SettingsReloader,
+    /// Has one `project_clone` run at a time, so that a repeat of one waits for the clone under
+    /// way and gets its outcome.
+    pub clone_lock: Arc<Mutex<()>>,
+    /// Held off while a clone or a change to `steady.toml` is under way.
+    pub upgrader: Arc<Upgrader>,
 }
 
 /// Whether [`answer`] handles this non-mutating request.
@@ -90,9 +91,15 @@ pub fn answer(database: &Database, body: RequestBody, now: Timestamp) -> rusqlit
     }
 }
 
+/// Whether [`handle`] can take so long, because it uses the network, that a session must not wait
+/// for it.
+pub fn is_slow(body: &RequestBody) -> bool {
+    matches!(body, RequestBody::ProjectClone { .. })
+}
+
 /// Applies a mutating Project request and records its outcome for dedupe.
 pub fn handle(
-    ctx: &ProjectContext<'_>,
+    ctx: &ProjectContext,
     key: DedupeKey,
     body: RequestBody,
     now: Timestamp,
@@ -105,7 +112,7 @@ pub fn handle(
             title,
         } => clone_project(ctx, key, source, destination, title, now),
         RequestBody::ProjectRename { project_id, title } => {
-            rename(ctx.database, key, project_id, title, now)
+            rename(&ctx.database, key, project_id, title, now)
         }
         RequestBody::ProjectMove { project_id, path } => {
             move_project(ctx, key, project_id, path, now)
@@ -192,6 +199,25 @@ pub fn reconcile(database: &Database, now: Timestamp) -> rusqlite::Result<()> {
     })
 }
 
+/// Reads the remote URL of every Project that is present again, since its remotes can have changed
+/// since it was added.
+fn refresh_remotes(database: &Database, now: Timestamp) -> rusqlite::Result<()> {
+    for project in database.read(db_projects::all)? {
+        let path = Path::new(&project.path);
+        if !path.is_dir() {
+            continue;
+        }
+        let remote = git::remote_url(path);
+        if remote != project.remote_url {
+            database.write(move |tx| {
+                let remote = RemoteUpdate::Replace(remote.as_deref());
+                db_projects::update_presence(tx, &project.id, &project.path, false, remote, now)
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Watches registered Projects' directories for vanishing and reappearing until dropped.
 pub struct Monitor {
     stop: Option<Sender<()>>,
@@ -205,6 +231,9 @@ impl Monitor {
         let thread = thread::Builder::new()
             .name("steady-projects".to_owned())
             .spawn(move || {
+                if let Err(error) = refresh_remotes(&database, clock()) {
+                    tracing::warn!(%error, "cannot refresh the Projects' remote URLs");
+                }
                 loop {
                     match stopped.recv_timeout(MONITOR_INTERVAL) {
                         Err(RecvTimeoutError::Timeout) => {}
@@ -317,18 +346,22 @@ fn matching_unlinked_threads(
     repo_path: &str,
 ) -> rusqlite::Result<Vec<ThreadId>> {
     let candidates = database.read(db_threads::unlinked)?;
-    let mut matched = Vec::new();
-    for (thread_id, cwd) in candidates {
-        let dir = Path::new(&cwd);
-        if dir.is_dir() && git::resolve_repo(dir).as_deref().ok() == Some(repo_path) {
-            matched.push(thread_id);
-        }
-    }
-    Ok(matched)
+    // Many Threads share a directory, and git runs once for each.
+    let mut is_inside = BTreeMap::new();
+    Ok(candidates
+        .into_iter()
+        .filter(|(_, cwd)| {
+            *is_inside.entry(cwd.clone()).or_insert_with(|| {
+                let dir = Path::new(cwd);
+                dir.is_dir() && git::resolve_repo(dir).is_ok_and(|repo| repo == repo_path)
+            })
+        })
+        .map(|(thread_id, _)| thread_id)
+        .collect())
 }
 
 fn add(
-    ctx: &ProjectContext<'_>,
+    ctx: &ProjectContext,
     key: DedupeKey,
     path: String,
     title: Option<String>,
@@ -337,7 +370,7 @@ fn add(
     let prepared =
         check_optional_title(title.as_deref()).and_then(|()| prepare_existing_repo(&path));
     let to_link = match &prepared {
-        Ok(repo) => matching_unlinked_threads(ctx.database, &repo.path)?,
+        Ok(repo) => matching_unlinked_threads(&ctx.database, &repo.path)?,
         Err(_) => Vec::new(),
     };
     let outcome = ctx.database.write(move |tx| {
@@ -364,15 +397,15 @@ fn add(
 }
 
 fn clone_project(
-    ctx: &ProjectContext<'_>,
+    ctx: &ProjectContext,
     key: DedupeKey,
     source: String,
     destination: Option<String>,
     title: Option<String>,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let _cloning = ctx.upgrader.hold_off();
-    let _lock = ctx
+    let _holding_off = ctx.upgrader.hold_off();
+    let cloning = ctx
         .clone_lock
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -384,8 +417,8 @@ fn clone_project(
     }
 
     let cloned = prepare_and_clone(
-        ctx.database,
-        ctx.profiles,
+        &ctx.database,
+        &ctx.profiles,
         &source,
         destination.as_deref(),
         title.as_deref(),
@@ -403,7 +436,7 @@ fn clone_project(
             }
         })
     })?;
-    drop(_lock);
+    drop(cloning);
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectCloned { .. })) {
         refresh_live_settings(ctx);
     }
@@ -552,7 +585,7 @@ fn rename(
 }
 
 fn move_project(
-    ctx: &ProjectContext<'_>,
+    ctx: &ProjectContext,
     key: DedupeKey,
     project_id: ProjectId,
     path: String,
@@ -571,12 +604,12 @@ fn move_project(
         .database
         .read(|connection| db_projects::get(connection, &project_id))?;
     let Some(old_project) = existing else {
-        return record_outcome(ctx.database, key, now, unknown_project());
+        return record_outcome(&ctx.database, key, now, unknown_project());
     };
 
     let prepared = match prepare_existing_repo(&path) {
         Ok(prepared) => prepared,
-        Err(error) => return record_outcome(ctx.database, key, now, Outcome::Error(error)),
+        Err(error) => return record_outcome(&ctx.database, key, now, Outcome::Error(error)),
     };
 
     let conflict = ctx
@@ -585,7 +618,7 @@ fn move_project(
     if let Some(other) = conflict
         && other.id != project_id
     {
-        return record_outcome(ctx.database, key, now, project_exists(&prepared.path));
+        return record_outcome(&ctx.database, key, now, project_exists(&prepared.path));
     }
 
     let mut rewrote_settings = None;
@@ -612,7 +645,7 @@ fn move_project(
                     last_error = Some(error);
                 }
                 Err(error) => {
-                    return record_outcome(ctx.database, key, now, Outcome::Error(error));
+                    return record_outcome(&ctx.database, key, now, Outcome::Error(error));
                 }
             }
         }
@@ -658,7 +691,7 @@ fn move_project(
 }
 
 fn remove(
-    ctx: &ProjectContext<'_>,
+    ctx: &ProjectContext,
     key: DedupeKey,
     project_id: ProjectId,
     force: bool,
@@ -690,7 +723,7 @@ fn remove(
 }
 
 fn delete(
-    ctx: &ProjectContext<'_>,
+    ctx: &ProjectContext,
     key: DedupeKey,
     project_id: ProjectId,
     confirm: bool,
@@ -736,8 +769,8 @@ fn record_outcome(
 
 /// Applies `steady.toml` with the updated Project paths (already installed in `SettingsFiles` by
 /// the commit hook) immediately in `LiveSettings` and wakes the watcher to refresh warnings.
-fn refresh_live_settings(ctx: &ProjectContext<'_>) {
-    ctx.profiles.settings.catch_up(ctx.settings);
+fn refresh_live_settings(ctx: &ProjectContext) {
+    ctx.profiles.settings.catch_up(&ctx.settings);
     ctx.settings_reloader.reload();
 }
 

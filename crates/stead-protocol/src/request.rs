@@ -1,6 +1,7 @@
 //! The request envelope. Once the handshake is done, the client asks for things with a
 //! [`Request`], and the server answers each with a [`Response`] that carries the same `id`
-//! and either a result or a typed [`RequestError`].
+//! and either a result or a typed [`RequestError`]. A request that takes long, such as
+//! [`RequestBody::ProjectClone`], can be answered after later ones.
 //!
 //! [`RequestBody`] and [`ResponseBody`] are the extensible enums: each feature spec adds its
 //! own variants, and declares in [`RequestBody::mutates`] whether each new request changes

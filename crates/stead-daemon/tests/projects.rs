@@ -4,7 +4,7 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -731,6 +731,65 @@ fn project_clone_supports_url_and_owner_repo_into_clone_dir() {
     );
 }
 
+/// Has git in `user_home` reach any SSH remote on this machine instead, once `gate` exists.
+fn gate_ssh_clones(user_home: &Path, gate: &Path) {
+    fs::create_dir_all(user_home).unwrap();
+    let ssh = user_home.join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nshift\neval \"$@\"\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        user_home.join(".gitconfig"),
+        format!(
+            "[core]\n\tsshCommand = {}\n[ssh]\n\tvariant = simple\n",
+            ssh.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_slow_project_clone_leaves_its_connection_and_other_requests_running() {
+    let repos = TempRepos::new();
+    let origin = repos.init("slow");
+    let gate = repos.path("gate");
+
+    let home = Home::new();
+    gate_ssh_clones(&home.paths().config.parent().unwrap().join("user"), &gate);
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let body = RequestBody::ProjectClone {
+        source: format!("elsewhere:{}", origin.display()),
+        destination: Some(repos.path("cloned").to_str().unwrap().to_owned()),
+        title: None,
+    };
+    let id: UuidV7 = "017f22e2-79b0-7cc3-98c4-dc0c0c07398d".parse().unwrap();
+    let cloning = client.request_with_client_request_id(body.clone(), Some(id));
+
+    // The connection that asked for it still answers, and so do others.
+    assert_eq!(list_projects(&client), []);
+    let (other, _) = home.connect();
+    let added = add_project(&other, &origin, None);
+    assert_eq!(list_projects(&client), std::slice::from_ref(&added));
+
+    // A repeat after a lost connection waits for the same clone.
+    let repeated = other.request_with_client_request_id(body, Some(id));
+    fs::write(&gate, "").unwrap();
+    let cloned = outcome(&client, cloning);
+    let Outcome::Result(ResponseBody::ProjectCloned { project }) = &cloned else {
+        panic!("expected ProjectCloned, got {cloned:?}");
+    };
+    assert_eq!(project.path, repos.path("cloned").to_str().unwrap());
+    assert_eq!(outcome(&other, repeated), cloned);
+    assert_eq!(list_projects(&client), [added, project.clone()]);
+}
+
 #[test]
 fn project_rename_and_move_update_database_index_and_settings_overrides() {
     let repos = TempRepos::new();
@@ -1238,6 +1297,32 @@ fn vanished_repo_marks_project_missing_keeping_threads_and_restores_when_returne
     assert_eq!(moved.path, relocated.to_str().unwrap());
     assert!(!moved.missing);
     assert_eq!(list_threads(&client), [thread]);
+}
+
+#[test]
+fn a_remote_changed_while_steady_was_stopped_shows_after_it_starts() {
+    let repos = TempRepos::new();
+    let repo = repos.init("forked");
+    run_git(
+        &repo,
+        &["remote", "add", "origin", "git@github.com:fork/stead.git"],
+    );
+    let home = Home::new();
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let project = add_project(&client, &repo, None);
+    assert_eq!(project.remote_url.as_deref(), Some("github.com/fork/stead"));
+    drop(client);
+    drop(steady);
+
+    let upstream = "https://github.com/soodoh/stead";
+    run_git(&repo, &["remote", "add", "upstream", upstream]);
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    wait_for("the Project's new remote URL", || {
+        let projects = list_projects(&client);
+        (projects[0].remote_url.as_deref() == Some("github.com/soodoh/stead")).then_some(())
+    });
 }
 
 #[test]

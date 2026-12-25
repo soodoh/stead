@@ -220,6 +220,23 @@ pub trait RequestHandler {
         dedupe_key: Option<DedupeKey>,
         now: Timestamp,
     ) -> Outcome;
+
+    /// Takes on a mutating request that is too slow to answer while the session waits, such as
+    /// one that uses the network, and returns `None`. Steady core then passes the outcome to
+    /// [`ServerSession::answer_later`] with `id`, the request's id, under which it may answer it
+    /// after later requests. Everything else that [`handle_request`](Self::handle_request) says
+    /// of a mutating request holds for it too.
+    ///
+    /// Returns any other request, for [`handle_request`](Self::handle_request).
+    fn begin_request(
+        &mut self,
+        _id: u64,
+        body: RequestBody,
+        _dedupe_key: DedupeKey,
+        _now: Timestamp,
+    ) -> Option<RequestBody> {
+        Some(body)
+    }
 }
 
 /// Where a Thread's log stands, from its [`ThreadLogSource`].
@@ -474,6 +491,8 @@ pub struct ServerSession<S> {
     behind: VecDeque<SubscriptionId>,
     /// How many [`TerminalViewId`]s the session has given out.
     view_ids: u64,
+    /// How many requests Steady core [has begun](RequestHandler::begin_request) and not answered.
+    begun: usize,
 }
 
 impl<S> ServerSession<S>
@@ -505,6 +524,7 @@ where
             subscriptions: BTreeMap::new(),
             behind: VecDeque::new(),
             view_ids: 0,
+            begun: 0,
         };
         session.send(ControlFrame::ServerHello(server_hello));
         session
@@ -554,6 +574,21 @@ where
     /// which now fill the queue. Reading what waits in the queue makes it say yes again.
     pub fn accepts_frames(&self) -> bool {
         !self.queue.is_full_of_answers()
+    }
+
+    /// Answers the request with this `id`, which Steady core
+    /// [began](RequestHandler::begin_request) before.
+    pub fn answer_later(&mut self, id: u64, outcome: Outcome) {
+        self.begun -= 1;
+        if self.state != State::Closed {
+            self.respond(id, outcome);
+        }
+    }
+
+    /// Whether the client is still owed the answer to a request that Steady core
+    /// [began](RequestHandler::begin_request).
+    pub fn owes_answers(&self) -> bool {
+        self.begun > 0 && self.state != State::Closed
     }
 
     /// Tells the session that the log of `thread_id` has changed: entries were appended, or
@@ -696,35 +731,48 @@ where
                 ErrorCode::UnknownRequest,
                 "this build doesn't know the request type",
             ),
-            body => self.dedupe_or_hand_over(principal, client_request_id, body, now),
+            body => match self.dedupe_or_hand_over(id, principal, client_request_id, body, now) {
+                Some(outcome) => outcome,
+                None => {
+                    self.begun += 1;
+                    return;
+                }
+            },
         };
         self.respond(id, outcome);
     }
 
-    /// Hands a request to Steady core, unless it mutates and must be refused or deduped.
+    /// Hands a request to Steady core, unless it mutates and must be refused or deduped. Returns
+    /// `None` when Steady core answers it later.
     fn dedupe_or_hand_over(
         &mut self,
+        id: u64,
         principal: Principal,
         client_request_id: Option<UuidV7>,
         body: RequestBody,
         now: Timestamp,
-    ) -> Outcome {
+    ) -> Option<Outcome> {
         if !body.mutates() {
-            return self.steady.handle_request(principal, body, None, now);
+            return Some(self.steady.handle_request(principal, body, None, now));
         }
         let Some(client_request_id) = client_request_id else {
-            return request_error(
+            return Some(request_error(
                 ErrorCode::MissingClientRequestId,
                 "a mutating request must carry a client_request_id",
-            );
+            ));
         };
         let key = DedupeKey {
             principal,
             client_request_id,
         };
         match self.steady.recorded_response(&key) {
-            Some(recorded) if within(DEDUPE_WINDOW, recorded.recorded_at, now) => recorded.outcome,
-            _ => self.steady.handle_request(principal, body, Some(key), now),
+            Some(recorded) if within(DEDUPE_WINDOW, recorded.recorded_at, now) => {
+                Some(recorded.outcome)
+            }
+            _ => {
+                let body = self.steady.begin_request(id, body, key, now)?;
+                Some(self.steady.handle_request(principal, body, Some(key), now))
+            }
         }
     }
 

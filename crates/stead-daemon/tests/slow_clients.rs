@@ -105,6 +105,7 @@ impl Requests for SayAtLength {
         _: Principal,
         _: RequestBody,
         _: &Profiles,
+        _: Option<&str>,
         timestamp: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let last_seq = thread_log::last_seq(tx, &thread_id())?;

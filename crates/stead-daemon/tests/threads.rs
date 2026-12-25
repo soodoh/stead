@@ -307,6 +307,7 @@ impl Requests for CreatesChildren {
         _: Principal,
         _: RequestBody,
         _: &Profiles,
+        _: Option<&str>,
         _: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let parents = [
@@ -392,10 +393,11 @@ impl Requests for FailsOneSend {
         principal: Principal,
         body: RequestBody,
         profiles: &Profiles,
+        repo: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let is_send = matches!(body, RequestBody::ThreadSend { .. });
-        let outcome = SteadyRequests.apply(tx, principal, body, profiles, now)?;
+        let outcome = SteadyRequests.apply(tx, principal, body, profiles, repo, now)?;
         if is_send && !self.failed.swap(true, Ordering::SeqCst) {
             return Err(rusqlite::Error::InvalidQuery);
         }
