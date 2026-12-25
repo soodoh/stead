@@ -271,7 +271,7 @@ describe("classifyRequest", () => {
 		expect(
 			classifyRequest({
 				tools: [],
-				messages: [{ role: "user", content: "reply with ok" }],
+				messages: [{ role: "user", content: "give this a title" }],
 			}),
 		).toBe("main");
 	});
@@ -315,6 +315,10 @@ describe("parseReplies", () => {
 
 	test("rejects non-object replies", () => {
 		expect(() => parseReplies('["not-an-object"]')).toThrow();
+	});
+
+	test("rejects httpStatus without error", () => {
+		expect(() => parseReplies('[{"httpStatus":500}]')).toThrow();
 	});
 });
 
@@ -362,6 +366,18 @@ describe("createProbeHome", () => {
 	});
 });
 
+async function withTempDir<T>(
+	prefix: string,
+	fn: (dir: string) => Promise<T>,
+): Promise<T> {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	try {
+		return await fn(dir);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 function writeFakeClaude(dir: string, script: string): string {
 	const binPath = join(dir, "fake-claude.ts");
 	writeFileSync(binPath, `#!/usr/bin/env bun\n${script}`, "utf8");
@@ -370,16 +386,18 @@ function writeFakeClaude(dir: string, script: string): string {
 }
 
 describe("runProbe", () => {
-	test("answers background requests without consuming scripted replies, captures wire and transcripts, and cleans up", async () => {
-		const fixtureDir = mkdtempSync(join(tmpdir(), "probe-claude-test-"));
-		const outDir = join(fixtureDir, "out");
-		const previousApiKey = process.env.ANTHROPIC_API_KEY;
-		process.env.ANTHROPIC_API_KEY = "should-be-stripped";
+	test("clears ambient env, answers background requests without consuming scripted replies, captures wire and transcripts, and cleans up", async () => {
+		await withTempDir("probe-claude-test-", async (fixtureDir) => {
+			const outDir = join(fixtureDir, "out");
+			const previousApiKey = process.env.ANTHROPIC_API_KEY;
+			const previousLeak = process.env.CLAUDE_CODE_EXTRA_LEAK;
+			process.env.ANTHROPIC_API_KEY = "should-be-stripped";
+			process.env.CLAUDE_CODE_EXTRA_LEAK = "should-be-stripped";
 
-		try {
-			const fakeBin = writeFakeClaude(
-				fixtureDir,
-				`
+			try {
+				const fakeBin = writeFakeClaude(
+					fixtureDir,
+					`
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -427,6 +445,7 @@ console.log(JSON.stringify({
 	home: process.env.HOME,
 	configDir,
 	hasApiKey: process.env.ANTHROPIC_API_KEY !== undefined,
+	hasLeak: process.env.CLAUDE_CODE_EXTRA_LEAK !== undefined,
 	authToken: process.env.ANTHROPIC_AUTH_TOKEN,
 	naming,
 	systemOnly,
@@ -434,123 +453,149 @@ console.log(JSON.stringify({
 	main2,
 }));
 `,
-			);
+				);
 
+				const result = await runProbe({
+					claudeBin: fakeBin,
+					prompt: "first",
+					outDir,
+					replies: [
+						{ text: "scripted-one" },
+						{
+							error: { type: "api_error", message: "boom" },
+							httpStatus: 500,
+						},
+					],
+				});
+
+				expect(result.exitCode).toBe(0);
+				expect(existsSync(result.homeDir)).toBe(false);
+
+				const report = JSON.parse(result.wire.trim());
+				expect(report.argv).toEqual(["-p", "first"]);
+				expect(report.configDir).toBe(join(report.home, ".claude"));
+				expect(report.hasApiKey).toBe(false);
+				expect(report.hasLeak).toBe(false);
+				expect(report.authToken).toBe("probe-dummy-token");
+				expect(report.naming.status).toBe(200);
+				expect(report.naming.text).toContain("Probe session");
+				expect(report.systemOnly.status).toBe(200);
+				expect(report.main1.status).toBe(200);
+				expect(report.main1.text).toContain("scripted-one");
+				expect(report.main2.status).toBe(500);
+				expect(JSON.parse(report.main2.text)).toEqual({
+					type: "error",
+					error: { type: "api_error", message: "boom" },
+				});
+
+				expect(
+					result.requests.map((r) => [r.kind, r.replyIndex, r.responseStatus]),
+				).toEqual([
+					["session-naming", null, 200],
+					["system-only", null, 200],
+					["main", 0, 200],
+					["main", 1, 500],
+				]);
+				expect(result.transcripts).toEqual([
+					{
+						path: "projects/test-proj/sess-1.jsonl",
+						content: '{"type":"user","text":"first"}\n',
+					},
+					{
+						path: "projects/test-proj/sess-1/subagents/agent-a.jsonl",
+						content: '{"type":"assistant","text":"sub"}\n',
+					},
+				]);
+
+				expect(readFileSync(join(outDir, "wire.jsonl"), "utf8")).toBe(
+					result.wire,
+				);
+				expect(
+					readFileSync(join(outDir, "projects/test-proj/sess-1.jsonl"), "utf8"),
+				).toBe('{"type":"user","text":"first"}\n');
+				expect(
+					readFileSync(
+						join(outDir, "projects/test-proj/sess-1/subagents/agent-a.jsonl"),
+						"utf8",
+					),
+				).toBe('{"type":"assistant","text":"sub"}\n');
+			} finally {
+				if (previousApiKey === undefined) {
+					delete process.env.ANTHROPIC_API_KEY;
+				} else {
+					process.env.ANTHROPIC_API_KEY = previousApiKey;
+				}
+				if (previousLeak === undefined) {
+					delete process.env.CLAUDE_CODE_EXTRA_LEAK;
+				} else {
+					process.env.CLAUDE_CODE_EXTRA_LEAK = previousLeak;
+				}
+			}
+		});
+	});
+
+	test("does not duplicate -p when extraArgs already includes --print", async () => {
+		await withTempDir("probe-claude-print-", async (fixtureDir) => {
+			const fakeBin = writeFakeClaude(
+				fixtureDir,
+				`console.log(JSON.stringify(process.argv.slice(2)));`,
+			);
 			const result = await runProbe({
 				claudeBin: fakeBin,
-				prompt: "first",
-				outDir,
-				replies: [
-					{ text: "scripted-one" },
-					{
-						error: { type: "api_error", message: "boom" },
-						httpStatus: 500,
-					},
-				],
+				prompt: "hi",
+				extraArgs: ["--print", "--max-turns", "1"],
 			});
-
 			expect(result.exitCode).toBe(0);
-			expect(existsSync(result.homeDir)).toBe(false);
-
-			const report = JSON.parse(result.wire.trim());
-			expect(report.argv).toEqual(["-p", "first"]);
-			expect(report.configDir).toBe(join(report.home, ".claude"));
-			expect(report.hasApiKey).toBe(false);
-			expect(report.authToken).toBe("probe-dummy-token");
-			expect(report.naming.status).toBe(200);
-			expect(report.naming.text).toContain("Probe session");
-			expect(report.systemOnly.status).toBe(200);
-			expect(report.main1.status).toBe(200);
-			expect(report.main1.text).toContain("scripted-one");
-			expect(report.main2.status).toBe(500);
-			expect(JSON.parse(report.main2.text)).toEqual({
-				type: "error",
-				error: { type: "api_error", message: "boom" },
-			});
-
-			expect(
-				result.requests.map((r) => [r.kind, r.replyIndex, r.responseStatus]),
-			).toEqual([
-				["session-naming", null, 200],
-				["system-only", null, 200],
-				["main", 0, 200],
-				["main", 1, 500],
+			expect(JSON.parse(result.wire.trim())).toEqual([
+				"--print",
+				"--max-turns",
+				"1",
+				"hi",
 			]);
-			expect(result.transcripts).toEqual([
-				{
-					path: "projects/test-proj/sess-1.jsonl",
-					content: '{"type":"user","text":"first"}\n',
-				},
-				{
-					path: "projects/test-proj/sess-1/subagents/agent-a.jsonl",
-					content: '{"type":"assistant","text":"sub"}\n',
-				},
-			]);
-
-			expect(readFileSync(join(outDir, "wire.jsonl"), "utf8")).toBe(
-				result.wire,
-			);
-			expect(
-				readFileSync(join(outDir, "projects/test-proj/sess-1.jsonl"), "utf8"),
-			).toBe('{"type":"user","text":"first"}\n');
-			expect(
-				readFileSync(
-					join(outDir, "projects/test-proj/sess-1/subagents/agent-a.jsonl"),
-					"utf8",
-				),
-			).toBe('{"type":"assistant","text":"sub"}\n');
-		} finally {
-			if (previousApiKey === undefined) {
-				delete process.env.ANTHROPIC_API_KEY;
-			} else {
-				process.env.ANTHROPIC_API_KEY = previousApiKey;
-			}
-			rmSync(fixtureDir, { recursive: true, force: true });
-		}
+		});
 	});
 
 	test("supports stream-json mode and preserves home when keepHome is true", async () => {
-		const fixtureDir = mkdtempSync(join(tmpdir(), "probe-claude-stream-"));
-		let keptHomeDir: string | undefined;
-
-		try {
-			const fakeBin = writeFakeClaude(
-				fixtureDir,
-				`
+		await withTempDir("probe-claude-stream-", async (fixtureDir) => {
+			let keptHomeDir: string | undefined;
+			try {
+				const fakeBin = writeFakeClaude(
+					fixtureDir,
+					`
 const stdinText = await new Response(Bun.stdin.stream()).text();
 console.log(JSON.stringify({ argv: process.argv.slice(2), stdinText }));
 `,
-			);
+				);
 
-			const result = await runProbe({
-				claudeBin: fakeBin,
-				streamJson: true,
-				prompt: "hello stream",
-				keepHome: true,
-			});
-			keptHomeDir = result.homeDir;
+				const result = await runProbe({
+					claudeBin: fakeBin,
+					streamJson: true,
+					prompt: "hello stream",
+					keepHome: true,
+				});
+				keptHomeDir = result.homeDir;
 
-			expect(result.exitCode).toBe(0);
-			expect(existsSync(result.homeDir)).toBe(true);
-			const output = JSON.parse(result.wire.trim());
-			expect(output.argv).toEqual([
-				"-p",
-				"--input-format",
-				"stream-json",
-				"--output-format",
-				"stream-json",
-				"--verbose",
-			]);
-			expect(JSON.parse(output.stdinText.trim())).toEqual({
-				type: "user",
-				message: { role: "user", content: "hello stream" },
-			});
-		} finally {
-			if (keptHomeDir) {
-				rmSync(keptHomeDir, { recursive: true, force: true });
+				expect(result.exitCode).toBe(0);
+				expect(existsSync(result.homeDir)).toBe(true);
+				const output = JSON.parse(result.wire.trim());
+				expect(output.argv).toEqual([
+					"-p",
+					"--input-format",
+					"stream-json",
+					"--output-format",
+					"stream-json",
+					"--verbose",
+				]);
+				expect(JSON.parse(output.stdinText.trim())).toEqual({
+					type: "user",
+					message: { role: "user", content: "hello stream" },
+				});
+			} finally {
+				if (keptHomeDir) {
+					rmSync(keptHomeDir, { recursive: true, force: true });
+				}
 			}
-			rmSync(fixtureDir, { recursive: true, force: true });
-		}
+		});
 	});
 });
 
@@ -577,8 +622,7 @@ describe("CLI", () => {
 	});
 
 	test("runs end-to-end with --replies and --claude-bin and prints wire and transcripts", async () => {
-		const fixtureDir = mkdtempSync(join(tmpdir(), "probe-claude-cli-"));
-		try {
+		await withTempDir("probe-claude-cli-", async (fixtureDir) => {
 			const repliesPath = join(fixtureDir, "replies.json");
 			writeFileSync(repliesPath, JSON.stringify([{ text: "cli-reply" }]));
 			const fakeBin = writeFakeClaude(
@@ -630,8 +674,37 @@ console.log(JSON.stringify({ ok: sse.includes("cli-reply"), extra: process.argv.
 			expect(stdout).toContain("=== requests.jsonl ===");
 			expect(stdout).toContain("=== transcript: projects/p/s.jsonl ===");
 			expect(stdout).toContain('{"type":"result"}');
-		} finally {
-			rmSync(fixtureDir, { recursive: true, force: true });
-		}
+		});
+	});
+
+	test("cleans up temporary HOME on SIGTERM", async () => {
+		await withTempDir("probe-claude-sigterm-", async (fixtureDir) => {
+			const readyFile = join(fixtureDir, "home.txt");
+			const fakeBin = writeFakeClaude(
+				fixtureDir,
+				`
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(readyFile)}, process.env.HOME ?? "");
+await new Promise((resolve) => setTimeout(resolve, 30_000));
+`,
+			);
+
+			const proc = Bun.spawn(
+				[process.execPath, scriptPath, "--claude-bin", fakeBin],
+				{ stdout: "pipe", stderr: "pipe" },
+			);
+			const deadline = Date.now() + 5_000;
+			while (!existsSync(readyFile) && Date.now() < deadline) {
+				await Bun.sleep(10);
+			}
+			expect(existsSync(readyFile)).toBe(true);
+			const probeHome = readFileSync(readyFile, "utf8");
+			expect(existsSync(probeHome)).toBe(true);
+
+			proc.kill("SIGTERM");
+			const exitCode = await proc.exited;
+			expect(exitCode).toBe(143);
+			expect(existsSync(probeHome)).toBe(false);
+		});
 	});
 });

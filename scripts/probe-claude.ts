@@ -21,7 +21,6 @@ export interface ToolUseBlock {
 	id?: string;
 	name: string;
 	input?: unknown;
-	partialJson?: string;
 }
 
 export type ProbeContentBlock = TextBlock | ToolUseBlock;
@@ -63,10 +62,31 @@ export type RequestKind = "session-naming" | "system-only" | "main";
 
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 const SESSION_NAMING_PATTERN =
-	/\b(title|name (?:this|the) (?:session|conversation|chat)|session name)\b/i;
+	/\b(?:(?:concise|short|brief|\d+-\d+\s+word)\s+title|title for (?:this|the)(?: following)? (?:conversation|session|chat)|session (?:title|name)|name (?:this|the) (?:session|conversation|chat))\b/i;
 
 const sseEvent = (event: string, data: unknown): string =>
 	`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+const sseBlock = (
+	index: number,
+	contentBlock: Record<string, unknown>,
+	delta: Record<string, unknown>,
+): string[] => [
+	sseEvent("content_block_start", {
+		type: "content_block_start",
+		index,
+		content_block: contentBlock,
+	}),
+	sseEvent("content_block_delta", {
+		type: "content_block_delta",
+		index,
+		delta,
+	}),
+	sseEvent("content_block_stop", {
+		type: "content_block_stop",
+		index,
+	}),
+];
 
 /** Serializes a scripted reply into Anthropic Messages API SSE frames. */
 export function formatSseResponse(
@@ -110,45 +130,29 @@ export function formatSseResponse(
 	blocks.forEach((block, index) => {
 		if (block.type === "text") {
 			parts.push(
-				sseEvent("content_block_start", {
-					type: "content_block_start",
+				...sseBlock(
 					index,
-					content_block: { type: "text", text: "" },
-				}),
-				sseEvent("content_block_delta", {
-					type: "content_block_delta",
-					index,
-					delta: { type: "text_delta", text: block.text },
-				}),
-				sseEvent("content_block_stop", {
-					type: "content_block_stop",
-					index,
-				}),
+					{ type: "text", text: "" },
+					{ type: "text_delta", text: block.text },
+				),
 			);
 			return;
 		}
 		const toolId = block.id ?? `toolu_probe_${index + 1}`;
-		const partialJson = block.partialJson ?? JSON.stringify(block.input ?? {});
 		parts.push(
-			sseEvent("content_block_start", {
-				type: "content_block_start",
+			...sseBlock(
 				index,
-				content_block: {
+				{
 					type: "tool_use",
 					id: toolId,
 					name: block.name,
 					input: {},
 				},
-			}),
-			sseEvent("content_block_delta", {
-				type: "content_block_delta",
-				index,
-				delta: { type: "input_json_delta", partial_json: partialJson },
-			}),
-			sseEvent("content_block_stop", {
-				type: "content_block_stop",
-				index,
-			}),
+				{
+					type: "input_json_delta",
+					partial_json: JSON.stringify(block.input ?? {}),
+				},
+			),
 		);
 	});
 
@@ -210,33 +214,36 @@ export function classifyRequest(body: MessagesRequest): RequestKind {
 	return "main";
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+	value !== null && typeof value === "object" && !Array.isArray(value);
+
 function validateReply(value: unknown, index: number): ProbeReply {
-	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+	if (!isPlainObject(value)) {
 		throw new Error(`Reply #${index + 1} must be a JSON object`);
 	}
-	const record = value as Record<string, unknown>;
+	const record = value;
 	if (record.text !== undefined && typeof record.text !== "string") {
 		throw new Error(`Reply #${index + 1}: "text" must be a string`);
 	}
 	if (record.content !== undefined && !Array.isArray(record.content)) {
 		throw new Error(`Reply #${index + 1}: "content" must be an array`);
 	}
-	if (
-		record.httpStatus !== undefined &&
-		typeof record.httpStatus !== "number"
-	) {
-		throw new Error(`Reply #${index + 1}: "httpStatus" must be a number`);
+	if (record.httpStatus !== undefined) {
+		if (typeof record.httpStatus !== "number") {
+			throw new Error(`Reply #${index + 1}: "httpStatus" must be a number`);
+		}
+		if (record.error === undefined) {
+			throw new Error(`Reply #${index + 1}: "httpStatus" requires "error"`);
+		}
 	}
 	if (record.error !== undefined) {
-		if (
-			record.error === null ||
-			typeof record.error !== "object" ||
-			Array.isArray(record.error)
-		) {
+		if (!isPlainObject(record.error)) {
 			throw new Error(`Reply #${index + 1}: "error" must be an object`);
 		}
-		const err = record.error as Record<string, unknown>;
-		if (typeof err.type !== "string" || typeof err.message !== "string") {
+		if (
+			typeof record.error.type !== "string" ||
+			typeof record.error.message !== "string"
+		) {
 			throw new Error(
 				`Reply #${index + 1}: "error" must have string "type" and "message"`,
 			);
@@ -265,7 +272,6 @@ export function parseReplies(raw: string): ProbeReply[] {
 
 export interface ProbeHomeOptions {
 	cwd?: string;
-	baseDir?: string;
 }
 
 export interface ProbeHome {
@@ -280,9 +286,7 @@ export interface ProbeHome {
  * onboarding config documented in `docs/agents/harness-sources.md`.
  */
 export function createProbeHome(options: ProbeHomeOptions = {}): ProbeHome {
-	const homeDir = mkdtempSync(
-		join(options.baseDir ?? tmpdir(), "probe-claude-"),
-	);
+	const homeDir = mkdtempSync(join(tmpdir(), "probe-claude-"));
 	const configDir = join(homeDir, ".claude");
 	mkdirSync(configDir, { recursive: true });
 
@@ -470,6 +474,26 @@ function collectTranscripts(configDir: string): TranscriptFile[] {
 }
 
 const DEFAULT_AUTH_TOKEN = "probe-dummy-token";
+const PASSTHROUGH_ENV_KEYS = ["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"];
+
+const formatRequestsJsonl = (requests: RecordedRequest[]): string =>
+	requests.map((r) => `${JSON.stringify(r)}\n`).join("");
+
+function buildIsolatedEnv(
+	home: ProbeHome,
+	baseUrl: string,
+): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const key of PASSTHROUGH_ENV_KEYS) {
+		const value = process.env[key];
+		if (value !== undefined) env[key] = value;
+	}
+	env.HOME = home.homeDir;
+	env.CLAUDE_CONFIG_DIR = home.configDir;
+	env.ANTHROPIC_BASE_URL = baseUrl;
+	env.ANTHROPIC_AUTH_TOKEN = DEFAULT_AUTH_TOKEN;
+	return env;
+}
 
 export interface ProbeOptions {
 	claudeBin?: string;
@@ -513,31 +537,47 @@ function buildClaudeArgs(options: ProbeOptions): string[] {
 		if (!hasFlag(extraArgs, "--verbose")) defaults.push("--verbose");
 		return [...defaults, ...extraArgs];
 	}
-	const args: string[] = [];
 	if (options.prompt !== undefined) {
-		args.push("-p", options.prompt);
+		if (hasFlag(extraArgs, "-p", "--print")) {
+			return [...extraArgs, options.prompt];
+		}
+		return ["-p", options.prompt, ...extraArgs];
 	}
-	args.push(...extraArgs);
-	return args;
+	return [...extraArgs];
 }
 
 /**
  * Runs `claude` (or `--claude-bin`) against a local fake Anthropic SSE server
- * inside a throwaway `HOME`/`CLAUDE_CONFIG_DIR`, returning wire output,
- * captured HTTP requests, and discovered session/subagent transcript JSONLs.
+ * inside a throwaway `HOME`/`CLAUDE_CONFIG_DIR` with a cleared environment,
+ * returning wire output, captured HTTP requests, and discovered session and
+ * subagent JSONL files.
  */
 export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 	const home = createProbeHome({ cwd: options.cwd });
 	const server = startFakeAnthropicServer(options.replies ?? [{ text: "ok" }]);
+	let child: ReturnType<typeof Bun.spawn> | undefined;
+	let cleanedUp = false;
+
+	const cleanup = (): void => {
+		if (cleanedUp) return;
+		cleanedUp = true;
+		server.stop();
+		if (!options.keepHome) {
+			home.cleanup();
+		}
+	};
+
+	const onSignal = (signal: NodeJS.Signals): void => {
+		child?.kill(signal);
+		cleanup();
+		process.exit(signal === "SIGINT" ? 130 : 143);
+	};
+
+	process.once("SIGINT", onSignal);
+	process.once("SIGTERM", onSignal);
 
 	try {
-		const env: Record<string, string | undefined> = { ...process.env };
-		delete env.ANTHROPIC_API_KEY;
-		env.HOME = home.homeDir;
-		env.CLAUDE_CONFIG_DIR = home.configDir;
-		env.ANTHROPIC_BASE_URL = server.url;
-		env.ANTHROPIC_AUTH_TOKEN = DEFAULT_AUTH_TOKEN;
-
+		const env = buildIsolatedEnv(home, server.url);
 		const args = buildClaudeArgs(options);
 		const stdin =
 			options.streamJson && options.prompt !== undefined
@@ -558,6 +598,7 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
+		child = proc;
 
 		const [wire, stderr, exitCode] = await Promise.all([
 			new Response(proc.stdout).text(),
@@ -573,7 +614,7 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 			writeFileSync(join(outDir, "wire.jsonl"), wire, "utf8");
 			writeFileSync(
 				join(outDir, "requests.jsonl"),
-				server.requests.map((r) => `${JSON.stringify(r)}\n`).join(""),
+				formatRequestsJsonl(server.requests),
 				"utf8",
 			);
 			if (stderr !== "") {
@@ -596,10 +637,9 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 			transcripts,
 		};
 	} finally {
-		server.stop();
-		if (!options.keepHome) {
-			home.cleanup();
-		}
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
+		cleanup();
 	}
 }
 
@@ -719,7 +759,7 @@ async function main(): Promise<void> {
 		}
 		sections.push(`=== wire.jsonl ===\n${ensureTrailingNewline(result.wire)}`);
 		sections.push(
-			`=== requests.jsonl ===\n${result.requests.map((r) => `${JSON.stringify(r)}\n`).join("")}`,
+			`=== requests.jsonl ===\n${formatRequestsJsonl(result.requests)}`,
 		);
 		for (const transcript of result.transcripts) {
 			sections.push(
