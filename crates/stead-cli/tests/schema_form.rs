@@ -1,5 +1,8 @@
-//! Golden tests for `pages::schema_form`: JSON Schemas from `#120`'s `s` builder in, form fields
-//! out; form values in, payloads or per-field errors keyed by field path out.
+//! Golden tests for `pages::schema_form`: JSON Schema shapes matching `#120`'s `s` builder in,
+//! form fields out; form values in, payloads or per-field errors keyed by field path out.
+//!
+//! `#280` (the `s` builder in `stead-engine`) is not in this branch yet, so schemas here are
+//! literal JSON Schema documents matching the shapes `#120` and `#280` specify.
 
 use serde_json::{Value, json};
 use stead_cli::app::pages::schema_form::{Field, FieldKind, FormValues, ItemKind, SchemaForm};
@@ -9,6 +12,12 @@ fn values(entries: &[(&str, &str)]) -> FormValues {
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect()
+}
+
+fn with_override(base: &[(&str, &str)], key: &str, value: &str) -> FormValues {
+    let mut map = values(base);
+    map.insert(key.to_owned(), value.to_owned());
+    map
 }
 
 fn field(
@@ -62,8 +71,7 @@ fn primitive_fields_with_descriptions_optional_and_nullable() {
     let form = SchemaForm::from_schema(&schema);
     assert_eq!(
         form,
-        SchemaForm {
-            is_object: true,
+        SchemaForm::Object {
             fields: vec![
                 field(
                     "issue",
@@ -154,8 +162,7 @@ fn literal_unions_become_choice_lists() {
     let form = SchemaForm::from_schema(&schema);
     assert_eq!(
         form,
-        SchemaForm {
-            is_object: true,
+        SchemaForm::Object {
             fields: vec![
                 field(
                     "mode",
@@ -206,10 +213,11 @@ fn literal_unions_become_choice_lists() {
         }
     );
 
+    // Empty nullable choice yields null, and literal "null" on a nullable choice also yields null.
     let payload = form
         .build_payload(&values(&[
             ("mode", "safe"),
-            ("tier", "2"),
+            ("tier", "null"),
             ("flavor", ""),
             ("status", ""),
             ("flag", "true"),
@@ -219,7 +227,7 @@ fn literal_unions_become_choice_lists() {
         payload,
         json!({
             "mode": "safe",
-            "tier": 2,
+            "tier": Value::Null,
             "status": Value::Null,
             "flag": true
         })
@@ -261,8 +269,7 @@ fn arrays_of_primitives_parse_one_item_per_line() {
     let form = SchemaForm::from_schema(&schema);
     assert_eq!(
         form,
-        SchemaForm {
-            is_object: true,
+        SchemaForm::Object {
             fields: vec![
                 field(
                     "tags",
@@ -398,8 +405,7 @@ fn nested_objects_become_groups_with_dot_paths() {
     let form = SchemaForm::from_schema(&schema);
     assert_eq!(
         form,
-        SchemaForm {
-            is_object: true,
+        SchemaForm::Object {
             fields: vec![
                 field(
                     "server",
@@ -479,7 +485,6 @@ fn nested_objects_become_groups_with_dot_paths() {
     );
     assert_eq!(form.field("server.missing"), None);
 
-    // Optional nested group omitted when all descendants are empty; nullable nested group is null.
     let payload = form
         .build_payload(&values(&[("server.host", "localhost")]))
         .expect("valid nested payload");
@@ -492,7 +497,6 @@ fn nested_objects_become_groups_with_dot_paths() {
         })
     );
 
-    // Partially filled nullable group validates all of its required children.
     let errors = form
         .build_payload(&values(&[
             ("server.host", "localhost"),
@@ -502,7 +506,6 @@ fn nested_objects_become_groups_with_dot_paths() {
         .expect_err("invalid nested child");
     assert_eq!(errors, values(&[("proxy.port", "must be an integer")]));
 
-    // Empty child in an otherwise populated nested group reports the child's path.
     let errors = form
         .build_payload(&values(&[
             ("server.host", " "),
@@ -526,6 +529,19 @@ fn unsupported_schemas_fall_back_to_json_fields() {
                 "type": "object",
                 "additionalProperties": true
             },
+            "extensible": {
+                "type": "object",
+                "properties": { "a": { "type": "string" } },
+                "additionalProperties": true
+            },
+            "missingRequired": {
+                "type": "object",
+                "properties": { "a": { "type": "string" } },
+                "required": ["a", "b"]
+            },
+            "untypedObject": {
+                "type": "object"
+            },
             "action": {
                 "anyOf": [
                     {
@@ -542,6 +558,12 @@ fn unsupported_schemas_fall_back_to_json_fields() {
             },
             "mixed": {
                 "anyOf": [{ "type": "string" }, { "type": "number" }]
+            },
+            "collidingChoice": {
+                "anyOf": [{ "const": "1" }, { "const": 1 }]
+            },
+            "collidingNullChoice": {
+                "anyOf": [{ "const": "null" }, { "const": "ok" }, { "type": "null" }]
             },
             "items": {
                 "type": "array",
@@ -573,8 +595,13 @@ fn unsupported_schemas_fall_back_to_json_fields() {
         "required": [
             "env",
             "openRecord",
+            "extensible",
+            "missingRequired",
+            "untypedObject",
             "action",
             "mixed",
+            "collidingChoice",
+            "collidingNullChoice",
             "items",
             "nullableTags",
             "enumItems",
@@ -588,8 +615,7 @@ fn unsupported_schemas_fall_back_to_json_fields() {
     let form = SchemaForm::from_schema(&schema);
     assert_eq!(
         form,
-        SchemaForm {
-            is_object: true,
+        SchemaForm::Object {
             fields: vec![
                 field(
                     "env",
@@ -599,30 +625,41 @@ fn unsupported_schemas_fall_back_to_json_fields() {
                     FieldKind::Json
                 ),
                 field("openRecord", None, false, false, FieldKind::Json),
+                field("extensible", None, false, false, FieldKind::Json),
+                field("missingRequired", None, false, false, FieldKind::Json),
+                field("untypedObject", None, false, false, FieldKind::Json),
                 field("action", None, false, false, FieldKind::Json),
                 field("mixed", None, false, false, FieldKind::Json),
+                field("collidingChoice", None, false, false, FieldKind::Json),
+                field("collidingNullChoice", None, false, true, FieldKind::Json),
                 field("items", None, false, false, FieldKind::Json),
                 field("nullableTags", None, false, false, FieldKind::Json),
                 field("enumItems", None, false, false, FieldKind::Json),
                 field("anything", None, false, false, FieldKind::Json),
-                field("nothing", None, false, false, FieldKind::Json),
+                field("nothing", None, false, true, FieldKind::Json),
                 field("combined", None, false, false, FieldKind::Json),
                 field("nullableRecord", None, false, true, FieldKind::Json),
             ],
         }
     );
 
+    // Pure null and nullable fallback fields both emit null when left empty.
     let payload = form
         .build_payload(&values(&[
             ("env", r#"{"RUST_LOG":"info"}"#),
             ("openRecord", r#"{"a":1}"#),
+            ("extensible", r#"{"a":"x","extra":2}"#),
+            ("missingRequired", r#"{"a":"x","b":true}"#),
+            ("untypedObject", r#"{"any":1}"#),
             ("action", r#"{"kind":"retry"}"#),
             ("mixed", "42"),
+            ("collidingChoice", "1"),
+            ("collidingNullChoice", r#""null""#),
             ("items", r#"[{"id":"1"}]"#),
             ("nullableTags", r#"["x", null]"#),
             ("enumItems", r#"["a"]"#),
             ("anything", "true"),
-            ("nothing", "null"),
+            ("nothing", ""),
             ("combined", r#""ok""#),
             ("nullableRecord", ""),
         ]))
@@ -632,8 +669,13 @@ fn unsupported_schemas_fall_back_to_json_fields() {
         json!({
             "env": { "RUST_LOG": "info" },
             "openRecord": { "a": 1 },
+            "extensible": { "a": "x", "extra": 2 },
+            "missingRequired": { "a": "x", "b": true },
+            "untypedObject": { "any": 1 },
             "action": { "kind": "retry" },
             "mixed": 42,
+            "collidingChoice": 1,
+            "collidingNullChoice": "null",
             "items": [{ "id": "1" }],
             "nullableTags": ["x", null],
             "enumItems": ["a"],
@@ -648,13 +690,18 @@ fn unsupported_schemas_fall_back_to_json_fields() {
         .build_payload(&values(&[
             ("env", "{broken"),
             ("openRecord", "{}"),
+            ("extensible", "{}"),
+            ("missingRequired", "{}"),
+            ("untypedObject", "{}"),
             ("action", "{}"),
             ("mixed", "1"),
+            ("collidingChoice", "1"),
+            ("collidingNullChoice", ""),
             ("items", "[]"),
             ("nullableTags", "[]"),
             ("enumItems", "[]"),
             ("anything", "null"),
-            ("nothing", "null"),
+            ("nothing", ""),
             ("combined", r#""ok""#),
             ("nullableRecord", ""),
         ]))
@@ -673,15 +720,14 @@ fn non_object_root_schemas_become_a_single_root_field() {
     let form = SchemaForm::from_schema(&record_root);
     assert_eq!(
         form,
-        SchemaForm {
-            is_object: false,
-            fields: vec![field(
+        SchemaForm::Value {
+            field: Box::new(field(
                 "$",
                 Some("Metric map"),
                 false,
                 false,
                 FieldKind::Json
-            )],
+            )),
         }
     );
     assert_eq!(
@@ -704,22 +750,28 @@ fn non_object_root_schemas_become_a_single_root_field() {
     let form = SchemaForm::from_schema(&nullable_union_root);
     assert_eq!(
         form,
-        SchemaForm {
-            is_object: false,
-            fields: vec![field("$", None, false, true, FieldKind::Json)],
+        SchemaForm::Value {
+            field: Box::new(field("$", None, false, true, FieldKind::Json)),
         }
     );
     assert_eq!(form.build_payload(&values(&[])), Ok(Value::Null));
 
-    // A plain empty object schema stays an object form with no fields.
-    let empty_obj = SchemaForm::from_schema(&json!({ "type": "object" }));
+    // Bare untyped object falls back to a JSON field consistently at root and nested levels.
+    let untyped_root = SchemaForm::from_schema(&json!({ "type": "object" }));
     assert_eq!(
-        empty_obj,
-        SchemaForm {
-            is_object: true,
-            fields: vec![],
+        untyped_root,
+        SchemaForm::Value {
+            field: Box::new(field("$", None, false, false, FieldKind::Json)),
         }
     );
+
+    // Closed empty object schema stays an object form with no fields.
+    let empty_obj = SchemaForm::from_schema(&json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    }));
+    assert_eq!(empty_obj, SchemaForm::Object { fields: vec![] });
     assert_eq!(empty_obj.build_payload(&values(&[])), Ok(json!({})));
 }
 
@@ -759,7 +811,6 @@ fn invalid_values_report_all_field_errors_and_edge_cases() {
         Some("Inner help")
     );
 
-    // Every required field empty is reported at once.
     assert_eq!(
         form.build_payload(&values(&[])).expect_err("all required"),
         values(&[
@@ -773,48 +824,38 @@ fn invalid_values_report_all_field_errors_and_edge_cases() {
         ])
     );
 
-    // Invalid formats across all primitive kinds and choices.
-    for bad_number in ["NaN", "Infinity", "1_000", "\"42\"", "abc"] {
-        let errors = form
-            .build_payload(&values(&[
-                ("title", "ok"),
-                ("ratio", bad_number),
-                ("count", "1"),
-                ("confirm", "true"),
-                ("mode", "fast"),
-                ("raw", "{}"),
-                ("inner.code", "2"),
-            ]))
-            .expect_err(bad_number);
-        assert_eq!(errors, values(&[("ratio", "must be a number")]));
-    }
-    for bad_int in ["3.14", "1.0", "1e2", "abc"] {
-        let errors = form
-            .build_payload(&values(&[
-                ("title", "ok"),
-                ("ratio", "1.5"),
-                ("count", bad_int),
-                ("confirm", "true"),
-                ("mode", "fast"),
-                ("raw", "{}"),
-                ("inner.code", "2"),
-            ]))
-            .expect_err(bad_int);
-        assert_eq!(errors, values(&[("count", "must be an integer")]));
-    }
-    for bad_bool in ["yes", "1", "TRUE"] {
-        let errors = form
-            .build_payload(&values(&[
-                ("title", "ok"),
-                ("ratio", "1.5"),
-                ("count", "1"),
-                ("confirm", bad_bool),
-                ("mode", "fast"),
-                ("raw", "{}"),
-                ("inner.code", "2"),
-            ]))
-            .expect_err(bad_bool);
-        assert_eq!(errors, values(&[("confirm", "must be true or false")]));
+    let base = [
+        ("title", "ok"),
+        ("ratio", "1.5"),
+        ("count", "1"),
+        ("confirm", "true"),
+        ("mode", "fast"),
+        ("raw", "{}"),
+        ("inner.code", "2"),
+    ];
+    for (key, bad_values, expected) in [
+        (
+            "ratio",
+            &["NaN", "Infinity", "1_000", "\"42\"", "abc"][..],
+            "must be a number",
+        ),
+        (
+            "count",
+            &["3.14", "1.0", "1e2", "abc"][..],
+            "must be an integer",
+        ),
+        (
+            "confirm",
+            &["yes", "1", "TRUE"][..],
+            "must be true or false",
+        ),
+    ] {
+        for bad in bad_values {
+            let errors = form
+                .build_payload(&with_override(&base, key, bad))
+                .expect_err(bad);
+            assert_eq!(errors, values(&[(key, expected)]));
+        }
     }
 
     let errors = form
@@ -836,7 +877,6 @@ fn invalid_values_report_all_field_errors_and_edge_cases() {
         ])
     );
 
-    // Optional+nullable string preserves spaces when non-empty, and unknown form keys are ignored.
     let payload = form
         .build_payload(&values(&[
             ("title", "ok"),

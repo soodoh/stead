@@ -14,14 +14,32 @@ pub type FormValues = BTreeMap<String, String>;
 /// Per-field validation errors keyed by field path.
 pub type FormErrors = BTreeMap<String, String>;
 
+/// Keywords that cannot be represented by the structured form fields and force a
+/// [`FieldKind::Json`] fallback.
+const UNSUPPORTED_KEYWORDS: &[&str] = &[
+    "allOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "$ref",
+    "prefixItems",
+    "patternProperties",
+];
+
 /// A form generated from a JSON Schema.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SchemaForm {
-    /// Whether the root schema is a fixed-shape object whose properties map to `fields`.
-    /// When `false`, `fields` holds a single field at path `"$"` representing the whole payload.
-    pub is_object: bool,
-    /// Top-level fields in schema order.
-    pub fields: Vec<Field>,
+pub enum SchemaForm {
+    /// A fixed-shape object schema whose properties map to fields.
+    Object {
+        /// Top-level fields in schema order.
+        fields: Vec<Field>,
+    },
+    /// A non-object root schema represented as a single field at path `"$"`.
+    Value {
+        /// The root field.
+        field: Box<Field>,
+    },
 }
 
 /// One field in a [`SchemaForm`].
@@ -35,7 +53,7 @@ pub struct Field {
     pub description: Option<String>,
     /// Whether leaving the field empty omits it from its parent object.
     pub optional: bool,
-    /// Whether the schema accepts `null` for this field.
+    /// Whether the schema accepts `null` for this field (empty yields `null` when not optional).
     pub nullable: bool,
     /// Input kind for this field.
     pub kind: FieldKind,
@@ -58,6 +76,9 @@ pub enum FieldKind {
         options: Vec<Value>,
     },
     /// An array of primitives, entered one item per line.
+    ///
+    /// When empty, an optional array is omitted, a nullable array yields `null`, and a required
+    /// non-nullable array yields `[]`.
     Array {
         /// Element kind.
         item: ItemKind,
@@ -84,35 +105,70 @@ pub enum ItemKind {
     Boolean,
 }
 
+impl ItemKind {
+    fn from_type_name(name: &str) -> Option<Self> {
+        match name {
+            "string" => Some(Self::String),
+            "number" => Some(Self::Number),
+            "integer" => Some(Self::Integer),
+            "boolean" => Some(Self::Boolean),
+            _ => None,
+        }
+    }
+
+    fn into_field_kind(self) -> FieldKind {
+        match self {
+            Self::String => FieldKind::String,
+            Self::Number => FieldKind::Number,
+            Self::Integer => FieldKind::Integer,
+            Self::Boolean => FieldKind::Boolean,
+        }
+    }
+
+    fn parse(self, text: &str) -> Result<Value, String> {
+        match self {
+            Self::String => Ok(Value::String(text.to_owned())),
+            Self::Number => parse_number(text),
+            Self::Integer => parse_integer(text),
+            Self::Boolean => parse_boolean(text),
+        }
+    }
+}
+
 impl SchemaForm {
     /// Builds a form from a JSON Schema document.
     pub fn from_schema(schema: &Value) -> Self {
-        if is_root_object_form(schema) {
-            Self {
-                is_object: true,
+        if schema.as_object().is_some_and(is_fixed_object) {
+            Self::Object {
                 fields: object_fields(schema, ""),
             }
         } else {
-            Self {
-                is_object: false,
-                fields: vec![build_field("$", "$", schema, false)],
+            Self::Value {
+                field: Box::new(build_field("$", "$", schema, false)),
             }
+        }
+    }
+
+    /// Top-level fields in schema order.
+    pub fn fields(&self) -> &[Field] {
+        match self {
+            Self::Object { fields } => fields,
+            Self::Value { field } => std::slice::from_ref(field.as_ref()),
         }
     }
 
     /// Finds a top-level or nested field by its path.
     pub fn field(&self, path: &str) -> Option<&Field> {
-        find_field(&self.fields, path)
+        find_field(self.fields(), path)
     }
 
     /// Validates `values` per field and builds the JSON payload, or returns errors keyed by
     /// field path.
     pub fn build_payload(&self, values: &FormValues) -> Result<Value, FormErrors> {
         let mut errors = FormErrors::new();
-        let value = if self.is_object {
-            Some(parse_object_fields(&self.fields, values, &mut errors))
-        } else {
-            parse_field(&self.fields[0], values, &mut errors)
+        let value = match self {
+            Self::Object { fields } => Some(parse_object_fields(fields, values, &mut errors)),
+            Self::Value { field } => parse_field(field, values, &mut errors),
         };
         if errors.is_empty() {
             Ok(value.unwrap_or(Value::Null))
@@ -120,52 +176,6 @@ impl SchemaForm {
             Err(errors)
         }
     }
-}
-
-const UNSUPPORTED_KEYWORDS: &[&str] = &[
-    "allOf",
-    "not",
-    "if",
-    "then",
-    "else",
-    "$ref",
-    "prefixItems",
-    "patternProperties",
-];
-
-fn is_root_object_form(schema: &Value) -> bool {
-    let Some(obj) = schema.as_object() else {
-        return false;
-    };
-    if obj.get("type").and_then(Value::as_str) != Some("object") {
-        return false;
-    }
-    if UNSUPPORTED_KEYWORDS
-        .iter()
-        .any(|key| obj.contains_key(*key))
-        || obj.contains_key("anyOf")
-        || obj.contains_key("oneOf")
-        || obj.contains_key("enum")
-        || obj.contains_key("const")
-    {
-        return false;
-    }
-    let additional = obj.get("additionalProperties");
-    if additional.is_some_and(Value::is_object) {
-        return false;
-    }
-    let has_properties = obj.get("properties").is_some_and(Value::is_object);
-    has_properties || matches!(additional, None | Some(Value::Bool(false)))
-}
-
-fn parse_object_fields(fields: &[Field], values: &FormValues, errors: &mut FormErrors) -> Value {
-    let mut map = Map::new();
-    for field in fields {
-        if let Some(value) = parse_field(field, values, errors) {
-            map.insert(field.name.clone(), value);
-        }
-    }
-    Value::Object(map)
 }
 
 fn find_field<'a>(fields: &'a [Field], path: &str) -> Option<&'a Field> {
@@ -180,6 +190,46 @@ fn find_field<'a>(fields: &'a [Field], path: &str) -> Option<&'a Field> {
         }
     }
     None
+}
+
+fn has_unsupported_keywords(obj: &Map<String, Value>) -> bool {
+    UNSUPPORTED_KEYWORDS
+        .iter()
+        .any(|key| obj.contains_key(*key))
+}
+
+fn is_fixed_object(obj: &Map<String, Value>) -> bool {
+    obj.get("type").and_then(Value::as_str) == Some("object") && is_fixed_object_body(obj)
+}
+
+fn is_fixed_object_body(obj: &Map<String, Value>) -> bool {
+    if has_unsupported_keywords(obj)
+        || obj.contains_key("anyOf")
+        || obj.contains_key("oneOf")
+        || obj.contains_key("enum")
+        || obj.contains_key("const")
+    {
+        return false;
+    }
+    let additional = obj.get("additionalProperties");
+    if !matches!(additional, None | Some(Value::Bool(false))) {
+        return false;
+    }
+    let props = obj.get("properties").and_then(Value::as_object);
+    let has_shape = props.is_some() || additional == Some(&Value::Bool(false));
+    if !has_shape {
+        return false;
+    }
+    let missing_required = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|req| {
+            req.iter().any(|name| {
+                name.as_str()
+                    .is_none_or(|key| !props.is_some_and(|map| map.contains_key(key)))
+            })
+        });
+    !missing_required
 }
 
 fn object_fields(schema: &Value, parent: &str) -> Vec<Field> {
@@ -230,10 +280,7 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    if UNSUPPORTED_KEYWORDS
-        .iter()
-        .any(|key| obj.contains_key(*key))
-    {
+    if has_unsupported_keywords(obj) {
         return (FieldKind::Json, false, description);
     }
 
@@ -250,19 +297,24 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
         let non_null: Vec<&Value> = branches.iter().filter(|b| !is_null_schema(b)).collect();
         let has_null = non_null.len() < branches.len();
         if non_null.is_empty() {
-            return (FieldKind::Json, false, description);
+            return (FieldKind::Json, has_null, description);
         }
         if has_null && non_null.len() == 1 {
             let (kind, _, inner_desc) = classify_schema(non_null[0], path);
             return (kind, true, description.or(inner_desc));
         }
-        if let Some(options) = extract_literal_union(&non_null) {
+        if let Some(options) = extract_literal_union(&non_null)
+            && !has_choice_collision(&options, has_null)
+        {
             return (FieldKind::Choice { options }, has_null, description);
         }
         return (FieldKind::Json, has_null, description);
     }
 
     if let Some(constant) = obj.get("const") {
+        if constant.is_null() {
+            return (FieldKind::Json, true, description);
+        }
         if is_primitive_literal(constant) {
             return (
                 FieldKind::Choice {
@@ -287,8 +339,8 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
                 return (FieldKind::Json, false, description);
             }
         }
-        if options.is_empty() {
-            return (FieldKind::Json, false, description);
+        if options.is_empty() || has_choice_collision(&options, has_null) {
+            return (FieldKind::Json, has_null, description);
         }
         return (FieldKind::Choice { options }, has_null, description);
     }
@@ -307,37 +359,33 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
             }
             match non_null.as_slice() {
                 [single] => (Some(*single), has_null),
-                [] => return (FieldKind::Json, false, description),
                 _ => return (FieldKind::Json, has_null, description),
             }
         }
         _ => (None, false),
     };
 
-    let kind = match type_name {
-        Some("string") => FieldKind::String,
-        Some("number") => FieldKind::Number,
-        Some("integer") => FieldKind::Integer,
-        Some("boolean") => FieldKind::Boolean,
-        Some("array") => match obj.get("items").and_then(primitive_item_kind) {
-            Some(item) => FieldKind::Array { item },
-            None => FieldKind::Json,
-        },
-        Some("object") if is_fixed_object(obj) => FieldKind::Group {
-            fields: object_fields(schema, path),
-        },
-        _ => FieldKind::Json,
-    };
-    (kind, nullable, description)
-}
+    if let Some(name) = type_name
+        && let Some(item) = ItemKind::from_type_name(name)
+    {
+        return (item.into_field_kind(), nullable, description);
+    }
 
-fn is_fixed_object(obj: &Map<String, Value>) -> bool {
-    let has_properties = obj.get("properties").is_some_and(Value::is_object);
-    let has_schema_additional = obj
-        .get("additionalProperties")
-        .is_some_and(Value::is_object);
-    let has_pattern_props = obj.contains_key("patternProperties");
-    has_properties && !has_schema_additional && !has_pattern_props
+    match type_name {
+        Some("null") => (FieldKind::Json, true, description),
+        Some("array") => match obj.get("items").and_then(primitive_item_kind) {
+            Some(item) => (FieldKind::Array { item }, nullable, description),
+            None => (FieldKind::Json, nullable, description),
+        },
+        Some("object") if is_fixed_object_body(obj) => (
+            FieldKind::Group {
+                fields: object_fields(schema, path),
+            },
+            nullable,
+            description,
+        ),
+        _ => (FieldKind::Json, nullable, description),
+    }
 }
 
 fn is_null_schema(schema: &Value) -> bool {
@@ -360,6 +408,22 @@ fn push_unique(options: &mut Vec<Value>, value: Value) {
     if !options.contains(&value) {
         options.push(value);
     }
+}
+
+/// Detects string literals whose raw text collides with a non-string literal's JSON text (such as
+/// `"1"` and `1`, or `"null"` on a nullable choice), which cannot be distinguished unambiguously
+/// from plain string form inputs.
+fn has_choice_collision(options: &[Value], nullable: bool) -> bool {
+    let non_string_texts: BTreeSet<String> = options
+        .iter()
+        .filter(|opt| !opt.is_string())
+        .map(Value::to_string)
+        .chain(nullable.then(|| "null".to_owned()))
+        .collect();
+    options
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|text| non_string_texts.contains(text))
 }
 
 fn extract_literal_union(branches: &[&Value]) -> Option<Vec<Value>> {
@@ -385,19 +449,18 @@ fn extract_literal_union(branches: &[&Value]) -> Option<Vec<Value>> {
 
 fn primitive_item_kind(schema: &Value) -> Option<ItemKind> {
     let obj = schema.as_object()?;
-    const DISALLOWED: &[&str] = &[
-        "enum", "const", "anyOf", "oneOf", "allOf", "not", "$ref", "if", "then", "else",
-    ];
-    if DISALLOWED.iter().any(|key| obj.contains_key(*key)) {
+    if has_unsupported_keywords(obj)
+        || ["enum", "const", "anyOf", "oneOf"]
+            .iter()
+            .any(|key| obj.contains_key(*key))
+    {
         return None;
     }
-    match obj.get("type")?.as_str()? {
-        "string" => Some(ItemKind::String),
-        "number" => Some(ItemKind::Number),
-        "integer" => Some(ItemKind::Integer),
-        "boolean" => Some(ItemKind::Boolean),
-        _ => None,
-    }
+    ItemKind::from_type_name(obj.get("type")?.as_str()?)
+}
+
+fn matches_string_option(options: &[Value], raw: &str) -> bool {
+    !raw.is_empty() && options.iter().any(|opt| opt.as_str() == Some(raw))
 }
 
 fn is_empty_value(field: &Field, values: &FormValues) -> bool {
@@ -405,20 +468,43 @@ fn is_empty_value(field: &Field, values: &FormValues) -> bool {
         return fields.iter().all(|child| is_empty_value(child, values));
     }
     let raw = values.get(&field.path).map_or("", String::as_str);
-    if let FieldKind::Choice { options } = &field.kind
-        && !raw.is_empty()
-        && options.iter().any(|opt| opt.as_str() == Some(raw))
-    {
-        return false;
-    }
-    match field.kind {
+    match &field.kind {
         FieldKind::String => raw.is_empty(),
+        FieldKind::Choice { options } if matches_string_option(options, raw) => false,
         _ => raw.trim().is_empty(),
     }
 }
 
+fn parse_object_fields(fields: &[Field], values: &FormValues, errors: &mut FormErrors) -> Value {
+    let mut map = Map::new();
+    for field in fields {
+        if let Some(value) = parse_field(field, values, errors) {
+            map.insert(field.name.clone(), value);
+        }
+    }
+    Value::Object(map)
+}
+
 fn parse_field(field: &Field, values: &FormValues, errors: &mut FormErrors) -> Option<Value> {
-    if is_empty_value(field, values) {
+    if let FieldKind::Group { fields } = &field.kind {
+        if is_empty_value(field, values) {
+            if field.optional {
+                return None;
+            }
+            if field.nullable {
+                return Some(Value::Null);
+            }
+        }
+        return Some(parse_object_fields(fields, values, errors));
+    }
+
+    let raw = values.get(&field.path).map_or("", String::as_str);
+    let is_empty = match &field.kind {
+        FieldKind::String => raw.is_empty(),
+        FieldKind::Choice { options } if matches_string_option(options, raw) => false,
+        _ => raw.trim().is_empty(),
+    };
+    if is_empty {
         if field.optional {
             return None;
         }
@@ -428,28 +514,20 @@ fn parse_field(field: &Field, values: &FormValues, errors: &mut FormErrors) -> O
         if matches!(field.kind, FieldKind::Array { .. }) {
             return Some(Value::Array(Vec::new()));
         }
-        if let FieldKind::Group { fields } = &field.kind {
-            return Some(parse_object_fields(fields, values, errors));
-        }
         errors.insert(field.path.clone(), "required".to_owned());
         return None;
     }
 
-    if let FieldKind::Group { fields } = &field.kind {
-        return Some(parse_object_fields(fields, values, errors));
-    }
-
-    let raw = values.get(&field.path).map_or("", String::as_str);
     let parsed = match &field.kind {
-        FieldKind::String => Ok(Value::String(raw.to_owned())),
-        FieldKind::Number => parse_number(raw.trim()),
-        FieldKind::Integer => parse_integer(raw.trim()),
-        FieldKind::Boolean => parse_boolean(raw.trim()),
+        FieldKind::String => ItemKind::String.parse(raw),
+        FieldKind::Number => ItemKind::Number.parse(raw.trim()),
+        FieldKind::Integer => ItemKind::Integer.parse(raw.trim()),
+        FieldKind::Boolean => ItemKind::Boolean.parse(raw.trim()),
         FieldKind::Choice { options } => {
-            if options.iter().any(|opt| opt.as_str() == Some(raw)) {
+            if matches_string_option(options, raw) {
                 Ok(Value::String(raw.to_owned()))
             } else {
-                parse_choice(options, raw.trim())
+                parse_choice(options, field.nullable, raw.trim())
             }
         }
         FieldKind::Array { item } => parse_array(*item, raw),
@@ -467,33 +545,10 @@ fn parse_field(field: &Field, values: &FormValues, errors: &mut FormErrors) -> O
     }
 }
 
-fn parse_array(item: ItemKind, raw: &str) -> Result<Value, String> {
-    let mut items = Vec::new();
-    let mut errors = Vec::new();
-    for (index, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed = match item {
-            ItemKind::String => Ok(Value::String(trimmed.to_owned())),
-            ItemKind::Number => parse_number(trimmed),
-            ItemKind::Integer => parse_integer(trimmed),
-            ItemKind::Boolean => parse_boolean(trimmed),
-        };
-        match parsed {
-            Ok(value) => items.push(value),
-            Err(message) => errors.push(format!("line {}: {message}", index + 1)),
-        }
+fn parse_choice(options: &[Value], nullable: bool, text: &str) -> Result<Value, String> {
+    if nullable && text == "null" {
+        return Ok(Value::Null);
     }
-    if errors.is_empty() {
-        Ok(Value::Array(items))
-    } else {
-        Err(errors.join("; "))
-    }
-}
-
-fn parse_choice(options: &[Value], text: &str) -> Result<Value, String> {
     if let Ok(parsed) = serde_json::from_str::<Value>(text)
         && options.contains(&parsed)
     {
@@ -505,8 +560,29 @@ fn parse_choice(options: &[Value], text: &str) -> Result<Value, String> {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         })
+        .chain(nullable.then(|| "null".to_owned()))
         .collect();
     Err(format!("must be one of: {}", allowed.join(", ")))
+}
+
+fn parse_array(item: ItemKind, raw: &str) -> Result<Value, String> {
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+    for (index, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match item.parse(trimmed) {
+            Ok(value) => items.push(value),
+            Err(message) => errors.push(format!("line {}: {message}", index + 1)),
+        }
+    }
+    if errors.is_empty() {
+        Ok(Value::Array(items))
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn parse_number(text: &str) -> Result<Value, String> {
