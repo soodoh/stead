@@ -1,7 +1,7 @@
 name: macOS
 
 # Tests main on macOS every night. PRs skip macOS unless they touch OS-dependent code, and CI's gate
-# passes when no macOS runner is available, so a macOS-only failure can reach main.
+# passes a PR when no macOS runner is available, so a macOS-only failure can reach main.
 on:
   schedule:
     # GitHub often has no macOS runner, so there are three tries. Later ones skip a tested commit.
@@ -36,8 +36,9 @@ jobs:
           needed=true
           if [[ $GITHUB_EVENT_NAME == schedule ]]; then
             # The macOS job decides, not its run: a run's conclusion doesn't say whether macOS was
-            # tested. A run that skipped the job concludes success.
-            runs=$(gh api "$RUNS_API" --jq '.workflow_runs[].id')
+            # tested. A run that skipped the job concludes success. This run's own earlier attempts
+            # don't count, so "Re-run all jobs" tests again.
+            runs=$(gh api "$RUNS_API" --jq '.workflow_runs[].id | select(. != (env.GITHUB_RUN_ID | tonumber))')
             for run in $runs; do
               tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=all&per_page=100" \
                 --jq '[.jobs[] | select(.name == "Test (macos-latest)" and (.conclusion == "success" or .conclusion == "failure"))] | length')
