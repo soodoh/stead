@@ -23,14 +23,15 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## Claude
 
 - **Types:** npm `@anthropic-ai/claude-agent-sdk`, `sdk.d.ts` for the wire protocol and `sdk-tools.d.ts` for tool inputs and outputs. `claudeCodeVersion` in its `package.json` names the Claude Code version (0.3.348 is 2.1.348).
-- **Implementation:** minified JS, and the newest release found readable is 2.1.337. Up to 2.1.112, the last with a `cli.js`, it is in `@anthropic-ai/claude-code`. From 2.1.113 the release is a native binary, `package/claude` in `@anthropic-ai/claude-code-linux-x64@<version>`, with the JS inside as text. This, run on 2.1.250 and 2.1.337, prints the code around a string (`command`, because the `grep` in Claude Code's own shell refuses the pattern):
+- **Implementation:** minified JS, and the newest release found readable is 2.1.337. Up to 2.1.112, the last with a `cli.js`, it is in `@anthropic-ai/claude-code`. From 2.1.113 the release is a native binary, `package/claude` in `@anthropic-ai/claude-code-linux-x64@<version>`, with the JS inside as text. This prints the bytes around a string in embedded-JS binaries (`package/claude`) and single-line minified JS (`cli.js`, `sdk.mjs`, Gemini's `bundle/`), avoiding slow `grep -o` backtracking:
 
   ```sh
-  command grep -a -o '.\{0,200\}isSidechain:.\{0,200\}' package/claude
+  python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); q=sys.argv[2].encode(); i=0
+  while (i:=d.find(q,i))>=0: print(d[max(0,i-200):i+len(q)+200]); i+=max(1,len(q))' package/claude 'isSidechain:'
   ```
 
   No release from 2.1.339 to 2.1.358 is readable, 2.1.353 included: its binary holds strings but not the code, and `isSidechain:` matches nothing. The newest readable one is older than the fixtures, so confirm what you find by running.
-- **Record:** the recorder drives the `claude` on `PATH` and files the fixture under its version, and the default one is often newer than `fixtures/claude/`. To record an older one: `PATH="$(mise where aqua:anthropics/claude-code@<version>):$PATH" cargo xtask record-harness claude <scenario>`.
+- **Record:** the recorder drives the `claude` on `PATH` and files the fixture under its version, refusing any version outside `ClaudeAdapter::tested_versions()` before creating a scratch directory or launching Claude to record. Since the default `claude` is often newer than `fixtures/claude/`, record a tested version with: `PATH="$(mise where aqua:anthropics/claude-code@<version>):$PATH" cargo xtask record-harness claude <scenario>`.
 - **No login** (2.1.353): in a throwaway `HOME`, set `ANTHROPIC_BASE_URL` to a local server that answers `POST /v1/messages` with Messages API SSE, and `ANTHROPIC_AUTH_TOKEN` to anything (with `ANTHROPIC_API_KEY` instead, the TUI first asks whether to use it). `claude -p <prompt>` needs no more. The TUI needs a pty, such as Python's `pty.fork`, since without one Claude runs as with `-p`. To get to its input box, write `~/.claude.json`, with the working directory's absolute path for `<cwd>`:
 
   ```json
