@@ -3148,6 +3148,56 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
 }
 
 #[test]
+fn a_2x_prompt_followed_by_just_a_marker_ends_at_the_marker() {
+    let time = 1_798_100_000_000_i64;
+    let error = json!({"type": "provider.error", "message": "Overloaded"});
+    for imported in [false, true] {
+        for (marker, ended) in [
+            (json!({"outcome": "succeeded"}), TurnOutcome::Completed),
+            (json!({"outcome": "interrupted"}), TurnOutcome::Interrupted),
+            (
+                json!({"outcome": "failed", "error": error}),
+                TurnOutcome::Failed {
+                    error: "Overloaded".to_owned(),
+                },
+            ),
+        ] {
+            let (home, main) = if imported {
+                imported_home()
+            } else {
+                let home = Home::recorded(V2);
+                let (main, _) = home.main_and_child();
+                (home, main)
+            };
+            let before = home.read(&main).len();
+            say_in_2x(&home, &main, "first", time);
+            add_to_2x(&home, &main, "idle", "idle", time + 1, &marker);
+
+            let events = home.read(&main);
+            let tail = &events[before..];
+            assert_eq!(
+                prompts_by_turn(tail),
+                [["first"]],
+                "imported={imported}, {marker}"
+            );
+            assert_eq!(
+                turn_ends(tail),
+                [(Some(Anchor::opencode_message_id("msg_idle")), ended)],
+                "imported={imported}, {marker}"
+            );
+            assert_eq!(
+                tail.iter()
+                    .rfind(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
+                    .and_then(|told| told.timestamp),
+                Some(Timestamp::from_unix_millis(time + 1)),
+                "imported={imported}, {marker}"
+            );
+            check_home(&home.reader());
+        }
+    }
+}
+
+#[test]
 fn an_imported_turn_that_the_user_stopped_during_a_retry_wait_ends_at_the_next_prompt() {
     let time = 1_798_100_000_000_i64;
     // Without 1.x's row, nothing says that the step was imported, and it reads as 2.x's own.
@@ -8868,22 +8918,21 @@ type ImportedThen2x = (
 /// time, and never tells the summary.
 #[rustfmt::skip]
 const IMPORTED_THEN_2X_COMPACTION: &[ImportedThen2x] = {
-    use KnownDefect::Issue;
     use LastStep::*;
     use V2Compaction as Marker;
     &[
         (Some(Answered), Marker::Completed, "first: completed", "msg_last", None),
         (Some(Answered), Marker::Interrupted, "first: completed", "msg_last", None),
         (Some(Answered), Marker::Failed, "first: completed", "msg_last", None),
-        (None, Marker::Completed, "first: interrupted", "msg_first", Some(Issue(602))),
-        (None, Marker::Interrupted, "first: interrupted", "msg_first", Some(Issue(602))),
-        (None, Marker::Failed, "first: interrupted", "msg_first", Some(Issue(602))),
-        (Some(CalledTool), Marker::Completed, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Some(CalledTool), Marker::Interrupted, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Some(CalledTool), Marker::Failed, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Some(Died), Marker::Completed, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Some(Died), Marker::Interrupted, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Some(Died), Marker::Failed, "first: interrupted", "msg_last", Some(Issue(602))),
+        (None, Marker::Completed, "first: interrupted", "msg_first", None),
+        (None, Marker::Interrupted, "first: interrupted", "msg_first", None),
+        (None, Marker::Failed, "first: interrupted", "msg_first", None),
+        (Some(CalledTool), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(CalledTool), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(CalledTool), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(Died), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(Died), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(Died), Marker::Failed, "first: interrupted", "msg_last", None),
         (Some(Failed), Marker::Completed, "first: failed", "msg_last", None),
         (Some(Failed), Marker::Interrupted, "first: failed", "msg_last", None),
         (Some(Failed), Marker::Failed, "first: failed", "msg_last", None),
