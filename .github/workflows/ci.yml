@@ -57,6 +57,7 @@ jobs:
             crates/stead-cli/tests/config_cli.rs
             crates/stead-cli/tests/config_e2e.rs
             crates/stead-cli/tests/connect.rs
+            crates/stead-cli/tests/e2e.rs
             crates/stead-cli/tests/opener.rs
             crates/stead-client/src/lib.rs
             crates/stead-client/tests/keepalive.rs
