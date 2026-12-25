@@ -32,7 +32,8 @@ use std::time::{Duration, Instant};
 
 use stead_harness::agy::{self, AgyReader};
 use stead_harness::{
-    AdapterOutput, ClockTick, Command, CommandBody, CommandId, EventKind, ExitRequest, StateBlob,
+    AdapterOutput, ClockTick, Command, CommandBody, CommandId, Event, EventKind, ExitRequest,
+    StateBlob,
 };
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -400,13 +401,12 @@ impl Runner {
                 commands,
             } = agenda;
             let is_due = process.is_due((self.context.clock)());
-            let agy_interval = agy_poll_interval(&process.adapter);
-            let agy_poll_due = agy_poll.take_due(
+            let agy_interval = agy_poll_interval(
                 agy_reader.is_some(),
                 process.ending.is_some(),
-                agy_interval,
-                Instant::now(),
+                &process.adapter,
             );
+            let agy_poll_due = agy_poll.take_due(agy_interval, Instant::now());
             // What agy's children did last counts before the exit settles what is still open. An
             // exit without records was committed before.
             let is_last_batch = arrived.exited && !arrived.records.is_empty();
@@ -453,13 +453,12 @@ impl Runner {
             }
             process.end_overdue(writer);
             let mut wait = process.next_wake((self.context.clock)());
-            let agy_interval = agy_poll_interval(&process.adapter);
-            if let Some(poll_wait) = agy_poll.wait_duration(
+            let agy_interval = agy_poll_interval(
                 agy_reader.is_some(),
                 process.ending.is_some(),
-                agy_interval,
-                Instant::now(),
-            ) {
+                &process.adapter,
+            );
+            if let Some(poll_wait) = agy_poll.wait_duration(agy_interval, Instant::now()) {
                 wait = Some(wait.map_or(poll_wait, |current| current.min(poll_wait)));
             }
             arrived = self.arrivals(process.cursor, wait);
@@ -678,9 +677,12 @@ fn apply_batch(
 }
 
 /// Polling interval for `AgyReader` child work: 250ms while Subagents are tracked, 2s for an
-/// open session with no tracked Subagents yet, and `None` before the session opens or for non-agy
-/// adapters.
-fn agy_poll_interval(adapter: &HarnessAdapter) -> Option<Duration> {
+/// open session with no tracked Subagents yet, and `None` when there is no reader, the process is
+/// ending, the session is not open yet, or the adapter is not `agy`.
+fn agy_poll_interval(has_reader: bool, ending: bool, adapter: &HarnessAdapter) -> Option<Duration> {
+    if !has_reader || ending {
+        return None;
+    }
     if adapter.has_tracked_agy_subagents() {
         Some(AGY_CHILD_POLL_INTERVAL)
     } else if adapter.agy_session_id().is_some() {
@@ -701,17 +703,11 @@ impl AgyPollSchedule {
         Self { next_poll: now }
     }
 
-    fn take_due(
-        &mut self,
-        has_reader: bool,
-        ending: bool,
-        interval: Option<Duration>,
-        now: Instant,
-    ) -> bool {
+    fn take_due(&mut self, interval: Option<Duration>, now: Instant) -> bool {
         let Some(interval) = interval else {
             return false;
         };
-        if has_reader && !ending && now >= self.next_poll {
+        if now >= self.next_poll {
             self.next_poll = now + interval;
             true
         } else {
@@ -719,14 +715,8 @@ impl AgyPollSchedule {
         }
     }
 
-    fn wait_duration(
-        &mut self,
-        has_reader: bool,
-        ending: bool,
-        interval: Option<Duration>,
-        now: Instant,
-    ) -> Option<Duration> {
-        let interval = interval.filter(|_| has_reader && !ending)?;
+    fn wait_duration(&mut self, interval: Option<Duration>, now: Instant) -> Option<Duration> {
+        let interval = interval?;
         let max_next = now + interval;
         if self.next_poll > max_next {
             self.next_poll = max_next;
@@ -931,6 +921,10 @@ impl Process {
         let rewind_before = self.adapter.pending_rewind().cloned();
         let mut written = Vec::new();
         let mut end = None;
+        let mut events = Vec::new();
+        let mut inputs = Vec::new();
+        let mut exit_request = None;
+        let mut polled_agy = false;
         for SpooledRecord { seq, record } in records {
             self.cursor = seq;
             match record {
@@ -944,6 +938,13 @@ impl Process {
                         Some(ending) => ending.end,
                         None => ProcessEnd::Exited,
                     });
+                    if let Some(reader) = agy_reader
+                        && self.adapter.is_agy()
+                    {
+                        self.drain_outputs(now, &mut events, &mut inputs, &mut exit_request)?;
+                        self.poll_agy_child_work(reader, &mut events);
+                        polled_agy = true;
+                    }
                     self.adapter
                         .finish_output(stead_harness::OutputStream::Stdout);
                     self.adapter
@@ -967,37 +968,12 @@ impl Process {
             self.adapter.tick(now);
         }
 
-        let mut events = Vec::new();
-        let mut inputs = Vec::new();
-        let mut exit_request = None;
-        while let Some(output) = self.adapter.poll_output() {
-            match output {
-                AdapterOutput::Event { event } => {
-                    events.push(event);
-                }
-                AdapterOutput::WriteBytes(write) => {
-                    let command_id = match write.command_id {
-                        Some(id) => id,
-                        None => CommandId::new(random::ulid(now)?.to_string()),
-                    };
-                    inputs.push(Input {
-                        command_id,
-                        bytes: write.bytes,
-                    });
-                }
-                AdapterOutput::RequestExit(request) => exit_request = Some(request),
-                output => tracing::warn!(?output, "left out what an adapter asked for"),
-            }
-        }
-        if let Some(reader) = agy_reader
+        self.drain_outputs(now, &mut events, &mut inputs, &mut exit_request)?;
+        if !polled_agy
+            && let Some(reader) = agy_reader
             && self.adapter.is_agy()
         {
-            match self.adapter.poll_child_work(reader) {
-                Ok(child_events) => events.extend(child_events),
-                Err(error) => {
-                    tracing::debug!(holder_id = %self.holder_id, %error, "cannot poll agy child work");
-                }
-            }
+            self.poll_agy_child_work(reader, &mut events);
         }
         let rewind_after = self.adapter.pending_rewind().cloned();
         let pending_rewind = if rewind_after == rewind_before {
@@ -1021,6 +997,44 @@ impl Process {
             end,
             exit_request,
         })
+    }
+
+    fn drain_outputs(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<Event>,
+        inputs: &mut Vec<Input>,
+        exit_request: &mut Option<ExitRequest>,
+    ) -> Result<(), Error> {
+        while let Some(output) = self.adapter.poll_output() {
+            match output {
+                AdapterOutput::Event { event } => {
+                    events.push(event);
+                }
+                AdapterOutput::WriteBytes(write) => {
+                    let command_id = match write.command_id {
+                        Some(id) => id,
+                        None => CommandId::new(random::ulid(now)?.to_string()),
+                    };
+                    inputs.push(Input {
+                        command_id,
+                        bytes: write.bytes,
+                    });
+                }
+                AdapterOutput::RequestExit(request) => *exit_request = Some(request),
+                output => tracing::warn!(?output, "left out what an adapter asked for"),
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_agy_child_work(&mut self, reader: &AgyReader, events: &mut Vec<Event>) {
+        match self.adapter.poll_child_work(reader) {
+            Ok(child_events) => events.extend(child_events),
+            Err(error) => {
+                tracing::debug!(holder_id = %self.holder_id, %error, "cannot poll agy child work");
+            }
+        }
     }
 
     fn feed(&mut self, stream: OutputStream, bytes: &[u8]) {
@@ -1623,6 +1637,15 @@ mod tests {
             .read(|c| thread_log::snapshot(c, &thread_id))
             .unwrap()
             .unwrap();
+        let active_turn_id = items
+            .as_slice()
+            .iter()
+            .find_map(|item| {
+                matches!(item.kind, ItemKind::TurnStarted { .. })
+                    .then(|| item.turn_id.clone())
+                    .flatten()
+            })
+            .expect("TurnStarted item with turn_id");
         let subagent_item = items
             .as_slice()
             .iter()
@@ -1639,6 +1662,28 @@ mod tests {
             subagent_item.1,
             ItemStatus::Completed,
             "final exit poll must mark completed subagent Completed, not Failed"
+        );
+        let child_msg_pos = items
+            .as_slice()
+            .iter()
+            .position(|item| {
+                matches!(item.kind, ItemKind::AssistantMessage { .. })
+                    && item.scope.as_ref() == Some(&subagent_item.0)
+            })
+            .expect("child AssistantMessage");
+        let turn_finished_pos = items
+            .as_slice()
+            .iter()
+            .position(|item| matches!(item.kind, ItemKind::TurnFinished { .. }))
+            .expect("TurnFinished on exit");
+        assert!(
+            child_msg_pos < turn_finished_pos,
+            "final child events on mid-Turn exit must precede TurnFinished"
+        );
+        assert_eq!(
+            items.as_slice()[child_msg_pos].turn_id.as_ref(),
+            Some(&active_turn_id),
+            "final child events on mid-Turn exit must carry the interrupted Turn's turn_id"
         );
         let child_assistant_texts: Vec<&str> = items
             .as_slice()
@@ -1676,10 +1721,8 @@ mod tests {
         let mut schedule = AgyPollSchedule::new(t0);
 
         // Discovery poll fires immediately at t0 and schedules next poll at t0 + 2s.
-        assert!(schedule.take_due(true, false, Some(AGY_DISCOVER_POLL_INTERVAL), t0));
+        assert!(schedule.take_due(Some(AGY_DISCOVER_POLL_INTERVAL), t0));
         assert!(!schedule.take_due(
-            true,
-            false,
             Some(AGY_DISCOVER_POLL_INTERVAL),
             t0 + Duration::from_millis(100)
         ));
@@ -1687,25 +1730,12 @@ mod tests {
         // After `ingest` starts tracking a subagent, wait clamps to 250ms instead of staying at ~2s.
         let t1 = t0 + Duration::from_millis(50);
         assert_eq!(
-            schedule.wait_duration(true, false, Some(AGY_CHILD_POLL_INTERVAL), t1),
+            schedule.wait_duration(Some(AGY_CHILD_POLL_INTERVAL), t1),
             Some(AGY_CHILD_POLL_INTERVAL)
         );
-        assert!(schedule.take_due(
-            true,
-            false,
-            Some(AGY_CHILD_POLL_INTERVAL),
-            t1 + AGY_CHILD_POLL_INTERVAL
-        ));
-        // Ending suppresses periodic polling (final exit poll is gated on `arrived.exited`).
-        assert!(!schedule.take_due(
-            true,
-            true,
-            Some(AGY_CHILD_POLL_INTERVAL),
-            t1 + Duration::from_secs(10)
-        ));
-        assert_eq!(
-            schedule.wait_duration(true, true, Some(AGY_CHILD_POLL_INTERVAL), t1),
-            None
-        );
+        assert!(schedule.take_due(Some(AGY_CHILD_POLL_INTERVAL), t1 + AGY_CHILD_POLL_INTERVAL));
+        // `None` (no reader, ending, or unopened) suppresses periodic polling.
+        assert!(!schedule.take_due(None, t1 + Duration::from_secs(10)));
+        assert_eq!(schedule.wait_duration(None, t1), None);
     }
 }

@@ -287,33 +287,48 @@ fn prepare(
         (Some(_), true) => session.pending_rewind.clone(),
         _ => None,
     };
-    let agy_cursors =
-        if profile.harness.id == "agy" && session.resumable && session.native_id.is_some() {
-            let last_anchor = session
-                .last_anchor
-                .clone()
-                .filter(|anchor| anchor.kind == AnchorKind::AgyStepIndex);
-            let session_index = session.index;
-            let (parent_from_log, children) = context.database.read(|connection| {
+    let agy_cursors = if profile.harness.id == "agy"
+        && session.resumable
+        && session.native_id.is_some()
+    {
+        let last_anchor = session
+            .last_anchor
+            .clone()
+            .filter(|anchor| anchor.kind == AnchorKind::AgyStepIndex);
+        let session_index = session.index;
+        let (parent_from_log, children, known_subagents, subagent_parents) =
+            context.database.read(|connection| {
                 let mapping = harness_sessions::mapping(connection, thread_id)?;
                 let scopes: BTreeMap<_, _> = mapping
                     .subagent_scopes()
                     .map(|(id, scope)| (id.clone(), NativeSessionId::new(scope.as_str())))
                     .collect();
-                thread_log::agy_step_cursors(connection, thread_id, session_index, &scopes)
+                let known_subagents: Vec<NativeSessionId> = scopes.values().cloned().collect();
+                let subagent_parents: Vec<(NativeSessionId, NativeSessionId)> = mapping
+                    .subagent_parents()
+                    .map(|(child, parent)| {
+                        (
+                            NativeSessionId::new(child.as_str()),
+                            NativeSessionId::new(parent.as_str()),
+                        )
+                    })
+                    .collect();
+                let (parent_from_log, children) =
+                    thread_log::agy_step_cursors(connection, thread_id, session_index, &scopes)?;
+                Ok((parent_from_log, children, known_subagents, subagent_parents))
             })?;
-            let parent_cursor = match (last_anchor, parent_from_log) {
-                (Some(a), Some(b)) => {
-                    let sa = a.value.parse::<u64>().unwrap_or(0);
-                    let sb = b.value.parse::<u64>().unwrap_or(0);
-                    Some(if sa >= sb { a } else { b })
-                }
-                (a, b) => a.or(b),
-            };
-            Some((parent_cursor, children))
-        } else {
-            None
+        let parent_cursor = match (last_anchor, parent_from_log) {
+            (Some(a), Some(b)) => {
+                let sa = a.value.parse::<u64>().unwrap_or(0);
+                let sb = b.value.parse::<u64>().unwrap_or(0);
+                Some(if sa >= sb { a } else { b })
+            }
+            (a, b) => a.or(b),
         };
+        Some((parent_cursor, children, known_subagents, subagent_parents))
+    } else {
+        None
+    };
     let session = match session.native_id {
         Some(session_id) if session.resumable => HeadlessSession::Resume { session_id },
         // The Harness may have kept the id of a session it never started a Turn in, and
@@ -330,8 +345,15 @@ fn prepare(
         if let Some(anchor) = pending_rewind {
             adapter = adapter.with_pending_rewind(anchor);
         }
-        if let Some((parent_cursor, subagent_cursors)) = agy_cursors {
-            adapter = adapter.with_agy_cursors(parent_cursor, subagent_cursors);
+        if let Some((parent_cursor, subagent_cursors, known_subagents, subagent_parents)) =
+            agy_cursors
+        {
+            adapter = adapter.with_agy_cursors(
+                parent_cursor,
+                subagent_cursors,
+                known_subagents,
+                subagent_parents,
+            );
         }
         let capabilities = adapter.static_capabilities();
         let at_launch = adapter.launch_settings();
@@ -743,5 +765,253 @@ mod tests {
         fs::remove_dir_all(&home).unwrap();
         fs::remove_dir_all(&fresh_home).unwrap();
         fs::remove_dir_all(&linked_home).unwrap();
+    }
+
+    #[test]
+    fn agy_resume_seeds_unanchored_subagents_and_nested_parents_from_mapping() {
+        use std::sync::Arc;
+
+        use stead_harness::{Adapter, Event, EventKind, OutputStream, SubagentScope};
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::{Database, MIGRATIONS};
+        use crate::mapper::{self, MappingState};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir =
+            std::env::temp_dir().join(format!("stead-agy-resume-seed-{}", random::uuid().unwrap()));
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_agy = bin_dir.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            stead_protocol::Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(move |name| match name {
+                "HOME" => Some("/home/dev".into()),
+                "PATH" => Some(bin_dir.clone().into_os_string()),
+                _ => None,
+            }),
+        };
+        let profiles = profile_source.current();
+        let agy_profile = profiles.find("agy").unwrap();
+        let continuation_key = profiles.continuation_key(&agy_profile);
+        let thread_id = ThreadId::new("t-agy-seed");
+        let parent_id = "00000000-0000-4000-8000-000000000060";
+        let child_id = "00000000-0000-4000-8000-000000000062";
+        let grandchild_id = "00000000-0000-4000-8000-000000000061";
+
+        let now = stead_protocol::Timestamp::from_unix_millis(10).unwrap();
+        let mut mapping = MappingState::new(0);
+        for event in [
+            Event::new(EventKind::SubagentStarted {
+                subagent: SubagentScope::new(child_id),
+                call_id: None,
+                description: "Child".to_owned(),
+                agent_type: None,
+                prompt: None,
+            }),
+            Event {
+                scope: Some(SubagentScope::new(child_id)),
+                anchor: None,
+                kind: EventKind::SubagentStarted {
+                    subagent: SubagentScope::new(grandchild_id),
+                    call_id: None,
+                    description: "Grandchild".to_owned(),
+                    agent_type: None,
+                    prompt: None,
+                },
+            },
+        ] {
+            mapping = mapper::map_event(mapping, &event, || random::ulid(now).unwrap()).state;
+        }
+        let parent_pairs: Vec<(&str, &str)> = mapping
+            .subagent_parents()
+            .map(|(child, parent)| (child.as_str(), parent.as_str()))
+            .collect();
+        assert_eq!(parent_pairs, [(grandchild_id, child_id)]);
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let mapping = mapping.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/work".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "agy".to_owned(),
+                        model: None,
+                        effort: None,
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                tx.execute(
+                    "UPDATE harness_sessions SET native_id = ?2, resumable = 1, continuation_key = ?3 WHERE thread_id = ?1",
+                    rusqlite::params![
+                        thread_id.as_str(),
+                        parent_id,
+                        serde_json::to_string(&continuation_key).unwrap()
+                    ],
+                )?;
+                harness_sessions::set_mapping(tx, &thread_id, &mapping)
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Context {
+            database: Arc::new(db),
+            profiles: profile_source,
+            paths,
+            steady_binary: PathBuf::from("steady"),
+            clock: Arc::new(move || now),
+            upgrader: Arc::new(crate::upgrade::Upgrader::new(lock)),
+        };
+        let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
+        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+            panic!("expected Agy adapter");
+        };
+        assert_eq!(
+            adapter.tracked_subagents(),
+            vec![
+                NativeSessionId::new(grandchild_id),
+                NativeSessionId::new(child_id),
+            ],
+            "unanchored subagents from MappingState must be seeded on resume"
+        );
+
+        // Sending `send_message` to the unanchored child right after resume and killing it
+        // immediately emits `Stopped` even before any discovery poll runs.
+        while adapter.poll_output().is_some() {}
+        for line in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "sessionCapabilities": { "resume": {} } },
+                    "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                    "authMethods": []
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {}
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "send-unanchored",
+                        "name": "send_message",
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": "Send",
+                        "rawInput": { "Recipient": child_id, "Message": "Go" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "send-unanchored",
+                        "status": "completed",
+                        "rawOutput": { "output": "Sent." }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "kill-unanchored",
+                        "name": "manage_subagents",
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": "Kill",
+                        "rawInput": { "Action": "kill", "ConversationIds": [child_id] }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "kill-unanchored",
+                        "status": "completed",
+                        "rawOutput": { "output": "Killed." }
+                    }
+                }
+            }),
+        ] {
+            adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+        }
+        let mut saw_stopped = false;
+        while let Some(output) = adapter.poll_output() {
+            if let stead_harness::AdapterOutput::Event { event } = output
+                && matches!(
+                    &event.kind,
+                    EventKind::SubagentFinished {
+                        subagent,
+                        outcome: stead_harness::SubagentOutcome::Stopped,
+                        ..
+                    } if subagent.as_str() == child_id
+                )
+            {
+                saw_stopped = true;
+            }
+        }
+        assert!(
+            saw_stopped,
+            "resumed unanchored subagent must emit Stopped when killed after send_message"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

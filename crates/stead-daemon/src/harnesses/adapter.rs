@@ -152,16 +152,22 @@ impl HarnessAdapter {
         }
     }
 
-    /// Seeds persisted per-conversation step anchors on a resumed Antigravity adapter.
+    /// Seeds persisted per-conversation step anchors, known Subagent ids, and nested parent links
+    /// on a resumed Antigravity adapter.
     #[must_use]
     pub fn with_agy_cursors(
         self,
         parent_cursor: Option<Anchor>,
         subagent_cursors: std::collections::BTreeMap<NativeSessionId, Anchor>,
+        known_subagents: impl IntoIterator<Item = NativeSessionId>,
+        subagent_parents: impl IntoIterator<Item = (NativeSessionId, NativeSessionId)>,
     ) -> Self {
         match self {
             Self::Agy(adapter) => Self::Agy(Box::new(
-                adapter.with_cursors(parent_cursor, subagent_cursors),
+                adapter
+                    .with_cursors(parent_cursor, subagent_cursors)
+                    .with_tracked_subagents(known_subagents)
+                    .with_subagent_parents(subagent_parents),
             )),
             other => other,
         }
