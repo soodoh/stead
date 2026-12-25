@@ -70,9 +70,10 @@ fn client_messages() -> Vec<ClientMessage> {
             link: 3,
             bytes: Vec::new(),
         },
-        ClientMessage::Attach,
+        ClientMessage::Attach { request: 1 },
         ClientMessage::Resize {
             size: size(300, 24),
+            request: u64::MAX,
         },
         ClientMessage::SetPalette {
             palette: Box::default(),
@@ -146,12 +147,14 @@ fn holder_messages() -> Vec<HolderMessage> {
             size: size(80, 24),
             resync: true,
             more: true,
+            answers: 7,
             bytes: b"\x1b[Hscre".to_vec(),
         },
         HolderMessage::Snapshot {
             size: size(80, 24),
             resync: false,
             more: false,
+            answers: 7,
             bytes: b"en".to_vec(),
         },
         HolderMessage::TerminalOutput {
@@ -224,9 +227,17 @@ fn a_record_has_a_fixed_layout() {
 fn pty_messages_have_a_fixed_layout() {
     let resize = encode(&ClientMessage::Resize {
         size: size(300, 24),
+        request: 2,
     });
-    // Length 5, tag 8, 300 columns, 24 rows.
-    assert_eq!(resize.unwrap(), [0, 0, 0, 5, 8, 1, 44, 0, 24]);
+    // Length 13, tag 8, 300 columns, 24 rows, request 2.
+    assert_eq!(
+        resize.unwrap(),
+        [0, 0, 0, 13, 8, 1, 44, 0, 24, 0, 0, 0, 0, 0, 0, 0, 2]
+    );
+
+    let attach = encode(&ClientMessage::Attach { request: 1 });
+    // Length 9, tag 7, request 1.
+    assert_eq!(attach.unwrap(), [0, 0, 0, 9, 7, 0, 0, 0, 0, 0, 0, 0, 1]);
 
     let palette = encode(&ClientMessage::SetPalette {
         palette: Box::new(light_palette()),
@@ -243,12 +254,15 @@ fn pty_messages_have_a_fixed_layout() {
         size: size(80, 24),
         resync: true,
         more: false,
+        answers: 2,
         bytes: b"hi".to_vec(),
     });
-    // Length 9, tag 6, 80 columns, 24 rows, resync, no more parts, then the bytes.
+    // Length 17, tag 6, 80 columns, 24 rows, resync, no more parts, request 2, then the bytes.
     assert_eq!(
         snapshot.unwrap(),
-        [0, 0, 0, 9, 6, 0, 80, 0, 24, 1, 0, b'h', b'i']
+        [
+            0, 0, 0, 17, 6, 0, 80, 0, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, b'h', b'i'
+        ]
     );
 
     let report = encode(&HolderMessage::TerminalReport(

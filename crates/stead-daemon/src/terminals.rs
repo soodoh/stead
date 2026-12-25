@@ -359,6 +359,11 @@ impl Inner {
                     }
                 }
                 RunnerOutcome::Unreachable => {
+                    for event in inbox.try_iter() {
+                        if let RunnerEvent::Command(RunnerCommand::Attach { reply, .. }) = event {
+                            let _ = reply.send(Err(not_attachable()));
+                        }
+                    }
                     entries.insert(terminal_id, TerminalEntry::Incompatible);
                 }
                 RunnerOutcome::Removed => {
@@ -583,7 +588,16 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
     match connect_with_grace(&holder.paths.socket, grace) {
         Ok(client) if client.protocol_version() == PROTOCOL_VERSION => {
             let version = client.protocol_version();
-            let already_exited = holder.state == HolderState::Exited;
+            // A Steady that couldn't speak to the holder left it `Incompatible`, whatever it was
+            // before. Its exit was stored together with how the Terminal ended.
+            let already_exited = holder.state == HolderState::Exited
+                || matches!(
+                    stored.state,
+                    TerminalState::Ended {
+                        reason: TerminalEndReason::Exited { .. }
+                            | TerminalEndReason::Signaled { .. }
+                    }
+                );
             let holder_id = holder.id.clone();
             // Another version of Steady may not have been able to speak to it.
             stored.attachable = true;
@@ -592,8 +606,9 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
                 .context
                 .database
                 .write(move |tx| {
-                    if !already_exited {
-                        holders::answered(tx, &holder_id, version)?;
+                    holders::answered(tx, &holder_id, version)?;
+                    if already_exited {
+                        holders::ended(tx, &holder_id, HolderState::Exited)?;
                     }
                     db_terminals::update_live(tx, &stored_clone, now)?;
                     Ok(())
@@ -601,7 +616,6 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
                 .map_err(io::Error::other)?;
 
             let _ = client.read_from(holder.cursor);
-            let _ = client.attach();
 
             let terminal_id = stored.id.clone();
             let record = stored.to_record();
@@ -855,7 +869,6 @@ impl Terminals {
                     })
                     .map_err(|error| format!("cannot record spawned Terminal: {error}"))?;
                 let _ = client.read_from(0);
-                let _ = client.attach();
                 self.inner
                     .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
                         context: Arc::clone(&self.inner.context),
@@ -871,11 +884,7 @@ impl Terminals {
                         on_ended: request.on_ended,
                         on_finish,
                     })
-                    .map_err(|error| format!("cannot start Terminal runner: {error}"))?;
-                if self.close_if_deleted(&terminal_id, request.ephemeral) {
-                    return Err("its Project or Thread was deleted".to_owned());
-                }
-                Ok(())
+                    .map_err(|error| format!("cannot start Terminal runner: {error}"))
             });
         if let Err(message) = started {
             self.inner.entries().remove(&terminal_id);
@@ -888,6 +897,10 @@ impl Terminals {
             });
             self.abandon_holder(holder_id);
             return Err(spawn_failed(message));
+        }
+        if self.close_if_deleted(&terminal_id, request.ephemeral) {
+            // Its runner ends the holder.
+            return Err(spawn_failed("its Project or Thread was deleted".to_owned()));
         }
         Ok(record)
     }
@@ -936,6 +949,7 @@ impl Terminals {
                     });
                     if !asked {
                         entries.remove(terminal_id);
+                        drop(entries);
                         return self.delete_closed(terminal_id);
                     }
                     drop(entries);
@@ -961,11 +975,13 @@ impl Terminals {
     fn delete_closed(&self, terminal_id: &TerminalId) -> Result<(), RequestError> {
         let now = (self.inner.context.clock)();
         let id = terminal_id.clone();
-        let deleted = self
-            .inner
-            .context
-            .database
-            .write(move |tx| db_terminals::delete(tx, &id, now));
+        let deleted = self.inner.context.database.write(move |tx| {
+            if !db_terminals::delete(tx, &id, now)? {
+                // An ephemeral one has only its index record.
+                db_terminals::delete_index_record(tx, &id, now)?;
+            }
+            Ok(())
+        });
         if let Err(error) = deleted {
             tracing::error!(%terminal_id, %error, "cannot delete a closed Terminal");
         }
@@ -1157,7 +1173,6 @@ impl Terminals {
         }
 
         let _ = client.read_from(0);
-        let _ = client.attach();
         let registered =
             self.inner
                 .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {

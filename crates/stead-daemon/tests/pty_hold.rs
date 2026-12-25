@@ -65,6 +65,7 @@ impl Holder {
             reports: Vec::new(),
             records: Vec::new(),
             inputs: 0,
+            requests: 0,
         }
     }
 
@@ -110,6 +111,7 @@ struct Client {
     reports: Vec<TerminalReport>,
     records: Vec<(Seq, Record)>,
     inputs: usize,
+    requests: u64,
 }
 
 impl Client {
@@ -155,8 +157,14 @@ impl Client {
     #[track_caller]
     fn attach(&mut self) {
         let before = self.snapshots.len();
-        self.holder.attach().unwrap();
+        self.requests += 1;
+        self.holder.attach(self.requests).unwrap();
         self.until("the snapshot", |client| client.snapshots.len() > before);
+    }
+
+    fn resize(&mut self, size: PtySize) {
+        self.requests += 1;
+        self.holder.resize(size, self.requests).unwrap();
     }
 
     #[track_caller]
@@ -264,7 +272,7 @@ fn a_resize_and_its_snapshot_are_one_step() {
         client.view.screen().cursor_position() == (4, 0)
     });
 
-    client.holder.resize(size(100, 30)).unwrap();
+    client.resize(size(100, 30));
     client.until("the snapshot", |client| client.snapshots.len() > 1);
     assert_eq!(client.snapshots.last(), Some(&(size(100, 30), true)));
     // The snapshot is of the resized screen, where the line fits, and has nothing after it yet.
@@ -276,7 +284,7 @@ fn a_resize_and_its_snapshot_are_one_step() {
     client.until_shown("ready\n30 100");
 
     // To the size it has already: the program notices nothing, and the output goes on.
-    client.holder.resize(size(100, 30)).unwrap();
+    client.resize(size(100, 30));
     client.until("the snapshot", |client| client.snapshots.len() > 2);
     assert_eq!(client.snapshots.last(), Some(&(size(100, 30), false)));
 }
@@ -343,7 +351,7 @@ fn a_program_that_asks_is_told_about_a_resize() {
     client.attach();
     client.until_shown("ready");
     assert_eq!(holder.file("first"), "\x1b[48;24;80;0;0t");
-    client.holder.resize(size(100, 30)).unwrap();
+    client.resize(size(100, 30));
     assert_eq!(holder.file("resized"), "\x1b[48;30;100;0;0t");
 }
 
@@ -442,7 +450,7 @@ fn the_exit_and_the_last_screen_stay_until_steady_acknowledges_the_exit() {
     );
     client.attach();
     assert_eq!(client.text(), "bye\nlast words: bye");
-    client.holder.resize(size(40, 10)).unwrap();
+    client.resize(size(40, 10));
     client.until("the snapshot", |client| client.snapshots.len() > 1);
     assert_eq!(client.text(), "bye\nlast words: bye");
 

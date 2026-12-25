@@ -1837,17 +1837,7 @@ fn a_terminal_whose_holder_steady_can_speak_to_again_is_attachable_again() {
     drop(steady);
 
     // Another version of Steady couldn't speak to the holder.
-    let terminal_id = terminal.id.clone();
-    open_database(&home)
-        .write(move |tx| {
-            let mut stored = db_terminals::get(tx, &terminal_id)?.unwrap();
-            stored.attachable = false;
-            let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
-            db_terminals::update_live(tx, &stored, now)?;
-            let holder_id = stored.holder_id.unwrap();
-            holders::incompatible(tx, &holder_id, Some(PROTOCOL_VERSION + 1))
-        })
-        .unwrap();
+    mark_incompatible(&home, &terminal.id);
 
     let steady = home.start(steady_options(&home));
     let (client, _) = home.connect();
@@ -2139,4 +2129,280 @@ fn a_terminal_whose_project_is_deleted_while_it_starts_leaves_nothing_behind() {
         let left = open_database(&home).read(holders::abandoned_by_terminals);
         left.unwrap().is_empty().then_some(())
     });
+}
+
+/// Sets a Terminal and its holder to what a Steady leaves that couldn't speak to the holder.
+fn mark_incompatible(home: &Home, terminal_id: &TerminalId) {
+    let terminal_id = terminal_id.clone();
+    open_database(home)
+        .write(move |tx| {
+            let mut stored = db_terminals::get(tx, &terminal_id)?.unwrap();
+            stored.attachable = false;
+            let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+            db_terminals::update_live(tx, &stored, now)?;
+            let holder_id = stored.holder_id.unwrap();
+            holders::incompatible(tx, &holder_id, Some(PROTOCOL_VERSION + 1))
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_ended_terminal_restarts_and_closes_after_its_holder_was_incompatible() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index = client.subscribe_environment_index();
+    let exited = |record: &TerminalRecord| {
+        let reason = TerminalEndReason::Exited { code: 3 };
+        record.state == TerminalState::Ended { reason }
+    };
+    let [restarted, closed] = [(); 2].map(|()| {
+        let terminal = steady
+            .terminals()
+            .spawn(command(&project_id, &repo, "echo last words; exit 3"))
+            .unwrap();
+        wait_for_index_record(&client, index, &terminal.id, "the exit", exited);
+        terminal.id
+    });
+    drop(client);
+    drop(steady);
+    mark_incompatible(&home, &restarted);
+    mark_incompatible(&home, &closed);
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    for id in [&restarted, &closed] {
+        assert_eq!(registered(&home, id)[0].state, HolderState::Exited);
+        let view = ViewMirror::attach(&client, id, size(80, 24));
+        assert!(view.text().contains("last words"), "{}", view.text());
+    }
+    let restart = client.request(RequestBody::TerminalRestart {
+        terminal_id: restarted.clone(),
+    });
+    assert_eq!(
+        outcome(&client, restart),
+        Outcome::Result(ResponseBody::TerminalRestarted)
+    );
+
+    // Closing the other must not wait for an exit that came long ago.
+    let (done, is_done) = mpsc::channel();
+    let terminals = Arc::clone(steady.terminals());
+    thread::spawn(move || done.send(terminals.close(&closed)));
+    assert_eq!(is_done.recv_timeout(PATIENCE), Ok(Ok(())));
+    steady.terminals().close(&restarted).unwrap();
+    wait_for("every holder to end", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+}
+
+/// A holder that a test plays itself, for what a real one does only by chance.
+struct ScriptedHolder {
+    listener: UnixListener,
+}
+
+/// Steady's connection to a [`ScriptedHolder`].
+struct ScriptedConnection {
+    stream: UnixStream,
+    decoder: holder_protocol::Decoder<ClientMessage>,
+}
+
+impl ScriptedHolder {
+    /// Registers a running Terminal of 80 by 24 that this holds. Steady must not be running.
+    fn register(home: &Home, project_id: &ProjectId, terminal_id: &TerminalId) -> Self {
+        let id = HolderId::new("01HOLD00000000000SCRIPTED0").unwrap();
+        let paths = HolderPaths::from_dirs(&home.paths().runtime, &home.paths().state, &id);
+        fs::create_dir_all(paths.socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let cwd = home.paths().data.to_string_lossy().into_owned();
+        let stored = StoredTerminal {
+            id: terminal_id.clone(),
+            project_id: project_id.clone(),
+            thread_id: None,
+            kind: TerminalKind::Shell,
+            on_exit: TerminalOnExit::Keep,
+            launch_cwd: cwd.clone(),
+            command: TerminalCommand::Shell,
+            title: None,
+            cwd,
+            foreground_program: None,
+            size: size(80, 24),
+            state: TerminalState::Running,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+            holder_id: Some(id.clone()),
+        };
+        let holder = Holder {
+            id,
+            kind: HolderKind::Pty,
+            owner: HolderOwner::Terminal(terminal_id.clone()),
+            paths,
+            pid: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+            state: HolderState::Running,
+            cursor: 0,
+        };
+        open_database(home)
+            .write(move |tx| {
+                holders::insert(tx, &holder)?;
+                let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+                db_terminals::create(tx, &stored, now)
+            })
+            .unwrap();
+        Self { listener }
+    }
+
+    /// Takes Steady's next connection, up to its `Hello`.
+    fn accept(&self) -> ScriptedConnection {
+        let (stream, _) = self.listener.accept().unwrap();
+        let mut connection = ScriptedConnection {
+            stream,
+            decoder: holder_protocol::Decoder::new(),
+        };
+        let hello = connection.next();
+        assert!(matches!(hello, Some(ClientMessage::Hello { .. })));
+        connection
+    }
+}
+
+impl ScriptedConnection {
+    fn send(&mut self, message: &HolderMessage) {
+        // Steady may have gone.
+        let _ = self
+            .stream
+            .write_all(&holder_protocol::encode(message).unwrap());
+    }
+
+    fn welcome(&mut self) {
+        self.send(&HolderMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+        });
+    }
+
+    fn snapshot(&mut self, size: PtySize, resync: bool, answers: u64) {
+        self.send(&HolderMessage::Snapshot {
+            size,
+            resync,
+            more: false,
+            answers,
+            bytes: format!("{} wide", size.columns).into_bytes(),
+        });
+    }
+
+    /// Steady's next message, or `None` once it has closed the connection.
+    fn next(&mut self) -> Option<ClientMessage> {
+        let mut buf = [0; 4096];
+        loop {
+            if let Some(message) = self.decoder.next_message().unwrap() {
+                return Some(message);
+            }
+            match self.stream.read(&mut buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => self.decoder.push(&buf[..read]),
+            }
+        }
+    }
+}
+
+/// A home with a Project in it, and no Steady running.
+fn home_with_project() -> (Home, ProjectId) {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    drop(client);
+    drop(steady);
+    (home, project_id)
+}
+
+#[test]
+fn a_snapshot_nobody_asked_for_does_not_answer_an_attach() {
+    let (home, project_id) = home_with_project();
+    let terminal_id = TerminalId::new("01TERM00000000000SCRIPTED0");
+    let holder = ScriptedHolder::register(&home, &project_id, &terminal_id);
+    thread::spawn(move || {
+        let mut steady = holder.accept();
+        steady.welcome();
+        let mut now = PtySize::new(80, 24).unwrap();
+        let mut answered = 0;
+        while let Some(message) = steady.next() {
+            match message {
+                ClientMessage::Attach { request } => {
+                    steady.snapshot(now, false, request);
+                    answered = request;
+                }
+                ClientMessage::Resize { size, request } => {
+                    // Steady had read too slowly, so this one was on its way already.
+                    steady.snapshot(now, true, answered);
+                    // If that passed for the answer, Steady would act on it before this one.
+                    thread::sleep(Duration::from_millis(50));
+                    steady.snapshot(size, true, request);
+                    (now, answered) = (size, request);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let mut first = ViewMirror::attach(&client, &terminal_id, size(80, 24));
+    for asked in [size(120, 40), size(100, 30), size(90, 20)] {
+        let view = ViewMirror::attach(&client, &terminal_id, asked);
+        assert_eq!(view.size, asked);
+        assert!(view.text().contains(&format!("{} wide", asked.columns)));
+    }
+    // The View that was attached already starts over from each of them.
+    first.until(&client, "the last size", |view| view.size == size(90, 20));
+    drop(client);
+    drop(steady);
+}
+
+#[test]
+fn attaching_while_steady_loses_touch_with_the_holder_says_it_is_not_attachable() {
+    let (home, project_id) = home_with_project();
+    let terminal_id = TerminalId::new("01TERM00000000000SCRIPTED0");
+    let holder = ScriptedHolder::register(&home, &project_id, &terminal_id);
+    let (connecting, is_connecting) = mpsc::channel();
+    let (attaching, is_attaching) = mpsc::channel();
+    let played = thread::spawn(move || {
+        let mut first = holder.accept();
+        first.welcome();
+        assert!(first.next().is_some());
+        drop(first);
+        let mut second = holder.accept();
+        connecting.send(()).unwrap();
+        is_attaching.recv().unwrap();
+        // Another program took the holder's place, say.
+        second.send(&HolderMessage::Rejected {
+            protocol_version: PROTOCOL_VERSION + 1,
+            reason: "another version".to_owned(),
+        });
+        holder
+    });
+
+    let _steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    is_connecting.recv_timeout(PATIENCE).unwrap();
+    let attach = client.attach_terminal(terminal_id.clone(), size(80, 24));
+    // Until it waits for the runner. If this is too short, it finds the Terminal marked already.
+    thread::sleep(Duration::from_millis(200));
+    attaching.send(()).unwrap();
+    let error = loop {
+        if let ClientEvent::SubscribeFailed {
+            subscription_id,
+            error,
+        } = next_event(&client)
+            && subscription_id == attach
+        {
+            break error;
+        }
+    };
+    assert_eq!(error.code, ErrorCode::TerminalNotAttachable);
+    drop(played.join().unwrap());
 }

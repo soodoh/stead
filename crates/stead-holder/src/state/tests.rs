@@ -800,11 +800,16 @@ fn size(columns: u16, rows: u16) -> PtySize {
     PtySize::new(columns, rows).unwrap()
 }
 
-fn snapshot(size: PtySize, resync: bool, bytes: &[u8]) -> HolderMessage {
+fn attach(request: u64) -> ClientMessage {
+    ClientMessage::Attach { request }
+}
+
+fn snapshot(size: PtySize, resync: bool, answers: u64, bytes: &[u8]) -> HolderMessage {
     HolderMessage::Snapshot {
         size,
         resync,
         more: false,
+        answers,
         bytes: bytes.to_vec(),
     }
 }
@@ -833,14 +838,11 @@ fn attached() -> (Holder, SteadyConn) {
     let mut holder = Holder::pty();
     let conn = holder.steady();
     let state = &mut holder.state;
-    assert_eq!(
-        state.steady_message(conn, ClientMessage::Attach),
-        Received::Continue
-    );
+    assert_eq!(state.steady_message(conn, attach(1)), Received::Continue);
     assert!(work(state, b""));
     assert_eq!(
         state.next_for_steady(conn),
-        Step::Ready(vec![snapshot(size(80, 24), true, b"")])
+        Step::Ready(vec![snapshot(size(80, 24), true, 1, b"")])
     );
     (holder, conn)
 }
@@ -848,8 +850,11 @@ fn attached() -> (Holder, SteadyConn) {
 #[test]
 fn a_pipe_holder_refuses_what_only_a_pty_holder_takes() {
     for message in [
-        ClientMessage::Attach,
-        ClientMessage::Resize { size: size(80, 24) },
+        attach(1),
+        ClientMessage::Resize {
+            size: size(80, 24),
+            request: 1,
+        },
         ClientMessage::SetPalette {
             palette: Box::default(),
         },
@@ -869,7 +874,7 @@ fn steady_gets_the_output_that_follows_its_snapshot() {
     state.terminal_output(b"before");
     assert_eq!(state.next_for_steady(conn), Step::Wait);
 
-    state.steady_message(conn, ClientMessage::Attach);
+    state.steady_message(conn, attach(1));
     assert!(work(state, b"screen"));
     assert!(!work(state, b""), "one snapshot is enough");
     state.terminal_output(b"af");
@@ -877,7 +882,7 @@ fn steady_gets_the_output_that_follows_its_snapshot() {
     assert_eq!(
         state.next_for_steady(conn),
         Step::Ready(vec![
-            snapshot(size(80, 24), true, b"screen"),
+            snapshot(size(80, 24), true, 1, b"screen"),
             wrote(b"after")
         ])
     );
@@ -889,17 +894,17 @@ fn attaching_again_leaves_no_gap_in_the_output() {
     let (mut holder, conn) = attached();
     let state = &mut holder.state;
     state.terminal_output(b"one");
-    state.steady_message(conn, ClientMessage::Attach);
+    state.steady_message(conn, attach(2));
     assert!(work(state, b"one"));
     state.terminal_output(b"two");
     // The snapshot that still waits answers this one too.
-    state.steady_message(conn, ClientMessage::Attach);
+    state.steady_message(conn, attach(3));
     assert!(!work(state, b""));
     assert_eq!(
         state.next_for_steady(conn),
         Step::Ready(vec![
             wrote(b"one"),
-            snapshot(size(80, 24), false, b"one"),
+            snapshot(size(80, 24), false, 3, b"one"),
             wrote(b"two"),
         ])
     );
@@ -909,19 +914,19 @@ fn attaching_again_leaves_no_gap_in_the_output() {
 fn a_resize_replaces_what_steady_has_not_read_yet() {
     let (mut holder, conn) = attached();
     let state = &mut holder.state;
-    state.steady_message(conn, ClientMessage::Attach);
+    state.steady_message(conn, attach(2));
     assert!(work(state, b"80 wide"));
     state.terminal_output(b"80 wide");
-    for columns in [100, 120] {
+    for (columns, request) in [(100, 3), (120, 4)] {
         let size = size(columns, 24);
-        state.steady_message(conn, ClientMessage::Resize { size });
+        state.steady_message(conn, ClientMessage::Resize { size, request });
     }
     assert!(work(state, b"120 wide"));
     state.terminal_output(b"more");
     assert_eq!(
         state.next_for_steady(conn),
         Step::Ready(vec![
-            snapshot(size(120, 24), true, b"120 wide"),
+            snapshot(size(120, 24), true, 4, b"120 wide"),
             wrote(b"more")
         ])
     );
@@ -931,21 +936,22 @@ fn a_resize_replaces_what_steady_has_not_read_yet() {
 fn a_resize_during_a_snapshot_gets_a_snapshot_of_its_own() {
     let (mut holder, conn) = attached();
     let state = &mut holder.state;
-    let resize = |columns| ClientMessage::Resize {
+    let resize = |columns, request| ClientMessage::Resize {
         size: size(columns, 24),
+        request,
     };
-    state.steady_message(conn, resize(100));
+    state.steady_message(conn, resize(100, 2));
     let Step::Ready(first) = state.terminal_work() else {
         panic!("the holder ended");
     };
     assert_eq!((first.resize, first.snapshot), (Some(size(100, 24)), true));
-    state.steady_message(conn, resize(120));
+    state.steady_message(conn, resize(120, 3));
     state.snapshot_taken(size(100, 24), true, b"100 wide".to_vec());
 
     assert!(work(state, b"120 wide"));
     assert_eq!(
         state.next_for_steady(conn),
-        Step::Ready(vec![snapshot(size(120, 24), true, b"120 wide")])
+        Step::Ready(vec![snapshot(size(120, 24), true, 3, b"120 wide")])
     );
 }
 
@@ -953,18 +959,19 @@ fn a_resize_during_a_snapshot_gets_a_snapshot_of_its_own() {
 fn snapshots_of_the_same_size_dont_pile_up() {
     let (mut holder, conn) = attached();
     let state = &mut holder.state;
-    for _ in 0..3 {
-        state.steady_message(conn, ClientMessage::Resize { size: size(80, 24) });
+    for request in 2..5 {
+        let size = size(80, 24);
+        state.steady_message(conn, ClientMessage::Resize { size, request });
         let Step::Ready(TerminalWork { snapshot: true, .. }) = state.terminal_work() else {
             panic!("no snapshot wanted");
         };
-        state.snapshot_taken(size(80, 24), false, b"screen".to_vec());
+        state.snapshot_taken(size, false, b"screen".to_vec());
         state.terminal_output(b".");
     }
     assert_eq!(
         state.next_for_steady(conn),
         Step::Ready(vec![
-            snapshot(size(80, 24), false, b"screen"),
+            snapshot(size(80, 24), false, 4, b"screen"),
             wrote(b"...")
         ])
     );
@@ -1006,9 +1013,46 @@ fn a_steady_that_falls_behind_gets_a_snapshot_once_it_has_caught_up() {
     assert_eq!(
         state.next_for_steady(conn),
         Step::Ready(vec![
-            snapshot(size(80, 24), true, b"screen"),
+            snapshot(size(80, 24), true, 1, b"screen"),
             wrote(b"after")
         ])
+    );
+}
+
+#[test]
+fn a_snapshot_that_steady_did_not_ask_for_does_not_pass_for_an_answer() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    state.terminal_output(&vec![b'x'; MAX_WAITING_OUTPUT + 1]);
+    assert_eq!(state.next_for_steady(conn), Step::Ready(vec![]));
+    assert!(work(state, b"80 wide"));
+    // It is on its way when Steady asks for another size.
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![snapshot(size(80, 24), true, 1, b"80 wide")])
+    );
+    let size = size(120, 24);
+    state.steady_message(conn, ClientMessage::Resize { size, request: 2 });
+    assert!(work(state, b"120 wide"));
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![snapshot(size, true, 2, b"120 wide")])
+    );
+}
+
+#[test]
+fn an_attach_after_a_resize_is_answered_at_the_new_size() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    state.steady_message(conn, attach(2));
+    assert!(work(state, b"80 wide"));
+    let size = size(120, 24);
+    state.steady_message(conn, ClientMessage::Resize { size, request: 3 });
+    state.steady_message(conn, attach(4));
+    assert!(work(state, b"120 wide"));
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![snapshot(size, true, 4, b"120 wide")])
     );
 }
 
@@ -1016,7 +1060,7 @@ fn a_steady_that_falls_behind_gets_a_snapshot_once_it_has_caught_up() {
 fn a_snapshot_goes_only_to_the_connection_that_asked() {
     let mut holder = Holder::pty();
     let old = holder.steady();
-    holder.state.steady_message(old, ClientMessage::Attach);
+    holder.state.steady_message(old, attach(1));
     let new = holder.steady();
     let state = &mut holder.state;
     assert!(!work(state, b""));
@@ -1030,7 +1074,7 @@ fn a_large_snapshot_is_sent_in_parts() {
     let mut holder = Holder::pty();
     let conn = holder.steady();
     let state = &mut holder.state;
-    state.steady_message(conn, ClientMessage::Attach);
+    state.steady_message(conn, attach(1));
     assert!(work(state, &vec![b'x'; 2 * SNAPSHOT_PART_LEN + 1]));
     let Step::Ready(parts) = state.next_for_steady(conn) else {
         panic!("no snapshot");
@@ -1057,7 +1101,7 @@ fn a_snapshot_that_cant_be_taken_closes_the_connection() {
     let mut holder = Holder::pty();
     let conn = holder.steady();
     let state = &mut holder.state;
-    state.steady_message(conn, ClientMessage::Attach);
+    state.steady_message(conn, attach(1));
     state.snapshot_failed();
     assert_eq!(state.next_for_steady(conn), Step::Close);
 }
@@ -1122,11 +1166,11 @@ fn the_exit_comes_after_everything_the_program_wrote() {
     assert!(work(state, b"last screen"));
     assert_eq!(
         state.next_for_steady(conn),
-        Step::Ready(vec![snapshot(size(80, 24), true, b"last screen"), exit])
+        Step::Ready(vec![snapshot(size(80, 24), true, 1, b"last screen"), exit])
     );
 
     // The last screen stays until the exit is acknowledged.
-    state.steady_message(conn, ClientMessage::Attach);
+    state.steady_message(conn, attach(1));
     assert!(work(state, b"last screen"));
     assert_eq!(
         state.steady_message(conn, ClientMessage::Acknowledge { seq: 1 }),

@@ -40,9 +40,11 @@ pub(super) struct Feed {
     live: bool,
     /// Whether the terminal's thread has to take a snapshot for it.
     wants_snapshot: bool,
-    /// Whether the terminal's thread is taking one now. What Steady asks for meanwhile can't
-    /// count on it.
-    taking_snapshot: bool,
+    /// The newest request when the terminal's thread began to take one, if it is taking one now.
+    /// What Steady asks for meanwhile can't count on it.
+    taking_snapshot: Option<u64>,
+    /// The number of Steady's newest request.
+    last_request: u64,
     /// Whether output was dropped because it read too slowly. It gets a snapshot once it has
     /// taken everything it was sent.
     behind: bool,
@@ -70,11 +72,19 @@ pub(crate) struct TerminalWork {
 }
 
 impl Feed {
-    fn attach(&mut self) {
-        // One that waits, and the output behind it, are as good as a new one.
-        if !self.has_snapshot_waiting() {
+    fn attach(&mut self, request: u64) {
+        self.last_request = request;
+        // One that waits, and the output behind it, are as good as a new one. But if a resize is
+        // still to be applied, its snapshot answers this too.
+        if self.wants_snapshot || !self.waiting_snapshot_answers(request) {
             self.want_snapshot();
         }
+    }
+
+    fn resize(&mut self, request: u64) {
+        self.last_request = request;
+        // Always a new one: one that waits may have the old size.
+        self.want_snapshot();
     }
 
     fn want_snapshot(&mut self) {
@@ -82,15 +92,20 @@ impl Feed {
         self.behind = false;
     }
 
-    fn has_snapshot_waiting(&self) -> bool {
-        self.waiting
-            .iter()
-            .any(|message| matches!(message, HolderMessage::Snapshot { .. }))
+    /// Has the snapshot that waits answer `request`. Returns whether there is one.
+    fn waiting_snapshot_answers(&mut self, request: u64) -> bool {
+        self.waiting.iter_mut().any(|message| match message {
+            HolderMessage::Snapshot { answers, .. } => {
+                *answers = request;
+                true
+            }
+            _ => false,
+        })
     }
 
     /// Whether a snapshot is still to come that Steady asked for or needs.
     pub(super) fn is_owed_snapshot(&self) -> bool {
-        self.wants_snapshot || self.taking_snapshot || self.behind
+        self.wants_snapshot || self.taking_snapshot.is_some() || self.behind
     }
 
     pub(super) fn has_failed(&self) -> bool {
@@ -98,14 +113,14 @@ impl Feed {
     }
 
     fn snapshot(&mut self, size: PtySize, resized: bool, bytes: Vec<u8>) {
-        if !mem::take(&mut self.taking_snapshot) {
+        let Some(answers) = self.taking_snapshot.take() else {
             return;
-        }
+        };
         let resync = resized || !self.live;
         if resync {
             // Every View starts again from the snapshot, so nothing before it is needed.
             self.drop_waiting();
-        } else if self.has_snapshot_waiting() {
+        } else if self.waiting_snapshot_answers(answers) {
             return;
         }
         self.live = true;
@@ -113,6 +128,7 @@ impl Feed {
             size,
             resync,
             more: false,
+            answers,
             bytes,
         });
     }
@@ -172,6 +188,7 @@ fn push_in_parts(messages: &mut Vec<HolderMessage>, message: HolderMessage) {
         HolderMessage::Snapshot {
             size,
             resync,
+            answers,
             bytes,
             ..
         } if bytes.len() > SNAPSHOT_PART_LEN => {
@@ -184,6 +201,7 @@ fn push_in_parts(messages: &mut Vec<HolderMessage>, message: HolderMessage) {
                         size,
                         resync,
                         more: index + 1 < parts,
+                        answers,
                         bytes: part.to_vec(),
                     }),
             );
@@ -199,11 +217,10 @@ impl<C> HolderState<C> {
             return Received::Close;
         };
         match message {
-            ClientMessage::Attach => steady.feed.attach(),
-            ClientMessage::Resize { size } => {
+            ClientMessage::Attach { request } => steady.feed.attach(request),
+            ClientMessage::Resize { size, request } => {
                 terminal.resize = Some(size);
-                // Always a new one: one that waits may have the old size.
-                steady.feed.want_snapshot();
+                steady.feed.resize(request);
             }
             ClientMessage::SetPalette { palette } => terminal.palette = Some(palette),
             _ => return Received::Close,
@@ -219,7 +236,9 @@ impl<C> HolderState<C> {
         let mut snapshot = false;
         if let Some(steady) = self.steady.as_mut().filter(|steady| !steady.closed) {
             snapshot = mem::take(&mut steady.feed.wants_snapshot);
-            steady.feed.taking_snapshot |= snapshot;
+            if snapshot {
+                steady.feed.taking_snapshot = Some(steady.feed.last_request);
+            }
         }
         Step::Ready(TerminalWork {
             palette: terminal.palette.take(),

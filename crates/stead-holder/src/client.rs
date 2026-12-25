@@ -304,15 +304,17 @@ impl HolderClient {
     }
 
     /// Asks a PTY holder for a [`HolderMessage::Snapshot`] of its Terminal, and for the output
-    /// from there on.
-    pub fn attach(&self) -> Result<(), ClientError> {
-        self.writer.attach()
+    /// from there on. The snapshot names this `request`, or a later one: each has a higher number
+    /// than the one before it on the connection.
+    pub fn attach(&self, request: u64) -> Result<(), ClientError> {
+        self.writer.attach(request)
     }
 
     /// Resizes a PTY holder's Terminal and asks for a [`HolderMessage::Snapshot`] taken right
-    /// after that, as one step, and for the output from there on.
-    pub fn resize(&self, size: PtySize) -> Result<(), ClientError> {
-        self.writer.resize(size)
+    /// after that, as one step, and for the output from there on. The `request` is numbered as in
+    /// [`attach`](Self::attach).
+    pub fn resize(&self, size: PtySize, request: u64) -> Result<(), ClientError> {
+        self.writer.resize(size, request)
     }
 
     /// Sets the colours a PTY holder answers its program's queries with.
@@ -383,15 +385,17 @@ impl HolderWriter {
     }
 
     /// Asks a PTY holder for a [`HolderMessage::Snapshot`] of its Terminal, and for the output
-    /// from there on.
-    pub fn attach(&self) -> Result<(), ClientError> {
-        self.send(&ClientMessage::Attach)
+    /// from there on. The snapshot names this `request`, or a later one: each has a higher number
+    /// than the one before it on the connection.
+    pub fn attach(&self, request: u64) -> Result<(), ClientError> {
+        self.send(&ClientMessage::Attach { request })
     }
 
     /// Resizes a PTY holder's Terminal and asks for a [`HolderMessage::Snapshot`] taken right
-    /// after that, as one step, and for the output from there on.
-    pub fn resize(&self, size: PtySize) -> Result<(), ClientError> {
-        self.send(&ClientMessage::Resize { size })
+    /// after that, as one step, and for the output from there on. The `request` is numbered as in
+    /// [`attach`](Self::attach).
+    pub fn resize(&self, size: PtySize, request: u64) -> Result<(), ClientError> {
+        self.send(&ClientMessage::Resize { size, request })
     }
 
     /// Sets the colours a PTY holder answers its program's queries with.
@@ -489,6 +493,7 @@ impl HolderReader {
                 size,
                 resync,
                 more,
+                answers,
                 bytes: part,
             } = message
             else {
@@ -500,6 +505,7 @@ impl HolderReader {
                     size,
                     resync,
                     more,
+                    answers,
                     bytes: std::mem::take(&mut self.snapshot),
                 }));
             }
@@ -642,6 +648,7 @@ mod tests {
             size: PtySize::new(80, 24).unwrap(),
             resync: true,
             more,
+            answers: 1,
             bytes: bytes.to_vec(),
         };
         let (stream, mut holder) = UnixStream::pair().unwrap();

@@ -219,8 +219,8 @@ pub(super) fn spawn_runner(
         record: init.record,
         stored: init.stored,
         holder_size,
-        snapshot_owed: true,
-        requested_size: None,
+        owed: None,
+        last_request: 0,
         rejected_size: None,
         must_resync: true,
         snapshot_buf: Vec::new(),
@@ -272,6 +272,14 @@ enum Dropped {
     Unreachable,
 }
 
+/// A snapshot that the holder was asked for.
+struct OwedSnapshot {
+    /// The request's number.
+    request: u64,
+    /// The size it asks for, if it is a resize.
+    size: Option<TerminalSize>,
+}
+
 struct PtyRunner {
     context: Arc<Context>,
     writer: HolderWriter,
@@ -286,11 +294,11 @@ struct PtyRunner {
     record: TerminalRecord,
     stored: Option<StoredTerminal>,
     holder_size: TerminalSize,
-    /// Whether a snapshot that the runner asked for is still to come. It asks for one at a time,
-    /// so that it knows which request a snapshot answers.
-    snapshot_owed: bool,
-    /// The size that request asks for, if it is a resize.
-    requested_size: Option<TerminalSize>,
+    /// The snapshot that the runner asked for and that is still to come. It asks for one at a
+    /// time.
+    owed: Option<OwedSnapshot>,
+    /// The number of the runner's last request for a snapshot.
+    last_request: u64,
     /// The size the holder last declined, which happens when its emulator has no memory for it.
     /// It isn't asked for again until the Views want another.
     rejected_size: Option<TerminalSize>,
@@ -325,6 +333,7 @@ struct PtyRunner {
 impl PtyRunner {
     fn run(mut self) {
         let mut finish_outcome = RunnerOutcome::Removed;
+        self.update_holder();
         loop {
             if self.check_timers() {
                 break;
@@ -589,13 +598,14 @@ impl PtyRunner {
                 size,
                 resync,
                 more,
+                answers,
                 bytes,
             } => {
                 self.snapshot_buf.extend_from_slice(&bytes);
                 if !more {
                     let bytes = std::mem::take(&mut self.snapshot_buf);
                     let size = terminal_size(size);
-                    self.handle_snapshot(size, resync, bytes);
+                    self.handle_snapshot(size, resync, answers, bytes);
                 }
                 LoopAction::Continue
             }
@@ -627,7 +637,7 @@ impl PtyRunner {
         }
     }
 
-    fn handle_snapshot(&mut self, size: TerminalSize, resync: bool, bytes: Vec<u8>) {
+    fn handle_snapshot(&mut self, size: TerminalSize, resync: bool, answers: u64, bytes: Vec<u8>) {
         self.reconnects = 0;
         let size_changed = size != self.holder_size;
         self.holder_size = size;
@@ -635,14 +645,24 @@ impl PtyRunner {
             self.record.size = size;
             self.publish_within(REPORT_PUBLISH_INTERVAL);
         }
-        self.snapshot_owed = false;
-        self.rejected_size = self.requested_size.take().filter(|asked| *asked != size);
         let snapshot = TerminalSnapshot { size, bytes };
         if resync || size_changed || std::mem::take(&mut self.must_resync) {
             self.must_resync = false;
             for view in &self.live_views {
                 view.sink.send_resync(view.view, snapshot.clone());
             }
+        }
+        // The holder also sends one unasked, when Steady read too slowly. It can be from before
+        // what the runner asked for, and then the answer is still to come.
+        if self
+            .owed
+            .as_ref()
+            .is_some_and(|owed| answers < owed.request)
+        {
+            return;
+        }
+        if let Some(owed) = self.owed.take() {
+            self.rejected_size = owed.size.filter(|asked| *asked != size);
         }
         // While another resize is due, those that wait get the snapshot after it.
         if self.size_to_ask_for().is_none() {
@@ -781,8 +801,7 @@ impl PtyRunner {
         tracing::warn!(terminal_id = %self.record.id, "connected to a PTY holder anew");
         self.writer = writer;
         self.snapshot_buf.clear();
-        self.snapshot_owed = false;
-        self.requested_size = None;
+        self.owed = None;
         self.must_resync = true;
         if let Some(palette) = &self.palette {
             let _ = self.writer.set_palette(palette);
@@ -861,10 +880,18 @@ impl PtyRunner {
         let now = (self.context.clock)();
         self.record.attachable = false;
         let holder_id = self.holder_id.clone();
-        self.update_stored(move |tx, stored| {
-            holders::incompatible(tx, &holder_id, None)?;
-            db_terminals::update_live(tx, stored, now)
+        let exists = self.update_stored(move |tx, stored| {
+            let exists = db_terminals::update_live(tx, stored, now)?;
+            if exists {
+                holders::incompatible(tx, &holder_id, None)?;
+            }
+            Ok(exists)
         });
+        if !exists {
+            // Its Project or Thread was deleted, and the supervisor ends its holder.
+            self.fail_pending_views(unknown_terminal);
+            return RunnerOutcome::Removed;
+        }
         self.fail_pending_views(not_attachable);
         RunnerOutcome::Unreachable
     }
@@ -1064,7 +1091,7 @@ impl PtyRunner {
     /// Asks the holder for the size and the snapshot that the Views need, if they need any.
     /// While it owes a snapshot already, that has to come first, and then this is called again.
     fn update_holder(&mut self) {
-        if self.snapshot_owed {
+        if self.owed.is_some() {
             return;
         }
         let resize = self.size_to_ask_for();
@@ -1072,13 +1099,16 @@ impl PtyRunner {
         if resize.is_none() && !views_wait && !self.must_resync {
             return;
         }
+        self.last_request += 1;
         // If this fails, the next connection asks again.
         let _ = match resize {
-            Some(size) => self.writer.resize(pty_size(size)),
-            None => self.writer.attach(),
+            Some(size) => self.writer.resize(pty_size(size), self.last_request),
+            None => self.writer.attach(self.last_request),
         };
-        self.snapshot_owed = true;
-        self.requested_size = resize;
+        self.owed = Some(OwedSnapshot {
+            request: self.last_request,
+            size: resize,
+        });
     }
 
     fn update_view(
