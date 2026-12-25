@@ -385,22 +385,46 @@ struct V1Row {
     ended: Option<i64>,
     /// Whether it holds `step-start`, as a step of the model's does and a `!command` doesn't.
     by_the_model: bool,
-    /// What became of the compaction, if it is a step that 1.x ran one after.
+    /// What became of the compaction, if it is a step that 1.x ran one after and 2.x's import
+    /// dropped its summary step.
     compaction: Option<Compaction>,
+    /// How a `summary: true` step that 2.x's import kept in `session_message` reads as a 1.x
+    /// asked compaction.
+    kept_summary: Option<KeptSummary>,
 }
 
-/// What became of a compaction that 1.x ran after a step.
+/// How a kept `summary: true` step reads when 1.x ran its asked compaction during a `tool-calls`
+/// step (or duplicated a dropped summary for the same request).
+#[derive(Clone, Copy)]
+enum KeptSummary {
+    /// It wrote its summary and the run went on (to another user message, or because `finish` was
+    /// `"unknown"` or `"tool-calls"`).
+    SummaryInRun { ended_at: i64 },
+    /// It wrote its summary and ended the run.
+    CompactionEnd { completes: bool },
+    /// It wrote its summary with no `completed` time, so 1.x reads it as `Body::Quiet`.
+    Quiet,
+    /// A second summary sharing the same request as an earlier dropped summary that ended the run.
+    DuplicateSummary,
+    /// It wrote no summary (stopped, failed, aborted, or still running).
+    Unwritten,
+}
+
+/// What became of a compaction that 1.x ran after a step, whose summary step 2.x's import
+/// dropped.
 enum Compaction {
     /// It wrote its summary after the step overflowed the context, which explains why the step
     /// records neither a `finish` nor an error. One written after another step says nothing of
     /// that step.
     SummarizedOverflow,
     /// One that the user asked for while a step that called a tool still ran wrote its summary,
-    /// with no prompt or report left unanswered after the run was last seen going.
+    /// with no prompt or report left unanswered after the run was last seen going. `at` is when
+    /// the run was last seen going, so later prompts and reports still start their own Turn.
     Completed { at: i64 },
-    /// Its summary step ended without writing one, or wrote one after a prompt or report arrived
-    /// once the step ended, which ended the run. `overflow` says whether the step overflowed the
-    /// context, rather than recorded a `finish`.
+    /// Its summary step ended without writing one (`at` is when it ended), or wrote one after a
+    /// prompt or report arrived once the step ended (`at` is when the summary step was made, so
+    /// later messages aren't absorbed). `overflow` says whether the step overflowed the context,
+    /// rather than recorded a `finish`.
     Stopped {
         overflow: bool,
         at: i64,
@@ -739,6 +763,7 @@ impl<'a> Database<'a> {
                 let at = rows.iter().position(|other| other.place() > row.place());
                 at.unwrap_or(rows.len())
             };
+            let kept: BTreeSet<String> = rows.iter().map(|row| row.id.clone()).collect();
             for (row, parts) in dropped {
                 parts_of.insert(row.id.clone(), parts);
                 rows.insert(insertion_index(&rows, &row), row);
@@ -746,7 +771,11 @@ impl<'a> Database<'a> {
             reverted_at = reverted_from
                 .as_ref()
                 .map(|from| insertion_index(&rows, from));
-            v1_rows = self.v1_rows(session, reverted_from.as_ref().map(|from| from.id.as_str()))?;
+            v1_rows = self.v1_rows(
+                session,
+                &kept,
+                reverted_from.as_ref().map(|from| from.id.as_str()),
+            )?;
         }
         let mut messages: Vec<Message> = Vec::new();
         // The same messages as `messages`, in a 1.x session.
@@ -786,7 +815,43 @@ impl<'a> Database<'a> {
                 .map(|part| json(part))
                 .collect::<Result<Vec<_>, _>>()?;
             let (seq, body) = match kind {
-                Some(kind) => (seq, v2_body(kind, data, parts, v1_row.as_ref())),
+                Some(kind) => {
+                    let body = match v1_row.as_ref().and_then(|row| row.kept_summary) {
+                        Some(kept)
+                            if matches!(kept, KeptSummary::DuplicateSummary)
+                                || step_goes_on(&messages) =>
+                        {
+                            match kept {
+                                KeptSummary::CompactionEnd { completes } => {
+                                    Body::CompactionEnd { completes }
+                                }
+                                KeptSummary::SummaryInRun { ended_at } => {
+                                    Body::SummaryInRun { ended_at }
+                                }
+                                KeptSummary::Quiet | KeptSummary::DuplicateSummary => Body::Quiet,
+                                KeptSummary::Unwritten => {
+                                    if let Some(object) = data.as_object_mut() {
+                                        object.remove("content");
+                                    }
+                                    let mut body = v2_body(kind, data, Vec::new(), v1_row.as_ref());
+                                    if let Body::Assistant(step) = &mut body {
+                                        // 2.x's import fills `time.completed` from `time_updated`
+                                        // even when 1.x never saw the summary end; match `v1_body`.
+                                        step.completed_at =
+                                            v1_row.as_ref().and_then(|row| row.ended);
+                                        if step.completed_at.is_none() {
+                                            step.cut_off = false;
+                                            step.imported_stop = None;
+                                        }
+                                    }
+                                    body
+                                }
+                            }
+                        }
+                        _ => v2_body(kind, data, parts, v1_row.as_ref()),
+                    };
+                    (seq, body)
+                }
                 None if session.is_v1 => {
                     let message = V1Message::new(id.clone(), created, &data, &parts);
                     let asked = message.summary_on().and_then(|parent| {
@@ -849,6 +914,7 @@ impl<'a> Database<'a> {
     fn v1_rows(
         &self,
         session: &Session,
+        kept: &BTreeSet<String>,
         reverted_from: Option<&str>,
     ) -> Result<BTreeMap<String, V1Row>, ReaderError> {
         if !self.has_v1 {
@@ -872,8 +938,77 @@ impl<'a> Database<'a> {
             has_finish: bool,
             summary: Option<Summary>,
         }
+        struct V1RunTracker<'a> {
+            last_step: Option<(&'a str, Option<i64>)>,
+            run_seen_at: Option<i64>,
+            last_waiting_at: Option<i64>,
+            waiting_after_step_end: bool,
+            /// The compaction request whose dropped summary ended `last_step`, cleared on the next
+            /// non-summary step or message awaiting an answer.
+            ended_by_dropped_request: Option<&'a str>,
+        }
+        impl<'a> V1RunTracker<'a> {
+            fn new() -> Self {
+                Self {
+                    last_step: None,
+                    run_seen_at: None,
+                    last_waiting_at: None,
+                    waiting_after_step_end: false,
+                    ended_by_dropped_request: None,
+                }
+            }
+            fn record_step(&mut self, id: &'a str, ended: Option<i64>) {
+                self.last_step = Some((id, ended));
+                self.run_seen_at = ended;
+                self.last_waiting_at = None;
+                self.waiting_after_step_end = false;
+                self.ended_by_dropped_request = None;
+            }
+            fn record_waiting(&mut self, created: i64) {
+                self.last_waiting_at = self.last_waiting_at.max(Some(created));
+                if self
+                    .last_step
+                    .and_then(|(_, ended)| ended)
+                    .is_some_and(|end| created >= end)
+                {
+                    self.waiting_after_step_end = true;
+                }
+                self.ended_by_dropped_request = None;
+            }
+            fn advance_seen(&mut self, ended: Option<i64>) {
+                if let Some(at) = ended
+                    && !self.waiting_after_step_end
+                {
+                    self.run_seen_at = self.run_seen_at.map(|current| current.max(at));
+                }
+            }
+            fn end_run(&mut self, dropped_request: Option<&'a str>) {
+                self.last_step = None;
+                self.ended_by_dropped_request = dropped_request;
+            }
+            fn record_unwritten_stop(
+                &mut self,
+                after_step: &mut BTreeMap<String, Compaction>,
+                step_id: &str,
+                overflow: bool,
+                ended: Option<i64>,
+                error: Option<&Failure>,
+                dropped_request: Option<&'a str>,
+            ) {
+                if let Some(at) = ended {
+                    after_step
+                        .entry(step_id.to_owned())
+                        .or_insert(Compaction::Stopped {
+                            overflow,
+                            at,
+                            error: error.cloned(),
+                        });
+                }
+                self.end_run(ended.and(dropped_request));
+            }
+        }
         let mut by_the_model = BTreeSet::new();
-        let mut prompt_ids = BTreeSet::new();
+        let mut waiting_ids = BTreeSet::new();
         // Each compaction request in 1.x's rows, by message id.
         let mut requests: BTreeMap<String, CompactionRequest> = BTreeMap::new();
         // Whether each compaction that 1.x started itself was for an overflow, by its request.
@@ -932,10 +1067,10 @@ impl<'a> Database<'a> {
                     }
                 }
                 "file" | "subtask" => {
-                    prompt_ids.insert(part.message);
+                    waiting_ids.insert(part.message);
                 }
                 _ if part.awaits_answer => {
-                    prompt_ids.insert(part.message);
+                    waiting_ids.insert(part.message);
                 }
                 _ => {}
             }
@@ -1011,84 +1146,100 @@ impl<'a> Database<'a> {
             })
             .collect();
 
-        // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls:
-        // keep track of when the run was last seen going and whether a prompt or report arrived
-        // since it ended, because 2.x's import drops every summary step.
+        // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls.
+        // 2.6.7 only drops the first summary whose `parentID` is a compaction request (attaching
+        // its end to `last_step`); every other summary is kept in `session_message` and carries
+        // its own `KeptSummary`.
         let mut after_step = BTreeMap::new();
-        let mut last_step: Option<(&str, Option<i64>)> = None;
-        let mut run_seen_at: Option<i64> = None;
-        let mut last_prompt_at: Option<i64> = None;
-        let mut prompt_after_step_end = false;
-        let advance_seen =
-            |run_seen_at: &mut Option<i64>, prompt_after_step_end: bool, ended: Option<i64>| {
-                if let Some(at) = ended
-                    && !prompt_after_step_end
-                {
-                    *run_seen_at = run_seen_at.map(|current| current.max(at));
-                }
-            };
+        let mut kept_summaries = BTreeMap::new();
+        let mut tracker = V1RunTracker::new();
         for (index, message) in live.iter().enumerate() {
             if message.is_step {
                 let Some(summary) = &message.summary else {
-                    last_step = Some((message.id.as_str(), message.ended));
-                    run_seen_at = message.ended;
-                    last_prompt_at = None;
-                    prompt_after_step_end = false;
+                    tracker.record_step(message.id.as_str(), message.ended);
                     continue;
                 };
                 let wrote_summary = summary.finish.is_some() && !summary.has_error;
                 if let Some(asked) = asked_at(&v1_messages[..index], &summary.parent) {
-                    let Some((step_id, _)) = last_step else {
+                    let is_kept = kept.contains(&message.id);
+                    let Some((step_id, _)) = tracker.last_step else {
+                        if is_kept
+                            && tracker.ended_by_dropped_request == Some(summary.parent.as_str())
+                        {
+                            kept_summaries
+                                .insert(message.id.clone(), KeptSummary::DuplicateSummary);
+                        }
                         continue;
                     };
-                    let Some(seen) = run_seen_at.filter(|&seen| asked < seen) else {
+                    let Some(seen) = tracker.run_seen_at.filter(|&seen| asked < seen) else {
                         continue;
                     };
-                    let completes = last_prompt_at.is_none_or(|sent| sent < seen);
+                    let completes = tracker.last_waiting_at.is_none_or(|sent| sent < seen);
                     let ended_at =
                         summary_end(summary.finish.as_deref(), summary.has_error, message.ended);
-                    match ended_at {
-                        Some(at) if went_on_to_answer(&v1_messages, index, &summary.parent, at) => {
-                            advance_seen(&mut run_seen_at, prompt_after_step_end, Some(at));
-                        }
-                        Some(at) if completes => {
-                            after_step
-                                .entry(step_id.to_owned())
-                                .or_insert(Compaction::Completed { at });
-                            last_step = None;
-                        }
-                        Some(at) => {
-                            after_step
-                                .entry(step_id.to_owned())
-                                .or_insert(Compaction::Stopped {
-                                    overflow: false,
-                                    at,
-                                    error: None,
-                                });
-                            last_step = None;
-                        }
-                        // Match `AskedSummary::read` -> `v1_body`: a summary with `finish` and no
-                        // error (even `"unknown"` or `"tool-calls"`) doesn't stop the run; one
-                        // without `completed` is `Body::Quiet` and skipped by `look_back`.
-                        None if wrote_summary => {
-                            advance_seen(&mut run_seen_at, prompt_after_step_end, message.ended);
-                        }
-                        None => match message.ended {
-                            Some(at) => {
+                    if is_kept {
+                        let outcome = match ended_at {
+                            Some(at)
+                                if went_on_to_answer(&v1_messages, index, &summary.parent, at) =>
+                            {
+                                tracker.advance_seen(Some(at));
+                                KeptSummary::SummaryInRun { ended_at: at }
+                            }
+                            Some(_) => {
+                                tracker.end_run(None);
+                                KeptSummary::CompactionEnd { completes }
+                            }
+                            // Match `AskedSummary::read` -> `v1_body`: a summary with `finish` and
+                            // no error (even `"unknown"` or `"tool-calls"`) doesn't stop the run;
+                            // one without `completed` is `Body::Quiet` and skipped by `look_back`.
+                            None if wrote_summary => {
+                                tracker.advance_seen(message.ended);
+                                message.ended.map_or(KeptSummary::Quiet, |ended_at| {
+                                    KeptSummary::SummaryInRun { ended_at }
+                                })
+                            }
+                            None => {
+                                tracker.end_run(None);
+                                KeptSummary::Unwritten
+                            }
+                        };
+                        kept_summaries.insert(message.id.clone(), outcome);
+                    } else {
+                        match ended_at {
+                            Some(at)
+                                if went_on_to_answer(&v1_messages, index, &summary.parent, at) =>
+                            {
+                                tracker.advance_seen(Some(at));
+                            }
+                            Some(_) if completes => {
+                                after_step
+                                    .entry(step_id.to_owned())
+                                    .or_insert(Compaction::Completed { at: seen });
+                                tracker.end_run(Some(summary.parent.as_str()));
+                            }
+                            Some(_) => {
                                 after_step.entry(step_id.to_owned()).or_insert(
                                     Compaction::Stopped {
                                         overflow: false,
-                                        at,
-                                        error: summary.error.clone(),
+                                        at: message.created,
+                                        error: None,
                                     },
                                 );
-                                last_step = None;
+                                tracker.end_run(Some(summary.parent.as_str()));
                             }
-                            None => last_step = None,
-                        },
+                            None if wrote_summary => tracker.advance_seen(message.ended),
+                            None => tracker.record_unwritten_stop(
+                                &mut after_step,
+                                step_id,
+                                false,
+                                message.ended,
+                                summary.error.as_ref(),
+                                Some(summary.parent.as_str()),
+                            ),
+                        }
                     }
                 } else if let Some(&overflow) = auto_requests.get(&summary.parent) {
-                    let Some((step_id, _)) = last_step else {
+                    let Some((step_id, _)) = tracker.last_step else {
                         continue;
                     };
                     if wrote_summary {
@@ -1097,31 +1248,20 @@ impl<'a> Database<'a> {
                                 .entry(step_id.to_owned())
                                 .or_insert(Compaction::SummarizedOverflow);
                         }
-                        advance_seen(&mut run_seen_at, prompt_after_step_end, message.ended);
+                        tracker.advance_seen(message.ended);
                     } else {
-                        match message.ended {
-                            Some(at) => {
-                                after_step.entry(step_id.to_owned()).or_insert(
-                                    Compaction::Stopped {
-                                        overflow,
-                                        at,
-                                        error: summary.error.clone(),
-                                    },
-                                );
-                                last_step = None;
-                            }
-                            None => last_step = None,
-                        }
+                        tracker.record_unwritten_stop(
+                            &mut after_step,
+                            step_id,
+                            overflow,
+                            message.ended,
+                            summary.error.as_ref(),
+                            None,
+                        );
                     }
                 }
-            } else if message.is_user && prompt_ids.contains(&message.id) {
-                last_prompt_at = last_prompt_at.max(Some(message.created));
-                if last_step
-                    .and_then(|(_, ended)| ended)
-                    .is_some_and(|end| message.created >= end)
-                {
-                    prompt_after_step_end = true;
-                }
+            } else if message.is_user && waiting_ids.contains(&message.id) {
+                tracker.record_waiting(message.created);
             }
         }
 
@@ -1132,6 +1272,7 @@ impl<'a> Database<'a> {
                     ended: message.ended,
                     by_the_model: by_the_model.contains(&message.id),
                     compaction: after_step.remove(&message.id),
+                    kept_summary: kept_summaries.remove(&message.id),
                 };
                 (message.id.clone(), row)
             })
@@ -1359,6 +1500,20 @@ fn is_dropped(id: &str, data: &Value, parts: &[String], commands: &BTreeSet<Stri
         }
         _ => false,
     }
+}
+
+/// Whether the messages before a kept 1.x summary step end in a step whose run goes on after its
+/// tool calls.
+fn step_goes_on(before: &[Message]) -> bool {
+    before
+        .iter()
+        .rev()
+        .find_map(|message| match &message.body {
+            Body::Assistant(step) => Some(step.goes_on_after_its_calls()),
+            Body::Idle(_) | Body::CompactionEnd { .. } => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// When a 1.x summary step ended, if it wrote its summary. Not if it finished to call a tool or
