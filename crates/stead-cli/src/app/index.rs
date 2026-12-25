@@ -50,7 +50,7 @@ pub(crate) struct ThreadRecord {
     /// What its Harness session can do now, by the names of `stead-harness`'s capabilities, as
     /// far as Steady says.
     pub(crate) capabilities: Vec<String>,
-    /// When something last happened in it.
+    /// When its owner last acted in it, or a Turn that they started ended.
     pub(crate) updated_at: Option<Timestamp>,
 }
 

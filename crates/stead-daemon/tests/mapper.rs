@@ -16,9 +16,9 @@ use stead_daemon::mapper::{
     process_ended,
 };
 use stead_harness::{
-    AccessLevel, Anchor, Command, CommandId, ContentBlock, Event, EventKind, MessageId,
-    NativeSessionId, ReasoningId, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
-    Timestamp as HarnessTimestamp, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
+    AccessLevel, Anchor, Command, CommandBody, CommandId, ContentBlock, Event, EventKind,
+    MessageId, NativeSessionId, ReasoningId, SessionEvent, SubagentOutcome, SubagentScope,
+    SwitchCause, Timestamp as HarnessTimestamp, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
     TurnOutcome as HarnessOutcome,
 };
 use stead_protocol::codec::MAX_FRAME_LEN;
@@ -286,6 +286,10 @@ fn mode(access_level: AccessLevel, plan_mode: bool) -> EventKind {
     }
 }
 
+fn set_level(level: AccessLevel) -> CommandBody {
+    CommandBody::SetAccessLevel { level }
+}
+
 fn mode_update(access_level: Option<wire::AccessLevel>, plan_mode: Option<bool>) -> StateUpdates {
     StateUpdates {
         mode: Some(ModeUpdate {
@@ -301,8 +305,8 @@ fn how_a_harness_started_does_not_undo_the_changes_it_was_asked_for() {
     use wire::AccessLevel::{AutoAcceptEdits, Supervised};
 
     let mut state = MappingState::new(0);
-    state.expect_plan_mode(true);
-    state.expect_access_level(AutoAcceptEdits);
+    state.expect_change(&CommandBody::SetPlanMode { enabled: true });
+    state.expect_change(&set_level(AccessLevel::AutoAcceptEdits));
 
     let (state, updates) = step(state, mode(AccessLevel::Supervised, false));
     assert_eq!(updates, StateUpdates::default());
@@ -322,11 +326,11 @@ fn a_level_the_harness_refused_or_swapped_for_another_gives_way_to_the_one_in_fo
 
     let (mut state, _) = step(MappingState::new(0), mode(AccessLevel::FullAccess, false));
     // It says again what holds.
-    state.expect_access_level(wire::AccessLevel::Auto);
+    state.expect_change(&set_level(AccessLevel::Auto));
     let (mut state, updates) = step(state, mode(AccessLevel::FullAccess, false));
     assert_eq!(updates, mode_update(Some(FullAccess), Some(false)));
 
-    state.expect_access_level(wire::AccessLevel::Auto);
+    state.expect_change(&set_level(AccessLevel::Auto));
     let (_, updates) = step(state, mode(AccessLevel::Supervised, false));
     assert_eq!(updates, mode_update(Some(Supervised), Some(false)));
 }
@@ -341,14 +345,20 @@ fn only_a_model_the_harness_changed_to_by_itself_is_the_threads() {
 
     // Claude first says which model it runs once the effort is changed, by its full name.
     let mut state = MappingState::new(0);
-    state.expect_effort("low".to_owned());
+    state.expect_change(&CommandBody::SetEffort {
+        effort: "low".to_owned(),
+    });
     let (mut state, updates) = step(state, model("claude-opus-5-6", Some("low")));
     assert_eq!(updates, quiet);
-    state.expect_effort("high".to_owned());
+    state.expect_change(&CommandBody::SetEffort {
+        effort: "high".to_owned(),
+    });
     let (mut state, updates) = step(state, model("claude-opus-5-6", Some("high")));
     assert_eq!(updates, quiet);
     // The Thread keeps the alias that it was given.
-    state.expect_model("haiku".to_owned());
+    state.expect_change(&CommandBody::SetModel {
+        model: "haiku".to_owned(),
+    });
     let (state, updates) = step(state, model("claude-haiku-5-5", Some("high")));
     assert_eq!(updates, quiet);
 
@@ -428,6 +438,47 @@ fn a_subagent_given_more_work_in_a_later_turn_stays_where_it_was() {
         (&first.id, &first.turn_id, &first.anchor)
     );
     assert!(first.turn_id.is_some() && first.anchor.is_some());
+}
+
+#[test]
+fn what_another_program_wrote_does_not_end_the_subagents_that_run() {
+    let mut new_id = sequential_ids();
+    let start = EventKind::SubagentStarted {
+        subagent: SubagentScope::new("s1"),
+        call_id: None,
+        description: "count".to_owned(),
+        agent_type: None,
+        prompt: None,
+    };
+    let state = map_event(MappingState::new(0), &Event::new(start), &mut new_id).state;
+    let now = Timestamp::from_unix_millis(0).unwrap();
+    let event = |kind| SessionEvent {
+        event: Event::new(kind),
+        timestamp: None,
+    };
+    let unknown = EventKind::Unrecognized {
+        wire_type: None,
+        raw: Value::Null,
+    };
+    let mapped = map_external_events(state, &[event(unknown)], now, &mut new_id);
+    assert_eq!(mapped.entries, []);
+
+    let hello = EventKind::UserMessage {
+        command_id: None,
+        content: vec![ContentBlock::text("Hello")],
+    };
+    let mapped = map_external_events(mapped.state, &[event(hello)], now, &mut new_id);
+    let is_status = |entry: &stead_daemon::mapper::ExternalEntry| {
+        matches!(
+            entry.body,
+            EntryBody::Patch {
+                patch: Patch::SetStatus { .. },
+                ..
+            }
+        )
+    };
+    assert!(!mapped.entries.is_empty() && !mapped.entries.iter().any(is_status));
+    assert!(mapped.state.is_subagent_running(&SubagentScope::new("s1")));
 }
 
 #[test]

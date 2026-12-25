@@ -6,11 +6,8 @@
 //! with the entries it produced, the adapter's state and the spool cursor. The entries have
 //! no seq or timestamp: the ingest transaction assigns both.
 //!
-//! The requests that send, interrupt, answer/dismiss requests, and change plan mode update the
-//! state too, through [`MappingState::user_message_accepted`],
-//! [`MappingState::user_interrupted`], [`MappingState::resolve_request`], and
-//! [`MappingState::expect_plan_mode`]. A copy held across transactions would overwrite what
-//! they saved.
+//! Requests change the state too, such as one that sends a message or answers a question. A copy
+//! held across transactions would overwrite what they saved.
 //!
 //! [`process_ended`] settles what the Harness leaves open when its process ends, including
 //! cancelling open requests and clearing live Background work.
@@ -23,11 +20,11 @@ use stead_harness::request::{
     ApprovalOption, ApprovalOptionKind, Question, QuestionDefault, RequestId,
 };
 use stead_harness::{
-    AccessLevel as HarnessAccessLevel, Anchor, Attachment, BackgroundWork as HarnessBackgroundWork,
+    Anchor, Attachment, BackgroundWork as HarnessBackgroundWork,
     BackgroundWorkKind as HarnessBackgroundWorkKind,
-    BackgroundWorkReport as HarnessBackgroundWorkReport, Capabilities, Command, CommandId,
-    ContentBlock, Event, EventKind, HarnessCommand as HarnessCmd,
-    HarnessCommandKind as HarnessCmdKind, MessageId, NativeSessionId, NoticeLevel, PlanContent,
+    BackgroundWorkReport as HarnessBackgroundWorkReport, Capabilities, Command, CommandBody,
+    CommandId, ContentBlock, Event, EventKind, HarnessCommand as LiveCommand,
+    HarnessCommandKind as LiveCommandKind, MessageId, NativeSessionId, NoticeLevel, PlanContent,
     ReasoningId, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
     TodoItem as HarnessTodoItem, TodoStatus as HarnessTodoStatus, ToolCallId, ToolCallStatus,
     ToolKind, TurnCause as HarnessTurnCause, TurnOutcome,
@@ -44,6 +41,8 @@ use stead_protocol::thread_log::{
     QuestionPrompt, Resolution, SubagentId, Todo, TodoStatus, TurnCause, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
+
+use crate::harnesses::adapter::wire_access_level;
 
 /// What the mapper remembers about one Thread between events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,15 +80,9 @@ pub struct MappingState {
     /// Approvals and questions still waiting for an answer, keyed by Harness request id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     open_requests: BTreeMap<RequestId, OpenRequest>,
-    /// Live `plan` item ids for the current Turn, one per scope.
-    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
-    live_plans: LivePerScope,
-    /// Live `todo_list` item ids for the current Turn, one per scope.
-    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
-    live_todos: LivePerScope,
-    /// Live `context_usage` item ids for the current Turn, one per scope.
-    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
-    live_context_usage: LivePerScope,
+    /// The items of the current Turn that are rewritten in place.
+    #[serde(skip_serializing_if = "LiveItems::is_empty")]
+    live: LiveItems,
     /// Whether the Thread is waiting for a usage-limit reset.
     #[serde(skip_serializing_if = "is_false")]
     usage_limited: bool,
@@ -133,6 +126,25 @@ fn default_tool_kind() -> log::ToolKind {
     log::ToolKind::Other
 }
 
+/// The items that Steady keeps one of per Turn, and rewrites as they change. Each scope has its
+/// own, since a Subagent plans apart from the agent that started it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct LiveItems {
+    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
+    plans: LivePerScope,
+    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
+    todos: LivePerScope,
+    #[serde(skip_serializing_if = "LivePerScope::is_empty")]
+    context_usage: LivePerScope,
+}
+
+impl LiveItems {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One live item id per scope (root Thread or nested Subagent), JSON-safe because the root
 /// slot is stored separately from the string-keyed map.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,11 +176,6 @@ impl LivePerScope {
             }
         }
     }
-
-    fn clear(&mut self) {
-        self.root = None;
-        self.scoped.clear();
-    }
 }
 
 /// A Subagent tracked across its start, scoped events, finish, and possible re-start.
@@ -186,7 +193,9 @@ struct TrackedSubagent {
     /// The Turn its item was created in, which it keeps when the item is created again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_id: Option<TurnId>,
-    /// The anchor its item was created with, which it keeps too.
+    /// The Harness session its item was created in, and the anchor, which it keeps too.
+    #[serde(default)]
+    session_index: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anchor: Option<HarnessAnchor>,
     status: ItemStatus,
@@ -530,29 +539,19 @@ impl MappingState {
         self.last_turn_interrupted = false;
     }
 
-    /// Records that Steady sent a `SetPlanMode { enabled }` command to the running or launching
-    /// process, so an earlier `mode_changed` report doesn't clobber the Thread's plan mode before
-    /// the Harness executes it.
-    pub fn expect_plan_mode(&mut self, enabled: bool) {
-        self.pending_plan_mode = Some(enabled);
-    }
-
-    /// Records that Steady sent a `SetAccessLevel { level }` command to the running or launching
-    /// process, so an earlier `mode_changed` report doesn't clobber the Thread's access level.
-    pub fn expect_access_level(&mut self, level: AccessLevel) {
-        self.pending_access_level = Some(level);
-    }
-
-    /// Records that Steady sent a `SetModel { model }` command to the running or launching
-    /// process, so an earlier `model_changed` report doesn't clobber the Thread's model.
-    pub fn expect_model(&mut self, model: String) {
-        self.pending_model = Some(model);
-    }
-
-    /// Records that Steady sent a `SetEffort { effort }` command to the running or launching
-    /// process, so an earlier `model_changed` report doesn't clobber the Thread's effort.
-    pub fn expect_effort(&mut self, effort: String) {
-        self.pending_effort = Some(effort);
+    /// Records a command that Steady has for the process, if it is one that changes the access
+    /// level, plan mode, model or effort. Until the Harness has carried it out, what it reports
+    /// about that may be how it was before.
+    pub fn expect_change(&mut self, command: &CommandBody) {
+        match command {
+            CommandBody::SetAccessLevel { level } => {
+                self.pending_access_level = Some(wire_access_level(*level));
+            }
+            CommandBody::SetPlanMode { enabled } => self.pending_plan_mode = Some(*enabled),
+            CommandBody::SetModel { model } => self.pending_model = Some(model.clone()),
+            CommandBody::SetEffort { effort } => self.pending_effort = Some(effort.clone()),
+            _ => {}
+        }
     }
 
     /// Records that an open approval or question was resolved by Steady, returning its Thread log
@@ -672,10 +671,14 @@ pub fn map_external_events(
     mut new_id: impl FnMut() -> Ulid,
 ) -> ExternalMapped {
     let marker_id = ItemId::new(new_id().to_string());
+    // The Subagents that run belong to the Thread's own process, and end with it at the latest.
+    let (running, ended) = std::mem::take(&mut state.subagents)
+        .into_iter()
+        .partition(|(_, subagent)| subagent.is_running());
     let mut ext_state = MappingState {
         session_index: state.session_index,
         scopes: std::mem::take(&mut state.scopes),
-        subagents: std::mem::take(&mut state.subagents),
+        subagents: ended,
         unrecognized: state.unrecognized,
         ..MappingState::default()
     };
@@ -769,6 +772,7 @@ pub fn map_external_events(
 
     state.scopes = ext_state.scopes;
     state.subagents = ext_state.subagents;
+    state.subagents.extend::<BTreeMap<_, _>>(running);
     state.unrecognized = ext_state.unrecognized;
     ExternalMapped {
         state,
@@ -956,7 +960,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                         ToolCallStatus::Completed => ItemStatus::Completed,
                         _ => ItemStatus::Failed,
                     };
-                    self.complete(open.item_id, status);
+                    self.set_status(open.item_id, status);
                 }
             }
             EventKind::ApprovalRequested {
@@ -1062,21 +1066,21 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             EventKind::PlanUpdated { plan } => {
                 let text = plan_markdown(plan);
                 let scope = self.event.scope.as_ref();
-                if let Some(item_id) = self.state.live_plans.get(scope).cloned() {
+                if let Some(item_id) = self.state.live.plans.get(scope).cloned() {
                     self.patch(item_id, cut_patch(Patch::SetPlan { text }));
                 } else {
                     let item_id = self.create(ItemKind::Plan { text });
-                    self.state.live_plans.set(scope, item_id);
+                    self.state.live.plans.set(scope, item_id);
                 }
             }
             EventKind::TodoUpdated { items } => {
                 let todos: Vec<Todo> = items.iter().map(log_todo).collect();
                 let scope = self.event.scope.as_ref();
-                if let Some(item_id) = self.state.live_todos.get(scope).cloned() {
+                if let Some(item_id) = self.state.live.todos.get(scope).cloned() {
                     self.patch(item_id, cut_patch(Patch::SetTodos { todos }));
                 } else {
                     let item_id = self.create(ItemKind::TodoList { todos });
-                    self.state.live_todos.set(scope, item_id);
+                    self.state.live.todos.set(scope, item_id);
                 }
             }
             EventKind::ContextUsage {
@@ -1084,7 +1088,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 window_tokens,
             } => {
                 let scope = self.event.scope.as_ref();
-                if let Some(item_id) = self.state.live_context_usage.get(scope).cloned() {
+                if let Some(item_id) = self.state.live.context_usage.get(scope).cloned() {
                     self.patch(
                         item_id,
                         Patch::SetContextUsage {
@@ -1097,7 +1101,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                         used_tokens: *used_tokens,
                         window_tokens: *window_tokens,
                     });
-                    self.state.live_context_usage.set(scope, item_id);
+                    self.state.live.context_usage.set(scope, item_id);
                 }
             }
             EventKind::UsageLimit { limit, resets_at } => {
@@ -1154,9 +1158,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             } => {}
             EventKind::SessionSwitched { .. } => {
                 self.state.session_index += 1;
-                self.state.live_plans.clear();
-                self.state.live_todos.clear();
-                self.state.live_context_usage.clear();
+                self.state.live = LiveItems::default();
             }
             EventKind::Unrecognized { wire_type, raw } => {
                 self.state.unrecognized += 1;
@@ -1317,7 +1319,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.replace_subagent_item(subagent);
             } else {
                 let item_id = tracked.item_id.clone();
-                self.complete(item_id, ItemStatus::InProgress);
+                self.set_status(item_id, ItemStatus::InProgress);
             }
             return;
         }
@@ -1338,6 +1340,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 model: None,
                 parent,
                 turn_id: self.state.turn_id.clone(),
+                session_index: self.state.session_index,
                 anchor: self.event.anchor.as_ref().map(harness_anchor),
                 status: ItemStatus::InProgress,
                 has_assistant_message: false,
@@ -1364,7 +1367,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             id: tracked.item_id.clone(),
             turn_id: None,
             scope: tracked.parent.clone(),
-            session_index: self.state.session_index,
+            session_index: tracked.session_index,
             anchor: tracked.anchor.clone(),
             origin: self.origin,
             rewound_by: None,
@@ -1424,19 +1427,19 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             };
             let (item, _) = cut_new_item(item);
             self.push(EntryBody::Create { item });
-            self.complete(msg_id, ItemStatus::Completed);
+            self.set_status(msg_id, ItemStatus::Completed);
         }
-        self.complete(item_id, status);
+        self.set_status(item_id, status);
     }
 
     fn close_open_items(&mut self) {
         let messages = std::mem::take(&mut self.state.messages).into_values();
         let reasoning = std::mem::take(&mut self.state.reasoning).into_values();
         for open in messages.chain(reasoning) {
-            self.complete(open.item_id, ItemStatus::Completed);
+            self.set_status(open.item_id, ItemStatus::Completed);
         }
         for open in std::mem::take(&mut self.state.tool_calls).into_values() {
-            self.complete(open.item_id, ItemStatus::Failed);
+            self.set_status(open.item_id, ItemStatus::Failed);
         }
         let running_subagents: Vec<ItemId> = self
             .state
@@ -1452,7 +1455,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             })
             .collect();
         for item_id in running_subagents {
-            self.complete(item_id, ItemStatus::Failed);
+            self.set_status(item_id, ItemStatus::Failed);
         }
         for (request_id, open) in std::mem::take(&mut self.state.open_requests) {
             self.resolve_cancelled(open);
@@ -1486,9 +1489,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.turn_due = false;
         self.state.usage_limited = false;
         self.state.last_turn_interrupted = false;
-        self.state.live_plans.clear();
-        self.state.live_todos.clear();
-        self.state.live_context_usage.clear();
+        self.state.live = LiveItems::default();
         if cause == TurnCause::Message {
             self.updates.owner_activity = true;
         }
@@ -1504,9 +1505,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.create(ItemKind::TurnFinished { outcome });
         self.state.turn_id = None;
         self.state.turn_cause = None;
-        self.state.live_plans.clear();
-        self.state.live_todos.clear();
-        self.state.live_context_usage.clear();
+        self.state.live = LiveItems::default();
         self.state.last_turn_interrupted = matches!(outcome, log::TurnOutcome::Interrupted { .. });
     }
 
@@ -1528,9 +1527,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.push(EntryBody::Create { item });
         self.state.turn_id = None;
         self.state.turn_cause = None;
-        self.state.live_plans.clear();
-        self.state.live_todos.clear();
-        self.state.live_context_usage.clear();
+        self.state.live = LiveItems::default();
         self.state.last_turn_interrupted = matches!(outcome, log::TurnOutcome::Interrupted { .. });
     }
 
@@ -1572,9 +1569,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.pending_effort = None;
         self.state.reported_mode = None;
         self.state.reported_model = None;
-        self.state.live_plans.clear();
-        self.state.live_todos.clear();
-        self.state.live_context_usage.clear();
+        self.state.live = LiveItems::default();
         if matches!(
             self.state.background_work,
             BackgroundWorkReport::Reported { ref entries } if !entries.is_empty()
@@ -1699,7 +1694,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if !open.anchored {
             self.anchor(open.item_id.clone());
         }
-        self.complete(open.item_id, ItemStatus::Completed);
+        self.set_status(open.item_id, ItemStatus::Completed);
     }
 
     /// Copies the event's anchor, if it has one, onto an existing item.
@@ -1717,7 +1712,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
     }
 
-    fn complete(&mut self, item_id: ItemId, status: ItemStatus) {
+    fn set_status(&mut self, item_id: ItemId, status: ItemStatus) {
         self.patch(item_id, Patch::SetStatus { status });
     }
 
@@ -1878,21 +1873,12 @@ fn wire_background_work_report(report: &HarnessBackgroundWorkReport) -> Backgrou
     }
 }
 
-fn wire_access_level(level: HarnessAccessLevel) -> AccessLevel {
-    match level {
-        HarnessAccessLevel::Supervised => AccessLevel::Supervised,
-        HarnessAccessLevel::AutoAcceptEdits => AccessLevel::AutoAcceptEdits,
-        HarnessAccessLevel::Auto => AccessLevel::Auto,
-        HarnessAccessLevel::FullAccess => AccessLevel::FullAccess,
-    }
-}
-
-fn wire_command(command: &HarnessCmd) -> HarnessCommand {
+fn wire_command(command: &LiveCommand) -> HarnessCommand {
     wire_thread::HarnessCommand {
         name: command.name.clone(),
         kind: match command.kind {
-            HarnessCmdKind::Command => HarnessCommandKind::Command,
-            HarnessCmdKind::Skill => HarnessCommandKind::Skill,
+            LiveCommandKind::Command => HarnessCommandKind::Command,
+            LiveCommandKind::Skill => HarnessCommandKind::Skill,
             _ => HarnessCommandKind::Command,
         },
         description: command.description.clone(),

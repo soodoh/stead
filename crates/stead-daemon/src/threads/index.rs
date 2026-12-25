@@ -41,18 +41,8 @@ pub struct ThreadIndexRecord {
     /// The Thread it was forked from or delegated by, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<ThreadId>,
-    /// Whether the Thread is pinned.
-    pub pinned: bool,
-    /// Whether the Thread is archived.
-    pub archived: bool,
     /// Whether no message or Turn has happened in it yet.
     pub empty: bool,
-    /// Unsent draft text, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub draft: Option<String>,
-    /// Tags on this Thread.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
     /// Live capabilities of the running Harness session (empty when no process runs), using the
     /// serde names of `stead_harness::Capability`.
     pub capabilities: Vec<String>,
@@ -139,11 +129,7 @@ pub fn publish(
         background_work,
         project_id: thread.project_id,
         parent_id,
-        pinned: false,
-        archived: false,
         empty,
-        draft: None,
-        tags: Vec::new(),
         capabilities,
         model: thread.model,
         effort: thread.effort,

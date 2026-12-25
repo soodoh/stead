@@ -11,7 +11,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use stead_harness::{Anchor, Capabilities, NativeSessionId, StateBlob};
+use stead_harness::{Anchor, Capabilities, Capability, NativeSessionId, StateBlob};
 use stead_holder::paths::HolderId;
 use stead_protocol::Timestamp;
 use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand};
@@ -147,6 +147,17 @@ fn insert(
         json::encode(state)?
     ])?;
     Ok(())
+}
+
+impl HarnessSession {
+    /// Whether a process runs it that has `capability`, as far as the Harness said.
+    pub fn supports(&self, capability: Capability) -> bool {
+        self.process.is_some()
+            && self
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| capabilities.supports(capability))
+    }
 }
 
 /// Follows a Thread's Harness to the session `native_id`, which it moved to by itself. That

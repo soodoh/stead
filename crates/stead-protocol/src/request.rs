@@ -230,7 +230,7 @@ pub enum RequestBody {
         /// One answer to each of the question's prompts.
         answers: Vec<PromptAnswer>,
     },
-    /// Dismisses an open question on a Thread without answering it, to reply in chat instead.
+    /// Dismisses an open question on a Thread without answering it, to reply with a message instead.
     /// Steady answers [`ResponseBody::QuestionDismissed`].
     QuestionDismiss {
         /// The Thread.

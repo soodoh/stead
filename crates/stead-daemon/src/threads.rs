@@ -564,12 +564,7 @@ pub fn stop_background_work(
         return Ok(unknown_thread());
     }
     let session = harness_sessions::current(tx, thread_id)?;
-    let supported = session.process.is_some()
-        && session
-            .capabilities
-            .as_ref()
-            .is_some_and(|caps| caps.supports(Capability::StopBackgroundWork));
-    if !supported {
+    if !session.supports(Capability::StopBackgroundWork) {
         return Ok(refuse(
             ErrorCode::UnsupportedCapability,
             "the running Harness does not support stopping Background work",
@@ -608,12 +603,7 @@ fn running_subagent(
         return Ok(Err(unknown_thread()));
     }
     let session = harness_sessions::current(tx, thread_id)?;
-    let supported = session.process.is_some()
-        && session
-            .capabilities
-            .as_ref()
-            .is_some_and(|caps| caps.supports(capability));
-    if !supported {
+    if !session.supports(capability) {
         return Ok(Err(refuse(
             ErrorCode::UnsupportedCapability,
             "the running Harness does not support this Subagent control",

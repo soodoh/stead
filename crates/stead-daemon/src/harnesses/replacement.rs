@@ -87,14 +87,27 @@ pub fn decide(situation: &Situation<'_>) -> Replacement {
     let is_outdated = situation.wanted.is_some() && situation.runs_with != situation.wanted;
     if !is_outdated && !situation.is_leaving_session && !situation.is_stale {
         Replacement::NotNeeded
-    // A background Subagent can ask something between two Turns, and gets its answer first.
     } else if situation.mapping.is_between_turns(situation.waiting)
-        && (situation.is_stale || !situation.mapping.has_open_requests())
+        && (situation.is_stale || !is_answer_due(situation))
     {
         Replacement::Now
     } else {
         Replacement::AfterTurn
     }
+}
+
+/// Whether the Harness still waits for an answer. A background Subagent can ask something between
+/// two Turns.
+fn is_answer_due(situation: &Situation<'_>) -> bool {
+    let is_answer = |command: &Command| {
+        matches!(
+            command.body,
+            CommandBody::AnswerApproval { .. }
+                | CommandBody::AnswerQuestion { .. }
+                | CommandBody::DismissQuestion { .. }
+        )
+    };
+    situation.mapping.has_open_requests() || situation.waiting.iter().any(is_answer)
 }
 
 /// What a Thread's runner does next with the process that runs. By default, that is nothing.
@@ -233,6 +246,12 @@ mod tests {
         let after = Replacement::AfterTurn;
         assert_eq!(decide(same, true, false, &asking, &[]), after);
         assert_eq!(decide(same, false, true, &asking, &[]), Replacement::Now);
+        // The answer reaches the process that asked.
+        let dismiss = CommandBody::DismissQuestion {
+            request_id: RequestId::new("r"),
+        };
+        let answer = [Command::new(CommandId::new("c2"), dismiss)];
+        assert_eq!(decide(same, true, false, &idle, &answer), after);
         assert_eq!(
             decide(None, true, false, &working, &[]),
             Replacement::AfterTurn

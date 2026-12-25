@@ -318,42 +318,14 @@ fn tell_process(
         runs_as_profile,
         &capabilities.unwrap_or_default(),
     );
-    let mut expected_plan_mode = None;
-    let mut expected_access_level = None;
-    let mut expected_model = None;
-    let mut expected_effort = None;
+    harness_sessions::update_mapping(tx, &thread.id, |mapping| {
+        commands
+            .iter()
+            .for_each(|command| mapping.expect_change(command));
+    })?;
     for command in commands {
-        match &command {
-            CommandBody::SetPlanMode { enabled } => expected_plan_mode = Some(*enabled),
-            CommandBody::SetAccessLevel { level } => {
-                expected_access_level = Some(adapter::wire_access_level(*level));
-            }
-            CommandBody::SetModel { model } => expected_model = Some(model.clone()),
-            CommandBody::SetEffort { effort } => expected_effort = Some(effort.clone()),
-            _ => {}
-        }
         let id = fresh_command_id(now)?;
         outbox::push(tx, &thread.id, &Command::new(id, command))?;
-    }
-    if expected_plan_mode.is_some()
-        || expected_access_level.is_some()
-        || expected_model.is_some()
-        || expected_effort.is_some()
-    {
-        harness_sessions::update_mapping(tx, &thread.id, |mapping| {
-            if let Some(enabled) = expected_plan_mode {
-                mapping.expect_plan_mode(enabled);
-            }
-            if let Some(level) = expected_access_level {
-                mapping.expect_access_level(level);
-            }
-            if let Some(model) = expected_model {
-                mapping.expect_model(model);
-            }
-            if let Some(effort) = expected_effort {
-                mapping.expect_effort(effort);
-            }
-        })?;
     }
     harness_sessions::set_runs_with(tx, &thread.id, &runs_with)
 }

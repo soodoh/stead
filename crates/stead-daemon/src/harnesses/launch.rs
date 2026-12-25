@@ -70,21 +70,9 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
 
         // What the adapter opens with is in the outbox before the holder exists, so whichever
         // Steady connects to the holder sends it.
+        let changes = bodies.clone();
         let mut opening = Vec::new();
-        let mut expected_plan_mode = None;
-        let mut expected_access_level = None;
-        let mut expected_model = None;
-        let mut expected_effort = None;
         for body in bodies {
-            match &body {
-                CommandBody::SetPlanMode { enabled } => expected_plan_mode = Some(*enabled),
-                CommandBody::SetAccessLevel { level } => {
-                    expected_access_level = Some(adapter::wire_access_level(*level));
-                }
-                CommandBody::SetModel { model } => expected_model = Some(model.clone()),
-                CommandBody::SetEffort { effort } => expected_effort = Some(effort.clone()),
-                _ => {}
-            }
             let id = CommandId::new(random::ulid(now)?.to_string());
             opening.push(Command::new(id, body));
         }
@@ -131,26 +119,11 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                     &continuation_key,
                     &session_process,
                 )?;
-                if expected_plan_mode.is_some()
-                    || expected_access_level.is_some()
-                    || expected_model.is_some()
-                    || expected_effort.is_some()
-                {
-                    harness_sessions::update_mapping(tx, &thread_id, |mapping| {
-                        if let Some(enabled) = expected_plan_mode {
-                            mapping.expect_plan_mode(enabled);
-                        }
-                        if let Some(level) = expected_access_level {
-                            mapping.expect_access_level(level);
-                        }
-                        if let Some(model) = expected_model {
-                            mapping.expect_model(model);
-                        }
-                        if let Some(effort) = expected_effort {
-                            mapping.expect_effort(effort);
-                        }
-                    })?;
-                }
+                harness_sessions::update_mapping(tx, &thread_id, |mapping| {
+                    changes
+                        .iter()
+                        .for_each(|change| mapping.expect_change(change));
+                })?;
                 for input in &opening.inputs {
                     outbox::record_input(tx, &thread_id, input)?;
                 }
