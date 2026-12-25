@@ -219,15 +219,14 @@ struct AskedSummary {
     parts: Vec<Value>,
 }
 
-struct Asked<'a> {
-    /// Its place among the 1.x messages.
-    index: usize,
+struct AskedRef {
+    /// Its index in `V1History::v1_messages`.
+    v1_index: usize,
     /// The message its run took it on.
-    parent: &'a str,
+    parent: String,
     asked_at: i64,
-    /// When the step ended, if 1.x recorded that.
-    ended_at: Option<i64>,
-    /// When it ended, if its `finish` and lack of error stop a run.
+    /// When it ended, if its `finish` and lack of error stop a run (not `"tool-calls"` or
+    /// `"unknown"`).
     stops_at: Option<i64>,
 }
 
@@ -236,21 +235,22 @@ struct Asked<'a> {
 fn read_asked_summary(
     before: &[Message],
     v1_messages: &[V1Message],
-    summary: Asked<'_>,
+    asked: &AskedRef,
+    ended_at: Option<i64>,
     unwritten: impl FnOnce() -> Body,
 ) -> Body {
     // It opens no Turn, however its summary step ended.
-    let Some(turn) = open_turn_at_compaction(before, summary.asked_at, summary.parent) else {
+    let Some(turn) = open_turn_at_compaction(before, asked.asked_at, &asked.parent) else {
         return Body::Quiet;
     };
     let (ended_at, completes) = match turn {
         // The Turn ends as its answer did, however the compaction ended.
-        OpenTurn::Answered => (summary.ended_at, false),
-        OpenTurn::Unanswered { completes } => (summary.stops_at, completes),
+        OpenTurn::Answered => (ended_at, false),
+        OpenTurn::Unanswered { completes } => (asked.stops_at, completes),
     };
     match ended_at {
         Some(ended_at)
-            if went_on_to_answer(v1_messages, summary.index, summary.parent, ended_at) =>
+            if went_on_to_answer(v1_messages, asked.v1_index, &asked.parent, ended_at) =>
         {
             Body::SummaryInRun { ended_at }
         }
@@ -266,19 +266,15 @@ impl AskedSummary {
     /// Its body, going by the messages `before` it, already read, and by all that 1.x goes by.
     fn read(self, before: &[Message], v1_messages: &[V1Message]) -> Body {
         let ended_at = completed_at(&self.data);
-        let stops_at = run_end_after_summary(&self.data);
-        read_asked_summary(
-            before,
-            v1_messages,
-            Asked {
-                index: self.index,
-                parent: &self.parent,
-                asked_at: self.asked_at,
-                ended_at,
-                stops_at,
-            },
-            || v1_body(self.data, self.parts),
-        )
+        let asked = AskedRef {
+            v1_index: self.index,
+            parent: self.parent,
+            asked_at: self.asked_at,
+            stops_at: run_end_after_summary(&self.data),
+        };
+        read_asked_summary(before, v1_messages, &asked, ended_at, || {
+            v1_body(self.data, self.parts)
+        })
     }
 }
 
@@ -434,27 +430,24 @@ struct V1Row {
     /// What became of the compaction, if it is a step that 1.x ran an automatic compaction after
     /// and 2.x's import dropped its summary step.
     compaction: Option<Compaction>,
-    /// How a 1.x `summary: true` step of an asked compaction reads, whether 2.x's import kept it
-    /// in `session_message` or dropped it and `v1_rows` restored it.
-    asked_summary: Option<AskedSummaryOutcome>,
-    /// Present on any 1.x `summary: true` assistant step.
+    /// Precomputed outcome for a 1.x `summary: true` step of an asked compaction during a
+    /// `tool-calls` run (or a duplicate summary sharing a dropped request), whether 2.x's import
+    /// kept it in `session_message` or dropped it and `v1_rows` restored it.
+    asked_outcome: Option<AskedSummaryOutcome>,
+    /// Metadata from any 1.x `summary: true` assistant step.
     summary: Option<V1Summary>,
 }
 
 /// Metadata from a 1.x `summary: true` assistant row, so an imported copy reads as `v1_body` or
 /// `read_asked_summary` reads the 1.x step.
 struct V1Summary {
-    /// Its index in `V1History::v1_messages`.
-    v1_index: usize,
-    /// Its `parentID`, if 1.x's row has one.
-    parent: Option<String>,
     /// Whether 1.x recorded a `finish` and no `error`.
     wrote_summary: bool,
-    /// When it ended, if its `finish` and lack of error stop a run (not `"tool-calls"` or
-    /// `"unknown"`).
-    stops_at: Option<i64>,
-    /// When the asked compaction (`auto: false`) it belongs to was requested, if it was.
-    asked_at: Option<i64>,
+    /// 1.x's `finish` and `error`, used when decoding an unwritten summary directly from 1.x.
+    finish: Option<String>,
+    error: Option<Failure>,
+    /// Present when `parentID` belongs to an asked compaction (`auto: false`).
+    asked: Option<AskedRef>,
 }
 
 /// How a `summary: true` step reads when 1.x ran its asked compaction during a `tool-calls` step
@@ -874,7 +867,7 @@ impl<'a> Database<'a> {
                         && let Some(row) = v1_row.as_ref()
                         && let Some(summary) = row.summary.as_ref()
                     {
-                        match row.asked_summary.as_ref() {
+                        match row.asked_outcome.as_ref() {
                             Some(outcome)
                                 if matches!(outcome, AskedSummaryOutcome::DuplicateSummary)
                                     || step_goes_on(&messages) =>
@@ -894,31 +887,19 @@ impl<'a> Database<'a> {
                                     | AskedSummaryOutcome::DuplicateSummary
                                     | AskedSummaryOutcome::Stopped { .. } => Body::Quiet,
                                     AskedSummaryOutcome::Unwritten => {
-                                        imported_summary_body(kind, data, row, false)
+                                        imported_summary_body(row, summary)
                                     }
                                 }
                             }
-                            _ => match (&summary.parent, summary.asked_at) {
-                                (Some(parent), Some(asked_at)) => read_asked_summary(
+                            _ => match &summary.asked {
+                                Some(asked) => read_asked_summary(
                                     &messages,
                                     &imported_v1_messages,
-                                    Asked {
-                                        index: summary.v1_index,
-                                        parent,
-                                        asked_at,
-                                        ended_at: row.ended,
-                                        stops_at: summary.stops_at,
-                                    },
-                                    || {
-                                        imported_summary_body(
-                                            kind,
-                                            data,
-                                            row,
-                                            summary.wrote_summary,
-                                        )
-                                    },
+                                    asked,
+                                    row.ended,
+                                    || imported_summary_body(row, summary),
                                 ),
-                                _ => imported_summary_body(kind, data, row, summary.wrote_summary),
+                                None => imported_summary_body(row, summary),
                             },
                         }
                     } else {
@@ -951,7 +932,7 @@ impl<'a> Database<'a> {
                 // What the import dropped: subtask commands and their `task` steps from
                 // `only_in_v1`, or asked-compaction summary steps restored by `v1_rows`.
                 None => {
-                    let body = match v1_row.as_ref().and_then(|row| row.asked_summary.as_ref()) {
+                    let body = match v1_row.as_ref().and_then(|row| row.asked_outcome.as_ref()) {
                         Some(AskedSummaryOutcome::CompactionEnd { completes })
                             if step_goes_on(&messages) =>
                         {
@@ -1272,18 +1253,23 @@ impl<'a> Database<'a> {
                 let wrote_summary = message.finish.is_some() && !message.has_error;
                 let stops_at =
                     summary_end(message.finish.as_deref(), message.has_error, message.ended);
-                let asked = message
-                    .summary_parent
-                    .as_deref()
-                    .and_then(|parent| asked_at(&v1_messages[..index], parent));
+                let asked_ref = message.summary_parent.as_deref().and_then(|parent| {
+                    let asked_at = asked_at(&v1_messages[..index], parent)?;
+                    Some(AskedRef {
+                        v1_index: index,
+                        parent: parent.to_owned(),
+                        asked_at,
+                        stops_at,
+                    })
+                });
+                let asked = asked_ref.as_ref().map(|asked| asked.asked_at);
                 summaries.insert(
                     message.id.clone(),
                     V1Summary {
-                        v1_index: index,
-                        parent: message.summary_parent.clone(),
                         wrote_summary,
-                        stops_at,
-                        asked_at: asked,
+                        finish: message.finish.clone(),
+                        error: message.error.clone(),
+                        asked: asked_ref,
                     },
                 );
                 let Some(parent) = message.summary_parent.as_deref() else {
@@ -1399,7 +1385,7 @@ impl<'a> Database<'a> {
                     ended: message.ended,
                     by_the_model: by_the_model.contains(&message.id),
                     compaction: after_step.remove(&message.id),
-                    asked_summary: asked_summaries.remove(&message.id),
+                    asked_outcome: asked_summaries.remove(&message.id),
                     summary: summaries.remove(&message.id),
                 };
                 (message.id.clone(), row)
@@ -1772,34 +1758,31 @@ fn is_task_report(added: &Value) -> bool {
         .is_some_and(|text| text.starts_with("<task id="))
 }
 
-/// Decodes an imported 1.x `summary: true` assistant step as `v1_body` reads it: a written
-/// summary tells nothing of its own, while an unwritten one stays a step of the Turn for its
-/// outcome with none of its parts or inline `content`.
-fn imported_summary_body(
-    kind: String,
-    mut data: Value,
-    v1_row: &V1Row,
-    wrote_summary: bool,
-) -> Body {
-    if wrote_summary {
+/// Decodes an imported 1.x `summary: true` assistant step directly from 1.x's row, matching
+/// `v1_body`: a written summary tells nothing of its own, while an unwritten one stays a step
+/// of the Turn for its outcome with none of its parts or inline `content`.
+fn imported_summary_body(v1_row: &V1Row, summary: &V1Summary) -> Body {
+    if summary.wrote_summary {
         return v1_row
             .ended
             .map_or(Body::Quiet, |ended_at| Body::SummaryInRun { ended_at });
     }
-    if let Some(object) = data.as_object_mut() {
-        object.remove("content");
+    let mut step = Assistant {
+        parts: Vec::new(),
+        completed_at: v1_row.ended,
+        finish: summary.finish.clone(),
+        error: summary.error.clone(),
+        turned_down_at: None,
+        imported_stop: None,
+        cut_off: false,
+        v1_end: Some(V1End::of(v1_row.ended)),
+    };
+    // Match `v2_body`: an end in 1.x's row dates the imported stop; without one, `cut_off` and
+    // `imported_stop` stay unset even if 2.x filled `time.completed` from `time_updated`.
+    if v1_row.ended.is_some() {
+        step.stop_as_1x_did(v1_row);
     }
-    let mut body = v2_body(kind, data, Vec::new(), Some(v1_row));
-    if let Body::Assistant(step) = &mut body {
-        // 2.x's import fills `time.completed` from `time_updated` even when 1.x never saw the
-        // summary end; match `v1_body`.
-        step.completed_at = v1_row.ended;
-        if step.completed_at.is_none() {
-            step.cut_off = false;
-            step.imported_stop = None;
-        }
-    }
-    body
+    Body::Assistant(step)
 }
 
 fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_row: Option<&V1Row>) -> Body {

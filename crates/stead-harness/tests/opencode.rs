@@ -2813,6 +2813,17 @@ fn maybe_add_compaction_to_2x(
     }
 }
 
+fn v2_error_json(error: Option<&str>) -> Option<Value> {
+    error.map(|name| {
+        let kind = if name == "MessageAbortedError" {
+            "aborted"
+        } else {
+            "provider.error"
+        };
+        json!({"type": kind, "message": "Overloaded"})
+    })
+}
+
 /// Adds a 1.x `summary: true` assistant step that 2.6.7's import keeps in `session_message`
 /// (because its `parentID` is not a compaction request, or it is a second summary for one).
 fn add_kept_summary_to_2x(
@@ -2822,16 +2833,8 @@ fn add_kept_summary_to_2x(
     (created, completed): (i64, i64),
     (finish, error): (Option<&str>, Option<&str>),
 ) {
-    let error = error.map(|name| {
-        let kind = if name == "MessageAbortedError" {
-            "aborted"
-        } else {
-            "provider.error"
-        };
-        json!({"type": kind, "message": "Overloaded"})
-    });
     let step = json!({
-        "finish": finish, "error": error,
+        "finish": finish, "error": v2_error_json(error),
         "time": {"created": created, "completed": completed},
         "content": [{"type": "text", "text": id}],
     });
@@ -6586,6 +6589,39 @@ fn an_imported_redone_compaction_leaves_the_next_prompt_a_turn_of_its_own() {
     check_home(&home.reader());
 }
 
+fn add_1x_summary_row(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    parent: Option<&str>,
+    (created, completed, updated): (i64, Option<i64>, i64),
+    (finish, error): (Option<&str>, Option<&str>),
+    parts: &[(&str, Value)],
+) {
+    let v1_error = error.map(|name| json!({"name": name, "data": {"message": "Overloaded"}}));
+    let mut time = json!({"created": created});
+    if let Some(completed) = completed {
+        time["completed"] = completed.into();
+    }
+    let mut step = json!({
+        "role": "assistant", "summary": true,
+        "finish": finish, "error": v1_error,
+        "time": time,
+    });
+    if let Some(parent) = parent {
+        step["parentID"] = format!("msg_{parent}").into();
+    }
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_{id}', '{session}', {created}, {updated}, '{step}')"
+    ));
+    for (part_id, part) in parts {
+        home.execute(&format!(
+            "INSERT INTO part VALUES ('{part_id}', 'msg_{id}', '{session}', {created}, {updated}, \
+             '{part}')"
+        ));
+    }
+}
+
 #[test]
 fn an_imported_redone_auto_compaction_hides_its_summary_and_keeps_the_turn_whole() {
     let (home, main) = imported_home();
@@ -6604,19 +6640,15 @@ fn an_imported_redone_auto_compaction_hides_its_summary_and_keeps_the_turn_whole
         Some("MessageAbortedError"),
     );
     say_in_both(&home, &main, "next", time + 20);
-    let v1_step = json!({
-        "role": "assistant", "parentID": "msg_next", "summary": true,
-        "finish": "stop", "time": {"created": time + 21, "completed": time + 22},
-    });
-    home.execute(&format!(
-        "INSERT INTO message VALUES ('msg_again', '{main}', {}, {}, '{v1_step}'); \
-         INSERT INTO part VALUES ('prt_again', 'msg_again', '{main}', {}, {}, \
-         '{{\"type\":\"text\",\"text\":\"SUMMARY\"}}')",
-        time + 21,
-        time + 22,
-        time + 21,
-        time + 22,
-    ));
+    add_1x_summary_row(
+        &home,
+        &main,
+        "again",
+        Some("next"),
+        (time + 21, Some(time + 22), time + 22),
+        (Some("stop"), None),
+        &[("prt_again", json!({"type": "text", "text": "SUMMARY"}))],
+    );
     let v2_step = json!({
         "agent": "compaction", "finish": "stop",
         "time": {"created": time + 21, "completed": time + 22},
@@ -6673,13 +6705,6 @@ fn an_imported_redone_unwritten_summary_hides_its_parts_and_keeps_its_outcome() 
                     Some("MessageAbortedError"),
                 );
                 say(&home, &main, "next", time + 20, layout);
-                let v1_error =
-                    error.map(|name| json!({"name": name, "data": {"message": "Overloaded"}}));
-                let v1_step = json!({
-                    "role": "assistant", "parentID": "msg_next", "summary": true,
-                    "finish": finish, "error": v1_error,
-                    "time": {"created": time + 21, "completed": time + 22},
-                });
                 let v1_parts = [
                     ("prt_again_t", json!({"type": "text", "text": "SUMMARY"})),
                     (
@@ -6697,30 +6722,18 @@ fn an_imported_redone_unwritten_summary_hides_its_parts_and_keeps_its_outcome() 
                         }),
                     ),
                 ];
-                home.execute(&format!(
-                    "INSERT INTO message VALUES ('msg_again', '{main}', {}, {}, '{v1_step}')",
-                    time + 21,
-                    time + 22,
-                ));
-                for (part_id, part) in v1_parts {
-                    home.execute(&format!(
-                        "INSERT INTO part VALUES ('{part_id}', 'msg_again', '{main}', {}, {}, \
-                         '{part}')",
-                        time + 21,
-                        time + 22,
-                    ));
-                }
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "again",
+                    Some("next"),
+                    (time + 21, Some(time + 22), time + 22),
+                    (finish, error),
+                    &v1_parts,
+                );
                 if layout == Layout::Imported {
-                    let v2_error = error.map(|name| {
-                        let kind = if name == "MessageAbortedError" {
-                            "aborted"
-                        } else {
-                            "provider.error"
-                        };
-                        json!({"type": kind, "message": "Overloaded"})
-                    });
                     let v2_step = json!({
-                        "agent": "compaction", "finish": finish, "error": v2_error,
+                        "agent": "compaction", "finish": finish, "error": v2_error_json(error),
                         "time": {"created": time + 21, "completed": time + 90},
                         "content": [
                             {"type": "text", "text": "SUMMARY"},
@@ -6792,19 +6805,15 @@ fn an_imported_redone_summary_without_1x_completed_matches_1x() {
         let part = json!({"type": "compaction", "auto": true});
         send_part_in_1x(&home, &main, "compact", time + 10, &part);
         say_in_both(&home, &main, "next", time + 20);
-        let v1_step = json!({
-            "role": "assistant", "parentID": "msg_next", "summary": true,
-            "finish": finish, "time": {"created": time + 21},
-        });
-        home.execute(&format!(
-            "INSERT INTO message VALUES ('msg_again', '{main}', {}, {}, '{v1_step}'); \
-             INSERT INTO part VALUES ('prt_again', 'msg_again', '{main}', {}, {}, \
-             '{{\"type\":\"text\",\"text\":\"SUMMARY\"}}')",
-            time + 21,
-            time + 90,
-            time + 21,
-            time + 90,
-        ));
+        add_1x_summary_row(
+            &home,
+            &main,
+            "again",
+            Some("next"),
+            (time + 21, None, time + 90),
+            (finish, None),
+            &[("prt_again", json!({"type": "text", "text": "SUMMARY"}))],
+        );
         let v2_step = json!({
             "agent": "compaction", "finish": finish,
             "time": {"created": time + 21, "completed": time + 90},
@@ -6855,6 +6864,31 @@ fn an_imported_redone_summary_without_1x_completed_matches_1x() {
         assert_eq!(outcomes(&events[before..]), expected_outcomes, "{finish:?}");
         check_home(&home.reader());
     }
+
+    // Retry-wait summary where 2.x omits `time.completed` while 1.x recorded it: still ends as
+    // Interrupted using 1.x's row.
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    say_in_both(&home, &main, "first", time);
+    add_1x_summary_row(
+        &home,
+        &main,
+        "again",
+        Some("first"),
+        (time + 1, Some(time + 2), time + 2),
+        (None, None),
+        &[("prt_again", json!({"type": "text", "text": "SUMMARY"}))],
+    );
+    let v2_step = json!({
+        "agent": "compaction",
+        "time": {"created": time + 1},
+        "content": [{"type": "text", "text": "SUMMARY"}],
+    });
+    add_to_2x(&home, &main, "again", "assistant", time + 1, &v2_step);
+    let events = home.read(&main);
+    assert_eq!(texts(&events[before..]), Vec::<&str>::new());
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+    check_home(&home.reader());
 }
 
 #[test]
@@ -6871,16 +6905,15 @@ fn a_kept_imported_summary_when_idle_or_without_parent_or_continuing_matches_1x(
         let (home, main) = imported_home();
         let before = home.read(&main).len();
         say_in_both(&home, &main, "first", time);
-        let v1_error = error.map(|name| json!({"name": name, "data": {"message": "Overloaded"}}));
-        let v1_step = json!({
-            "role": "assistant", "summary": true, "finish": finish, "error": v1_error,
-            "time": {"created": time + 1, "completed": time + 2},
-        });
-        home.execute(&format!(
-            "INSERT INTO message VALUES ('msg_again', '{main}', {}, {}, '{v1_step}')",
-            time + 1,
-            time + 2,
-        ));
+        add_1x_summary_row(
+            &home,
+            &main,
+            "again",
+            None,
+            (time + 1, Some(time + 2), time + 2),
+            (finish, error),
+            &[],
+        );
         add_kept_summary_to_2x(&home, &main, "again", (time + 1, time + 2), (finish, error));
         if finish.is_some() {
             answer_in_both(&home, &main, "answer", time + 3);
