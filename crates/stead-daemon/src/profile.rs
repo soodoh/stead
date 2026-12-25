@@ -23,13 +23,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stead_harness::catalogue::{self, Harness, Protocol};
 use stead_harness::launch::LaunchProfile;
-use stead_harness::{ClaudeReader, GrowthCheck, PiReader};
+use stead_harness::{AgyReader, ClaudeReader, GrowthCheck, PiReader};
 use stead_protocol::request::{ErrorCode, RequestError};
 
 use crate::settings::Settings;
 use crate::settings::files::SettingsFiles;
 use crate::settings::secrets::UnresolvedSecret;
-use crate::settings::sections::{Profile, Threads};
+use crate::settings::sections::{AgyAuth, Profile, Threads};
 use crate::settings::watch::LiveSettings;
 
 /// The slug of the profile that a Thread runs under when neither the user nor the settings name
@@ -207,6 +207,9 @@ impl Profiles {
             value.filter(|value| !value.is_empty()).map(PathBuf::from)
         };
         match key.harness.as_str() {
+            "agy" => Some(Box::new(AgyReader::new(
+                key.home_dir.join(stead_harness::agy::DATA_DIR),
+            ))),
             "claude" => Some(Box::new(ClaudeReader::new(&key.home_dir))),
             "pi" => {
                 let mut reader = PiReader::new(&key.home_dir);
@@ -246,15 +249,36 @@ impl Profiles {
         for (name, value) in &settings.env {
             env.insert(name.clone(), secret(format!("env.{name}"), value)?);
         }
-        let api_key = settings.api_key.as_ref();
-        let api_key = api_key.map(|key| secret("api_key".to_owned(), key));
+        let api_key = settings
+            .api_key
+            .as_ref()
+            .map(|key| secret("api_key".to_owned(), key))
+            .transpose()?;
+        let auth_method = settings.auth_method.map(|auth| match auth {
+            AgyAuth::Personal => stead_harness::AgyAuth::Personal,
+            AgyAuth::Business => stead_harness::AgyAuth::Business,
+            AgyAuth::ApiKey => stead_harness::AgyAuth::ApiKey,
+            AgyAuth::AgentPlatform => stead_harness::AgyAuth::AgentPlatform,
+        });
+        let gcp_project = settings.gcp_project.clone();
+        let gcp_location = settings.gcp_location.clone();
         self.check_home(profile)?;
-        let mut home_dir = settings.home.as_ref().map(|_| self.home_dir(profile));
-        if harness.protocol == Protocol::Acp
+        let needs_agy_settings = harness.id == "agy"
+            && (auth_method.is_some()
+                || gcp_project.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || gcp_location
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || api_key.is_some());
+        let mut home_dir =
+            (settings.home.is_some() || needs_agy_settings).then(|| self.home_dir(profile));
+        if harness.id != "agy"
+            && harness.protocol == Protocol::Acp
             && let Some(home) = &harness.home
             && let Some(dir) = home_dir.take()
         {
-            // ACP has no way of its own to tell an agent its home, so its adapter takes none.
+            // Generic ACP has no way of its own to tell an agent its home, so its adapter takes
+            // none. `agy` receives `--gemini-dir` and `antigravity-cli/settings.json` instead.
             let dir = dir.into_os_string().into_string();
             let dir = dir.map_err(|_| ProfileError::RelativeHome(slug.clone()))?;
             env.insert(home.variable.to_owned(), dir);
@@ -265,7 +289,10 @@ impl Profiles {
             extra_args: own_args.chain(settings.args.iter().cloned()).collect(),
             env,
             home_dir,
-            api_key: api_key.transpose()?,
+            api_key,
+            auth_method,
+            gcp_project,
+            gcp_location,
         })
     }
 
@@ -586,6 +613,9 @@ mod tests {
                     .into(),
                 home_dir: Some("/home/dev/.claude-work".into()),
                 api_key: Some("k3y".to_owned()),
+                auth_method: None,
+                gcp_project: None,
+                gcp_location: None,
             }
         );
         for (slug, problem) in [
@@ -822,7 +852,46 @@ mod tests {
     }
 
     #[test]
-    fn growth_reader_covers_claude_and_pi_with_their_configured_homes() {
+    fn agy_profile_keeps_home_dir_and_passes_auth_gcp_and_api_key() {
+        let scratch = Scratch::new();
+        scratch.install("agy");
+        let profiles = scratch.profiles(
+            r#"
+            [profiles.agy-work]
+            harness = "agy"
+            home = "~/.gemini-work"
+            auth_method = "api_key"
+            gcp_project = "proj-1"
+            gcp_location = "us-central1"
+            api_key = { secret = "agy_key" }
+
+            [profiles.agy-default-auth]
+            harness = "agy"
+            auth_method = "personal"
+            "#,
+        );
+        profiles.files.secrets().set("agy_key", "k-agy").unwrap();
+        let work = profiles.offered("agy-work").unwrap();
+        let launch = profiles.resolve(&work).unwrap();
+        assert_eq!(launch.home_dir, Some("/home/dev/.gemini-work".into()));
+        assert!(!launch.env.contains_key("GEMINI_HOME"));
+        assert_eq!(launch.auth_method, Some(stead_harness::AgyAuth::ApiKey));
+        assert_eq!(launch.gcp_project.as_deref(), Some("proj-1"));
+        assert_eq!(launch.gcp_location.as_deref(), Some("us-central1"));
+        assert_eq!(launch.api_key.as_deref(), Some("k-agy"));
+        assert!(launch.extra_args.is_empty());
+
+        let default_auth = profiles.offered("agy-default-auth").unwrap();
+        let default_launch = profiles.resolve(&default_auth).unwrap();
+        assert_eq!(default_launch.home_dir, Some("/home/dev/.gemini".into()));
+        assert_eq!(
+            default_launch.auth_method,
+            Some(stead_harness::AgyAuth::Personal)
+        );
+    }
+
+    #[test]
+    fn growth_reader_covers_agy_claude_and_pi_with_their_configured_homes() {
         let scratch = Scratch::new();
         let pi_sessions = scratch.0.join("custom-pi-sessions");
         let profiles = scratch.profiles(&format!(
@@ -833,14 +902,14 @@ mod tests {
             "#,
             pi_sessions.display()
         ));
-        for slug in ["claude", "pi", "pi-custom"] {
+        for slug in ["agy", "claude", "pi", "pi-custom"] {
             let key = profiles.continuation_key(&profiles.find(slug).unwrap());
             assert!(
                 profiles.growth_reader(&key, slug).is_some(),
                 "expected a GrowthCheck reader for {slug}"
             );
         }
-        for slug in ["agy", "gemini", "codex", "opencode", "copilot"] {
+        for slug in ["gemini", "codex", "opencode", "copilot"] {
             let key = profiles.continuation_key(&profiles.find(slug).unwrap());
             assert!(
                 profiles.growth_reader(&key, slug).is_none(),

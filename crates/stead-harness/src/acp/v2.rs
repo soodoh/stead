@@ -57,6 +57,7 @@ pub(super) fn agent(answer: &Value) -> serde_json::Result<Option<Agent>> {
         forks: session.fork.is_some(),
         renames: session.title.is_some(),
         takes_instructions: session.system_prompt.is_some(),
+        takes_agy_instructions: false,
     }))
 }
 

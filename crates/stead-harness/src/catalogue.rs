@@ -84,12 +84,15 @@ pub const HARNESSES: &[Harness] = &[
             default: ".pi/agent",
         }),
     },
-    acp(
-        "agy",
-        "Antigravity",
-        "agy",
-        &["acp", "--process-per-session"],
-    ),
+    Harness {
+        // AgyAdapter supplies `acp --process-per-session` and `--gemini-dir` itself so one-shot
+        // (`agy -p`) and probe (`agy usage`) launches don't inherit ACP flags.
+        home: Some(HomeDir {
+            variable: "GEMINI_HOME",
+            default: ".gemini",
+        }),
+        ..acp("agy", "Antigravity", "agy", &[])
+    },
     acp("gemini", "Gemini CLI", "gemini", &["--acp"]),
     Harness {
         // It keeps its sessions in `opencode` there.

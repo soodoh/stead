@@ -56,14 +56,21 @@ use crate::reader::{
 };
 use crate::sqlite;
 
+mod adapter;
 mod events;
+mod launch;
 mod store;
 mod tools;
 mod transcript;
 
+pub use adapter::AgyAdapter;
 use events::Mapper;
 use store::Summary;
 use transcript::Record;
+
+/// Directory name under an agy `--gemini-dir` home that stores `settings.json`, `brain/`,
+/// `conversations/`, and `conversation_summaries.db`.
+pub const DATA_DIR: &str = "antigravity-cli";
 
 /// How recently a conversation's files must have changed for it to count as being written.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(60);
@@ -87,6 +94,14 @@ impl AgyReader {
 
     fn index(&self) -> PathBuf {
         self.home.join("conversation_summaries.db")
+    }
+
+    /// Lists direct child conversations whose `parent_conversation_id` equals `parent`.
+    pub fn children_of(
+        &self,
+        parent: &NativeSessionId,
+    ) -> Result<Vec<NativeSessionId>, ReaderError> {
+        store::children(&self.index(), parent)
     }
 
     fn database(&self, conversation: &str) -> PathBuf {

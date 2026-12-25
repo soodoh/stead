@@ -423,7 +423,7 @@ impl Supported {
     /// What the Harness of `profile` can be set to: as the `running` session says, if that has
     /// started, and otherwise what Stead knows of the Harness.
     fn by(profile: &HarnessProfile, running: Option<&HarnessSession>) -> Self {
-        let (known, at_launch) = adapter::supported(profile.harness.protocol);
+        let (known, at_launch) = adapter::supported(profile.harness);
         let live = running.and_then(|session| session.capabilities.clone());
         let live = live.unwrap_or_else(|| known.clone());
         // A Harness that has a command for a setting says whether the session has the setting.

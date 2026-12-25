@@ -30,6 +30,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use stead_harness::agy::{self, AgyReader};
 use stead_harness::{
     AdapterOutput, ClockTick, Command, CommandBody, CommandId, EventKind, ExitRequest, StateBlob,
 };
@@ -71,6 +72,12 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// The least the runner waits for the adapter's clock, so that an adapter that always wants the
 /// time can't keep it busy.
 const SHORTEST_TICK: Duration = Duration::from_millis(10);
+/// How often an active Antigravity process polls `AgyReader` for new child-work records while
+/// it has tracked Subagents.
+const AGY_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How often an open Antigravity session with no tracked Subagents yet checks
+/// `conversation_summaries.db` for newly attached children.
+const AGY_DISCOVER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Held by each runner that recovers a holder when Steady starts, until it has caught up with
 /// what the holder had spooled, or has recorded that the holder is lost.
@@ -316,6 +323,17 @@ impl Runner {
         for input in database.read(|connection| outbox::unwritten(connection, &self.thread_id))? {
             send(writer, &input);
         }
+        let agy_reader = if process.adapter.is_agy() {
+            database.read(|connection| {
+                let session = harness_sessions::current_optional(connection, &self.thread_id)?;
+                Ok(session
+                    .and_then(|s| s.continuation_key)
+                    .map(|key| AgyReader::new(key.home_dir.join(agy::DATA_DIR))))
+            })?
+        } else {
+            None
+        };
+        let mut next_agy_poll = Instant::now();
         let mut arrived = Arrivals::default();
         loop {
             if self.is_stopping() {
@@ -344,7 +362,14 @@ impl Runner {
             {
                 let before_prompt = agenda.commands.drain(..first_prompt).collect();
                 let records = std::mem::take(&mut arrived.records);
-                self.ingest(&mut process, records, before_prompt, writer)?;
+                self.ingest(
+                    &mut process,
+                    records,
+                    before_prompt,
+                    writer,
+                    agy_reader.as_ref(),
+                    false,
+                )?;
                 progress.retry = FIRST_RETRY;
                 if arrived.disconnected {
                     return Ok(Attempt::Disconnected);
@@ -382,8 +407,33 @@ impl Runner {
                 commands,
             } = agenda;
             let is_due = process.is_due((self.context.clock)());
-            if !arrived.records.is_empty() || !commands.is_empty() || is_due {
-                match self.ingest(&mut process, arrived.records, commands, writer)? {
+            let agy_interval = if process.adapter.has_tracked_agy_subagents() {
+                Some(AGY_CHILD_POLL_INTERVAL)
+            } else if process.adapter.agy_session_id().is_some() {
+                Some(AGY_DISCOVER_POLL_INTERVAL)
+            } else {
+                None
+            };
+            let agy_poll_due = agy_reader.is_some()
+                && process.ending.is_none()
+                && agy_interval.is_some()
+                && Instant::now() >= next_agy_poll;
+            if let Some(interval) = agy_interval
+                && agy_poll_due
+            {
+                next_agy_poll = Instant::now() + interval;
+            }
+            if !arrived.records.is_empty() || !commands.is_empty() || is_due || agy_poll_due {
+                let only_if_changed =
+                    arrived.records.is_empty() && commands.is_empty() && !is_due && agy_poll_due;
+                match self.ingest(
+                    &mut process,
+                    arrived.records,
+                    commands,
+                    writer,
+                    agy_reader.as_ref(),
+                    only_if_changed,
+                )? {
                     IngestOutcome::Committed => progress.retry = FIRST_RETRY,
                     IngestOutcome::Aborted => {
                         if arrived.disconnected {
@@ -414,7 +464,11 @@ impl Runner {
                 process.end(writer, false, ProcessEnd::Replaced);
             }
             process.end_overdue(writer);
-            let wait = process.next_wake((self.context.clock)());
+            let mut wait = process.next_wake((self.context.clock)());
+            if agy_reader.is_some() && process.ending.is_none() && agy_interval.is_some() {
+                let poll_wait = next_agy_poll.saturating_duration_since(Instant::now());
+                wait = Some(wait.map_or(poll_wait, |current| current.min(poll_wait)));
+            }
             arrived = self.arrivals(process.cursor, wait);
         }
     }
@@ -470,6 +524,8 @@ impl Runner {
         records: Vec<SpooledRecord>,
         commands: Vec<Command>,
         writer: &HolderWriter,
+        agy_reader: Option<&AgyReader>,
+        only_if_changed: bool,
     ) -> Result<IngestOutcome, Error> {
         let database = &self.context.database;
         let now = (self.context.clock)();
@@ -478,8 +534,20 @@ impl Runner {
             .iter()
             .any(|command| matches!(command.body, CommandBody::Prompt { .. }));
         let cursor_before = process.cursor;
+        let state_before = only_if_changed
+            .then(|| process.adapter.save_state())
+            .transpose()?;
         let current_profiles = self.context.profiles.current();
-        let batch = process.digest(records, commands, now)?;
+        let batch = process.digest(records, commands, now, agy_reader)?;
+        if let Some(before) = state_before
+            && batch.events.is_empty()
+            && batch.inputs.is_empty()
+            && batch.end.is_none()
+            && batch.exit_request.is_none()
+            && batch.adapter_state == before
+        {
+            return Ok(IngestOutcome::Committed);
+        }
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
         let (outcome, changes) = database.write_unpublished(move |tx| {
             apply_batch(
@@ -807,6 +875,7 @@ impl Process {
         records: Vec<SpooledRecord>,
         commands: Vec<Command>,
         now: Timestamp,
+        agy_reader: Option<&AgyReader>,
     ) -> Result<Batch, Error> {
         let rewind_before = self.adapter.pending_rewind().cloned();
         let mut written = Vec::new();
@@ -867,6 +936,16 @@ impl Process {
                 }
                 AdapterOutput::RequestExit(request) => exit_request = Some(request),
                 output => tracing::warn!(?output, "left out what an adapter asked for"),
+            }
+        }
+        if let Some(reader) = agy_reader
+            && self.adapter.is_agy()
+        {
+            match self.adapter.poll_child_work(reader) {
+                Ok(child_events) => events.extend(child_events),
+                Err(error) => {
+                    tracing::debug!(holder_id = %self.holder_id, %error, "cannot poll agy child work");
+                }
             }
         }
         let rewind_after = self.adapter.pending_rewind().cloned();
@@ -1021,7 +1100,7 @@ mod tests {
                 0,
             );
             process
-                .digest(Vec::new(), vec![prompt.clone()], now)
+                .digest(Vec::new(), vec![prompt.clone()], now, None)
                 .unwrap()
         };
 
@@ -1090,5 +1169,87 @@ mod tests {
         assert!(accepted.is_empty(), "prompt should now be marked given");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_process_digest_polls_child_work_without_duplicating_after_restore() {
+        use stead_harness::agy::AgyAdapter;
+        use stead_harness::event::SubagentScope;
+        use stead_harness::launch::HeadlessSession;
+
+        let home =
+            std::env::temp_dir().join(format!("stead-agy-runner-{}", random::uuid().unwrap()));
+        let data_dir = home.join("antigravity-cli");
+        let child_id = "00000000-0000-4000-8000-000000000002";
+        let parent_id = "00000000-0000-4000-8000-000000000001";
+        let child_transcript = data_dir
+            .join("brain")
+            .join(child_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(child_transcript.parent().unwrap()).unwrap();
+        let line = serde_json::json!({
+            "step_index": 0,
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:05:08Z",
+            "content": "Child finished."
+        });
+        fs::write(&child_transcript, format!("{line}\n")).unwrap();
+        let conn = rusqlite::Connection::open(data_dir.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace_uris TEXT NOT NULL,
+                parent_conversation_id TEXT NOT NULL,
+                last_modified_time TEXT NOT NULL,
+                status TEXT NOT NULL,
+                not_fully_idle INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, title, workspace_uris, parent_conversation_id,
+                last_modified_time, status, not_fully_idle
+             ) VALUES (?1, 'Child', '[]', ?2, '2026-12-20T18:05:08Z', 'CASCADE_RUN_STATUS_IDLE', 0)",
+            [child_id, parent_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reader = AgyReader::new(&data_dir);
+        let holder_id = HolderId::new("01JFQ0000000000000000000AD").unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let adapter = HarnessAdapter::Agy(Box::new(
+            AgyAdapter::new(
+                Path::new("/work"),
+                HeadlessSession::Resume {
+                    session_id: NativeSessionId::new(parent_id),
+                },
+            )
+            .unwrap(),
+        ));
+        let mut process = Process::new(holder_id.clone(), PathBuf::new(), adapter, 0);
+        let first = process
+            .digest(Vec::new(), Vec::new(), now, Some(&reader))
+            .unwrap();
+        assert!(!first.events.is_empty());
+        assert!(
+            first
+                .events
+                .iter()
+                .all(|e| e.scope == Some(SubagentScope::new(child_id)))
+        );
+
+        let restored = HarnessAdapter::restore(&first.adapter_state).unwrap();
+        assert!(restored.has_tracked_agy_subagents());
+        let mut process2 = Process::new(holder_id, PathBuf::new(), restored, 0);
+        let second = process2
+            .digest(Vec::new(), Vec::new(), now, Some(&reader))
+            .unwrap();
+        assert!(second.events.is_empty());
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

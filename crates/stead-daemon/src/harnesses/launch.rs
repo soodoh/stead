@@ -1,11 +1,15 @@
 //! Launching a Thread's Harness in a holder.
 
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
+use serde_json::{Map, Value};
 use stead_harness::catalogue::Harness;
-use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, StateFile};
+use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, HomeFile, StateFile};
 use stead_harness::{
     Anchor, Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec, NativeSessionId,
 };
@@ -76,7 +80,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             let id = CommandId::new(random::ulid(now)?.to_string());
             opening.push(Command::new(id, body));
         }
-        let opening = process.digest(Vec::new(), opening, now)?;
+        let opening = process.digest(Vec::new(), opening, now, None)?;
         let holder = Holder {
             id: holder_id.clone(),
             kind: HolderKind::Pipe,
@@ -291,8 +295,8 @@ fn prepare(
     let build = || -> Result<(HarnessAdapter, SpawnSpec, Vec<CommandBody>), Error> {
         let cwd = PathBuf::from(&thread.cwd);
         let access_level = adapter::access_level(thread.access_level);
-        let mut adapter =
-            HarnessAdapter::new(protocol, &cwd, &session)?.for_process(holder_id, access_level);
+        let mut adapter = HarnessAdapter::new(profile.harness, &cwd, &session)?
+            .for_process(holder_id, access_level);
         if let Some(anchor) = pending_rewind {
             adapter = adapter.with_pending_rewind(anchor);
         }
@@ -325,11 +329,12 @@ fn prepare(
             profile: profiles.resolve(&profile)?,
             ..HeadlessLaunchRequest::new_session(cwd)
         };
+        let home_dir = request.profile.home_dir.clone();
         let mut launch = adapter.headless_launch_spec(&request)?;
         for file in std::mem::take(&mut launch.state_files) {
             stage(&context.paths.state, &file)?;
         }
-        Ok((adapter, spawn_spec(launch)?, opening))
+        Ok((adapter, spawn_spec(launch, home_dir.as_deref())?, opening))
     };
     Ok(build().map(|(adapter, spawn, opening)| Prepared {
         adapter,
@@ -378,8 +383,9 @@ fn stage(state_dir: &Path, file: &StateFile) -> io::Result<()> {
     fs::rename(&unfinished, &path)
 }
 
-/// The holder's form of an adapter's launch spec.
-fn spawn_spec(launch: LaunchSpec) -> Result<SpawnSpec, LaunchError> {
+/// The holder's form of an adapter's launch spec. Writes any `home_files` atomically into
+/// `home_dir` before returning so the Harness starts with the settings it expects.
+fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, LaunchError> {
     let LaunchSpec {
         binary,
         args,
@@ -390,21 +396,145 @@ fn spawn_spec(launch: LaunchSpec) -> Result<SpawnSpec, LaunchError> {
         state_files: _,
     } = launch;
     if !home_files.is_empty() {
-        // No adapter asks for any yet, and leaving them out would start a Harness that is
-        // set up wrong.
-        return Err(LaunchError::Unsupported(
-            "writing files into the profile's home directory".to_owned(),
-        ));
+        let Some(home_dir) = home_dir else {
+            return Err(LaunchError::InvalidRequest(
+                "launch spec has home_files but profile has no home_dir".to_owned(),
+            ));
+        };
+        write_home_files(home_dir, &home_files)?;
     }
     let mut spawn = SpawnSpec::new(binary, cwd).args(args);
     spawn.env = env;
     Ok(spawn)
 }
 
+/// Serializes `write_home_files` in-process so concurrent launches for the same profile cannot
+/// lose keys during read-modify-write JSON merges.
+static HOME_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Validates and atomically writes `files` into `home_dir`.
+///
+/// For JSON files whose target already exists, object fields are deep-merged so unrelated user
+/// preferences (such as themes or model defaults) are preserved.
+fn write_home_files(home_dir: &Path, files: &[HomeFile]) -> Result<(), LaunchError> {
+    let _guard = HOME_FILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for file in files {
+        let mut components = file.relative_path.components();
+        if components.clone().next().is_none()
+            || !components.all(|component| matches!(component, Component::Normal(_)))
+        {
+            return Err(LaunchError::InvalidRequest(format!(
+                "refusing non-normal home file path {:?}",
+                file.relative_path
+            )));
+        }
+        let joined = home_dir.join(&file.relative_path);
+        // Follow an existing symlink so dotfiles stays linked rather than replaced.
+        let target = fs::canonicalize(&joined).unwrap_or(joined);
+        let bytes = merged_home_file_bytes(&target, file)?;
+        let expected_mode = file.mode.map(|mode| mode & 0o777);
+        let unchanged = match fs::metadata(&target) {
+            Ok(metadata) => {
+                let mode_matches =
+                    expected_mode.is_none_or(|mode| metadata.permissions().mode() & 0o777 == mode);
+                mode_matches && fs::read(&target).is_ok_and(|current| current == bytes)
+            }
+            Err(_) => false,
+        };
+        if unchanged {
+            continue;
+        }
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|err| LaunchError::InvalidRequest(format!("create {dir:?}: {err}")))?;
+        }
+        let temp_name = format!(
+            ".{}.{}.tmp",
+            target.file_name().and_then(OsStr::to_str).unwrap_or("home"),
+            random::uuid()
+                .map_err(|err| LaunchError::InvalidRequest(format!("generate temp name: {err}")))?
+        );
+        let unfinished = target.with_file_name(temp_name);
+        let create_mode = expected_mode.unwrap_or(0o600);
+        let write_result = (|| -> io::Result<()> {
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(create_mode)
+                .open(&unfinished)?;
+            out.write_all(&bytes)?;
+            out.sync_all()?;
+            drop(out);
+            if let Some(mode) = expected_mode {
+                fs::set_permissions(&unfinished, fs::Permissions::from_mode(mode))?;
+            }
+            fs::rename(&unfinished, &target)?;
+            if let Some(dir) = target.parent() {
+                let _ = File::open(dir).and_then(|dir| dir.sync_all());
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&unfinished);
+            return Err(LaunchError::InvalidRequest(format!(
+                "write {target:?}: {err}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn merged_home_file_bytes(target: &Path, file: &HomeFile) -> Result<Vec<u8>, LaunchError> {
+    if file.relative_path.extension() != Some(OsStr::new("json")) {
+        return Ok(file.contents.clone());
+    }
+    let existing_bytes = match fs::read(target) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(file.contents.clone());
+        }
+        Err(err) => {
+            return Err(LaunchError::InvalidRequest(format!(
+                "read {target:?}: {err}"
+            )));
+        }
+    };
+    let mut existing: Value = serde_json::from_slice(&existing_bytes)
+        .map_err(|err| LaunchError::InvalidRequest(format!("parse {target:?}: {err}")))?;
+    let incoming: Value = serde_json::from_slice(&file.contents).map_err(|err| {
+        LaunchError::InvalidRequest(format!("parse incoming {:?}: {err}", file.relative_path))
+    })?;
+    match (&mut existing, incoming) {
+        (Value::Object(existing_map), Value::Object(incoming_map)) => {
+            merge_json_object(existing_map, incoming_map);
+            let mut text = serde_json::to_string_pretty(&existing)
+                .map_err(|err| LaunchError::InvalidRequest(err.to_string()))?;
+            text.push('\n');
+            Ok(text.into_bytes())
+        }
+        _ => Err(LaunchError::InvalidRequest(format!(
+            "expected JSON objects when merging {target:?}"
+        ))),
+    }
+}
+
+fn merge_json_object(target: &mut Map<String, Value>, incoming: Map<String, Value>) {
+    for (key, value) in incoming {
+        match (target.get_mut(&key), value) {
+            (Some(Value::Object(existing_child)), Value::Object(incoming_child)) => {
+                merge_json_object(existing_child, incoming_child);
+            }
+            (_, new_value) => {
+                target.insert(key, new_value);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use stead_harness::HomeFile;
-
     use super::*;
 
     #[test]
@@ -415,7 +545,7 @@ mod tests {
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), "/home/claude".to_owned());
         assert_eq!(
-            spawn_spec(launch),
+            spawn_spec(launch, None),
             Ok(SpawnSpec::new("claude", "/repo")
                 .args(["-p", "--verbose"])
                 .env("CLAUDE_CONFIG_DIR", "/home/claude"))
@@ -447,11 +577,70 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_that_needs_files_written_is_refused_rather_than_started_without_them() {
-        let mut launch = LaunchSpec::new("agy", "/repo");
-        launch
+    fn home_files_require_a_home_dir_and_reject_non_normal_paths() {
+        let home =
+            std::env::temp_dir().join(format!("stead-home-files-{}", random::uuid().unwrap()));
+        let mut missing_home = LaunchSpec::new("agy", "/repo");
+        missing_home
             .home_files
-            .push(HomeFile::utf8("settings.json", "{}"));
-        assert!(spawn_spec(launch).is_err());
+            .push(HomeFile::utf8("antigravity-cli/settings.json", "{}"));
+        assert!(spawn_spec(missing_home, None).is_err());
+
+        for bad in [
+            "../escape.json",
+            "/abs/settings.json",
+            "./settings.json",
+            "",
+        ] {
+            let mut spec = LaunchSpec::new("agy", "/repo");
+            spec.home_files.push(HomeFile::utf8(bad, "{}"));
+            assert!(
+                spawn_spec(spec, Some(&home)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn home_files_write_with_mode_and_deep_merge_existing_json() {
+        let home =
+            std::env::temp_dir().join(format!("stead-home-merge-{}", random::uuid().unwrap()));
+        let target = home.join("antigravity-cli/settings.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(
+            &target,
+            r#"{"theme":"dark","auth":{"type":"oauth-personal","keep":true}}"#,
+        )
+        .unwrap();
+
+        let mut spec = LaunchSpec::new("agy", "/repo");
+        spec.home_files.push(
+            HomeFile::utf8(
+                "antigravity-cli/settings.json",
+                r#"{"auth":{"type":"agent-platform"},"gcp":{"project":"p1"}}"#,
+            )
+            .with_mode(0o600),
+        );
+        spawn_spec(spec.clone(), Some(&home)).unwrap();
+        let merged: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "theme": "dark",
+                "auth": { "type": "agent-platform", "keep": true },
+                "gcp": { "project": "p1" }
+            })
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Malformed existing JSON fails instead of clobbering user settings.
+        fs::write(&target, "{not json").unwrap();
+        assert!(spawn_spec(spec, Some(&home)).is_err());
+
+        fs::remove_dir_all(&home).unwrap();
     }
 }

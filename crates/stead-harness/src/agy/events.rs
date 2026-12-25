@@ -252,41 +252,13 @@ impl<'a> Mapper<'a> {
     }
 
     fn start_subagent(&mut self, call_id: ToolCallId, args: &Value, text: &str) {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Created {
-            conversation_id: String,
+        if let Some(started) = parse_started_subagent(Some(call_id), args, text) {
+            if let EventKind::SubagentStarted { ref subagent, .. } = started {
+                self.subagents.insert(subagent.clone());
+                self.running.insert(subagent.clone());
+            }
+            self.emit(started);
         }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Arguments {
-            role: Option<String>,
-            type_name: Option<String>,
-            prompt: Option<String>,
-        }
-        // The new conversation is described as JSON between two sentences.
-        let created = text.find('{').and_then(|start| {
-            let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter();
-            values.next()?.ok()
-        });
-        let (Some(Created { conversation_id }), Ok(args)) = (created, Arguments::deserialize(args))
-        else {
-            return;
-        };
-        let subagent = SubagentScope::new(conversation_id);
-        self.subagents.insert(subagent.clone());
-        self.running.insert(subagent.clone());
-        let started = EventKind::SubagentStarted {
-            subagent,
-            call_id: Some(call_id),
-            description: args
-                .role
-                .or_else(|| args.type_name.clone())
-                .unwrap_or_else(|| "Subagent".to_owned()),
-            agent_type: args.type_name,
-            prompt: args.prompt,
-        };
-        self.emit(started);
     }
 
     fn manage_subagents(&mut self, args: &Value) {
@@ -492,6 +464,44 @@ fn stops_everything(sender: &str, text: &str) -> bool {
 /// Whether a message's sender is a conversation rather than agy or a background task.
 fn is_conversation(sender: &str) -> bool {
     sender != "system" && !sender.contains("/task-")
+}
+
+/// Parses an `invoke_subagent` tool result and its arguments into a `SubagentStarted` event.
+pub(super) fn parse_started_subagent(
+    call_id: Option<ToolCallId>,
+    args: &Value,
+    text: &str,
+) -> Option<EventKind> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Created {
+        conversation_id: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Arguments {
+        role: Option<String>,
+        type_name: Option<String>,
+        prompt: Option<String>,
+    }
+    // The new conversation is described as JSON between two sentences.
+    let created = text.find('{').and_then(|start| {
+        let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter();
+        values.next()?.ok()
+    })?;
+    let Created { conversation_id } = created;
+    let args = Arguments::deserialize(args).ok()?;
+    let subagent = SubagentScope::new(conversation_id);
+    Some(EventKind::SubagentStarted {
+        subagent,
+        call_id,
+        description: args
+            .role
+            .or_else(|| args.type_name.clone())
+            .unwrap_or_else(|| "Subagent".to_owned()),
+        agent_type: args.type_name,
+        prompt: args.prompt,
+    })
 }
 
 /// The sender and text of a `[Message]`, without what agy puts around it for the model.

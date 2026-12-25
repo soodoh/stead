@@ -17,6 +17,20 @@ use crate::capabilities::{AccessLevel, Capabilities};
 use crate::event::{Anchor, NativeSessionId};
 use crate::time::Timestamp;
 
+/// How Antigravity signs in, matching `settings.json`'s `auth.type` / `modelProvider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyAuth {
+    /// With a personal Google account (`oauth-personal`).
+    Personal,
+    /// With a business account.
+    Business,
+    /// With a Gemini API key (`gemini-api-key` and `modelProvider: "gemini"`).
+    ApiKey,
+    /// Through Google Cloud's Agent Platform / Vertex AI (`agent-platform`).
+    AgentPlatform,
+}
+
 /// What a Harness profile sets for everything it launches.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchProfile {
@@ -32,10 +46,19 @@ pub struct LaunchProfile {
     /// Profile home directory, when isolated from the user's default home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_dir: Option<PathBuf>,
-    /// The API key, for a Harness that takes it from its settings rather than its environment:
-    /// Antigravity, whose adapter is still to come. The other adapters ignore it.
+    /// The API key, for a Harness whose adapter wires it into launch settings or its environment
+    /// (Antigravity sets `GEMINI_API_KEY` and `modelProvider: "gemini"`). Other adapters ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Antigravity authentication method, written to `antigravity-cli/settings.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<AgyAuth>,
+    /// Google Cloud project id for Antigravity Agent Platform auth (`gcp.project`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_project: Option<String>,
+    /// Google Cloud location for Antigravity Agent Platform auth (`gcp.location`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_location: Option<String>,
 }
 
 /// Whether a headless launch starts a new Harness session, resumes an existing one or forks one.

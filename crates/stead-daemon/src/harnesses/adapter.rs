@@ -3,8 +3,10 @@
 use std::io;
 use std::path::Path;
 
-use stead_harness::catalogue::Protocol;
+use stead_harness::agy::{AgyAdapter, AgyReader};
+use stead_harness::catalogue::{Harness, Protocol};
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
+use stead_harness::reader::ReaderError;
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
     AcpAdapter, Adapter, AdapterOutput, Anchor, Capabilities, ClaudeAdapter, ClockTick, Command,
@@ -25,6 +27,8 @@ pub enum HarnessAdapter {
     Pi(Box<PiAdapter>),
     /// That of an agent that speaks ACP.
     Acp(Box<AcpAdapter>),
+    /// Antigravity's (`agy acp`), layered on ACP v1 and `AgyReader`.
+    Agy(Box<AgyAdapter>),
 }
 
 /// Runs `$body` with the adapter that `$self` is.
@@ -34,6 +38,7 @@ macro_rules! with {
             HarnessAdapter::Claude($adapter) => $body,
             HarnessAdapter::Pi($adapter) => $body,
             HarnessAdapter::Acp($adapter) => $body,
+            HarnessAdapter::Agy($adapter) => $body,
         }
     };
 }
@@ -68,11 +73,11 @@ pub fn new_session(protocol: Protocol) -> io::Result<HeadlessSession> {
     Ok(HeadlessSession::New { session_id })
 }
 
-/// What an adapter for this protocol supports, whatever the session, and what it can set when it
+/// What an adapter for this Harness supports, whatever the session, and what it can set when it
 /// launches.
-pub fn supported(protocol: Protocol) -> (Capabilities, LaunchSettings) {
+pub fn supported(harness: &Harness) -> (Capabilities, LaunchSettings) {
     let session = HeadlessSession::New { session_id: None };
-    let adapter = HarnessAdapter::new(protocol, Path::new("/"), &session);
+    let adapter = HarnessAdapter::new(harness, Path::new("/"), &session);
     let adapter = adapter.expect("every adapter can start a session in the root directory");
     with!(&adapter, it => (it.static_capabilities(), it.launch_settings()))
 }
@@ -80,19 +85,20 @@ pub fn supported(protocol: Protocol) -> (Capabilities, LaunchSettings) {
 impl HarnessAdapter {
     /// The adapter for a new process, which opens `session` in `cwd`.
     pub fn new(
-        protocol: Protocol,
+        harness: &Harness,
         cwd: &Path,
         session: &HeadlessSession,
     ) -> Result<Self, LaunchError> {
-        Ok(match protocol {
-            Protocol::Claude => {
+        Ok(match (harness.id, harness.protocol) {
+            ("agy", _) => Self::Agy(Box::new(AgyAdapter::new(cwd, session.clone())?)),
+            (_, Protocol::Claude) => {
                 let id = session.session_id().cloned();
                 let id = id.unwrap_or_else(|| NativeSessionId::new(""));
                 Self::Claude(Box::new(ClaudeAdapter::new(id)))
             }
-            Protocol::Pi => Self::Pi(Box::new(PiAdapter::new(session.clone()))),
-            Protocol::Acp => Self::Acp(Box::new(AcpAdapter::new(cwd, session.clone())?)),
-            protocol => {
+            (_, Protocol::Pi) => Self::Pi(Box::new(PiAdapter::new(session.clone()))),
+            (_, Protocol::Acp) => Self::Acp(Box::new(AcpAdapter::new(cwd, session.clone())?)),
+            (_, protocol) => {
                 let problem = format!("no adapter for {protocol:?}");
                 return Err(LaunchError::Unsupported(problem));
             }
@@ -109,7 +115,40 @@ impl HarnessAdapter {
                 let adapter = adapter.with_process_id(id.as_str());
                 Self::Acp(Box::new(adapter.with_access_level(access_level)))
             }
+            Self::Agy(adapter) => {
+                let adapter = adapter.with_process_id(id.as_str());
+                Self::Agy(Box::new(adapter.with_access_level(access_level)))
+            }
             other => other,
+        }
+    }
+
+    /// Whether this adapter drives Antigravity and needs child-work polling through [`AgyReader`].
+    pub fn is_agy(&self) -> bool {
+        matches!(self, Self::Agy(_))
+    }
+
+    /// The active native session id of an Antigravity adapter, once known.
+    pub fn agy_session_id(&self) -> Option<&NativeSessionId> {
+        match self {
+            Self::Agy(adapter) => adapter.session_id(),
+            _ => None,
+        }
+    }
+
+    /// Whether this adapter is an Antigravity adapter with tracked Subagents to poll.
+    pub fn has_tracked_agy_subagents(&self) -> bool {
+        match self {
+            Self::Agy(adapter) => !adapter.tracked_subagents().is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Polls [`AgyReader`] for new Subagent-scoped child-work events on an Antigravity adapter.
+    pub fn poll_child_work(&mut self, reader: &AgyReader) -> Result<Vec<Event>, ReaderError> {
+        match self {
+            Self::Agy(adapter) => adapter.poll_child_work(reader),
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -135,6 +174,7 @@ impl HarnessAdapter {
         Ok(match state.adapter_id.as_str() {
             PiAdapter::ID => Self::Pi(Box::new(PiAdapter::restore_state(state)?)),
             AcpAdapter::ID => Self::Acp(Box::new(AcpAdapter::restore_state(state)?)),
+            AgyAdapter::ID => Self::Agy(Box::new(AgyAdapter::restore_state(state)?)),
             // It refuses the state of any other.
             _ => Self::Claude(Box::new(ClaudeAdapter::restore_state(state)?)),
         })
@@ -235,7 +275,8 @@ mod tests {
         let session = HeadlessSession::Resume {
             session_id: NativeSessionId::new("s"),
         };
-        let adapter = HarnessAdapter::new(Protocol::Acp, Path::new("/"), &session).unwrap();
+        let acp = stead_harness::catalogue::harness("acp").unwrap();
+        let adapter = HarnessAdapter::new(acp, Path::new("/"), &session).unwrap();
         let holder_id = HolderId::new(holder_id).unwrap();
         let level = stead_harness::AccessLevel::FullAccess;
         let mut adapter = adapter.for_process(&holder_id, level);

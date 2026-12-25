@@ -1,0 +1,29 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.6.4","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","plan_mode","set_model","set_effort","stop_ends_background_work","fork","system_prompt"]}
+{"type":"mode_changed","access_level":"supervised","plan_mode":false}
+{"type":"model_changed","model":"gemini-4-neon","effort":"high"}
+{"type":"commands_changed","commands":[{"name":"compact","kind":"command","description":"Compact the conversation."},{"name":"plan","kind":"command","description":"Plan before executing."}]}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Go"}]}
+{"type":"context_usage","used_tokens":0,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_message_started","message_id":"step-1"}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_text_delta","message_id":"step-1","delta":"Launching daemon."}
+{"type":"context_usage","used_tokens":105,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_message_finished","message_id":"step-1"}
+{"type":"tool_call_started","call_id":"00000000-0000-4000-8000-000000000002","tool_name":"run_command","tool_kind":"command","input":{"CommandLine":"sleep 1 && echo DONE","IsDaemon":true,"WaitMsBeforeAsync":500,"toolSummary":"Daemon"},"title":"sleep 1 && echo DONE"}
+{"anchor":{"kind":"agy_step_index","value":"3"},"type":"assistant_message_started","message_id":"step-3"}
+{"anchor":{"kind":"agy_step_index","value":"3"},"type":"assistant_text_delta","message_id":"step-3","delta":"\n\nLaunched."}
+{"type":"context_usage","used_tokens":205,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"3"},"type":"assistant_message_finished","message_id":"step-3"}
+{"type":"turn_usage","input_tokens":300,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":10,"model":"gemini-4-neon"}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"turn_started","cause":{"type":"harness"}}
+{"type":"tool_output_delta","call_id":"00000000-0000-4000-8000-000000000002","delta":"Duration: 1s\nCommand exited with code 0.\n\nCommand output:\nDONE\r\n"}
+{"type":"tool_call_finished","call_id":"00000000-0000-4000-8000-000000000002","status":"completed","result":{"output":"Duration: 1s\nCommand exited with code 0.\n\nCommand output:\nDONE\r\n","exit_code":0}}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"reasoning_started","reasoning_id":"step-5"}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"reasoning_delta","reasoning_id":"step-5","delta":"Daemon exited."}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"reasoning_finished","reasoning_id":"step-5"}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"assistant_message_started","message_id":"step-5"}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"assistant_text_delta","message_id":"step-5","delta":"\n\nWake complete!"}
+{"type":"context_usage","used_tokens":305,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"assistant_message_finished","message_id":"step-5"}
+{"type":"turn_finished","outcome":{"type":"completed"}}

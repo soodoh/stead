@@ -230,14 +230,17 @@ agy speaks ACP v1 only.
 - **Tools:** client MCP servers are lazy since 1.5.26. **[docs]**
 - **Tools:** the 10 KB limit is on _results_ of on-demand tools, not on tool lists. **[docs]**
 - **Tools:** models copy a display-only `toolSummary` into the arguments of MCP calls. Ignore it. **[T3]**
-- **Questions:** they arrive as ACP forms. Question `qN` is paired with a text field `qN_other`, and keys are in lexical order, so `q10` comes before `q2`. **[T3]**
+- **Questions:** they arrive as ACP forms. Question `qN` is paired with a text field `qN_other`, and keys are in lexical order, so `q10` comes before `q2`. Answering `q1` with `"1"` and `q1_other` with `"custom"` returns `A1: Yes, custom` to the model. **`agy` requires ACP v1 `initialize` with `clientCapabilities.elicitation.form`:** if a client sends ACP v2 `initialize` (with `capabilities`), `agy` answers `protocolVersion: 1` without failing and skips `elicitation/create`, dumping questions as plain text instead. **[tested]** 1.6.4
 - **Questions:** some arrive as permission requests with fixed options. **[T3]** Subagents don't ask by default since 1.6.0. **[docs]**
 - **Questions:** steering a Turn that had an open question once failed the Turn ([Agent loop](https://github.com/soodoh/stead/issues/28)).
-- **Steering:** a second prompt steers. agy never says that it read one ([Harness support](https://github.com/soodoh/stead/issues/442)).
-- **Background work:** since 1.5.15, the prompt stays open while non-daemon work runs. A daemon task, such as a dev server, lets the Turn end. **[docs]**
-- **Background work:** agy can wake with no prompt open. **[docs]** No prompt response ends that Turn, so T3 ends it at the next `usage_update`. **[T3]**
+- **Steering:** a second prompt steers. Sending a second `session/prompt` while a command runs makes `agy` immediately return `end_turn` for the first prompt before the command finishes; the second prompt completes after the command finishes. `agy` never says when it read a steer and ignores `$/cancel_request` for a second prompt ([Harness support](https://github.com/soodoh/stead/issues/442)). **[tested]** 1.6.4 (early `end_turn`), 1.6.2 (`$/cancel_request` and read timing)
+- **Background work:** since 1.5.15, the prompt stays open while non-daemon work runs (including `schedule`). A daemon task (`IsDaemon: true`), such as a dev server, lets the Turn end. **[docs]**, **[tested]** 1.6.4
+- **Background work:** agy can wake with no prompt open. **[docs]** No prompt response ends that Turn, so it ends at the next `usage_update` (without `_meta.antigravity.turnUsage`). **[T3]**, **[tested]** 1.5.31, 1.6.4 — note `agy` omits the trailing `usage_update` when `used` did not change from the previous update.
 - **Background work:** cancelling a prompt also stops its Subagents and background tasks. **[docs]**
 - **Background work:** agy sometimes loses the wake for a finished command. T3 gives up after 30 minutes. **[T3]**
+- **Live anchors:** `agent_message_chunk` and `agent_thought_chunk` carry `messageId: "step-<N>"`, matching `step_index` in `brain/<id>/.system_generated/logs/transcript_full.jsonl`. **[tested]** 1.6.4
+- **Settings and auth:** `agy acp` reads `<gemini-dir>/antigravity-cli/settings.json` (via `--gemini-dir <dir>`), ignores `GEMINI_HOME`, and ignores `apiKey`/`api_key`/`auth.apiKey` in `settings.json`. Auth uses `auth.type` (`"oauth-personal"`, `"gemini-api-key"`, `"agent-platform"`), `gcp.project` and `gcp.location`, and `modelProvider: "gemini"` paired with `GEMINI_API_KEY` in the environment (which works for both `agy acp` and `agy -p`). `business`, `oauth-business`, and `gemini-enterprise` return `"Unsupported auth method"`. `agy -p` has no `--gemini-dir` flag, and takes inline JSON via `--settings`. `agy usage` accepts only `-h`/`--help`, `--json`, and `--output-format` (rejects `--gemini-dir` and `--settings`). **[tested]** 1.6.4
+- **Fork:** `session/fork` works at the latest Turn; passing `_meta.jetbrains.air.fork.messageId` (nested or flat) left `parent_references` empty in 1.6.4. **[tested]** 1.6.4
 
 ## opencode
 
