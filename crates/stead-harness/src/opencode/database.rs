@@ -1254,7 +1254,7 @@ impl<'a> Database<'a> {
             .collect();
 
         // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls, and
-        // for kept asked summaries after a summarized overflow compaction. 2.6.7 drops only the
+        // for asked summaries after a summarized overflow compaction. 2.6.7 drops only the
         // first summary whose `parentID` is a compaction request; when such a dropped
         // asked-compaction summary ends the run, restore it as a synthetic `MessageRow` at its
         // original `(created, id)` position. Every other summary stays in `session_message`,
@@ -1308,9 +1308,12 @@ impl<'a> Database<'a> {
                         }
                         continue;
                     };
-                    if !(last.is_tool_calls || last.summarized_overflow && is_kept) {
+                    if !(last.is_tool_calls || last.summarized_overflow) {
                         continue;
                     }
+                    // A dropped summary that ends a summarized overflow's run is left to #646, but
+                    // one that goes on still moves `seen` on, as in `open_turn_at_compaction`.
+                    let may_end_run = is_kept || last.is_tool_calls;
                     let Some(seen) = tracker.run_seen_at else {
                         continue;
                     };
@@ -1332,7 +1335,7 @@ impl<'a> Database<'a> {
                                 );
                             }
                         }
-                        Some(_) => {
+                        Some(_) if may_end_run => {
                             asked_summaries.insert(
                                 message.id.clone(),
                                 AskedSummaryOutcome::CompactionEnd { completes },
@@ -1342,6 +1345,7 @@ impl<'a> Database<'a> {
                             }
                             tracker.end_run((!is_kept).then_some(parent));
                         }
+                        Some(_) => {}
                         // Match `AskedSummary::read` -> `v1_body`: a summary with `finish` and
                         // no error (even `"unknown"` or `"tool-calls"`) doesn't stop the run;
                         // one without `completed` is `Body::Quiet` and skipped by `look_back`.
@@ -1361,7 +1365,7 @@ impl<'a> Database<'a> {
                                 asked_summaries
                                     .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
                                 tracker.end_run(None);
-                            } else {
+                            } else if may_end_run {
                                 if let Some(at) = message.ended {
                                     asked_summaries.insert(
                                         message.id.clone(),

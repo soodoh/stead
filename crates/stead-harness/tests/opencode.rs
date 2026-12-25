@@ -7346,6 +7346,138 @@ fn an_idle_kept_asked_summary_after_a_dropped_written_summary_matches_1x() {
     }
 }
 
+/// How a dropped asked summary taken after a written overflow compaction lets its run go on.
+#[derive(Debug, Clone, Copy)]
+enum DroppedGoingOn {
+    /// `finish: "unknown"`, which never stops the run.
+    UnknownFinish,
+    /// `finish: "stop"`, with a user message sent before it ended.
+    WentOnToAnswer,
+}
+
+/// Adds a prompt `first`, a step that overflowed, a written overflow compaction whose summary
+/// ends at `time + 20`, and a `/compact` sent at `time + 15` whose dropped summary goes on and
+/// ends at `time + 30`.
+fn dropped_going_on_after_overflow_home(
+    going_on: DroppedGoingOn,
+    layout: Layout,
+    time: i64,
+) -> (Home, NativeSessionId) {
+    let (home, main) = filled_home(Filled::Overflowed, layout, time);
+    end_in_1x(&home, "overflowed", time + 10);
+    let part = json!({"type": "compaction", "auto": true, "overflow": true});
+    send_part_in_1x(&home, &main, "ovf", time + 10, &part);
+    summarize_until_in_1x(
+        &home,
+        &main,
+        ("ovf_summary", "ovf"),
+        (time + 11, time + 20),
+        (Some("stop"), None),
+    );
+    maybe_add_compaction_to_2x(&home, &main, "ovf", time + 10, None, layout);
+    ask_for_compaction_in_1x(&home, &main, "asked1", time + 15);
+    let finish = match going_on {
+        DroppedGoingOn::UnknownFinish => "unknown",
+        DroppedGoingOn::WentOnToAnswer => "stop",
+    };
+    summarize_until_in_1x(
+        &home,
+        &main,
+        ("dropped_summary", "asked1"),
+        (time + 21, time + 30),
+        (Some(finish), None),
+    );
+    maybe_add_compaction_to_2x(&home, &main, "asked1", time + 15, None, layout);
+    (home, main)
+}
+
+/// A dropped asked summary that goes on after a written overflow compaction moves the run on to
+/// its end, so a following kept asked summary reads against it as in 1.x: a `/compact` sent
+/// before that end ends the Turn, and a prompt sent before it stays in the run.
+#[test]
+fn a_dropped_going_on_asked_summary_after_an_overflow_compaction_matches_1x() {
+    let time = now() - 1000;
+    for going_on in [
+        DroppedGoingOn::UnknownFinish,
+        DroppedGoingOn::WentOnToAnswer,
+    ] {
+        // A `/compact` sent while the dropped summary was written ends the Turn at its summary.
+        for layout in [Layout::V1, Layout::Imported] {
+            let case = format!("ends the turn, {going_on:?}, {layout:?}");
+            let (home, main) = dropped_going_on_after_overflow_home(going_on, layout, time);
+            ask_for_compaction_in_1x(&home, &main, "asked2", time + 26);
+            add_synthetic_to_1x(&home, &main, "move", time + 28, "Moved");
+            summarize_until_in_1x(
+                &home,
+                &main,
+                ("last_summary", "move"),
+                (time + 32, time + 35),
+                (Some("stop"), None),
+            );
+            if layout == Layout::Imported {
+                add_synthetic_to_2x(&home, &main, "move", time + 28, "Moved");
+                add_kept_summary_to_2x(
+                    &home,
+                    &main,
+                    "last_summary",
+                    (time + 32, time + 40),
+                    (Some("stop"), None),
+                );
+            }
+            let read = turns_after_compaction(&home, &main, time, true, layout);
+            assert_eq!(read, "first: completed | next: completed", "{case}");
+            assert!(
+                !texts(&check_session(&home.reader(), &main)).contains(&"last_summary"),
+                "{case}"
+            );
+        }
+
+        // A prompt sent while the dropped summary was written keeps the later `/compact` idle.
+        for (finish, error) in [(Some("stop"), None), (None, Some("APIError"))] {
+            for answered in [false, true] {
+                for layout in [Layout::V1, Layout::Imported] {
+                    let case = format!(
+                        "idle, {going_on:?}, {finish:?}, {error:?}, answered: {answered}, \
+                         {layout:?}"
+                    );
+                    let (home, main) = dropped_going_on_after_overflow_home(going_on, layout, time);
+                    say(&home, &main, "queued", time + 25, layout);
+                    ask_for_compaction_in_1x(&home, &main, "asked2", time + 35);
+                    add_synthetic_to_1x(&home, &main, "move", time + 36, "Moved");
+                    summarize_until_in_1x(
+                        &home,
+                        &main,
+                        ("last_summary", "move"),
+                        (time + 37, time + 40),
+                        (finish, error),
+                    );
+                    if layout == Layout::Imported {
+                        add_synthetic_to_2x(&home, &main, "move", time + 36, "Moved");
+                        add_kept_summary_to_2x(
+                            &home,
+                            &main,
+                            "last_summary",
+                            (time + 37, time + 45),
+                            (finish, error),
+                        );
+                    }
+                    let read = turns_after_compaction(&home, &main, time, answered, layout);
+                    let expected = if answered {
+                        "first queued next: completed"
+                    } else {
+                        "first queued: open"
+                    };
+                    assert_eq!(read, expected, "{case}");
+                    assert!(
+                        !texts(&check_session(&home.reader(), &main)).contains(&"last_summary"),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A kept non-asked summary (written or unwritten, with or without a parent) updates run tracking
 /// in `v1_rows` so a following kept asked summary matches 1.x.
 #[test]
