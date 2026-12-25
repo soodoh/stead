@@ -2559,11 +2559,18 @@ fn answer(home: &Home, session: &NativeSessionId, id: &str, time: i64, layout: L
     }
 }
 
-/// A history of the prompt `first`, sent at `time`, and its step, which ended as `last` says.
+/// A history of the prompt `first`, or the command for `CommandInterrupted`, sent at `time`, and its
+/// step, which ended as `last` says.
 fn stepped_home(last: LastStep, layout: Layout, time: i64) -> (Home, NativeSessionId) {
     let (home, main) = empty_home(layout);
-    say(&home, &main, "first", time, layout);
-    add_last_step(&home, &main, last, time + 1, layout);
+    // The import drops a command and the step that runs its Subagent.
+    if last == LastStep::CommandInterrupted {
+        command_in_1x(&home, &main, "first", time);
+        run_subtask_of_command_in_1x(&home, &main, "first", "last", time + 1, Some(CANCELLED));
+    } else {
+        say(&home, &main, "first", time, layout);
+        add_last_step(&home, &main, last, time + 1, layout);
+    }
     (home, main)
 }
 
@@ -2765,10 +2772,10 @@ fn maybe_add_compaction_to_2x(
 
 fn v2_error_json(error: Option<&str>) -> Option<Value> {
     error.map(|name| {
-        let kind = if name == "MessageAbortedError" {
-            "aborted"
-        } else {
-            "provider.error"
+        let kind = match name {
+            "MessageAbortedError" => "aborted",
+            "ContextOverflowError" => "provider.invalid-request",
+            _ => "provider.error",
         };
         json!({"type": kind, "message": "Overloaded"})
     })
@@ -7750,32 +7757,12 @@ fn turn_boundary_home(
     then: Then,
     layout: Layout,
 ) -> (Home, NativeSessionId) {
-    let (home, main) = match layout {
-        Layout::V1 => {
-            let home = Home::recorded(V1);
-            let (main, _) = home.main_and_child();
-            (home, main)
-        }
-        Layout::Imported => imported_home(),
-    };
     let day = 24 * 60 * 60 * 1000;
     let time = now() - if last == LastStep::Died { day } else { 0 };
-    let say = |id: &str, time: i64| match layout {
-        Layout::V1 => say_in_1x(&home, &main, id, time, &json!({"role": "user"})),
-        Layout::Imported => say_in_both(&home, &main, id, time),
-    };
-
-    // The import drops a command and the step that runs its Subagent.
-    if last == LastStep::CommandInterrupted {
-        command_in_1x(&home, &main, "first", time);
-        run_subtask_of_command_in_1x(&home, &main, "first", "last", time + 1, Some(CANCELLED));
-    } else {
-        say("first", time);
-        add_last_step(&home, &main, last, time + 1, layout);
-    }
+    let (home, main) = stepped_home(last, layout, time);
 
     match next {
-        Next::Prompt => say("next", time + sent),
+        Next::Prompt => say(&home, &main, "next", time + sent, layout),
         Next::Report => {
             report_in_1x(&home, &main, "next", time + sent);
             if layout == Layout::Imported {
@@ -8113,6 +8100,9 @@ const IMPORTED_THEN_2X_COMPACTION: &[ImportedThen2x] = {
         (Some(CutOff), Marker::Completed, "first: interrupted", "msg_last", None),
         (Some(CutOff), Marker::Interrupted, "first: interrupted", "msg_last", None),
         (Some(CutOff), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(CommandInterrupted), Marker::Completed, "-: interrupted", "msg_last", None),
+        (Some(CommandInterrupted), Marker::Interrupted, "-: interrupted", "msg_last", None),
+        (Some(CommandInterrupted), Marker::Failed, "-: interrupted", "msg_last", None),
     ]
 };
 
@@ -8200,16 +8190,30 @@ fn a_2x_compaction_after_an_import_leaves_the_imported_turn_as_it_ended() {
 fn every_2x_compaction_after_an_import_is_in_the_table() {
     use LastStep::*;
     use V2Compaction as Marker;
-    // The import leaves no step running, and drops a command's.
-    let steps = [
-        Answered, CalledTool, Died, Failed, Aborted, Rejected, CutOff,
+    let befores = [
+        None,
+        Some(Answered),
+        Some(CalledTool),
+        Some(RunningTool),
+        Some(Failed),
+        Some(Aborted),
+        Some(Rejected),
+        Some(CutOff),
+        Some(CommandInterrupted),
+        Some(Died),
     ];
-    for before in steps.map(Some).into_iter().chain([None]) {
+    for before in befores {
+        let impossible = match before {
+            Some(RunningTool) => Some(NOT_RUNNING),
+            _ => None,
+        };
+        assert!(impossible.is_none_or(|reason| !reason.is_empty() && !reason.contains('\n')));
         for compaction in [Marker::Completed, Marker::Interrupted, Marker::Failed] {
-            let found = IMPORTED_THEN_2X_COMPACTION
+            let rows = IMPORTED_THEN_2X_COMPACTION
                 .iter()
                 .filter(|&&(b, c, ..)| b == before && c == compaction)
                 .count();
+            let found = rows + usize::from(impossible.is_some());
             assert_eq!(found, 1, "({before:?}, {compaction:?}) must be listed once");
         }
     }
@@ -8300,6 +8304,8 @@ enum CompactionImport {
     Reads(&'static str),
     /// The Turns are those of the 1.x session, and the reader tells others.
     Wrong(KnownDefect),
+    /// The Turns are these, and the reader tells others.
+    ReadsWrong(&'static str, KnownDefect),
     /// There is no such import, for this reason.
     Impossible(&'static str),
 }
@@ -8340,7 +8346,7 @@ const COMPACTION_BOUNDARIES: &[(
     use AfterCompaction as After;
     use AskedBy::*;
     use CompactedStep::*;
-    use CompactionImport::{Impossible, Reads, Same, Wrong as ImportWrong};
+    use CompactionImport::{Impossible, Reads, ReadsWrong, Same, Wrong as ImportWrong};
     use CompactionV1::{Right, Wrong as V1Wrong};
     use KnownDefect::{Issue, Unfiled};
     use Listed::Idle;
@@ -8416,10 +8422,11 @@ const COMPACTION_BOUNDARIES: &[(
 
         // #611 names only a failure, but the import loses every other unwritten ending the same way.
         // Answered + Opencode + After: answer's tokens overflowed, so opencode compacts in Turn 1.
-        // opencode then tells the model to go on, and the same run answers that. Once opencode
-        // has died, as it has by the time of the import, the answer still ends the Turn.
+        // opencode then tells the model to go on, and the same run answers that and `next`. If
+        // opencode dies first, as it has by the time of the import, the answer still ends the Turn
+        // that `next` joined, as in `TURN_BOUNDARIES` for a prompt that joined an answer's run.
         (Answered, Opencode, After, Written, After::Nothing, V1Wrong("first: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), Reads("first: completed")),
-        (Answered, Opencode, After, Written, After::Unanswered, V1Wrong("first next: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), Reads("first: completed | next: open")),
+        (Answered, Opencode, After, Written, After::Unanswered, V1Wrong("first next: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), ReadsWrong("first next: completed", Unfiled(ANSWER_COMPACTED))),
         (Answered, Opencode, After, Written, After::Answered, V1Wrong("first next: completed", Idle, Unfiled(ANSWER_COMPACTED)), ImportWrong(Unfiled(ANSWER_COMPACTED))),
         (Answered, Opencode, After, Aborted, After::Nothing, Right("first: interrupted", Idle), ImportWrong(Issue(611))),
         (Answered, Opencode, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), ImportWrong(Issue(611))),
@@ -8899,6 +8906,9 @@ fn check_compactions(step: CompactedStep) {
                 (Layout::Imported, CompactionImport::Reads(turns)) => (turns, Listed::Idle, None),
                 (Layout::Imported, CompactionImport::Wrong(defect)) => {
                     (v1_turns, Listed::Idle, Some(defect))
+                }
+                (Layout::Imported, CompactionImport::ReadsWrong(turns, defect)) => {
+                    (turns, Listed::Idle, Some(defect))
                 }
                 (Layout::Imported, CompactionImport::Impossible(_)) => continue,
             };
