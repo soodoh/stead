@@ -3777,6 +3777,353 @@ fn an_imported_prompt_whose_run_stopped_in_its_own_compaction_matches_1x() {
     );
 }
 
+/// Later-run dropped compactions (both `auto: true` and `/compact`) are restored after every
+/// prior-step state that ends or leaves open a run: `Rejected` (`finish: "tool-calls"`),
+/// `CommandInterrupted`, unended (`Died`, `stop`, `tool-calls`), and errored steps followed by a
+/// prompt, report, or command dated before `step.ended`.
+#[test]
+fn a_later_runs_dropped_compaction_matches_1x_after_every_prior_step() {
+    let day = 24 * 60 * 60 * 1000;
+    let time = now() - 1000;
+    let add_compaction = |home: &Home,
+                          session: &NativeSessionId,
+                          is_auto: bool,
+                          finish: Option<&str>,
+                          error: Option<&str>,
+                          completed: bool,
+                          at: i64,
+                          layout: Layout| {
+        let part = if is_auto {
+            json!({"type": "compaction", "auto": true})
+        } else {
+            json!({"type": "compaction", "auto": false})
+        };
+        send_part_in_1x(home, session, "compact", at, &part);
+        if completed {
+            summarize_in_1x(home, session, ("summary", "compact"), at + 1, finish, error);
+            if layout == Layout::Imported && error.is_none() {
+                let row = json!({"time": {"created": at}});
+                add_to_2x(home, session, "compact", "compaction", at, &row);
+            }
+        } else {
+            let row = json!({
+                "role": "assistant", "parentID": "msg_compact", "summary": true,
+                "time": {"created": at + 1},
+            });
+            say_in_1x(home, session, "summary", at + 1, &row);
+        }
+    };
+    let read_turns =
+        |home: &Home, main: &NativeSessionId, from: &str, layout: Layout, base: i64| {
+            if layout == Layout::V1 {
+                set_1x_updated(home, base);
+            }
+            turns_from(&check_session(&home.reader(), main), from)
+        };
+
+    // 1. `Rejected` (`finish: "tool-calls"`) and `CommandInterrupted` with `second` after
+    // `step.ended`.
+    let endings = [
+        ("auto_failed", true, None, Some("APIError"), true, "failed"),
+        (
+            "auto_aborted",
+            true,
+            None,
+            Some("MessageAbortedError"),
+            true,
+            "interrupted",
+        ),
+        (
+            "auto_too_large",
+            true,
+            Some("error"),
+            Some("ContextOverflowError"),
+            true,
+            "failed",
+        ),
+        ("auto_cut_off", true, None, None, true, "interrupted"),
+        ("auto_died", true, None, None, false, "interrupted"),
+        (
+            "asked_written",
+            false,
+            Some("stop"),
+            None,
+            true,
+            "interrupted",
+        ),
+        (
+            "asked_failed",
+            false,
+            None,
+            Some("APIError"),
+            true,
+            "failed",
+        ),
+        (
+            "asked_aborted",
+            false,
+            None,
+            Some("MessageAbortedError"),
+            true,
+            "interrupted",
+        ),
+        ("asked_died", false, None, None, false, "interrupted"),
+    ];
+    for (last, turn1) in [
+        (LastStep::Rejected, "first: interrupted"),
+        (LastStep::CommandInterrupted, "-: interrupted"),
+    ] {
+        for (name, is_auto, finish, error, completed, turn2) in endings {
+            let base = if completed { time } else { now() - day };
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = stepped_home(last, layout, base);
+                say(&home, &main, "second", base + 70, layout);
+                add_compaction(
+                    &home,
+                    &main,
+                    is_auto,
+                    finish,
+                    error,
+                    completed,
+                    base + 80,
+                    layout,
+                );
+                say(&home, &main, "third", base + 200, layout);
+                answer(&home, &main, "answer", base + 201, layout);
+                let expected = format!("{turn1} | second: {turn2} | third: completed");
+                assert_eq!(
+                    read_turns(&home, &main, "first", layout, base),
+                    expected,
+                    "{last:?}, {name}, {layout:?}"
+                );
+            }
+        }
+    }
+
+    // 2. `LastStep::Died` (`ended: None`, 2.x `time.completed` absent) and unended prior steps
+    // with `finish: None`, `Some("stop")`, and `Some("tool-calls")` (matching `add_last_step`,
+    // omitting 2.x's `time.completed` for `None`/`tool-calls`; `events.rs`'s `is_abandoned`
+    // only inspects `completed_at`, while `Some("stop")` uses `V1End::Unrecorded` in `joins_run`).
+    for (name, is_auto, s_finish, s_error, turn2) in [
+        ("auto_failed", true, None, Some("APIError"), "failed"),
+        (
+            "auto_aborted",
+            true,
+            None,
+            Some("MessageAbortedError"),
+            "interrupted",
+        ),
+        ("asked_written", false, Some("stop"), None, "interrupted"),
+        ("asked_failed", false, None, Some("APIError"), "failed"),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = stepped_home(LastStep::Died, layout, time);
+            say(&home, &main, "second", time + 70, layout);
+            add_compaction(
+                &home,
+                &main,
+                is_auto,
+                s_finish,
+                s_error,
+                true,
+                time + 80,
+                layout,
+            );
+            say(&home, &main, "third", time + 200, layout);
+            answer(&home, &main, "answer", time + 201, layout);
+            let expected = format!("first: interrupted | second: {turn2} | third: completed");
+            assert_eq!(
+                read_turns(&home, &main, "first", layout, time),
+                expected,
+                "Died, {name}, {layout:?}"
+            );
+        }
+    }
+    for (finish, turn1) in [
+        (None, "first: interrupted"),
+        (Some("stop"), "first: completed"),
+        (Some("tool-calls"), "first: interrupted"),
+    ] {
+        for (name, is_auto, s_finish, s_error, turn2) in [
+            ("auto_failed", true, None, Some("APIError"), "failed"),
+            (
+                "auto_aborted",
+                true,
+                None,
+                Some("MessageAbortedError"),
+                "interrupted",
+            ),
+            ("asked_written", false, Some("stop"), None, "interrupted"),
+            (
+                "asked_failed",
+                false,
+                None,
+                Some("APIError"),
+                // For an unended `finish: "stop"` step, `open_turn_at_compaction` returns
+                // `OpenTurn::Answered` when `parent` is `msg_compact`, so even a failed asked
+                // compaction ends the Turn as `interrupted` in both layouts.
+                if finish == Some("stop") {
+                    "interrupted"
+                } else {
+                    "failed"
+                },
+            ),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = empty_home(layout);
+                say(&home, &main, "first", time, layout);
+                let v1_step = json!({
+                    "role": "assistant", "finish": finish,
+                    "time": {"created": time + 1},
+                });
+                say_in_1x(&home, &main, "last", time + 1, &v1_step);
+                if layout == Layout::Imported {
+                    let v2_step = if finish == Some("stop") {
+                        json!({
+                            "finish": finish, "content": [],
+                            "time": {"created": time + 1, "completed": time + 60},
+                        })
+                    } else {
+                        json!({
+                            "finish": finish, "content": [],
+                            "time": {"created": time + 1},
+                        })
+                    };
+                    add_to_2x(&home, &main, "last", "assistant", time + 1, &v2_step);
+                }
+                say(&home, &main, "second", time + 70, layout);
+                add_compaction(
+                    &home,
+                    &main,
+                    is_auto,
+                    s_finish,
+                    s_error,
+                    true,
+                    time + 80,
+                    layout,
+                );
+                say(&home, &main, "third", time + 200, layout);
+                answer(&home, &main, "answer", time + 201, layout);
+                let expected = format!("{turn1} | second: {turn2} | third: completed");
+                assert_eq!(
+                    read_turns(&home, &main, "first", layout, time),
+                    expected,
+                    "unended {finish:?}, {name}, {layout:?}"
+                );
+            }
+        }
+    }
+
+    // 3. Errored steps (`Failed`, `Aborted`, `CommandInterrupted`) with a prompt, report, or
+    // subtask command dated `< step.ended` followed by a dropped `auto: true` compaction.
+    for (last, turn1) in [
+        (LastStep::Failed, "first: failed"),
+        (LastStep::Aborted, "first: interrupted"),
+        (LastStep::CommandInterrupted, "-: interrupted"),
+    ] {
+        for (wait, turn2_label) in [
+            (Next::Prompt, "second"),
+            (Next::Report, "-"),
+            (Next::Command, "-"),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = stepped_home(last, layout, time);
+                match wait {
+                    Next::Prompt => say(&home, &main, "second", time + 2, layout),
+                    Next::Report => report(&home, &main, "report", time + 2, layout),
+                    Next::Command => command_in_1x(&home, &main, "cmd", time + 2),
+                }
+                add_compaction(
+                    &home,
+                    &main,
+                    true,
+                    None,
+                    Some("APIError"),
+                    true,
+                    time + 80,
+                    layout,
+                );
+                say(&home, &main, "third", time + 200, layout);
+                answer(&home, &main, "answer", time + 201, layout);
+                let expected = format!("{turn1} | {turn2_label}: failed | third: completed");
+                assert_eq!(
+                    read_turns(&home, &main, "first", layout, time),
+                    expected,
+                    "{last:?}, {wait:?}, {layout:?}"
+                );
+            }
+        }
+    }
+
+    // Control: `Failed` + `< step.ended` prompt + dropped `/compact` parented on `msg_compact`
+    // stays `Body::Quiet` in both layouts (leaving `second` in Turn 1), whereas a kept summary
+    // parented on `msg_second` starts a run for `second`.
+    for (parent_on_prompt, expected) in [
+        (false, "first second: failed | third: completed"),
+        (
+            true,
+            "first: failed | second: interrupted | third: completed",
+        ),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = stepped_home(LastStep::Failed, layout, time);
+            let compact_at = if parent_on_prompt {
+                time + 2
+            } else {
+                time + 80
+            };
+            say(&home, &main, "second", time + 2, layout);
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact",
+                compact_at,
+                &json!({"type": "compaction", "auto": false}),
+            );
+            let parent = if parent_on_prompt {
+                "second"
+            } else {
+                "compact"
+            };
+            summarize_in_1x(
+                &home,
+                &main,
+                ("summary", parent),
+                time + 81,
+                Some("stop"),
+                None,
+            );
+            if layout == Layout::Imported {
+                if parent_on_prompt {
+                    add_kept_summary_to_2x(
+                        &home,
+                        &main,
+                        "summary",
+                        (time + 81, time + 82),
+                        (Some("stop"), None),
+                    );
+                } else {
+                    add_to_2x(
+                        &home,
+                        &main,
+                        "compact",
+                        "compaction",
+                        compact_at,
+                        &json!({"time": {"created": compact_at}}),
+                    );
+                }
+            }
+            say(&home, &main, "third", time + 200, layout);
+            answer(&home, &main, "answer", time + 201, layout);
+            assert_eq!(
+                read_turns(&home, &main, "first", layout, time),
+                expected,
+                "failed during asked parent_on_prompt={parent_on_prompt}, {layout:?}"
+            );
+        }
+    }
+}
+
 /// A prompt sent while an answer was still being written stays in its Turn and ends with an
 /// unwritten automatic compaction after the answer, while a prompt or report sent after the answer
 /// ended starts its own Turn and ends with that compaction, matching 1.x.

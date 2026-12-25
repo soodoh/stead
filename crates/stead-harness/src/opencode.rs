@@ -53,8 +53,8 @@
 //!   step that 2.x kept (such as a redone compaction's) is read from 1.x's rows too, so none of its
 //!   text or parts is told and a redone manual compaction ends its Turn as in 1.x. Once 2.x has
 //!   imported the session, an answer's Turn reads as the answer left it if the compaction after it
-//!   wrote its summary, was asked for by the user, or followed a prompt or waking report sent
-//!   after the answer ended.
+//!   wrote its summary, followed a prompt or waking report sent after the answer ended, or was
+//!   asked for by the user without also following a post-answer report after an in-step message.
 //! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
 //!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
