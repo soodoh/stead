@@ -545,6 +545,10 @@ fn send_holder_frame(stream: &mut UnixStream, tag: u8, body: &[u8]) {
 }
 
 fn set_read_timeout(stream: &UnixStream, timeout: Duration) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while panicking on zero-duration and other errors"
+    )]
     match stream.set_read_timeout(Some(timeout)) {
         Ok(()) => {}
         // macOS refuses socket options once the holder has closed the connection, even with
