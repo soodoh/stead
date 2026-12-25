@@ -31,8 +31,6 @@ source: crates/stead-cli/tests/folding.rs
                │ it.                                       │
                ╰───────────────────────────────────────────╯
 ~~~ next page ~~~
-
-   Thought for 3s ›
    Edited 1 file, ran 1 command ›
 
    The test passes now.
@@ -42,6 +40,8 @@ source: crates/stead-cli/tests/folding.rs
                │ it.                                       │
                ╰───────────────────────────────────────────╯
 
- ● Review the change  Waiting for Check the tests     8m 21s
-   ● Check the tests  $ cargo test archive            8m 19s
- ● $ cargo clippy
+ ⠋ Review the change  Waiting for Check the tests     8m 21s
+   ⠋ Check the tests  $ cargo test archive            8m 19s
+ ⠋ $ cargo clippy
+
+ ⠋ Working · 9m 00s

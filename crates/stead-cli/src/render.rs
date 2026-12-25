@@ -14,10 +14,13 @@ mod highlight;
 mod hyperlink;
 pub(crate) mod item_text;
 mod markdown;
+pub(crate) mod motion;
 pub mod outline;
+mod panel;
 mod popup;
 mod rows;
 mod sidebar;
+mod streaming;
 mod subagents;
 mod tool_calls;
 
@@ -46,9 +49,6 @@ const SIDEBAR_WIDTH: u16 = 34;
 /// How wide the main column has to be for the right panel to go beside the conversation. In a
 /// smaller one it goes over it.
 const ROOM_FOR_PANEL: u16 = 80;
-
-/// What the status line shows while a Turn runs, one after the other.
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// The colour of the region that has the focus, and of what is open.
 const ACCENT: Color = Color::Cyan;
@@ -160,6 +160,8 @@ struct ThreadAreas {
     /// The line at the left of the conversation.
     edge: Rect,
     conversation: Rect,
+    /// The box for the output of commands, which is empty if there is none.
+    output: Rect,
     /// The composer's top border.
     border: Rect,
     composer: Rect,
@@ -167,16 +169,19 @@ struct ThreadAreas {
 }
 
 impl ThreadAreas {
-    fn new(composer: &Composer, area: Rect) -> Self {
+    fn new(view: &ViewState<'_>, area: Rect) -> Self {
         let [edge, inner] =
             Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-        let rows = composer.rows(composer_width(inner)).rows.len();
+        let rows = view.composer.rows(composer_width(inner)).rows.len();
         // The composer grows to a third of the View, then scrolls.
         let composer = u16::try_from(rows)
             .unwrap_or(u16::MAX)
             .min((area.height / 3).max(1));
-        let [conversation, border, composer, status] = Layout::vertical([
+        // The composer's border and the status line have a row each.
+        let output = panel::height(view, area.height.saturating_sub(composer + 2));
+        let [conversation, output, border, composer, status] = Layout::vertical([
             Constraint::Fill(1),
+            Constraint::Length(output),
             Constraint::Length(1),
             Constraint::Length(composer),
             Constraint::Length(1),
@@ -188,6 +193,7 @@ impl ThreadAreas {
                 ..edge
             },
             conversation,
+            output,
             border: Rect {
                 x: area.x,
                 width: area.width,
@@ -218,13 +224,13 @@ pub(crate) fn conversation_size(view: &ViewState<'_>, size: Size) -> Size {
         body(&view)
     });
     let body = body.unwrap_or_default();
-    ThreadAreas::new(view.composer, body).conversation.as_size()
+    ThreadAreas::new(view, body).conversation.as_size()
 }
 
 /// Whether the end of the open Thread's conversation is on a screen of this size.
 pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
     let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
-    let conversation = body.map(|body| ThreadAreas::new(view.composer, body).conversation);
+    let conversation = body.map(|body| ThreadAreas::new(view, body).conversation);
     view.popup.is_none()
         && view.open_thread().is_some()
         && view.open_subagent().is_none()
@@ -266,7 +272,7 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     let body = main.body.filter(|body| body.contains(at))?;
     match view.view {
         None | Some(View::Thread { .. }) => {
-            let areas = ThreadAreas::new(view.composer, body);
+            let areas = ThreadAreas::new(view, body);
             if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
             } else if areas.conversation.contains(at) {
@@ -350,8 +356,9 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
 }
 
 fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
-    let areas = ThreadAreas::new(view.composer, area);
+    let areas = ThreadAreas::new(view, area);
     draw_conversation(frame, view, &areas);
+    panel::draw(frame, view, areas.output);
     let has_focus = view.focus == Focus::Composer;
     frame.render_widget(horizontal(areas.border, has_focus), areas.border);
     // Says where what is written in a Subagent View goes.
@@ -434,7 +441,7 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ConnectionState::Connected => "connected".green(),
         ConnectionState::Reconnecting => "reconnecting".yellow(),
     };
-    let spinner = SPINNER[view.ticks % SPINNER.len()];
+    let spinner = view.pulse().spinner();
     let status = match view.status {
         ThreadStatus::Opening => "opening".to_owned(),
         ThreadStatus::Idle => "idle".to_owned(),

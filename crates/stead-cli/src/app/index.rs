@@ -293,6 +293,13 @@ impl Index {
         self.threads.get(id)
     }
 
+    /// The times whose age shows somewhere.
+    pub(crate) fn times(&self) -> impl Iterator<Item = Timestamp> {
+        let threads = self.threads.values().filter_map(|it| it.updated_at);
+        let needs_you = self.needs_you.values().filter_map(|it| it.created_at);
+        threads.chain(needs_you)
+    }
+
     /// The id of every Thread, in the ids' own order.
     pub(crate) fn thread_ids(&self) -> impl Iterator<Item = &ThreadId> {
         self.threads.keys()

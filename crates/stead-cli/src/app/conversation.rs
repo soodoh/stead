@@ -9,10 +9,14 @@ use stead_protocol::thread_log::{ItemKind, Items};
 
 use super::pointer::WHEEL_LINES;
 use super::{App, Effect, Focus};
+use crate::config::Edit;
 use crate::render;
 use crate::render::conversation::{self, Placed};
 use crate::render::folding::{BlockId, Level};
-use crate::text::printable;
+use crate::text::{counted, printable};
+
+/// The most lines of output that a key sets. `config.toml` can have more.
+const MOST_OUTPUT_LINES: u16 = 50;
 
 /// The blocks on the screen, and one or more around them, in rows from the end of the conversation.
 struct Screen {
@@ -57,7 +61,7 @@ impl App {
         let view = self.view();
         let height = usize::from(size.height);
         let end = view.scroll.saturating_add(height);
-        let (blocks, total) = conversation::placed(&view, size.width, end);
+        let (blocks, total) = conversation::placed(&view, size, end);
         Screen {
             blocks,
             top: end.min(total),
@@ -138,7 +142,7 @@ impl App {
         let size = self.conversation_size();
         let view = self.view();
         let end = view.scroll.saturating_add(size.height.into());
-        conversation::height(&view, size.width, end.saturating_add(1)) <= end
+        conversation::height(&view, size, end.saturating_add(1)) <= end
     }
 
     /// Moves the cursor to the top of the screen if the block that had it isn't on it any more,
@@ -180,7 +184,7 @@ impl App {
         let size = self.conversation_size();
         let height = usize::from(size.height);
         let enough = view.scroll.saturating_add(height);
-        let rows = conversation::height(&view, size.width, enough);
+        let rows = conversation::height(&view, size, enough);
         let scroll = view.scroll.min(rows.saturating_sub(height));
         if let Some(thread) = &mut self.thread {
             thread.reading_mut().scroll = scroll;
@@ -296,7 +300,7 @@ impl App {
         }
         let view = self.view();
         let size = self.conversation_size();
-        let is_there = |id| conversation::start_of(&view, size.width, id).is_some();
+        let is_there = |id| conversation::start_of(&view, size, id).is_some();
         let cursor = kept.iter().map(|(id, _)| id).find(|id| is_there(id));
         let cursor = cursor.cloned();
         self.set_cursor(cursor);
@@ -313,6 +317,23 @@ impl App {
         }
         let peek = !self.view().folds.is_peeked(&block.id.item);
         self.set_peek(block.id, peek);
+    }
+
+    /// Changes how many lines of output commands show, by one.
+    pub(super) fn step_output_lines(&mut self, more: bool) -> Option<Effect> {
+        let lines = self.loaded.config.conversation.output_lines;
+        // With none, there would be no output at all, which is another setting's to say.
+        let next = match more {
+            true => (lines < MOST_OUTPUT_LINES).then(|| lines + 1),
+            false => (lines > 1).then(|| lines - 1),
+        };
+        self.inform(format!(
+            "{} of output",
+            counted(next.unwrap_or(lines).into(), "line")
+        ));
+        let next = next?;
+        let setting = ["conversation", "output_lines"];
+        Some(Effect::Configure(Edit::set(setting, i64::from(next))))
     }
 
     fn set_peek(&mut self, block: BlockId, peek: bool) {
@@ -395,7 +416,7 @@ impl App {
         let size = self.conversation_size();
         let view = self.view();
         let mut starts = rows.iter().filter_map(|(block, row)| {
-            let start = conversation::start_of(&view, size.width, block)?;
+            let start = conversation::start_of(&view, size, block)?;
             Some(start.saturating_add_signed(*row))
         });
         if let Some(top) = starts.next() {

@@ -46,8 +46,6 @@ source: crates/stead-cli/tests/conversation.rs
  │ Database  Which databases should the tests use?         │
  │                                                         │
 ~~~ next page ~~~
- │ skipped                                                 │
- ╰─────────────────────────────────────────────────────────╯
 
  ╭─ Question ────────────────────────────────── dismissed ─╮
  │ Database  Which databases should the tests use?         │
@@ -60,3 +58,5 @@ source: crates/stead-cli/tests/conversation.rs
  │                                                         │
  │ What should the crate be called?                        │
  ╰─────────────────────────────────────────────────────────╯
+
+ ⠋ Working

@@ -16,8 +16,6 @@ source: crates/stead-cli/tests/conversation.rs
 
  ┆ External: from another program
 ~~~ next page ~~~
- ┆   One.
- ┆
  ┆   Two.
  ┆
  ┆   Ran 1 command ›
@@ -30,3 +28,5 @@ source: crates/stead-cli/tests/conversation.rs
                                                ╭───────────╮
                                                │ From here │
                                                ╰───────────╯
+
+ ⠋ Working

@@ -140,7 +140,7 @@ fn a_change_of_a_setting_shows_at_once_while_a_command_runs() {
     assert!(output(&driver).is_empty());
     driver.save_config("conversation.output = 'hide'");
     assert!(output(&driver).is_empty());
-    assert_shows(&driver, "● $ cargo test archive");
+    assert_shows(&driver, "⠋ $ cargo test archive");
     driver.save_config("conversation.tools = 'hide'");
     assert_hides(&driver, "cargo test");
     driver.save_config("");
@@ -153,13 +153,14 @@ fn a_thought_shows_its_last_lines_until_the_agent_goes_on() {
     let mut driver = open_after(&steady, THINKING);
     let shown = rows(&driver);
     assert_eq!(
-        shown[shown.len() - 4..],
+        shown[shown.len() - 5..],
         [
             // The agent has it since 11:51, and it is 12:00.
             "   Thinking · 9m 00s ›",
             "     The holder then writes its spool, which makes the directory again.",
             "     So I should wait for the holder to exit.",
             "     Let me read how it says that it has.",
+            " ⠋ Working · 9m 00s",
         ]
     );
     assert!(
@@ -226,14 +227,14 @@ fn a_subagent_opens_to_what_it_did() {
     let steady = FakeSteady::new();
     let mut driver = open_after(&steady, REVIEW);
     driver.resize(Size::new(100, 60));
-    assert_shows(&driver, "● Review the change  Waiting for Check the tests");
-    assert_shows(&driver, "  ● Check the tests  $ cargo test archive");
+    assert_shows(&driver, "⠋ Review the change  Waiting for Check the tests");
+    assert_shows(&driver, "  ⠋ Check the tests  $ cargo test archive");
     assert_shows(&driver, "claude-haiku-5-5 · 8m 21s");
     assert_hides(&driver, "Read 1 file ›");
     click_on(&mut driver, "Review the change");
     // It opens in its own View.
     assert_shows(&driver, "┃  Read 1 file ›");
-    assert_shows(&driver, "● Check the tests  $ cargo test archive");
+    assert_shows(&driver, "⠋ Check the tests  $ cargo test archive");
     press(&mut driver, "h");
 
     // Its end was seen, so its time is exact.
@@ -258,7 +259,7 @@ fn what_is_open_stays_open_until_the_user_leaves_the_thread() {
     driver.wait_for(is_snapshot);
     driver.resize(Size::new(120, 60));
     click_on(&mut driver, "$ cargo test archive");
-    click_on(&mut driver, "● $ cargo test archive");
+    click_on(&mut driver, "⠋ $ cargo test archive");
     stream(&steady, &mut driver, SECOND_TEST_RUN..ALL);
     // The command that is open is in a run of calls in a finished Turn.
     assert_shows(&driver, "Worked for 38s · 1 failed ⌄");
@@ -334,7 +335,7 @@ fn a_run_of_calls_opens_without_the_ones_after_it() {
     ]);
     let mut driver = open(&steady);
     driver.save_config("conversation = { thinking = 'hide', messages = 'hide' }");
-    click_on(&mut driver, "● Help");
+    click_on(&mut driver, "⠋ Help");
     click_on(&mut driver, "Read 1 file");
     assert_shows(&driver, "Read 1 file ⌄");
     assert_shows(&driver, "Ran 1 command ›");
@@ -356,7 +357,7 @@ fn a_call_that_is_open_opens_the_run_it_joins_although_that_was_folded() {
         driver.resize(SIZES[2]);
         click_on(&mut driver, "Read 1 file ›");
         click_on(&mut driver, "Read 1 file ⌄");
-        click_on(&mut driver, "● $ ls");
+        click_on(&mut driver, "⠋ $ ls");
         if reads_back {
             log.stream(
                 &mut driver,
@@ -425,12 +426,12 @@ fn nothing_folds_while_the_user_reads_back() {
     assert_shows(&driver, "more below");
     let before = rows(&driver);
     assert!(
-        before.iter().any(|row| row.contains("● $ cargo test")),
+        before.iter().any(|row| row.contains("⠋ $ cargo test")),
         "{before:#?}"
     );
     // The command ends, the user steers the Turn, and it ends too.
     stream(&steady, &mut driver, SECOND_TEST_RUN_WITH_OUTPUT..ALL);
-    let after: Vec<String> = before.iter().map(|row| row.replace('●', "✓")).collect();
+    let after: Vec<String> = before.iter().map(|row| row.replace('⠋', "✓")).collect();
     assert_eq!(rows(&driver), after);
     // Neither does what the user sees on the way down.
     for _ in 0..3 {
@@ -476,7 +477,7 @@ fn what_opens_while_the_user_reads_back_does_not_fold_either() {
     driver.key(KeyCode::Esc);
     press(&mut driver, "/ls");
     driver.key(KeyCode::Enter);
-    assert_shows(&driver, "● $ ls");
+    assert_shows(&driver, "⠋ $ ls");
     log.stream(&mut driver, [set_status("t1", "completed")]);
     assert_shows(&driver, "✓ $ ls");
     assert_hides(&driver, "Ran 1 command");

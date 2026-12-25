@@ -17,8 +17,6 @@ source: crates/stead-cli/tests/folding.rs
    The test passes now.
 ~~~ next page ~~~
 
-   It lives in archive.rs.
-
                 ╭──────────────────────────────────────────╮
                 │ The archive test fails now and then. Fix │
                 │ it.                                      │
@@ -30,3 +28,5 @@ source: crates/stead-cli/tests/folding.rs
                │ Also have the change reviewed, and commit │
                │ it.                                       │
                ╰───────────────────────────────────────────╯
+
+ ⠋ Thinking · 9m 00s

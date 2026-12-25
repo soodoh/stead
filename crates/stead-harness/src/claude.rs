@@ -331,6 +331,30 @@ impl ClaudeAdapter {
         self.emit(None, None, EventKind::Notice { level, text });
     }
 
+    fn handle_api_retry(&mut self, retry: wire::ApiRetry) {
+        // When the first request of a Turn is retried, `api_retry` arrives before the `user`
+        // replay, so start the Turn now so the notice belongs to it and folds with its work.
+        self.ensure_turn(None);
+        let reason = match (retry.error.as_deref(), retry.error_status) {
+            (Some("overloaded"), _) | (_, Some(529)) => "Claude is overloaded".to_owned(),
+            (Some("rate_limit"), _) | (_, Some(429)) => "Claude hit a rate limit".to_owned(),
+            (_, Some(status)) => format!("Claude's API returned {status}"),
+            (Some("server_error"), None) => "Claude's API returned a server error".to_owned(),
+            (_, None) => "Claude couldn't reach the API".to_owned(),
+        };
+        let retrying = match retry.retry_delay_ms {
+            Some(millis) => format!("retrying in {}", retry_delay(millis)),
+            None => "retrying".to_owned(),
+        };
+        let attempt = match (retry.attempt, retry.max_retries) {
+            (Some(attempt), Some(max)) if attempt > 1 => format!(" (attempt {attempt} of {max})"),
+            (Some(attempt), None) if attempt > 1 => format!(" (attempt {attempt})"),
+            _ => String::new(),
+        };
+        let text = format!("{reason} · {retrying}{attempt}");
+        self.emit_notice(NoticeLevel::Warning, text);
+    }
+
     fn emit_unrecognized(&mut self, wire_type: Option<String>, raw: Value) {
         self.emit(None, None, EventKind::Unrecognized { wire_type, raw });
     }
@@ -395,6 +419,7 @@ impl ClaudeAdapter {
                     self.report_context(tokens);
                 }
             }
+            wire::Message::System(wire::System::ApiRetry(retry)) => self.handle_api_retry(retry),
             wire::Message::ConversationReset { user_message_uuid } => {
                 self.reset_conversation(user_message_uuid.as_deref());
             }
@@ -1306,6 +1331,15 @@ impl ClaudeAdapter {
         if let Some(plan) = plan {
             self.emit(scope, anchor, EventKind::PlanUpdated { plan });
         }
+    }
+}
+
+fn retry_delay(millis: u64) -> String {
+    let seconds = millis.saturating_add(500).div_euclid(1000).max(1);
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds:02}s"),
+        (hours, minutes, _) => format!("{hours}h {minutes:02}m"),
     }
 }
 

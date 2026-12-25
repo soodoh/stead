@@ -32,7 +32,7 @@ pub(crate) struct OpenSubagent<'a> {
     pub(crate) id: &'a SubagentId,
     pub(crate) description: &'a str,
     harness_ids: &'a [HarnessSubagentId],
-    status: ItemStatus,
+    pub(crate) status: ItemStatus,
     pub(crate) controls: Controls,
 }
 
