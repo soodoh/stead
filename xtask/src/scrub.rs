@@ -13,6 +13,10 @@
 //!   blanked.
 //!
 //! A line that can't be read is an error, so nothing is written unscrubbed.
+//!
+//! A Harness's session files ([`session_files`]) go through the same rules as one transcript,
+//! so that an identifier gets the same placeholder in every file and in the files' names.
+//! They keep their clocks, which session readers report and which say nothing private.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -72,6 +76,61 @@ const SECRET_PREFIXES: &[&str] = &[
 
 /// Scrubs a transcript of one JSON record per line.
 pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
+    scrub(raw, literals, Clocks::Blanked)
+}
+
+/// Scrubs the files of one recorded session, each given by its relative path and contents, and
+/// returns them in path order. A `.jsonl` file holds one record per line, and any other file
+/// is one string.
+pub fn session_files(
+    files: &[(String, String)],
+    literals: &[Literal],
+) -> Result<Vec<(String, String)>, String> {
+    let mut sorted: Vec<&(String, String)> = files.iter().collect();
+    sorted.sort();
+    let json = |text: &str| Value::String(text.to_owned()).to_string();
+    let mut joined = String::new();
+    for (path, contents) in sorted {
+        joined.push_str(&format!("{{\"file\":{}}}\n", json(path)));
+        if path.ends_with(".jsonl") {
+            for line in contents.lines() {
+                joined.push_str(line);
+                joined.push('\n');
+            }
+        } else {
+            joined.push_str(&format!("{{\"text\":{}}}\n", json(contents)));
+        }
+    }
+
+    let mut scrubbed: Vec<(String, String)> = Vec::new();
+    for line in scrub(&joined, literals, Clocks::Kept)?.lines() {
+        let value: Value = serde_json::from_str(line).map_err(|err| err.to_string())?;
+        if let Some(path) = value["file"].as_str() {
+            scrubbed.push((path.to_owned(), String::new()));
+            continue;
+        }
+        let Some((path, contents)) = scrubbed.last_mut() else {
+            return Err("a record before the first file".to_owned());
+        };
+        if path.ends_with(".jsonl") {
+            contents.push_str(line);
+            contents.push('\n');
+        } else if let Some(text) = value["text"].as_str() {
+            contents.push_str(text);
+        }
+    }
+    scrubbed.sort();
+    Ok(scrubbed)
+}
+
+/// Whether the times in a recording are blanked.
+#[derive(Clone, Copy, PartialEq)]
+enum Clocks {
+    Blanked,
+    Kept,
+}
+
+fn scrub(raw: &str, literals: &[Literal], clocks: Clocks) -> Result<String, String> {
     let mut scrubber = Scrubber::new(literals);
     let mut records = Vec::new();
     for (number, line) in raw.lines().enumerate() {
@@ -89,10 +148,13 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
     }
     scrubber.join_fragments(records.iter().map(|(_, value)| value));
 
+    let blank = |object: &Value, path: &[String], key: &str, value: &str| {
+        blanked(object, path, key, value, clocks)
+    };
     let mut scrubbed = String::new();
     for (number, (record, _)) in records.iter().enumerate() {
         let line = scrubber
-            .rewrite(record, &mut Vec::new(), number, &blanked)
+            .rewrite(record, &mut Vec::new(), number, &blank)
             .map_err(|err| format!("transcript line {}: {err}", number + 1))?;
         scrubbed.push_str(&line);
         scrubbed.push('\n');
@@ -500,7 +562,13 @@ fn replace(text: &str, range: Range<usize>, redactions: &[(Range<usize>, String)
 
 /// The blank for a member that only describes the recording, if it is one. `object` holds the
 /// member, and `path` leads to the object.
-fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<String> {
+fn blanked(
+    object: &Value,
+    path: &[String],
+    key: &str,
+    value: &str,
+    clocks: Clocks,
+) -> Option<String> {
     let kind = object["type"].as_str().unwrap_or_default();
     let is_number = value.starts_with(|first: char| first.is_ascii_digit());
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -520,7 +588,9 @@ fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<St
         "data" if kind == "redacted_thinking" => "\"redacted\"",
         // What opencode keeps of a provider's encrypted reasoning.
         "reasoningDetails" => "[]",
-        "timestamp" | "written_at" if value.starts_with('"') => "\"1970-01-01T00:00:00.000Z\"",
+        "timestamp" | "written_at" if clocks == Clocks::Blanked && value.starts_with('"') => {
+            "\"1970-01-01T00:00:00.000Z\""
+        }
         _ if (key.ends_with("_ms") || key.ends_with("Ms")) && is_number => "0",
         _ => return None,
     };
@@ -1004,6 +1074,22 @@ mod tests {
         name.ends_with(".jsonl") && !name.ends_with(".events.jsonl")
     }
 
+    /// The files under `dir`, by their path relative to `base`.
+    fn files_under(dir: &Path, base: &Path) -> Vec<(String, String)> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(files_under(&path, base));
+            } else {
+                let relative = path.strip_prefix(base).unwrap().to_str().unwrap();
+                files.push((relative.to_owned(), std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+        files.sort();
+        files
+    }
+
     #[test]
     fn copilot_files_share_placeholders_and_lose_prompts_but_keep_clocks() {
         let session = "e5d18f9b-c993-4e60-91b3-803f7b0531cd";
@@ -1076,7 +1162,7 @@ mod tests {
         );
     }
 
-    /// Every committed transcript went through the scrubber, so scrubbing it again changes
+    /// Every committed recording went through the scrubber, so scrubbing it again changes
     /// nothing. This catches a hand-edited or unscrubbed fixture.
     #[test]
     fn committed_fixtures_are_scrubbed() {
@@ -1084,7 +1170,23 @@ mod tests {
             .parent()
             .unwrap()
             .join("crates/stead-harness/fixtures");
+        // Claude's session fixtures are sets of session files, checked a set at a time. Every
+        // other file is a transcript.
+        let sessions = root.join("claude-sessions");
         let mut checked = 0;
+        for version in std::fs::read_dir(&sessions).unwrap() {
+            let home = version.unwrap().path().join("home");
+            let files = files_under(&home, &home);
+            assert_eq!(
+                super::session_files(&files, &[]).unwrap(),
+                files,
+                "{}",
+                home.display()
+            );
+            checked += files.len();
+        }
+        assert!(checked >= 3, "found only {checked} session files");
+        checked = 0;
         // Copilot's session files share their placeholders, so each home is scrubbed as one.
         let copilot = root.join("copilot");
         for version in std::fs::read_dir(&copilot).unwrap() {
@@ -1118,7 +1220,7 @@ mod tests {
                 if path.is_dir() {
                     // Codex's files are scrubbed together, which
                     // `committed_codex_fixtures_are_scrubbed` checks.
-                    if !path.ends_with("fixtures/codex") {
+                    if path != sessions && !path.ends_with("fixtures/codex") {
                         dirs.push(path);
                     }
                 } else if is_transcript(&path) {
