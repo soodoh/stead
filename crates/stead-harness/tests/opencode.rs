@@ -3544,6 +3544,26 @@ fn compaction_cases() -> impl Iterator<Item = (Filled, bool, Layout)> {
         })
 }
 
+fn unended_compaction_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    (request, summary): (&str, &str),
+    time: i64,
+    is_auto: bool,
+) {
+    let part = if is_auto {
+        json!({"type": "compaction", "auto": true, "overflow": false})
+    } else {
+        json!({"type": "compaction", "auto": false})
+    };
+    send_part_in_1x(home, session, request, time, &part);
+    let row = json!({
+        "role": "assistant", "parentID": format!("msg_{request}"), "summary": true,
+        "time": {"created": time + 1},
+    });
+    say_in_1x(home, session, summary, time + 1, &row);
+}
+
 /// When opencode died compacting after a `tool-calls` step, the import drops both the request and
 /// its uncompleted summary step, yet the Turn still ends as Interrupted before the next prompt,
 /// matching 1.x.
@@ -3552,25 +3572,9 @@ fn an_imported_auto_compaction_whose_summary_never_ended_ends_its_turn() {
     let time = now() - 1000;
     for layout in [Layout::V1, Layout::Imported] {
         let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
-        let part = json!({"type": "compaction", "auto": true, "overflow": false});
-        send_part_in_1x(&home, &main, "compact", time + 10, &part);
-        let summary = json!({
-            "role": "assistant", "parentID": "msg_compact", "summary": true,
-            "time": {"created": time + 11},
-        });
-        say_in_1x(&home, &main, "summary", time + 11, &summary);
-        say(&home, &main, "next", time + 70, layout);
-        answer(&home, &main, "answer", time + 71, layout);
-        if layout == Layout::V1 {
-            set_1x_updated(&home, time);
-        }
-
-        let events = check_session(&home.reader(), &main);
-        assert_eq!(
-            turns_from(&events, "first"),
-            "first: interrupted | next: completed",
-            "{layout:?}"
-        );
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, true);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first: interrupted | next: completed", "{layout:?}");
     }
 }
 
@@ -3581,36 +3585,15 @@ fn an_unended_asked_or_reverted_compaction_after_a_tool_call_ends_no_turn() {
     let time = now() - 1000;
     for layout in [Layout::V1, Layout::Imported] {
         let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
-        let part = json!({"type": "compaction", "auto": false});
-        send_part_in_1x(&home, &main, "compact", time + 10, &part);
-        let summary = json!({
-            "role": "assistant", "parentID": "msg_compact", "summary": true,
-            "time": {"created": time + 11},
-        });
-        say_in_1x(&home, &main, "summary", time + 11, &summary);
-        say(&home, &main, "next", time + 70, layout);
-        answer(&home, &main, "answer", time + 71, layout);
-        if layout == Layout::V1 {
-            set_1x_updated(&home, time);
-        }
-        let events = check_session(&home.reader(), &main);
-        assert_eq!(
-            turns_from(&events, "first"),
-            "first next: completed",
-            "auto: false, {layout:?}"
-        );
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, false);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first next: completed", "auto: false, {layout:?}");
     }
 
     for revert in [Revert::Staged, Revert::Committed] {
         let (home, main) = stepped_home(LastStep::CalledTool, Layout::Imported, time);
         say_in_both(&home, &main, "meanwhile", time + 2);
-        let part = json!({"type": "compaction", "auto": true, "overflow": false});
-        send_part_in_1x(&home, &main, "compact", time + 10, &part);
-        let summary = json!({
-            "role": "assistant", "parentID": "msg_compact", "summary": true,
-            "time": {"created": time + 11},
-        });
-        say_in_1x(&home, &main, "summary", time + 11, &summary);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, true);
         let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
         assert_eq!(
             read,
@@ -3629,13 +3612,7 @@ fn a_kept_asked_summary_after_an_unended_auto_compaction_leaves_the_turn_uncompl
         for layout in [Layout::V1, Layout::Imported] {
             let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
             end_in_1x(&home, "last", time + 10);
-            let auto = json!({"type": "compaction", "auto": true, "overflow": false});
-            send_part_in_1x(&home, &main, "auto", time + 6, &auto);
-            let auto_summary = json!({
-                "role": "assistant", "parentID": "msg_auto", "summary": true,
-                "time": {"created": time + 7},
-            });
-            say_in_1x(&home, &main, "auto_summary", time + 7, &auto_summary);
+            unended_compaction_in_1x(&home, &main, ("auto", "auto_summary"), time + 6, true);
             ask_for_compaction_in_1x(&home, &main, "asked", time + 8);
             add_synthetic_to_1x(&home, &main, "move", time + 9, "Moved");
             summarize_until_in_1x(

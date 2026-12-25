@@ -1280,7 +1280,8 @@ impl<'a> Database<'a> {
         // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls, and
         // for asked summaries after a summarized overflow compaction. 2.6.7 drops only the
         // first summary whose `parentID` is a compaction request; when such a dropped
-        // asked-compaction summary ends the run, restore it as a synthetic `MessageRow` at its
+        // asked-compaction summary ends the run, or an automatic compaction's summary after a
+        // `tool-calls` step has no `time.completed`, restore it as a synthetic `MessageRow` at its
         // original `(created, id)` position. Every other summary stays in `session_message`,
         // records its `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
