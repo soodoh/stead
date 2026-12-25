@@ -8,7 +8,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::{Deref, DerefMut};
-use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -22,7 +21,7 @@ use stead_cli::connect::{
 };
 use stead_fake_harness::{ENV_SCENARIO_JSON, ENV_SCENARIO_PATH, ENV_STDIN_LOG, Scenario};
 
-use super::{Scratch, wait_for};
+use super::{PATIENCE, Scratch, wait_for};
 
 /// The real binaries, which cargo builds side by side.
 #[derive(Clone, Debug)]
@@ -326,24 +325,30 @@ impl Drop for E2e {
     }
 }
 
-/// Signal sent to a [`PtyHolder`]'s child process (holder protocol v0).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum HolderSignal {
-    Interrupt = 1,
-    Terminate = 2,
-    Kill = 3,
-    Hangup = 4,
-}
+/// Holder protocol v0 frame limit (16 MiB).
+const MAX_HOLDER_FRAME_LEN: usize = 16 * 1024 * 1024;
 
-/// Terminal metadata reported by a [`PtyHolder`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HolderReport {
-    Title(String),
-    WorkingDirectory(PathBuf),
-    Bell { count: u64 },
-    ForegroundProgram { name: String, is_shell: bool },
-}
+// Client-to-holder message tags (holder protocol v0).
+const TAG_HELLO: u8 = 0;
+const TAG_READ_FROM: u8 = 1;
+const TAG_ACKNOWLEDGE: u8 = 2;
+const TAG_WRITE_INPUT: u8 = 3;
+const TAG_ATTACH: u8 = 7;
+const TAG_RESIZE: u8 = 8;
+
+// Holder-to-client message tags (holder protocol v0).
+const TAG_WELCOME: u8 = 0;
+const TAG_RECORD: u8 = 2;
+const TAG_SNAPSHOT: u8 = 6;
+const TAG_TERMINAL_OUTPUT: u8 = 7;
+const TAG_TERMINAL_REPORT: u8 = 8;
+
+// Spool record kinds (format v1).
+const RECORD_INPUT_WRITTEN: u8 = 3;
+const RECORD_EXIT: u8 = 4;
+
+const EXIT_CODE: u8 = 0;
+const EXIT_SIGNAL: u8 = 1;
 
 /// How a [`PtyHolder`]'s child process exited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,10 +367,6 @@ pub enum HolderEvent {
         bytes: Vec<u8>,
     },
     Output(Vec<u8>),
-    Report(HolderReport),
-    InputWritten {
-        command_id: String,
-    },
     Exit {
         seq: u64,
         status: HolderExit,
@@ -388,13 +389,9 @@ impl PtyHolder {
         self.pid
     }
 
-    pub fn socket(&self) -> &Path {
-        &self.socket
-    }
-
     /// Asks the holder for a screen snapshot followed by live output.
     pub fn attach(&mut self) {
-        send_holder_frame(&mut self.stream, 7, &[]);
+        send_holder_frame(&mut self.stream, TAG_ATTACH, &[]);
     }
 
     /// Resizes the PTY and requests a fresh snapshot at the new size.
@@ -402,7 +399,7 @@ impl PtyHolder {
         let mut body = Vec::with_capacity(4);
         body.extend_from_slice(&columns.to_be_bytes());
         body.extend_from_slice(&rows.to_be_bytes());
-        send_holder_frame(&mut self.stream, 8, &body);
+        send_holder_frame(&mut self.stream, TAG_RESIZE, &body);
     }
 
     /// Writes `bytes` to the PTY once under a fresh command id.
@@ -414,22 +411,17 @@ impl PtyHolder {
         body.extend_from_slice(&u32::try_from(id_bytes.len()).unwrap().to_be_bytes());
         body.extend_from_slice(id_bytes);
         body.extend_from_slice(bytes);
-        send_holder_frame(&mut self.stream, 3, &body);
+        send_holder_frame(&mut self.stream, TAG_WRITE_INPUT, &body);
     }
 
     /// Streams spool records after `cursor`.
     pub fn read_from(&mut self, cursor: u64) {
-        send_holder_frame(&mut self.stream, 1, &cursor.to_be_bytes());
+        send_holder_frame(&mut self.stream, TAG_READ_FROM, &cursor.to_be_bytes());
     }
 
     /// Acknowledges spool records up to `seq` (letting an exited holder stop).
     pub fn acknowledge(&mut self, seq: u64) {
-        send_holder_frame(&mut self.stream, 2, &seq.to_be_bytes());
-    }
-
-    /// Sends `signal` to the child process.
-    pub fn signal(&mut self, signal: HolderSignal) {
-        send_holder_frame(&mut self.stream, 4, &[signal as u8]);
+        send_holder_frame(&mut self.stream, TAG_ACKNOWLEDGE, &seq.to_be_bytes());
     }
 
     /// Opens a fresh connection to the same running holder.
@@ -479,7 +471,10 @@ impl PtyHolder {
         let rest = &self.pending[self.consumed..];
         let (prefix, after_prefix) = rest.split_first_chunk::<4>()?;
         let len = u32::from_be_bytes(*prefix) as usize;
-        assert!(len > 0, "empty holder protocol frame");
+        assert!(
+            (1..=MAX_HOLDER_FRAME_LEN).contains(&len),
+            "invalid holder protocol frame length {len}"
+        );
         let frame = after_prefix.get(..len)?;
         let tag = frame[0];
         let body = frame[1..].to_vec();
@@ -489,21 +484,26 @@ impl PtyHolder {
 
     fn decode_event(&mut self, tag: u8, body: &[u8]) -> Option<HolderEvent> {
         match tag {
-            2 => {
-                // Record: seq (u64), kind (u8), payload.
-                let seq = u64::from_be_bytes(body[..8].try_into().unwrap());
-                let kind = body[8];
-                let payload = &body[9..];
+            TAG_RECORD => {
+                let (seq_bytes, rest) = body
+                    .split_first_chunk::<8>()
+                    .expect("record frame carries seq");
+                let (&kind, payload) = rest.split_first().expect("record frame carries kind");
+                let seq = u64::from_be_bytes(*seq_bytes);
                 match kind {
-                    3 => Some(HolderEvent::InputWritten {
-                        command_id: String::from_utf8(payload.to_vec()).unwrap(),
-                    }),
-                    4 => {
-                        let status_kind = payload[0];
-                        let number = i32::from_be_bytes(payload[1..5].try_into().unwrap());
+                    RECORD_INPUT_WRITTEN => None,
+                    RECORD_EXIT => {
+                        let (&status_kind, rest) = payload
+                            .split_first()
+                            .expect("exit record carries status kind");
+                        let (number_bytes, trailing) = rest
+                            .split_first_chunk::<4>()
+                            .expect("exit record carries status value");
+                        assert!(trailing.is_empty(), "exit record has trailing bytes");
+                        let number = i32::from_be_bytes(*number_bytes);
                         let status = match status_kind {
-                            0 => HolderExit::Code(number),
-                            1 => HolderExit::Signal(number),
+                            EXIT_CODE => HolderExit::Code(number),
+                            EXIT_SIGNAL => HolderExit::Signal(number),
                             other => panic!("unknown exit status kind {other}"),
                         };
                         Some(HolderEvent::Exit { seq, status })
@@ -511,13 +511,15 @@ impl PtyHolder {
                     _ => None,
                 }
             }
-            6 => {
-                // Snapshot: columns (u16), rows (u16), resync (u8), more (u8), bytes.
-                let columns = u16::from_be_bytes(body[0..2].try_into().unwrap());
-                let rows = u16::from_be_bytes(body[2..4].try_into().unwrap());
-                let resync = body[4] != 0;
-                let more = body[5] != 0;
-                self.snapshot_parts.extend_from_slice(&body[6..]);
+            TAG_SNAPSHOT => {
+                let (header, bytes) = body
+                    .split_first_chunk::<6>()
+                    .expect("snapshot frame carries header");
+                let columns = u16::from_be_bytes([header[0], header[1]]);
+                let rows = u16::from_be_bytes([header[2], header[3]]);
+                let resync = header[4] != 0;
+                let more = header[5] != 0;
+                self.snapshot_parts.extend_from_slice(bytes);
                 if more {
                     return None;
                 }
@@ -528,25 +530,8 @@ impl PtyHolder {
                     bytes: std::mem::take(&mut self.snapshot_parts),
                 })
             }
-            7 => Some(HolderEvent::Output(body.to_vec())),
-            8 => {
-                // TerminalReport: kind (u8), payload.
-                let report = match body[0] {
-                    1 => HolderReport::Title(String::from_utf8(body[1..].to_vec()).unwrap()),
-                    2 => HolderReport::WorkingDirectory(PathBuf::from(OsString::from_vec(
-                        body[1..].to_vec(),
-                    ))),
-                    3 => HolderReport::Bell {
-                        count: u64::from_be_bytes(body[1..9].try_into().unwrap()),
-                    },
-                    4 => HolderReport::ForegroundProgram {
-                        is_shell: body[1] != 0,
-                        name: String::from_utf8(body[2..].to_vec()).unwrap(),
-                    },
-                    other => panic!("unknown holder report kind {other}"),
-                };
-                Some(HolderEvent::Report(report))
-            }
+            TAG_TERMINAL_OUTPUT => Some(HolderEvent::Output(body.to_vec())),
+            TAG_TERMINAL_REPORT => None,
             other => panic!("unexpected holder message tag {other}"),
         }
     }
@@ -561,17 +546,23 @@ fn send_holder_frame(stream: &mut UnixStream, tag: u8, body: &[u8]) {
 
 fn connect_holder(socket: &Path) -> UnixStream {
     let mut stream = UnixStream::connect(socket).expect("connect to holder socket");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     // Hello: protocol_version = 0 (u32), role = Steady (0u8).
-    send_holder_frame(&mut stream, 0, &[0, 0, 0, 0, 0]);
+    send_holder_frame(&mut stream, TAG_HELLO, &[0, 0, 0, 0, 0]);
     let mut len_buf = [0; 4];
     stream.read_exact(&mut len_buf).unwrap();
     let len = u32::from_be_bytes(len_buf) as usize;
+    assert!(
+        (5..=MAX_HOLDER_FRAME_LEN).contains(&len),
+        "invalid holder handshake frame length {len}"
+    );
     let mut frame = vec![0; len];
     stream.read_exact(&mut frame).unwrap();
-    assert_eq!(frame[0], 0, "expected Welcome, got tag {}", frame[0]);
+    assert_eq!(
+        frame[0], TAG_WELCOME,
+        "expected Welcome, got tag {}",
+        frame[0]
+    );
     let version = u32::from_be_bytes(frame[1..5].try_into().unwrap());
     assert_eq!(version, 0, "expected holder protocol v0, got v{version}");
     stream

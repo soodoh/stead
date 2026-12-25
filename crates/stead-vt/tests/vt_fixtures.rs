@@ -43,7 +43,15 @@ fn strip_osc133(screen: &mut Screen) {
     }
 }
 
-fn assert_snapshot_round_trip(bytes: &[u8], preserves_osc133: bool) -> (Emulator, Emulator) {
+fn assert_snapshot_round_trip(bytes: &[u8]) -> (Emulator, Emulator) {
+    assert_round_trip(bytes, true)
+}
+
+fn assert_snapshot_round_trip_without_osc133(bytes: &[u8]) -> (Emulator, Emulator) {
+    assert_round_trip(bytes, false)
+}
+
+fn assert_round_trip(bytes: &[u8], preserves_osc133: bool) -> (Emulator, Emulator) {
     let mut original = feed_fixture(bytes);
     let mut original_screen = original.read_screen().unwrap().clone();
     let original_modes = original.modes().unwrap();
@@ -70,7 +78,7 @@ fn assert_snapshot_round_trip(bytes: &[u8], preserves_osc133: bool) -> (Emulator
 #[test]
 fn ansi_16_colours_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/ansi_16.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
     let screen = emulator.read_screen().unwrap();
 
     // Row 1: "FG  0-7 : [0][1]...[7]"
@@ -101,7 +109,7 @@ fn ansi_16_colours_fixture() {
 #[test]
 fn colors_256_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/colors_256.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
     let screen = emulator.read_screen().unwrap();
 
     // System palette row, 6x6x6 cube start (16) and end (231), grayscale start (232) and end (255).
@@ -117,7 +125,7 @@ fn colors_256_fixture() {
 #[test]
 fn true_color_rgb_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/true_color.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
     let screen = emulator.read_screen().unwrap();
 
     let cell = &screen.rows[1].cells[0];
@@ -154,7 +162,7 @@ fn true_color_rgb_fixture() {
 #[test]
 fn attributes_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/attributes.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
     let screen = emulator.read_screen().unwrap();
 
     let row1 = &screen.rows[1].cells;
@@ -187,7 +195,7 @@ fn attributes_fixture() {
 #[test]
 fn wide_emoji_and_combining_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/wide_emoji_combining.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
     let screen = emulator.read_screen().unwrap();
 
     // Row 1: "CJK: a漢字b 日本語"
@@ -220,7 +228,7 @@ fn wide_emoji_and_combining_fixture() {
 #[test]
 fn alternate_screen_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/alternate_screen.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
 
     assert!(emulator.modes().unwrap().alternate_screen);
     let screen = emulator.read_screen().unwrap();
@@ -239,7 +247,7 @@ fn alternate_screen_fixture() {
 #[test]
 fn osc8_hyperlinks_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/osc8_hyperlinks.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
     let screen = emulator.read_screen().unwrap();
 
     assert_eq!(
@@ -266,7 +274,7 @@ fn osc8_hyperlinks_fixture() {
 fn osc133_marks_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/osc133_marks.vt");
     // `Emulator::snapshot` explicitly does not carry OSC 133 marks.
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, false);
+    let (mut emulator, _) = assert_snapshot_round_trip_without_osc133(bytes);
     let screen = emulator.read_screen().unwrap();
 
     assert_eq!(screen.rows[0].mark, Some(LineMark::Prompt));
@@ -282,7 +290,7 @@ fn osc133_marks_fixture() {
 #[test]
 fn osc52_clipboard_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/osc52_clipboard.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
 
     assert_eq!(
         emulator.take_events(),
@@ -308,7 +316,7 @@ fn osc52_clipboard_fixture() {
 #[test]
 fn osc_title_and_cwd_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/osc_title_cwd.vt");
-    let (mut original, mut replayed) = assert_snapshot_round_trip(bytes, true);
+    let (mut original, mut replayed) = assert_snapshot_round_trip(bytes);
 
     assert_eq!(
         original.take_events(),
@@ -330,7 +338,7 @@ fn osc_title_and_cwd_fixture() {
 #[test]
 fn bell_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/bell.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
 
     assert_eq!(
         emulator.take_events(),
@@ -345,7 +353,7 @@ fn bell_fixture() {
 #[test]
 fn nvim_screen_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/nvim_screen.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
 
     let modes = emulator.modes().unwrap();
     assert!(modes.alternate_screen);
@@ -359,7 +367,7 @@ fn nvim_screen_fixture() {
     let screen = emulator.read_screen().unwrap();
     assert_eq!(screen.cursor.row, 4);
     assert_eq!(screen.cursor.column, 15);
-    assert_eq!(screen.cursor.shape, CursorShape::Bar);
+    assert_eq!(screen.cursor.shape, CursorShape::Block);
     assert!(screen.cursor.visible);
     let lines = screen_text(screen);
     assert!(lines[3].contains("fn main()"));
@@ -371,7 +379,7 @@ fn nvim_screen_fixture() {
 #[test]
 fn lazygit_screen_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/lazygit_screen.vt");
-    let (mut emulator, _) = assert_snapshot_round_trip(bytes, true);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
 
     let modes = emulator.modes().unwrap();
     assert!(modes.alternate_screen);

@@ -49,25 +49,21 @@ type Responder = Box<dyn FnMut(&RequestBody, &IndexRecords) -> Option<Outcome> +
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TerminalState {
     Running(TerminalSnapshot),
-    Ended {
-        snapshot: TerminalSnapshot,
-        reason: String,
-        exit_status: Option<i32>,
-    },
+    Ended(TerminalSnapshot),
     NotAttachable(RequestError),
 }
 
 impl TerminalState {
     fn snapshot(&self) -> Option<&TerminalSnapshot> {
         match self {
-            Self::Running(snapshot) | Self::Ended { snapshot, .. } => Some(snapshot),
+            Self::Running(snapshot) | Self::Ended(snapshot) => Some(snapshot),
             Self::NotAttachable(_) => None,
         }
     }
 
     fn snapshot_mut(&mut self) -> Option<&mut TerminalSnapshot> {
         match self {
-            Self::Running(snapshot) | Self::Ended { snapshot, .. } => Some(snapshot),
+            Self::Running(snapshot) | Self::Ended(snapshot) => Some(snapshot),
             Self::NotAttachable(_) => None,
         }
     }
@@ -198,9 +194,7 @@ impl TerminalSource for ConnCore {
             });
         };
         let snapshot = match &terminal.state {
-            TerminalState::Running(snapshot) | TerminalState::Ended { snapshot, .. } => {
-                snapshot.clone()
-            }
+            TerminalState::Running(snapshot) | TerminalState::Ended(snapshot) => snapshot.clone(),
             TerminalState::NotAttachable(error) => return Err(error.clone()),
         };
         terminal.views.push((self.id, view));
@@ -341,6 +335,16 @@ fn end_of_index(changes: &[RecordedIndexChange]) -> Cursor {
         epoch: epoch(),
         seq: changes.last().map_or(0, |change| change.seq),
     }
+}
+
+fn record_index_change(storage: &mut Storage, change: IndexChange) {
+    let seq = end_of_index(&storage.index_changes).seq + 1;
+    storage.index.apply(change.clone());
+    storage.index_changes.push(RecordedIndexChange {
+        seq,
+        recorded_at: now(),
+        change,
+    });
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -670,7 +674,7 @@ impl FakeSteady {
         exit_status: Option<i32>,
     ) {
         let reason = reason.into();
-        let mut value = {
+        {
             let mut storage = self.shared.lock();
             let terminal = storage
                 .terminals
@@ -681,26 +685,29 @@ impl FakeSteady {
                 .snapshot()
                 .unwrap_or_else(|| panic!("Terminal {terminal_id} is not attachable"))
                 .clone();
-            terminal.state = TerminalState::Ended {
-                snapshot,
-                reason: reason.clone(),
-                exit_status,
+            terminal.state = TerminalState::Ended(snapshot);
+            let mut fields = match storage.index.get("terminal", terminal_id.as_str()) {
+                Some(Value::Object(map)) => map.clone(),
+                _ => serde_json::Map::new(),
             };
-            match storage.index.get("terminal", terminal_id.as_str()) {
-                Some(Value::Object(map)) => Value::Object(map.clone()),
-                _ => Value::Object(serde_json::Map::new()),
-            }
-        };
-        let fields = value
-            .as_object_mut()
-            .expect("index record value is an object");
-        fields.insert("state".to_owned(), Value::String("ended".to_owned()));
-        fields.insert("end_reason".to_owned(), Value::String(reason));
-        fields.insert(
-            "exit_status".to_owned(),
-            exit_status.map_or(Value::Null, Value::from),
-        );
-        self.upsert_index_record("terminal", terminal_id.as_str(), value);
+            fields.insert("state".to_owned(), Value::String("ended".to_owned()));
+            fields.insert("end_reason".to_owned(), Value::String(reason));
+            fields.insert(
+                "exit_status".to_owned(),
+                exit_status.map_or(Value::Null, Value::from),
+            );
+            record_index_change(
+                &mut storage,
+                IndexChange::Upsert {
+                    record: IndexRecord {
+                        kind: "terminal".to_owned(),
+                        key: terminal_id.as_str().to_owned(),
+                        value: Value::Object(fields),
+                    },
+                },
+            );
+        }
+        self.notify_index_changed();
     }
 
     /// Marks a Terminal as not attachable, refusing future attaches with `error`.
@@ -801,16 +808,11 @@ impl FakeSteady {
     }
 
     fn change_index(&self, change: IndexChange) {
-        {
-            let mut storage = self.shared.lock();
-            let seq = end_of_index(&storage.index_changes).seq + 1;
-            storage.index.apply(change.clone());
-            storage.index_changes.push(RecordedIndexChange {
-                seq,
-                recorded_at: now(),
-                change,
-            });
-        }
+        record_index_change(&mut self.shared.lock(), change);
+        self.notify_index_changed();
+    }
+
+    fn notify_index_changed(&self) {
         for (served, _) in lock(&self.shared.connections).iter().flatten() {
             served.drive(ServerSession::environment_index_changed);
         }

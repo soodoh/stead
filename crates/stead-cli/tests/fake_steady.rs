@@ -584,7 +584,7 @@ fn terminal_and_layout_requests_are_recorded_with_their_full_json_payloads() {
                 "body": body,
             }),
         );
-        // The server keeps the connection open even for request types this build doesn't know.
+        // The fake Steady keeps the connection open even for request types this build doesn't know.
         let Frame::Control(ControlFrame::Response(response)) =
             next_frame(&mut stream, &mut decoder)
         else {

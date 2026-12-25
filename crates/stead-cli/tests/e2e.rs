@@ -173,23 +173,33 @@ fn new_parser(rows: u16, columns: u16) -> vt100::Parser {
     )
 }
 
-fn wait_for_holder_text(holder: &mut PtyHolder, parser: &mut vt100::Parser, needle: &str) {
-    let found = wait_for(|| {
-        match holder.next_event(std::time::Duration::from_millis(200)) {
+fn wait_for_holder_event<T>(
+    holder: &mut PtyHolder,
+    parser: &mut vt100::Parser,
+    mut done: impl FnMut(Option<HolderEvent>, &vt100::Parser) -> Option<T>,
+) -> Option<T> {
+    wait_for(|| {
+        let event = holder.next_event(std::time::Duration::from_millis(200));
+        match &event {
             Some(HolderEvent::Snapshot {
                 columns,
                 rows,
-                resync,
+                resync: true,
                 bytes,
             }) => {
-                if resync {
-                    *parser = new_parser(rows, columns);
-                    parser.process(&bytes);
-                }
+                *parser = new_parser(*rows, *columns);
+                parser.process(bytes);
             }
-            Some(HolderEvent::Output(bytes)) => parser.process(&bytes),
-            Some(_) | None => {}
+            Some(HolderEvent::Output(bytes)) => parser.process(bytes),
+            Some(HolderEvent::Snapshot { resync: false, .. } | HolderEvent::Exit { .. }) | None => {
+            }
         }
+        done(event, parser)
+    })
+}
+
+fn wait_for_holder_text(holder: &mut PtyHolder, parser: &mut vt100::Parser, needle: &str) {
+    let found = wait_for_holder_event(holder, parser, |_, parser| {
         parser.screen().contents().contains(needle).then_some(())
     });
     assert!(
@@ -200,26 +210,11 @@ fn wait_for_holder_text(holder: &mut PtyHolder, parser: &mut vt100::Parser, need
 }
 
 fn wait_for_holder_exit(holder: &mut PtyHolder, parser: &mut vt100::Parser) -> (u64, HolderExit) {
-    let exit = wait_for(|| {
-        match holder.next_event(std::time::Duration::from_millis(200)) {
-            Some(HolderEvent::Snapshot {
-                columns,
-                rows,
-                resync,
-                bytes,
-            }) => {
-                if resync {
-                    *parser = new_parser(rows, columns);
-                    parser.process(&bytes);
-                }
-            }
-            Some(HolderEvent::Output(bytes)) => parser.process(&bytes),
-            Some(HolderEvent::Exit { seq, status }) => return Some((seq, status)),
-            Some(_) | None => {}
-        }
-        None
-    });
-    exit.unwrap_or_else(|| {
+    wait_for_holder_event(holder, parser, |event, _| match event {
+        Some(HolderEvent::Exit { seq, status }) => Some((seq, status)),
+        _ => None,
+    })
+    .unwrap_or_else(|| {
         panic!(
             "holder never exited; screen:\n{}",
             parser.screen().contents()
