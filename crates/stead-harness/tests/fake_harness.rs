@@ -930,6 +930,10 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
                     delta: "ok\n".to_owned(),
                 })
                 .with_action(Action::tool_result("call-v1-1", json!("ok\n"), false))
+                .with_action(Action::ChildSession {
+                    session_id: "child-v1-1".to_owned(),
+                    actions: vec![Action::text(["from v1 child"])],
+                })
                 .with_action(Action::TurnUsage(TurnUsageSpec {
                     model: Some("fake-model-2".to_owned()),
                     input_tokens: 20,
@@ -1062,6 +1066,19 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
         assistant_text(&bridge.events, TextScope::TopLevel),
         "V1 done."
     );
+    assert_eq!(
+        assistant_text(&bridge.events, TextScope::Child),
+        "from v1 child"
+    );
+    assert!(bridge.events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SubagentStarted { subagent, .. } if subagent.as_str() == "child-v1-1"
+    )));
+    assert!(bridge.events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Completed, .. }
+            if subagent.as_str() == "child-v1-1"
+    )));
     assert!(bridge.events.iter().any(|e| matches!(
         &e.kind,
         EventKind::TurnFinished {

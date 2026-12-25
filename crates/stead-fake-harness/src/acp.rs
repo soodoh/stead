@@ -837,32 +837,31 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     session_id,
                     actions,
                 } => {
-                    if self.version == AcpVersion::V2 {
-                        self.emit_update(json!({
-                            "sessionUpdate": "subagent_update",
-                            "sessionId": session_id,
-                            "capabilities": { "cancel": {} },
-                            "state": { "state": "running" },
-                        }))?;
-                    }
+                    self.emit_update(json!({
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": session_id,
+                        "capabilities": { "cancel": {} },
+                        "state": { "state": "running" },
+                    }))?;
                     let prev = std::mem::replace(&mut self.active_session_id, session_id.clone());
                     let flow = self.run_actions(actions, true)?;
                     self.active_session_id = prev;
-                    if self.version == AcpVersion::V2
-                        && !matches!(flow, AcpFlow::Exited(_))
-                    {
+                    if !matches!(flow, AcpFlow::Exited(_)) {
                         let stop_reason = match flow {
                             AcpFlow::Cancelled => "cancelled",
                             _ => "end_turn",
                         };
+                        let mut state = json!({
+                            "state": "idle",
+                            "stopReason": stop_reason,
+                        });
+                        if self.version == AcpVersion::V2 {
+                            state["background"] = json!([]);
+                        }
                         self.emit_update(json!({
                             "sessionUpdate": "subagent_update",
                             "sessionId": session_id,
-                            "state": {
-                                "state": "idle",
-                                "stopReason": stop_reason,
-                                "background": [],
-                            },
+                            "state": state,
                         }))?;
                     }
                     match flow {
