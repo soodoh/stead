@@ -7,13 +7,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use stead_fake_harness::{
-    AcpConfigSpec, Action, ApprovalSpec, CliOptions, PiConfigSpec, PlanEntrySpec, Scenario,
-    SessionFlag, SubagentSpec, TurnResultSpec, TurnSpec, TurnUsageSpec,
+    AcpConfigSpec, Action, ApprovalSpec, CliOptions, DialogSpec, PiConfigSpec, PlanEntrySpec,
+    Scenario, SessionFlag, SubagentSpec, TurnResultSpec, TurnSpec, TurnUsageSpec, read_stdin_log,
 };
 use stead_harness::acp::AcpAdapter;
-use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
+use stead_harness::adapter::{Adapter, AdapterOutput, ExitRequest, OutputStream};
 use stead_harness::capabilities::{AccessLevel, Capability};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Command, CommandBody, CommandId};
@@ -23,9 +23,16 @@ use stead_harness::event::{
 };
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
 use stead_harness::pi::PiAdapter;
-use stead_harness::request::{ApprovalOptionKind, OptionId, QuestionAnswer, RequestId};
+use stead_harness::request::{ApprovalOptionKind, QuestionAnswer};
 
 const PUMP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+enum TextScope {
+    All,
+    TopLevel,
+    Child,
+}
 
 enum PipeMessage {
     Chunk(OutputStream, Vec<u8>),
@@ -44,7 +51,7 @@ struct Bridge<A: Adapter> {
     stderr_eof: bool,
     stderr: Vec<u8>,
     events: Vec<Event>,
-    exit_requests: Vec<(String, bool)>,
+    exit_requests: Vec<ExitRequest>,
     stdin_broken: bool,
 }
 
@@ -130,9 +137,7 @@ impl<A: Adapter> Bridge<A> {
                         }
                     }
                 }
-                AdapterOutput::RequestExit(req) => {
-                    self.exit_requests.push((req.reason, req.force));
-                }
+                AdapterOutput::RequestExit(req) => self.exit_requests.push(req),
                 _ => {}
             }
         }
@@ -143,17 +148,21 @@ impl<A: Adapter> Bridge<A> {
         self.flush_outputs();
     }
 
+    fn timeout_panic(&self, waiting_for: &str) -> ! {
+        panic!(
+            "timed out waiting for {waiting_for}\nstdout_eof={} stderr_eof={} stdin_broken={}\nevents={:#?}\nstderr={}",
+            self.stdout_eof,
+            self.stderr_eof,
+            self.stdin_broken,
+            self.events,
+            String::from_utf8_lossy(&self.stderr),
+        );
+    }
+
     fn pump_once(&mut self, deadline: Instant, waiting_for: &str) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            panic!(
-                "timed out waiting for {waiting_for}\nstdout_eof={} stderr_eof={} stdin_broken={}\nevents={:#?}\nstderr={}",
-                self.stdout_eof,
-                self.stderr_eof,
-                self.stdin_broken,
-                self.events,
-                String::from_utf8_lossy(&self.stderr),
-            );
+            self.timeout_panic(waiting_for);
         }
         match self.rx.recv_timeout(remaining) {
             Ok(PipeMessage::Chunk(stream, bytes)) => {
@@ -174,16 +183,7 @@ impl<A: Adapter> Bridge<A> {
             Ok(PipeMessage::ReadError(stream, err)) => {
                 panic!("error reading fake harness {stream:?}: {err}");
             }
-            Err(RecvTimeoutError::Timeout) => {
-                panic!(
-                    "timed out waiting for {waiting_for}\nstdout_eof={} stderr_eof={} stdin_broken={}\nevents={:#?}\nstderr={}",
-                    self.stdout_eof,
-                    self.stderr_eof,
-                    self.stdin_broken,
-                    self.events,
-                    String::from_utf8_lossy(&self.stderr),
-                );
-            }
+            Err(RecvTimeoutError::Timeout) => self.timeout_panic(waiting_for),
             Err(RecvTimeoutError::Disconnected) => {
                 self.stdout_eof = true;
                 self.stderr_eof = true;
@@ -207,7 +207,115 @@ impl<A: Adapter> Bridge<A> {
         }
     }
 
-    fn finish(mut self) -> i32 {
+    fn answer_allow_once(&mut self, expected_title: &str, cmd_id: &str) {
+        self.wait_until("ApprovalRequested", |events| {
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::ApprovalRequested { .. }))
+        });
+        let (request_id, option_id) = self
+            .events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::ApprovalRequested {
+                    request_id,
+                    options,
+                    title,
+                    ..
+                } => {
+                    assert_eq!(title, expected_title);
+                    let allow = options
+                        .iter()
+                        .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
+                        .expect("AllowOnce option");
+                    Some((request_id.clone(), allow.id.clone()))
+                }
+                _ => None,
+            })
+            .expect("approval event");
+        self.send(Command::new(
+            CommandId::new(cmd_id),
+            CommandBody::AnswerApproval {
+                request_id,
+                option_id,
+                message: None,
+            },
+        ));
+    }
+
+    fn answer_first_option(&mut self, seen_questions: usize, cmd_id: &str) {
+        self.wait_until("QuestionAsked", |events| {
+            events
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::QuestionAsked { .. }))
+                .count()
+                > seen_questions
+        });
+        let (request_id, question_id, option_id) = self
+            .events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::QuestionAsked {
+                    request_id,
+                    questions,
+                    ..
+                } => {
+                    let q = &questions[0];
+                    let opt = &q.options[0];
+                    Some((request_id.clone(), q.id.clone(), opt.id.clone()))
+                }
+                _ => None,
+            })
+            .nth(seen_questions)
+            .expect("question event");
+        self.send(Command::new(
+            CommandId::new(cmd_id),
+            CommandBody::AnswerQuestion {
+                request_id,
+                answers: vec![QuestionAnswer {
+                    question_id,
+                    selected: vec![option_id],
+                    text: None,
+                }],
+            },
+        ));
+    }
+
+    fn interrupt_turn_two(&mut self, prompt_id: &str, prompt: &str, interrupt_id: &str) {
+        let prior_finishes = self
+            .events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
+            .count();
+        self.send(Command::prompt_text(CommandId::new(prompt_id), prompt));
+        self.wait_until("Turn 2 started", |events| {
+            events
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::TurnStarted { .. }))
+                .count()
+                >= 2
+        });
+        self.send(Command::interrupt(CommandId::new(interrupt_id)));
+        self.wait_until("Turn 2 interrupted", |events| {
+            events
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
+                .count()
+                > prior_finishes
+        });
+        let last_finish = self
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::TurnFinished { outcome } => Some(outcome.clone()),
+                _ => None,
+            })
+            .expect("TurnFinished outcome");
+        assert_eq!(last_finish, TurnOutcome::Interrupted);
+    }
+
+    fn finish(mut self) -> (i32, String) {
         drop(self.stdin.take());
         let deadline = Instant::now() + PUMP_TIMEOUT;
         while !(self.stdout_eof && self.stderr_eof) {
@@ -224,12 +332,15 @@ impl<A: Adapter> Bridge<A> {
             "unexpected RequestExit from adapter: {:?}",
             self.exit_requests
         );
-        self.fake_thread
+        let exit = self
+            .fake_thread
             .take()
             .expect("fake harness thread")
             .join()
             .expect("fake harness thread panicked")
-            .expect("stead_fake_harness::run returned error")
+            .expect("stead_fake_harness::run returned error");
+        let stderr = String::from_utf8_lossy(&self.stderr).into_owned();
+        (exit, stderr)
     }
 }
 
@@ -237,6 +348,21 @@ impl<A: Adapter> Drop for Bridge<A> {
     fn drop(&mut self) {
         drop(self.stdin.take());
     }
+}
+
+fn assistant_text(events: &[Event], scope: TextScope) -> String {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::AssistantTextDelta { delta, .. } => match scope {
+                TextScope::All => Some(delta.as_str()),
+                TextScope::TopLevel if e.scope.is_none() => Some(delta.as_str()),
+                TextScope::Child if e.scope.is_some() => Some(delta.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 fn parse_launch_cli(
@@ -251,19 +377,86 @@ fn parse_launch_cli(
     (cli, spec.env)
 }
 
+fn assert_resumed_turn<A: Adapter>(
+    adapter: A,
+    request: &HeadlessLaunchRequest,
+    scenario: Scenario,
+    expected_session_id: &str,
+    expected_cli_flag: Option<SessionFlag>,
+    prompt: &str,
+    expected_reply: &str,
+) {
+    let (cli, env) = parse_launch_cli(&adapter, request);
+    if let Some(flag) = expected_cli_flag {
+        assert_eq!(cli.session_flag, flag);
+    }
+    let mut bridge = Bridge::start(adapter, cli, scenario, env);
+    bridge.wait_until("resumed SessionStarted", |events| {
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SessionStarted { .. }))
+    });
+    assert!(bridge.events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SessionStarted { session_id, .. } if session_id.as_str() == expected_session_id
+    )));
+    bridge.send(Command::prompt_text(CommandId::new("cmd-resume"), prompt));
+    bridge.wait_until("resumed Turn finished", |events| {
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
+    });
+    assert_eq!(
+        assistant_text(&bridge.events, TextScope::All),
+        expected_reply
+    );
+    assert!(bridge.events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::TurnFinished {
+            outcome: TurnOutcome::Completed
+        }
+    )));
+    assert_eq!(bridge.finish().0, 0);
+}
+
+fn approval_action(
+    request_id: &str,
+    tool_use_id: &str,
+    tool_name: &str,
+    title: &str,
+    command: &str,
+) -> Action {
+    Action::Approval(ApprovalSpec {
+        request_id: Some(request_id.to_owned()),
+        tool_use_id: tool_use_id.to_owned(),
+        tool_name: tool_name.to_owned(),
+        title: Some(title.to_owned()),
+        decision_reason: Some("Needs approval".to_owned()),
+        input: json!({ "command": command }),
+        permission_suggestions: Vec::new(),
+        suppress_always_allow_rule: false,
+        auto_mode_unchecked: false,
+        options: Vec::new(),
+        timeout_ms: None,
+    })
+}
+
 #[test]
 fn claude_adapter_round_trips_launch_stream_approvals_questions_interrupt_and_resume() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_file = dir.path().join("claude-state.json");
+    let stdin_log = dir.path().join("claude-stdin.jsonl");
     let session_id = "11111111-1111-4111-8111-111111111111";
 
-    // Session 1: initialize, stream thinking/text/tool_use/tool_result/subagent/usage,
-    // approval, question, then a second turn interrupted mid-stream.
     let scenario = Scenario {
-        state_file: Some(state_file.clone()),
+        state_file: Some(state_file),
+        stdin_log: Some(stdin_log.clone()),
         turns: vec![
             TurnSpec::new()
                 .expecting_prompt("run checks")
+                .with_action(Action::Stderr {
+                    text: "claude diag\n".to_owned(),
+                })
                 .with_action(Action::thinking(["Planning ", "steps"]))
                 .with_action(Action::text(["Running ", "bash."]))
                 .with_action(Action::tool_use(
@@ -272,19 +465,13 @@ fn claude_adapter_round_trips_launch_stream_approvals_questions_interrupt_and_re
                     json!({ "command": "cargo test" }),
                 ))
                 .with_action(Action::tool_result("toolu_1", json!("ok\n"), false))
-                .with_action(Action::Approval(ApprovalSpec {
-                    request_id: Some("req_perm_1".to_owned()),
-                    tool_use_id: "toolu_perm_1".to_owned(),
-                    tool_name: "Bash".to_owned(),
-                    title: Some("Run touch".to_owned()),
-                    decision_reason: Some("Needs approval".to_owned()),
-                    input: json!({ "command": "touch ok" }),
-                    permission_suggestions: Vec::new(),
-                    suppress_always_allow_rule: false,
-                    auto_mode_unchecked: false,
-                    options: Vec::new(),
-                    timeout_ms: Some(5_000),
-                }))
+                .with_action(approval_action(
+                    "req_perm_1",
+                    "toolu_perm_1",
+                    "Bash",
+                    "Run touch",
+                    "touch ok",
+                ))
                 .with_action(Action::Question {
                     request_id: Some("req_ask_1".to_owned()),
                     tool_use_id: "toolu_ask_1".to_owned(),
@@ -297,7 +484,7 @@ fn claude_adapter_round_trips_launch_stream_approvals_questions_interrupt_and_re
                             { "label": "Blue", "description": "Cool" }
                         ]
                     })],
-                    timeout_ms: Some(5_000),
+                    timeout_ms: None,
                 })
                 .with_action(Action::Subagent(SubagentSpec {
                     task_id: "agent_task_1".to_owned(),
@@ -328,9 +515,7 @@ fn claude_adapter_round_trips_launch_stream_approvals_questions_interrupt_and_re
                 .with_result(TurnResultSpec::completed(Some("All done."))),
             TurnSpec::new()
                 .expecting_prompt("hold open")
-                .with_action(Action::WaitForInterrupt {
-                    timeout_ms: Some(5_000),
-                }),
+                .with_action(Action::WaitForInterrupt { timeout_ms: None }),
         ],
         resume_turns: vec![
             TurnSpec::new()
@@ -356,80 +541,9 @@ fn claude_adapter_round_trips_launch_stream_approvals_questions_interrupt_and_re
     );
 
     let mut bridge = Bridge::start(adapter, cli, scenario.clone(), env);
-
-    // Send prompt; Claude emits SessionStarted and CommandsChanged alongside Turn 1.
     bridge.send(Command::prompt_text(CommandId::new("cmd-1"), "run checks"));
-
-    // Wait for approval request and allow once.
-    bridge.wait_until("Claude ApprovalRequested", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::ApprovalRequested { .. }))
-    });
-    let (perm_id, allow_option): (RequestId, OptionId) = bridge
-        .events
-        .iter()
-        .find_map(|e| match &e.kind {
-            EventKind::ApprovalRequested {
-                request_id,
-                options,
-                title,
-                ..
-            } => {
-                assert_eq!(title, "Run touch");
-                let allow = options
-                    .iter()
-                    .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
-                    .expect("AllowOnce option");
-                Some((request_id.clone(), allow.id.clone()))
-            }
-            _ => None,
-        })
-        .expect("approval event");
-    bridge.send(Command::new(
-        CommandId::new("cmd-approve"),
-        CommandBody::AnswerApproval {
-            request_id: perm_id,
-            option_id: allow_option,
-            message: None,
-        },
-    ));
-
-    // Wait for question request and answer with first option.
-    bridge.wait_until("Claude QuestionAsked", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::QuestionAsked { .. }))
-    });
-    let (ask_id, q_id, opt_id) = bridge
-        .events
-        .iter()
-        .find_map(|e| match &e.kind {
-            EventKind::QuestionAsked {
-                request_id,
-                questions,
-                ..
-            } => {
-                let q = &questions[0];
-                let opt = &q.options[0];
-                Some((request_id.clone(), q.id.clone(), opt.id.clone()))
-            }
-            _ => None,
-        })
-        .expect("question event");
-    bridge.send(Command::new(
-        CommandId::new("cmd-answer"),
-        CommandBody::AnswerQuestion {
-            request_id: ask_id,
-            answers: vec![QuestionAnswer {
-                question_id: q_id,
-                selected: vec![opt_id],
-                text: None,
-            }],
-        },
-    ));
-
-    // Wait for Turn 1 completion.
+    bridge.answer_allow_once("Run touch", "cmd-approve");
+    bridge.answer_first_option(0, "cmd-answer");
     bridge.wait_until("Claude Turn 1 finished", |events| {
         events
             .iter()
@@ -450,16 +564,7 @@ fn claude_adapter_round_trips_launch_stream_approvals_questions_interrupt_and_re
     assert!(bridge.events.iter().any(
         |e| matches!(&e.kind, EventKind::ReasoningDelta { delta, .. } if delta.contains("Planning"))
     ));
-    let text: String = bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } if e.scope.is_none() => {
-                Some(delta.as_str())
-            }
-            _ => None,
-        })
-        .collect();
+    let text = assistant_text(&bridge.events, TextScope::TopLevel);
     assert!(text.contains("Running bash."), "got text={text:?}");
     assert!(text.contains("All done."), "got text={text:?}");
     assert!(bridge.events.iter().any(|e| matches!(
@@ -505,88 +610,50 @@ fn claude_adapter_round_trips_launch_stream_approvals_questions_interrupt_and_re
         }
     )));
 
-    // Turn 2: interrupt mid-turn.
-    let prior_finishes = bridge
-        .events
-        .iter()
-        .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-        .count();
-    bridge.send(Command::prompt_text(CommandId::new("cmd-2"), "hold open"));
-    bridge.wait_until("Claude Turn 2 started", |events| {
-        events
-            .iter()
-            .filter(|e| matches!(&e.kind, EventKind::TurnStarted { .. }))
-            .count()
-            >= 2
-    });
-    bridge.send(Command::interrupt(CommandId::new("cmd-int")));
-    bridge.wait_until("Claude Turn 2 interrupted", |events| {
-        events
-            .iter()
-            .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-            .count()
-            > prior_finishes
-    });
-    let last_finish = bridge
-        .events
-        .iter()
-        .rev()
-        .find_map(|e| match &e.kind {
-            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
-            _ => None,
-        })
-        .expect("TurnFinished outcome");
-    assert_eq!(last_finish, TurnOutcome::Interrupted);
-    assert_eq!(bridge.finish(), 0);
+    bridge.interrupt_turn_two("cmd-2", "hold open", "cmd-int");
+    let (exit, stderr) = bridge.finish();
+    assert_eq!(exit, 0);
+    assert!(stderr.contains("claude diag\n"), "got stderr={stderr:?}");
 
-    // Session 2: resume using real HeadlessLaunchRequest::resume flags.
-    let resume_adapter = ClaudeAdapter::new(NativeSessionId::new(session_id));
-    let resume_req = HeadlessLaunchRequest::resume(dir.path(), NativeSessionId::new(session_id));
-    let (resume_cli, resume_env) = parse_launch_cli(&resume_adapter, &resume_req);
-    assert_eq!(
-        resume_cli.session_flag,
-        SessionFlag::Resume {
-            session_id: session_id.to_owned()
-        }
-    );
-    let mut resume_bridge = Bridge::start(resume_adapter, resume_cli, scenario, resume_env);
-    resume_bridge.send(Command::prompt_text(
-        CommandId::new("cmd-resume"),
+    let logged = read_stdin_log(&stdin_log).expect("read Claude stdin log");
+    assert!(logged.iter().any(|entry| {
+        entry.request_id.as_deref() == Some("req_perm_1")
+            && entry.raw.pointer("/response/response/behavior") == Some(&json!("allow"))
+    }));
+    assert!(logged.iter().any(|entry| {
+        entry.request_id.as_deref() == Some("req_ask_1")
+            && entry.raw.pointer("/response/response/behavior") == Some(&json!("allow"))
+            && entry
+                .raw
+                .pointer("/response/response/updatedInput/answers/Which color?")
+                == Some(&json!("Red"))
+    }));
+
+    assert_resumed_turn(
+        ClaudeAdapter::new(NativeSessionId::new(session_id)),
+        &HeadlessLaunchRequest::resume(dir.path(), NativeSessionId::new(session_id)),
+        scenario,
+        session_id,
+        Some(SessionFlag::Resume {
+            session_id: session_id.to_owned(),
+        }),
         "after resume",
-    ));
-    resume_bridge.wait_until("Claude resume Turn finished", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-    });
-    let resumed_text: String = resume_bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } => Some(delta.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(resumed_text, "Resumed reply.");
-    assert!(resume_bridge.events.iter().any(|e| matches!(
-        &e.kind,
-        EventKind::TurnFinished {
-            outcome: TurnOutcome::Completed
-        }
-    )));
-    assert_eq!(resume_bridge.finish(), 0);
+        "Resumed reply.",
+    );
 }
 
 #[test]
-fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
+fn pi_adapter_round_trips_launch_stream_questions_dialogs_interrupt_and_resume() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_dir = dir.path().join("state");
     let state_file = dir.path().join("pi-state.json");
+    let stdin_log = dir.path().join("pi-stdin.jsonl");
     let session_id = "00000000-0000-4000-8000-00000000b001";
 
     let scenario = Scenario {
         session_id: Some(session_id.to_owned()),
         state_file: Some(state_file),
+        stdin_log: Some(stdin_log.clone()),
         pi: PiConfigSpec {
             version: "1.10.0".to_owned(),
             provider: "scripted".to_owned(),
@@ -596,6 +663,9 @@ fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
         turns: vec![
             TurnSpec::new()
                 .expecting_prompt("run pi")
+                .with_action(Action::Stderr {
+                    text: "pi diag\n".to_owned(),
+                })
                 .with_action(Action::thinking(["Thinking ", "hard"]))
                 .with_action(Action::text(["Running ", "tool."]))
                 .with_action(Action::tool_use(
@@ -620,8 +690,14 @@ fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
                         ],
                         "required": true
                     })],
-                    timeout_ms: Some(5_000),
+                    timeout_ms: None,
                 })
+                .with_action(Action::Dialog(DialogSpec::Confirm {
+                    id: Some("dlg_pi_confirm".to_owned()),
+                    title: "Proceed?".to_owned(),
+                    message: Some("Continue run".to_owned()),
+                    timeout_ms: None,
+                }))
                 .with_action(Action::TurnUsage(TurnUsageSpec {
                     model: Some("small".to_owned()),
                     input_tokens: 400,
@@ -637,9 +713,7 @@ fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
                 .with_action(Action::text(["Pi done."])),
             TurnSpec::new()
                 .expecting_prompt("hold pi")
-                .with_action(Action::WaitForInterrupt {
-                    timeout_ms: Some(5_000),
-                }),
+                .with_action(Action::WaitForInterrupt { timeout_ms: None }),
         ],
         resume_turns: vec![
             TurnSpec::new()
@@ -649,10 +723,9 @@ fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
         ..Scenario::pi()
     };
 
-    let new_session = HeadlessSession::New {
+    let adapter = PiAdapter::new(HeadlessSession::New {
         session_id: Some(NativeSessionId::new(session_id)),
-    };
-    let adapter = PiAdapter::new(new_session);
+    });
     let request = HeadlessLaunchRequest::new_session(dir.path())
         .with_session_id(NativeSessionId::new(session_id))
         .with_state_dir(&state_dir);
@@ -685,39 +758,8 @@ fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
     )));
 
     bridge.send(Command::prompt_text(CommandId::new("pi-1"), "run pi"));
-    bridge.wait_until("pi QuestionAsked", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::QuestionAsked { .. }))
-    });
-    let (ask_id, q_id, opt_id) = bridge
-        .events
-        .iter()
-        .find_map(|e| match &e.kind {
-            EventKind::QuestionAsked {
-                request_id,
-                questions,
-                ..
-            } => {
-                let q = &questions[0];
-                let opt = &q.options[0];
-                Some((request_id.clone(), q.id.clone(), opt.id.clone()))
-            }
-            _ => None,
-        })
-        .expect("pi question event");
-    bridge.send(Command::new(
-        CommandId::new("pi-answer"),
-        CommandBody::AnswerQuestion {
-            request_id: ask_id,
-            answers: vec![QuestionAnswer {
-                question_id: q_id,
-                selected: vec![opt_id],
-                text: None,
-            }],
-        },
-    ));
-
+    bridge.answer_first_option(0, "pi-answer-q");
+    bridge.answer_first_option(1, "pi-answer-confirm");
     bridge.wait_until("pi Turn 1 finished", |events| {
         events
             .iter()
@@ -727,14 +769,7 @@ fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
     assert!(bridge.events.iter().any(
         |e| matches!(&e.kind, EventKind::ReasoningDelta { delta, .. } if delta.contains("Thinking"))
     ));
-    let text: String = bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } => Some(delta.as_str()),
-            _ => None,
-        })
-        .collect();
+    let text = assistant_text(&bridge.events, TextScope::All);
     assert!(text.contains("Running tool."), "got text={text:?}");
     assert!(text.contains("Pi done."), "got text={text:?}");
     assert!(bridge.events.iter().any(|e| matches!(
@@ -774,88 +809,53 @@ fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
             .is_some_and(|a| a.kind == AnchorKind::PiEntryId)
     }));
 
-    // Turn 2: interrupt mid-turn.
-    let prior_finishes = bridge
-        .events
-        .iter()
-        .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-        .count();
-    bridge.send(Command::prompt_text(CommandId::new("pi-2"), "hold pi"));
-    bridge.wait_until("pi Turn 2 started", |events| {
-        events
-            .iter()
-            .filter(|e| matches!(&e.kind, EventKind::TurnStarted { .. }))
-            .count()
-            >= 2
-    });
-    bridge.send(Command::interrupt(CommandId::new("pi-int")));
-    bridge.wait_until("pi Turn 2 interrupted", |events| {
-        events
-            .iter()
-            .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-            .count()
-            > prior_finishes
-    });
-    let last_finish = bridge
-        .events
-        .iter()
-        .rev()
-        .find_map(|e| match &e.kind {
-            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
-            _ => None,
-        })
-        .expect("pi TurnFinished outcome");
-    assert_eq!(last_finish, TurnOutcome::Interrupted);
-    assert_eq!(bridge.finish(), 0);
+    bridge.interrupt_turn_two("pi-2", "hold pi", "pi-int");
+    let (exit, stderr) = bridge.finish();
+    assert_eq!(exit, 0);
+    assert!(stderr.contains("pi diag\n"), "got stderr={stderr:?}");
 
-    // Session 2: resume using real HeadlessLaunchRequest::resume flags (`--session`).
-    let resume_session = HeadlessSession::Resume {
-        session_id: NativeSessionId::new(session_id),
-    };
-    let resume_adapter = PiAdapter::new(resume_session);
-    let resume_req = HeadlessLaunchRequest::resume(dir.path(), NativeSessionId::new(session_id))
-        .with_state_dir(&state_dir);
-    let (resume_cli, resume_env) = parse_launch_cli(&resume_adapter, &resume_req);
-    assert_eq!(
-        resume_cli.session_flag,
-        SessionFlag::Resume {
-            session_id: session_id.to_owned()
+    let logged = read_stdin_log(&stdin_log).expect("read pi stdin log");
+    assert!(logged.iter().any(|entry| {
+        if entry.request_id.as_deref() != Some("req_pi_q1") {
+            return false;
         }
-    );
-    let mut resume_bridge = Bridge::start(resume_adapter, resume_cli, scenario, resume_env);
-    resume_bridge.wait_until("pi resumed SessionStarted", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::SessionStarted { .. }))
-    });
-    resume_bridge.send(Command::prompt_text(
-        CommandId::new("pi-resume"),
+        let Some(raw) = entry.raw.get("value").and_then(Value::as_str) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+            return false;
+        };
+        parsed["type"] == "answered"
+            && parsed["answers"][0]["question_id"] == "color"
+            && parsed["answers"][0]["selected"] == json!(["red"])
+    }));
+    assert!(logged.iter().any(|entry| {
+        entry.request_id.as_deref() == Some("dlg_pi_confirm")
+            && entry.raw.get("confirmed") == Some(&json!(true))
+    }));
+
+    assert_resumed_turn(
+        PiAdapter::new(HeadlessSession::Resume {
+            session_id: NativeSessionId::new(session_id),
+        }),
+        &HeadlessLaunchRequest::resume(dir.path(), NativeSessionId::new(session_id))
+            .with_state_dir(&state_dir),
+        scenario,
+        session_id,
+        Some(SessionFlag::Resume {
+            session_id: session_id.to_owned(),
+        }),
         "after pi resume",
-    ));
-    resume_bridge.wait_until("pi resume Turn finished", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-    });
-    let resumed_text: String = resume_bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } => Some(delta.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(resumed_text, "Pi resumed.");
-    assert_eq!(resume_bridge.finish(), 0);
+        "Pi resumed.",
+    );
 
     // Verify pi Fork launch flags also parse cleanly through CliOptions::parse.
     let fork_id = "00000000-0000-4000-8000-00000000b002";
-    let fork_session = HeadlessSession::Fork {
+    let fork_adapter = PiAdapter::new(HeadlessSession::Fork {
         parent_session_id: NativeSessionId::new(session_id),
         at: Some(Anchor::pi_entry_id("e0000001")),
         session_id: Some(NativeSessionId::new(fork_id)),
-    };
-    let fork_adapter = PiAdapter::new(fork_session);
+    });
     let fork_req = HeadlessLaunchRequest::fork(
         dir.path(),
         NativeSessionId::new(session_id),
@@ -877,11 +877,13 @@ fn pi_adapter_round_trips_launch_stream_questions_interrupt_and_resume() {
 fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_file = dir.path().join("acp-v1-state.json");
+    let stdin_log = dir.path().join("acp-v1-stdin.jsonl");
     let session_id = "sess-acp-v1";
 
     let scenario = Scenario {
         session_id: Some(session_id.to_owned()),
         state_file: Some(state_file),
+        stdin_log: Some(stdin_log.clone()),
         acp: AcpConfigSpec {
             name: "fake-v1".to_owned(),
             title: "Fake V1".to_owned(),
@@ -894,6 +896,9 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
         turns: vec![
             TurnSpec::new()
                 .expecting_prompt("run acp v1")
+                .with_action(Action::Stderr {
+                    text: "acp v1 diag\n".to_owned(),
+                })
                 .with_action(Action::thinking(["Checking ", "v1"]))
                 .with_action(Action::Plan {
                     entries: vec![PlanEntrySpec {
@@ -905,25 +910,16 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
                 .with_action(Action::Mode {
                     mode_id: "plan".to_owned(),
                 })
-                .with_action(Action::Model {
-                    model_id: "fake-model-2".to_owned(),
-                })
                 .with_action(Action::Commands {
                     commands: vec![json!({ "name": "review", "description": "Review diff" })],
                 })
-                .with_action(Action::Approval(ApprovalSpec {
-                    request_id: Some("perm-v1-1".to_owned()),
-                    tool_use_id: "call-v1-1".to_owned(),
-                    tool_name: "shell".to_owned(),
-                    title: Some("Run cargo test".to_owned()),
-                    decision_reason: None,
-                    input: json!({ "command": "cargo test" }),
-                    permission_suggestions: Vec::new(),
-                    suppress_always_allow_rule: false,
-                    auto_mode_unchecked: false,
-                    options: Vec::new(),
-                    timeout_ms: Some(5_000),
-                }))
+                .with_action(approval_action(
+                    "perm-v1-1",
+                    "call-v1-1",
+                    "shell",
+                    "Run cargo test",
+                    "cargo test",
+                ))
                 .with_action(Action::tool_use(
                     "call-v1-1",
                     "shell",
@@ -949,10 +945,9 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
                 .with_action(Action::text(["V1 ", "done."])),
             TurnSpec::new()
                 .expecting_prompt("hold v1")
+                // Emit a chunk first so ACP v1 reports TurnStarted before WaitForInterrupt.
                 .with_action(Action::text(["Holding..."]))
-                .with_action(Action::WaitForInterrupt {
-                    timeout_ms: Some(5_000),
-                }),
+                .with_action(Action::WaitForInterrupt { timeout_ms: None }),
         ],
         resume_turns: vec![
             TurnSpec::new()
@@ -983,47 +978,33 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
     )));
     assert!(bridge.events.iter().any(|e| matches!(
         &e.kind,
+        EventKind::ModeChanged {
+            access_level: Some(AccessLevel::Supervised),
+            plan_mode: false,
+        }
+    )));
+    assert!(bridge.events.iter().any(|e| matches!(
+        &e.kind,
         EventKind::ModelChanged { model, .. } if model == "fake-model-1"
     )));
     assert!(bridge.events.iter().any(
         |e| matches!(&e.kind, EventKind::CommandsChanged { commands } if !commands.is_empty())
     ));
 
-    bridge.send(Command::prompt_text(CommandId::new("v1-1"), "run acp v1"));
-    bridge.wait_until("ACP v1 ApprovalRequested", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::ApprovalRequested { .. }))
-    });
-    let (perm_id, allow_option) = bridge
-        .events
-        .iter()
-        .find_map(|e| match &e.kind {
-            EventKind::ApprovalRequested {
-                request_id,
-                options,
-                title,
-                ..
-            } => {
-                assert_eq!(title, "Run cargo test");
-                let allow = options
-                    .iter()
-                    .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
-                    .expect("AllowOnce option");
-                Some((request_id.clone(), allow.id.clone()))
-            }
-            _ => None,
-        })
-        .expect("ACP v1 approval event");
     bridge.send(Command::new(
-        CommandId::new("v1-approve"),
-        CommandBody::AnswerApproval {
-            request_id: perm_id,
-            option_id: allow_option,
-            message: None,
+        CommandId::new("v1-set-model"),
+        CommandBody::SetModel {
+            model: "fake-model-2".to_owned(),
         },
     ));
+    bridge.wait_until("ACP v1 ModelChanged", |events| {
+        events.iter().any(
+            |e| matches!(&e.kind, EventKind::ModelChanged { model, .. } if model == "fake-model-2"),
+        )
+    });
 
+    bridge.send(Command::prompt_text(CommandId::new("v1-1"), "run acp v1"));
+    bridge.answer_allow_once("Run cargo test", "v1-approve");
     bridge.wait_until("ACP v1 Turn 1 finished", |events| {
         events
             .iter()
@@ -1039,10 +1020,6 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
             .iter()
             .any(|e| matches!(&e.kind, EventKind::PlanUpdated { .. }))
     );
-    assert!(bridge.events.iter().any(|e| matches!(
-        &e.kind,
-        EventKind::ModelChanged { model, .. } if model == "fake-model-2"
-    )));
     assert!(bridge.events.iter().any(|e| matches!(
         &e.kind,
         EventKind::ModeChanged {
@@ -1081,17 +1058,10 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
         EventKind::ToolCallFinished { call_id, status: ToolCallStatus::Completed, .. }
             if call_id.as_str() == "call-v1-1"
     )));
-    let top_text: String = bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } if e.scope.is_none() => {
-                Some(delta.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(top_text, "V1 done.");
+    assert_eq!(
+        assistant_text(&bridge.events, TextScope::TopLevel),
+        "V1 done."
+    );
     assert!(bridge.events.iter().any(|e| matches!(
         &e.kind,
         EventKind::TurnFinished {
@@ -1099,87 +1069,46 @@ fn acp_v1_adapter_round_trips_fallback_open_stream_approval_interrupt_and_resume
         }
     )));
 
-    // Turn 2: interrupt mid-turn via session/cancel.
-    let prior_finishes = bridge
-        .events
-        .iter()
-        .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-        .count();
-    bridge.send(Command::prompt_text(CommandId::new("v1-2"), "hold v1"));
-    bridge.wait_until("ACP v1 Turn 2 started", |events| {
-        events
-            .iter()
-            .filter(|e| matches!(&e.kind, EventKind::TurnStarted { .. }))
-            .count()
-            >= 2
-    });
-    bridge.send(Command::interrupt(CommandId::new("v1-int")));
-    bridge.wait_until("ACP v1 Turn 2 interrupted", |events| {
-        events
-            .iter()
-            .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-            .count()
-            > prior_finishes
-    });
-    let last_finish = bridge
-        .events
-        .iter()
-        .rev()
-        .find_map(|e| match &e.kind {
-            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
-            _ => None,
-        })
-        .expect("ACP v1 TurnFinished outcome");
-    assert_eq!(last_finish, TurnOutcome::Interrupted);
-    assert_eq!(bridge.finish(), 0);
+    bridge.interrupt_turn_two("v1-2", "hold v1", "v1-int");
+    let (exit, stderr) = bridge.finish();
+    assert_eq!(exit, 0);
+    assert!(stderr.contains("acp v1 diag\n"), "got stderr={stderr:?}");
 
-    // Session 2: resume over ACP v1 (`session/resume`).
-    let resume_adapter = AcpAdapter::new(
-        dir.path(),
-        HeadlessSession::Resume {
-            session_id: NativeSessionId::new(session_id),
-        },
-    )
-    .expect("create resumed ACP v1 adapter");
-    let resume_req = HeadlessLaunchRequest::resume(dir.path(), NativeSessionId::new(session_id))
-        .with_binary("fake-acp");
-    let (resume_cli, resume_env) = parse_launch_cli(&resume_adapter, &resume_req);
-    let mut resume_bridge = Bridge::start(resume_adapter, resume_cli, scenario, resume_env);
-    resume_bridge.wait_until("ACP v1 resumed SessionStarted", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::SessionStarted { .. }))
-    });
-    resume_bridge.send(Command::prompt_text(
-        CommandId::new("v1-resume"),
+    let logged = read_stdin_log(&stdin_log).expect("read ACP v1 stdin log");
+    assert!(logged.iter().any(|entry| {
+        entry.raw.pointer("/result/outcome/outcome") == Some(&json!("selected"))
+            && entry.raw.pointer("/result/outcome/optionId") == Some(&json!("allow_once"))
+    }));
+
+    assert_resumed_turn(
+        AcpAdapter::new(
+            dir.path(),
+            HeadlessSession::Resume {
+                session_id: NativeSessionId::new(session_id),
+            },
+        )
+        .expect("create resumed ACP v1 adapter"),
+        &HeadlessLaunchRequest::resume(dir.path(), NativeSessionId::new(session_id))
+            .with_binary("fake-acp"),
+        scenario,
+        session_id,
+        None,
         "after v1 resume",
-    ));
-    resume_bridge.wait_until("ACP v1 resume Turn finished", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-    });
-    let resumed_text: String = resume_bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } => Some(delta.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(resumed_text, "V1 resumed.");
-    assert_eq!(resume_bridge.finish(), 0);
+        "V1 resumed.",
+    );
 }
 
 #[test]
 fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resume() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_file = dir.path().join("acp-v2-state.json");
+    let stdin_log = dir.path().join("acp-v2-stdin.jsonl");
     let session_id = "sess-acp-v2";
 
     let scenario = Scenario {
         session_id: Some(session_id.to_owned()),
         state_file: Some(state_file),
+        stdin_log: Some(stdin_log.clone()),
         acp: AcpConfigSpec {
             name: "fake-v2".to_owned(),
             title: "Fake V2".to_owned(),
@@ -1192,6 +1121,9 @@ fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resum
         turns: vec![
             TurnSpec::new()
                 .expecting_prompt("run acp v2")
+                .with_action(Action::Stderr {
+                    text: "acp v2 diag\n".to_owned(),
+                })
                 .with_action(Action::thinking(["Checking ", "v2"]))
                 .with_action(Action::Plan {
                     entries: vec![PlanEntrySpec {
@@ -1203,27 +1135,18 @@ fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resum
                 .with_action(Action::Mode {
                     mode_id: "plan".to_owned(),
                 })
-                .with_action(Action::Model {
-                    model_id: "fake-model-2".to_owned(),
-                })
                 .with_action(Action::Commands {
                     commands: vec![
                         json!({ "type": "command", "name": "deploy", "description": "Deploy" }),
                     ],
                 })
-                .with_action(Action::Approval(ApprovalSpec {
-                    request_id: Some("perm-v2-1".to_owned()),
-                    tool_use_id: "call-v2-1".to_owned(),
-                    tool_name: "shell".to_owned(),
-                    title: Some("Run ls".to_owned()),
-                    decision_reason: Some("Needs shell".to_owned()),
-                    input: json!({ "command": "ls" }),
-                    permission_suggestions: Vec::new(),
-                    suppress_always_allow_rule: false,
-                    auto_mode_unchecked: false,
-                    options: Vec::new(),
-                    timeout_ms: Some(5_000),
-                }))
+                .with_action(approval_action(
+                    "perm-v2-1",
+                    "call-v2-1",
+                    "shell",
+                    "Run ls",
+                    "ls",
+                ))
                 .with_action(Action::tool_use(
                     "call-v2-1",
                     "shell",
@@ -1253,9 +1176,7 @@ fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resum
                 .with_action(Action::text(["V2 ", "done."])),
             TurnSpec::new()
                 .expecting_prompt("hold v2")
-                .with_action(Action::WaitForInterrupt {
-                    timeout_ms: Some(5_000),
-                }),
+                .with_action(Action::WaitForInterrupt { timeout_ms: None }),
         ],
         resume_turns: vec![
             TurnSpec::new()
@@ -1286,47 +1207,33 @@ fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resum
     )));
     assert!(bridge.events.iter().any(|e| matches!(
         &e.kind,
+        EventKind::ModeChanged {
+            access_level: Some(AccessLevel::Supervised),
+            plan_mode: false,
+        }
+    )));
+    assert!(bridge.events.iter().any(|e| matches!(
+        &e.kind,
         EventKind::ModelChanged { model, .. } if model == "fake-model-1"
     )));
     assert!(bridge.events.iter().any(
         |e| matches!(&e.kind, EventKind::CommandsChanged { commands } if !commands.is_empty())
     ));
 
-    bridge.send(Command::prompt_text(CommandId::new("v2-1"), "run acp v2"));
-    bridge.wait_until("ACP v2 ApprovalRequested", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::ApprovalRequested { .. }))
-    });
-    let (perm_id, allow_option) = bridge
-        .events
-        .iter()
-        .find_map(|e| match &e.kind {
-            EventKind::ApprovalRequested {
-                request_id,
-                options,
-                title,
-                ..
-            } => {
-                assert_eq!(title, "Run ls");
-                let allow = options
-                    .iter()
-                    .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
-                    .expect("AllowOnce option");
-                Some((request_id.clone(), allow.id.clone()))
-            }
-            _ => None,
-        })
-        .expect("ACP v2 approval event");
     bridge.send(Command::new(
-        CommandId::new("v2-approve"),
-        CommandBody::AnswerApproval {
-            request_id: perm_id,
-            option_id: allow_option,
-            message: None,
+        CommandId::new("v2-set-model"),
+        CommandBody::SetModel {
+            model: "fake-model-2".to_owned(),
         },
     ));
+    bridge.wait_until("ACP v2 ModelChanged", |events| {
+        events.iter().any(
+            |e| matches!(&e.kind, EventKind::ModelChanged { model, .. } if model == "fake-model-2"),
+        )
+    });
 
+    bridge.send(Command::prompt_text(CommandId::new("v2-1"), "run acp v2"));
+    bridge.answer_allow_once("Run ls", "v2-approve");
     bridge.wait_until("ACP v2 Turn 1 finished", |events| {
         events
             .iter()
@@ -1344,10 +1251,6 @@ fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resum
     );
     assert!(bridge.events.iter().any(|e| matches!(
         &e.kind,
-        EventKind::ModelChanged { model, .. } if model == "fake-model-2"
-    )));
-    assert!(bridge.events.iter().any(|e| matches!(
-        &e.kind,
         EventKind::ToolCallStarted { call_id, .. } if call_id.as_str() == "call-v2-1"
     )));
     assert!(bridge.events.iter().any(|e| matches!(
@@ -1360,28 +1263,14 @@ fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resum
         EventKind::ToolCallFinished { call_id, status: ToolCallStatus::Completed, .. }
             if call_id.as_str() == "call-v2-1"
     )));
-    let top_text: String = bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } if e.scope.is_none() => {
-                Some(delta.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(top_text, "V2 done.");
-    let child_text: String = bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } if e.scope.is_some() => {
-                Some(delta.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(child_text, "from v2 child");
+    assert_eq!(
+        assistant_text(&bridge.events, TextScope::TopLevel),
+        "V2 done."
+    );
+    assert_eq!(
+        assistant_text(&bridge.events, TextScope::Child),
+        "from v2 child"
+    );
     assert!(bridge.events.iter().any(|e| matches!(
         &e.kind,
         EventKind::SubagentStarted { subagent, .. } if subagent.as_str() == "child-v2-1"
@@ -1422,74 +1311,31 @@ fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resum
         }
     )));
 
-    // Turn 2: interrupt mid-turn via session/cancel.
-    let prior_finishes = bridge
-        .events
-        .iter()
-        .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-        .count();
-    bridge.send(Command::prompt_text(CommandId::new("v2-2"), "hold v2"));
-    bridge.wait_until("ACP v2 Turn 2 started", |events| {
-        events
-            .iter()
-            .filter(|e| matches!(&e.kind, EventKind::TurnStarted { .. }))
-            .count()
-            >= 2
-    });
-    bridge.send(Command::interrupt(CommandId::new("v2-int")));
-    bridge.wait_until("ACP v2 Turn 2 interrupted", |events| {
-        events
-            .iter()
-            .filter(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-            .count()
-            > prior_finishes
-    });
-    let last_finish = bridge
-        .events
-        .iter()
-        .rev()
-        .find_map(|e| match &e.kind {
-            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
-            _ => None,
-        })
-        .expect("ACP v2 TurnFinished outcome");
-    assert_eq!(last_finish, TurnOutcome::Interrupted);
-    assert_eq!(bridge.finish(), 0);
+    bridge.interrupt_turn_two("v2-2", "hold v2", "v2-int");
+    let (exit, stderr) = bridge.finish();
+    assert_eq!(exit, 0);
+    assert!(stderr.contains("acp v2 diag\n"), "got stderr={stderr:?}");
 
-    // Session 2: resume over ACP v2 (`session/resume`).
-    let resume_adapter = AcpAdapter::new(
-        dir.path(),
-        HeadlessSession::Resume {
-            session_id: NativeSessionId::new(session_id),
-        },
-    )
-    .expect("create resumed ACP v2 adapter");
-    let resume_req = HeadlessLaunchRequest::resume(dir.path(), NativeSessionId::new(session_id))
-        .with_binary("fake-acp");
-    let (resume_cli, resume_env) = parse_launch_cli(&resume_adapter, &resume_req);
-    let mut resume_bridge = Bridge::start(resume_adapter, resume_cli, scenario, resume_env);
-    resume_bridge.wait_until("ACP v2 resumed SessionStarted", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::SessionStarted { .. }))
-    });
-    resume_bridge.send(Command::prompt_text(
-        CommandId::new("v2-resume"),
+    let logged = read_stdin_log(&stdin_log).expect("read ACP v2 stdin log");
+    assert!(logged.iter().any(|entry| {
+        entry.raw.pointer("/result/outcome/outcome") == Some(&json!("selected"))
+            && entry.raw.pointer("/result/outcome/optionId") == Some(&json!("allow_once"))
+    }));
+
+    assert_resumed_turn(
+        AcpAdapter::new(
+            dir.path(),
+            HeadlessSession::Resume {
+                session_id: NativeSessionId::new(session_id),
+            },
+        )
+        .expect("create resumed ACP v2 adapter"),
+        &HeadlessLaunchRequest::resume(dir.path(), NativeSessionId::new(session_id))
+            .with_binary("fake-acp"),
+        scenario,
+        session_id,
+        None,
         "after v2 resume",
-    ));
-    resume_bridge.wait_until("ACP v2 resume Turn finished", |events| {
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::TurnFinished { .. }))
-    });
-    let resumed_text: String = resume_bridge
-        .events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::AssistantTextDelta { delta, .. } => Some(delta.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(resumed_text, "V2 resumed.");
-    assert_eq!(resume_bridge.finish(), 0);
+        "V2 resumed.",
+    );
 }
