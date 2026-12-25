@@ -92,6 +92,8 @@ jobs:
             crates/stead-harness/tests/copilot_reader.rs
             crates/stead-holder
             crates/stead-vt # native code
+            scripts/probe-claude.test.ts
+            scripts/probe-claude.ts
           )
           # A path that was moved or deleted would silently stop matching.
           for path in "${os_paths[@]}"; do
