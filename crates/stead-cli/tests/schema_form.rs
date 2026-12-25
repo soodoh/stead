@@ -859,37 +859,38 @@ fn unsupported_schemas_fall_back_to_json_fields() {
     );
 
     // Pure null and nullable fallback fields both emit null when left empty.
+    let valid_inputs = [
+        ("env", r#"{"RUST_LOG":"info"}"#),
+        ("openRecord", r#"{"a":1}"#),
+        ("extensible", r#"{"a":"x","extra":2}"#),
+        ("missingRequired", r#"{"a":"x","b":true}"#),
+        ("untypedObject", r#"{"any":1}"#),
+        ("action", r#"{"kind":"retry"}"#),
+        ("mixed", "42"),
+        ("collidingChoice", "1"),
+        ("collidingNullChoice", r#""null""#),
+        ("wrappedNullableNullLiteral", ""),
+        ("wrappedNullableNullUnion", r#""null""#),
+        ("wrappedNullableNullEnum", ""),
+        ("emptyConst", r#""""#),
+        ("emptyUnionChoice", r#""""#),
+        ("emptyEnumChoice", r#"",""#),
+        ("nullableObjectEnum", ""),
+        ("leadingNullObjectEnum", ""),
+        ("nestedNullableUnion", ""),
+        ("nestedNullableAnyOfUnion", ""),
+        ("nullableEnumInUnion", ""),
+        ("unionWithUnsupportedLiteral", r#""a""#),
+        ("items", r#"[{"id":"1"}]"#),
+        ("nullableTags", r#"["x", null]"#),
+        ("enumItems", r#"["a"]"#),
+        ("anything", "true"),
+        ("nothing", ""),
+        ("combined", r#""ok""#),
+        ("nullableRecord", ""),
+    ];
     let payload = form
-        .build_payload(&values(&[
-            ("env", r#"{"RUST_LOG":"info"}"#),
-            ("openRecord", r#"{"a":1}"#),
-            ("extensible", r#"{"a":"x","extra":2}"#),
-            ("missingRequired", r#"{"a":"x","b":true}"#),
-            ("untypedObject", r#"{"any":1}"#),
-            ("action", r#"{"kind":"retry"}"#),
-            ("mixed", "42"),
-            ("collidingChoice", "1"),
-            ("collidingNullChoice", r#""null""#),
-            ("wrappedNullableNullLiteral", ""),
-            ("wrappedNullableNullUnion", r#""null""#),
-            ("wrappedNullableNullEnum", ""),
-            ("emptyConst", r#""""#),
-            ("emptyUnionChoice", r#""""#),
-            ("emptyEnumChoice", r#"",""#),
-            ("nullableObjectEnum", ""),
-            ("leadingNullObjectEnum", ""),
-            ("nestedNullableUnion", ""),
-            ("nestedNullableAnyOfUnion", ""),
-            ("nullableEnumInUnion", ""),
-            ("unionWithUnsupportedLiteral", r#""a""#),
-            ("items", r#"[{"id":"1"}]"#),
-            ("nullableTags", r#"["x", null]"#),
-            ("enumItems", r#"["a"]"#),
-            ("anything", "true"),
-            ("nothing", ""),
-            ("combined", r#""ok""#),
-            ("nullableRecord", ""),
-        ]))
+        .build_payload(&values(&valid_inputs))
         .expect("valid json fallbacks");
     assert_eq!(
         payload,
@@ -926,36 +927,7 @@ fn unsupported_schemas_fall_back_to_json_fields() {
     );
 
     let errors = form
-        .build_payload(&values(&[
-            ("env", "{broken"),
-            ("openRecord", "{}"),
-            ("extensible", "{}"),
-            ("missingRequired", "{}"),
-            ("untypedObject", "{}"),
-            ("action", "{}"),
-            ("mixed", "1"),
-            ("collidingChoice", "1"),
-            ("collidingNullChoice", ""),
-            ("wrappedNullableNullLiteral", ""),
-            ("wrappedNullableNullUnion", ""),
-            ("wrappedNullableNullEnum", ""),
-            ("emptyConst", r#""""#),
-            ("emptyUnionChoice", r#""""#),
-            ("emptyEnumChoice", r#""""#),
-            ("nullableObjectEnum", ""),
-            ("leadingNullObjectEnum", ""),
-            ("nestedNullableUnion", ""),
-            ("nestedNullableAnyOfUnion", ""),
-            ("nullableEnumInUnion", ""),
-            ("unionWithUnsupportedLiteral", r#""b""#),
-            ("items", "[]"),
-            ("nullableTags", "[]"),
-            ("enumItems", "[]"),
-            ("anything", "null"),
-            ("nothing", ""),
-            ("combined", r#""ok""#),
-            ("nullableRecord", ""),
-        ]))
+        .build_payload(&with_override(&valid_inputs, "env", "{broken"))
         .expect_err("invalid json field");
     assert_eq!(errors.len(), 1);
     assert!(errors["env"].starts_with("invalid JSON:"), "{errors:?}");
@@ -1154,4 +1126,349 @@ fn invalid_values_report_all_field_errors_and_edge_cases() {
             "inner": { "code": 7 }
         })
     );
+}
+
+#[test]
+fn wrapped_nullable_and_single_branch_unions_preserve_kind_and_descriptions() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "nullableChoice": {
+                "anyOf": [
+                    {
+                        "anyOf": [{ "const": "fast" }, { "const": "safe" }],
+                        "description": "Execution mode"
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "outerDescWins": {
+                "anyOf": [
+                    {
+                        "anyOf": [{ "const": "fast" }, { "const": "safe" }],
+                        "description": "Inner mode"
+                    },
+                    { "type": "null" }
+                ],
+                "description": "Outer mode"
+            },
+            "doubleNullable": {
+                "anyOf": [
+                    {
+                        "anyOf": [{ "type": "string" }, { "type": "null" }],
+                        "description": "Optional note"
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "nullableMixed": {
+                "anyOf": [
+                    {
+                        "anyOf": [{ "type": "string" }, { "type": "number" }],
+                        "description": "Mixed"
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "nullableObjectUnion": {
+                "oneOf": [
+                    {
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": { "a": { "type": "string" } },
+                                "required": ["a"]
+                            },
+                            {
+                                "type": "object",
+                                "properties": { "b": { "type": "number" } },
+                                "required": ["b"]
+                            }
+                        ],
+                        "description": "Action payload"
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "nullableCollidingChoice": {
+                "anyOf": [
+                    {
+                        "anyOf": [{ "const": "null" }, { "const": "ok" }],
+                        "description": "Status token"
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "nullableSingleNested": {
+                "anyOf": [
+                    {
+                        "anyOf": [{ "type": "string" }],
+                        "description": "Help"
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "singleString": {
+                "anyOf": [{ "type": "string" }]
+            },
+            "singleNumber": {
+                "oneOf": [{ "type": "number", "description": "Score" }]
+            },
+            "singleInteger": {
+                "anyOf": [{ "type": "integer" }]
+            },
+            "singleBoolean": {
+                "oneOf": [{ "type": "boolean" }]
+            },
+            "singleArray": {
+                "anyOf": [
+                    {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Labels"
+                    }
+                ]
+            },
+            "singleObject": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "host": { "type": "string" }
+                        },
+                        "required": ["host"],
+                        "description": "Target"
+                    }
+                ]
+            },
+            "singleConst": {
+                "anyOf": [{ "const": "a", "description": "Only option" }]
+            },
+            "singleEnum": {
+                "anyOf": [{ "enum": ["a", "b"], "description": "Mode" }]
+            },
+            "singleNull": {
+                "anyOf": [{ "type": "null", "description": "Always null" }]
+            },
+            "describedNestedLiteral": {
+                "anyOf": [
+                    { "anyOf": [{ "const": "a" }], "description": "Alpha" },
+                    { "const": "b" }
+                ]
+            },
+            "describedNestedNullableLiteral": {
+                "oneOf": [
+                    { "anyOf": [{ "const": "a" }], "description": "Alpha" },
+                    { "const": "b" },
+                    { "type": "null" }
+                ]
+            }
+        },
+        "required": [
+            "nullableChoice",
+            "outerDescWins",
+            "doubleNullable",
+            "nullableMixed",
+            "nullableObjectUnion",
+            "nullableCollidingChoice",
+            "nullableSingleNested",
+            "singleString",
+            "singleNumber",
+            "singleInteger",
+            "singleBoolean",
+            "singleArray",
+            "singleObject",
+            "singleConst",
+            "singleEnum",
+            "singleNull",
+            "describedNestedLiteral",
+            "describedNestedNullableLiteral"
+        ]
+    });
+
+    let form = SchemaForm::from_schema(&schema);
+    assert_eq!(
+        form,
+        SchemaForm::Object {
+            fields: vec![
+                field(
+                    "nullableChoice",
+                    Some("Execution mode"),
+                    false,
+                    true,
+                    FieldKind::Choice {
+                        options: vec![json!("fast"), json!("safe")],
+                    },
+                ),
+                field(
+                    "outerDescWins",
+                    Some("Outer mode"),
+                    false,
+                    true,
+                    FieldKind::Choice {
+                        options: vec![json!("fast"), json!("safe")],
+                    },
+                ),
+                field(
+                    "doubleNullable",
+                    Some("Optional note"),
+                    false,
+                    true,
+                    FieldKind::String,
+                ),
+                field("nullableMixed", Some("Mixed"), false, true, FieldKind::Json),
+                field(
+                    "nullableObjectUnion",
+                    Some("Action payload"),
+                    false,
+                    true,
+                    FieldKind::Json,
+                ),
+                field(
+                    "nullableCollidingChoice",
+                    Some("Status token"),
+                    false,
+                    true,
+                    FieldKind::Json,
+                ),
+                field(
+                    "nullableSingleNested",
+                    Some("Help"),
+                    false,
+                    true,
+                    FieldKind::String,
+                ),
+                field("singleString", None, false, false, FieldKind::String),
+                field(
+                    "singleNumber",
+                    Some("Score"),
+                    false,
+                    false,
+                    FieldKind::Number,
+                ),
+                field("singleInteger", None, false, false, FieldKind::Integer),
+                field("singleBoolean", None, false, false, FieldKind::Boolean),
+                field(
+                    "singleArray",
+                    Some("Labels"),
+                    false,
+                    false,
+                    FieldKind::Array {
+                        item: ItemKind::String,
+                    },
+                ),
+                field(
+                    "singleObject",
+                    Some("Target"),
+                    false,
+                    false,
+                    FieldKind::Group {
+                        fields: vec![Field {
+                            name: "host".to_owned(),
+                            path: "singleObject.host".to_owned(),
+                            description: None,
+                            optional: false,
+                            nullable: false,
+                            kind: FieldKind::String,
+                        }],
+                    },
+                ),
+                field(
+                    "singleConst",
+                    Some("Only option"),
+                    false,
+                    false,
+                    FieldKind::Choice {
+                        options: vec![json!("a")],
+                    },
+                ),
+                field(
+                    "singleEnum",
+                    Some("Mode"),
+                    false,
+                    false,
+                    FieldKind::Choice {
+                        options: vec![json!("a"), json!("b")],
+                    },
+                ),
+                field(
+                    "singleNull",
+                    Some("Always null"),
+                    false,
+                    true,
+                    FieldKind::Json,
+                ),
+                field(
+                    "describedNestedLiteral",
+                    None,
+                    false,
+                    false,
+                    FieldKind::Choice {
+                        options: vec![json!("a"), json!("b")],
+                    },
+                ),
+                field(
+                    "describedNestedNullableLiteral",
+                    None,
+                    false,
+                    true,
+                    FieldKind::Choice {
+                        options: vec![json!("a"), json!("b")],
+                    },
+                ),
+            ],
+        }
+    );
+
+    let valid_inputs = [
+        ("nullableChoice", ""),
+        ("outerDescWins", "fast"),
+        ("doubleNullable", ""),
+        ("nullableMixed", ""),
+        ("nullableObjectUnion", ""),
+        ("nullableCollidingChoice", r#""null""#),
+        ("nullableSingleNested", "hello"),
+        ("singleString", "text"),
+        ("singleNumber", "2.5"),
+        ("singleInteger", "7"),
+        ("singleBoolean", "true"),
+        ("singleArray", "one\ntwo"),
+        ("singleObject.host", "localhost"),
+        ("singleConst", "a"),
+        ("singleEnum", "b"),
+        ("singleNull", ""),
+        ("describedNestedLiteral", "a"),
+        ("describedNestedNullableLiteral", ""),
+    ];
+    let payload = form
+        .build_payload(&values(&valid_inputs))
+        .expect("valid wrapped and single-branch union payload");
+    assert_eq!(
+        payload,
+        json!({
+            "nullableChoice": Value::Null,
+            "outerDescWins": "fast",
+            "doubleNullable": Value::Null,
+            "nullableMixed": Value::Null,
+            "nullableObjectUnion": Value::Null,
+            "nullableCollidingChoice": "null",
+            "nullableSingleNested": "hello",
+            "singleString": "text",
+            "singleNumber": 2.5,
+            "singleInteger": 7,
+            "singleBoolean": true,
+            "singleArray": ["one", "two"],
+            "singleObject": { "host": "localhost" },
+            "singleConst": "a",
+            "singleEnum": "b",
+            "singleNull": Value::Null,
+            "describedNestedLiteral": "a",
+            "describedNestedNullableLiteral": Value::Null
+        })
+    );
+
+    let errors = form
+        .build_payload(&with_override(&valid_inputs, "singleInteger", "nope"))
+        .expect_err("invalid single-branch integer");
+    assert_eq!(errors, values(&[("singleInteger", "must be an integer")]));
 }

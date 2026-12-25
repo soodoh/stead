@@ -284,36 +284,44 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
         return (FieldKind::Json, false, description);
     }
 
-    let union_branches = match (obj.get("anyOf"), obj.get("oneOf")) {
-        (Some(_), Some(_)) => return (FieldKind::Json, false, description),
-        _ => union_branches(obj),
-    };
-    if let Some(branches) = union_branches {
-        if branches.is_empty() || obj.contains_key("properties") {
-            return (FieldKind::Json, false, description);
-        }
-        let flat = flatten_union_branches(branches);
-        let non_null: Vec<&Value> = flat
-            .iter()
-            .copied()
-            .filter(|b| !is_null_schema(b))
-            .collect();
-        let has_null = flat.iter().copied().any(allows_null);
-        if non_null.is_empty() {
+    match union_branches(obj) {
+        UnionBranches::Invalid => return (FieldKind::Json, false, description),
+        UnionBranches::Valid(branches) => {
+            if branches.is_empty() || obj.contains_key("properties") {
+                return (FieldKind::Json, false, description);
+            }
+            let direct_non_null: Vec<&Value> =
+                branches.iter().filter(|b| !is_null_schema(b)).collect();
+            if direct_non_null.len() == 1 {
+                return classify_single_branch(
+                    direct_non_null[0],
+                    path,
+                    direct_non_null.len() < branches.len(),
+                    description,
+                );
+            }
+            if branches.len() == 1 {
+                return classify_single_branch(&branches[0], path, false, description);
+            }
+            let flat = flatten_union_branches(branches);
+            let non_null: Vec<&Value> = flat
+                .iter()
+                .copied()
+                .filter(|b| !is_null_schema(b))
+                .collect();
+            let has_null = flat.iter().copied().any(allows_null);
+            if non_null.is_empty() {
+                return (FieldKind::Json, has_null, description);
+            }
+            if non_null.len() == 1 {
+                return classify_single_branch(non_null[0], path, has_null, description);
+            }
+            if let Some(options) = extract_literal_union(&non_null) {
+                return (choice_or_json(options, has_null), has_null, description);
+            }
             return (FieldKind::Json, has_null, description);
         }
-        if has_null && non_null.len() == 1 {
-            let (kind, _, inner_desc) = classify_schema(non_null[0], path);
-            let kind = match kind {
-                FieldKind::Choice { options } => choice_or_json(options, true),
-                other => other,
-            };
-            return (kind, true, description.or(inner_desc));
-        }
-        if let Some(options) = extract_literal_union(&non_null) {
-            return (choice_or_json(options, has_null), has_null, description);
-        }
-        return (FieldKind::Json, has_null, description);
+        UnionBranches::None => {}
     }
 
     if let Some(constant) = obj.get("const") {
@@ -389,11 +397,52 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
     }
 }
 
-fn union_branches(obj: &Map<String, Value>) -> Option<&[Value]> {
+enum UnionBranches<'a> {
+    None,
+    Valid(&'a [Value]),
+    Invalid,
+}
+
+#[derive(Clone, Copy)]
+enum NullMatch {
+    All,
+    Any,
+}
+
+impl NullMatch {
+    fn matches<T>(self, items: &[T], predicate: impl FnMut(&T) -> bool) -> bool {
+        match self {
+            Self::All => !items.is_empty() && items.iter().all(predicate),
+            Self::Any => items.iter().any(predicate),
+        }
+    }
+}
+
+fn classify_single_branch(
+    branch: &Value,
+    path: &str,
+    outer_nullable: bool,
+    outer_description: Option<String>,
+) -> (FieldKind, bool, Option<String>) {
+    let (kind, inner_nullable, inner_desc) = classify_schema(branch, path);
+    let nullable = inner_nullable || outer_nullable;
+    let kind = match kind {
+        FieldKind::Choice { options } => choice_or_json(options, nullable),
+        other => other,
+    };
+    (kind, nullable, outer_description.or(inner_desc))
+}
+
+fn union_branches(obj: &Map<String, Value>) -> UnionBranches<'_> {
     match (obj.get("anyOf"), obj.get("oneOf")) {
-        (Some(any_of), None) => any_of.as_array().map(Vec::as_slice),
-        (None, Some(one_of)) => one_of.as_array().map(Vec::as_slice),
-        _ => None,
+        (Some(any_of), None) => any_of.as_array().map_or(UnionBranches::Invalid, |arr| {
+            UnionBranches::Valid(arr.as_slice())
+        }),
+        (None, Some(one_of)) => one_of.as_array().map_or(UnionBranches::Invalid, |arr| {
+            UnionBranches::Valid(arr.as_slice())
+        }),
+        (Some(_), Some(_)) => UnionBranches::Invalid,
+        (None, None) => UnionBranches::None,
     }
 }
 
@@ -406,9 +455,8 @@ fn flatten_union_branches(branches: &[Value]) -> Vec<&Value> {
             && !obj.contains_key("type")
             && !obj.contains_key("const")
             && !obj.contains_key("enum")
-            && let Some(inner) = union_branches(obj)
+            && let UnionBranches::Valid(inner) = union_branches(obj)
             && !inner.is_empty()
-            && (inner.len() > 1 || !obj.contains_key("description"))
         {
             flat.extend(flatten_union_branches(inner));
         } else {
@@ -419,10 +467,22 @@ fn flatten_union_branches(branches: &[Value]) -> Vec<&Value> {
 }
 
 fn is_null_schema(schema: &Value) -> bool {
+    matches_null(schema, NullMatch::All)
+}
+
+fn allows_null(schema: &Value) -> bool {
+    matches_null(schema, NullMatch::Any)
+}
+
+fn matches_null(schema: &Value, mode: NullMatch) -> bool {
     let Some(obj) = schema.as_object() else {
         return false;
     };
-    if has_unsupported_keywords(obj) || obj.contains_key("properties") {
+    let branches = union_branches(obj);
+    if has_unsupported_keywords(obj) || matches!(branches, UnionBranches::Invalid) {
+        return false;
+    }
+    if matches!(mode, NullMatch::All) && obj.contains_key("properties") {
         return false;
     }
     if obj.get("type").and_then(Value::as_str) == Some("null")
@@ -430,43 +490,26 @@ fn is_null_schema(schema: &Value) -> bool {
             .get("type")
             .and_then(Value::as_array)
             .is_some_and(|types| {
-                !types.is_empty() && types.iter().all(|entry| entry.as_str() == Some("null"))
+                types.iter().all(Value::is_string)
+                    && mode.matches(types, |entry| entry.as_str() == Some("null"))
             })
         || obj.get("const").is_some_and(Value::is_null)
         || obj
             .get("enum")
             .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_null))
-    {
-        return true;
-    }
-    union_branches(obj)
-        .is_some_and(|branches| !branches.is_empty() && branches.iter().all(is_null_schema))
-}
-
-fn allows_null(schema: &Value) -> bool {
-    let Some(obj) = schema.as_object() else {
-        return false;
-    };
-    if has_unsupported_keywords(obj) {
-        return false;
-    }
-    if is_null_schema(schema)
-        || obj
-            .get("type")
-            .and_then(Value::as_array)
-            .is_some_and(|types| types.iter().any(|entry| entry.as_str() == Some("null")))
-        || obj
-            .get("enum")
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(Value::is_null))
+            .is_some_and(|items| mode.matches(items, Value::is_null))
     {
         return true;
     }
     if obj.contains_key("properties") {
         return false;
     }
-    union_branches(obj).is_some_and(|branches| branches.iter().any(allows_null))
+    match branches {
+        UnionBranches::Valid(branches) => {
+            mode.matches(branches, |branch| matches_null(branch, mode))
+        }
+        UnionBranches::None | UnionBranches::Invalid => false,
+    }
 }
 
 fn is_primitive_literal(value: &Value) -> bool {
