@@ -563,6 +563,7 @@ impl Drop for FakeSteady {
 pub fn a_thread(id: &str, cwd: &str, title: Option<&str>, state: ThreadState) -> Thread {
     Thread {
         id: ThreadId::new(id),
+        project_id: None,
         cwd: cwd.to_owned(),
         title: title.map(str::to_owned),
         state,

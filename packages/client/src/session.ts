@@ -378,6 +378,8 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "settings_schema":
 		case "settings_text":
 		case "secret_list":
+		case "project_list":
+		case "project_resolve":
 		case "view_activity":
 		case "unsupported":
 			return false;
@@ -394,6 +396,12 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "settings_replace":
 		case "secret_set":
 		case "secret_remove":
+		case "project_add":
+		case "project_clone":
+		case "project_rename":
+		case "project_move":
+		case "project_remove":
+		case "project_delete":
 		case "steady_restart":
 			return true;
 		default: {

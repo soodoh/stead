@@ -258,6 +258,7 @@ pub fn thread_id() -> ThreadId {
 pub fn create_thread(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
     let thread = Thread {
         id: thread_id(),
+        project_id: None,
         cwd: "/".to_owned(),
         title: None,
         state: ThreadState::Idle,

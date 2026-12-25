@@ -2,7 +2,7 @@
 //! has been read. A row is committed before its holder is started, so Steady never has a
 //! holder it doesn't know of.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -103,6 +103,27 @@ pub fn open(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
     let mut open = in_state(connection, HolderState::Spawning)?;
     open.extend(in_state(connection, HolderState::Running)?);
     Ok(open)
+}
+
+/// The socket paths of any open (`spawning` or `running`) holders owned by `thread_id`.
+pub fn open_for_thread(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Vec<PathBuf>> {
+    connection
+        .prepare_cached(
+            "SELECT socket FROM holders
+             WHERE owner_kind = 'thread' AND owner_id = ?1 AND state IN (?2, ?3)",
+        )?
+        .query_map(
+            params![
+                thread_id.as_str(),
+                json::encode(&HolderState::Spawning)?,
+                json::encode(&HolderState::Running)?,
+            ],
+            |row| row.get::<_, String>(0).map(PathBuf::from),
+        )?
+        .collect()
 }
 
 fn in_state(connection: &Connection, state: HolderState) -> rusqlite::Result<Vec<Holder>> {

@@ -61,6 +61,11 @@ enum Event {
     CommandAccepted(ThreadId),
     /// The settings changed.
     SettingsChanged,
+    /// A Thread was permanently deleted; stop its runner and any open holders.
+    ThreadDeleted {
+        thread_id: ThreadId,
+        holder_sockets: Vec<PathBuf>,
+    },
     /// A Thread's runner is done.
     RunnerEnded(ThreadId),
     /// Steady is stopping.
@@ -81,6 +86,15 @@ impl Notifier {
     /// Says that the settings changed, and any Harness profile with them. It never blocks.
     pub fn settings_changed(&self) {
         let _ = self.0.send(Event::SettingsChanged);
+    }
+
+    /// Says that a Thread was permanently deleted, so its runner and any open holders should
+    /// stop. It never blocks.
+    pub fn thread_deleted(&self, thread_id: &ThreadId, holder_sockets: Vec<PathBuf>) {
+        let _ = self.0.send(Event::ThreadDeleted {
+            thread_id: thread_id.clone(),
+            holder_sockets,
+        });
     }
 }
 
@@ -116,6 +130,7 @@ impl Harnesses {
             context: Arc::new(context),
             events: notifier.0.clone(),
             runners: BTreeMap::new(),
+            cleanups: Vec::new(),
         };
         let open = supervisor
             .context
@@ -164,6 +179,8 @@ struct Supervisor {
     context: Arc<Context>,
     events: Sender<Event>,
     runners: BTreeMap<ThreadId, RunnerHandle>,
+    /// Background cleanup threads stopping runners/holders of deleted Threads.
+    cleanups: Vec<JoinHandle<()>>,
 }
 
 struct RunnerHandle {
@@ -188,6 +205,10 @@ impl Supervisor {
                         runner.control.nudge();
                     }
                 }
+                Event::ThreadDeleted {
+                    thread_id,
+                    holder_sockets,
+                } => self.thread_deleted(&thread_id, &holder_sockets),
                 Event::RunnerEnded(thread_id) => self.runner_ended(thread_id),
                 Event::Stop => break,
             }
@@ -197,6 +218,9 @@ impl Supervisor {
         }
         for runner in std::mem::take(&mut self.runners).into_values() {
             let _ = runner.thread.join();
+        }
+        for cleanup in std::mem::take(&mut self.cleanups) {
+            let _ = cleanup.join();
         }
     }
 
@@ -231,6 +255,41 @@ impl Supervisor {
                     .insert(thread_id, RunnerHandle { control, thread });
             }
             Err(error) => tracing::error!(%thread_id, %error, "cannot start a Harness's runner"),
+        }
+    }
+
+    /// Stops a deleted Thread's runner and any holders that were still open for it without
+    /// blocking the supervisor loop.
+    fn thread_deleted(&mut self, thread_id: &ThreadId, holder_sockets: &[PathBuf]) {
+        self.cleanups.retain(|cleanup| !cleanup.is_finished());
+        let runner = self.runners.remove(thread_id);
+        if let Some(runner) = &runner {
+            runner.control.stop();
+        }
+        if runner.is_none() && holder_sockets.is_empty() {
+            return;
+        }
+        let cleanup_thread_id = thread_id.clone();
+        let holder_sockets = holder_sockets.to_vec();
+        let cleanup = thread::Builder::new()
+            .name("steady-cleanup".to_owned())
+            .spawn(move || {
+                if let Some(runner) = runner {
+                    let _ = runner.thread.join();
+                }
+                for socket in &holder_sockets {
+                    if socket.exists()
+                        && let Err(error) = runner::stop_holder(socket)
+                    {
+                        tracing::warn!(thread_id = %cleanup_thread_id, socket = %socket.display(), %error, "cannot stop a deleted Thread's holder");
+                    }
+                }
+            });
+        match cleanup {
+            Ok(handle) => self.cleanups.push(handle),
+            Err(error) => {
+                tracing::error!(%thread_id, %error, "cannot spawn cleanup for deleted Thread");
+            }
         }
     }
 

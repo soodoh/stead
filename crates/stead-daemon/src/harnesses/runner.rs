@@ -46,7 +46,7 @@ use super::replacement::{self, Agenda, Replacement};
 use super::{Context, launch};
 use crate::database::holders::HolderState;
 use crate::database::outbox::Input;
-use crate::database::{harness_sessions, holders, outbox};
+use crate::database::{harness_sessions, holders, outbox, threads};
 use crate::random;
 
 /// How long a batch waits for more records after its first, so that streamed text doesn't
@@ -187,6 +187,9 @@ impl Runner {
     fn attempt(&self, progress: &mut Progress) -> Result<Attempt, Error> {
         let database = &self.context.database;
         let (running, waiting) = database.read(|connection| {
+            if threads::get(connection, &self.thread_id)?.is_none() {
+                return Ok((None, Vec::new()));
+            }
             let session = harness_sessions::current(connection, &self.thread_id)?;
             let running = match session.process {
                 Some(process) => {
@@ -505,7 +508,7 @@ pub fn acknowledge_exit(socket: &Path, exit: Seq) -> Result<(), ClientError> {
 }
 
 /// Kills a holder's process and acknowledges its exit, without looking at what it spooled.
-fn stop_holder(socket: &Path) -> Result<(), ClientError> {
+pub(super) fn stop_holder(socket: &Path) -> Result<(), ClientError> {
     let mut holder = HolderClient::connect(socket)?;
     holder.signal(Signal::Kill)?;
     holder.read_from(0)?;

@@ -859,7 +859,7 @@ impl App {
                 // The user may have gone to another Project since it was asked for.
                 let project_id = self.index.project_at(&cwd).map(|(id, _)| id);
                 let project = self.project_with(project_id);
-                self.index.created(thread, Some(&project));
+                self.index.created(*thread, Some(&project));
                 if self.awaited != Some(request_id) {
                     // The user has gone somewhere else meanwhile, and may be typing there.
                     if let Some(written) = self.new_composers.remove(&request_id) {

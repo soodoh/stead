@@ -15,7 +15,7 @@ use stead_protocol::{Timestamp, Ulid};
 
 use crate::database::harness_sessions::SessionStart;
 use crate::database::thread_log::{self, NewEntry};
-use crate::database::{WriteTx, harness_sessions, outbox, threads};
+use crate::database::{WriteTx, harness_sessions, outbox, projects as db_projects, threads};
 use crate::mapper::MappingState;
 use crate::profile::Profiles;
 use crate::{handoff, random};
@@ -25,8 +25,13 @@ mod options;
 pub use options::{rename_profile, set as set_options};
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
-/// so it runs outside the transaction.
-pub fn check(body: &RequestBody, profiles: &Profiles) -> Option<RequestError> {
+/// so it runs outside the transaction. `project_path` is the registered Project repository path
+/// resolved from a `thread_create`'s `cwd`, if any.
+pub fn check(
+    body: &RequestBody,
+    profiles: &Profiles,
+    project_path: Option<&str>,
+) -> Option<RequestError> {
     match body {
         RequestBody::ThreadCreate {
             cwd,
@@ -45,7 +50,7 @@ pub fn check(body: &RequestBody, profiles: &Profiles) -> Option<RequestError> {
                 .and_then(|it| check_text(it, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle))
                 .or_else(|| {
                     let options = options.clone().unwrap_or_default();
-                    options::check_for_new_thread(options, profiles).err()
+                    options::check_for_new_thread(options, project_path, profiles).err()
                 })
         }
         RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
@@ -63,21 +68,29 @@ fn check_text(text: &str, max_len: usize, what: &str, code: ErrorCode) -> Option
     })
 }
 
-/// Answers a `thread_create` that passed [`check`].
+/// Answers a `thread_create` that passed [`check`]. `resolved_repo` is the canonical repository
+/// path resolved from `cwd` outside the transaction, if `cwd` lies inside a git repository.
 pub fn create(
     tx: &mut WriteTx<'_>,
     cwd: String,
     title: Option<String>,
     options: ThreadOptions,
+    resolved_repo: Option<&str>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let options = match options::for_new_thread(options, profiles) {
+    let project = match resolved_repo {
+        Some(repo_path) => db_projects::by_path(tx, repo_path)?,
+        None => None,
+    };
+    let project_path = project.as_ref().map(|project| project.path.as_str());
+    let options = match options::for_new_thread(options, project_path, profiles) {
         Ok(options) => options,
         Err(refusal) => return Ok(Outcome::Error(refusal)),
     };
     let thread = Thread {
         id: ThreadId::new(fresh_id(now)?.to_string()),
+        project_id: project.map(|project| project.id),
         cwd,
         title,
         state: ThreadState::Idle,
@@ -90,7 +103,9 @@ pub fn create(
     };
     threads::create(tx, &thread)?;
     harness_sessions::create_first(tx, &thread.id)?;
-    Ok(Outcome::Result(ResponseBody::ThreadCreated { thread }))
+    Ok(Outcome::Result(ResponseBody::ThreadCreated {
+        thread: Box::new(thread),
+    }))
 }
 
 /// Answers a `thread_send` that passed [`check`]: it writes the message to the Thread log, for

@@ -3,9 +3,9 @@
 
 use std::cell::Cell;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use stead_protocol::Timestamp;
@@ -24,7 +24,9 @@ use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
 use crate::profile::{ProfileSource, Profiles};
+use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
+use crate::settings::watch::SettingsReloader;
 use crate::settings::{self, requests as settings_requests};
 use crate::threads;
 use crate::upgrade::{self, Upgrader};
@@ -37,6 +39,18 @@ pub trait Requests: Send + Sync {
     /// dedupe like any other outcome. `profiles` are the Harness profiles as of this request.
     fn check(&self, _: &RequestBody, _: &Profiles) -> Option<RequestError> {
         None
+    }
+
+    /// Like [`check`](Self::check), also receiving the registered Project repository path resolved
+    /// from a `thread_create`'s `cwd` outside the transaction.
+    fn check_with_project(
+        &self,
+        body: &RequestBody,
+        profiles: &Profiles,
+        project_path: Option<&str>,
+    ) -> Option<RequestError> {
+        let _ = project_path;
+        self.check(body, profiles)
     }
 
     /// Applies `body`, which passed [`check`](Self::check), for `principal` at `now` inside
@@ -55,6 +69,21 @@ pub trait Requests: Send + Sync {
         now: Timestamp,
     ) -> rusqlite::Result<Outcome>;
 
+    /// Like [`apply`](Self::apply), also receiving the canonical repository path resolved from a
+    /// `thread_create`'s `cwd` outside the transaction.
+    fn apply_with_repo(
+        &self,
+        tx: &mut WriteTx<'_>,
+        principal: Principal,
+        body: RequestBody,
+        profiles: &Profiles,
+        resolved_repo: Option<&str>,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        let _ = resolved_repo;
+        self.apply(tx, principal, body, profiles, now)
+    }
+
     /// Answers `body`, which changes nothing, from one state of the database. An `Err` means
     /// the database failed, as in [`apply`](Self::apply).
     fn answer(&self, _: &Connection, _: Principal, _: RequestBody) -> rusqlite::Result<Outcome> {
@@ -67,15 +96,36 @@ pub struct SteadyRequests;
 
 impl Requests for SteadyRequests {
     fn check(&self, body: &RequestBody, profiles: &Profiles) -> Option<RequestError> {
-        threads::check(body, profiles).or_else(|| upgrade::check(body))
+        self.check_with_project(body, profiles, None)
+    }
+
+    fn check_with_project(
+        &self,
+        body: &RequestBody,
+        profiles: &Profiles,
+        project_path: Option<&str>,
+    ) -> Option<RequestError> {
+        threads::check(body, profiles, project_path).or_else(|| upgrade::check(body))
     }
 
     fn apply(
         &self,
         tx: &mut WriteTx<'_>,
+        principal: Principal,
+        body: RequestBody,
+        profiles: &Profiles,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        self.apply_with_repo(tx, principal, body, profiles, None, now)
+    }
+
+    fn apply_with_repo(
+        &self,
+        tx: &mut WriteTx<'_>,
         _: Principal,
         body: RequestBody,
         profiles: &Profiles,
+        resolved_repo: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         match body {
@@ -83,7 +133,15 @@ impl Requests for SteadyRequests {
                 cwd,
                 title,
                 options,
-            } => threads::create(tx, cwd, title, options.unwrap_or_default(), profiles, now),
+            } => threads::create(
+                tx,
+                cwd,
+                title,
+                options.unwrap_or_default(),
+                resolved_repo,
+                profiles,
+                now,
+            ),
             RequestBody::ThreadSetOptions { thread_id, options } => {
                 threads::set_options(tx, &thread_id, options, profiles, now)
             }
@@ -164,6 +222,10 @@ pub struct SteadyCore {
     pub requests: Arc<dyn Requests>,
     /// `steady.toml` and the secret store.
     pub settings: Arc<SettingsFiles>,
+    /// Wakes the settings watcher when Steady's Projects change.
+    pub settings_reloader: SettingsReloader,
+    /// Serialises `project_clone` across concurrent connections.
+    pub clone_lock: Arc<Mutex<()>>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// Set once the database has failed.
@@ -204,6 +266,10 @@ impl RequestHandler for SteadyCore {
             if let Some(outcome) = settings_requests::answer(&self.settings, &body) {
                 return outcome;
             }
+            if projects::answers(&body) {
+                let outcome = projects::answer(&self.database, body, now);
+                return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+            }
             let outcome = self
                 .database
                 .read(|connection| self.requests.answer(connection, principal, body));
@@ -217,9 +283,35 @@ impl RequestHandler for SteadyCore {
             let outcome = self.change_settings(key, body, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
+        if projects::handles(&body) {
+            let ctx = ProjectContext {
+                database: &self.database,
+                settings: &self.settings,
+                profiles: &self.profiles,
+                settings_reloader: &self.settings_reloader,
+                clone_lock: &self.clone_lock,
+                upgrader: &self.upgrader,
+            };
+            let outcome = projects::handle(&ctx, key, body, now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
         let requests = Arc::clone(&self.requests);
         let profiles = self.profiles.current();
-        let refusal = requests.check(&body, &profiles);
+        // Resolve a `thread_create`'s cwd outside the write transaction so git never runs on the
+        // SQLite writer thread.
+        let resolved_repo = match &body {
+            RequestBody::ThreadCreate { cwd, .. } if self.settings.has_projects() => {
+                let path = Path::new(cwd);
+                (path.is_absolute() && path.is_dir())
+                    .then(|| projects::git::resolve_repo(path).ok())
+                    .flatten()
+            }
+            _ => None,
+        };
+        let project_path = resolved_repo
+            .as_deref()
+            .filter(|repo| self.settings.has_project(repo));
+        let refusal = requests.check_with_project(&body, &profiles, project_path);
         // It needs the process rather than a transaction, so it isn't among the `requests`.
         if let (None, RequestBody::SteadyRestart { path }) = (&refusal, &body) {
             let target = PathBuf::from(path);
@@ -229,7 +321,14 @@ impl RequestHandler for SteadyCore {
         let outcome = self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| match refusal {
                 Some(error) => Ok(Outcome::Error(error)),
-                None => requests.apply(tx, principal, body, &profiles, now),
+                None => requests.apply_with_repo(
+                    tx,
+                    principal,
+                    body,
+                    &profiles,
+                    resolved_repo.as_deref(),
+                    now,
+                ),
             })
         });
         self.failure.check(outcome).unwrap_or_else(unsent_outcome)

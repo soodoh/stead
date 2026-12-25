@@ -29,6 +29,7 @@ use crate::profile::ProfileSource;
 use crate::random;
 use crate::session::{Requests, SteadyCore, StorageFailure};
 use crate::settings::files::SettingsFiles;
+use crate::settings::watch::SettingsReloader;
 use crate::upgrade::Upgrader;
 
 /// About how many bytes the session hands the writer at a time.
@@ -134,6 +135,10 @@ pub struct Context {
     pub database: Arc<Database>,
     /// `steady.toml` and the secret store.
     pub settings: Arc<SettingsFiles>,
+    /// Wakes the settings watcher when Steady's Projects change.
+    pub settings_reloader: SettingsReloader,
+    /// Serialises `project_clone` across concurrent connections.
+    pub clone_lock: Arc<Mutex<()>>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// The open connections, which hear of the database's commits.
@@ -176,6 +181,8 @@ impl Sessions {
         let database = Arc::clone(&context.database);
         let requests = Arc::clone(&context.requests);
         let settings = Arc::clone(&context.settings);
+        let settings_reloader = context.settings_reloader.clone();
+        let clone_lock = Arc::clone(&context.clone_lock);
         let profiles = context.profiles.clone();
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
@@ -216,6 +223,8 @@ impl Sessions {
                     database,
                     requests,
                     settings,
+                    settings_reloader,
+                    clone_lock,
                     profiles,
                     failure: failure.clone(),
                     build,

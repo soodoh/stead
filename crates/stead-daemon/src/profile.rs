@@ -99,6 +99,14 @@ impl Profiles {
         self.settings.get()
     }
 
+    /// What the settings say about Threads, with any overrides for the Project at `project_path`.
+    pub fn threads_for(&self, project_path: Option<&str>) -> &Threads {
+        match project_path {
+            Some(path) => self.settings.for_project(path),
+            None => self.settings.get(),
+        }
+    }
+
     /// The profile with this slug, whether or not it can run a Thread.
     pub fn find(&self, slug: &str) -> Result<HarnessProfile, ProfileError> {
         let settings = self.settings.profiles().get(slug).cloned();

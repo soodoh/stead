@@ -35,10 +35,12 @@ pub struct Chosen {
 /// binary, which can be slow, so it runs outside the transaction.
 pub fn check_for_new_thread(
     options: ThreadOptions,
+    project_path: Option<&str>,
     profiles: &Profiles,
 ) -> Result<(), RequestError> {
-    let is_named = options.profile.is_some() || profiles.threads().default_model.is_some();
-    let chosen = for_new_thread(options, profiles)?;
+    let is_named =
+        options.profile.is_some() || profiles.threads_for(project_path).default_model.is_some();
+    let chosen = for_new_thread(options, project_path, profiles)?;
     if is_named {
         profiles.offered(&chosen.profile)?;
     }
@@ -47,9 +49,13 @@ pub fn check_for_new_thread(
 }
 
 /// What a new Thread runs on: the `options`, and the settings where those say nothing.
-pub fn for_new_thread(options: ThreadOptions, profiles: &Profiles) -> Result<Chosen, RequestError> {
+pub fn for_new_thread(
+    options: ThreadOptions,
+    project_path: Option<&str>,
+    profiles: &Profiles,
+) -> Result<Chosen, RequestError> {
     check_names(&options)?;
-    let defaults = profiles.threads();
+    let defaults = profiles.threads_for(project_path);
     let default_model = defaults.default_model.as_ref();
     let slug = options
         .profile
@@ -143,7 +149,7 @@ pub fn set(
     }
     tell_process(tx, &after, &profile, &session, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadOptionsSet {
-        thread: after,
+        thread: Box::new(after),
     }))
 }
 

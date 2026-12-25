@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fmt::Debug;
+use stead_protocol::project::ProjectId;
 use stead_protocol::request::{ErrorCode, RequestBody, ResponseBody};
 use stead_protocol::thread::{
     AccessLevel, RunId, Thread, ThreadOptions, ThreadParent, ThreadState,
@@ -13,6 +14,7 @@ use stead_protocol::thread::{
 use stead_protocol::thread_log::{ItemId, SubagentId, ThreadId};
 
 const THREAD_ID: &str = "01KCRT0000THREAD0000000001";
+const PROJECT_ID: &str = "01KCRT0000PROJECT000000001";
 const ITEM_ID: &str = "01KCRT00000000TEM000000001";
 const SUBAGENT_ID: &str = "01KCRT0000SVBAGENT00000001";
 
@@ -247,6 +249,7 @@ fn only_thread_list_is_a_plain_request() {
 fn the_responses_carry_threads_and_the_message_that_was_accepted() {
     let titled = Thread {
         id: ThreadId::new(THREAD_ID),
+        project_id: Some(ProjectId::new(PROJECT_ID)),
         cwd: "/home/dev/stead".to_owned(),
         title: Some("Fix the build".to_owned()),
         state: ThreadState::Working,
@@ -261,6 +264,7 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
     };
     let titled_golden = json!({
         "id": THREAD_ID,
+        "project_id": PROJECT_ID,
         "cwd": "/home/dev/stead",
         "title": "Fix the build",
         "state": "working",
@@ -272,6 +276,7 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
         "parent": { "type": "delegated", "thread_id": "parent" },
     });
     let untitled = Thread {
+        project_id: None,
         title: None,
         state: ThreadState::Idle,
         model: None,
@@ -291,13 +296,13 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
     });
     assert_golden(
         ResponseBody::ThreadCreated {
-            thread: untitled.clone(),
+            thread: Box::new(untitled.clone()),
         },
         json!({ "type": "thread_created", "thread": untitled_golden }),
     );
     assert_golden(
         ResponseBody::ThreadOptionsSet {
-            thread: titled.clone(),
+            thread: Box::new(titled.clone()),
         },
         json!({ "type": "thread_options_set", "thread": titled_golden }),
     );

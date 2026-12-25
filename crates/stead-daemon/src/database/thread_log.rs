@@ -250,6 +250,7 @@ mod tests {
                 tx,
                 &Thread {
                     id: thread_id.clone(),
+                    project_id: None,
                     cwd: "/".to_owned(),
                     title: None,
                     state: ThreadState::Idle,

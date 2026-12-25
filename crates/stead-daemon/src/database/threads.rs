@@ -2,18 +2,21 @@
 //! [`thread_log`](super::thread_log).
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use stead_protocol::Timestamp;
+use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, json};
+use super::{WriteTx, environment_index, holders, json};
 
 /// Selects the columns that [`decode`] reads.
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "SELECT id, cwd, title, state, profile, model, effort, access_level, plan_mode, parent
+            "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
+                 plan_mode, parent
              FROM threads ",
             $rest
         )
@@ -24,11 +27,12 @@ macro_rules! select {
 pub fn create(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO threads
-         (id, cwd, title, state, profile, model, effort, access_level, plan_mode, parent)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         (id, project_id, cwd, title, state, profile, model, effort, access_level, plan_mode, parent)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?
     .execute(params![
         thread.id.as_str(),
+        thread.project_id.as_ref().map(ProjectId::as_str),
         thread.cwd,
         thread.title,
         json::encode(&thread.state)?,
@@ -149,17 +153,97 @@ pub fn read_watermark(
         .optional()
 }
 
+/// How many Threads currently belong to `project_id`.
+pub fn count_by_project(connection: &Connection, project_id: &ProjectId) -> rusqlite::Result<u64> {
+    connection
+        .prepare_cached("SELECT count(*) FROM threads WHERE project_id = ?1")?
+        .query_row([project_id.as_str()], |row| row.get(0).map(from_sql))
+}
+
+/// The ids of every Thread belonging to `project_id`.
+pub fn ids_by_project(
+    connection: &Connection,
+    project_id: &ProjectId,
+) -> rusqlite::Result<Vec<ThreadId>> {
+    connection
+        .prepare_cached("SELECT id FROM threads WHERE project_id = ?1 ORDER BY position")?
+        .query_map([project_id.as_str()], |row| {
+            Ok(ThreadId::new(row.get::<_, String>(0)?))
+        })?
+        .collect()
+}
+
+/// The ids and working directories of every Thread not yet linked to a Project.
+pub fn unlinked(connection: &Connection) -> rusqlite::Result<Vec<(ThreadId, String)>> {
+    connection
+        .prepare_cached("SELECT id, cwd FROM threads WHERE project_id IS NULL ORDER BY position")?
+        .query_map([], |row| {
+            Ok((ThreadId::new(row.get::<_, String>(0)?), row.get(1)?))
+        })?
+        .collect()
+}
+
+/// Links each unlinked Thread in `thread_ids` to `project_id`.
+pub fn link_to_project(
+    tx: &mut WriteTx<'_>,
+    thread_ids: &[ThreadId],
+    project_id: &ProjectId,
+) -> rusqlite::Result<()> {
+    let mut statement = tx.prepare_cached(
+        "UPDATE threads SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL",
+    )?;
+    for thread_id in thread_ids {
+        statement.execute(params![thread_id.as_str(), project_id.as_str()])?;
+    }
+    Ok(())
+}
+
+/// Unlinks every Thread from `project_id` while keeping the Threads themselves intact.
+pub fn unlink_project(tx: &mut WriteTx<'_>, project_id: &ProjectId) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET project_id = NULL WHERE project_id = ?1")?
+        .execute([project_id.as_str()])?;
+    Ok(())
+}
+
+/// Permanently deletes a Thread together with its log, outbox, Harness sessions, holder rows, and
+/// any `thread` record in the Environment index. Tells the Harness supervisor to stop any holder
+/// that was still open for it. Returns whether a Thread was deleted.
+pub fn delete(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let holder_sockets = holders::open_for_thread(tx, thread_id)?;
+    tx.prepare_cached("DELETE FROM outbox WHERE thread_id = ?1")?
+        .execute([thread_id.as_str()])?;
+    tx.prepare_cached("DELETE FROM harness_sessions WHERE thread_id = ?1")?
+        .execute([thread_id.as_str()])?;
+    tx.prepare_cached("DELETE FROM thread_log WHERE thread_id = ?1")?
+        .execute([thread_id.as_str()])?;
+    tx.prepare_cached("DELETE FROM holders WHERE owner_kind = 'thread' AND owner_id = ?1")?
+        .execute([thread_id.as_str()])?;
+    let deleted = tx
+        .prepare_cached("DELETE FROM threads WHERE id = ?1")?
+        .execute([thread_id.as_str()])?;
+    if deleted > 0 {
+        environment_index::delete(tx, "thread", thread_id.as_str(), now)?;
+        tx.thread_deleted(thread_id.clone(), holder_sockets);
+    }
+    Ok(deleted > 0)
+}
+
 fn decode(row: &Row<'_>) -> rusqlite::Result<Thread> {
     Ok(Thread {
         id: ThreadId::new(row.get::<_, String>(0)?),
-        cwd: row.get(1)?,
-        title: row.get(2)?,
-        state: json::get(row, 3)?,
-        profile: row.get(4)?,
-        model: row.get(5)?,
-        effort: row.get(6)?,
-        access_level: json::get(row, 7)?,
-        plan_mode: row.get(8)?,
-        parent: json::get_optional(row, 9)?,
+        project_id: row.get::<_, Option<String>>(1)?.map(ProjectId::new),
+        cwd: row.get(2)?,
+        title: row.get(3)?,
+        state: json::get(row, 4)?,
+        profile: row.get(5)?,
+        model: row.get(6)?,
+        effort: row.get(7)?,
+        access_level: json::get(row, 8)?,
+        plan_mode: row.get(9)?,
+        parent: json::get_optional(row, 10)?,
     })
 }

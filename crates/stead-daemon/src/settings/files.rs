@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 
 use sha2::{Digest, Sha256};
 use stead_protocol::request::{ErrorCode, RequestError};
@@ -19,6 +19,8 @@ pub struct SettingsFiles {
     path: PathBuf,
     secrets: SecretStore,
     registry: &'static Registry,
+    /// The repository paths of Steady's known Projects, compared against `[projects."<path>"]`.
+    projects: RwLock<BTreeSet<String>>,
     changing: Mutex<()>,
 }
 
@@ -30,8 +32,43 @@ impl SettingsFiles {
             path,
             secrets: SecretStore::new(secrets),
             registry,
+            projects: RwLock::default(),
             changing: Mutex::new(()),
         }
+    }
+
+    /// Replaces the set of known Project repository paths used when loading `steady.toml`.
+    pub fn set_projects(&self, projects: BTreeSet<String>) {
+        let mut current = self
+            .projects
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *current = projects;
+    }
+
+    /// The repository paths of Steady's known Projects.
+    pub fn projects(&self) -> BTreeSet<String> {
+        self.projects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether a Project with its repository at `repo_path` is known.
+    pub fn has_project(&self, repo_path: &str) -> bool {
+        self.projects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(repo_path)
+    }
+
+    /// Whether Steady has any known Projects.
+    pub fn has_projects(&self) -> bool {
+        !self
+            .projects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     /// Where `steady.toml` is.
@@ -66,10 +103,20 @@ impl SettingsFiles {
         }
     }
 
-    /// Loads `text` as this Steady's `steady.toml`.
+    /// Loads `text` as this Steady's `steady.toml`, matching overrides against Steady's known
+    /// Projects.
     pub(super) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
-        // Steady has no Projects yet (#191), so overrides are always for none.
-        self.registry.load(text, &BTreeSet::new())
+        let projects = self.projects();
+        self.registry.load(text, &projects)
+    }
+
+    /// Loads `text` as `steady.toml`, matching overrides against `projects`.
+    pub(super) fn load_with_projects(
+        &self,
+        text: &str,
+        projects: &BTreeSet<String>,
+    ) -> Result<Settings, SettingsError> {
+        self.registry.load(text, projects)
     }
 
     fn read(&self) -> Result<Vec<u8>, RequestError> {
@@ -113,6 +160,27 @@ impl Changing<'_> {
         self.write(&old, text)
     }
 
+    /// Rewrites `[projects."<from>"]` overrides in `steady.toml` to `[projects."<to>"]` via
+    /// compare-and-swap, validating against `projects`. Returns `Ok(None)` without touching the
+    /// file when `steady.toml` has no overrides for `from`.
+    pub fn rename_project(
+        &self,
+        base: &SettingsRevision,
+        from: &str,
+        to: &str,
+        projects: &BTreeSet<String>,
+    ) -> Result<Option<SettingsRevision>, RequestError> {
+        let old = self.read_at(base)?;
+        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
+            code: ErrorCode::InvalidSettings,
+            message: error.to_string(),
+        })?;
+        let Some(new) = self.files.registry.rename_project(text, from, to)? else {
+            return Ok(None);
+        };
+        self.write_with_projects(&old, new, projects).map(Some)
+    }
+
     /// The secret store.
     pub fn secrets(&self) -> &SecretStore {
         &self.files.secrets
@@ -145,11 +213,22 @@ impl Changing<'_> {
 
     /// Makes `new` the file in place of `old`, if it is good.
     fn write(&self, old: &[u8], new: String) -> Result<SettingsRevision, RequestError> {
+        let projects = self.files.projects();
+        self.write_with_projects(old, new, &projects)
+    }
+
+    /// Makes `new` the file in place of `old`, validating against `projects`.
+    fn write_with_projects(
+        &self,
+        old: &[u8],
+        new: String,
+        projects: &BTreeSet<String>,
+    ) -> Result<SettingsRevision, RequestError> {
         if new.len() > MAX_SETTINGS_LEN {
             let message = format!("steady.toml can't be longer than {MAX_SETTINGS_LEN} bytes");
             return Err(SettingsError::new(None, &message).into());
         }
-        self.files.load(&new)?;
+        self.files.load_with_projects(&new, projects)?;
         let extracted = self.store_secrets_of(&new).map_err(|error| RequestError {
             code: ErrorCode::SecretStoreFailed,
             message: format!("a credential can't go into the secret store: {error}"),

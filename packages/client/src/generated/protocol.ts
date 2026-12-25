@@ -216,7 +216,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed";
 
 /**
  * Why a Handoff was needed.
@@ -683,6 +683,41 @@ export type ProfileSlug = string;
 export type ProfileSwitch = "native" | "handoff";
 
 /**
+ * A Project's metadata: one git repository on an Environment.
+ */
+export type Project = { 
+/**
+ * The Project's id.
+ */
+id: ProjectId, 
+/**
+ * The absolute path of the repository's main working tree on the Environment.
+ */
+path: string, 
+/**
+ * Its title, if one was set. Without one, clients show the directory's name.
+ */
+title?: string | null, 
+/**
+ * Whether Steady found this repository under a Project root.
+ */
+found_by_root: boolean, 
+/**
+ * Whether the repository's directory is currently missing from disk.
+ */
+missing: boolean, 
+/**
+ * Its normalised remote URL (preferring `upstream`, then `origin`), for grouping Projects
+ * across Environments.
+ */
+remote_url?: string | null, };
+
+/**
+ * The id of a Project.
+ */
+export type ProjectId = string;
+
+/**
  * The answer to one [`QuestionPrompt`]. One with no choices and no text skips the prompt.
  */
 export type PromptAnswer = { 
@@ -973,7 +1008,67 @@ value: SecretText, } | { "type": "secret_list" } | { "type": "secret_remove",
 /**
  * Its name.
  */
-name: string, } | { "type": "view_activity", 
+name: string, } | { "type": "project_list" } | { "type": "project_resolve", 
+/**
+ * An absolute path to a directory on the Environment.
+ */
+cwd: string, } | { "type": "project_add", 
+/**
+ * An absolute path to a directory inside the git repository. Steady stores the
+ * repository's main working tree path.
+ */
+path: string, 
+/**
+ * The Project's title, if it gets one now: not blank, and at most [`MAX_TITLE_LEN`]
+ * long.
+ */
+title?: string | null, } | { "type": "project_clone", 
+/**
+ * A git remote URL or GitHub `owner/repo` shorthand.
+ */
+source: string, 
+/**
+ * The absolute path to clone into. Without this, Steady clones into
+ * `<project.clone_dir>/<repo>`.
+ */
+destination?: string | null, 
+/**
+ * The Project's title, if it gets one now: not blank, and at most [`MAX_TITLE_LEN`]
+ * long.
+ */
+title?: string | null, } | { "type": "project_rename", 
+/**
+ * The Project.
+ */
+project_id: ProjectId, 
+/**
+ * Its new title: not blank and at most [`MAX_TITLE_LEN`] long, or `None` to clear it.
+ */
+title?: string | null, } | { "type": "project_move", 
+/**
+ * The Project.
+ */
+project_id: ProjectId, 
+/**
+ * The repository's new absolute path on the Environment.
+ */
+path: string, } | { "type": "project_remove", 
+/**
+ * The Project.
+ */
+project_id: ProjectId, 
+/**
+ * Remove even while Threads belong to the Project, leaving those Threads unlinked.
+ */
+force: boolean, } | { "type": "project_delete", 
+/**
+ * The Project.
+ */
+project_id: ProjectId, 
+/**
+ * Explicit confirmation that the Project's Threads should be permanently deleted.
+ */
+confirm: boolean, } | { "type": "view_activity", 
 /**
  * What the View shows.
  */
@@ -1061,7 +1156,7 @@ items: Array<Item>,
  */
 has_older: boolean, } | { "type": "terminal_resized" } | { "type": "thread_created", 
 /**
- * The new Thread.
+ * The new Thread. Boxed so every response isn't sized for a `Thread`.
  */
 thread: Thread, } | { "type": "thread_list", 
 /**
@@ -1073,7 +1168,7 @@ threads: Array<Thread>, } | { "type": "thread_sent",
  */
 item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "thread_options_set", 
 /**
- * The Thread as it is now.
+ * The Thread as it is now. Boxed so every response isn't sized for a `Thread`.
  */
 thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_marked_read" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "settings_schema", 
 /**
@@ -1102,7 +1197,35 @@ revision: SettingsRevision, } | { "type": "secret_set" } | { "type": "secret_lis
 /**
  * The secrets' names, in order.
  */
-names: Array<string>, } | { "type": "secret_removed" } | { "type": "view_activity_noted" } | { "type": "steady_restarted" };
+names: Array<string>, } | { "type": "secret_removed" } | { "type": "project_list", 
+/**
+ * Every Project, in the order they were added in.
+ */
+projects: Array<Project>, } | { "type": "project_resolved", 
+/**
+ * The Project whose repository owns the directory, if any.
+ */
+project?: Project | null, } | { "type": "project_added", 
+/**
+ * The new Project.
+ */
+project: Project, } | { "type": "project_cloned", 
+/**
+ * The cloned Project.
+ */
+project: Project, } | { "type": "project_renamed", 
+/**
+ * The Project with its new title.
+ */
+project: Project, } | { "type": "project_moved", 
+/**
+ * The Project at its new repository path.
+ */
+project: Project, } | { "type": "project_removed" } | { "type": "project_deleted", 
+/**
+ * How many Threads were permanently deleted along with the Project.
+ */
+deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "steady_restarted" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
@@ -1362,6 +1485,10 @@ export type Thread = {
  * The Thread's id.
  */
 id: ThreadId, 
+/**
+ * The Project this Thread belongs to, if its directory is in one.
+ */
+project_id?: ProjectId | null, 
 /**
  * The directory its Harness runs in, an absolute path on the Environment.
  */

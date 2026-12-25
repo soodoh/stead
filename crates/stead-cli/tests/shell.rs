@@ -304,7 +304,9 @@ fn answer_create(steady: &FakeSteady) {
             return None;
         };
         let thread = fake_steady::a_thread("created", cwd, None, ThreadState::Idle);
-        Some(Outcome::Result(ResponseBody::ThreadCreated { thread }))
+        Some(Outcome::Result(ResponseBody::ThreadCreated {
+            thread: Box::new(thread),
+        }))
     });
 }
 
