@@ -219,8 +219,8 @@ struct AskedSummary {
     parts: Vec<Value>,
 }
 
-struct AskedRef {
-    /// Its index in `V1History::v1_messages`.
+struct AskedSummaryMeta {
+    /// Its index in `v1_messages`.
     v1_index: usize,
     /// The message its run took it on.
     parent: String,
@@ -235,7 +235,7 @@ struct AskedRef {
 fn read_asked_summary(
     before: &[Message],
     v1_messages: &[V1Message],
-    asked: &AskedRef,
+    asked: &AskedSummaryMeta,
     ended_at: Option<i64>,
     unwritten: impl FnOnce() -> Body,
 ) -> Body {
@@ -266,7 +266,7 @@ impl AskedSummary {
     /// Its body, going by the messages `before` it, already read, and by all that 1.x goes by.
     fn read(self, before: &[Message], v1_messages: &[V1Message]) -> Body {
         let ended_at = completed_at(&self.data);
-        let asked = AskedRef {
+        let asked = AskedSummaryMeta {
             v1_index: self.index,
             parent: self.parent,
             asked_at: self.asked_at,
@@ -447,7 +447,7 @@ struct V1Summary {
     finish: Option<String>,
     error: Option<Failure>,
     /// Present when `parentID` belongs to an asked compaction (`auto: false`).
-    asked: Option<AskedRef>,
+    asked: Option<AskedSummaryMeta>,
 }
 
 /// How a `summary: true` step reads when 1.x ran its asked compaction during a `tool-calls` step
@@ -1042,6 +1042,8 @@ impl<'a> Database<'a> {
             id: &'a str,
             ended: Option<i64>,
             is_tool_calls: bool,
+            ended_without_a_reason: bool,
+            summarized_overflow: bool,
         }
         struct V1RunTracker<'a> {
             last_step: Option<LastStep<'a>>,
@@ -1062,16 +1064,31 @@ impl<'a> Database<'a> {
                     ended_by_dropped_request: None,
                 }
             }
-            fn record_step(&mut self, id: &'a str, ended: Option<i64>, is_tool_calls: bool) {
+            fn record_step(
+                &mut self,
+                id: &'a str,
+                ended: Option<i64>,
+                is_tool_calls: bool,
+                ended_without_a_reason: bool,
+            ) {
                 self.last_step = Some(LastStep {
                     id,
                     ended,
                     is_tool_calls,
+                    ended_without_a_reason,
+                    summarized_overflow: false,
                 });
                 self.run_seen_at = ended;
                 self.last_waiting_at = None;
                 self.waiting_after_step_end = false;
                 self.ended_by_dropped_request = None;
+            }
+            fn mark_summarized_overflow(&mut self) {
+                if let Some(step) = &mut self.last_step
+                    && step.ended_without_a_reason
+                {
+                    step.summarized_overflow = true;
+                }
             }
             fn record_waiting(&mut self, created: i64) {
                 self.last_waiting_at = self.last_waiting_at.max(Some(created));
@@ -1247,7 +1264,14 @@ impl<'a> Database<'a> {
         for (index, message) in live.iter().enumerate() {
             if message.is_step {
                 if !message.is_summary {
-                    tracker.record_step(message.id.as_str(), message.ended, message.is_tool_calls);
+                    let ended_without_a_reason =
+                        message.ended.is_some() && message.finish.is_none() && !message.has_error;
+                    tracker.record_step(
+                        message.id.as_str(),
+                        message.ended,
+                        message.is_tool_calls,
+                        ended_without_a_reason,
+                    );
                     continue;
                 }
                 let wrote_summary = message.finish.is_some() && !message.has_error;
@@ -1255,7 +1279,7 @@ impl<'a> Database<'a> {
                     summary_end(message.finish.as_deref(), message.has_error, message.ended);
                 let asked_ref = message.summary_parent.as_deref().and_then(|parent| {
                     let asked_at = asked_at(&v1_messages[..index], parent)?;
-                    Some(AskedRef {
+                    Some(AskedSummaryMeta {
                         v1_index: index,
                         parent: parent.to_owned(),
                         asked_at,
@@ -1284,7 +1308,7 @@ impl<'a> Database<'a> {
                         }
                         continue;
                     };
-                    if !last.is_tool_calls {
+                    if !(last.is_tool_calls || last.summarized_overflow && is_kept) {
                         continue;
                     }
                     let Some(seen) = tracker.run_seen_at else {
@@ -1358,6 +1382,7 @@ impl<'a> Database<'a> {
                             after_step
                                 .entry(last.id.to_owned())
                                 .or_insert(Compaction::SummarizedOverflow);
+                            tracker.mark_summarized_overflow();
                         }
                         tracker.advance_seen(message.ended);
                     } else {
@@ -1622,13 +1647,18 @@ fn is_dropped(id: &str, data: &Value, parts: &[String], commands: &BTreeSet<Stri
 }
 
 /// Whether the messages before a 1.x summary step end in a step whose run goes on after its tool
-/// calls.
+/// calls, or after a context overflow whose compaction wrote its summary.
 fn step_goes_on(before: &[Message]) -> bool {
     before
         .iter()
         .rev()
         .find_map(|message| match &message.body {
-            Body::Assistant(step) => Some(step.goes_on_after_its_calls()),
+            Body::Assistant(step) => Some(
+                step.goes_on_after_its_calls()
+                    || matches!(step.v1_end, Some(V1End::Recorded))
+                        && !step.cut_off
+                        && step.ended_without_a_reason(),
+            ),
             Body::Idle(_) | Body::CompactionEnd { .. } => Some(false),
             _ => None,
         })
