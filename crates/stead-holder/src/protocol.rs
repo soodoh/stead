@@ -37,6 +37,9 @@
 //! | 4 | `Signal` | signal (u8: `1` interrupt, `2` terminate, `3` kill, `4` hangup) |
 //! | 5 | `LinkFrame` | the frame (the rest) |
 //! | 6 | `LinkReply` | link id (u64), the frame (the rest) |
+//! | 7 | `Attach` | empty |
+//! | 8 | `Resize` | columns (u16), rows (u16), neither of them 0 |
+//! | 9 | `SetPalette` | scheme (u8: `0` dark, `1` light), foreground, background, whether the cursor has a colour of its own (u8: `0` or `1`), that colour, then the 256 colours of the table, each colour as red, green and blue (u8 each) |
 //!
 //! From the holder ([`HolderMessage`]):
 //!
@@ -48,14 +51,48 @@
 //! | 3 | `CursorOutOfRange` | cursor (u64), acknowledged seq (u64), last seq (u64) |
 //! | 4 | `LinkQueued` | empty |
 //! | 5 | `LinkReply` | the frame (the rest) |
+//! | 6 | `Snapshot` | columns (u16), rows (u16), resync (u8: `0` or `1`), whether another part follows (u8: `0` or `1`), the bytes (the rest) |
+//! | 7 | `TerminalOutput` | the bytes (the rest) |
+//! | 8 | `TerminalReport` | kind (u8), then what that kind has: `1` the title (UTF-8, the rest), `2` the working directory (the rest), `3` the number of bells (u64), `4` whether it is the shell (u8: `0` or `1`) and the program's name (UTF-8, the rest) |
 //!
 //! A `Record` carries a spool record with the spool's own kinds and payloads.
 //!
 //! # Roles
 //!
-//! Steady sends `ReadFrom`, `Acknowledge`, `WriteInput`, `Signal` and `LinkReply`. A link
-//! shim sends only `LinkFrame`. The holder closes a connection that sends anything else.
-//! Any number of link shims may be connected beside Steady.
+//! Steady sends `ReadFrom`, `Acknowledge`, `WriteInput`, `Signal` and `LinkReply`, and to a
+//! PTY holder also `Attach`, `Resize` and `SetPalette`. A link shim sends only `LinkFrame`.
+//! The holder closes a connection that sends anything else. Any number of link shims may be
+//! connected beside Steady.
+//!
+//! # PTY holders
+//!
+//! A PTY holder feeds what its program writes to a terminal emulator and doesn't spool it, so
+//! its spool has no `Output` records. Steady gets the output live instead, once it has sent
+//! `Attach` or `Resize` on its connection:
+//!
+//! - `Attach` asks for a `Snapshot` of the screen and scrollback. Every `TerminalOutput` after
+//!   it carries on exactly where the snapshot ends.
+//! - `Resize` changes the size of the PTY and the emulator, then does what `Attach` does. The
+//!   resize and the snapshot are one step, with no output handled in between. Of several
+//!   resizes that arrive at once, only the last is applied.
+//! - A `Snapshot` with `resync` set means that the output before it doesn't lead up to it, so
+//!   every View has to start again from it: it is the connection's first, the size changed, or
+//!   Steady read too slowly and the holder dropped output rather than wait. The last kind comes
+//!   without being asked for. Without `resync`, a View that already has the output before the
+//!   snapshot can ignore it.
+//! - Any snapshot is a good answer to every `Attach` sent before Steady reads it, so the holder
+//!   may answer several with one.
+//! - A large snapshot comes in parts, one right after the other.
+//!
+//! A `SetPalette` sets the colours the emulator answers the program's queries with. Until
+//! then they are a dark default.
+//!
+//! A PTY holder sends `TerminalReport`s without being asked: after `Welcome` what it knows
+//! already, and then each change. When reports change faster than Steady reads them, it gets
+//! only the latest of each kind.
+//!
+//! After the program's `Exit` record comes no more output, but `Attach` and `Resize` still give
+//! its last screen. What the program wrote before it ended is always sent before that record.
 //!
 //! # Link relay
 //!
@@ -75,8 +112,15 @@
 //! Steady sends `LinkReply` only for a link that a record named, so it never reaches a
 //! holder that predates the relay.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::marker::PhantomData;
+use std::num::NonZeroU16;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+pub use stead_vt::{ColourScheme, Palette, Rgb};
 
 use crate::spool::{CommandId, LinkId, Record, Seq, SpooledRecord};
 
@@ -113,6 +157,48 @@ pub enum Signal {
     Hangup,
 }
 
+/// The size of a PTY in character cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PtySize {
+    /// How many columns wide it is.
+    pub columns: NonZeroU16,
+    /// How many rows high it is.
+    pub rows: NonZeroU16,
+}
+
+impl PtySize {
+    /// The size of `columns` by `rows`, or `None` when either is 0.
+    pub fn new(columns: u16, rows: u16) -> Option<Self> {
+        Some(Self {
+            columns: NonZeroU16::new(columns)?,
+            rows: NonZeroU16::new(rows)?,
+        })
+    }
+}
+
+/// Something a PTY holder tells Steady about its Terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalReport {
+    /// The title the program set (`OSC 0` or `OSC 2`). Empty when it cleared it.
+    Title(String),
+    /// The directory the Terminal is in: the one the program named (`OSC 7`), otherwise the
+    /// foreground program's working directory.
+    WorkingDirectory(PathBuf),
+    /// The program rang the bell.
+    Bell {
+        /// How often it has rung since the holder started, so that no bell is lost while
+        /// Steady is away.
+        count: u64,
+    },
+    /// The program in the PTY's foreground changed.
+    ForegroundProgram {
+        /// The name of its process.
+        name: String,
+        /// Whether it is the program the holder started: the Terminal's own shell.
+        is_shell: bool,
+    },
+}
+
 /// A message to a holder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientMessage {
@@ -138,7 +224,7 @@ pub enum ClientMessage {
     WriteInput {
         /// Steady's id for the command the input belongs to.
         command_id: CommandId,
-        /// The bytes to write to the child's stdin.
+        /// The bytes to write to the child's stdin or PTY.
         bytes: Vec<u8>,
     },
     /// Sends the child a signal.
@@ -157,6 +243,18 @@ pub enum ClientMessage {
         link: LinkId,
         /// The frame.
         bytes: Vec<u8>,
+    },
+    /// Asks a PTY holder for a [`HolderMessage::Snapshot`], and for the output that follows it.
+    Attach,
+    /// Resizes the PTY, then does what [`Attach`](Self::Attach) does, as one step.
+    Resize {
+        /// The new size.
+        size: PtySize,
+    },
+    /// Sets the colours a PTY holder answers the program's queries with.
+    SetPalette {
+        /// The colours.
+        palette: Box<Palette>,
     },
 }
 
@@ -193,6 +291,29 @@ pub enum HolderMessage {
         /// The frame.
         bytes: Vec<u8>,
     },
+    /// What a PTY holder's Terminal shows, or a part of it.
+    Snapshot {
+        /// The Terminal's size.
+        size: PtySize,
+        /// Whether every View has to start again from this snapshot, because the output before
+        /// it doesn't lead up to it.
+        resync: bool,
+        /// Whether the next message is another part of this snapshot. [`HolderReader`] joins
+        /// the parts, so from there this is always `false`.
+        ///
+        /// [`HolderReader`]: crate::client::HolderReader
+        more: bool,
+        /// Bytes that give a fresh terminal emulator of the same size the same screen and
+        /// scrollback.
+        bytes: Vec<u8>,
+    },
+    /// What the program in a PTY wrote since the snapshot or output before it.
+    TerminalOutput {
+        /// The bytes, as the program wrote them.
+        bytes: Vec<u8>,
+    },
+    /// Something about a PTY holder's Terminal changed.
+    TerminalReport(TerminalReport),
 }
 
 /// A frame broke the protocol. The connection can't continue.
@@ -261,6 +382,9 @@ const WRITE_INPUT: u8 = 3;
 const SIGNAL: u8 = 4;
 const LINK_FRAME: u8 = 5;
 const LINK_REPLY: u8 = 6;
+const ATTACH: u8 = 7;
+const RESIZE: u8 = 8;
+const SET_PALETTE: u8 = 9;
 
 const WELCOME: u8 = 0;
 const REJECTED: u8 = 1;
@@ -268,6 +392,14 @@ const RECORD: u8 = 2;
 const CURSOR_OUT_OF_RANGE: u8 = 3;
 const LINK_QUEUED: u8 = 4;
 const RELAYED_REPLY: u8 = 5;
+const SNAPSHOT: u8 = 6;
+const TERMINAL_OUTPUT: u8 = 7;
+const TERMINAL_REPORT: u8 = 8;
+
+const REPORT_TITLE: u8 = 1;
+const REPORT_WORKING_DIRECTORY: u8 = 2;
+const REPORT_BELL: u8 = 3;
+const REPORT_FOREGROUND_PROGRAM: u8 = 4;
 
 impl HolderMessage {
     /// The wire tag byte for this message variant.
@@ -279,6 +411,9 @@ impl HolderMessage {
             Self::CursorOutOfRange { .. } => CURSOR_OUT_OF_RANGE,
             Self::LinkQueued => LINK_QUEUED,
             Self::LinkReply { .. } => RELAYED_REPLY,
+            Self::Snapshot { .. } => SNAPSHOT,
+            Self::TerminalOutput { .. } => TERMINAL_OUTPUT,
+            Self::TerminalReport(_) => TERMINAL_REPORT,
         }
     }
 }
@@ -363,6 +498,15 @@ impl sealed::Wire for ClientMessage {
                 out.extend_from_slice(&link.to_be_bytes());
                 out.extend_from_slice(bytes);
             }
+            Self::Attach => out.push(ATTACH),
+            Self::Resize { size } => {
+                out.push(RESIZE);
+                encode_size(*size, out);
+            }
+            Self::SetPalette { palette } => {
+                out.push(SET_PALETTE);
+                encode_palette(palette, out);
+            }
         }
     }
 
@@ -402,6 +546,11 @@ impl sealed::Wire for ClientMessage {
             LINK_REPLY => Self::LinkReply {
                 link: body.u64()?,
                 bytes: body.rest().to_vec(),
+            },
+            ATTACH => Self::Attach,
+            RESIZE => Self::Resize { size: body.size()? },
+            SET_PALETTE => Self::SetPalette {
+                palette: Box::new(body.palette()?),
             },
             tag => return Err(ProtocolError::UnknownMessage { tag }),
         };
@@ -446,6 +595,26 @@ impl sealed::Wire for HolderMessage {
                 out.push(RELAYED_REPLY);
                 out.extend_from_slice(bytes);
             }
+            Self::Snapshot {
+                size,
+                resync,
+                more,
+                bytes,
+            } => {
+                out.push(SNAPSHOT);
+                encode_size(*size, out);
+                out.push(u8::from(*resync));
+                out.push(u8::from(*more));
+                out.extend_from_slice(bytes);
+            }
+            Self::TerminalOutput { bytes } => {
+                out.push(TERMINAL_OUTPUT);
+                out.extend_from_slice(bytes);
+            }
+            Self::TerminalReport(report) => {
+                out.push(TERMINAL_REPORT);
+                encode_report(report, out);
+            }
         }
     }
 
@@ -482,10 +651,62 @@ impl sealed::Wire for HolderMessage {
             RELAYED_REPLY => Self::LinkReply {
                 bytes: body.rest().to_vec(),
             },
+            SNAPSHOT => Self::Snapshot {
+                size: body.size()?,
+                resync: body.bool()?,
+                more: body.bool()?,
+                bytes: body.rest().to_vec(),
+            },
+            TERMINAL_OUTPUT => Self::TerminalOutput {
+                bytes: body.rest().to_vec(),
+            },
+            TERMINAL_REPORT => Self::TerminalReport(body.report()?),
             tag => return Err(ProtocolError::UnknownMessage { tag }),
         };
         body.finish()?;
         Ok(message)
+    }
+}
+
+fn encode_size(size: PtySize, out: &mut Vec<u8>) {
+    out.extend_from_slice(&size.columns.get().to_be_bytes());
+    out.extend_from_slice(&size.rows.get().to_be_bytes());
+}
+
+fn encode_palette(palette: &Palette, out: &mut Vec<u8>) {
+    let rgb = |Rgb { r, g, b }: Rgb| [r, g, b];
+    out.push(match palette.scheme {
+        ColourScheme::Dark => 0,
+        ColourScheme::Light => 1,
+    });
+    out.extend_from_slice(&rgb(palette.foreground));
+    out.extend_from_slice(&rgb(palette.background));
+    out.push(u8::from(palette.cursor.is_some()));
+    out.extend_from_slice(&palette.cursor.map_or([0; 3], rgb));
+    for colour in palette.colours {
+        out.extend_from_slice(&rgb(colour));
+    }
+}
+
+fn encode_report(report: &TerminalReport, out: &mut Vec<u8>) {
+    match report {
+        TerminalReport::Title(title) => {
+            out.push(REPORT_TITLE);
+            out.extend_from_slice(title.as_bytes());
+        }
+        TerminalReport::WorkingDirectory(directory) => {
+            out.push(REPORT_WORKING_DIRECTORY);
+            out.extend_from_slice(directory.as_os_str().as_bytes());
+        }
+        TerminalReport::Bell { count } => {
+            out.push(REPORT_BELL);
+            out.extend_from_slice(&count.to_be_bytes());
+        }
+        TerminalReport::ForegroundProgram { name, is_shell } => {
+            out.push(REPORT_FOREGROUND_PROGRAM);
+            out.push(u8::from(*is_shell));
+            out.extend_from_slice(name.as_bytes());
+        }
     }
 }
 
@@ -516,6 +737,20 @@ impl<'a> Body<'a> {
         Ok(self.take(1)?[0])
     }
 
+    fn bool(&mut self) -> Result<bool, ProtocolError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            byte => Err(self.malformed(format!("{byte} is neither 0 nor 1"))),
+        }
+    }
+
+    fn u16(&mut self) -> Result<u16, ProtocolError> {
+        Ok(u16::from_be_bytes(
+            self.take(2)?.try_into().expect("2 bytes"),
+        ))
+    }
+
     fn u32(&mut self) -> Result<u32, ProtocolError> {
         Ok(u32::from_be_bytes(
             self.take(4)?.try_into().expect("4 bytes"),
@@ -530,6 +765,63 @@ impl<'a> Body<'a> {
 
     fn rest(&mut self) -> &'a [u8] {
         std::mem::take(&mut self.rest)
+    }
+
+    fn text(&mut self, what: &str) -> Result<String, ProtocolError> {
+        let text = std::str::from_utf8(self.rest())
+            .map_err(|_| self.malformed(format!("{what} is not UTF-8")))?;
+        Ok(text.to_owned())
+    }
+
+    fn size(&mut self) -> Result<PtySize, ProtocolError> {
+        PtySize::new(self.u16()?, self.u16()?)
+            .ok_or_else(|| self.malformed("a size has 0 columns or 0 rows"))
+    }
+
+    fn rgb(&mut self) -> Result<Rgb, ProtocolError> {
+        Ok(Rgb {
+            r: self.u8()?,
+            g: self.u8()?,
+            b: self.u8()?,
+        })
+    }
+
+    fn palette(&mut self) -> Result<Palette, ProtocolError> {
+        let scheme = match self.u8()? {
+            0 => ColourScheme::Dark,
+            1 => ColourScheme::Light,
+            scheme => return Err(self.malformed(format!("colour scheme {scheme} is unknown"))),
+        };
+        let foreground = self.rgb()?;
+        let background = self.rgb()?;
+        let has_cursor = self.bool()?;
+        let cursor = self.rgb()?;
+        let mut palette = Palette {
+            foreground,
+            background,
+            cursor: has_cursor.then_some(cursor),
+            scheme,
+            ..Palette::default()
+        };
+        for colour in &mut palette.colours {
+            *colour = self.rgb()?;
+        }
+        Ok(palette)
+    }
+
+    fn report(&mut self) -> Result<TerminalReport, ProtocolError> {
+        Ok(match self.u8()? {
+            REPORT_TITLE => TerminalReport::Title(self.text("title")?),
+            REPORT_WORKING_DIRECTORY => TerminalReport::WorkingDirectory(PathBuf::from(
+                OsString::from_vec(self.rest().to_vec()),
+            )),
+            REPORT_BELL => TerminalReport::Bell { count: self.u64()? },
+            REPORT_FOREGROUND_PROGRAM => TerminalReport::ForegroundProgram {
+                is_shell: self.bool()?,
+                name: self.text("program name")?,
+            },
+            kind => return Err(self.malformed(format!("report kind {kind} is unknown"))),
+        })
     }
 
     fn finish(&self) -> Result<(), ProtocolError> {

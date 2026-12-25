@@ -1,7 +1,10 @@
-//! The pipe holder runtime: owns one headless child process's stdio pipes, drains output
-//! into a durable [`Spool`], delivers each input command at most once, retains exit status
-//! until acknowledged, relays link frames between the child's link shims and Steady, and
-//! serves holder protocol v0 on its Unix socket (ADR 0007).
+//! The holder runtime: spawns one child process, delivers each input command to it at most
+//! once, retains its exit status in a durable [`Spool`] until acknowledged, relays link frames
+//! between its link shims and Steady, and serves holder protocol v0 on its Unix socket
+//! (ADR 0007).
+//!
+//! What a pipe holder does on top of that is here too: it owns a headless child's stdio pipes
+//! and drains its output into the spool. A PTY holder does the rest in `pty.rs`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,8 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths::{HolderId, HolderPaths, SOCKET_ENV, effective_uid};
 use crate::protocol::{
-    self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, Role, Signal,
+    self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, PtySize, Role, Signal,
 };
+use crate::pty::{self, Pty};
 use crate::spool::{ExitStatus, LinkId, OutputStream, Spool, SpoolError};
 use crate::state::{HolderState, Input, Received, SteadyConn, Step};
 
@@ -32,7 +36,7 @@ const PIPE_READ_BUF_LEN: usize = 64 * 1024;
 /// How long an incoming connection has to send its initial `Hello` frame.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Plain-data specification of the child process a pipe holder runs.
+/// Plain-data specification of the child process a holder runs.
 ///
 /// Independent of `stead-harness` (ADR 0014): callers such as `stead-daemon` convert their
 /// own launch specs into a [`SpawnSpec`].
@@ -49,6 +53,15 @@ pub struct SpawnSpec {
     pub env: BTreeMap<String, String>,
     /// Working directory for the child process.
     pub cwd: PathBuf,
+    /// The size of the PTY to run the child in, which makes the holder a PTY holder. `None`
+    /// runs it on stdio pipes, in a pipe holder.
+    #[serde(default)]
+    pub pty: Option<PtySize>,
+    /// The `oom_score_adj` to raise the child's to on Linux, from 0 to 1000, so that the
+    /// kernel ends it before others when memory runs out. It is never lowered, and the
+    /// holder's own stays as it is.
+    #[serde(default)]
+    pub oom_score_adj: Option<i32>,
 }
 
 impl SpawnSpec {
@@ -59,7 +72,23 @@ impl SpawnSpec {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: cwd.into(),
+            pty: None,
+            oom_score_adj: None,
         }
+    }
+
+    /// Runs the child in a PTY of this size.
+    #[must_use]
+    pub fn pty(mut self, size: PtySize) -> Self {
+        self.pty = Some(size);
+        self
+    }
+
+    /// Raises the child's `oom_score_adj` to this on Linux.
+    #[must_use]
+    pub fn oom_score_adj(mut self, oom_score_adj: i32) -> Self {
+        self.oom_score_adj = Some(oom_score_adj);
+        self
     }
 
     /// Appends one command-line argument.
@@ -97,7 +126,7 @@ impl SpawnSpec {
     }
 }
 
-/// Complete configuration passed to `steady hold` to launch one pipe holder.
+/// Complete configuration passed to `steady hold` to launch one holder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldConfig {
     /// The holder's unique id.
@@ -119,7 +148,7 @@ pub struct HoldStarted {
     pub spool: PathBuf,
 }
 
-/// Why starting or running a pipe holder failed.
+/// Why starting or running a holder failed.
 #[derive(Debug)]
 pub enum HoldError {
     /// An OS I/O error occurred.
@@ -162,7 +191,7 @@ impl From<SpoolError> for HoldError {
     }
 }
 
-/// Starts a detached pipe holder by double-forking around `setsid`.
+/// Starts a detached holder by double-forking around `setsid`.
 ///
 /// The intermediate child exits immediately so the grandchild is reparented to init, is not
 /// a session leader (and therefore cannot acquire a controlling terminal), and outlives its
@@ -256,7 +285,7 @@ pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldErro
 
 fn run_grandchild(config: &HoldConfig, ready_tx: OwnedFd) -> i32 {
     let mut ready = fs::File::from(ready_tx);
-    let (listener, spool, child) = match start_holder_resources(config) {
+    let (listener, spool, child, pty) = match start_holder_resources(config) {
         Ok(resources) => resources,
         Err(err) => {
             let _ = writeln!(ready, "ERR:{err}");
@@ -271,7 +300,7 @@ fn run_grandchild(config: &HoldConfig, ready_tx: OwnedFd) -> i32 {
     // Dropping `ready` closes the write end so the parent unblocks immediately.
     drop(ready);
 
-    match serve_pipe_holder(listener, spool, child, &config.paths) {
+    match serve_holder(listener, spool, child, pty, &config.paths) {
         Ok(()) => 0,
         Err(_) => 1,
     }
@@ -279,7 +308,9 @@ fn run_grandchild(config: &HoldConfig, ready_tx: OwnedFd) -> i32 {
 
 /// Creates the spool, binds the Unix socket, and spawns the child process.
 /// Cleans up any partially created files if a later step fails.
-fn start_holder_resources(config: &HoldConfig) -> Result<(UnixListener, Spool, Child), HoldError> {
+fn start_holder_resources(
+    config: &HoldConfig,
+) -> Result<(UnixListener, Spool, Child, Option<Pty>), HoldError> {
     let spool = Spool::create(&config.paths.spool)?;
     let listener = match bind_holder_socket(&config.paths.socket) {
         Ok(listener) => listener,
@@ -289,8 +320,8 @@ fn start_holder_resources(config: &HoldConfig) -> Result<(UnixListener, Spool, C
             return Err(err.into());
         }
     };
-    let child = match spawn_child(&config.spawn, &config.paths.socket) {
-        Ok(child) => child,
+    let (child, pty) = match spawn_child(&config.spawn, &config.paths.socket) {
+        Ok(spawned) => spawned,
         Err(err) => {
             drop(listener);
             let _ = fs::remove_file(&config.paths.socket);
@@ -299,7 +330,7 @@ fn start_holder_resources(config: &HoldConfig) -> Result<(UnixListener, Spool, C
             return Err(err.into());
         }
     };
-    Ok((listener, spool, child))
+    Ok((listener, spool, child, pty))
 }
 
 fn bind_holder_socket(path: &Path) -> io::Result<UnixListener> {
@@ -321,48 +352,95 @@ fn bind_holder_socket(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-fn spawn_child(spec: &SpawnSpec, socket: &Path) -> io::Result<Child> {
+/// Spawns the child, in a PTY when its spec asks for one.
+fn spawn_child(spec: &SpawnSpec, socket: &Path) -> io::Result<(Child, Option<Pty>)> {
     let mut cmd = Command::new(&spec.binary);
     cmd.args(&spec.args)
         .envs(&spec.env)
         .env(SOCKET_ENV, socket)
-        .current_dir(&spec.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: `setpgid` is async-signal-safe and places the child in its own process group
-    // so signals forwarded by the holder reach the child group without affecting the holder.
+        .current_dir(&spec.cwd);
+    let pty = match spec.pty {
+        Some(size) => {
+            let pty = Pty::open(size)?;
+            pty.connect(&mut cmd)?;
+            Some(pty)
+        }
+        None => {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            // SAFETY: `setpgid` is async-signal-safe and places the child in its own process
+            // group so signals forwarded by the holder reach the child group without affecting
+            // the holder.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            None
+        }
+    };
+    if let Some(oom_score_adj) = spec.oom_score_adj {
+        raise_oom_score_adj(&mut cmd, oom_score_adj);
+    }
+    Ok((cmd.spawn()?, pty))
+}
+
+/// Has `cmd` raise its own `oom_score_adj` before it becomes the child's program. The child
+/// still runs if the kernel refuses.
+#[cfg(target_os = "linux")]
+fn raise_oom_score_adj(cmd: &mut Command, oom_score_adj: i32) {
+    const PATH: &str = "/proc/self/oom_score_adj";
+    const C_PATH: &std::ffi::CStr = c"/proc/self/oom_score_adj";
+    let inherited = fs::read_to_string(PATH)
+        .ok()
+        .and_then(|score| score.trim().parse::<i32>().ok());
+    if inherited.is_none_or(|inherited| inherited >= oom_score_adj) {
+        return;
+    }
+    let score = oom_score_adj.to_string();
+    // SAFETY: open, write and close are async-signal-safe, and nothing is allocated here.
     unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(io::Error::last_os_error());
+        cmd.pre_exec(move || {
+            let fd = libc::open(C_PATH.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd >= 0 {
+                write_raw_all(fd, score.as_bytes());
+                libc::close(fd);
             }
             Ok(())
         });
     }
-    cmd.spawn()
 }
 
+#[cfg(not(target_os = "linux"))]
+fn raise_oom_score_adj(_cmd: &mut Command, _oom_score_adj: i32) {}
+
 /// What a holder's threads share.
-struct Shared {
+pub(crate) struct Shared {
     /// Never held while writing to a socket or the child's stdin, so a slow peer can't stall
     /// the others.
     state: Mutex<HolderState<UnixStream>>,
     /// Notified after every change to `state` that another thread may be waiting for.
     changed: Condvar,
-    child_pid: i32,
+    pub child_pid: i32,
     wakeup_tx: OwnedFd,
+    /// Wakes a PTY holder's terminal thread, which waits for its PTY instead of `changed`.
+    terminal_wakeup_tx: Option<OwnedFd>,
 }
 
 impl Shared {
-    fn lock_state(&self) -> MutexGuard<'_, HolderState<UnixStream>> {
+    pub fn lock_state(&self) -> MutexGuard<'_, HolderState<UnixStream>> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Makes one call on the state, and wakes every thread that waits for a change.
-    fn update<T>(&self, call: impl FnOnce(&mut HolderState<UnixStream>) -> T) -> T {
+    /// Makes one call on the state, and wakes every thread that [waits](Self::wait) for a change.
+    /// A PTY holder's terminal thread isn't one of them: see [`Self::wake_terminal`].
+    pub fn update<T>(&self, call: impl FnOnce(&mut HolderState<UnixStream>) -> T) -> T {
         let mut state = self.lock_state();
         let result = call(&mut state);
         self.changed.notify_all();
@@ -391,73 +469,60 @@ impl Shared {
     }
 
     fn wake_accept_loop(&self) {
-        let byte = [1u8; 1];
-        // SAFETY: wakeup_tx is a valid non-blocking pipe write fd.
-        unsafe {
-            let _ = libc::write(self.wakeup_tx.as_raw_fd(), byte.as_ptr().cast(), 1);
+        wake(&self.wakeup_tx);
+    }
+
+    /// Has a PTY holder's terminal thread look for new work in the state.
+    fn wake_terminal(&self) {
+        if let Some(wakeup_tx) = &self.terminal_wakeup_tx {
+            wake(wakeup_tx);
         }
     }
 }
 
-fn serve_pipe_holder(
+/// Writes to a non-blocking pipe that a thread polls. A full one wakes it already.
+fn wake(wakeup_tx: &OwnedFd) {
+    let byte = [1u8; 1];
+    // SAFETY: the pipe's write end is open, and `byte` is 1 byte long.
+    unsafe {
+        let _ = libc::write(wakeup_tx.as_raw_fd(), byte.as_ptr().cast(), 1);
+    }
+}
+
+fn serve_holder(
     listener: UnixListener,
     spool: Spool,
     mut child: Child,
+    pty: Option<Pty>,
     paths: &HolderPaths,
 ) -> Result<(), HoldError> {
     listener.set_nonblocking(true)?;
     let (wakeup_rx, wakeup_tx) = nonblocking_cloexec_pipe()?;
+    let (terminal_wakeup_rx, terminal_wakeup_tx) = nonblocking_cloexec_pipe()?;
 
     let child_pid =
         i32::try_from(child.id()).map_err(|_| io::Error::other("child pid does not fit in i32"))?;
-    let child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("child stdin pipe missing"))?;
-    let child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("child stdout pipe missing"))?;
-    let child_stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("child stderr pipe missing"))?;
-
     let shared = Arc::new(Shared {
-        state: Mutex::new(HolderState::new(spool)),
+        state: Mutex::new(match pty {
+            Some(_) => HolderState::with_terminal(spool),
+            None => HolderState::new(spool),
+        }),
         changed: Condvar::new(),
         child_pid,
         wakeup_tx,
+        terminal_wakeup_tx: pty.is_some().then_some(terminal_wakeup_tx),
     });
 
-    let stdout_handle = {
-        let shared = Arc::clone(&shared);
-        thread::Builder::new()
-            .name("holder-stdout".to_owned())
-            .spawn(move || drain_pipe(child_stdout, OutputStream::Stdout, &shared))?
-    };
-
-    let stderr_handle = {
-        let shared = Arc::clone(&shared);
-        thread::Builder::new()
-            .name("holder-stderr".to_owned())
-            .spawn(move || drain_pipe(child_stderr, OutputStream::Stderr, &shared))?
-    };
-
-    let stdin_handle = {
-        let shared = Arc::clone(&shared);
-        thread::Builder::new()
-            .name("holder-stdin".to_owned())
-            .spawn(move || run_stdin_writer(child_stdin, &shared))?
+    let finish_io: Box<dyn FnOnce() + Send> = match pty {
+        Some(pty) => Box::new(pty::start(pty, terminal_wakeup_rx, &shared)?),
+        None => Box::new(start_pipe_threads(&mut child, &shared)?),
     };
 
     let reaper_handle = {
         let shared = Arc::clone(&shared);
         thread::Builder::new()
             .name("holder-reaper".to_owned())
-            .spawn(move || {
-                reap_and_record_exit(child, stdout_handle, stderr_handle, stdin_handle, &shared);
-            })?
+            .spawn(move || reap_and_record_exit(child, finish_io, &shared))?
     };
 
     let own_uid = effective_uid();
@@ -477,6 +542,53 @@ fn serve_pipe_holder(
 
     let _ = reaper_handle.join();
     accept_result
+}
+
+/// Starts the threads that own the child's stdio pipes. What it returns waits for them, once
+/// the child has ended.
+fn start_pipe_threads(
+    child: &mut Child,
+    shared: &Arc<Shared>,
+) -> io::Result<impl FnOnce() + Send + use<>> {
+    let child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("child stdin pipe missing"))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("child stdout pipe missing"))?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("child stderr pipe missing"))?;
+
+    let stdout_handle = {
+        let shared = Arc::clone(shared);
+        thread::Builder::new()
+            .name("holder-stdout".to_owned())
+            .spawn(move || drain_pipe(child_stdout, OutputStream::Stdout, &shared))?
+    };
+
+    let stderr_handle = {
+        let shared = Arc::clone(shared);
+        thread::Builder::new()
+            .name("holder-stderr".to_owned())
+            .spawn(move || drain_pipe(child_stderr, OutputStream::Stderr, &shared))?
+    };
+
+    let stdin_handle = {
+        let shared = Arc::clone(shared);
+        thread::Builder::new()
+            .name("holder-stdin".to_owned())
+            .spawn(move || run_stdin_writer(child_stdin, &shared))?
+    };
+
+    Ok(move || {
+        let _ = stdout_handle.join();
+        let _ = stderr_handle.join();
+        let _ = stdin_handle.join();
+    })
 }
 
 fn accept_loop(
@@ -575,24 +687,17 @@ fn run_stdin_writer(mut child_stdin: impl Write, shared: &Shared) {
     }
 }
 
-fn reap_and_record_exit(
-    mut child: Child,
-    stdout_handle: thread::JoinHandle<()>,
-    stderr_handle: thread::JoinHandle<()>,
-    stdin_handle: thread::JoinHandle<()>,
-    shared: &Shared,
-) {
+fn reap_and_record_exit(mut child: Child, finish_io: impl FnOnce(), shared: &Shared) {
     // Wait without reaping first, so signals stop before the OS can reuse the pid.
     wait_unreaped(shared.child_pid);
     shared.update(HolderState::child_ended);
+    shared.wake_terminal();
     let exit_status = match child.wait() {
         Ok(status) => convert_exit_status(status),
         Err(_) => ExitStatus::Code(-1),
     };
     // Drain the remaining output and finish the queued input, so that the exit comes last.
-    let _ = stdout_handle.join();
-    let _ = stderr_handle.join();
-    let _ = stdin_handle.join();
+    finish_io();
     shared.update(|state| state.exited(exit_status));
 }
 
@@ -736,7 +841,9 @@ fn serve_steady(
             close_steady(&shared, conn, &stream);
             return;
         };
-        match receive_from_steady(&shared, conn, message) {
+        let received = receive_from_steady(&shared, conn, message);
+        shared.wake_terminal();
+        match received {
             Received::Continue | Received::Signal(_) => {}
             Received::CloseLink(shim) => {
                 let _ = shim.shutdown(Shutdown::Both);
@@ -799,6 +906,7 @@ fn connection_writer(conn: SteadyConn, mut stream: UnixStream, shared: &Shared) 
                 return;
             }
         }
+        shared.wake_terminal();
     }
 }
 
@@ -1016,7 +1124,7 @@ fn nonblocking_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((rx, tx))
 }
 
-fn set_cloexec(fd: RawFd) -> io::Result<()> {
+pub(crate) fn set_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: valid open fd.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 {
@@ -1029,7 +1137,7 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: valid open fd.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {

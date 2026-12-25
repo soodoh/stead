@@ -1,0 +1,13 @@
+{
+	"agentType": "general-purpose",
+	"isBuiltIn": true,
+	"description": "Sum numbers in notes.txt",
+	"toolUseId": "toolu_0001",
+	"spawnDepth": 1,
+	"requestShape": "foreground",
+	"requestNonInteractive": true,
+	"model": "claude-haiku-5-5",
+	"modelNotNamed": true,
+	"pickedEffortModel": "claude-haiku-5-5",
+	"finished": true
+}

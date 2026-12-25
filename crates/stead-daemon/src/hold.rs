@@ -1,4 +1,4 @@
-//! `steady hold`: parses holder launch arguments and runs a detached pipe holder process.
+//! `steady hold`: parses holder launch arguments and runs a detached holder process.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -6,11 +6,12 @@ use std::path::PathBuf;
 
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::pipe::{HoldConfig, HoldError, HoldStarted, SpawnSpec, hold_detached};
+use stead_holder::protocol::PtySize;
 
 /// Usage text for `steady hold`.
 pub const USAGE: &str = "usage:
   steady hold --spec-stdin
-  steady hold --id <holder-id> [--cwd <dir>] [--socket <path>] [--spool <path>] -- <binary> [args...]";
+  steady hold --id <holder-id> [--cwd <dir>] [--socket <path>] [--spool <path>] [--pty <columns>x<rows>] -- <binary> [args...]";
 
 /// Why `steady hold` failed.
 #[derive(Debug)]
@@ -48,8 +49,8 @@ impl From<HoldError> for HoldCliError {
     }
 }
 
-/// Parses `steady hold` arguments (excluding the leading `hold`), starts the detached pipe
-/// holder, and returns the startup metadata.
+/// Parses `steady hold` arguments (excluding the leading `hold`), starts the detached holder,
+/// and returns the startup metadata.
 ///
 /// # Safety
 ///
@@ -81,6 +82,7 @@ fn parse_config(
     let mut cwd: Option<PathBuf> = None;
     let mut socket: Option<PathBuf> = None;
     let mut spool: Option<PathBuf> = None;
+    let mut pty: Option<PtySize> = None;
     let mut cmd_start: Option<usize> = None;
 
     let mut i = 0;
@@ -116,6 +118,16 @@ fn parse_config(
                     .get(i + 1)
                     .ok_or_else(|| HoldCliError::Usage("missing value for --spool".to_owned()))?;
                 spool = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--pty" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| HoldCliError::Usage("missing value for --pty".to_owned()))?;
+                let size = parse_size(value).ok_or_else(|| {
+                    HoldCliError::Usage(format!("invalid --pty {value:?}, expected e.g. 80x24"))
+                })?;
+                pty = Some(size);
                 i += 2;
             }
             other => {
@@ -162,8 +174,15 @@ fn parse_config(
         })?,
     };
 
-    let spawn = SpawnSpec::new(binary, cwd).args(child_args.iter().cloned());
+    let mut spawn = SpawnSpec::new(binary, cwd).args(child_args.iter().cloned());
+    spawn.pty = pty;
     Ok(HoldConfig { id, paths, spawn })
+}
+
+/// Parses `<columns>x<rows>`.
+fn parse_size(text: &str) -> Option<PtySize> {
+    let (columns, rows) = text.split_once('x')?;
+    PtySize::new(columns.parse().ok()?, rows.parse().ok()?)
 }
 
 #[cfg(test)]
@@ -200,6 +219,25 @@ mod tests {
         assert_eq!(cfg.spawn.binary, PathBuf::from("/bin/sh"));
         assert_eq!(cfg.spawn.args, ["-c", "echo hi"]);
         assert_eq!(cfg.spawn.cwd, PathBuf::from("/tmp"));
+        assert_eq!(cfg.spawn.pty, None);
+    }
+
+    #[test]
+    fn parses_the_size_of_a_pty() {
+        let parse = |size: &str| {
+            let args = [
+                "--id", "h", "--socket", "/s", "--spool", "/p", "--pty", size,
+            ];
+            let args = strings(&[&args[..], &["--", "/bin/sh"]].concat());
+            parse_config(&args, || unreachable!())
+        };
+        assert_eq!(parse("132x43").unwrap().spawn.pty, PtySize::new(132, 43));
+        for size in ["", "80", "0x24", "80x0", "80x24x1", "80x99999"] {
+            assert!(
+                matches!(parse(size), Err(HoldCliError::Usage(_))),
+                "{size:?}"
+            );
+        }
     }
 
     #[test]
@@ -207,7 +245,10 @@ mod tests {
         let expected = HoldConfig {
             id: HolderId::new("h-json").unwrap(),
             paths: HolderPaths::new("/r/h/h-json.sock", "/s/holders/h-json.spool"),
-            spawn: SpawnSpec::new("/bin/true", "/tmp").env("FOO", "BAR"),
+            spawn: SpawnSpec::new("/bin/true", "/tmp")
+                .env("FOO", "BAR")
+                .pty(PtySize::new(80, 24).unwrap())
+                .oom_score_adj(500),
         };
         let bytes = serde_json::to_vec(&expected).unwrap();
         let cfg = parse_config(&strings(&["--spec-stdin"]), || Ok(bytes)).unwrap();

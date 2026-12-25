@@ -27,6 +27,7 @@
 mod attachments;
 mod launch;
 mod modes;
+mod reader;
 mod requests;
 mod session;
 mod subagents;
@@ -48,7 +49,7 @@ use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersio
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel,
-    PlanContent, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
+    SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
@@ -64,6 +65,8 @@ use session::Identity;
 use subagents::Subagents;
 use todos::{Tasks, TodoCall};
 use usage::Usage;
+
+pub use reader::ClaudeReader;
 
 /// Drives one Claude Code process.
 ///
@@ -1126,10 +1129,7 @@ impl ClaudeAdapter {
             call_id: call_id.clone(),
             todo: TodoCall::of(&tool_name, &input),
         });
-        let plan = input["plan"]
-            .as_str()
-            .filter(|_| tool_name == requests::PLAN_TOOL);
-        let plan = plan.map(str::to_owned);
+        let plan = tools::plan(&tool_name, &input);
         let started = EventKind::ToolCallStarted {
             call_id,
             tool_kind: tools::kind(&tool_name),
@@ -1138,8 +1138,7 @@ impl ClaudeAdapter {
             input,
         };
         self.emit(scope, anchor, started);
-        if let Some(text) = plan {
-            let plan = PlanContent::Markdown { text };
+        if let Some(plan) = plan {
             self.emit(scope, anchor, EventKind::PlanUpdated { plan });
         }
     }

@@ -1,7 +1,7 @@
-//! What a holder decides about Steady's connection, the child's input, link shims and the
-//! exit, as plain state (ADR 0007).
+//! What a holder decides about Steady's connection, the child's input, link shims, the exit
+//! and a PTY holder's Terminal, as plain state (ADR 0007).
 //!
-//! The caller owns the sockets, the child's pipes, the process and the threads. It tells
+//! The caller owns the sockets, the child's pipes or PTY, the emulator, the process and the threads. It tells
 //! [`HolderState`] what happened, asks it what to do next, and does that. Nothing here locks,
 //! blocks on a peer or starts a thread, and the only I/O is through the [`Spool`], so a test
 //! can put events in any order.
@@ -15,8 +15,12 @@ use crate::spool::{
     Record, Seq, Spool,
 };
 
+mod terminal;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use terminal::TerminalWork;
+use terminal::{Feed, Terminal};
 
 /// The most spool records handed out at a time to stream to Steady.
 const STREAM_BATCH_RECORDS: usize = 64;
@@ -40,7 +44,8 @@ pub(crate) struct HolderState<C> {
     /// The id of the newest Steady connection.
     last_steady: u64,
 
-    /// Every command id accepted, so that a resend is not written again.
+    /// The command ids accepted, so that a resend is not written again. A PTY holder forgets one
+    /// once Steady has acknowledged that it was written.
     seen_commands: HashSet<CommandId>,
     /// Accepted input that is still to be written to the child.
     input: VecDeque<Input>,
@@ -52,6 +57,9 @@ pub(crate) struct HolderState<C> {
     links: HashMap<LinkId, Link<C>>,
     /// The id of the newest link shim's connection.
     last_link: LinkId,
+
+    /// `None` in a pipe holder.
+    terminal: Option<Terminal>,
 }
 
 /// Names one accepted Steady connection.
@@ -65,6 +73,8 @@ struct Steady<C> {
     read_from: Option<Seq>,
     /// The last record streamed, or `None` when not streaming.
     streamed: Option<Seq>,
+    /// What it is to get of a PTY holder's Terminal.
+    feed: Feed,
     /// Nothing more can be sent to it. What it sent before may still arrive.
     closed: bool,
 }
@@ -116,6 +126,15 @@ pub(crate) struct Input {
 }
 
 impl<C> HolderState<C> {
+    /// The state of a PTY holder.
+    pub fn with_terminal(spool: Spool) -> Self {
+        Self {
+            terminal: Some(Terminal::default()),
+            ..Self::new(spool)
+        }
+    }
+
+    /// The state of a pipe holder.
     pub fn new(spool: Spool) -> Self {
         Self {
             spool: Some(spool),
@@ -129,6 +148,7 @@ impl<C> HolderState<C> {
             child_running: true,
             links: HashMap::new(),
             last_link: 0,
+            terminal: None,
         }
     }
 
@@ -146,6 +166,7 @@ impl<C> HolderState<C> {
             handle,
             read_from: None,
             streamed: None,
+            feed: Feed::default(),
             closed: false,
         });
         Some((conn, replaced.map(|old| old.handle)))
@@ -163,7 +184,15 @@ impl<C> HolderState<C> {
                 Received::Continue
             }
             ClientMessage::Acknowledge { seq } => {
-                match self.spool.as_mut().map(|spool| spool.acknowledge(seq)) {
+                let acknowledged = self.spool.as_mut().map(|spool| spool.acknowledge(seq));
+                if let (Some(Ok(())), Some(terminal)) = (&acknowledged, &mut self.terminal) {
+                    // Steady committed that these were written, so it never resends them. In a
+                    // Terminal every key can be an input, and their ids would add up.
+                    while let Some((_, id)) = terminal.written.pop_front_if(|(at, _)| *at <= seq) {
+                        self.seen_commands.remove(&id);
+                    }
+                }
+                match acknowledged {
                     Some(Ok(())) if self.exit_seq.is_some_and(|exit| seq >= exit) => {
                         self.ending = true;
                         Received::End
@@ -187,23 +216,57 @@ impl<C> HolderState<C> {
             ClientMessage::Signal { signal } if self.child_running => Received::Signal(signal),
             ClientMessage::Signal { .. } => Received::Continue,
             ClientMessage::LinkReply { link, bytes } => return self.relay_reply(link, bytes),
+            ClientMessage::Attach
+            | ClientMessage::Resize { .. }
+            | ClientMessage::SetPalette { .. } => self.terminal_message(message),
             // A second Hello, or a link shim's frame.
             ClientMessage::Hello { .. } | ClientMessage::LinkFrame { .. } => Received::Close,
         };
-        if matches!(received, Received::Close) {
+        if matches!(received, Received::Close)
+            && let Some(steady) = self.steady.as_mut()
+        {
             steady.closed = true;
         }
         received
     }
 
-    /// What to send Steady next: records it asked for, in seq order.
+    /// What to send Steady next: a PTY holder's snapshots, output and reports, then the records
+    /// it asked for, in seq order.
+    ///
+    /// On `Ready`, wake the terminal's thread: it may have a snapshot to take now. The list is
+    /// empty when that is all there is to do.
     pub fn next_for_steady(&mut self, conn: SteadyConn) -> Step<Vec<HolderMessage>> {
-        let (Some(spool), Some(steady)) = (self.spool.as_mut(), self.steady.as_mut()) else {
+        let Some(steady) = self.steady.as_mut() else {
             return Step::Stop;
         };
         if self.ending || steady.conn != conn || steady.closed {
             return Step::Stop;
         }
+        if steady.feed.has_failed() {
+            steady.closed = true;
+            return Step::Close;
+        }
+        let terminal = self.terminal.as_ref();
+        let from_terminal = terminal.and_then(|terminal| steady.feed.take(terminal));
+        // Everything the program wrote comes before its exit, also what Steady gets as a snapshot.
+        if self.exit_seq.is_some() && steady.feed.is_owed_snapshot() {
+            return from_terminal.map_or(Step::Wait, Step::Ready);
+        }
+        match (from_terminal, self.next_records()) {
+            (Some(mut messages), Step::Ready(records)) => {
+                messages.extend(records);
+                Step::Ready(messages)
+            }
+            (Some(messages), Step::Wait) => Step::Ready(messages),
+            (_, records) => records,
+        }
+    }
+
+    /// The records to send Steady's current connection next.
+    fn next_records(&mut self) -> Step<Vec<HolderMessage>> {
+        let (Some(spool), Some(steady)) = (self.spool.as_mut(), self.steady.as_mut()) else {
+            return Step::Stop;
+        };
         let acknowledged = spool.acknowledged();
         if let Some(cursor) = steady.read_from.take() {
             let last = spool.last_seq();
@@ -239,6 +302,7 @@ impl<C> HolderState<C> {
     pub fn steady_closed(&mut self, conn: SteadyConn) {
         if let Some(steady) = self.steady.as_mut().filter(|steady| steady.conn == conn) {
             steady.closed = true;
+            steady.feed = Feed::default();
         }
     }
 
@@ -363,10 +427,23 @@ impl<C> HolderState<C> {
 
     /// The input of this command was written to the child.
     pub fn input_written(&mut self, command_id: CommandId) {
-        self.append_durably(&Record::InputWritten { command_id });
+        let record = Record::InputWritten {
+            command_id: command_id.clone(),
+        };
+        if self.terminal.is_none() {
+            self.append_durably(&record);
+            return;
+        }
+        // Not synced, because that would delay the echo of every key. Only a crash of the
+        // machine could lose the record, and the Terminal's program doesn't survive that.
+        if self.append(&record)
+            && let (Some(spool), Some(terminal)) = (&self.spool, &mut self.terminal)
+        {
+            terminal.written.push_back((spool.last_seq(), command_id));
+        }
     }
 
-    /// The child's stdin can't be written to any more.
+    /// The child's stdin or PTY can't be written to any more.
     pub fn input_closed(&mut self) {
         self.input_open = false;
         self.input.clear();

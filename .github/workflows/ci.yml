@@ -73,11 +73,14 @@ jobs:
             crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
             crates/stead-daemon/tests/profiles.rs
+            crates/stead-daemon/tests/pty_hold.rs
             crates/stead-daemon/tests/serve.rs
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-harness/src/claude/reader/store.rs
+            crates/stead-harness/tests/claude_reader/discover.rs
             crates/stead-harness/src/codex/store.rs
             crates/stead-harness/src/copilot.rs
             crates/stead-harness/tests/codex_reader.rs

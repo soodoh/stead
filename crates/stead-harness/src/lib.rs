@@ -18,7 +18,7 @@
 //! - [`acp`]: The generic [`AcpAdapter`] for every Harness that speaks the Agent Client Protocol.
 //! - [`catalogue`]: The Harnesses Stead knows, and how each is launched by default.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
-//!   protocol.
+//!   protocol, and the [`ClaudeReader`] of its Harness sessions.
 //! - [`copilot`]: The [`CopilotReader`] of Copilot CLI's session files, for Migration.
 //! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension, and
 //!   the [`PiReader`] over pi's session tree.
@@ -64,7 +64,7 @@ pub use capabilities::{
     NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
 };
 pub use catalogue::{Harness, Protocol};
-pub use claude::ClaudeAdapter;
+pub use claude::{ClaudeAdapter, ClaudeReader};
 pub use codex::CodexReader;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 pub use copilot::CopilotReader;

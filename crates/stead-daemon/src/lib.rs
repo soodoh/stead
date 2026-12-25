@@ -5,7 +5,7 @@
 //! - [`serve`]: `steady serve`, the foreground daemon;
 //! - [`lock`]: the single-instance lock;
 //! - [`start`]: `steady start`, which detaches a `steady serve`;
-//! - [`hold`]: `steady hold`, which detaches a pipe holder for one child;
+//! - [`hold`]: `steady hold`, which detaches a holder for one child;
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
 //! - [`connections`]: the open connections, each running the protocol's server session;
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;

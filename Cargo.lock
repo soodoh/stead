@@ -2089,6 +2089,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vt100",
 ]
 
 [[package]]
@@ -2116,6 +2117,7 @@ dependencies = [
  "serde_json",
  "syn 3.0.10",
  "tempfile",
+ "time",
  "tokio",
  "uuid",
  "yaml-rust2",
@@ -2128,6 +2130,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "stead-vt",
 ]
 
 [[package]]
