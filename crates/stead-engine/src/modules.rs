@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::strip::{StripError, StrippedModule, strip_typescript};
@@ -216,15 +217,36 @@ impl FolderModules {
                 message: err.to_string(),
             })?;
             let path = entry.path();
-            if !path.is_file() {
+            let file_name = match entry.file_name().into_string() {
+                Ok(name) => {
+                    if !is_entry_point_name(&name) {
+                        continue;
+                    }
+                    name
+                }
+                Err(raw_name) => {
+                    // Ignore unrelated non-UTF-8 files/subfolders that are not `.ts` entry candidates.
+                    if is_entry_point_bytes(raw_name.as_encoded_bytes()) {
+                        return Err(ModuleError::InvalidUtf8Path { path });
+                    }
+                    continue;
+                }
+            };
+
+            let meta = fs::metadata(&path).map_err(|err| ModuleError::Io {
+                path: path.clone(),
+                message: err.to_string(),
+            })?;
+            if meta.is_dir() {
                 continue;
             }
-            let Some(file_name) = entry.file_name().into_string().ok() else {
-                return Err(ModuleError::InvalidUtf8Path { path });
-            };
-            if is_entry_point_name(&file_name) {
-                entries.push(file_name);
+            if !meta.is_file() {
+                return Err(ModuleError::Io {
+                    path,
+                    message: "entry point is not a regular file".to_owned(),
+                });
             }
+            entries.push(file_name);
         }
 
         entries.sort();
@@ -256,8 +278,25 @@ impl FolderModules {
             || specifier.ends_with("/..");
 
         for candidate in candidate_paths(&normalized, is_dir_specifier) {
-            if self.root.join(&candidate).is_file() {
-                return Ok(candidate);
+            let candidate_path = self.root.join(&candidate);
+            match fs::symlink_metadata(&candidate_path) {
+                Ok(_) => {
+                    let meta = fs::metadata(&candidate_path).map_err(|err| ModuleError::Io {
+                        path: candidate_path.clone(),
+                        message: err.to_string(),
+                    })?;
+                    if meta.is_file() {
+                        return Ok(candidate);
+                    }
+                }
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(err) => {
+                    return Err(ModuleError::Io {
+                        path: candidate_path,
+                        message: err.to_string(),
+                    });
+                }
             }
         }
 
@@ -288,6 +327,10 @@ impl FolderModules {
 
 fn is_entry_point_name(name: &str) -> bool {
     name.ends_with(".ts") && !name.ends_with(".test.ts") && !name.ends_with(".d.ts")
+}
+
+fn is_entry_point_bytes(bytes: &[u8]) -> bool {
+    bytes.ends_with(b".ts") && !bytes.ends_with(b".test.ts") && !bytes.ends_with(b".d.ts")
 }
 
 fn is_relative_specifier(specifier: &str) -> bool {
@@ -338,17 +381,25 @@ fn normalize_relative(importer: &str, specifier: &str) -> Result<String, ModuleE
 
 fn candidate_paths(normalized: &str, is_dir_specifier: bool) -> Vec<String> {
     if normalized.is_empty() {
-        return vec!["index.ts".to_owned()];
+        return vec!["index.ts".to_owned(), "index.d.ts".to_owned()];
     }
     if is_dir_specifier {
-        return vec![format!("{normalized}/index.ts")];
+        return vec![
+            format!("{normalized}/index.ts"),
+            format!("{normalized}/index.d.ts"),
+        ];
     }
     if normalized.ends_with(".ts") {
         vec![normalized.to_owned()]
     } else if let Some(stem) = normalized.strip_suffix(".js") {
-        vec![format!("{stem}.ts")]
+        vec![format!("{stem}.ts"), format!("{stem}.d.ts")]
     } else {
-        vec![format!("{normalized}.ts"), format!("{normalized}/index.ts")]
+        vec![
+            format!("{normalized}.ts"),
+            format!("{normalized}.d.ts"),
+            format!("{normalized}/index.ts"),
+            format!("{normalized}/index.d.ts"),
+        ]
     }
 }
 
@@ -372,6 +423,8 @@ mod tests {
         fs::write(dir.path().join("_lib/helper.ts"), "export const n = 1;").unwrap();
         fs::create_dir_all(dir.path().join(".stead")).unwrap();
         fs::write(dir.path().join(".stead/stead.d.ts"), "").unwrap();
+        // A directory whose name happens to end with `.ts` is still skipped as a subfolder.
+        fs::create_dir_all(dir.path().join("folder.ts")).unwrap();
 
         let modules = FolderModules::open(dir.path()).unwrap();
         assert_eq!(
@@ -387,6 +440,11 @@ mod tests {
         fs::write(dir.path().join("entry.ts"), "").unwrap();
         fs::write(dir.path().join("_lib/index.ts"), "export const r = 0;").unwrap();
         fs::write(dir.path().join("_lib/helper.ts"), "export const x = 1;").unwrap();
+        fs::write(
+            dir.path().join("_lib/ambient.d.ts"),
+            "export const V: string;",
+        )
+        .unwrap();
         fs::write(dir.path().join("_lib/nested.ts"), "export const f = 9;").unwrap();
         fs::write(
             dir.path().join("_lib/nested/index.ts"),
@@ -402,8 +460,8 @@ mod tests {
             STEAD_MODULE_NAME
         );
 
-        // Explicit .ts, extensionless, .js->.ts convention, directory index.ts, bare `.`/`..`,
-        // and trailing slash preferring directory index over sibling file.
+        // Explicit .ts, extensionless, .js->.ts convention, .d.ts, directory index.ts,
+        // bare `.`/`..`, and trailing slash preferring directory index over sibling file.
         assert_eq!(
             resolver.resolve("entry.ts", "./_lib/helper.ts").unwrap(),
             "_lib/helper.ts"
@@ -415,6 +473,14 @@ mod tests {
         assert_eq!(
             resolver.resolve("entry.ts", "./_lib/helper.js").unwrap(),
             "_lib/helper.ts"
+        );
+        assert_eq!(
+            resolver.resolve("entry.ts", "./_lib/ambient.d.ts").unwrap(),
+            "_lib/ambient.d.ts"
+        );
+        assert_eq!(
+            resolver.resolve("entry.ts", "./_lib/ambient").unwrap(),
+            "_lib/ambient.d.ts"
         );
         assert_eq!(
             resolver.resolve("entry.ts", "./_lib/nested").unwrap(),

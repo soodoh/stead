@@ -238,8 +238,6 @@ impl EntryHost {
                 if !self.closure.contains_key(&resolved) {
                     let cached = folder.load_ts_module(&resolved)?;
                     self.closure.insert(resolved.clone(), cached.raw.clone());
-                    self.source_maps
-                        .insert(resolved.clone(), cached.stripped.source_map.clone());
                     queue.push_back(resolved);
                 }
             }

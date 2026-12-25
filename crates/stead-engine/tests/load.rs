@@ -1109,4 +1109,294 @@ export default workflow("bad", { onEnd: "nope" as any }, async () => {});
             if error.name.as_deref() == Some("TypeError") && error.message.contains("onEnd")
         ));
     }
+
+    // Ask kind named "__proto__" is preserved instead of silently dropped on Object.prototype.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "proto_ask.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow("proto-ask", { asks: { ["__proto__"]: "Check proto" } }, async () => {});
+"#,
+        );
+        let loaded = load_folder(dir.path()).await.unwrap();
+        let wf = loaded.workflow("proto-ask").unwrap();
+        assert_eq!(
+            wf.definition.asks.get("__proto__").map(String::as_str),
+            Some("Check proto")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broken_top_level_and_imported_ts_symlinks_fail_while_non_entry_symlinks_are_ignored() {
+    use std::os::unix::fs::symlink;
+
+    // Broken top-level `.ts` symlink fails the all-or-nothing folder load with ModuleError::Io.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "good.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow("good", {}, async () => {});
+"#,
+        );
+        symlink(
+            dir.path().join("does-not-exist.ts"),
+            dir.path().join("triage.ts"),
+        )
+        .unwrap();
+
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::Io { ref path, .. })
+                if path.file_name().and_then(|n| n.to_str()) == Some("triage.ts")
+            ),
+            "expected ModuleError::Io for broken top-level .ts symlink, got: {err:?}"
+        );
+    }
+
+    // Broken non-entry symlinks (README.md, *.test.ts, *.d.ts) are ignored.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "good.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow("good", {}, async () => {});
+"#,
+        );
+        symlink(dir.path().join("missing.md"), dir.path().join("README.md")).unwrap();
+        symlink(
+            dir.path().join("missing.ts"),
+            dir.path().join("good.test.ts"),
+        )
+        .unwrap();
+        symlink(dir.path().join("missing.d.ts"), dir.path().join("env.d.ts")).unwrap();
+
+        let loaded = load_folder(dir.path())
+            .await
+            .expect("broken non-entry symlinks should be ignored");
+        assert_eq!(loaded.entries().len(), 1);
+        assert!(loaded.workflow("good").is_some());
+    }
+
+    // Broken relative-import symlink inside `_lib/` fails with ModuleError::Io.
+    {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("_lib")).unwrap();
+        symlink(
+            dir.path().join("missing_helper.ts"),
+            dir.path().join("_lib/helper.ts"),
+        )
+        .unwrap();
+        write_file(
+            dir.path(),
+            "entry.ts",
+            r#"
+import { workflow } from "stead";
+import { x } from "./_lib/helper.ts";
+export default workflow(String(x), {}, async () => {});
+"#,
+        );
+
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::Io { ref path, .. })
+                if path.file_name().and_then(|n| n.to_str()) == Some("helper.ts")
+            ),
+            "expected ModuleError::Io for broken imported symlink, got: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_and_overlapping_dynamic_imports_preserve_module_errors() {
+    // Promise.all rejects with the first dynamic import's ModuleError even after the second import
+    // job has also failed in the same turn.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "parallel_imports.ts",
+            r#"
+import { workflow } from "stead";
+await Promise.all([import("node:fs"), import("zod")]);
+export default workflow("never", {}, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::NodeBuiltin { ref specifier, .. })
+                if specifier == "node:fs"
+            ),
+            "expected NodeBuiltin for Promise.all dynamic imports, got: {err:?}"
+        );
+    }
+
+    // Overlapping caught second dynamic import must not clobber the first dynamic import's error.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "overlap_imports.ts",
+            r#"
+import { workflow } from "stead";
+const first = import("node:fs");
+try {
+    await import("zod");
+} catch {}
+await first;
+export default workflow("never", {}, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::NodeBuiltin { ref specifier, .. })
+                if specifier == "node:fs"
+            ),
+            "expected NodeBuiltin for overlapping dynamic imports, got: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn supports_ambient_dts_type_only_imports_in_source_closure_and_hash() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "_lib/base.d.ts",
+        r#"
+export declare const BASE_TAG: string;
+export interface BaseConfig {
+    name: string;
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "_lib/ambient.d.ts",
+        r#"
+import type { BaseConfig } from "./base.d.ts";
+export const VERSION: string;
+export interface Config extends BaseConfig {
+    retries: number;
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "uses_dts.ts",
+        r#"
+import { workflow } from "stead";
+import type { Config } from "./_lib/ambient.d.ts";
+
+const makeName = (cfg?: Config): string => cfg?.name ?? "uses-dts";
+export default workflow(makeName(), {}, async () => {});
+"#,
+    );
+
+    let first = load_folder(dir.path())
+        .await
+        .expect("ambient .d.ts type-only import should load cleanly");
+    let entry = first.entry("uses_dts.ts").expect("uses_dts.ts entry");
+    assert!(entry.sources.contains_key("uses_dts.ts"));
+    assert!(entry.sources.contains_key("_lib/ambient.d.ts"));
+    assert!(entry.sources.contains_key("_lib/base.d.ts"));
+    let v1 = entry.version.clone();
+
+    // Modifying the ambient `.d.ts` file changes the entry point's version hash.
+    write_file(
+        dir.path(),
+        "_lib/ambient.d.ts",
+        r#"
+import type { BaseConfig } from "./base.d.ts";
+export const VERSION: string;
+export interface Config extends BaseConfig {
+    retries: number;
+    timeoutMs: number;
+}
+"#,
+    );
+    let second = load_folder(dir.path()).await.unwrap();
+    assert_ne!(second.entry("uses_dts.ts").unwrap().version, v1);
+}
+
+#[tokio::test]
+async fn reports_unhandled_detached_promise_rejections_with_source_mapped_stacks() {
+    // Detached unawaited async error is caught and source-mapped to the original `.ts` line.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "detached.ts",
+            "\
+import { workflow } from \"stead\";
+
+interface Pad {
+    a: number;
+    b: number;
+    c: number;
+    d: number;
+}
+
+async function init(_p?: Pad): Promise<void> {
+    await Promise.resolve();
+    throw new Error(\"detached rejection\");
+}
+
+init();
+export default workflow(\"detached\", {}, async () => {});
+",
+        );
+
+        let err = load_folder(dir.path()).await.unwrap_err();
+        let LoadError::Script { entry, error } = err else {
+            panic!("expected LoadError::Script for detached rejection, got: {err:?}");
+        };
+        assert_eq!(entry, "detached.ts");
+        assert_eq!(error.message, "detached rejection");
+        assert!(
+            error
+                .frames
+                .iter()
+                .any(|f| f.file == "detached.ts" && f.line == Some(12)),
+            "expected remapped detached.ts:12 in:\n{}",
+            error.stack
+        );
+    }
+
+    // A rejected promise that has `.catch()` attached later is not reported as unhandled.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "handled_later.ts",
+            r#"
+import { workflow } from "stead";
+const p = Promise.reject(new Error("handled"));
+p.catch(() => {});
+export default workflow("handled-later", {}, async () => {});
+"#,
+        );
+
+        let loaded = load_folder(dir.path())
+            .await
+            .expect("handled promise rejection should not fail load");
+        assert!(loaded.workflow("handled-later").is_some());
+    }
 }

@@ -128,7 +128,7 @@ export function createSteadRuntime() {
 			if (!isPlainObject(options.asks)) {
 				throw new TypeError("workflow option 'asks' must be an object");
 			}
-			const asks = {};
+			const asks = Object.create(null);
 			for (const [kind, label] of Object.entries(options.asks)) {
 				assertNonEmptyString(kind, "workflow option 'asks' key");
 				assertNonEmptyString(label, `workflow option 'asks.${kind}'`);

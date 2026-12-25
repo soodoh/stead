@@ -191,8 +191,13 @@ pub(crate) fn strip_typescript(
     source: &str,
 ) -> Result<StrippedModule, StripError> {
     let allocator = Allocator::default();
+    let source_type = if module_name.ends_with(".d.ts") {
+        SourceType::d_ts()
+    } else {
+        SourceType::ts()
+    };
     let parser_ret =
-        Source::from_str(source, SourceType::ts(), &allocator).parse_with_options(ParseOptions {
+        Source::from_str(source, source_type, &allocator).parse_with_options(ParseOptions {
             build_module_record: true,
             ..ParseOptions::default()
         });

@@ -13,8 +13,9 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::{Declared, Evaluated};
 use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, FromJs, Function,
-    JobError, Module, Object, Value,
+    JobError, Module, Object, Persistent, Value,
 };
+use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 
 use crate::definition::{DefinitionError, TriggerSpec, WorkflowDefinition};
@@ -84,12 +85,13 @@ pub(crate) trait JsEngine {
 #[derive(Debug, Default)]
 pub(crate) struct QuickJsEngine;
 
-/// Carries structured [`ModuleError`] values across `rquickjs`'s string-only loader errors without
-/// being affected by QuickJS's 255-byte error message truncation.
+/// Carries structured [`ModuleError`] values across `rquickjs`'s loader exceptions keyed by unique
+/// tag so concurrent dynamic imports never overwrite one another and QuickJS's 255-byte error
+/// truncation never strips the tag.
 #[derive(Default)]
 struct RecordedModuleError {
     next_id: u64,
-    latest: Option<(String, ModuleError)>,
+    entries: BTreeMap<String, ModuleError>,
 }
 
 impl RecordedModuleError {
@@ -97,24 +99,57 @@ impl RecordedModuleError {
         self.next_id += 1;
         let tag = format!("[stead-module-error:#{}]", self.next_id);
         let msg = format!("{tag} {err}");
-        self.latest = Some((tag, err));
+        self.entries.insert(tag, err);
         msg
     }
 
     fn take_if_matches(&mut self, message: &str) -> Option<ModuleError> {
-        let matches = self
-            .latest
-            .as_ref()
-            .is_some_and(|(tag, _)| message.contains(tag));
-        if matches {
-            self.latest.take().map(|(_, err)| err)
+        let matched_tag = self
+            .entries
+            .keys()
+            .find(|tag| message.contains(tag.as_str()))
+            .cloned()?;
+        self.entries.remove(&matched_tag)
+    }
+}
+
+/// Tracks promises that rejected without a handler during module evaluation.
+#[derive(Default)]
+struct UnhandledRejections {
+    pending: Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)>,
+}
+
+impl UnhandledRejections {
+    fn track<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        promise: Value<'js>,
+        reason: Value<'js>,
+        handled: bool,
+    ) {
+        if handled {
+            if let Some(pos) = self.pending.iter().position(|(saved_promise, _)| {
+                saved_promise
+                    .clone()
+                    .restore(ctx)
+                    .is_ok_and(|p| p == promise)
+            }) {
+                self.pending.remove(pos);
+            }
         } else {
-            None
+            self.pending.push((
+                Persistent::save(ctx, promise),
+                Persistent::save(ctx, reason),
+            ));
         }
     }
 
-    fn take_any(&mut self) -> Option<ModuleError> {
-        self.latest.take().map(|(_, err)| err)
+    fn take_first(&mut self) -> Option<Persistent<Value<'static>>> {
+        self.pending.drain(..).next().map(|(_, reason)| reason)
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
     }
 }
 
@@ -164,6 +199,109 @@ impl<H: ModuleHost + 'static> Loader for HostLoader<H> {
     }
 }
 
+/// Bundles the QuickJS context with the host and recorded module errors for error mapping and JSON
+/// extraction within one evaluation turn.
+struct EvalCtx<'a, 'js, H> {
+    ctx: &'a Ctx<'js>,
+    host: &'a Rc<RefCell<H>>,
+    recorded: &'a Rc<RefCell<RecordedModuleError>>,
+}
+
+impl<'a, 'js, H: ModuleHost> EvalCtx<'a, 'js, H> {
+    fn new(
+        ctx: &'a Ctx<'js>,
+        host: &'a Rc<RefCell<H>>,
+        recorded: &'a Rc<RefCell<RecordedModuleError>>,
+    ) -> Self {
+        Self {
+            ctx,
+            host,
+            recorded,
+        }
+    }
+
+    fn catch<T>(&self, result: rquickjs::Result<T>) -> Result<T, EngineError> {
+        result
+            .catch(self.ctx)
+            .map_err(|err| self.map_caught_error(err))
+    }
+
+    fn map_caught_error(&self, err: CaughtError<'js>) -> EngineError {
+        match err {
+            CaughtError::Exception(exc) => self.classify_exception(&exc),
+            CaughtError::Value(val) => self.map_thrown_value(val),
+            CaughtError::Error(err) => EngineError::Runtime(err.to_string()),
+        }
+    }
+
+    fn map_thrown_value(&self, val: Value<'js>) -> EngineError {
+        if let Some(obj) = val.as_object()
+            && let Some(exc) = Exception::from_object(obj.clone())
+        {
+            return self.classify_exception(&exc);
+        }
+        let message = Coerced::<String>::from_js(self.ctx, val.clone())
+            .map(|s| s.0)
+            .unwrap_or_else(|_| format!("{val:?}"));
+        if let Some(module_err) = self.recorded.borrow_mut().take_if_matches(&message) {
+            return EngineError::Module(module_err);
+        }
+        EngineError::Script(JsError {
+            name: None,
+            message,
+            stack: String::new(),
+            frames: Vec::new(),
+        })
+    }
+
+    fn classify_exception(&self, exc: &Exception<'_>) -> EngineError {
+        let name = exc
+            .as_object()
+            .get::<_, Option<Coerced<String>>>("name")
+            .ok()
+            .flatten()
+            .map(|s| s.0);
+        let message = exc.message().unwrap_or_default();
+        if let Some(module_err) = self.recorded.borrow_mut().take_if_matches(&message) {
+            return EngineError::Module(module_err);
+        }
+        let raw_stack = exc.stack().unwrap_or_default();
+        let mapped = self.host.borrow().remap_stack(&raw_stack);
+        EngineError::Script(JsError {
+            name,
+            message,
+            stack: mapped.stack,
+            frames: mapped.frames,
+        })
+    }
+
+    fn to_json<T: DeserializeOwned>(
+        &self,
+        val: Value<'js>,
+        entry_path: &str,
+        not_serializable_reason: impl FnOnce() -> String,
+        invalid_json_reason: impl FnOnce(serde_json::Error) -> String,
+    ) -> Result<T, EngineError> {
+        let Some(json_str) = self.catch(self.ctx.json_stringify(val))? else {
+            return Err(EngineError::Definition(
+                DefinitionError::InvalidDefinition {
+                    entry: entry_path.to_owned(),
+                    reason: not_serializable_reason(),
+                },
+            ));
+        };
+        let json_text = json_str
+            .to_string()
+            .map_err(|err| EngineError::Runtime(err.to_string()))?;
+        serde_json::from_str(&json_text).map_err(|err| {
+            EngineError::Definition(DefinitionError::InvalidDefinition {
+                entry: entry_path.to_owned(),
+                reason: invalid_json_reason(err),
+            })
+        })
+    }
+}
+
 impl JsEngine for QuickJsEngine {
     async fn load_entry<H: ModuleHost + 'static>(
         &self,
@@ -176,6 +314,7 @@ impl JsEngine for QuickJsEngine {
             .map_err(EngineError::Module)?;
 
         let recorded = Rc::new(RefCell::new(RecordedModuleError::default()));
+        let unhandled = Rc::new(RefCell::new(UnhandledRejections::default()));
 
         let rt = AsyncRuntime::new().map_err(|err| EngineError::Runtime(err.to_string()))?;
         rt.set_loader(
@@ -189,120 +328,127 @@ impl JsEngine for QuickJsEngine {
             },
         )
         .await;
+        {
+            let unhandled_tracker = Rc::clone(&unhandled);
+            rt.set_host_promise_rejection_tracker(Some(Box::new(
+                move |ctx, promise, reason, handled| {
+                    unhandled_tracker
+                        .borrow_mut()
+                        .track(&ctx, promise, reason, handled);
+                },
+            )))
+            .await;
+        }
 
         let ctx = AsyncContext::full(&rt)
             .await
             .map_err(|err| EngineError::Runtime(err.to_string()))?;
 
-        let entry_owned = entry_path.to_owned();
-        let host_for_eval = Rc::clone(&host);
-        let recorded_for_eval = Rc::clone(&recorded);
+        let result = run_entry(
+            &rt,
+            &ctx,
+            entry_path,
+            entry_source,
+            &host,
+            &recorded,
+            &unhandled,
+        )
+        .await;
 
-        let eval_result = ctx
-            .async_with(
-                async |ctx| -> Result<Vec<WorkflowDefinition>, EngineError> {
-                    let is_workflow =
-                        install_stead_module(&ctx, &host_for_eval, &recorded_for_eval).await?;
-
-                    let declared = Module::declare(ctx.clone(), entry_owned.as_str(), entry_source)
-                        .catch(&ctx)
-                        .map_err(|err| {
-                            map_caught_error(&ctx, err, &host_for_eval, &recorded_for_eval)
-                        })?;
-
-                    let (evaluated, promise) = declared.eval().catch(&ctx).map_err(|err| {
-                        map_caught_error(&ctx, err, &host_for_eval, &recorded_for_eval)
-                    })?;
-
-                    promise
-                        .into_future::<Value>()
-                        .await
-                        .catch(&ctx)
-                        .map_err(|err| {
-                            map_caught_error(&ctx, err, &host_for_eval, &recorded_for_eval)
-                        })?;
-
-                    extract_definitions(
-                        &ctx,
-                        &entry_owned,
-                        &evaluated,
-                        &is_workflow,
-                        &host_for_eval,
-                        &recorded_for_eval,
-                    )
-                },
-            )
-            .await;
-
-        let defs = match eval_result {
-            Ok(inner) => inner?,
-            Err(job_err) => return Err(map_job_error(&ctx, job_err, &host, &recorded).await),
-        };
-
-        if let Err(job_err) = rt.idle().await {
-            return Err(map_job_error(&ctx, job_err, &host, &recorded).await);
-        }
-
+        // Release all Persistent JS handles and tracker closures before dropping the context/runtime.
+        unhandled.borrow_mut().clear();
+        rt.set_host_promise_rejection_tracker(None).await;
         drop(ctx);
         drop(rt);
-        Ok(defs)
+        result
     }
 }
 
-async fn install_stead_module<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
+async fn run_entry<H: ModuleHost + 'static>(
+    rt: &AsyncRuntime,
+    ctx: &AsyncContext,
+    entry_path: &str,
+    entry_source: String,
     host: &Rc<RefCell<H>>,
     recorded: &Rc<RefCell<RecordedModuleError>>,
+    unhandled: &Rc<RefCell<UnhandledRejections>>,
+) -> Result<Vec<WorkflowDefinition>, EngineError> {
+    let entry_owned = entry_path.to_owned();
+    let host_for_eval = Rc::clone(host);
+    let recorded_for_eval = Rc::clone(recorded);
+
+    let eval_result = ctx
+        .async_with(
+            async |ctx| -> Result<Vec<WorkflowDefinition>, EngineError> {
+                let eval = EvalCtx::new(&ctx, &host_for_eval, &recorded_for_eval);
+                let is_workflow = install_stead_module(&eval).await?;
+
+                let declared = eval.catch(Module::declare(
+                    ctx.clone(),
+                    entry_owned.as_str(),
+                    entry_source,
+                ))?;
+                let (evaluated, promise) = eval.catch(declared.eval())?;
+                eval.catch(promise.into_future::<Value>().await)?;
+
+                extract_definitions(&eval, &entry_owned, &evaluated, &is_workflow)
+            },
+        )
+        .await;
+
+    let defs = match eval_result {
+        Ok(inner) => inner?,
+        Err(job_err) => return Err(map_job_error(ctx, job_err, host, recorded).await),
+    };
+
+    if let Err(job_err) = rt.idle().await {
+        return Err(map_job_error(ctx, job_err, host, recorded).await);
+    }
+
+    let first_unhandled = unhandled.borrow_mut().take_first();
+    if let Some(reason) = first_unhandled {
+        let err = ctx
+            .with(|ctx| {
+                let eval = EvalCtx::new(&ctx, host, recorded);
+                match reason.restore(&ctx) {
+                    Ok(val) => eval.map_thrown_value(val),
+                    Err(err) => EngineError::Runtime(err.to_string()),
+                }
+            })
+            .await;
+        return Err(err);
+    }
+
+    Ok(defs)
+}
+
+async fn install_stead_module<'js, H: ModuleHost>(
+    eval: &EvalCtx<'_, 'js, H>,
 ) -> Result<Function<'js>, EngineError> {
-    let internal = Module::declare(ctx.clone(), STEAD_INTERNAL_MODULE, STEAD_INTERNAL_SOURCE)
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-    let (evaluated, promise) = internal
-        .eval()
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-    promise
-        .into_future::<Value>()
-        .await
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let internal = eval.catch(Module::declare(
+        eval.ctx.clone(),
+        STEAD_INTERNAL_MODULE,
+        STEAD_INTERNAL_SOURCE,
+    ))?;
+    let (evaluated, promise) = eval.catch(internal.eval())?;
+    eval.catch(promise.into_future::<Value>().await)?;
 
-    let create_runtime: Function<'js> = evaluated
-        .get("createSteadRuntime")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-    let runtime_obj: Object<'js> = create_runtime
-        .call(())
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-    let exports: Object<'js> = runtime_obj
-        .get("exports")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-    let is_workflow: Function<'js> = runtime_obj
-        .get("isWorkflow")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let create_runtime: Function<'js> = eval.catch(evaluated.get("createSteadRuntime"))?;
+    let runtime_obj: Object<'js> = eval.catch(create_runtime.call(()))?;
+    let exports: Object<'js> = eval.catch(runtime_obj.get("exports"))?;
+    let is_workflow: Function<'js> = eval.catch(runtime_obj.get("isWorkflow"))?;
 
-    let globals = ctx.globals();
-    globals
-        .set(STEAD_BRIDGE_GLOBAL, exports)
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let globals = eval.ctx.globals();
+    eval.catch(globals.set(STEAD_BRIDGE_GLOBAL, exports))?;
 
     let public_res = async {
-        let public = Module::declare(ctx.clone(), STEAD_MODULE_NAME, STEAD_PUBLIC_SOURCE)
-            .catch(ctx)
-            .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-        let (_evaluated, promise) = public
-            .eval()
-            .catch(ctx)
-            .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-        promise
-            .into_future::<Value>()
-            .await
-            .catch(ctx)
-            .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+        let public = eval.catch(Module::declare(
+            eval.ctx.clone(),
+            STEAD_MODULE_NAME,
+            STEAD_PUBLIC_SOURCE,
+        ))?;
+        let (_evaluated, promise) = eval.catch(public.eval())?;
+        eval.catch(promise.into_future::<Value>().await)?;
         Ok(())
     }
     .await;
@@ -319,99 +465,24 @@ async fn map_job_error<H: ModuleHost>(
     host: &Rc<RefCell<H>>,
     recorded: &Rc<RefCell<RecordedModuleError>>,
 ) -> EngineError {
-    ctx.with(|ctx| match job_err.into_value(&ctx) {
-        Ok(val) => map_thrown_value(&ctx, val, host, recorded),
-        Err(err) => EngineError::Runtime(err.to_string()),
+    ctx.with(|ctx| {
+        let eval = EvalCtx::new(&ctx, host, recorded);
+        match job_err.into_value(&ctx) {
+            Ok(val) => eval.map_thrown_value(val),
+            Err(err) => EngineError::Runtime(err.to_string()),
+        }
     })
     .await
 }
 
-fn map_caught_error<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
-    err: CaughtError<'js>,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
-) -> EngineError {
-    match err {
-        CaughtError::Exception(exc) => classify_exception(&exc, host, recorded),
-        CaughtError::Value(val) => map_thrown_value(ctx, val, host, recorded),
-        CaughtError::Error(err) => {
-            if let Some(module_err) = recorded.borrow_mut().take_any() {
-                return EngineError::Module(module_err);
-            }
-            EngineError::Runtime(err.to_string())
-        }
-    }
-}
-
-fn map_thrown_value<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
-    val: Value<'js>,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
-) -> EngineError {
-    if let Some(obj) = val.as_object()
-        && let Some(exc) = Exception::from_object(obj.clone())
-    {
-        return classify_exception(&exc, host, recorded);
-    }
-    let message = Coerced::<String>::from_js(ctx, val.clone())
-        .map(|s| s.0)
-        .unwrap_or_else(|_| format!("{val:?}"));
-    if let Some(module_err) = recorded.borrow_mut().take_if_matches(&message) {
-        return EngineError::Module(module_err);
-    }
-    EngineError::Script(JsError {
-        name: None,
-        message,
-        stack: String::new(),
-        frames: Vec::new(),
-    })
-}
-
-fn classify_exception<H: ModuleHost>(
-    exc: &Exception<'_>,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
-) -> EngineError {
-    let name = exc
-        .as_object()
-        .get::<_, Option<Coerced<String>>>("name")
-        .ok()
-        .flatten()
-        .map(|s| s.0);
-    let message = exc.message().unwrap_or_default();
-    if let Some(module_err) = recorded.borrow_mut().take_if_matches(&message) {
-        return EngineError::Module(module_err);
-    }
-    let raw_stack = exc.stack().unwrap_or_default();
-    let mapped = host.borrow().remap_stack(&raw_stack);
-    EngineError::Script(JsError {
-        name,
-        message,
-        stack: mapped.stack,
-        frames: mapped.frames,
-    })
-}
-
 fn extract_definitions<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
+    eval: &EvalCtx<'_, 'js, H>,
     entry_path: &str,
     module: &Module<'js, Evaluated>,
     is_workflow: &Function<'js>,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
 ) -> Result<Vec<WorkflowDefinition>, EngineError> {
-    let ns = module
-        .namespace()
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-
-    let has_default = ns
-        .contains_key("default")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-    if !has_default {
+    let ns = eval.catch(module.namespace())?;
+    if !eval.catch(ns.contains_key("default"))? {
         return Err(EngineError::Definition(
             DefinitionError::MissingDefaultExport {
                 entry: entry_path.to_owned(),
@@ -419,11 +490,7 @@ fn extract_definitions<'js, H: ModuleHost>(
         ));
     }
 
-    let default_val: Value<'js> = ns
-        .get("default")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-
+    let default_val: Value<'js> = eval.catch(ns.get("default"))?;
     if default_val.is_undefined() || default_val.is_null() {
         return Err(EngineError::Definition(
             DefinitionError::InvalidDefaultExport {
@@ -438,11 +505,7 @@ fn extract_definitions<'js, H: ModuleHost>(
     let items: Vec<Value<'js>> = if let Some(arr) = default_val.as_array() {
         let mut out = Vec::with_capacity(arr.len());
         for idx in 0..arr.len() {
-            let item: Value<'js> = arr
-                .get(idx)
-                .catch(ctx)
-                .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-            out.push(item);
+            out.push(eval.catch(arr.get(idx))?);
         }
         out
     } else {
@@ -452,12 +515,10 @@ fn extract_definitions<'js, H: ModuleHost>(
     let mut definitions = Vec::with_capacity(items.len());
     for item in items {
         definitions.push(decode_workflow_definition(
-            ctx,
+            eval,
             entry_path,
             item,
             is_workflow,
-            host,
-            recorded,
         )?);
     }
 
@@ -465,17 +526,12 @@ fn extract_definitions<'js, H: ModuleHost>(
 }
 
 fn decode_workflow_definition<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
+    eval: &EvalCtx<'_, 'js, H>,
     entry_path: &str,
     value: Value<'js>,
     is_workflow: &Function<'js>,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
 ) -> Result<WorkflowDefinition, EngineError> {
-    let valid: bool = is_workflow
-        .call((value.clone(),))
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let valid: bool = eval.catch(is_workflow.call((value.clone(),)))?;
     if !valid {
         return Err(EngineError::Definition(
             DefinitionError::InvalidDefaultExport {
@@ -488,28 +544,16 @@ fn decode_workflow_definition<'js, H: ModuleHost>(
     let obj = value
         .into_object()
         .expect("isWorkflow only returns true for plain objects");
-    let name: String = obj
-        .get("name")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-    let options: Object<'js> = obj
-        .get("options")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let name: String = eval.catch(obj.get("name"))?;
+    let options: Object<'js> = eval.catch(obj.get("options"))?;
 
-    let payload = extract_optional_schema(ctx, entry_path, &options, "payload", host, recorded)?;
-    let returns = extract_optional_schema(ctx, entry_path, &options, "returns", host, recorded)?;
-    let triggers = extract_triggers(ctx, entry_path, &options, host, recorded)?;
-    let resume_after = extract_resume_after(ctx, &options, host, recorded)?;
-    let asks = extract_asks(ctx, &options, host, recorded)?;
-    let concurrency: Option<u32> = options
-        .get("concurrency")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
-    let on_end_val: Value<'js> = options
-        .get("onEnd")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let payload = extract_optional_schema(eval, entry_path, &options, "payload")?;
+    let returns = extract_optional_schema(eval, entry_path, &options, "returns")?;
+    let triggers = extract_triggers(eval, entry_path, &options)?;
+    let resume_after = extract_resume_after(eval, &options)?;
+    let asks = extract_asks(eval, &options)?;
+    let concurrency: Option<u32> = eval.catch(options.get("concurrency"))?;
+    let on_end_val: Value<'js> = eval.catch(options.get("onEnd"))?;
     let has_on_end = on_end_val.is_function();
 
     Ok(WorkflowDefinition {
@@ -525,31 +569,20 @@ fn decode_workflow_definition<'js, H: ModuleHost>(
 }
 
 fn extract_optional_schema<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
+    eval: &EvalCtx<'_, 'js, H>,
     entry_path: &str,
     options: &Object<'js>,
     key: &str,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
 ) -> Result<Option<JsonValue>, EngineError> {
-    let val: Value<'js> = options
-        .get(key)
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let val: Value<'js> = eval.catch(options.get(key))?;
     if val.is_undefined() {
         return Ok(None);
     }
 
     let schema_val = if let Some(obj) = val.as_object() {
-        let to_json_val: Value<'js> = obj
-            .get("toJSONSchema")
-            .catch(ctx)
-            .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+        let to_json_val: Value<'js> = eval.catch(obj.get("toJSONSchema"))?;
         if let Some(to_json_fn) = to_json_val.into_function() {
-            to_json_fn
-                .call::<_, Value<'js>>((rquickjs::function::This(obj.clone()),))
-                .catch(ctx)
-                .map_err(|err| map_caught_error(ctx, err, host, recorded))?
+            eval.catch(to_json_fn.call::<_, Value<'js>>((rquickjs::function::This(obj.clone()),)))?
         } else {
             val
         }
@@ -557,97 +590,49 @@ fn extract_optional_schema<'js, H: ModuleHost>(
         val
     };
 
-    let Some(json_str) = ctx
-        .json_stringify(schema_val)
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?
-    else {
-        return Err(EngineError::Definition(
-            DefinitionError::InvalidDefinition {
-                entry: entry_path.to_owned(),
-                reason: format!("workflow option '{key}' did not serialize to JSON Schema"),
-            },
-        ));
-    };
-
-    let json_text = json_str
-        .to_string()
-        .map_err(|err| EngineError::Runtime(err.to_string()))?;
-    let parsed: JsonValue = serde_json::from_str(&json_text).map_err(|err| {
-        EngineError::Definition(DefinitionError::InvalidDefinition {
-            entry: entry_path.to_owned(),
-            reason: format!("workflow option '{key}' produced invalid JSON: {err}"),
-        })
-    })?;
+    let parsed: JsonValue = eval.to_json(
+        schema_val,
+        entry_path,
+        || format!("workflow option '{key}' did not serialize to JSON Schema"),
+        |err| format!("workflow option '{key}' produced invalid JSON: {err}"),
+    )?;
     Ok(Some(parsed))
 }
 
 fn extract_triggers<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
+    eval: &EvalCtx<'_, 'js, H>,
     entry_path: &str,
     options: &Object<'js>,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
 ) -> Result<Vec<TriggerSpec>, EngineError> {
-    let val: Value<'js> = options
-        .get("triggers")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let val: Value<'js> = eval.catch(options.get("triggers"))?;
     if val.is_undefined() {
         return Ok(Vec::new());
     }
-    let Some(json_str) = ctx
-        .json_stringify(val)
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?
-    else {
-        return Err(EngineError::Definition(
-            DefinitionError::InvalidDefinition {
-                entry: entry_path.to_owned(),
-                reason: "workflow option 'triggers' could not be serialized".to_owned(),
-            },
-        ));
-    };
-    let json_text = json_str
-        .to_string()
-        .map_err(|err| EngineError::Runtime(err.to_string()))?;
-    serde_json::from_str(&json_text).map_err(|err| {
-        EngineError::Definition(DefinitionError::InvalidDefinition {
-            entry: entry_path.to_owned(),
-            reason: format!("invalid trigger specification: {err}"),
-        })
-    })
+    eval.to_json(
+        val,
+        entry_path,
+        || "workflow option 'triggers' could not be serialized".to_owned(),
+        |err| format!("invalid trigger specification: {err}"),
+    )
 }
 
 fn extract_resume_after<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
+    eval: &EvalCtx<'_, 'js, H>,
     options: &Object<'js>,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
 ) -> Result<Option<Vec<String>>, EngineError> {
-    let val: Value<'js> = options
-        .get("resumeAfter")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let val: Value<'js> = eval.catch(options.get("resumeAfter"))?;
     if val.is_undefined() {
         return Ok(None);
     }
-    let list: Vec<String> = Vec::<String>::from_js(ctx, val)
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let list: Vec<String> = eval.catch(Vec::<String>::from_js(eval.ctx, val))?;
     Ok(Some(list))
 }
 
 fn extract_asks<'js, H: ModuleHost>(
-    ctx: &Ctx<'js>,
+    eval: &EvalCtx<'_, 'js, H>,
     options: &Object<'js>,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
 ) -> Result<BTreeMap<String, String>, EngineError> {
-    let val: Value<'js> = options
-        .get("asks")
-        .catch(ctx)
-        .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+    let val: Value<'js> = eval.catch(options.get("asks"))?;
     if val.is_undefined() {
         return Ok(BTreeMap::new());
     }
@@ -656,9 +641,7 @@ fn extract_asks<'js, H: ModuleHost>(
     };
     let mut asks = BTreeMap::new();
     for entry in obj.props::<String, String>() {
-        let (kind, label) = entry
-            .catch(ctx)
-            .map_err(|err| map_caught_error(ctx, err, host, recorded))?;
+        let (kind, label) = eval.catch(entry)?;
         asks.insert(kind, label);
     }
     Ok(asks)
