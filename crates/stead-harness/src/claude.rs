@@ -4,7 +4,8 @@
 //! It covers text, visible reasoning and tool calls, prompts, steering and interrupts, and how
 //! the user stays in control: approvals, questions, access levels, plan mode, the model and its
 //! effort, and the commands and skills Claude offers. It also reports Subagents, Background work,
-//! todos, usage and limits, the session's title and Fresh sessions, and launches one-shots.
+//! todos, usage and limits, the session's title, Fresh sessions, native Rewind and native Fork,
+//! and launches one-shots.
 //!
 //! # Anchors
 //!
@@ -50,7 +51,7 @@ use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersio
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel,
-    SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
+    SubagentScope, SwitchCause, ToolCallId, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
@@ -126,6 +127,18 @@ pub struct ClaudeAdapter {
     sent_messages: BTreeMap<String, SentMessage>,
     #[serde(default)]
     background: Background,
+    /// Commands held back after a Rewind restart was staged, so Steady gives them to the next
+    /// process once this one exits.
+    #[serde(default)]
+    held_commands: Vec<CommandId>,
+    /// Whether Claude has started a real Turn in this process (and therefore saved the session
+    /// file on disk). Defaults to `true` for blobs saved before this field existed.
+    #[serde(default = "saved_by_default")]
+    session_saved: bool,
+}
+
+fn saved_by_default() -> bool {
+    true
 }
 
 /// A message Claude hasn't echoed.
@@ -235,6 +248,8 @@ impl ClaudeAdapter {
             version_notice: SessionVersionNotice::default(),
             sent_messages: BTreeMap::new(),
             background: Background::default(),
+            held_commands: Vec::new(),
+            session_saved: false,
         };
         let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
         adapter.write_protocol(initialize);
@@ -244,6 +259,34 @@ impl ClaudeAdapter {
         let usage = adapter.control_request(ControlRequest::GetUsage, json!({}));
         adapter.write_protocol(usage);
         adapter
+    }
+
+    /// Records the parent session that this process forks from, so the adapter emits
+    /// [`EventKind::SessionSwitched`] with [`SwitchCause::Fork`] when the forked session starts
+    /// and validates that [`headless_launch_spec`](Adapter::headless_launch_spec) forks that
+    /// session.
+    #[must_use]
+    pub fn with_fork_origin(mut self, parent_session_id: NativeSessionId) -> Self {
+        self.identity.set_fork_origin(parent_session_id);
+        self
+    }
+
+    /// Arms a pending native Rewind cut at `anchor` for a resumed Claude process.
+    ///
+    /// [`headless_launch_spec`](Adapter::headless_launch_spec) includes `--resume-session-at`
+    /// with `anchor`, and [`pending_rewind`](Self::pending_rewind) keeps returning `anchor` in
+    /// serialized state until a Turn persists a new record to Claude's transcript (or the
+    /// conversation moves to a Fresh session).
+    #[must_use]
+    pub fn with_pending_rewind(mut self, anchor: Anchor) -> Self {
+        self.identity.set_pending_rewind(anchor);
+        self
+    }
+
+    /// The `claude_uuid` cut point of any pending native Rewind that has not yet been persisted
+    /// to Claude's transcript.
+    pub fn pending_rewind(&self) -> Option<&Anchor> {
+        self.identity.pending_rewind()
     }
 
     /// Registers a control request with these `fields` and returns its bytes.
@@ -548,6 +591,14 @@ impl ClaudeAdapter {
             capabilities,
         };
         self.emit(None, None, started);
+        if let Some(from) = self.identity.take_fork_origin() {
+            let switched = EventKind::SessionSwitched {
+                from,
+                to: self.session_id.clone(),
+                cause: SwitchCause::Fork,
+            };
+            self.emit(None, None, switched);
+        }
         if let Some(notice) = notice {
             self.outputs.push_back(AdapterOutput::event(notice));
         }
@@ -561,6 +612,7 @@ impl ClaudeAdapter {
     }
 
     fn handle_init(&mut self, init: wire::Init) {
+        self.session_saved = true;
         self.follow_session(init.session_id);
         if !self.turn_active {
             let takes_messages = !init.user_message_uuids.is_empty();
@@ -801,6 +853,7 @@ impl ClaudeAdapter {
         if let Some((command_id, _)) = self.take_message(uuid) {
             self.forget_fresh_session(uuid);
             self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
+            self.maybe_request_rewind_exit();
         }
     }
 
@@ -811,6 +864,23 @@ impl ClaudeAdapter {
         )
     }
 
+    /// Whether a command must wait for the rewound process rather than run on this one.
+    fn holds_for_rewind(&self, body: &CommandBody) -> bool {
+        self.identity.needs_rewind_restart()
+            && match body {
+                CommandBody::Prompt { .. }
+                | CommandBody::Compact { .. }
+                | CommandBody::Rename { .. }
+                | CommandBody::FreshSession
+                | CommandBody::SetAccessLevel { .. }
+                | CommandBody::SetPlanMode { .. }
+                | CommandBody::SetModel { .. }
+                | CommandBody::SetEffort { .. } => true,
+                CommandBody::Steer { .. } => !self.turn_active,
+                _ => false,
+            }
+    }
+
     /// Carries out a command. Returns the bytes to write for it, if it takes any, or why it
     /// can't be done.
     fn carry_out(
@@ -818,6 +888,10 @@ impl ClaudeAdapter {
         command_id: &CommandId,
         body: CommandBody,
     ) -> Result<Option<Vec<u8>>, String> {
+        if self.holds_for_rewind(&body) {
+            self.held_commands.push(command_id.clone());
+            return Ok(None);
+        }
         Ok(Some(match body {
             CommandBody::Prompt { content } => self.message(command_id, content, None),
             // `now` would end the Turn, unless the message had a human `origin`, and `later`
@@ -880,7 +954,11 @@ impl ClaudeAdapter {
             CommandBody::StopSubagent { subagent } => self.stop_subagent(&subagent)?,
             CommandBody::BackgroundSubagent { subagent } => self.background_subagent(&subagent)?,
             CommandBody::StopBackgroundWork { work } => self.stop_background_work(&work)?,
-            CommandBody::SteerSubagent { .. } | CommandBody::RewindTo { .. } => {
+            CommandBody::RewindTo { anchor } => {
+                self.rewind_to(anchor)?;
+                return Ok(None);
+            }
+            CommandBody::SteerSubagent { .. } => {
                 return Err("Stead can't do that with Claude yet.".to_owned());
             }
         }))
@@ -904,6 +982,9 @@ impl ClaudeAdapter {
                 return;
             }
             self.background.refine_from_result(&result);
+            if !result.is_unstarted_error() {
+                self.session_saved = true;
+            }
         }
         self.ensure_turn(None);
         self.close_stream(None);
@@ -913,9 +994,11 @@ impl ClaudeAdapter {
         self.turn_active = false;
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
+        self.maybe_request_rewind_exit();
     }
 
     fn handle_user(&mut self, user: wire::User) {
+        self.session_saved = true;
         if let Some(run_id) = user.ended_run() {
             self.background.forget_ended(run_id);
         }
@@ -926,8 +1009,11 @@ impl ClaudeAdapter {
         let anchor = user.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
         if is_echo {
-            if scope.is_none() && !self.turn_active {
-                self.background.begin_turn(true);
+            if scope.is_none() {
+                self.identity.settle_rewind();
+                if !self.turn_active {
+                    self.background.begin_turn(true);
+                }
             }
             self.ensure_turn(scope);
             let sent = user.uuid.and_then(|uuid| self.take_message(&uuid));
@@ -1027,6 +1113,7 @@ impl ClaudeAdapter {
     fn handle_stream_event(&mut self, event: wire::StreamEvent, scope: Option<SubagentScope>) {
         match event {
             wire::StreamEvent::MessageStart { message } => {
+                self.session_saved = true;
                 if scope.is_none()
                     && let Some(model) = message.model
                 {
@@ -1132,8 +1219,12 @@ impl ClaudeAdapter {
     }
 
     fn handle_assistant(&mut self, assistant: wire::Assistant) {
+        self.session_saved = true;
         let scope = self.scope_of(assistant.agent_id.as_deref(), assistant.parent_tool_use_id);
         let scope = scope.as_ref();
+        if scope.is_none() {
+            self.identity.settle_rewind();
+        }
         let anchor = assistant.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
         self.ensure_turn(scope);
@@ -1247,6 +1338,8 @@ impl Adapter for ClaudeAdapter {
             Capability::StopSubagent,
             Capability::BackgroundSubagent,
             Capability::StopBackgroundWork,
+            Capability::Rewind,
+            Capability::Fork,
         ])
     }
 
@@ -1275,7 +1368,12 @@ impl Adapter for ClaudeAdapter {
     ) -> Result<LaunchSpec, LaunchError> {
         request.check_access_level(&self.static_capabilities())?;
         request.check_settings(self.launch_settings())?;
-        launch::headless(&self.session_id, request)
+        launch::headless(
+            &self.session_id,
+            self.identity.fork_origin(),
+            self.identity.pending_rewind(),
+            request,
+        )
     }
 
     fn one_shot_launch_spec(
@@ -1316,6 +1414,14 @@ impl Adapter for ClaudeAdapter {
             Ok(None) => {}
             Err(problem) => self.emit_notice(NoticeLevel::Warning, problem),
         }
+    }
+
+    fn held_commands(&self) -> Vec<CommandId> {
+        self.held_commands.clone()
+    }
+
+    fn has_saved_session(&self) -> bool {
+        self.session_saved
     }
 
     fn tick(&mut self, _now: ClockTick) {}

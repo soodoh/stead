@@ -1,7 +1,7 @@
 //! Reading the records of one transcript, forwards for events and discovery, and backwards for
 //! the growth check.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::capabilities::HarnessVersion;
+use crate::event::Anchor;
 use crate::jsonl;
 use crate::time::Timestamp;
 use crate::tool_output::output_text;
@@ -310,6 +311,107 @@ pub(super) fn endings(path: &Path, ids: &BTreeSet<&str>) -> io::Result<Vec<Recor
         }
     })?;
     Ok(endings)
+}
+
+/// The `source_uuid` of a queued prompt, when present and non-empty.
+fn queued_source_uuid(value: &Value) -> Option<&str> {
+    is_queued_prompt(value)
+        .then(|| value["attachment"]["source_uuid"].as_str())
+        .flatten()
+        .filter(|uuid| !uuid.is_empty())
+}
+
+/// Whether any record in `records` carries `forkedFrom` pointing to `parent_session_id`.
+pub(super) fn has_forked_from(records: &[Record], parent_session_id: &str) -> bool {
+    records
+        .iter()
+        .any(|record| record.value["forkedFrom"]["sessionId"].as_str() == Some(parent_session_id))
+}
+
+/// Builds the anchor translation map from a forked transcript whose copied records carry
+/// `forkedFrom: { sessionId, messageUuid }` pointing to `parent_session_id`.
+pub(super) fn fork_map_from_metadata(
+    records: &[Record],
+    rewound: &[bool],
+    parent_session_id: &str,
+) -> BTreeMap<Anchor, Anchor> {
+    let mut map = BTreeMap::new();
+    for (record, _) in records
+        .iter()
+        .zip(rewound)
+        .filter(|(record, is_rewound)| !*is_rewound && holds_items(&record.value))
+    {
+        if record.value["forkedFrom"]["sessionId"].as_str() != Some(parent_session_id) {
+            continue;
+        }
+        // A record separated from `mergedSendUuids` keeps the uuid it was sent with.
+        if joined(&record.value).any(|sent| sent == record.uuid) {
+            if !record.uuid.is_empty() {
+                map.insert(
+                    Anchor::claude_uuid(&record.uuid),
+                    Anchor::claude_uuid(&record.uuid),
+                );
+            }
+            continue;
+        }
+        // A queued prompt with `source_uuid` is anchored by `source_uuid` in both sessions.
+        if let Some(sent) = queued_source_uuid(&record.value) {
+            map.insert(Anchor::claude_uuid(sent), Anchor::claude_uuid(sent));
+            continue;
+        }
+        if let Some(old) = record.value["forkedFrom"]["messageUuid"]
+            .as_str()
+            .filter(|uuid| !uuid.is_empty())
+        {
+            let new = record.anchor();
+            if !new.is_empty() {
+                map.insert(Anchor::claude_uuid(old), Anchor::claude_uuid(new));
+            }
+        }
+        // Unsplit joined prompts still resolve each merged send uuid in the forked transcript.
+        for sent in joined(&record.value).filter(|uuid| !uuid.is_empty()) {
+            map.entry(Anchor::claude_uuid(sent))
+                .or_insert_with(|| Anchor::claude_uuid(sent));
+        }
+    }
+    map
+}
+
+/// Builds the identity anchor translation map for a CLI `--fork-session` transcript that copied
+/// records from `parent_records` with their original UUIDs and no matching `forkedFrom`.
+pub(super) fn fork_map_against_parent(
+    parent_records: &[Record],
+    fork_records: &[Record],
+    fork_rewound: &[bool],
+) -> BTreeMap<Anchor, Anchor> {
+    let mut parent_anchors: BTreeSet<&str> = BTreeSet::new();
+    for record in parent_records.iter().filter(|r| holds_items(&r.value)) {
+        let anchor = record.anchor();
+        if !anchor.is_empty() {
+            parent_anchors.insert(anchor);
+        }
+        for sent in joined(&record.value).filter(|uuid| !uuid.is_empty()) {
+            parent_anchors.insert(sent);
+        }
+    }
+    let mut map = BTreeMap::new();
+    for (record, _) in fork_records
+        .iter()
+        .zip(fork_rewound)
+        .filter(|(record, is_rewound)| !*is_rewound && holds_items(&record.value))
+    {
+        let anchor = record.anchor();
+        if !anchor.is_empty() && parent_anchors.contains(anchor) {
+            map.insert(Anchor::claude_uuid(anchor), Anchor::claude_uuid(anchor));
+        }
+        for sent in
+            joined(&record.value).filter(|uuid| !uuid.is_empty() && parent_anchors.contains(*uuid))
+        {
+            map.entry(Anchor::claude_uuid(sent))
+                .or_insert_with(|| Anchor::claude_uuid(sent));
+        }
+    }
+    map
 }
 
 /// The last item that a Fork copied from the session it was forked from and still holds, as it

@@ -476,6 +476,12 @@ impl TurnResult {
             && !self.is_error
             && !self.is_interrupted()
     }
+
+    /// Whether Claude failed before starting any Turn (for example because `--resume-session-at`
+    /// named an anchor the session does not hold).
+    pub(super) fn is_unstarted_error(&self) -> bool {
+        self.is_error && self.num_turns == Some(0)
+    }
 }
 
 /// Token counts as the Messages API gives them.

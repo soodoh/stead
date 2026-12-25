@@ -68,7 +68,7 @@ mod notification;
 mod store;
 mod transcript;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -103,6 +103,54 @@ impl ClaudeReader {
             home: home.into(),
             supported: Arc::default(),
         }
+    }
+
+    /// Computes the anchor translation map from `parent`'s `claude_uuid` anchors to `forked`'s
+    /// anchors for every conversation item `forked` copied from `parent` and still holds.
+    ///
+    /// When Claude remaps copied UUIDs (such as the Agent SDK's `forkSession`) or writes
+    /// `forkedFrom: { sessionId, messageUuid }` pointing to `parent` (such as `/branch`), each
+    /// copied item maps from its `parent` anchor to its anchor in `forked` without needing
+    /// `parent` on disk. When CLI `--fork-session` copies records with their original UUIDs and
+    /// writes no matching `forkedFrom` (observed in Claude Code 2.1.348–2.1.354), copied items
+    /// are matched against `parent` and map to themselves. Non-item records, records later
+    /// rewound in `forked`, and items added after the fork are excluded.
+    pub fn fork_anchor_map(
+        &self,
+        parent: &NativeSessionId,
+        forked: &NativeSessionId,
+    ) -> Result<BTreeMap<Anchor, Anchor>, ReaderError> {
+        let fork_records = self.load_transcript_records(forked)?;
+        let fork_rewound = transcript::rewound(&fork_records);
+        if transcript::has_forked_from(&fork_records, parent.as_str()) {
+            return Ok(transcript::fork_map_from_metadata(
+                &fork_records,
+                &fork_rewound,
+                parent.as_str(),
+            ));
+        }
+        let parent_records = self.load_transcript_records(parent)?;
+        Ok(transcript::fork_map_against_parent(
+            &parent_records,
+            &fork_records,
+            &fork_rewound,
+        ))
+    }
+
+    fn load_transcript_records(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<Vec<Record>, ReaderError> {
+        let target = self.find(session)?;
+        if let Some(reason) = self.unsupported(&target.files) {
+            return Err(ReaderError::Flagged(reason));
+        }
+        let path = target.transcript();
+        let main = transcript::records(path).map_err(|source| io_error(path, source))?;
+        if main.undecodable {
+            return Err(ReaderError::Flagged(undecodable()));
+        }
+        Ok(main.records)
     }
 
     /// Why the session isn't read, if an unsupported version wrote any of its transcripts.
