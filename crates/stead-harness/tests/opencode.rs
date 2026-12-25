@@ -3678,6 +3678,87 @@ fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
     }
 }
 
+/// A background report sent at or after an answer ended does not end Turn 1 when an earlier
+/// in-step prompt, subtask command, or report (`created < STEP_ENDED`) kept Turn 1's run open,
+/// whereas a prompt sent at or after `STEP_ENDED` still ends Turn 1 as Completed.
+#[test]
+fn a_post_answer_report_after_an_in_step_message_keeps_the_failed_compaction_turn() {
+    let time = now() - 1000;
+    let failed = TurnOutcome::Failed {
+        error: "Overloaded".to_owned(),
+    };
+    for (first_wait, expected_turns) in [
+        ("user", "first meanwhile: failed | next: completed"),
+        ("subtask", "first: failed | next: completed"),
+        ("report", "first: failed | next: completed"),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = stepped_home(LastStep::Answered, layout, time);
+            match first_wait {
+                "user" => say(&home, &main, "meanwhile", time + 2, layout),
+                "subtask" => command_in_1x(&home, &main, "meanwhile", time + 2),
+                "report" => {
+                    report_in_1x(&home, &main, "meanwhile", time + 2);
+                    if layout == Layout::Imported {
+                        add_synthetic_to_2x(&home, &main, "meanwhile", time + 2, REPORT);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            report_in_1x(&home, &main, "report", time + STEP_ENDED);
+            if layout == Layout::Imported {
+                add_synthetic_to_2x(&home, &main, "report", time + STEP_ENDED, REPORT);
+            }
+            auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+            say(&home, &main, "next", time + 20, layout);
+            answer(&home, &main, "answer", time + 21, layout);
+            if layout == Layout::V1 {
+                set_1x_updated(&home, time);
+            }
+            let events = check_session(&home.reader(), &main);
+            let from = events
+                .iter()
+                .position(|told| {
+                    told.event.anchor == Some(Anchor::opencode_message_id("msg_first"))
+                })
+                .unwrap();
+            let tail = &events[from..];
+            assert_eq!(
+                turns_from(tail, "first"),
+                expected_turns,
+                "{first_wait}, {layout:?}"
+            );
+            assert_eq!(
+                outcomes(tail),
+                [failed.clone(), TurnOutcome::Completed],
+                "{first_wait}, {layout:?}"
+            );
+        }
+    }
+
+    // A prompt at or after `STEP_ENDED` still ends Turn 1 even after an in-step message and report.
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        report_in_1x(&home, &main, "report", time + STEP_ENDED);
+        if layout == Layout::Imported {
+            add_synthetic_to_2x(&home, &main, "report", time + STEP_ENDED, REPORT);
+        }
+        say(&home, &main, "second", time + STEP_ENDED + 1, layout);
+        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+        if layout == Layout::V1 {
+            set_1x_updated(&home, time);
+        }
+        let read = turns_from(&check_session(&home.reader(), &main), "first");
+        let expected = if layout == Layout::V1 {
+            "first meanwhile: completed | second: failed"
+        } else {
+            "first meanwhile: completed | second: open"
+        };
+        assert_eq!(read, expected, "prompt after report, {layout:?}");
+    }
+}
+
 /// An unwritten automatic compaction leaves a `finish: "stop"` step with a turned-down call, a
 /// cut-off step, and an answer whose compaction was taken back by a staged or committed revert
 /// unchanged, and matches 1.x even if a synthetic `overflow: true` compaction follows an answer.
@@ -9553,7 +9634,6 @@ const COMPACTION_BOUNDARIES: &[(
         (Answered, User, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
         (Answered, User, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
 
-        // #611 names only a failure, but the import loses every other unwritten ending the same way.
         // Answered + Opencode + After: answer's tokens overflowed, so opencode compacts in Turn 1.
         // opencode then tells the model to go on, and the same run answers that and `next`. If
         // opencode dies first, as it has by the time of the import, the answer still ends the Turn

@@ -422,9 +422,9 @@ struct OnlyInV1 {
 
 /// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
 /// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step, and
-/// unwritten automatic summaries after an answer with no call turned down and no prompt or report
-/// since it ended) restored at their original `(created, id)` position, and the 1.x message index
-/// used to read kept asked-compaction summaries.
+/// unwritten automatic summaries after an answer with no call turned down that no later prompt or
+/// waking report ended) restored at their original `(created, id)` position, and the 1.x message
+/// index used to read kept asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -1036,7 +1036,8 @@ impl<'a> Database<'a> {
             is_asked: bool,
             overflow: bool,
             tail_start: Option<String>,
-            awaits_answer: bool,
+            is_prompt_text: bool,
+            is_report_text: bool,
         }
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum StepKind {
@@ -1087,6 +1088,10 @@ impl<'a> Database<'a> {
             run_seen_at: Option<i64>,
             last_waiting_at: Option<i64>,
             waiting_after_step_end: bool,
+            waiting_before_step_end: bool,
+            /// Whether a prompt at/after `last_step.ended`, or a report there with nothing already
+            /// waiting during the step, ended an answer step's run.
+            answer_run_ended: bool,
             /// The compaction request whose dropped summary ended `last_step`, cleared on the next
             /// non-summary step or message awaiting an answer.
             ended_by_dropped_request: Option<&'a str>,
@@ -1098,6 +1103,8 @@ impl<'a> Database<'a> {
                     run_seen_at: None,
                     last_waiting_at: None,
                     waiting_after_step_end: false,
+                    waiting_before_step_end: false,
+                    answer_run_ended: false,
                     ended_by_dropped_request: None,
                 }
             }
@@ -1106,6 +1113,8 @@ impl<'a> Database<'a> {
                 self.last_step = Some(step);
                 self.last_waiting_at = None;
                 self.waiting_after_step_end = false;
+                self.waiting_before_step_end = false;
+                self.answer_run_ended = false;
                 self.ended_by_dropped_request = None;
             }
             fn mark_summarized_overflow(&mut self) {
@@ -1115,14 +1124,17 @@ impl<'a> Database<'a> {
                     step.summarized_overflow = true;
                 }
             }
-            fn record_waiting(&mut self, created: i64) {
+            fn record_waiting(&mut self, created: i64, is_prompt: bool) {
                 self.last_waiting_at = self.last_waiting_at.max(Some(created));
-                if self
-                    .last_step
-                    .and_then(|step| step.ended)
-                    .is_some_and(|end| created >= end)
-                {
-                    self.waiting_after_step_end = true;
+                if let Some(end) = self.last_step.and_then(|step| step.ended) {
+                    if created < end {
+                        self.waiting_before_step_end = true;
+                    } else {
+                        self.waiting_after_step_end = true;
+                        if is_prompt || !self.waiting_before_step_end {
+                            self.answer_run_ended = true;
+                        }
+                    }
                 }
                 self.ended_by_dropped_request = None;
             }
@@ -1139,7 +1151,8 @@ impl<'a> Database<'a> {
             }
         }
         let mut by_the_model = BTreeSet::new();
-        let mut waiting_ids = BTreeSet::new();
+        let mut prompt_ids = BTreeSet::new();
+        let mut report_ids = BTreeSet::new();
         let mut turned_down = BTreeSet::new();
         // Each compaction request in 1.x's rows, by message id.
         let mut requests: BTreeMap<String, CompactionRequest> = BTreeMap::new();
@@ -1151,15 +1164,15 @@ impl<'a> Database<'a> {
              json_type(data, '$.auto') IS 'false', \
              data ->> '$.overflow' IS 1, \
              data ->> '$.tail_start_id', \
-             CASE WHEN data ->> '$.type' = 'text' THEN \
-                 (json_type(data, '$.synthetic') IS NOT 'true' \
-                  AND json_type(data, '$.ignored') IS NOT 'true' \
-                  AND json_type(data, '$.text') = 'text' \
-                  AND data ->> '$.text' != '') \
-                 OR (json_type(data, '$.synthetic') = 'true' \
-                     AND json_type(data, '$.text') = 'text' \
-                     AND data ->> '$.text' GLOB '<task id=*') \
-             END IS 1 \
+             (data ->> '$.type' = 'text' \
+              AND json_type(data, '$.synthetic') IS NOT 'true' \
+              AND json_type(data, '$.ignored') IS NOT 'true' \
+              AND json_type(data, '$.text') = 'text' \
+              AND data ->> '$.text' != '') IS 1, \
+             (data ->> '$.type' = 'text' \
+              AND json_type(data, '$.synthetic') = 'true' \
+              AND json_type(data, '$.text') = 'text' \
+              AND data ->> '$.text' GLOB '<task id=*') IS 1 \
              FROM part \
              WHERE session_id = ?1 AND json_valid(data) \
              AND (data ->> '$.type' IN ('step-start', 'compaction', 'file', 'subtask') \
@@ -1179,7 +1192,8 @@ impl<'a> Database<'a> {
                     is_asked: row.get(3)?,
                     overflow: row.get(4)?,
                     tail_start: row.get_ref(5)?.as_str().ok().map(str::to_owned),
-                    awaits_answer: row.get(6)?,
+                    is_prompt_text: row.get(6)?,
+                    is_report_text: row.get(7)?,
                 })
             },
         )? {
@@ -1202,14 +1216,17 @@ impl<'a> Database<'a> {
                     }
                 }
                 "file" | "subtask" => {
-                    waiting_ids.insert(part.message);
+                    prompt_ids.insert(part.message);
                 }
                 // The query returns only tool calls whose error is in `TURNED_DOWN_ERRORS`.
                 "tool" => {
                     turned_down.insert(part.message);
                 }
-                _ if part.awaits_answer => {
-                    waiting_ids.insert(part.message);
+                _ if part.is_prompt_text => {
+                    prompt_ids.insert(part.message);
+                }
+                _ if part.is_report_text => {
+                    report_ids.insert(part.message);
                 }
                 _ => {}
             }
@@ -1293,8 +1310,8 @@ impl<'a> Database<'a> {
         // first summary whose `parentID` is a compaction request; when such a dropped
         // asked-compaction summary ends the run, an automatic compaction's summary after a
         // `tool-calls` step has no `time.completed`, or an automatic compaction's summary after an
-        // answer (with no call turned down and no prompt or report since it ended) wrote no
-        // summary, restore it as a synthetic `MessageRow` at its original `(created, id)`
+        // answer (with no call turned down and no later prompt or waking report ending its run)
+        // wrote no summary, restore it as a synthetic `MessageRow` at its original `(created, id)`
         // position. Every other summary stays in `session_message`, records its `V1Summary`
         // metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
@@ -1442,7 +1459,7 @@ impl<'a> Database<'a> {
                         let restores_answer_summary = last.kind == StepKind::Answer
                             && last.ended.is_some()
                             && !last.has_turned_down
-                            && !tracker.waiting_after_step_end;
+                            && !tracker.answer_run_ended;
                         if restores_answer_summary {
                             if !kept.contains(&message.id) {
                                 dropped_summaries.push(message.as_dropped_row());
@@ -1468,8 +1485,12 @@ impl<'a> Database<'a> {
                 } else {
                     tracker.end_run(None);
                 }
-            } else if message.is_user && waiting_ids.contains(&message.id) {
-                tracker.record_waiting(message.created);
+            } else if message.is_user {
+                if prompt_ids.contains(&message.id) {
+                    tracker.record_waiting(message.created, true);
+                } else if report_ids.contains(&message.id) {
+                    tracker.record_waiting(message.created, false);
+                }
             }
         }
 
