@@ -50,7 +50,7 @@ fn it_creates_a_thread_when_the_current_directory_has_none() {
         options: None,
     };
     let created = ResponseBody::ThreadCreated {
-        thread: a_thread(THREAD, CWD, None),
+        thread: Box::new(a_thread(THREAD, CWD, None)),
     };
     steady.respond(create.clone(), Outcome::Result(created));
     Log::new(&steady);

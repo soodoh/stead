@@ -2,6 +2,7 @@
 //! has been read. A row is committed before its holder is started, so Steady never has a
 //! holder it doesn't know of.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rusqlite::types::Type;
@@ -103,6 +104,35 @@ pub fn open(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
     let mut open = in_state(connection, HolderState::Spawning)?;
     open.extend(in_state(connection, HolderState::Running)?);
     Ok(open)
+}
+
+/// Every holder of a Thread, whatever has become of it.
+pub fn of_thread(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<Vec<Holder>> {
+    connection
+        .prepare_cached(
+            "SELECT id, kind, owner_id, socket, spool, pid, protocol_version, state, cursor
+             FROM holders WHERE owner_kind = 'thread' AND owner_id = ?1",
+        )?
+        .query_map([thread_id.as_str()], decode)?
+        .collect()
+}
+
+/// The Threads that were deleted, but whose holders aren't all known to have ended.
+pub fn deleted_threads(connection: &Connection) -> rusqlite::Result<BTreeSet<ThreadId>> {
+    connection
+        .prepare_cached(
+            "SELECT DISTINCT owner_id FROM holders
+             WHERE owner_kind = 'thread' AND owner_id NOT IN (SELECT id FROM threads)",
+        )?
+        .query_map([], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
+        .collect()
+}
+
+/// Forgets a holder that has ended.
+pub fn delete(tx: &mut WriteTx<'_>, id: &HolderId) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM holders WHERE id = ?1")?
+        .execute([id.as_str()])?;
+    Ok(())
 }
 
 fn in_state(connection: &Connection, state: HolderState) -> rusqlite::Result<Vec<Holder>> {

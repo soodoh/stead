@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::project::ProjectId;
 use crate::string_id::string_id;
 use crate::thread_log::{ItemId, ThreadId};
 
@@ -17,6 +18,9 @@ string_id!(
 pub struct Thread {
     /// The Thread's id.
     pub id: ThreadId,
+    /// The Project this Thread belongs to, if its directory is in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
     /// The directory its Harness runs in, an absolute path on the Environment.
     pub cwd: String,
     /// Its title, if it has one.

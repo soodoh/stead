@@ -1,6 +1,7 @@
 //! The request envelope. Once the handshake is done, the client asks for things with a
 //! [`Request`], and the server answers each with a [`Response`] that carries the same `id`
-//! and either a result or a typed [`RequestError`].
+//! and either a result or a typed [`RequestError`]. A request that takes long, such as
+//! [`RequestBody::ProjectClone`], can be answered after later ones.
 //!
 //! [`RequestBody`] and [`ResponseBody`] are the extensible enums: each feature spec adds its
 //! own variants, and declares in [`RequestBody::mutates`] whether each new request changes
@@ -16,6 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::TerminalSize;
@@ -246,6 +248,77 @@ pub enum RequestBody {
         /// Its name.
         name: String,
     },
+    /// Asks for every Project. Steady answers [`ResponseBody::ProjectList`].
+    ProjectList,
+    /// Resolves a directory inside a repository or one of its git worktrees to its Project, via
+    /// `git rev-parse --git-common-dir`. Steady answers [`ResponseBody::ProjectResolved`].
+    ProjectResolve {
+        /// An absolute path to a directory on the Environment.
+        cwd: String,
+    },
+    /// Adds a git repository as a Project. A directory that isn't a git repository is refused
+    /// with [`ErrorCode::NotAGitRepository`] and a hint to run `git init`. Steady answers
+    /// [`ResponseBody::ProjectAdded`].
+    ProjectAdd {
+        /// An absolute path to a directory inside the git repository. Steady stores the
+        /// repository's main working tree path.
+        path: String,
+        /// The Project's title, if it gets one now: not blank, and at most [`MAX_TITLE_LEN`]
+        /// long.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Clones a git repository (by URL or `owner/repo`) into `destination`, or into
+    /// `project.clone_dir` from `steady.toml`, and adds it as a Project. Steady answers
+    /// [`ResponseBody::ProjectCloned`].
+    ProjectClone {
+        /// A git remote URL or GitHub `owner/repo` shorthand.
+        source: String,
+        /// The absolute path to clone into. Without this, Steady clones into
+        /// `<project.clone_dir>/<repo>`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        /// The Project's title, if it gets one now: not blank, and at most [`MAX_TITLE_LEN`]
+        /// long.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Changes a Project's title, or clears it so clients show the directory's name again.
+    /// Steady answers [`ResponseBody::ProjectRenamed`].
+    ProjectRename {
+        /// The Project.
+        project_id: ProjectId,
+        /// Its new title: not blank and at most [`MAX_TITLE_LEN`] long, or `None` to clear it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Updates a Project's repository path and rewrites `[projects."<path>"]` overrides in
+    /// `steady.toml` via compare-and-swap. Steady answers [`ResponseBody::ProjectMoved`].
+    ProjectMove {
+        /// The Project.
+        project_id: ProjectId,
+        /// The repository's new absolute path on the Environment.
+        path: String,
+    },
+    /// Removes a Project from Steady without touching its repository on disk. Refused with
+    /// [`ErrorCode::ProjectHasThreads`] while Threads belong to it unless `force` is set.
+    /// Steady answers [`ResponseBody::ProjectRemoved`].
+    ProjectRemove {
+        /// The Project.
+        project_id: ProjectId,
+        /// Remove even while Threads belong to the Project, leaving those Threads unlinked.
+        #[serde(default)]
+        force: bool,
+    },
+    /// Removes a Project and permanently deletes all of its Threads without touching the
+    /// repository on disk. Refused with [`ErrorCode::ConfirmationRequired`] unless `confirm`
+    /// is `true`. Steady answers [`ResponseBody::ProjectDeleted`].
+    ProjectDelete {
+        /// The Project.
+        project_id: ProjectId,
+        /// Explicit confirmation that the Project's Threads should be permanently deleted.
+        confirm: bool,
+    },
     /// Tells Steady what a View of the client shows, and when the user last did something. Steady
     /// answers [`ResponseBody::ViewActivityNoted`].
     ///
@@ -294,6 +367,8 @@ impl RequestBody {
             | Self::SettingsSchema
             | Self::SettingsText
             | Self::SecretList
+            | Self::ProjectList
+            | Self::ProjectResolve { .. }
             | Self::ViewActivity { .. }
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
@@ -309,6 +384,12 @@ impl RequestBody {
             | Self::SettingsReplace { .. }
             | Self::SecretSet { .. }
             | Self::SecretRemove { .. }
+            | Self::ProjectAdd { .. }
+            | Self::ProjectClone { .. }
+            | Self::ProjectRename { .. }
+            | Self::ProjectMove { .. }
+            | Self::ProjectRemove { .. }
+            | Self::ProjectDelete { .. }
             | Self::SteadyRestart { .. } => true,
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
@@ -441,7 +522,8 @@ pub enum ResponseBody {
     /// The answer to [`RequestBody::ThreadCreate`].
     ThreadCreated {
         /// The new Thread.
-        thread: Thread,
+        // Boxed, so that not every response is as large as a Thread.
+        thread: Box<Thread>,
     },
     /// The answer to [`RequestBody::ThreadList`].
     ThreadList {
@@ -458,7 +540,8 @@ pub enum ResponseBody {
     /// The answer to [`RequestBody::ThreadSetOptions`].
     ThreadOptionsSet {
         /// The Thread as it is now.
-        thread: Thread,
+        // Boxed, so that not every response is as large as a Thread.
+        thread: Box<Thread>,
     },
     /// The answer to [`RequestBody::ThreadFreshSession`].
     ThreadFreshSessionStarted,
@@ -503,6 +586,44 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::SecretRemove`].
     SecretRemoved,
+    /// The answer to [`RequestBody::ProjectList`].
+    ProjectList {
+        /// Every Project, in the order they were added in.
+        projects: Vec<Project>,
+    },
+    /// The answer to [`RequestBody::ProjectResolve`].
+    ProjectResolved {
+        /// The Project whose repository owns the directory, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<Project>,
+    },
+    /// The answer to [`RequestBody::ProjectAdd`].
+    ProjectAdded {
+        /// The new Project.
+        project: Project,
+    },
+    /// The answer to [`RequestBody::ProjectClone`].
+    ProjectCloned {
+        /// The cloned Project.
+        project: Project,
+    },
+    /// The answer to [`RequestBody::ProjectRename`].
+    ProjectRenamed {
+        /// The Project with its new title.
+        project: Project,
+    },
+    /// The answer to [`RequestBody::ProjectMove`].
+    ProjectMoved {
+        /// The Project at its new repository path.
+        project: Project,
+    },
+    /// The answer to [`RequestBody::ProjectRemove`].
+    ProjectRemoved,
+    /// The answer to [`RequestBody::ProjectDelete`].
+    ProjectDeleted {
+        /// How many Threads were permanently deleted along with the Project.
+        deleted_threads: u64,
+    },
     /// The answer to [`RequestBody::ViewActivity`].
     ViewActivityNoted,
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
@@ -599,6 +720,24 @@ pub enum ErrorCode {
     UnknownSecret,
     /// Steady couldn't read or write its secret store.
     SecretStoreFailed,
+    /// The request names a Project that Steady doesn't have.
+    UnknownProject,
+    /// A `project_add`, `project_clone` or `project_move` points to a repository that is already
+    /// a Project.
+    ProjectExists,
+    /// A `project_add`, `project_clone` or `project_move` has a path that isn't an absolute path
+    /// to a directory (or, for `project_clone`, a valid absolute destination path).
+    InvalidProjectPath,
+    /// A `project_add` or `project_move` points to a directory that isn't a git repository.
+    NotAGitRepository,
+    /// A `project_remove` without `force` names a Project that still has Threads.
+    ProjectHasThreads,
+    /// A `project_delete` was sent without `confirm: true`.
+    ConfirmationRequired,
+    /// A `project_clone` has a `source` that isn't a valid git URL or `owner/repo` shorthand.
+    InvalidCloneSource,
+    /// A `project_clone` couldn't clone the repository.
+    CloneFailed,
     /// A `steady_restart` has a `path` that is empty or isn't absolute.
     InvalidSteadyPath,
     /// A `steady_restart` names a `steady` that Steady couldn't run. The Steady that

@@ -201,6 +201,7 @@ mod tests {
             "UuidV7",
             "Nonce",
             "ThreadId",
+            "ProjectId",
             "TerminalId",
             "TabId",
         ] {

@@ -348,6 +348,21 @@ describe("ClientSession (sans-IO core)", () => {
 		);
 		expect(isMutatingRequest({ type: "unsupported" })).toBe(false);
 		expect(isMutatingRequest({ type: "thread_list" })).toBe(false);
+		expect(isMutatingRequest({ type: "project_list" })).toBe(false);
+		expect(
+			isMutatingRequest({ type: "project_resolve", cwd: "/code/stead" }),
+		).toBe(false);
+		const project_id = "01KCRT0000PROJECT000000001";
+		for (const body of [
+			{ type: "project_add", path: "/code/stead" },
+			{ type: "project_clone", source: "soodoh/stead" },
+			{ type: "project_rename", project_id, title: "Stead" },
+			{ type: "project_move", project_id, path: "/work/stead" },
+			{ type: "project_remove", project_id, force: false },
+			{ type: "project_delete", project_id, confirm: true },
+		] satisfies RequestBody[]) {
+			expect(isMutatingRequest(body)).toBe(true);
+		}
 		const thread_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 		expect(isMutatingRequest({ type: "thread_create", cwd: "/" })).toBe(true);
 		expect(

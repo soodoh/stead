@@ -66,6 +66,8 @@ jobs:
             crates/stead-daemon/src/listener.rs
             crates/stead-daemon/src/lock.rs
             crates/stead-daemon/src/paths.rs
+            crates/stead-daemon/src/projects.rs
+            crates/stead-daemon/src/projects/git.rs
             crates/stead-daemon/src/serve.rs
             crates/stead-daemon/src/settings/atomic.rs
             crates/stead-daemon/src/settings/secrets.rs
@@ -78,12 +80,18 @@ jobs:
             crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
             crates/stead-daemon/tests/profiles.rs
+            crates/stead-daemon/tests/projects.rs
             crates/stead-daemon/tests/pty_hold.rs
             crates/stead-daemon/tests/serve.rs
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-fake-harness/src/mcp.rs
+            crates/stead-fake-harness/tests/acp_wire.rs
+            crates/stead-fake-harness/tests/claude_wire.rs
+            crates/stead-fake-harness/tests/pi_wire.rs
+            crates/stead-fake-harness/tests/support/mod.rs
             crates/stead-harness/src/claude/reader/store.rs
             crates/stead-harness/tests/claude_reader/discover.rs
             crates/stead-harness/src/codex/store.rs

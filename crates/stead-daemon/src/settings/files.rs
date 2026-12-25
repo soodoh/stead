@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 
 use sha2::{Digest, Sha256};
 use stead_protocol::request::{ErrorCode, RequestError};
@@ -19,6 +19,8 @@ pub struct SettingsFiles {
     path: PathBuf,
     secrets: SecretStore,
     registry: &'static Registry,
+    /// The repository paths of Steady's known Projects, compared against `[projects."<path>"]`.
+    projects: RwLock<BTreeSet<String>>,
     changing: Mutex<()>,
 }
 
@@ -30,8 +32,34 @@ impl SettingsFiles {
             path,
             secrets: SecretStore::new(secrets),
             registry,
+            projects: RwLock::default(),
             changing: Mutex::new(()),
         }
+    }
+
+    /// Replaces the set of known Project repository paths used when loading `steady.toml`.
+    pub fn set_projects(&self, projects: BTreeSet<String>) {
+        let mut current = self
+            .projects
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *current = projects;
+    }
+
+    /// The repository paths of Steady's known Projects.
+    pub fn projects(&self) -> BTreeSet<String> {
+        self.projects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether a Project with its repository at `repo_path` is known.
+    pub fn has_project(&self, repo_path: &str) -> bool {
+        self.projects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(repo_path)
     }
 
     /// Where `steady.toml` is.
@@ -66,10 +94,11 @@ impl SettingsFiles {
         }
     }
 
-    /// Loads `text` as this Steady's `steady.toml`.
+    /// Loads `text` as this Steady's `steady.toml`, matching overrides against Steady's known
+    /// Projects.
     pub(super) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
-        // Steady has no Projects yet (#191), so overrides are always for none.
-        self.registry.load(text, &BTreeSet::new())
+        let projects = self.projects();
+        self.registry.load(text, &projects)
     }
 
     fn read(&self) -> Result<Vec<u8>, RequestError> {
@@ -111,6 +140,26 @@ impl Changing<'_> {
     ) -> Result<SettingsRevision, RequestError> {
         let old = self.read_at(base)?;
         self.write(&old, text)
+    }
+
+    /// Rewrites `[projects."<from>"]` overrides in `steady.toml` to `[projects."<to>"]` via
+    /// compare-and-swap. Returns `Ok(None)` without touching the file when `steady.toml` has no
+    /// overrides for `from`.
+    pub fn rename_project(
+        &self,
+        base: &SettingsRevision,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<SettingsRevision>, RequestError> {
+        let old = self.read_at(base)?;
+        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
+            code: ErrorCode::InvalidSettings,
+            message: error.to_string(),
+        })?;
+        let Some(new) = self.files.registry.rename_project(text, from, to)? else {
+            return Ok(None);
+        };
+        self.write(&old, new).map(Some)
     }
 
     /// The secret store.

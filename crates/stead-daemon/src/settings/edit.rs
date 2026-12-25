@@ -38,6 +38,38 @@ impl Registry {
         Ok(format!("{mark}{new}"))
     }
 
+    /// Rewrites `[projects."<from>"]` overrides in `text` to `[projects."<to>"]`, keeping
+    /// comments, key order and formatting. Returns `Ok(None)` when `text` has no overrides for
+    /// `from` (or `from == to`), and refuses when `text` already has overrides for `to`.
+    pub fn rename_project(
+        &self,
+        text: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<String>, RequestError> {
+        if !from.starts_with('/') || !to.starts_with('/') {
+            return Err(cannot("the path of a Project's repository isn't absolute"));
+        }
+        let (mark, text) = split_mark(text);
+        let document = parse(text)?;
+        if from == to {
+            return Ok(None);
+        }
+        let Some(projects) = document.get(PROJECTS).and_then(Item::as_table_like) else {
+            return Ok(None);
+        };
+        if projects.get_key_value(from).is_none() {
+            return Ok(None);
+        }
+        if projects.get_key_value(to).is_some() {
+            return Err(cannot(format!(
+                "steady.toml already has overrides for `{to}`"
+            )));
+        }
+        let new = replace_table_key(text, PROJECTS, from, to)?;
+        Ok(Some(format!("{mark}{new}")))
+    }
+
     fn edit_once(
         &self,
         text: &str,
@@ -211,24 +243,34 @@ fn add_profile(text: &str, slug: &str, newline: &str) -> Result<String, RequestE
     }
 }
 
-/// `text` with the Harness profile `from` called `to`, which isn't there yet.
-fn rename_profile(text: &str, from: &str, to: &str, newline: &str) -> Result<String, RequestError> {
+/// `text` with every occurrence of key `from` inside top-level `table` renamed to `to`.
+fn replace_table_key(
+    text: &str,
+    table: &str,
+    from: &str,
+    to: &str,
+) -> Result<String, RequestError> {
     let new_name = Key::new(to).display_repr().into_owned();
     let mut new = text.to_owned();
-    // The headers of its tables and its dotted keys all name it. Each time, `toml_edit` gives the
-    // place of one of them.
+    // Table headers and dotted keys all name it; each iteration replaces one parsed key span.
     loop {
         let document = parse(&new)?;
         let span = document
-            .get(PROFILES)
+            .get(table)
             .and_then(Item::as_table_like)
-            .and_then(|profiles| profiles.get_key_value(from))
+            .and_then(|entries| entries.get_key_value(from))
             .map(|(name, _)| name.span().expect("a name that was parsed has a place"));
         let Some(span) = span else {
             break;
         };
         new = replaced(&new, span, &new_name);
     }
+    Ok(new)
+}
+
+/// `text` with the Harness profile `from` called `to`, which isn't there yet.
+fn rename_profile(text: &str, from: &str, to: &str, newline: &str) -> Result<String, RequestError> {
+    let mut new = replace_table_key(text, PROFILES, from, to)?;
 
     // Without this setting, the slug says which Harness it runs.
     let mut harness = profile(to);

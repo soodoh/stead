@@ -64,6 +64,7 @@ impl Requests for Publisher {
         _: Principal,
         _: RequestBody,
         _: &Profiles,
+        _: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let mut refused = 0;

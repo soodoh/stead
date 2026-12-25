@@ -2,9 +2,12 @@
 //! for Steady's integration, holder, and durability tests.
 #![deny(missing_docs)]
 
+mod acp;
 mod cli;
 mod engine;
 mod log;
+mod mcp;
+mod pi;
 mod scenario;
 
 pub use cli::{
@@ -14,6 +17,8 @@ pub use cli::{
 pub use engine::{RunError, run};
 pub use log::{StdinFrameKind, StdinLogEntry, read_stdin_log};
 pub use scenario::{
-    Action, BurstSpec, DEFAULT_CLAUDE_MODEL, DEFAULT_CLAUDE_VERSION, HoldSpec, InitializeSpec,
-    Scenario, TurnOutcomeSpec, TurnResultSpec, TurnSpec, WireProtocol,
+    AcpConfigSpec, Action, ApprovalSpec, BurstSpec, DEFAULT_ACP_VERSION, DEFAULT_CLAUDE_MODEL,
+    DEFAULT_CLAUDE_VERSION, DEFAULT_PI_MODEL, DEFAULT_PI_PROVIDER, DEFAULT_PI_VERSION, DialogSpec,
+    HoldSpec, InitializeSpec, McpCallSpec, PiConfigSpec, PlanEntrySpec, Scenario, SignInSpec,
+    SubagentSpec, TurnOutcomeSpec, TurnResultSpec, TurnSpec, TurnUsageSpec, WireProtocol,
 };

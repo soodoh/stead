@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -105,6 +106,7 @@ impl Requests for SayAtLength {
         _: Principal,
         _: RequestBody,
         _: &Profiles,
+        _: Option<&str>,
         timestamp: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let last_seq = thread_log::last_seq(tx, &thread_id())?;
@@ -189,6 +191,47 @@ fn a_client_that_stops_reading_holds_nobody_up_and_then_gets_every_entry_once() 
     let before =
         entries_before_the_pong.expect("the ping is answered before the client is caught up");
     assert!(before < MESSAGES / 2, "{before}");
+}
+
+/// The clone goes on without the connection, which mustn't stay open for it.
+#[test]
+fn a_connection_that_breaks_during_a_project_clone_closes_at_once() {
+    let home = Home::new();
+    let user = home.paths().config.parent().unwrap().join("user");
+    fs::create_dir_all(&user).unwrap();
+    // It takes longer than the test waits, and takes what git adds for arguments of `true`.
+    fs::write(
+        user.join(".gitconfig"),
+        "[core]\n\tsshCommand = \"sleep 60; true\"\n[ssh]\n\tvariant = simple\n",
+    )
+    .unwrap();
+    let _steady = home.start(Options {
+        dead_after: NEVER,
+        ..home.options()
+    });
+    let mut client = ByHand::connect(&home);
+    client.send(ControlFrame::Request(Request {
+        id: 1,
+        client_request_id: Some("017f22e2-79b0-7cc3-98c4-dc0c0c07398f".parse().unwrap()),
+        body: RequestBody::ProjectClone {
+            source: "elsewhere:repo".to_owned(),
+            destination: Some(user.join("repo").to_str().unwrap().to_owned()),
+            title: None,
+        },
+    }));
+    client.send(request(2, RequestBody::Ping));
+    assert!(matches!(
+        client.receive(),
+        Some(ControlFrame::Response(Response { id: 2, .. }))
+    ));
+
+    // Only requests may follow the handshake.
+    client.send(ControlFrame::Welcome {});
+    assert!(matches!(
+        client.receive(),
+        Some(ControlFrame::ProtocolError { .. })
+    ));
+    assert_eq!(client.receive(), None);
 }
 
 /// Steady stops reading from a client that doesn't read its answers, and goes on once it does.
