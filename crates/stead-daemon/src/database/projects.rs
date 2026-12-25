@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::IndexRecord;
+use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
 use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId};
 
 use super::{WriteTx, environment_index, terminals, threads};
@@ -65,10 +66,11 @@ pub fn paths(connection: &Connection) -> rusqlite::Result<BTreeSet<String>> {
         .collect()
 }
 
-/// Has the settings hear of the Projects' paths as they are now.
+/// Has the settings hear of the Projects' paths as they are now, and wakes the git status monitor.
 fn paths_changed(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
     let all = paths(tx)?;
     tx.projects_changed(all);
+    tx.git_targets_changed();
     Ok(())
 }
 
@@ -153,6 +155,9 @@ pub fn update_presence(
     if current.missing != missing || current.remote_url != next_remote {
         tx.prepare_cached("UPDATE projects SET missing = ?2, remote_url = ?3 WHERE id = ?1")?
             .execute(params![project_id.as_str(), missing, next_remote])?;
+        if current.missing != missing {
+            tx.git_targets_changed();
+        }
     }
     let project = get(tx, project_id)?.expect("just verified");
     publish_record(tx, &project, now)?;
@@ -175,6 +180,7 @@ pub fn remove(
         .execute([project_id.as_str()])?;
     if deleted > 0 {
         environment_index::delete(tx, PROJECT_RECORD_KIND, project_id.as_str(), now)?;
+        environment_index::delete(tx, GIT_STATUS_RECORD_KIND, project_id.as_str(), now)?;
         paths_changed(tx)?;
     }
     for thread_id in &unlinked {
@@ -205,6 +211,7 @@ pub fn delete_with_threads(
     tx.prepare_cached("DELETE FROM projects WHERE id = ?1")?
         .execute([project_id.as_str()])?;
     environment_index::delete(tx, PROJECT_RECORD_KIND, project_id.as_str(), now)?;
+    environment_index::delete(tx, GIT_STATUS_RECORD_KIND, project_id.as_str(), now)?;
     paths_changed(tx)?;
     Ok(Some(deleted_threads))
 }

@@ -395,6 +395,14 @@ pub enum RequestBody {
         /// When the user last pressed a key or used the mouse in the client.
         last_input: Timestamp,
     },
+    /// Tells Steady that a View of `object` on this connection has closed. Steady answers
+    /// [`ResponseBody::ViewClosed`].
+    ///
+    /// It holds for this connection only, so it doesn't count as mutating.
+    ViewClose {
+        /// What the closed View showed.
+        object: ViewedObject,
+    },
     /// Replaces the running Steady with the `steady` at a path, in place: Steady keeps its
     /// process, its socket and every running Harness, and only the connections drop.
     ///
@@ -434,6 +442,7 @@ impl RequestBody {
             | Self::ProjectList
             | Self::ProjectResolve { .. }
             | Self::ViewActivity { .. }
+            | Self::ViewClose { .. }
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
@@ -466,10 +475,10 @@ impl RequestBody {
     }
 }
 
-/// What a View shows, in a [`RequestBody::ViewActivity`].
+/// What a View shows, in a [`RequestBody::ViewActivity`] or [`RequestBody::ViewClose`].
 ///
 /// Later work may add more, so matches outside this crate need a wildcard arm.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -478,6 +487,16 @@ pub enum ViewedObject {
     Page {
         /// The page.
         page: Page,
+    },
+    /// A Thread's View.
+    Thread {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// A Project's View.
+    Project {
+        /// The Project.
+        project_id: ProjectId,
     },
     /// An object of a kind, or a page, that this build doesn't know. It still decodes, so that
     /// the request doesn't close the connection.
@@ -493,6 +512,12 @@ impl<'de> Deserialize<'de> for ViewedObject {
             Page {
                 page: Value,
             },
+            Thread {
+                thread_id: ThreadId,
+            },
+            Project {
+                project_id: ProjectId,
+            },
             #[serde(other)]
             Unsupported,
         }
@@ -501,6 +526,8 @@ impl<'de> Deserialize<'de> for ViewedObject {
             Wire::Page { page } => {
                 Page::deserialize(page).map_or(Self::Unsupported, |page| Self::Page { page })
             }
+            Wire::Thread { thread_id } => Self::Thread { thread_id },
+            Wire::Project { project_id } => Self::Project { project_id },
             Wire::Unsupported => Self::Unsupported,
         })
     }
@@ -707,6 +734,8 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ViewActivity`].
     ViewActivityNoted,
+    /// The answer to [`RequestBody::ViewClose`].
+    ViewClosed,
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
     SteadyRestarted,
     /// The answer to `test_increment`, with the counter's new value. It exists only with
