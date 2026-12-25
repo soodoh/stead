@@ -71,6 +71,11 @@ pub(super) fn headless(
     let mode = modes::name(request.access_level);
     spec.args
         .extend(["--permission-mode".to_owned(), mode.to_owned()]);
+    for (flag, value) in [("--model", &request.model), ("--effort", &request.effort)] {
+        if let Some(value) = value {
+            spec.args.extend([flag.to_owned(), value.clone()]);
+        }
+    }
     spec.args.extend([flag.to_owned(), own_id.to_string()]);
     // The question model holds Markdown, so a profile can't ask for another format.
     let (name, format) = QUESTION_PREVIEWS;

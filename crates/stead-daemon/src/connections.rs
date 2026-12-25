@@ -25,6 +25,7 @@ use stead_protocol::server::{
 use stead_protocol::thread_log::ThreadId;
 
 use crate::database::Database;
+use crate::profile::ProfileSource;
 use crate::random;
 use crate::session::{Requests, SteadyCore, StorageFailure};
 use crate::settings::files::SettingsFiles;
@@ -133,6 +134,8 @@ pub struct Context {
     pub database: Arc<Database>,
     /// `steady.toml` and the secret store.
     pub settings: Arc<SettingsFiles>,
+    /// The Harness profiles.
+    pub profiles: ProfileSource,
     /// The open connections, which hear of the database's commits.
     pub connections: OpenConnections,
     /// Replaces this Steady when a client asks for it, or is newer.
@@ -173,6 +176,7 @@ impl Sessions {
         let database = Arc::clone(&context.database);
         let requests = Arc::clone(&context.requests);
         let settings = Arc::clone(&context.settings);
+        let profiles = context.profiles.clone();
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
         let stream = Arc::new(stream);
@@ -212,6 +216,7 @@ impl Sessions {
                     database,
                     requests,
                     settings,
+                    profiles,
                     failure: failure.clone(),
                     build,
                     upgrader,

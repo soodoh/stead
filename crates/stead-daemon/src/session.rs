@@ -17,11 +17,13 @@ use stead_protocol::server::{
     RecordedResponse, RequestHandler, TerminalSnapshot, TerminalSource, TerminalViewId,
     ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
+use stead_protocol::settings::SettingsEdit;
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
+use crate::profile::{ProfileSource, Profiles};
 use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
 use crate::threads;
@@ -32,8 +34,8 @@ pub trait Requests: Send + Sync {
     /// Why the mutating request `body` is refused whatever the database holds, if it is. It
     /// runs before the transaction, so that anything slow in it holds up only its own
     /// connection. Unless the request turns out to be a repeat, the refusal is recorded for
-    /// dedupe like any other outcome.
-    fn check(&self, _: &RequestBody) -> Option<RequestError> {
+    /// dedupe like any other outcome. `profiles` are the Harness profiles as of this request.
+    fn check(&self, _: &RequestBody, _: &Profiles) -> Option<RequestError> {
         None
     }
 
@@ -49,6 +51,7 @@ pub trait Requests: Send + Sync {
         tx: &mut WriteTx<'_>,
         principal: Principal,
         body: RequestBody,
+        profiles: &Profiles,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome>;
 
@@ -63,8 +66,8 @@ pub trait Requests: Send + Sync {
 pub struct SteadyRequests;
 
 impl Requests for SteadyRequests {
-    fn check(&self, body: &RequestBody) -> Option<RequestError> {
-        threads::check(body).or_else(|| upgrade::check(body))
+    fn check(&self, body: &RequestBody, profiles: &Profiles) -> Option<RequestError> {
+        threads::check(body, profiles).or_else(|| upgrade::check(body))
     }
 
     fn apply(
@@ -72,10 +75,21 @@ impl Requests for SteadyRequests {
         tx: &mut WriteTx<'_>,
         _: Principal,
         body: RequestBody,
+        profiles: &Profiles,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         match body {
-            RequestBody::ThreadCreate { cwd, title } => threads::create(tx, cwd, title, now),
+            RequestBody::ThreadCreate {
+                cwd,
+                title,
+                options,
+            } => threads::create(tx, cwd, title, options.unwrap_or_default(), profiles, now),
+            RequestBody::ThreadSetOptions { thread_id, options } => {
+                threads::set_options(tx, &thread_id, options, profiles, now)
+            }
+            RequestBody::ThreadFreshSession { thread_id } => {
+                threads::start_fresh_session(tx, &thread_id, now)
+            }
             RequestBody::ThreadSend { thread_id, text } => threads::send(tx, &thread_id, text, now),
             RequestBody::ThreadInterrupt { thread_id } => threads::interrupt(tx, &thread_id, now),
             RequestBody::ThreadMarkRead { thread_id, seq } => {
@@ -150,6 +164,8 @@ pub struct SteadyCore {
     pub requests: Arc<dyn Requests>,
     /// `steady.toml` and the secret store.
     pub settings: Arc<SettingsFiles>,
+    /// The Harness profiles.
+    pub profiles: ProfileSource,
     /// Set once the database has failed.
     pub failure: StorageFailure,
     /// This Steady's build.
@@ -202,7 +218,8 @@ impl RequestHandler for SteadyCore {
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
         let requests = Arc::clone(&self.requests);
-        let refusal = requests.check(&body);
+        let profiles = self.profiles.current();
+        let refusal = requests.check(&body, &profiles);
         // It needs the process rather than a transaction, so it isn't among the `requests`.
         if let (None, RequestBody::SteadyRestart { path }) = (&refusal, &body) {
             let target = PathBuf::from(path);
@@ -212,7 +229,7 @@ impl RequestHandler for SteadyCore {
         let outcome = self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| match refusal {
                 Some(error) => Ok(Outcome::Error(error)),
-                None => requests.apply(tx, principal, body, now),
+                None => requests.apply(tx, principal, body, &profiles, now),
             })
         });
         self.failure.check(outcome).unwrap_or_else(unsent_outcome)
@@ -242,10 +259,21 @@ impl SteadyCore {
         if let Some(outcome) = recorded {
             return Ok(outcome);
         }
+        let renamed = renamed_profiles(&body);
         let outcome = settings_requests::change(&files, body);
         let recorded = outcome.clone();
-        self.database
-            .write(move |tx| dedupe::record(tx, &key, now, &recorded))?;
+        self.database.write(move |tx| {
+            if let Outcome::Result(_) = &recorded {
+                for (from, to) in &renamed {
+                    threads::rename_profile(tx, from, to)?;
+                }
+            }
+            dedupe::record(tx, &key, now, &recorded)
+        })?;
+        if let Outcome::Result(ResponseBody::SettingsWritten { .. }) = &outcome {
+            // The client's next request can already be about a profile that it has just made.
+            self.profiles.settings.catch_up(&self.settings);
+        }
         Ok(outcome)
     }
 
@@ -261,6 +289,18 @@ impl SteadyCore {
             seq,
         }
     }
+}
+
+/// The Harness profiles that `body` renames, each from its old slug to its new one.
+fn renamed_profiles(body: &RequestBody) -> Vec<(String, String)> {
+    let RequestBody::SettingsEdit { edits, .. } = body else {
+        return Vec::new();
+    };
+    let renamed = edits.iter().filter_map(|edit| match edit {
+        SettingsEdit::RenameProfile { from, to } => Some((from.clone(), to.clone())),
+        _ => None,
+    });
+    renamed.collect()
 }
 
 /// Steady has no Terminals yet (#193), so it refuses every attach, and no View is ever attached.

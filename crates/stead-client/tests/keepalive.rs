@@ -198,6 +198,7 @@ fn a_connection_that_takes_a_long_request_slowly_is_kept() {
     let request = client.request(RequestBody::ThreadCreate {
         cwd: "/".repeat(LEN),
         title: None,
+        options: None,
     });
     let mut buf = vec![0; 64 * 1024];
     let mut taken = 0;
@@ -239,6 +240,7 @@ fn a_dead_connection_is_dropped_even_while_a_write_to_it_blocks() {
     client.request(RequestBody::ThreadCreate {
         cwd: "/".repeat(8 * 1024 * 1024),
         title: None,
+        options: None,
     });
     assert_connected(&client);
     assert_eq!(next_event(&client), ClientEvent::Disconnected);

@@ -61,6 +61,16 @@ impl LiveSettings {
         subscribers.push(Box::new(subscriber));
     }
 
+    /// Has what is in `files` now apply at once, after Steady itself changed them. The watcher
+    /// looks at that version too, a little later, and reports on it.
+    pub fn catch_up(&self, files: &SettingsFiles) {
+        if let Ok((_, text)) = files.text()
+            && let Ok(settings) = files.load(&text)
+        {
+            self.replace(settings);
+        }
+    }
+
     fn replace(&self, settings: Settings) {
         let subscribers = self.lock_subscribers();
         let settings = Arc::new(settings);

@@ -9,7 +9,7 @@ use stead_daemon::serve::RunningSteady;
 use stead_fake_harness::{Action, Scenario, TurnSpec, read_stdin_log};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread::ThreadState;
+use stead_protocol::thread::{Thread, ThreadOptions, ThreadState};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, ThreadId, TurnOutcome};
 
 use super::{Home, PATIENCE, outcome, write_script};
@@ -39,7 +39,8 @@ impl FakeClaude {
         write_script(
             path,
             &format!(
-                r#"echo "$PPID $*" >> "{dir}/launches"
+                r#"env > "{dir}/env"
+echo "$PPID $*" >> "{dir}/launches"
 exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
                 dir = dir.display(),
                 binary = binary.display(),
@@ -69,6 +70,15 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
             .collect()
     }
 
+    /// A variable of the environment that the last launch had.
+    pub fn env(&self, name: &str) -> Option<String> {
+        let env = fs::read_to_string(self.dir.join("env")).unwrap();
+        let mut values = env
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+        values.next().map(str::to_owned)
+    }
+
     /// Whether it has been sent anything with `text` in it, which can be asked while it is
     /// still noting that.
     pub fn was_sent(&self, text: &str) -> bool {
@@ -76,12 +86,28 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
     }
 
     /// What it was sent, over all its processes: each prompt's text and each control request's
-    /// subtype. The two requests that follow every `initialize` are checked and left out.
+    /// subtype, with what it sets. The two requests that follow every `initialize` are checked and
+    /// left out.
     pub fn received(&self) -> Vec<String> {
         let mut entries = read_stdin_log(&self.dir.join("stdin.jsonl"))
             .unwrap()
             .into_iter()
-            .map(|entry| entry.prompt_text.or(entry.control_subtype).unwrap());
+            .map(|entry| {
+                let request = &entry.raw["request"];
+                let settings = &request["settings"];
+                let set = match entry.control_subtype.as_deref() {
+                    // One that opens the session sets this.
+                    Some("apply_flag_settings")
+                        if settings.get("autoContinueAtUsageLimit").is_none() =>
+                    {
+                        Some(settings.to_string())
+                    }
+                    Some("set_permission_mode") => request["mode"].as_str().map(str::to_owned),
+                    _ => None,
+                };
+                let what = entry.prompt_text.or(entry.control_subtype).unwrap();
+                set.map_or(what.clone(), |set| format!("{what} {set}"))
+            });
         let mut received = Vec::new();
         while let Some(entry) = entries.next() {
             if entry == "initialize" {
@@ -94,7 +120,7 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
     }
 }
 
-/// The Harness session a launch's arguments name with `flag`.
+/// The Harness session, or anything else, that a launch's arguments name with `flag`.
 pub fn session_after(args: &str, flag: &str) -> Option<String> {
     let mut args = args.split(' ').skip_while(|arg| *arg != flag);
     args.nth(1).map(str::to_owned)
@@ -113,9 +139,14 @@ impl Follower {
     }
 
     pub fn of_a_new_thread_on(client: Client) -> Self {
+        Self::of_a_new_thread_with(client, None)
+    }
+
+    pub fn of_a_new_thread_with(client: Client, options: Option<ThreadOptions>) -> Self {
         let request = client.request(RequestBody::ThreadCreate {
             cwd: "/".to_owned(),
             title: None,
+            options,
         });
         match outcome(&client, request) {
             Outcome::Result(ResponseBody::ThreadCreated { thread }) => {
@@ -153,6 +184,30 @@ impl Follower {
         }
     }
 
+    /// Asks to change what the Thread runs on.
+    pub fn try_set(&self, options: ThreadOptions) -> Outcome {
+        let request = self.client.request(RequestBody::ThreadSetOptions {
+            thread_id: self.thread_id.clone(),
+            options,
+        });
+        outcome(&self.client, request)
+    }
+
+    /// Changes what the Thread runs on.
+    pub fn set(&self, options: ThreadOptions) -> Thread {
+        match self.try_set(options) {
+            Outcome::Result(ResponseBody::ThreadOptionsSet { thread }) => thread,
+            other => panic!("the options weren't set: {other:?}"),
+        }
+    }
+
+    pub fn try_fresh_session(&self) -> Outcome {
+        let request = self.client.request(RequestBody::ThreadFreshSession {
+            thread_id: self.thread_id.clone(),
+        });
+        outcome(&self.client, request)
+    }
+
     pub fn interrupt(&self) {
         let request = self.client.request(RequestBody::ThreadInterrupt {
             thread_id: self.thread_id.clone(),
@@ -164,14 +219,16 @@ impl Follower {
     }
 
     pub fn state(&self) -> ThreadState {
+        self.thread().state
+    }
+
+    /// The Thread as Steady lists it.
+    pub fn thread(&self) -> Thread {
         let request = self.client.request(RequestBody::ThreadList);
         match outcome(&self.client, request) {
             Outcome::Result(ResponseBody::ThreadList { threads }) => {
                 let mut threads = threads.into_iter();
-                threads
-                    .find(|thread| thread.id == self.thread_id)
-                    .unwrap()
-                    .state
+                threads.find(|thread| thread.id == self.thread_id).unwrap()
             }
             other => panic!("not a list of Threads: {other:?}"),
         }
@@ -246,6 +303,13 @@ pub fn shape(items: &[Item]) -> Vec<String> {
                 ..
             } => format!("{tool_name}: {output} ({status:?})"),
             ItemKind::Unknown { name, .. } => format!("unknown: {name}"),
+            ItemKind::Notice { text, .. } => format!("notice: {text}"),
+            ItemKind::ProfileChanged {
+                from_profile,
+                to_profile,
+                switch,
+            } => format!("profile: {from_profile} to {to_profile} ({switch:?})"),
+            ItemKind::FreshSession => "fresh session".to_owned(),
             // Steady writes none of the other kinds yet.
             kind => format!("{kind:?}"),
         })

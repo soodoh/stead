@@ -47,6 +47,7 @@ fn it_creates_a_thread_when_the_current_directory_has_none() {
     let create = RequestBody::ThreadCreate {
         cwd: CWD.to_owned(),
         title: None,
+        options: None,
     };
     let created = ResponseBody::ThreadCreated {
         thread: a_thread(THREAD, CWD, None),

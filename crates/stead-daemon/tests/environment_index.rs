@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::WriteTx;
 use stead_daemon::database::environment_index::{self, RecordTooLarge};
+use stead_daemon::profile::Profiles;
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::Requests;
 use stead_protocol::Timestamp;
@@ -62,6 +63,7 @@ impl Requests for Publisher {
         tx: &mut WriteTx<'_>,
         _: Principal,
         _: RequestBody,
+        _: &Profiles,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let mut refused = 0;

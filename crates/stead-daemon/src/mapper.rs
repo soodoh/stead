@@ -16,8 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stead_harness::{
-    Anchor, Attachment, Capabilities, CommandId, ContentBlock, Event, EventKind, MessageId,
-    NativeSessionId, ReasoningId, SubagentScope, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+    Anchor, Attachment, Capabilities, Command, CommandId, ContentBlock, Event, EventKind,
+    MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope, SwitchCause, ToolCallId,
+    ToolCallStatus, ToolKind, TurnOutcome,
 };
 use stead_protocol::Ulid;
 use stead_protocol::thread_log::limit::{TextBudget, cut_new_item};
@@ -147,6 +148,35 @@ impl MappingState {
         }
     }
 
+    /// The index of the Harness session it is for.
+    pub fn session_index(&self) -> u32 {
+        self.session_index
+    }
+
+    /// The `user_message` items whose echo hasn't arrived.
+    pub fn accepted_items(&self) -> impl Iterator<Item = &ItemId> {
+        self.accepted.values()
+    }
+
+    /// The state for the Thread's next Harness session, once the process of this one has ended.
+    /// The messages that still wait go to that session.
+    pub fn into_next_session(self) -> Self {
+        Self {
+            session_index: self.session_index + 1,
+            accepted: self.accepted,
+            turn_due: self.turn_due,
+            interrupt_requested: self.interrupt_requested,
+            ..Self::default()
+        }
+    }
+
+    /// Whether nothing is left to come of what the Harness was given: no Turn runs, and every
+    /// message without one is still `waiting` to be given to it.
+    pub fn is_between_turns(&self, waiting: &[Command]) -> bool {
+        let is_waiting = |id: &CommandId| waiting.iter().any(|command| command.id == *id);
+        self.turn_id.is_none() && self.echoed.is_empty() && self.accepted.keys().all(is_waiting)
+    }
+
     /// How many of the Harness's messages the adapter didn't recognize.
     pub fn unrecognized_count(&self) -> u64 {
         self.unrecognized
@@ -165,6 +195,11 @@ impl MappingState {
     /// interrupt and nothing is recorded.
     pub fn user_interrupted(&mut self) {
         self.interrupt_requested |= self.turn_id.is_some() || self.is_turn_due();
+    }
+
+    /// Whether a Turn is running.
+    pub fn is_in_turn(&self) -> bool {
+        self.turn_id.is_some()
     }
 
     /// Whether a Turn is running, or an unscoped message has no Turn yet.
@@ -206,11 +241,13 @@ pub fn map_event(state: MappingState, event: &Event, new_id: impl FnMut() -> Uli
 /// `kept` are the commands the next process will be sent. An accepted message that isn't one
 /// of them, or one echoed since the last Turn, gets no Turn from the Harness any more. So all
 /// of these get one here, which names each of them and ends at once with the same outcome. A
-/// message that is kept gets no entry.
+/// message that is kept gets no entry. `problem` says why there was no process at all, and the
+/// Thread log tells the user.
 pub fn process_ended(
     state: MappingState,
     outcome: log::TurnOutcome,
     kept: &BTreeSet<CommandId>,
+    problem: Option<&str>,
     new_id: impl FnMut() -> Ulid,
 ) -> Mapped {
     let mut mapper = Mapper {
@@ -221,7 +258,7 @@ pub fn process_ended(
         entries: Vec::new(),
         session: None,
     };
-    mapper.end_process(outcome, kept);
+    mapper.end_process(outcome, kept, problem);
     Mapped {
         state: mapper.state,
         entries: mapper.entries,
@@ -358,6 +395,18 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     self.complete(open.item_id, status);
                 }
             }
+            EventKind::Notice { level, text } => {
+                self.create(ItemKind::Notice {
+                    level: log_notice_level(*level),
+                    text: text.clone(),
+                });
+            }
+            // The session a Fork starts in is the one the Thread has already.
+            EventKind::SessionSwitched {
+                cause: SwitchCause::Fork,
+                ..
+            } => {}
+            EventKind::SessionSwitched { .. } => self.state.session_index += 1,
             EventKind::Unrecognized { wire_type, raw } => {
                 self.state.unrecognized += 1;
                 tracing::warn!(?wire_type, "unrecognized Harness message");
@@ -392,7 +441,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.turn_id = None;
     }
 
-    fn end_process(&mut self, outcome: log::TurnOutcome, kept: &BTreeSet<CommandId>) {
+    fn end_process(
+        &mut self,
+        outcome: log::TurnOutcome,
+        kept: &BTreeSet<CommandId>,
+        problem: Option<&str>,
+    ) {
         let messages = std::mem::take(&mut self.state.messages).into_values();
         let reasoning = std::mem::take(&mut self.state.reasoning).into_values();
         for open in messages.chain(reasoning) {
@@ -411,8 +465,17 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.accepted = waiting;
         // The dropped messages get their Turn as if the Harness had echoed them.
         self.state.echoed.extend(dropped.into_values());
-        if !self.state.echoed.is_empty() {
+        let has_failed = !self.state.echoed.is_empty();
+        if has_failed {
             self.start_turn();
+        }
+        if let Some(problem) = problem {
+            self.create(ItemKind::Notice {
+                level: log::NoticeLevel::Error,
+                text: problem.to_owned(),
+            });
+        }
+        if has_failed {
             self.finish_turn(outcome);
         }
         self.state.turn_due = !self.state.accepted.is_empty();
@@ -580,6 +643,14 @@ fn log_tool_kind(kind: ToolKind) -> log::ToolKind {
         ToolKind::Search => log::ToolKind::Search,
         ToolKind::Mcp => log::ToolKind::Mcp,
         ToolKind::Other => log::ToolKind::Other,
+    }
+}
+
+fn log_notice_level(level: NoticeLevel) -> log::NoticeLevel {
+    match level {
+        NoticeLevel::Info => log::NoticeLevel::Info,
+        NoticeLevel::Error => log::NoticeLevel::Error,
+        _ => log::NoticeLevel::Warning,
     }
 }
 

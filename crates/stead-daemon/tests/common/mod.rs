@@ -19,7 +19,7 @@ use stead_daemon::database::WriteTx;
 use stead_daemon::database::thread_log::{self, NewEntry};
 use stead_daemon::database::threads;
 use stead_daemon::paths::Paths;
-use stead_daemon::profile;
+use stead_daemon::profile::{Profiles, Variables};
 use stead_daemon::serve::{self, Options, RunningSteady};
 use stead_daemon::session::Requests;
 use stead_holder::client::HolderClient;
@@ -29,7 +29,7 @@ use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::handshake::{Build, ClientKind};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::server::Principal;
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 use stead_protocol::thread_log::{EntryBody, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
@@ -101,11 +101,21 @@ impl Home {
         files_in(&self.root.join("state/holders"))
     }
 
+    /// The environment that the tests' Steady finds Harnesses in. Only what a test
+    /// [installs](write_script) in the home is on its PATH, so no test runs a real Harness.
+    pub fn variables(&self) -> Variables {
+        let root = self.root.clone();
+        Arc::new(move |name| match name {
+            "PATH" => Some(root.clone().into()),
+            "HOME" => Some(root.join("user").into()),
+            _ => None,
+        })
+    }
+
     /// How the tests' Steady runs: the tests' build and clock, [`Say`], and real holders for
     /// whatever is installed as `claude`.
     pub fn options(&self) -> Options {
         let now = Arc::clone(&self.now);
-        let claude = self.claude();
         Options {
             build: build(),
             clock: Arc::new(move || {
@@ -113,9 +123,7 @@ impl Home {
             }),
             requests: Arc::new(Say::default()),
             steady_binary: env!("CARGO_BIN_EXE_steady").into(),
-            launch_profile: Arc::new(move |cwd, session| {
-                profile::implicit_claude(cwd, session).with_binary(&claude)
-            }),
+            variables: self.variables(),
             ..Options::default()
         }
     }
@@ -254,6 +262,11 @@ pub fn create_thread(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
         title: None,
         state: ThreadState::Idle,
         profile: "claude".to_owned(),
+        model: None,
+        effort: None,
+        access_level: AccessLevel::FullAccess,
+        plan_mode: false,
+        parent: None,
     };
     threads::create(tx, &thread)
 }
@@ -275,6 +288,7 @@ impl Requests for Say {
         tx: &mut WriteTx<'_>,
         _: Principal,
         body: RequestBody,
+        _: &Profiles,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         assert_eq!(body, RequestBody::TestIncrement);

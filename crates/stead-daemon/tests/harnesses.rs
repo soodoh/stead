@@ -237,7 +237,13 @@ fn a_harness_that_cannot_be_started_fails_the_turn_until_it_can() {
     thread.send("Anyone?");
     assert_eq!(
         shape(&thread.wait_for_turns(1)),
-        ["user: Anyone?", "started", "failed"]
+        [
+            "user: Anyone?",
+            "started",
+            "notice: Stead couldn't start the Harness: the Harness profile `claude` runs \
+             `claude`, which isn't on Steady's PATH",
+            "failed"
+        ]
     );
     assert_eq!(thread.state(), ThreadState::Idle);
 
@@ -245,7 +251,7 @@ fn a_harness_that_cannot_be_started_fails_the_turn_until_it_can() {
     thread.send("And now?");
     let items = thread.wait_for_turns(2);
     assert_eq!(
-        shape(&items)[3..],
+        shape(&items)[4..],
         ["user: And now?", "started", "assistant: Here", "completed"]
     );
     assert_eq!(claude.received(), ["initialize", "And now?"]);

@@ -1,0 +1,218 @@
+[
+	{
+		"input": {
+			"event": {
+				"type": "notice",
+				"level": "warning",
+				"text": "Untested version"
+			}
+		},
+		"entries": [
+			{
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000001",
+						"session_index": 0,
+						"origin": "live",
+						"type": "notice",
+						"level": "warning",
+						"text": "Untested version"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "session_switched",
+				"from": "s-0",
+				"to": "s-1",
+				"cause": "fork"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000002",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "notice",
+				"level": "info",
+				"text": "In the Turn"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000002",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000004",
+						"session_index": 0,
+						"origin": "live",
+						"type": "notice",
+						"level": "info",
+						"text": "In the Turn"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "session_switched",
+				"from": "s-1",
+				"to": "s-2",
+				"cause": "harness"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "completed"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000002",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"session_index": 1,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "completed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "command-1",
+				"item_id": "message-1"
+			}
+		}
+	},
+	{
+		"input": {
+			"process_ended": {
+				"outcome": {
+					"type": "failed"
+				},
+				"kept": [],
+				"problem": "No binary"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000006",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000007",
+						"session_index": 1,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000006",
+				"body": {
+					"type": "patch",
+					"item_id": "message-1",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "00000000000000000000000006"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000006",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000008",
+						"session_index": 1,
+						"origin": "live",
+						"type": "notice",
+						"level": "error",
+						"text": "No binary"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000006",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000009",
+						"session_index": 1,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "failed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"process_ended": {
+				"outcome": {
+					"type": "failed"
+				},
+				"kept": [],
+				"problem": "Still none"
+			}
+		},
+		"entries": [
+			{
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000A",
+						"session_index": 1,
+						"origin": "live",
+						"type": "notice",
+						"level": "error",
+						"text": "Still none"
+					}
+				}
+			}
+		]
+	}
+]

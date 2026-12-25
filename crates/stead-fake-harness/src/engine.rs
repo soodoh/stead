@@ -162,6 +162,9 @@ struct EngineContext<'a, W, E> {
     uuid_seq: u64,
     msg_seq: u64,
     last_text: Option<String>,
+    /// The model and effort that `apply_flag_settings` last set.
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
@@ -284,12 +287,31 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     cancel_queued,
                 }))
             }
-            // What Stead's Claude adapter opens every session with.
-            Some(subtype @ ("apply_flag_settings" | "get_usage")) => {
-                let response = if subtype == "get_usage" {
-                    json!({"session": {"total_cost_usd": 0}})
-                } else {
-                    json!({})
+            // What Stead's Claude adapter opens every session with, and changes its settings with.
+            Some(
+                subtype @ ("apply_flag_settings"
+                | "get_settings"
+                | "get_usage"
+                | "set_permission_mode"),
+            ) => {
+                let request = &entry.raw["request"];
+                let response = match subtype {
+                    "get_usage" => json!({"session": {"total_cost_usd": 0}}),
+                    "get_settings" => {
+                        let model = self.model.as_ref().unwrap_or(&self.scenario.model);
+                        json!({"applied": {"model": model, "effort": self.effort}})
+                    }
+                    "set_permission_mode" => json!({"mode": request["mode"]}),
+                    _ => {
+                        let set = |setting: &str| request["settings"][setting].as_str();
+                        if let Some(model) = set("model") {
+                            self.model = Some(model.to_owned());
+                        }
+                        if let Some(effort) = set("effortLevel") {
+                            self.effort = Some(effort.to_owned());
+                        }
+                        json!({})
+                    }
                 };
                 self.write_stdout_json(&json!({
                     "type": "control_response",
@@ -1216,6 +1238,8 @@ where
         uuid_seq: 0,
         msg_seq: 0,
         last_text: None,
+        model: None,
+        effort: None,
     };
 
     if !scenario.on_start.is_empty() {

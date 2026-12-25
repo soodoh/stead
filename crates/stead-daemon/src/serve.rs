@@ -21,12 +21,12 @@ use stead_protocol::keepalive;
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database};
-use crate::harnesses::{self, Harnesses, LaunchProfile, Notifications, Notifier};
+use crate::harnesses::{self, Harnesses, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
 use crate::paths::{Paths, effective_uid};
-use crate::profile;
+use crate::profile::{self, ProfileSource, Variables};
 use crate::session::{Requests, SteadyRequests};
 use crate::settings::files::SettingsFiles;
 use crate::settings::sections::Log;
@@ -84,8 +84,8 @@ pub struct Options {
     pub migrations: Vec<&'static str>,
     /// The `steady` that runs as the holders' processes.
     pub steady_binary: PathBuf,
-    /// The Harness profile every Thread runs under.
-    pub launch_profile: LaunchProfile,
+    /// The environment that the Harness profiles find their binaries and homes in.
+    pub variables: Variables,
     /// How long a client may be [quiet](stead_protocol::keepalive) before Steady closes its
     /// connection.
     pub dead_after: Duration,
@@ -100,7 +100,7 @@ impl Default for Options {
             migrations: database::MIGRATIONS.to_vec(),
             // It fails only when the system can't say, and then PATH has to do.
             steady_binary: std::env::current_exe().unwrap_or_else(|_| "steady".into()),
-            launch_profile: Arc::new(profile::implicit_claude),
+            variables: profile::process_variables(),
             dead_after: keepalive::DEAD_AFTER,
         }
     }
@@ -263,6 +263,15 @@ impl Steady {
             upgrader: Arc::new(Upgrader::new(lock)),
         }
     }
+
+    fn profiles(&self) -> ProfileSource {
+        let settings = self.settings.as_ref().expect("the settings are loaded");
+        ProfileSource {
+            settings: settings.settings().clone(),
+            files: Arc::clone(&self.settings_files),
+            variables: Arc::clone(&self.options.variables),
+        }
+    }
 }
 
 impl Recovery for Steady {
@@ -313,10 +322,15 @@ impl Recovery for Steady {
             clock: Arc::clone(&self.options.clock),
             paths: self.paths.clone(),
             steady_binary: self.options.steady_binary.clone(),
-            launch_profile: Arc::clone(&self.options.launch_profile),
+            profiles: self.profiles(),
             upgrader: Arc::clone(&self.upgrader),
         };
         self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
+        let notifier = self.notifier.clone();
+        let settings = self.settings.as_ref().expect("the settings are loaded");
+        settings
+            .settings()
+            .subscribe(move |_| notifier.settings_changed());
         Ok(())
     }
 
@@ -335,6 +349,7 @@ impl Recovery for Steady {
                 requests: Arc::clone(&self.options.requests),
                 database: Arc::clone(database),
                 settings: Arc::clone(&self.settings_files),
+                profiles: self.profiles(),
                 connections: self.connections.clone(),
                 upgrader: Arc::clone(&self.upgrader),
                 dead_after: self.options.dead_after,

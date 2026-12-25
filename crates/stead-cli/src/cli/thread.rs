@@ -125,6 +125,7 @@ impl<W: Write> Invocation<'_, '_, W> {
         let body = RequestBody::ThreadCreate {
             cwd: absolute(cwd.unwrap_or("."))?,
             title,
+            options: None,
         };
         let ResponseBody::ThreadCreated { thread } = self.link.call(body, |_| {})? else {
             return Err(unexpected_response());

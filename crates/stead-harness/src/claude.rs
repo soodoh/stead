@@ -41,7 +41,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
+use crate::adapter::{
+    Adapter, AdapterOutput, ClockTick, LaunchSettings, OutputStream, StateBlob, StateError,
+};
 use crate::blocks::BlockKind;
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
@@ -1188,6 +1190,13 @@ impl Adapter for ClaudeAdapter {
         ])
     }
 
+    fn launch_settings(&self) -> LaunchSettings {
+        LaunchSettings {
+            model: true,
+            effort: true,
+        }
+    }
+
     fn tested_versions(&self) -> TestedVersionRange {
         const TESTED: HarnessVersion = HarnessVersion::new(2, 1, 348);
         TestedVersionRange::Range {
@@ -1205,6 +1214,7 @@ impl Adapter for ClaudeAdapter {
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         request.check_access_level(&self.static_capabilities())?;
+        request.check_settings(self.launch_settings())?;
         launch::headless(&self.session_id, request)
     }
 
