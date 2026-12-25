@@ -15,7 +15,10 @@ use std::time::Duration;
 
 use common::{Home, next_event, outcome, wait_for};
 use notify::event::{AccessKind, CreateKind, Flag};
-use notify::{Config, Event, EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind};
+use notify::{
+    Config, ErrorKind, Event, EventHandler, EventKind, PathOp, RecursiveMode, UpdatePathsError,
+    Watcher, WatcherKind,
+};
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::{Database, MIGRATIONS, projects as db_projects};
 use stead_daemon::profile::ProfileSource;
@@ -312,18 +315,18 @@ fn next_project_change(client: &Client) -> IndexChange {
     }
 }
 
-/// Harness wrapping a [`Monitor`] backed by [`RecordingWatcher`] for deterministic event injection.
-struct RecordingMonitor {
+struct MonitorHarness {
     _monitor: Monitor,
     inject_tx: mpsc::Sender<notify::Result<Event>>,
     _settings_watcher: SettingsWatcher,
     database: Arc<Database>,
-    watched: Arc<Mutex<Vec<PathBuf>>>,
-    unwatched: Arc<Mutex<Vec<PathBuf>>>,
-    _home: Home,
+    home: Home,
 }
 
-fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
+fn start_monitor_with_watcher<W: Watcher + Send + 'static>(
+    settings_text: &str,
+    watcher: W,
+) -> MonitorHarness {
     let home = Home::new();
     let paths = home.paths();
     paths.prepare().unwrap();
@@ -351,11 +354,6 @@ fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
         variables: home.variables(),
     };
     let clock = home.options().clock;
-
-    let watched = Arc::new(Mutex::new(Vec::new()));
-    let unwatched = Arc::new(Mutex::new(Vec::new()));
-    let watched_ref = Arc::clone(&watched);
-    let unwatched_ref = Arc::clone(&unwatched);
     let (inject_tx, inject_rx) = mpsc::channel::<notify::Result<Event>>();
 
     let monitor = Monitor::start_with_watcher(
@@ -370,22 +368,50 @@ fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
                     handler(event);
                 }
             });
-            Ok(RecordingWatcher {
-                watched: watched_ref,
-                unwatched: unwatched_ref,
-            })
+            Ok(watcher)
         },
     )
     .unwrap();
 
-    RecordingMonitor {
+    MonitorHarness {
         _monitor: monitor,
         inject_tx,
         _settings_watcher: settings_watcher,
         database,
+        home,
+    }
+}
+
+/// Harness wrapping a [`Monitor`] backed by [`RecordingWatcher`] for deterministic event injection.
+struct RecordingMonitor {
+    _monitor: Monitor,
+    inject_tx: mpsc::Sender<notify::Result<Event>>,
+    _settings_watcher: SettingsWatcher,
+    database: Arc<Database>,
+    watched: Arc<Mutex<Vec<PathBuf>>>,
+    unwatched: Arc<Mutex<Vec<PathBuf>>>,
+    _home: Home,
+}
+
+fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
+    let watched = Arc::new(Mutex::new(Vec::new()));
+    let unwatched = Arc::new(Mutex::new(Vec::new()));
+    let harness = start_monitor_with_watcher(
+        settings_text,
+        RecordingWatcher {
+            watched: Arc::clone(&watched),
+            unwatched: Arc::clone(&unwatched),
+        },
+    );
+
+    RecordingMonitor {
+        _monitor: harness._monitor,
+        inject_tx: harness.inject_tx,
+        _settings_watcher: harness._settings_watcher,
+        database: harness.database,
         watched,
         unwatched,
-        _home: home,
+        _home: harness.home,
     }
 }
 
@@ -1315,4 +1341,447 @@ fn removing_missing_project_under_dangling_relative_and_dotdot_target_symlinks_e
     let final_projects = list_projects(&client);
     assert_eq!(final_projects.len(), 1);
     assert_eq!(final_projects[0].path, fresh.to_str().unwrap());
+}
+
+/// A `notify::Watcher` enforcing a process-wide watch budget like macOS FSEvents under `notify` 9
+/// (returning `ErrorKind::MaxFilesWatch` once `limit` live paths are active) and recording every
+/// `update_paths` call.
+struct BudgetWatcher {
+    limit: Arc<AtomicUsize>,
+    active: Arc<Mutex<BTreeSet<PathBuf>>>,
+    watch_calls: Arc<Mutex<Vec<(PathBuf, RecursiveMode)>>>,
+    update_count: Arc<AtomicUsize>,
+}
+
+impl Watcher for BudgetWatcher {
+    fn new<F: EventHandler>(_event_handler: F, _config: Config) -> notify::Result<Self> {
+        unreachable!("constructed directly in tests")
+    }
+
+    fn watch(&mut self, _path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+        unreachable!("Monitor uses update_paths")
+    }
+
+    fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
+        unreachable!("Monitor uses update_paths")
+    }
+
+    fn update_paths(&mut self, ops: Vec<PathOp>) -> Result<(), UpdatePathsError> {
+        self.update_count.fetch_add(1, Ordering::SeqCst);
+        let mut active = self.active.lock().unwrap();
+        let mut watch_calls = self.watch_calls.lock().unwrap();
+        let mut iter = ops.into_iter();
+        while let Some(op) = iter.next() {
+            match &op {
+                PathOp::Unwatch(path) => {
+                    active.remove(path);
+                }
+                PathOp::Watch(path, config) => {
+                    let limit = self.limit.load(Ordering::SeqCst);
+                    if !active.contains(path) && active.len() >= limit {
+                        let remaining = iter.collect();
+                        let err =
+                            notify::Error::new(ErrorKind::MaxFilesWatch).add_path(path.clone());
+                        return Err(UpdatePathsError::new(err, Some(op), remaining));
+                    }
+                    active.insert(path.clone());
+                    watch_calls.push((path.clone(), config.recursive_mode()));
+                }
+                _ => unreachable!("unexpected PathOp variant"),
+            }
+        }
+        Ok(())
+    }
+
+    fn kind() -> WatcherKind {
+        WatcherKind::NullWatcher
+    }
+}
+
+struct BudgetMonitor {
+    _monitor: Monitor,
+    inject_tx: mpsc::Sender<notify::Result<Event>>,
+    _settings_watcher: SettingsWatcher,
+    database: Arc<Database>,
+    limit: Arc<AtomicUsize>,
+    active: Arc<Mutex<BTreeSet<PathBuf>>>,
+    watch_calls: Arc<Mutex<Vec<(PathBuf, RecursiveMode)>>>,
+    update_count: Arc<AtomicUsize>,
+    home: Home,
+}
+
+fn start_budget_monitor(settings_text: &str, initial_limit: usize) -> BudgetMonitor {
+    let limit = Arc::new(AtomicUsize::new(initial_limit));
+    let active = Arc::new(Mutex::new(BTreeSet::new()));
+    let watch_calls = Arc::new(Mutex::new(Vec::new()));
+    let update_count = Arc::new(AtomicUsize::new(0));
+    let harness = start_monitor_with_watcher(
+        settings_text,
+        BudgetWatcher {
+            limit: Arc::clone(&limit),
+            active: Arc::clone(&active),
+            watch_calls: Arc::clone(&watch_calls),
+            update_count: Arc::clone(&update_count),
+        },
+    );
+
+    BudgetMonitor {
+        _monitor: harness._monitor,
+        inject_tx: harness.inject_tx,
+        _settings_watcher: harness._settings_watcher,
+        database: harness.database,
+        limit,
+        active,
+        watch_calls,
+        update_count,
+        home: harness.home,
+    }
+}
+
+#[test]
+fn watch_budget_prioritizes_roots_and_shallower_dirs_without_watching_repos() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let root_z = tree.mkdir("zzz");
+    let repo_in_a = tree.init_repo("aaa/repo");
+    let mut depth1_dirs = Vec::new();
+    for i in 0..21 {
+        depth1_dirs.push(tree.mkdir(&format!("aaa/s{i:02}")));
+    }
+    let deep_in_s00 = tree.mkdir("aaa/s00/deep");
+    let overlapping_root = depth1_dirs[20].clone();
+
+    let harness = start_budget_monitor(
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 3\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            root_a, root_z, overlapping_root
+        ),
+        21,
+    );
+
+    let active = harness.active.lock().unwrap().clone();
+    assert_eq!(active.len(), 21);
+    assert!(active.contains(&root_a), "root_a must be watched");
+    assert!(
+        active.contains(&root_z),
+        "root_z must be watched ahead of subdirs"
+    );
+    assert!(
+        active.contains(&overlapping_root),
+        "overlapping configured root must be prioritized at depth 0"
+    );
+    assert!(
+        !active.contains(&deep_in_s00),
+        "depth-2 dir must wait behind depth-1 dirs"
+    );
+    assert!(!active.contains(&repo_in_a), "git repo must not be watched");
+    for dir in &depth1_dirs[..18] {
+        assert!(
+            active.contains(dir),
+            "expected depth-1 dir watched: {}",
+            dir.display()
+        );
+    }
+    for dir in &depth1_dirs[18..20] {
+        assert!(
+            !active.contains(dir),
+            "expected later depth-1 dir deferred: {}",
+            dir.display()
+        );
+    }
+
+    let calls = harness.watch_calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .all(|(_, mode)| *mode == RecursiveMode::NonRecursive),
+        "all Project root watches must remain non-recursive"
+    );
+    let first_three: BTreeSet<PathBuf> = calls.iter().take(3).map(|(p, _)| p.clone()).collect();
+    assert_eq!(
+        first_three,
+        BTreeSet::from([root_a, root_z, overlapping_root])
+    );
+
+    let projects = harness.database.read(db_projects::all).unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].path, repo_in_a.to_str().unwrap());
+}
+
+#[test]
+fn saturated_watch_budget_stops_monitor_interval_rescan_loop() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let root_b = tree.mkdir("bbb");
+    let root_c = tree.mkdir("ccc");
+    let roots_toml = format!(
+        "[[projects.roots]]\npath = {:?}\ndepth = 1\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+        root_a, root_b, root_c
+    );
+
+    // Case 1: configured roots themselves exceed the watch budget (2 slots for 3 roots).
+    let partial = start_budget_monitor(&roots_toml, 2);
+    assert_eq!(
+        *partial.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), root_b.clone()])
+    );
+    let updates_after_start = partial.update_count.load(Ordering::SeqCst);
+    assert_eq!(
+        updates_after_start, 1,
+        "startup sync must not immediately retry after hitting MaxFilesWatch"
+    );
+    // Non-removing WatchEvent while saturated must not re-attempt doomed watch additions.
+    partial
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Create(CreateKind::Folder))))
+        .unwrap();
+    // Wait past two 1s MONITOR_INTERVAL ticks (and the 100 ms debounce window).
+    thread::sleep(Duration::from_millis(2400));
+    assert_eq!(
+        partial.update_count.load(Ordering::SeqCst),
+        updates_after_start,
+        "monitor loop must not loop update_paths when configured roots exceed the budget"
+    );
+
+    // Case 2: another watcher consumes the entire process budget (0 slots available).
+    let zero_budget = start_budget_monitor(&roots_toml, 0);
+    assert!(zero_budget.active.lock().unwrap().is_empty());
+    let zero_updates_after_start = zero_budget.update_count.load(Ordering::SeqCst);
+    assert_eq!(zero_updates_after_start, 1);
+    thread::sleep(Duration::from_millis(2400));
+    assert_eq!(
+        zero_budget.update_count.load(Ordering::SeqCst),
+        zero_updates_after_start,
+        "monitor loop must not loop update_paths when zero budget is available"
+    );
+}
+
+#[test]
+fn saturated_watch_budget_retries_on_settings_change_rescan_watch_removal_and_new_root() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let sub0 = tree.mkdir("aaa/s00");
+    let sub1 = tree.mkdir("aaa/s01");
+    let sub2 = tree.mkdir("aaa/s02");
+    let root_z = tree.mkdir("zzz");
+    let absent_root = tree.path("mounted-later");
+
+    // 1. Start saturated with 3 slots: `aaa` + `s00` + `s01` (leaving `s02` deferred).
+    let harness = start_budget_monitor(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root_a),
+        3,
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), sub0.clone(), sub1.clone()])
+    );
+
+    // 2. SettingsChanged adds `zzz` (depth 0) and `mounted-later` (does not exist yet):
+    //    rebuilding while saturated lets `zzz` displace `s01`.
+    write_settings(
+        &harness.home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 2\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            root_a, root_z, absent_root
+        ),
+    );
+    wait_for(
+        "settings change while saturated to prioritize new root zzz",
+        || {
+            let active = harness.active.lock().unwrap();
+            (active.contains(&root_a) && active.contains(&root_z) && active.contains(&sub0))
+                .then_some(())
+        },
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), root_z.clone(), sub0.clone()])
+    );
+
+    // 3. Previously absent root appears on disk while saturated: reconcile detects it once and
+    //    prioritizes it ahead of `s00`.
+    fs::create_dir_all(&absent_root).unwrap();
+    let absent_root = fs::canonicalize(&absent_root).unwrap();
+    wait_for("newly appearing root to displace subdir", || {
+        let active = harness.active.lock().unwrap();
+        (active.contains(&root_a) && active.contains(&root_z) && active.contains(&absent_root))
+            .then_some(())
+    });
+
+    // 4. Removing a watched root on disk frees a slot via WatchEvent so `s00` is promoted.
+    fs::remove_dir_all(&absent_root).unwrap();
+    harness
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Remove(
+            notify::event::RemoveKind::Folder,
+        ))))
+        .unwrap();
+    wait_for("watch removal to free budget for s00", || {
+        let active = harness.active.lock().unwrap();
+        (active.contains(&root_a) && active.contains(&root_z) && active.contains(&sub0))
+            .then_some(())
+    });
+
+    // 5. External budget increases and RescanRequired retries, watching all remaining dirs.
+    harness.limit.store(10, Ordering::SeqCst);
+    harness
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)))
+        .unwrap();
+    wait_for("rescan after budget increase to watch all dirs", || {
+        let active = harness.active.lock().unwrap();
+        (active.len() == 5
+            && active.contains(&root_a)
+            && active.contains(&root_z)
+            && active.contains(&sub0)
+            && active.contains(&sub1)
+            && active.contains(&sub2))
+        .then_some(())
+    });
+}
+
+#[test]
+fn new_root_added_after_full_non_saturated_sync_displaces_subdir() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let sub0 = tree.mkdir("aaa/s00");
+    let sub1 = tree.mkdir("aaa/s01");
+    let root_z = tree.mkdir("zzz");
+
+    // Startup fills all 3 slots with ZERO errors (not saturated).
+    let harness = start_budget_monitor(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root_a),
+        3,
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), sub0.clone(), sub1.clone()])
+    );
+    assert_eq!(harness.update_count.load(Ordering::SeqCst), 1);
+
+    // Adding `zzz` via SettingsChanged must displace a subdir instead of leaving `zzz` starved.
+    write_settings(
+        &harness.home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 2\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            root_a, root_z
+        ),
+    );
+    wait_for("new root zzz to displace a subdir after full sync", || {
+        let active = harness.active.lock().unwrap();
+        (active.contains(&root_a) && active.contains(&root_z) && active.contains(&sub0))
+            .then_some(())
+    });
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a, root_z, sub0])
+    );
+}
+
+#[test]
+fn saturated_new_shallow_dir_displaces_deeper_watch_and_bounds_retries() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let sub0 = tree.mkdir("aaa/s00");
+    let deep0 = tree.mkdir("aaa/s00/x");
+    let sub1 = tree.mkdir("aaa/s01");
+    let _deep1 = tree.mkdir("aaa/s01/y");
+
+    // Budget 4: startup watches `aaa`, `s00`, `s01`, `s00/x`, defers `s01/y`, and saturates.
+    let harness = start_budget_monitor(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root_a),
+        4,
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), sub0.clone(), sub1.clone(), deep0.clone()])
+    );
+    assert_eq!(harness.update_count.load(Ordering::SeqCst), 1);
+
+    // Creating a depth-1 directory while saturated must displace depth-2 `s00/x`.
+    let new_shallow = tree.mkdir("aaa/new");
+    harness
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Create(CreateKind::Folder))))
+        .unwrap();
+    wait_for(
+        "new depth-1 dir to displace depth-2 watch while saturated",
+        || {
+            let active = harness.active.lock().unwrap();
+            active.contains(&new_shallow).then_some(())
+        },
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([
+            root_a.clone(),
+            new_shallow.clone(),
+            sub0.clone(),
+            sub1.clone(),
+        ])
+    );
+    assert!(
+        harness
+            .watch_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, mode)| *mode == RecursiveMode::NonRecursive)
+    );
+
+    // Another Create event with no new shallower dir (and a new depth-2 dir) must not call
+    // `update_paths` again.
+    let updates_after_displace = harness.update_count.load(Ordering::SeqCst);
+    let _new_deep = tree.mkdir("aaa/s00/z");
+    harness
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Create(CreateKind::Folder))))
+        .unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        harness.update_count.load(Ordering::SeqCst),
+        updates_after_displace,
+        "doomed Create event while saturated must not call update_paths"
+    );
+}
+
+#[test]
+fn settings_change_without_new_root_clears_watch_limit_saturation() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let sub0 = tree.mkdir("aaa/s00");
+    let sub1 = tree.mkdir("aaa/s01");
+    let sub2 = tree.mkdir("aaa/s02");
+
+    // Start saturated with 3 slots: `aaa`, `s00`, `s01` active; `s02` deferred.
+    let harness = start_budget_monitor(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root_a),
+        3,
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), sub0.clone(), sub1.clone()])
+    );
+
+    // Raise budget externally and edit only `exclude` (no new root, no watch removal):
+    // SettingsChanged alone must clear saturation and watch deferred `s02`.
+    harness.limit.store(10, Ordering::SeqCst);
+    write_settings(
+        &harness.home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 2\nexclude = [\"nonexistent\"]\n",
+            root_a
+        ),
+    );
+    wait_for(
+        "exclude-only settings change to clear saturation and watch deferred subdir",
+        || {
+            let active = harness.active.lock().unwrap();
+            active.contains(&sub2).then_some(())
+        },
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a, sub0, sub1, sub2])
+    );
 }
