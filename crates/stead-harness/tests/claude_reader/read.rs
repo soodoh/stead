@@ -670,6 +670,150 @@ fn a_reply_that_claude_goes_on_with_by_itself_does_not_end_the_turn() {
 }
 
 #[test]
+fn a_max_tokens_message_with_thinking_and_a_tool_call_stays_in_one_turn() {
+    let home = Home::new();
+    let thinking = json!({"type": "thinking", "thinking": "Let me run ls."});
+    let call =
+        json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}});
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Check"),
+            assistant("a1", 1, "msg_1", "max_tokens", thinking),
+            assistant("a2", 2, "msg_1", "max_tokens", call),
+            tool_result("r1", 3, "toolu_1", "notes.txt"),
+            text("a3", 4, "msg_2", "Found notes.txt."),
+        ],
+    );
+    assert_eq!(
+        outline(&home.read(None)),
+        [
+            "turn_started @u1",
+            "user Check @u1",
+            "reasoning Let me run ls. @a1",
+            "call toolu_1 @a2",
+            "output notes.txt @r1",
+            "done toolu_1 Completed @r1",
+            "text Found notes.txt. @a3",
+            "turn_finished completed @a3",
+        ]
+    );
+}
+
+#[test]
+fn a_max_tokens_message_with_text_and_a_tool_call_stays_in_one_turn() {
+    let home = Home::new();
+    let before = json!({"type": "text", "text": "Checking."});
+    let call =
+        json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}});
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Check"),
+            assistant("a1", 1, "msg_1", "max_tokens", before),
+            assistant("a2", 2, "msg_1", "max_tokens", call),
+            tool_result("r1", 3, "toolu_1", "notes.txt"),
+            text("a3", 4, "msg_2", "Found notes.txt."),
+        ],
+    );
+    assert_eq!(
+        outline(&home.read(None)),
+        [
+            "turn_started @u1",
+            "user Check @u1",
+            "text Checking. @a1",
+            "call toolu_1 @a2",
+            "output notes.txt @r1",
+            "done toolu_1 Completed @r1",
+            "text Found notes.txt. @a3",
+            "turn_finished completed @a3",
+        ]
+    );
+}
+
+#[test]
+fn a_max_tokens_message_that_ends_at_a_tool_call_leaves_its_turn_open() {
+    let home = Home::new();
+    let mut call = assistant(
+        "a1",
+        1,
+        "msg_1",
+        "max_tokens",
+        json!({"type": "text", "text": "Checking."}),
+    );
+    call["message"]["content"].as_array_mut().unwrap().push(
+        json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}),
+    );
+    home.session(SESSION, &[prompt("u1", 0, "Check"), call]);
+    assert_eq!(
+        outline(&home.read(None)),
+        [
+            "turn_started @u1",
+            "user Check @u1",
+            "text Checking. @a1",
+            "call toolu_1 @a1",
+        ]
+    );
+}
+
+#[test]
+fn a_max_tokens_message_without_a_tool_call_still_ends_its_turn() {
+    let home = Home::new();
+    let cut_off = json!({"type": "text", "text": "First half"});
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Write"),
+            assistant("a1", 1, "msg_1", "max_tokens", cut_off),
+            text("a2", 2, "msg_2", "Next"),
+        ],
+    );
+    assert_eq!(
+        outline(&home.read(None)),
+        [
+            "turn_started @u1",
+            "user Write @u1",
+            "text First half @a1",
+            "turn_finished completed @a1",
+            "turn_started @a2",
+            "text Next @a2",
+            "turn_finished completed @a2",
+        ]
+    );
+}
+
+#[test]
+fn a_tool_result_keeps_the_turn_open_after_a_max_tokens_block_follows_the_call() {
+    let home = Home::new();
+    let call =
+        json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}});
+    let after = json!({"type": "text", "text": "Waiting."});
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Check"),
+            assistant("a1", 1, "msg_1", "max_tokens", call),
+            assistant("a2", 2, "msg_1", "max_tokens", after),
+            tool_result("r1", 3, "toolu_1", "notes.txt"),
+            text("a3", 4, "msg_2", "Found notes.txt."),
+        ],
+    );
+    assert_eq!(
+        outline(&home.read(None)),
+        [
+            "turn_started @u1",
+            "user Check @u1",
+            "call toolu_1 @a1",
+            "text Waiting. @a2",
+            "output notes.txt @r1",
+            "done toolu_1 Completed @r1",
+            "text Found notes.txt. @a3",
+            "turn_finished completed @a3",
+        ]
+    );
+}
+
+#[test]
 fn a_goal_that_claude_works_towards_stays_in_the_turn_of_its_command() {
     let home = Home::new();
     let mut records = vec![

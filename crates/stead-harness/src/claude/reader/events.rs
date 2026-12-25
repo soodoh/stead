@@ -478,6 +478,7 @@ impl Mapper {
         }
         let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
         let mut answered = false;
+        let mut called = false;
         for (index, raw) in blocks.iter().enumerate() {
             let id = match index {
                 0 => at.uuid.clone(),
@@ -492,6 +493,7 @@ impl Mapper {
                     self.block(at, id, BlockKind::Thinking, thinking);
                 }
                 Ok(wire::AssistantBlock::ToolUse { id, name, input }) => {
+                    called = true;
                     self.start_call(at, ToolCallId::new(id), name, input);
                 }
                 Ok(wire::AssistantBlock::RedactedThinking) => {}
@@ -505,10 +507,11 @@ impl Mapper {
             let error = text_of(&message["content"]);
             return self.cut_off(at, TurnOutcome::Failed { error });
         }
-        let ends = matches!(
-            message["stop_reason"].as_str(),
-            Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
-        );
+        let ends = !called
+            && matches!(
+                message["stop_reason"].as_str(),
+                Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
+            );
         self.reply = ends.then(|| Reply {
             message_id: message_id.to_owned(),
             at: at.clone(),
@@ -577,6 +580,7 @@ impl Mapper {
     }
 
     fn tool_results(&mut self, at: &At, content: &Value, outcome: &Value) {
+        self.reply = None;
         let blocks = content.as_array().map_or(&[][..], Vec::as_slice);
         for raw in blocks {
             let (tool_use_id, content, is_error) = match wire::UserBlock::deserialize(raw) {
