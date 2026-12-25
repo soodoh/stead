@@ -1060,25 +1060,30 @@ fn an_attach_after_a_resize_is_answered_at_the_new_size() {
 fn an_attach_during_an_in_progress_resize_is_never_answered_by_a_waiting_snapshot() {
     let new_size = size(120, 24);
     let old_size = size(80, 24);
+    let setup = || {
+        let (mut holder, conn) = attached();
+        let state = &mut holder.state;
+        state.steady_message(conn, attach(2));
+        assert!(work(state, b"80 wide"));
+        state.steady_message(
+            conn,
+            ClientMessage::Resize {
+                size: new_size,
+                request: 3,
+            },
+        );
+        let Step::Ready(claimed) = state.terminal_work() else {
+            panic!("the holder ended");
+        };
+        assert_eq!((claimed.resize, claimed.snapshot), (Some(new_size), true));
+        state.steady_message(conn, attach(4));
+        (holder, conn)
+    };
 
     // 1. Resize succeeds before Steady drains the waiting snapshot: request 4 still gets answered
     //    at the new size instead of being dropped with the stale waiting snapshot.
-    let (mut holder, conn) = attached();
+    let (mut holder, conn) = setup();
     let state = &mut holder.state;
-    state.steady_message(conn, attach(2));
-    assert!(work(state, b"80 wide"));
-    state.steady_message(
-        conn,
-        ClientMessage::Resize {
-            size: new_size,
-            request: 3,
-        },
-    );
-    let Step::Ready(claimed) = state.terminal_work() else {
-        panic!("the holder ended");
-    };
-    assert_eq!((claimed.resize, claimed.snapshot), (Some(new_size), true));
-    state.steady_message(conn, attach(4));
     state.snapshot_taken(new_size, true, b"120 wide".to_vec());
     assert!(work(state, b"120 wide"));
     assert_eq!(
@@ -1088,22 +1093,8 @@ fn an_attach_during_an_in_progress_resize_is_never_answered_by_a_waiting_snapsho
 
     // 2. Same-size or declined resize completes before Steady drains: request 4 is still answered
     //    and `answers` never regresses back down to 3.
-    let (mut holder, conn) = attached();
+    let (mut holder, conn) = setup();
     let state = &mut holder.state;
-    state.steady_message(conn, attach(2));
-    assert!(work(state, b"80 wide"));
-    state.steady_message(
-        conn,
-        ClientMessage::Resize {
-            size: new_size,
-            request: 3,
-        },
-    );
-    let Step::Ready(claimed) = state.terminal_work() else {
-        panic!("the holder ended");
-    };
-    assert_eq!((claimed.resize, claimed.snapshot), (Some(new_size), true));
-    state.steady_message(conn, attach(4));
     state.snapshot_taken(old_size, false, b"80 wide".to_vec());
     assert!(work(state, b"80 wide"));
     assert_eq!(
@@ -1113,22 +1104,8 @@ fn an_attach_during_an_in_progress_resize_is_never_answered_by_a_waiting_snapsho
 
     // 3. Steady drains the waiting pre-resize snapshot before the resize finishes: the waiting
     //    snapshot stays stamped with request 2, and request 4 is answered at the new size.
-    let (mut holder, conn) = attached();
+    let (mut holder, conn) = setup();
     let state = &mut holder.state;
-    state.steady_message(conn, attach(2));
-    assert!(work(state, b"80 wide"));
-    state.steady_message(
-        conn,
-        ClientMessage::Resize {
-            size: new_size,
-            request: 3,
-        },
-    );
-    let Step::Ready(claimed) = state.terminal_work() else {
-        panic!("the holder ended");
-    };
-    assert_eq!((claimed.resize, claimed.snapshot), (Some(new_size), true));
-    state.steady_message(conn, attach(4));
     assert_eq!(
         state.next_for_steady(conn),
         Step::Ready(vec![snapshot(old_size, false, 2, b"80 wide")])

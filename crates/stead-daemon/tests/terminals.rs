@@ -2566,3 +2566,42 @@ fn restarting_a_fast_exiting_on_exit_close_terminal_delivers_its_final_screen() 
         home.holder_sockets().is_empty().then_some(())
     });
 }
+
+#[test]
+fn spawning_fast_exiting_on_exit_close_terminals_succeeds_and_cleans_up() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index = client.subscribe_environment_index();
+
+    for round in 0..10 {
+        let (ended_tx, ended_rx) = mpsc::channel();
+        let terminal = steady
+            .terminals()
+            .spawn(SpawnTerminal {
+                on_exit: TerminalOnExit::Close,
+                on_ended: Some(Box::new(move |reason| {
+                    let _ = ended_tx.send(reason);
+                })),
+                ..command(&project_id, &repo, "exit 0")
+            })
+            .unwrap_or_else(|error| panic!("round {round} failed to spawn: {error:?}"));
+        assert_eq!(
+            ended_rx.recv_timeout(PATIENCE),
+            Ok(TerminalEndReason::Exited { code: 0 }),
+            "round {round} did not exit cleanly"
+        );
+        wait_for_index_record_absent(&client, index, &terminal.id, "fast on_exit Close removed");
+    }
+
+    wait_for("every holder to end", || {
+        (home.holder_sockets().is_empty() && home.spools().is_empty()).then_some(())
+    });
+    wait_for("their rows to go", || {
+        let left = open_database(&home).read(holders::abandoned_by_terminals);
+        left.unwrap().is_empty().then_some(())
+    });
+}

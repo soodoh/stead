@@ -911,19 +911,28 @@ impl Terminals {
             .and_then(|(client, spawned)| {
                 let version = client.protocol_version();
                 let id = holder_id.clone();
+                let tid = terminal_id.clone();
                 let ephemeral = request.ephemeral.then(|| record.clone());
-                self.inner
+                let still_exists = self
+                    .inner
                     .context
                     .database
                     .write(move |tx| {
+                        if ephemeral.is_none() && db_terminals::get(tx, &tid)?.is_none() {
+                            return Ok(false);
+                        }
                         holders::started(tx, &id, spawned.pid)?;
                         holders::answered(tx, &id, version)?;
-                        match &ephemeral {
-                            Some(record) => db_terminals::publish_record(tx, record, now),
-                            None => Ok(()),
+                        if let Some(record) = &ephemeral {
+                            db_terminals::publish_record(tx, record, now)?;
                         }
+                        Ok(true)
                     })
                     .map_err(|error| format!("cannot record spawned Terminal: {error}"))?;
+                if !still_exists {
+                    client.close();
+                    return Err("its Project or Thread was deleted".to_owned());
+                }
                 self.inner
                     .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
                         context: Arc::clone(&self.inner.context),
@@ -947,31 +956,7 @@ impl Terminals {
             self.abandon_holder(holder_id);
             return Err(spawn_failed(message));
         }
-        if self.close_if_deleted(&terminal_id, request.ephemeral) {
-            // Its runner ends the holder.
-            return Err(spawn_failed("its Project or Thread was deleted".to_owned()));
-        }
         Ok(record)
-    }
-
-    /// Closes a Terminal that was deleted while its holder was being started, when the supervisor
-    /// found no runner to end. Returns whether it was.
-    fn close_if_deleted(&self, terminal_id: &TerminalId, ephemeral: bool) -> bool {
-        let stored = self
-            .inner
-            .context
-            .database
-            .read(|connection| db_terminals::get(connection, terminal_id));
-        if ephemeral || !matches!(stored, Ok(None)) {
-            return false;
-        }
-        if let Some(TerminalEntry::Live(handle)) = self.inner.entries().get(terminal_id) {
-            handle.send(RunnerCommand::Close {
-                reason: TerminalEndReason::Closed,
-                done: None,
-            });
-        }
-        true
     }
 
     /// Has a holder ended that no Terminal uses, which may not even have started.
@@ -1256,7 +1241,6 @@ impl Terminals {
                 .write(move |tx| db_terminals::update_live(tx, &ended, now))?;
             self.abandon_holder(new_holder_id);
         }
-        self.close_if_deleted(terminal_id, false);
         Ok(outcome)
     }
 
