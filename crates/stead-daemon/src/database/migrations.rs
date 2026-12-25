@@ -290,6 +290,61 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE threads ADD COLUMN project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
     CREATE INDEX threads_by_project ON threads (project_id);
 ",
+    "
+    -- The last Harness-native anchor seen on an unscoped event of this session, as JSON
+    -- (`{kind, value}`), for external-writer detection and catch-up.
+    ALTER TABLE harness_sessions ADD COLUMN last_anchor TEXT;
+    -- Whether the running process of this session is stale (for example after another program
+    -- wrote to the session) and must be replaced before taking more work.
+    ALTER TABLE harness_sessions ADD COLUMN process_stale INTEGER NOT NULL DEFAULT 0;
+    -- A pending Claude Rewind cut (`{kind, value}` JSON) that has not yet persisted a Turn to
+    -- disk, so a relaunched process passes `--resume-session-at` unless external Turns supersede
+    -- it first.
+    ALTER TABLE harness_sessions ADD COLUMN pending_rewind TEXT;
+
+    -- Backfill `last_anchor` for existing sessions from the last unscoped item anchor in their
+    -- Thread log, where Stead knows the Harness's anchor scheme.
+    UPDATE harness_sessions
+    SET last_anchor = (
+        SELECT json_object(
+            'kind',
+            CASE coalesce(harness_sessions.continuation_key ->> '$.harness', 'claude')
+                WHEN 'claude' THEN 'claude_uuid'
+                WHEN 'pi' THEN 'pi_entry_id'
+                WHEN 'agy' THEN 'agy_step_index'
+            END,
+            'value',
+            anchor_value
+        )
+        FROM (
+            SELECT
+                tl.seq,
+                coalesce(
+                    CASE WHEN tl.entry ->> '$.body.type' = 'create'
+                         AND tl.entry ->> '$.body.item.scope' IS NULL
+                         AND tl.entry ->> '$.body.item.session_index' = harness_sessions.session_index
+                         THEN tl.entry ->> '$.body.item.anchor' END,
+                    CASE WHEN tl.entry ->> '$.body.type' = 'patch'
+                         AND tl.entry ->> '$.body.patch.type' = 'set_anchor'
+                         AND EXISTS (
+                             SELECT 1 FROM thread_log AS created
+                             WHERE created.thread_id = tl.thread_id
+                               AND created.entry ->> '$.body.type' = 'create'
+                               AND created.entry ->> '$.body.item.id' = tl.entry ->> '$.body.item_id'
+                               AND created.entry ->> '$.body.item.scope' IS NULL
+                               AND created.entry ->> '$.body.item.session_index' = harness_sessions.session_index
+                         )
+                         THEN tl.entry ->> '$.body.patch.anchor' END
+                ) AS anchor_value
+            FROM thread_log AS tl
+            WHERE tl.thread_id = harness_sessions.thread_id
+        )
+        WHERE anchor_value IS NOT NULL
+        ORDER BY seq DESC
+        LIMIT 1
+    )
+    WHERE coalesce(continuation_key ->> '$.harness', 'claude') IN ('claude', 'pi', 'agy');
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

@@ -77,6 +77,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             holder_id: holder_id.clone(),
             adapter_state: opening.adapter_state,
             runs_with: Some(runs_with),
+            stale: false,
         };
         move |tx| {
             if threads::get(tx, &thread_id)?.is_none() {
@@ -188,6 +189,10 @@ fn prepare(
         })?;
     }
     let protocol = profile.harness.protocol;
+    let pending_rewind = match (&session.native_id, session.resumable) {
+        (Some(_), true) => session.pending_rewind.clone(),
+        _ => None,
+    };
     let session = match session.native_id {
         Some(session_id) if session.resumable => HeadlessSession::Resume { session_id },
         // The Harness may have kept the id of a session it never started a Turn in, and
@@ -199,8 +204,11 @@ fn prepare(
     let build = || -> Result<(HarnessAdapter, SpawnSpec, Vec<CommandBody>), Error> {
         let cwd = PathBuf::from(&thread.cwd);
         let access_level = adapter::access_level(thread.access_level);
-        let adapter =
+        let mut adapter =
             HarnessAdapter::new(protocol, &cwd, &session)?.for_process(holder_id, access_level);
+        if let Some(anchor) = pending_rewind {
+            adapter = adapter.with_pending_rewind(anchor);
+        }
         let capabilities = adapter.static_capabilities();
         let at_launch = adapter.launch_settings();
         if thread.plan_mode && !capabilities.supports(Capability::PlanMode) {

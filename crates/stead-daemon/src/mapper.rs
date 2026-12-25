@@ -17,15 +17,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stead_harness::{
     Anchor, Attachment, Capabilities, Command, CommandId, ContentBlock, Event, EventKind,
-    MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope, SwitchCause, ToolCallId,
-    ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
+    MessageId, NativeSessionId, NoticeLevel, ReasoningId, SessionEvent, SubagentScope, SwitchCause,
+    ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
-use stead_protocol::Ulid;
 use stead_protocol::thread_log::limit::{TextBudget, cut_new_item};
 use stead_protocol::thread_log::{
     self as log, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus,
     Origin, Patch, SubagentId, TurnId,
 };
+use stead_protocol::{Timestamp, Ulid};
 
 /// What the mapper remembers about one Thread between events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +138,30 @@ pub struct Mapped {
     pub session: Option<SessionUpdate>,
 }
 
+/// A Thread log entry from external catch-up, with the timestamp the Harness recorded or the
+/// catch-up time when none was recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalEntry {
+    /// When the Harness recorded the event, or the catch-up time.
+    pub timestamp: Timestamp,
+    /// The Turn the entry belongs to, if any.
+    pub turn_id: Option<TurnId>,
+    /// What the entry does.
+    pub body: EntryBody,
+}
+
+/// What a batch of external [`SessionEvent`]s maps to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMapped {
+    /// The mapping state after the batch.
+    pub state: MappingState,
+    /// The entries to append to the Thread log, in order. Empty when the events produced no
+    /// log items.
+    pub entries: Vec<ExternalEntry>,
+    /// The anchor of the last unscoped event in the batch, if any.
+    pub last_anchor: Option<Anchor>,
+}
+
 impl MappingState {
     /// The state of a Thread whose current Harness session has this index and has sent
     /// nothing yet.
@@ -223,6 +247,7 @@ pub fn map_event(state: MappingState, event: &Event, new_id: impl FnMut() -> Uli
     let mut mapper = Mapper {
         state,
         event,
+        origin: Origin::Live,
         new_id,
         entries: Vec::new(),
         session: None,
@@ -232,6 +257,117 @@ pub fn map_event(state: MappingState, event: &Event, new_id: impl FnMut() -> Uli
         state: mapper.state,
         entries: mapper.entries,
         session: mapper.session,
+    }
+}
+
+/// Maps a batch of Harness events read from storage during external catch-up.
+///
+/// The Thread must be between Turns. Every created item gets [`Origin::External`], preceded by
+/// one [`ItemKind::ExternalCatchUp`] divider item (with [`Origin::Live`]) if the batch produces
+/// any log entries. Pending accepted messages and interrupt state on `state` are left untouched,
+/// any `TurnFinished` arriving while no Turn is open is dropped, a `UserMessage` or assistant
+/// activity without `TurnStarted` opens a Turn, `SessionSwitched` is ignored, and any Turn or
+/// item left open at the end of the batch is settled so the Thread never stays working.
+pub fn map_external_events(
+    mut state: MappingState,
+    events: &[SessionEvent],
+    fallback_time: Timestamp,
+    mut new_id: impl FnMut() -> Ulid,
+) -> ExternalMapped {
+    let marker_id = ItemId::new(new_id().to_string());
+    let mut ext_state = MappingState {
+        session_index: state.session_index,
+        scopes: std::mem::take(&mut state.scopes),
+        unrecognized: state.unrecognized,
+        ..MappingState::default()
+    };
+    let mut entries = Vec::new();
+    let mut last_anchor = None;
+
+    for session_event in events {
+        let event = &session_event.event;
+        if event.scope.is_none()
+            && let Some(anchor) = &event.anchor
+        {
+            last_anchor = Some(anchor.clone());
+        }
+        let timestamp = session_event
+            .timestamp
+            .and_then(|ts| Timestamp::from_unix_millis(ts.unix_millis()))
+            .unwrap_or(fallback_time);
+        let mut mapper = Mapper {
+            state: ext_state,
+            event,
+            origin: Origin::External,
+            new_id: &mut new_id,
+            entries: Vec::new(),
+            session: None,
+        };
+        mapper.map_external();
+        ext_state = mapper.state;
+        entries.extend(mapper.entries.into_iter().map(|entry| ExternalEntry {
+            timestamp,
+            turn_id: entry.turn_id,
+            body: entry.body,
+        }));
+    }
+
+    if ext_state.turn_id.is_some()
+        || !ext_state.messages.is_empty()
+        || !ext_state.reasoning.is_empty()
+        || !ext_state.tool_calls.is_empty()
+    {
+        let dummy = Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        });
+        let mut mapper = Mapper {
+            state: ext_state,
+            event: &dummy,
+            origin: Origin::External,
+            new_id: &mut new_id,
+            entries: Vec::new(),
+            session: None,
+        };
+        mapper.close_open_items();
+        if mapper.state.turn_id.is_some() {
+            mapper.finish_turn(log::TurnOutcome::Failed);
+        }
+        ext_state = mapper.state;
+        entries.extend(mapper.entries.into_iter().map(|entry| ExternalEntry {
+            timestamp: fallback_time,
+            turn_id: entry.turn_id,
+            body: entry.body,
+        }));
+    }
+
+    if !entries.is_empty() {
+        let marker = Item {
+            id: marker_id,
+            turn_id: None,
+            scope: None,
+            session_index: state.session_index,
+            anchor: None,
+            origin: Origin::Live,
+            rewound_by: None,
+            resolution: None,
+            kind: ItemKind::ExternalCatchUp,
+        };
+        entries.insert(
+            0,
+            ExternalEntry {
+                timestamp: fallback_time,
+                turn_id: None,
+                body: EntryBody::Create { item: marker },
+            },
+        );
+    }
+
+    state.scopes = ext_state.scopes;
+    state.unrecognized = ext_state.unrecognized;
+    ExternalMapped {
+        state,
+        entries,
+        last_anchor,
     }
 }
 
@@ -256,6 +392,7 @@ pub fn process_ended(
         event: &Event::new(EventKind::TurnStarted {
             cause: TurnCause::Message,
         }),
+        origin: Origin::Live,
         new_id,
         entries: Vec::new(),
         session: None,
@@ -272,6 +409,7 @@ pub fn process_ended(
 struct Mapper<'a, F> {
     state: MappingState,
     event: &'a Event,
+    origin: Origin,
     new_id: F,
     entries: Vec<MappedEntry>,
     session: Option<SessionUpdate>,
@@ -430,6 +568,57 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
     }
 
+    fn map_external(&mut self) {
+        match &self.event.kind {
+            // Never change session metadata or follow a session switch from external storage.
+            EventKind::SessionStarted { .. } | EventKind::SessionSwitched { .. } => {}
+            EventKind::TurnStarted { .. } => {
+                if self.state.turn_id.is_some() {
+                    self.close_open_items();
+                    self.finish_turn(log::TurnOutcome::Failed);
+                }
+                self.start_turn();
+            }
+            EventKind::TurnFinished { outcome } => {
+                if self.state.turn_id.is_none() {
+                    return;
+                }
+                self.close_open_items();
+                let outcome = match outcome {
+                    TurnOutcome::Completed => log::TurnOutcome::Completed,
+                    _ => log::TurnOutcome::Failed,
+                };
+                self.finish_turn(outcome);
+            }
+            EventKind::UserMessage { content, .. } => {
+                if self.event.scope.is_none() && self.state.turn_id.is_none() {
+                    self.start_turn();
+                }
+                self.user_message(None, content);
+            }
+            EventKind::AssistantMessageStarted { .. }
+            | EventKind::ReasoningStarted { .. }
+            | EventKind::ToolCallStarted { .. } => {
+                if self.event.scope.is_none() && self.state.turn_id.is_none() {
+                    self.start_turn();
+                }
+                self.map();
+            }
+            _ => self.map(),
+        }
+    }
+
+    fn close_open_items(&mut self) {
+        let messages = std::mem::take(&mut self.state.messages).into_values();
+        let reasoning = std::mem::take(&mut self.state.reasoning).into_values();
+        for open in messages.chain(reasoning) {
+            self.complete(open.item_id, ItemStatus::Completed);
+        }
+        for open in std::mem::take(&mut self.state.tool_calls).into_values() {
+            self.complete(open.item_id, ItemStatus::Failed);
+        }
+    }
+
     fn start_turn(&mut self) {
         self.state.turn_due = false;
         self.state.turn_id = Some(TurnId::new(self.id()));
@@ -450,14 +639,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         kept: &BTreeSet<CommandId>,
         problem: Option<&str>,
     ) {
-        let messages = std::mem::take(&mut self.state.messages).into_values();
-        let reasoning = std::mem::take(&mut self.state.reasoning).into_values();
-        for open in messages.chain(reasoning) {
-            self.complete(open.item_id, ItemStatus::Completed);
-        }
-        for open in std::mem::take(&mut self.state.tool_calls).into_values() {
-            self.complete(open.item_id, ItemStatus::Failed);
-        }
+        self.close_open_items();
         if self.state.turn_id.is_some() {
             self.finish_turn(outcome);
         }
@@ -560,7 +742,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             scope,
             session_index: self.state.session_index,
             anchor: self.event.anchor.as_ref().map(harness_anchor),
-            origin: Origin::Live,
+            origin: self.origin,
             rewound_by: None,
             resolution: None,
             kind,

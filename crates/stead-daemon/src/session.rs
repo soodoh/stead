@@ -23,7 +23,9 @@ use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
+use crate::connections::Clock;
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
+use crate::harnesses::catch_up;
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
@@ -237,6 +239,8 @@ impl BegunRequests {
 pub struct SteadyCore {
     /// The database.
     pub database: Arc<Database>,
+    /// Tells the time.
+    pub clock: Clock,
     /// The requests Steady answers.
     pub requests: Arc<dyn Requests>,
     /// `steady.toml` and the secret store.
@@ -344,6 +348,22 @@ impl RequestHandler for SteadyCore {
             let target = PathBuf::from(path);
             let outcome = self.upgrader.restart(&self.database, target, key, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
+        // Check for external writes before accepting a Turn so imported external Turns precede the
+        // new user message in the Thread log and any stale headless process is replaced first.
+        if refusal.is_none()
+            && let RequestBody::ThreadSend { thread_id, .. } = &body
+            && self
+                .failure
+                .check(catch_up::check_thread(
+                    &self.database,
+                    &self.profiles,
+                    &self.clock,
+                    thread_id,
+                ))
+                .is_none()
+        {
+            return unsent_outcome();
         }
         let outcome = self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| match refusal {
@@ -454,6 +474,12 @@ impl TerminalSource for SteadyCore {
 
 impl ThreadLogSource for SteadyCore {
     fn thread_log_head(&mut self, thread_id: &ThreadId) -> Option<ThreadLogHead> {
+        self.failure.check(catch_up::check_thread(
+            &self.database,
+            &self.profiles,
+            &self.clock,
+            thread_id,
+        ))?;
         let last_seq = self.read(|connection| thread_log::last_seq(connection, thread_id))?;
         Some(ThreadLogHead {
             cursor: self.cursor(last_seq),

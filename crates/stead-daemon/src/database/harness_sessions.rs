@@ -9,9 +9,9 @@
 //! accepted, so nothing keeps a copy of it between transactions. The adapter's state changes
 //! only with its process's runner, which does keep it in memory.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use stead_harness::{Capabilities, NativeSessionId, StateBlob};
+use stead_harness::{Anchor, Capabilities, NativeSessionId, StateBlob};
 use stead_holder::paths::HolderId;
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{HandoffReason, ThreadId};
@@ -49,6 +49,10 @@ pub struct HarnessSession {
     pub continuation_key: Option<ContinuationKey>,
     /// What it supports, as the Harness last reported.
     pub capabilities: Option<Capabilities>,
+    /// The last Harness-native anchor seen on an unscoped event of this session.
+    pub last_anchor: Option<Anchor>,
+    /// A pending Claude Rewind cut that has not yet persisted a Turn to disk.
+    pub pending_rewind: Option<Anchor>,
     /// The process that runs it, unless that has ended.
     pub process: Option<SessionProcess>,
 }
@@ -77,6 +81,8 @@ pub struct SessionProcess {
     pub adapter_state: StateBlob,
     /// What it runs with. A process from before this was kept has none.
     pub runs_with: Option<RunsWith>,
+    /// Whether another program wrote to the session, making this process stale.
+    pub stale: bool,
 }
 
 /// Adds a Thread's first Harness session.
@@ -165,7 +171,7 @@ pub fn follow(
     ])?;
     tx.prepare_cached(
         "UPDATE harness_sessions
-         SET holder_id = NULL, adapter_state = NULL, runs_with = NULL
+         SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0
          WHERE thread_id = ?1 AND session_index <
          (SELECT max(session_index) FROM harness_sessions WHERE thread_id = ?1)",
     )?
@@ -173,24 +179,28 @@ pub fn follow(
     Ok(())
 }
 
-/// A Thread's current Harness session. It fails when there is no such Thread.
-pub fn current(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<HarnessSession> {
+/// A Thread's current Harness session, or `None` when there is no such Thread or session.
+pub fn current_optional(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<HarnessSession>> {
     connection
         .prepare_cached(current!(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
-                 holder_id, adapter_state, runs_with
+                 last_anchor, pending_rewind, holder_id, adapter_state, runs_with, process_stale
              FROM harness_sessions"
         ))?
         .query_row([thread_id.as_str()], |row| {
             let holder_id = row
-                .get::<_, Option<String>>(6)?
-                .map(|text| decode_id(text, 6))
+                .get::<_, Option<String>>(8)?
+                .map(|text| decode_id(text, 8))
                 .transpose()?;
             let process = match holder_id {
                 Some(holder_id) => Some(SessionProcess {
                     holder_id,
-                    adapter_state: json::get(row, 7)?,
-                    runs_with: json::get_optional(row, 8)?,
+                    adapter_state: json::get(row, 9)?,
+                    runs_with: json::get_optional(row, 10)?,
+                    stale: row.get(11)?,
                 }),
                 None => None,
             };
@@ -201,9 +211,17 @@ pub fn current(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resul
                 resumable: row.get(3)?,
                 continuation_key: json::get_optional(row, 4)?,
                 capabilities: json::get_optional(row, 5)?,
+                last_anchor: json::get_optional(row, 6)?,
+                pending_rewind: json::get_optional(row, 7)?,
                 process,
             })
         })
+        .optional()
+}
+
+/// A Thread's current Harness session. It fails when there is no such Thread.
+pub fn current(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<HarnessSession> {
+    current_optional(connection, thread_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 /// The mapper's state for a Thread's current Harness session.
@@ -249,7 +267,7 @@ pub fn start_process(
     tx.prepare_cached(current!(
         "UPDATE harness_sessions
          SET native_id = ?2, continuation_key = ?3, capabilities = NULL, holder_id = ?4,
-             adapter_state = ?5, runs_with = ?6"
+             adapter_state = ?5, runs_with = ?6, process_stale = 0"
     ))?
     .execute(params![
         thread_id.as_str(),
@@ -311,9 +329,48 @@ pub fn set_adapter_state(
 pub fn end_process(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     tx.prepare_cached(current!(
         "UPDATE harness_sessions
-         SET holder_id = NULL, adapter_state = NULL, runs_with = NULL"
+         SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0"
     ))?
     .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
+/// Records the last Harness-native anchor seen on an unscoped event of a Thread's current Harness
+/// session.
+pub fn set_last_anchor(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    anchor: &Anchor,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!("UPDATE harness_sessions SET last_anchor = ?2"))?
+        .execute(params![thread_id.as_str(), json::encode(anchor)?])?;
+    Ok(())
+}
+
+/// Records or clears the pending Claude Rewind cut on a Thread's current Harness session.
+pub fn set_pending_rewind(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    anchor: Option<&Anchor>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!("UPDATE harness_sessions SET pending_rewind = ?2"))?
+        .execute(params![thread_id.as_str(), json::encode_optional(anchor)?])?;
+    Ok(())
+}
+
+/// Marks the running process of a Thread's current Harness session as stale so its runner
+/// replaces it at once, and wakes the runner. Does nothing when no process is running.
+pub fn mark_process_stale(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    let updated = tx
+        .prepare_cached(
+            "UPDATE harness_sessions SET process_stale = 1
+             WHERE thread_id = ?1 AND holder_id IS NOT NULL AND session_index =
+             (SELECT max(session_index) FROM harness_sessions WHERE thread_id = ?1)",
+        )?
+        .execute([thread_id.as_str()])?;
+    if updated > 0 {
+        tx.wake_harness(thread_id);
+    }
     Ok(())
 }
 

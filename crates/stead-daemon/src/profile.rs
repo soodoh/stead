@@ -23,6 +23,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stead_harness::catalogue::{self, Harness, Protocol};
 use stead_harness::launch::LaunchProfile;
+use stead_harness::{AgyReader, ClaudeReader, GrowthCheck, PiReader};
 use stead_protocol::request::{ErrorCode, RequestError};
 
 use crate::settings::Settings;
@@ -182,6 +183,45 @@ impl Profiles {
                 let key = self.continuation_key(profile);
                 format!("{}:{}", key.harness, key.home_dir.display())
             }
+        }
+    }
+
+    /// The session reader that can check a session with this Continuation key for external
+    /// writes, if Stead has one for its Harness. `profile_slug` supplies any profile-specific
+    /// environment variables (such as `HOME` or `PI_CODING_AGENT_SESSION_DIR`) when it shares
+    /// `key`.
+    pub fn growth_reader(
+        &self,
+        key: &ContinuationKey,
+        profile_slug: &str,
+    ) -> Option<Box<dyn GrowthCheck>> {
+        let matching = self
+            .find(profile_slug)
+            .ok()
+            .filter(|profile| self.continuation_key(profile) == *key);
+        let env_var = |name: &str| {
+            let value = match &matching {
+                Some(profile) => self.variable(profile, name),
+                None => (self.variables)(name),
+            };
+            value.filter(|value| !value.is_empty()).map(PathBuf::from)
+        };
+        match key.harness.as_str() {
+            "claude" => Some(Box::new(ClaudeReader::new(&key.home_dir))),
+            "pi" => {
+                let mut reader = PiReader::new(&key.home_dir);
+                if let Some(user_home) = env_var("HOME") {
+                    reader = reader.with_user_home(user_home);
+                }
+                if let Some(session_dir) = env_var("PI_CODING_AGENT_SESSION_DIR") {
+                    reader = reader.with_session_dir(session_dir);
+                }
+                Some(Box::new(reader))
+            }
+            "agy" => Some(Box::new(AgyReader::new(
+                key.home_dir.join(".gemini/antigravity-cli"),
+            ))),
+            _ => None,
         }
     }
 
@@ -782,5 +822,33 @@ mod tests {
         assert_eq!(default_key.home_dir, Path::new("/home/dev/.fx"));
         assert_eq!(work_key.home_dir, Path::new("/home/dev/.fx-work"));
         assert_ne!(default_key, work_key);
+    }
+
+    #[test]
+    fn growth_reader_covers_claude_pi_and_agy_with_their_configured_homes() {
+        let scratch = Scratch::new();
+        let pi_sessions = scratch.0.join("custom-pi-sessions");
+        let profiles = scratch.profiles(&format!(
+            r#"
+            [profiles.pi-custom]
+            harness = "pi"
+            env.PI_CODING_AGENT_SESSION_DIR = "{}"
+            "#,
+            pi_sessions.display()
+        ));
+        for slug in ["claude", "pi", "pi-custom", "agy"] {
+            let key = profiles.continuation_key(&profiles.find(slug).unwrap());
+            assert!(
+                profiles.growth_reader(&key, slug).is_some(),
+                "expected a GrowthCheck reader for {slug}"
+            );
+        }
+        for slug in ["gemini", "codex", "opencode", "copilot"] {
+            let key = profiles.continuation_key(&profiles.find(slug).unwrap());
+            assert!(
+                profiles.growth_reader(&key, slug).is_none(),
+                "unexpected GrowthCheck reader for {slug}"
+            );
+        }
     }
 }

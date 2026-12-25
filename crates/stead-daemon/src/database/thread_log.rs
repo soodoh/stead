@@ -1,6 +1,8 @@
 //! The Thread logs' tables: each Thread's entries, numbered from 1 with no gaps and never
 //! pruned.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{Entry, EntryBody, Item, ItemId, Items, ThreadId, TurnId, fold};
@@ -138,6 +140,44 @@ pub fn has_session_activity(
             )?
             .query_row(params![thread_id.as_str(), session_index], |row| row.get(0))
     }
+}
+
+/// All Harness-native anchor values recorded on unscoped items in `session_index` of a Thread's
+/// log, both on item creation and via `set_anchor` patches. Used only when a session reader
+/// reports [`AnchorNotFound`](stead_harness::ReaderError::AnchorNotFound) after truncation.
+pub fn session_anchors(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    session_index: u32,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT anchor FROM (
+             SELECT entry ->> '$.body.item.anchor' AS anchor
+             FROM thread_log
+             WHERE thread_id = ?1
+               AND entry ->> '$.body.type' = 'create'
+               AND entry ->> '$.body.item.scope' IS NULL
+               AND entry ->> '$.body.item.session_index' = ?2
+             UNION
+             SELECT tl.entry ->> '$.body.patch.anchor' AS anchor
+             FROM thread_log AS tl
+             WHERE tl.thread_id = ?1
+               AND tl.entry ->> '$.body.type' = 'patch'
+               AND tl.entry ->> '$.body.patch.type' = 'set_anchor'
+               AND EXISTS (
+                   SELECT 1 FROM thread_log AS created
+                   WHERE created.thread_id = tl.thread_id
+                     AND created.entry ->> '$.body.type' = 'create'
+                     AND created.entry ->> '$.body.item.id' = tl.entry ->> '$.body.item_id'
+                     AND created.entry ->> '$.body.item.scope' IS NULL
+                     AND created.entry ->> '$.body.item.session_index' = ?2
+               )
+         )
+         WHERE anchor IS NOT NULL",
+    )?;
+    statement
+        .query_map(params![thread_id.as_str(), session_index], |row| row.get(0))?
+        .collect()
 }
 
 /// Up to `limit` entries of a Thread's log after `seq`, in order.

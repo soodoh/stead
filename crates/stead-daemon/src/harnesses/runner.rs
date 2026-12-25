@@ -42,6 +42,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::thread_log::ThreadId;
 
 use super::adapter::HarnessAdapter;
+use super::catch_up::{self, CatchUpOutcome};
 use super::ingest::{self, Batch, ProcessEnd};
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, launch};
@@ -217,10 +218,18 @@ impl Runner {
                 }
             },
             None if waiting.is_empty() => return Ok(Attempt::Done),
-            None => match launch::launch(&self.context, &self.thread_id)? {
-                Some(process) => (process, ProcessEnd::HolderLost),
-                None => return Ok(Attempt::Done),
-            },
+            None => {
+                catch_up::check_thread(
+                    &self.context.database,
+                    &self.context.profiles,
+                    &self.context.clock,
+                    &self.thread_id,
+                )?;
+                match launch::launch(&self.context, &self.thread_id)? {
+                    Some(process) => (process, ProcessEnd::HolderLost),
+                    None => return Ok(Attempt::Done),
+                }
+            }
         };
         let grace = match end_if_gone {
             ProcessEnd::NeverCameUp => SPAWN_GRACE,
@@ -317,15 +326,62 @@ impl Runner {
                 let end = ProcessEnd::HolderLost;
                 return self.give_up(process.holder_id, &process.socket, end, &reason);
             }
-            let Agenda {
-                replacement,
-                commands,
-            } = if arrived.exited || process.ending.is_some() {
+            let mut agenda = if arrived.exited || process.ending.is_some() {
                 // What there is to do is for the next process.
                 Agenda::default()
             } else {
                 self.agenda()?
             };
+            // Commit anything our live process just wrote before checking disk for external
+            // writes or starting a new Turn, so a Turn the Harness started itself is recorded as
+            // live first.
+            if !arrived.records.is_empty()
+                && agenda.replacement == Replacement::NotNeeded
+                && let Some(first_prompt) = agenda
+                    .commands
+                    .iter()
+                    .position(|command| matches!(command.body, CommandBody::Prompt { .. }))
+            {
+                let before_prompt = agenda.commands.drain(..first_prompt).collect();
+                let records = std::mem::take(&mut arrived.records);
+                self.ingest(&mut process, records, before_prompt, writer)?;
+                progress.retry = FIRST_RETRY;
+                if arrived.exited {
+                    return Ok(Attempt::Done);
+                }
+                if arrived.disconnected {
+                    return Ok(Attempt::Disconnected);
+                }
+                if process.cursor >= spooled {
+                    progress.recovering = None;
+                }
+                agenda = if process.ending.is_some() {
+                    Agenda::default()
+                } else {
+                    self.agenda()?
+                };
+            }
+            if process.ending.is_none()
+                && agenda.replacement == Replacement::NotNeeded
+                && agenda
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command.body, CommandBody::Prompt { .. }))
+            {
+                let caught_up = catch_up::check_thread(
+                    &self.context.database,
+                    &self.context.profiles,
+                    &self.context.clock,
+                    &self.thread_id,
+                )?;
+                if caught_up == CatchUpOutcome::CaughtUp {
+                    agenda = self.agenda()?;
+                }
+            }
+            let Agenda {
+                replacement,
+                commands,
+            } = agenda;
             let is_due = process.is_due((self.context.clock)());
             if !arrived.records.is_empty() || !commands.is_empty() || is_due {
                 self.ingest(&mut process, arrived.records, commands, writer)?;
@@ -634,6 +690,7 @@ impl Process {
         commands: Vec<Command>,
         now: Timestamp,
     ) -> Result<Batch, Error> {
+        let rewind_before = self.adapter.pending_rewind().cloned();
         let mut written = Vec::new();
         let mut end = None;
         for SpooledRecord { seq, record } in records {
@@ -698,6 +755,7 @@ impl Process {
                 output => tracing::warn!(?output, "left out what an adapter asked for"),
             }
         }
+        let rewind_after = self.adapter.pending_rewind().cloned();
         Ok(Batch {
             cursor: self.cursor,
             written,
@@ -707,6 +765,7 @@ impl Process {
             events,
             inputs,
             adapter_state: self.adapter.save_state()?,
+            pending_rewind: (rewind_after != rewind_before).then_some(rewind_after),
             end,
             exit_request,
         })
