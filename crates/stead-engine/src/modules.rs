@@ -326,7 +326,7 @@ impl FolderModules {
 }
 
 fn is_entry_point_name(name: &str) -> bool {
-    name.ends_with(".ts") && !name.ends_with(".test.ts") && !name.ends_with(".d.ts")
+    is_entry_point_bytes(name.as_bytes())
 }
 
 fn is_entry_point_bytes(bytes: &[u8]) -> bool {

@@ -148,8 +148,20 @@ impl UnhandledRejections {
         self.pending.drain(..).next().map(|(_, reason)| reason)
     }
 
-    fn clear(&mut self) {
-        self.pending.clear();
+    fn take_all(&mut self) -> Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// RAII drop guard ensuring all [`Persistent`] JS handles in [`UnhandledRejections`] are released
+/// before `AsyncContext` and `AsyncRuntime` drop on normal exit, error, panic, or cancellation.
+struct UnhandledRejectionsGuard(Rc<RefCell<UnhandledRejections>>);
+
+impl Drop for UnhandledRejectionsGuard {
+    fn drop(&mut self) {
+        // Move handles out before dropping so the `RefCell` borrow ends before `JS_FreeValue`.
+        let pending = self.0.borrow_mut().take_all();
+        drop(pending);
     }
 }
 
@@ -314,7 +326,6 @@ impl JsEngine for QuickJsEngine {
             .map_err(EngineError::Module)?;
 
         let recorded = Rc::new(RefCell::new(RecordedModuleError::default()));
-        let unhandled = Rc::new(RefCell::new(UnhandledRejections::default()));
 
         let rt = AsyncRuntime::new().map_err(|err| EngineError::Runtime(err.to_string()))?;
         rt.set_loader(
@@ -328,6 +339,13 @@ impl JsEngine for QuickJsEngine {
             },
         )
         .await;
+
+        let ctx = AsyncContext::full(&rt)
+            .await
+            .map_err(|err| EngineError::Runtime(err.to_string()))?;
+
+        let unhandled = Rc::new(RefCell::new(UnhandledRejections::default()));
+        let unhandled_guard = UnhandledRejectionsGuard(Rc::clone(&unhandled));
         {
             let unhandled_tracker = Rc::clone(&unhandled);
             rt.set_host_promise_rejection_tracker(Some(Box::new(
@@ -339,10 +357,6 @@ impl JsEngine for QuickJsEngine {
             )))
             .await;
         }
-
-        let ctx = AsyncContext::full(&rt)
-            .await
-            .map_err(|err| EngineError::Runtime(err.to_string()))?;
 
         let result = run_entry(
             &rt,
@@ -356,8 +370,9 @@ impl JsEngine for QuickJsEngine {
         .await;
 
         // Release all Persistent JS handles and tracker closures before dropping the context/runtime.
-        unhandled.borrow_mut().clear();
+        drop(unhandled_guard);
         rt.set_host_promise_rejection_tracker(None).await;
+        drop(unhandled);
         drop(ctx);
         drop(rt);
         result
@@ -645,4 +660,48 @@ fn extract_asks<'js, H: ModuleHost>(
         asks.insert(kind, label);
     }
     Ok(asks)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+
+    use super::{JsEngine, ModuleHost, QuickJsEngine};
+    use crate::modules::ModuleError;
+    use crate::strip::MappedStack;
+
+    struct PanickingRemapHost;
+
+    impl ModuleHost for PanickingRemapHost {
+        fn resolve(&mut self, importer: &str, specifier: &str) -> Result<String, ModuleError> {
+            Err(ModuleError::NotFound {
+                importer: importer.to_owned(),
+                specifier: specifier.to_owned(),
+            })
+        }
+
+        fn load(&mut self, _canonical_name: &str) -> Result<String, ModuleError> {
+            Ok("Promise.reject(new Error('unhandled')); throw new Error('boom');".to_owned())
+        }
+
+        fn remap_stack(&self, _raw_stack: &str) -> MappedStack {
+            panic!("simulated host panic during stack remapping");
+        }
+    }
+
+    #[test]
+    fn unwinding_panic_with_unhandled_rejection_drops_cleanly_without_aborting() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let host = Rc::new(RefCell::new(PanickingRemapHost));
+                let _ = QuickJsEngine.load_entry("panic.ts", host).await;
+            });
+        }));
+        assert!(outcome.is_err(), "expected simulated host panic to unwind");
+    }
 }

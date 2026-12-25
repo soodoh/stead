@@ -1400,3 +1400,59 @@ export default workflow("handled-later", {}, async () => {});
         assert!(loaded.workflow("handled-later").is_some());
     }
 }
+
+#[tokio::test]
+async fn cancelling_load_with_unhandled_rejection_drops_cleanly_without_aborting() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct FlagWaker(AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "hang_after_reject.ts",
+        r#"
+import { workflow } from "stead";
+Promise.reject(new Error("boom"));
+await new Promise(() => {});
+export default workflow("never", {}, async () => {});
+"#,
+    );
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+
+    {
+        let mut fut = pin!(load_folder(dir.path()));
+        loop {
+            flag.0.store(false, Ordering::SeqCst);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(other) => {
+                    panic!("expected pending future for never-settling module, got: {other:?}")
+                }
+                Poll::Pending => {
+                    if !flag.0.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
+        }
+        // Dropping `fut` here cancels `load_folder` while `unhandled` holds live
+        // `Persistent<Value<'static>>` handles; must release them before `JS_FreeRuntime`.
+    }
+}
