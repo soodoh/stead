@@ -60,6 +60,10 @@ pub struct Situation<'a> {
     pub wanted: Option<&'a RunsWith>,
     /// Whether the Thread is to get another Harness session.
     pub is_leaving_session: bool,
+    /// Whether another program wrote to the Harness session, making this process stale.
+    /// Replacing a stale process never waits for Background work (#439, #468), because
+    /// continuing on it would split the conversation.
+    pub is_stale: bool,
     /// What came of what the Harness was given.
     pub mapping: &'a MappingState,
     /// The commands that it is still to be given.
@@ -81,7 +85,7 @@ pub enum Replacement {
 /// Decides whether a Thread's process is replaced, and when.
 pub fn decide(situation: &Situation<'_>) -> Replacement {
     let is_outdated = situation.wanted.is_some() && situation.runs_with != situation.wanted;
-    if !is_outdated && !situation.is_leaving_session {
+    if !is_outdated && !situation.is_leaving_session && !situation.is_stale {
         Replacement::NotNeeded
     } else if situation.mapping.is_between_turns(situation.waiting) {
         Replacement::Now
@@ -107,14 +111,23 @@ pub fn agenda(
 ) -> rusqlite::Result<Agenda> {
     let thread = threads::get(connection, thread_id)?;
     let thread = thread.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let runs_with = harness_sessions::runs_with(connection, thread_id)?;
+    let session = harness_sessions::current(connection, thread_id)?;
+    let runs_with = session
+        .process
+        .as_ref()
+        .and_then(|process| process.runs_with.as_ref());
+    let is_stale = session
+        .process
+        .as_ref()
+        .is_some_and(|process| process.stale);
     let wanted = profiles.find(&thread.profile).ok();
     let wanted = wanted.map(|profile| RunsWith::of(&thread, &profile));
     let mut commands = outbox::accepted(connection, thread_id)?;
     let replacement = decide(&Situation {
-        runs_with: runs_with.as_ref(),
+        runs_with,
         wanted: wanted.as_ref(),
         is_leaving_session: threads::next_session(connection, thread_id)?.is_some(),
+        is_stale,
         mapping: &harness_sessions::mapping(connection, thread_id)?,
         waiting: &commands,
     });
@@ -159,19 +172,26 @@ mod tests {
         let mut working = MappingState::new(0);
         working.user_message_accepted(message.id.clone(), ItemId::new("i1"));
 
-        let decide = |wanted: Option<&RunsWith>, is_leaving_session, mapping, waiting| {
+        let decide = |wanted: Option<&RunsWith>, is_leaving_session, is_stale, mapping, waiting| {
             super::decide(&Situation {
                 runs_with: Some(&runs_with),
                 wanted,
                 is_leaving_session,
+                is_stale,
                 mapping,
                 waiting,
             })
         };
         let (same, waiting) = (Some(&runs_with), std::slice::from_ref(&message));
-        assert_eq!(decide(same, false, &idle, &[]), Replacement::NotNeeded);
+        assert_eq!(
+            decide(same, false, false, &idle, &[]),
+            Replacement::NotNeeded
+        );
         // Its profile is gone.
-        assert_eq!(decide(None, false, &idle, &[]), Replacement::NotNeeded);
+        assert_eq!(
+            decide(None, false, false, &idle, &[]),
+            Replacement::NotNeeded
+        );
         for wanted in [
             change(|it| it.profile = "work".to_owned()),
             change(|it| it.settings = "f2".to_owned()),
@@ -181,12 +201,33 @@ mod tests {
             change(|it| it.plan_mode = true),
         ] {
             let wanted = Some(&wanted);
-            assert_eq!(decide(wanted, false, &idle, &[]), Replacement::Now);
+            assert_eq!(decide(wanted, false, false, &idle, &[]), Replacement::Now);
             // The Harness has the message, or doesn't yet.
-            assert_eq!(decide(wanted, false, &working, &[]), Replacement::AfterTurn);
-            assert_eq!(decide(wanted, false, &working, waiting), Replacement::Now);
+            assert_eq!(
+                decide(wanted, false, false, &working, &[]),
+                Replacement::AfterTurn
+            );
+            assert_eq!(
+                decide(wanted, false, false, &working, waiting),
+                Replacement::Now
+            );
         }
-        assert_eq!(decide(same, true, &idle, &[]), Replacement::Now);
-        assert_eq!(decide(None, true, &working, &[]), Replacement::AfterTurn);
+        assert_eq!(decide(same, true, false, &idle, &[]), Replacement::Now);
+        assert_eq!(
+            decide(None, true, false, &working, &[]),
+            Replacement::AfterTurn
+        );
+        // A stale process (after an external writer) is replaced immediately between Turns,
+        // even when its profile and settings haven't changed or its profile is gone.
+        assert_eq!(decide(same, false, true, &idle, &[]), Replacement::Now);
+        assert_eq!(
+            decide(same, false, true, &working, waiting),
+            Replacement::Now
+        );
+        assert_eq!(decide(None, false, true, &idle, &[]), Replacement::Now);
+        assert_eq!(
+            decide(same, false, true, &working, &[]),
+            Replacement::AfterTurn
+        );
     }
 }

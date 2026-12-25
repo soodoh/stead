@@ -226,6 +226,7 @@ impl Sessions {
                 let failure = StorageFailure::default();
                 let core = SteadyCore {
                     database,
+                    clock: Arc::clone(&clock),
                     requests,
                     settings,
                     projects,

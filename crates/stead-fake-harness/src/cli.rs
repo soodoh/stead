@@ -370,6 +370,7 @@ fn is_known_harness_value_flag(arg: &str) -> bool {
         "--permission-mode"
             | "--permission-prompt-tool"
             | "--permission-prompts"
+            | "--resume-session-at"
             | "--model"
             | "--fallback-model"
             | "--effort"
@@ -409,6 +410,23 @@ mod tests {
             parsed.session_flag,
             SessionFlag::Resume {
                 session_id: "--session".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn accepts_resume_session_at_flag_with_resume() {
+        let parsed = CliOptions::parse([
+            "--resume",
+            "00000000-0000-4000-8000-000000000001",
+            "--resume-session-at",
+            "00000000-0000-4000-8000-000000000002",
+        ])
+        .expect("parse --resume with --resume-session-at");
+        assert_eq!(
+            parsed.session_flag,
+            SessionFlag::Resume {
+                session_id: "00000000-0000-4000-8000-000000000001".to_owned(),
             }
         );
     }

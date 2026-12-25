@@ -7,6 +7,7 @@
 //! - `launch` starts a process in a holder, which the registry has before the holder exists;
 //! - `runner` moves records from the holder and commands to it;
 //! - [`replacement`] decides when a process that runs with something old is replaced;
+//! - [`catch_up`] detects and imports Turns another program added to a Thread's session;
 //! - [`adapter`] is whichever adapter the process's Harness needs;
 //! - `ingest` is the transaction that commits what a batch of both changed.
 
@@ -27,6 +28,7 @@ use crate::profile::ProfileSource;
 use crate::upgrade::Upgrader;
 
 pub mod adapter;
+pub mod catch_up;
 mod ingest;
 mod launch;
 pub use launch::can_resume;
