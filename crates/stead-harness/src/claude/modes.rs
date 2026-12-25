@@ -112,6 +112,12 @@ impl Modes {
         self.next()
     }
 
+    /// Has the next [`report`](Self::report) say what holds even if it said so before, because
+    /// a change that Claude was asked for didn't happen.
+    pub(super) fn report_again(&mut self) {
+        self.reported = None;
+    }
+
     /// The mode for a level that waited for plan mode to end, once it has.
     fn next(&mut self) -> Option<&'static str> {
         if self.plan_mode {

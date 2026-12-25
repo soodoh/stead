@@ -278,10 +278,70 @@ describe("fold (worked examples)", () => {
 			);
 		const items = foldBodies([
 			createBody(started("in_progress")),
-			patchBody("start", { type: "set_status", status: "completed" }),
+			patchBody("start", { type: "set_status", status: "stopped" }),
 		]);
 
-		expect(items).toEqual([started("completed")]);
+		expect(items).toEqual([started("stopped")]);
+	});
+
+	test("turn_started decodes with optional cause and context_usage with optional window_tokens", () => {
+		expect(
+			decodeItem({
+				id: "t1",
+				session_index: 0,
+				origin: "live",
+				type: "turn_started",
+			}),
+		).toEqual(makeItem("t1", { type: "turn_started" }));
+
+		expect(
+			decodeItem({
+				id: "t2",
+				session_index: 0,
+				origin: "live",
+				type: "turn_started",
+				cause: { type: "message" },
+			}),
+		).toEqual(makeItem("t2", { type: "turn_started" }));
+
+		expect(
+			decodeItem({
+				id: "t3",
+				session_index: 0,
+				origin: "live",
+				type: "turn_started",
+				cause: {
+					type: "background_work",
+					finished: [{ id: "bg-1", kind: "command", description: "npm test" }],
+				},
+			}),
+		).toEqual(
+			makeItem("t3", {
+				type: "turn_started",
+				cause: {
+					type: "background_work",
+					finished: [{ id: "bg-1", kind: "command", description: "npm test" }],
+				},
+			}),
+		);
+
+		const items = foldBodies([
+			createBody(
+				makeItem("usage", { type: "context_usage", used_tokens: 100 }),
+			),
+			patchBody("usage", {
+				type: "set_context_usage",
+				used_tokens: 250,
+				window_tokens: 200_000,
+			}),
+			patchBody("usage", {
+				type: "set_context_usage",
+				used_tokens: 300,
+			}),
+		]);
+		expect(items).toEqual([
+			makeItem("usage", { type: "context_usage", used_tokens: 300 }),
+		]);
 	});
 
 	test("a question keeps which Thread answered it", () => {
@@ -569,7 +629,14 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 	test("rejects an M2 kind when any of its fields is missing or malformed", () => {
 		const common = { id: "a", session_index: 0, origin: "live" };
 		// The fields a Harness may leave out, which `null` leaves out too.
-		const optional = new Set(["call_id", "from_session_index", "model"]);
+		const optional = new Set([
+			"call_id",
+			"from_session_index",
+			"model",
+			"reason",
+			"options",
+			"window_tokens",
+		]);
 		for (const kind of M2_KINDS) {
 			expect(decodeItem({ ...common, ...kind })).toBeDefined();
 			for (const field of Object.keys(kind)) {
@@ -658,7 +725,8 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 			{ type: "set_plan" },
 			{ type: "set_todos", todos: [{ text: "a", status: "failed" }] },
 			{ type: "set_context_usage", used_tokens: -1, window_tokens: 1 },
-			{ type: "set_context_usage", used_tokens: 1 },
+			{ type: "set_context_usage", used_tokens: 1, window_tokens: -1 },
+			{ type: "set_context_usage", used_tokens: 1, window_tokens: "bad" },
 		]) {
 			expect(entry(patch), JSON.stringify(patch)).toBeUndefined();
 		}
@@ -862,6 +930,7 @@ const STATUSES: readonly ItemStatus[] = [
 	"in_progress",
 	"completed",
 	"failed",
+	"stopped",
 ];
 const TODO_STATUSES: readonly TodoStatus[] = [
 	"pending",
@@ -964,16 +1033,20 @@ function genItem(rng: Rng): Item {
 			return makeItem(id, { type: "plan", text: rng.text() }, common);
 		case 9:
 			return makeItem(id, { type: "todo_list", todos: genTodos(rng) }, common);
-		case 10:
+		case 10: {
+			const windowTokens = rng.optional(() => rng.nextU32());
 			return makeItem(
 				id,
 				{
 					type: "context_usage",
 					used_tokens: rng.nextU32(),
-					window_tokens: rng.nextU32(),
+					...(windowTokens !== undefined
+						? { window_tokens: windowTokens }
+						: {}),
 				},
 				common,
 			);
+		}
 		default: {
 			const name = rng.pick(["recipe", "riddle"] as const);
 			const n = rng.int(-1000, 1000);
@@ -1006,12 +1079,14 @@ function genPatch(rng: Rng): Patch {
 			return { type: "set_plan", text: rng.text() };
 		case 8:
 			return { type: "set_todos", todos: genTodos(rng) };
-		case 9:
+		case 9: {
+			const windowTokens = rng.optional(() => rng.nextU32());
 			return {
 				type: "set_context_usage",
 				used_tokens: rng.nextU32(),
-				window_tokens: rng.nextU32(),
+				...(windowTokens !== undefined ? { window_tokens: windowTokens } : {}),
 			};
+		}
 		default: {
 			const n = rng.int(-1000, 1000);
 			return {

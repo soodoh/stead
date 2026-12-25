@@ -6,7 +6,7 @@ source: crates/stead-cli/tests/app_driver.rs
 "│typed "hi"                                                                                                            │"
 "│clicked Some((7, 3))                                                                                                  │"
 "│ticks 1                                                                                                               │"
-"│TurnStarted                                                                                                           │"
+"│TurnStarted { cause: Message }                                                                                        │"
 "│user: Run the tests                                                                                                   │"
 "│agent: I'll run the tests.                                                                                            │"
 "│                                                                                                                      │"

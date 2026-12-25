@@ -738,7 +738,7 @@ impl<W: Watcher> WatchState<W> {
         })?;
 
         if added > 0 {
-            link_threads(&self.database)?;
+            link_threads(&self.database, &self.profiles, (self.clock)())?;
             self.profiles.settings.catch_up(&self.profiles.files);
             self.settings_reloader.reload();
         }

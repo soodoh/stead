@@ -70,6 +70,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
 
         // What the adapter opens with is in the outbox before the holder exists, so whichever
         // Steady connects to the holder sends it.
+        let changes = bodies.clone();
         let mut opening = Vec::new();
         for body in bodies {
             let id = CommandId::new(random::ulid(now)?.to_string());
@@ -86,6 +87,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             state: HolderState::Spawning,
             cursor: 0,
         };
+        let current_profiles = context.profiles.current();
         let claimed = database.write({
             let thread_id = thread_id.clone();
             let session_process = SessionProcess {
@@ -117,10 +119,23 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                     &continuation_key,
                     &session_process,
                 )?;
+                harness_sessions::update_mapping(tx, &thread_id, |mapping| {
+                    changes
+                        .iter()
+                        .for_each(|change| mapping.expect_change(change));
+                })?;
                 for input in &opening.inputs {
                     outbox::record_input(tx, &thread_id, input)?;
                 }
-                ingest::record_events(tx, &thread_id, &opening.events, opening.saves_session, now)?;
+                ingest::record_events(
+                    tx,
+                    &thread_id,
+                    &opening.events,
+                    opening.saves_session,
+                    &current_profiles,
+                    now,
+                )?;
+                crate::threads::index::publish(tx, &thread_id, &current_profiles, now)?;
                 Ok(Claim::Claimed)
             }
         })?;
@@ -156,12 +171,20 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         Ok(spawned) => {
             tracing::info!(%thread_id, %holder_id, pid = spawned.pid, "started a Harness");
             let thread_id = thread_id.clone();
+            let current_profiles = context.profiles.current();
             database.write(move |tx| {
                 holders::started(tx, &holder_id, spawned.pid)?;
                 if let Some(notice) =
                     untested_notices::take(tx, &profile_slug, harness, &tested_versions)?
                 {
-                    ingest::record_events(tx, &thread_id, &[notice], false, now)?;
+                    ingest::record_events(
+                        tx,
+                        &thread_id,
+                        &[notice],
+                        false,
+                        &current_profiles,
+                        now,
+                    )?;
                 }
                 Ok(())
             })?;

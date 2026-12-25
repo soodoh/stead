@@ -21,8 +21,10 @@ use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::TerminalSize;
-use crate::thread::{Thread, ThreadOptions};
-use crate::thread_log::{Item, ItemId, SubagentId, ThreadId};
+use crate::thread::{BackgroundWorkId, Thread, ThreadOptions};
+use crate::thread_log::{
+    ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, SubagentId, ThreadId,
+};
 use crate::{Timestamp, UuidV7};
 
 /// How long the server remembers the response to a mutating request, for dedupe: 24 hours.
@@ -202,6 +204,49 @@ pub enum RequestBody {
         /// The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
         text: String,
     },
+    /// Answers an open approval request on a Thread. The first valid answer wins; a later one is
+    /// refused with [`ErrorCode::AlreadyAnswered`]. Steady answers
+    /// [`ResponseBody::ApprovalAnswered`].
+    ApprovalAnswer {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Harness's id for the approval request.
+        request_id: HarnessRequestId,
+        /// The option chosen from the request's options.
+        option_id: ApprovalOptionId,
+        /// Optional message sent along with the answer, such as why it was denied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Answers an open question on a Thread. An answer that fails the question's checks is
+    /// refused with [`ErrorCode::InvalidAnswer`] and leaves the question open. The first valid
+    /// answer wins; a later one is refused with [`ErrorCode::AlreadyAnswered`]. Steady answers
+    /// [`ResponseBody::QuestionAnswered`].
+    QuestionAnswer {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Harness's id for the question.
+        request_id: HarnessRequestId,
+        /// One answer to each of the question's prompts.
+        answers: Vec<PromptAnswer>,
+    },
+    /// Dismisses an open question on a Thread without answering it, to reply with a message instead.
+    /// Steady answers [`ResponseBody::QuestionDismissed`].
+    QuestionDismiss {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Harness's id for the question.
+        request_id: HarnessRequestId,
+    },
+    /// Stops one entry of a Thread's Background work, where its Harness's live capabilities
+    /// include `stop_background_work`. Steady answers
+    /// [`ResponseBody::BackgroundWorkStopRequested`].
+    BackgroundWorkStop {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The entry's id, as reported in the Thread's Environment index record.
+        work_id: BackgroundWorkId,
+    },
     /// Asks for the JSON Schema of `steady.toml`, the file with Steady's settings. Steady answers
     /// [`ResponseBody::SettingsSchema`].
     SettingsSchema,
@@ -380,6 +425,10 @@ impl RequestBody {
             | Self::SubagentStop { .. }
             | Self::SubagentBackground { .. }
             | Self::SubagentSteer { .. }
+            | Self::ApprovalAnswer { .. }
+            | Self::QuestionAnswer { .. }
+            | Self::QuestionDismiss { .. }
+            | Self::BackgroundWorkStop { .. }
             | Self::SettingsEdit { .. }
             | Self::SettingsReplace { .. }
             | Self::SecretSet { .. }
@@ -553,6 +602,14 @@ pub enum ResponseBody {
     SubagentBackgroundRequested,
     /// The answer to [`RequestBody::SubagentSteer`].
     SubagentSteerRequested,
+    /// The answer to [`RequestBody::ApprovalAnswer`].
+    ApprovalAnswered,
+    /// The answer to [`RequestBody::QuestionAnswer`].
+    QuestionAnswered,
+    /// The answer to [`RequestBody::QuestionDismiss`].
+    QuestionDismissed,
+    /// The answer to [`RequestBody::BackgroundWorkStop`].
+    BackgroundWorkStopRequested,
     /// The answer to [`RequestBody::SettingsSchema`].
     SettingsSchema {
         /// The JSON Schema. Besides the standard keywords, a setting's own schema can have:
@@ -743,4 +800,20 @@ pub enum ErrorCode {
     /// A `steady_restart` names a `steady` that Steady couldn't run. The Steady that
     /// answers is still the old one.
     RestartFailed,
+    /// An `approval_answer`, `question_answer` or `question_dismiss` names a request id that
+    /// doesn't exist on the Thread.
+    UnknownRequestId,
+    /// An `approval_answer`, `question_answer` or `question_dismiss` is for a request that was
+    /// already answered, dismissed or cancelled. The message says who answered it.
+    AlreadyAnswered,
+    /// An `approval_answer` or `question_answer` failed validation; the request stays open and
+    /// unrecorded.
+    InvalidAnswer,
+    /// A control request asks for a capability the Thread's running Harness doesn't advertise,
+    /// or no Harness process is running.
+    UnsupportedCapability,
+    /// A Subagent control names a Subagent that isn't known or isn't running on the Thread.
+    UnknownSubagent,
+    /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
+    UnknownBackgroundWork,
 }

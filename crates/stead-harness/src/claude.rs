@@ -533,7 +533,9 @@ impl ClaudeAdapter {
                 if matches!(request, ControlRequest::SetPermissionMode) && self.modes_are_settled()
                 {
                     let next = self.modes.refused();
-                    self.report_mode(self.modes.reported_plan_mode());
+                    let plan_mode = self.modes.reported_plan_mode();
+                    self.modes.report_again();
+                    self.report_mode(plan_mode);
                     self.request_mode(next);
                 }
                 return;

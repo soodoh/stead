@@ -1,0 +1,246 @@
+[
+	{
+		"input": {
+			"event": {
+				"type": "title_changed",
+				"title": "Fix auth"
+			}
+		},
+		"updates": {
+			"title": "Fix auth"
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "mode_changed",
+				"access_level": "auto_accept_edits",
+				"plan_mode": false
+			}
+		},
+		"updates": {
+			"mode": {
+				"access_level": "auto_accept_edits",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "model_changed",
+				"model": "claude-opus-4-6",
+				"effort": "high"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "model_changed",
+				"model": "claude-sonnet-4-6"
+			}
+		},
+		"updates": {
+			"model": {
+				"model": "claude-sonnet-4-6",
+				"effort": null
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "commands_changed",
+				"commands": [
+					{
+						"name": "compact",
+						"kind": "command",
+						"description": "Compact history"
+					},
+					{
+						"name": "tdd",
+						"kind": "skill",
+						"argument_hint": "<target>"
+					}
+				]
+			}
+		},
+		"updates": {
+			"commands": [
+				{
+					"name": "compact",
+					"kind": "command",
+					"description": "Compact history"
+				},
+				{
+					"name": "tdd",
+					"kind": "skill",
+					"argument_hint": "<target>"
+				}
+			]
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "background_work_changed",
+				"report": {
+					"type": "reported",
+					"entries": [
+						{
+							"id": "bg-1",
+							"kind": "command",
+							"description": "cargo test"
+						}
+					]
+				}
+			}
+		},
+		"updates": {
+			"background_work": {
+				"type": "reported",
+				"entries": [
+					{
+						"id": "bg-1",
+						"kind": "command",
+						"description": "cargo test"
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started",
+				"cause": {
+					"type": "background_work",
+					"finished": [
+						{
+							"id": "bg-1",
+							"kind": "command",
+							"description": "cargo test"
+						}
+					]
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started",
+						"cause": {
+							"type": "background_work",
+							"finished": [
+								{
+									"id": "bg-1",
+									"kind": "command",
+									"description": "cargo test"
+								}
+							]
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": { "type": "turn_finished", "outcome": { "type": "completed" } }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": { "type": "completed" }
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started",
+				"cause": { "type": "harness" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000004",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started",
+						"cause": { "type": "harness" }
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "usage_limit",
+				"limit": "five_hour",
+				"resets_at": 1735000000000
+			}
+		},
+		"updates": {
+			"usage_limit": {
+				"limit": "five_hour",
+				"resets_at": "2024-12-24T00:26:40.000Z"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": { "type": "turn_finished", "outcome": { "type": "completed" } }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000004",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000006",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": { "type": "failed" }
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"process_ended": {
+				"outcome": { "type": "failed" },
+				"kept": []
+			}
+		},
+		"updates": {
+			"background_work": {
+				"type": "reported",
+				"entries": []
+			}
+		}
+	}
+]

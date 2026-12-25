@@ -359,6 +359,33 @@ pub const MIGRATIONS: &[&str] = &[
     )
     WHERE coalesce(continuation_key ->> '$.harness', 'claude') IN ('claude', 'pi');
 ",
+    "
+    -- Whether the user chose the Thread's title (so Harness `title_changed` events leave it alone).
+    ALTER TABLE threads ADD COLUMN title_user_set INTEGER NOT NULL DEFAULT 0;
+    UPDATE threads SET title_user_set = 1 WHERE title IS NOT NULL;
+    -- When the owner last acted in the Thread, or a Turn that they started ended (Unix time in
+    -- milliseconds). A Turn that the Harness starts by itself doesn't count.
+    ALTER TABLE threads ADD COLUMN owner_activity_at INTEGER;
+    -- When a usage limit resets, while the Thread is `waiting_for_reset` (Unix time in ms).
+    ALTER TABLE threads ADD COLUMN resets_at INTEGER;
+
+    -- Slash commands and skills advertised by the running Harness, as JSON.
+    ALTER TABLE harness_sessions ADD COLUMN commands TEXT;
+    -- Live Background work reported by the running Harness, as JSON (`BackgroundWorkReport`).
+    ALTER TABLE harness_sessions ADD COLUMN background_work TEXT;
+
+    -- The approval requests and questions of each Thread, by the Harness's own id for them.
+    -- `payload` is what an answer is checked against, and `resolved_by` who gave it, as JSON.
+    CREATE TABLE open_requests (
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        request_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        resolved_by TEXT,
+        PRIMARY KEY (thread_id, request_id)
+    ) STRICT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

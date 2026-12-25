@@ -31,8 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use stead_harness::{
-    AdapterOutput, ApprovalOptionKind, ClockTick, Command, CommandBody, CommandId, EventKind,
-    ExitRequest, StateBlob,
+    AdapterOutput, ClockTick, Command, CommandBody, CommandId, EventKind, ExitRequest, StateBlob,
 };
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -48,7 +47,7 @@ use super::replacement::{self, Agenda, Replacement};
 use super::{Context, launch};
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
-use crate::database::{WriteTx, harness_sessions, holders, outbox, threads};
+use crate::database::{WriteTx, harness_sessions, holders, open_requests, outbox, threads};
 use crate::profile::Profiles;
 use crate::random;
 
@@ -350,7 +349,8 @@ impl Runner {
                 if arrived.disconnected {
                     return Ok(Attempt::Disconnected);
                 }
-                if process.cursor >= spooled {
+                if progress.recovering.is_some() && process.cursor >= spooled {
+                    self.reconcile_open_requests(&process)?;
                     progress.recovering = None;
                 }
                 agenda = if process.ending.is_some() {
@@ -401,7 +401,8 @@ impl Runner {
             if arrived.disconnected {
                 return Ok(Attempt::Disconnected);
             }
-            if process.cursor >= spooled {
+            if progress.recovering.is_some() && process.cursor >= spooled {
+                self.reconcile_open_requests(&process)?;
                 progress.recovering = None;
             }
             // What was just read may have ended the Turn, or started one.
@@ -416,6 +417,37 @@ impl Runner {
             let wait = process.next_wake((self.context.clock)());
             arrived = self.arrivals(process.cursor, wait);
         }
+    }
+
+    /// Ensures any approval request or question the recovered adapter still considers open is
+    /// surfaced in the Thread log, `open_requests`, `MappingState`, and Environment index with
+    /// the same stable request id.
+    fn reconcile_open_requests(&self, process: &Process) -> Result<(), Error> {
+        let open = process.adapter.open_requests();
+        if open.is_empty() {
+            return Ok(());
+        }
+        let now = (self.context.clock)();
+        let profiles = self.context.profiles.current();
+        let thread_id = self.thread_id.clone();
+        self.context.database.write(move |tx| {
+            let mut missing = Vec::new();
+            for event in open {
+                let request_id = match &event.kind {
+                    EventKind::ApprovalRequested { request_id, .. }
+                    | EventKind::QuestionAsked { request_id, .. } => request_id,
+                    _ => continue,
+                };
+                if open_requests::get(tx, &thread_id, request_id)?.is_none() {
+                    missing.push(event);
+                }
+            }
+            if !missing.is_empty() {
+                ingest::record_events(tx, &thread_id, &missing, false, &profiles, now)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// What to do next with the process.
@@ -446,11 +478,19 @@ impl Runner {
             .iter()
             .any(|command| matches!(command.body, CommandBody::Prompt { .. }));
         let cursor_before = process.cursor;
-        let profiles = delivering_prompt.then(|| self.context.profiles.current());
+        let current_profiles = self.context.profiles.current();
         let batch = process.digest(records, commands, now)?;
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
         let (outcome, changes) = database.write_unpublished(move |tx| {
-            apply_batch(tx, &thread_id, &holder_id, profiles.as_ref(), batch, now)
+            apply_batch(
+                tx,
+                &thread_id,
+                &holder_id,
+                &current_profiles,
+                delivering_prompt,
+                batch,
+                now,
+            )
         })?;
         let batch = match outcome {
             IngestTx::Committed(batch) => batch,
@@ -542,17 +582,18 @@ enum IngestTx {
     ProcessGone,
 }
 
-/// Commits `batch` in `tx`, or aborts when `profiles` is `Some` (meaning the batch delivers a
-/// prompt) and the current session process is no longer eligible to receive one.
+/// Commits `batch` in `tx`, or aborts when `delivering_prompt` is true and the current session
+/// process is no longer eligible to receive a prompt.
 fn apply_batch(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     holder_id: &HolderId,
-    profiles: Option<&Profiles>,
+    profiles: &Profiles,
+    delivering_prompt: bool,
     batch: Batch,
     now: Timestamp,
 ) -> rusqlite::Result<IngestTx> {
-    if let Some(profiles) = profiles {
+    if delivering_prompt {
         if threads::get(tx, thread_id)?.is_none() {
             return Ok(IngestTx::ProcessGone);
         }
@@ -571,7 +612,7 @@ fn apply_batch(
             return Ok(IngestTx::Aborted(current_process.adapter_state));
         }
     }
-    ingest::apply(tx, thread_id, holder_id, &batch, now)?;
+    ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
     Ok(IngestTx::Committed(batch))
 }
 
@@ -812,10 +853,6 @@ impl Process {
         while let Some(output) = self.adapter.poll_output() {
             match output {
                 AdapterOutput::Event { event } => {
-                    if let Some(answer) = turn_down(&event.kind) {
-                        let id = CommandId::new(random::ulid(now)?.to_string());
-                        self.adapter.handle_command(Command::new(id, answer));
-                    }
                     events.push(event);
                 }
                 AdapterOutput::WriteBytes(write) => {
@@ -869,102 +906,11 @@ impl Process {
     }
 }
 
-/// The answer to a request that waits for the user. Nothing shows these to the user yet, so the
-/// Harness would wait forever.
-fn turn_down(event: &EventKind) -> Option<CommandBody> {
-    match event {
-        EventKind::ApprovalRequested {
-            request_id,
-            options,
-            ..
-        } => {
-            let of_kind = |kind| options.iter().find(|option| option.kind == kind);
-            let deny = of_kind(ApprovalOptionKind::DenyOnce)
-                .or_else(|| of_kind(ApprovalOptionKind::DenyAlways));
-            // An ACP agent chooses the options, and may offer no way to say no.
-            Some(
-                deny.map_or(CommandBody::Interrupt, |deny| CommandBody::AnswerApproval {
-                    request_id: request_id.clone(),
-                    option_id: deny.id.clone(),
-                    message: None,
-                }),
-            )
-        }
-        EventKind::QuestionAsked { request_id, .. } => Some(CommandBody::DismissQuestion {
-            request_id: request_id.clone(),
-        }),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
-    use stead_harness::request::{ApprovalOption, OptionId, RequestId};
     use stead_harness::{ClaudeAdapter, NativeSessionId};
 
     use super::*;
-
-    #[test]
-    fn a_request_without_a_way_to_deny_it_once_does_not_wait_forever() {
-        let answer = |kinds: &[ApprovalOptionKind]| {
-            let options = kinds.iter().map(|kind| ApprovalOption {
-                id: OptionId::new(format!("{kind:?}")),
-                kind: *kind,
-                label: String::new(),
-            });
-            turn_down(&EventKind::ApprovalRequested {
-                request_id: RequestId::new("r"),
-                call_id: None,
-                title: String::new(),
-                reason: None,
-                input: Value::Null,
-                options: options.collect(),
-            })
-        };
-        let (once, always) = (ApprovalOptionKind::DenyOnce, ApprovalOptionKind::DenyAlways);
-        let allow = ApprovalOptionKind::AllowOnce;
-        let denies = |answer, with| matches!(answer, Some(CommandBody::AnswerApproval { option_id, .. }) if option_id == OptionId::new(with));
-        assert!(denies(answer(&[allow, always, once]), "DenyOnce"));
-        assert!(denies(answer(&[allow, always]), "DenyAlways"));
-        assert_eq!(answer(&[allow]), Some(CommandBody::Interrupt));
-    }
-
-    /// What Steady writes back when Claude asks to use `tool`.
-    fn answer_to(tool: &str, input: Value) -> Value {
-        let holder_id = HolderId::new("01JFQ0000000000000000000AB").unwrap();
-        let adapter = ClaudeAdapter::new(NativeSessionId::new("s"));
-        let adapter = HarnessAdapter::Claude(Box::new(adapter));
-        let mut process = Process::new(holder_id, PathBuf::new(), adapter, 0);
-        let now = Timestamp::from_unix_millis(0).unwrap();
-        process.digest(Vec::new(), Vec::new(), now).unwrap();
-        let request = json!({"type": "control_request", "request_id": "r-1", "request": {
-            "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "t", "input": input}});
-        let record = SpooledRecord {
-            seq: 1,
-            record: Record::Output {
-                stream: OutputStream::Stdout,
-                bytes: format!("{request}\n").into_bytes(),
-            },
-        };
-        let batch = process.digest(vec![record], Vec::new(), now).unwrap();
-        assert_eq!(batch.events.len(), 1);
-        let [input] = batch.inputs.as_slice() else {
-            panic!("expected one answer, got {}", batch.inputs.len());
-        };
-        let mut answer: Value = serde_json::from_slice(&input.bytes).unwrap();
-        assert_eq!(answer["response"]["request_id"], "r-1");
-        answer["response"]["response"].take()
-    }
-
-    #[test]
-    fn a_harness_never_waits_for_a_user_who_is_not_asked() {
-        let denied = answer_to("Bash", json!({"command": "ls"}));
-        assert_eq!(denied["behavior"], "deny");
-        let questions = json!([{"question": "Which?", "options": [{"label": "A"}]}]);
-        let dismissed = answer_to("AskUserQuestion", json!({"questions": questions}));
-        assert_eq!(dismissed["updatedInput"]["answers"], json!({}));
-    }
 
     #[test]
     fn prompt_delivery_aborts_atomically_when_process_becomes_stale_or_leaves_session() {
@@ -1092,7 +1038,7 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                move |tx| apply_batch(tx, &thread_id, &holder_id, Some(&profiles), batch, now)
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, true, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
@@ -1119,7 +1065,7 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                move |tx| apply_batch(tx, &thread_id, &holder_id, Some(&profiles), batch, now)
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, true, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(_)));
@@ -1136,7 +1082,7 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                move |tx| apply_batch(tx, &thread_id, &holder_id, Some(&profiles), batch, now)
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, true, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Committed(_)));

@@ -402,7 +402,7 @@ impl<'a> Turn<'a> {
     fn takes(&self, item: &Item) -> bool {
         let is_own = item.turn_id.as_ref() == self.id;
         match &item.kind {
-            ItemKind::TurnStarted => item.scope.is_some(),
+            ItemKind::TurnStarted { .. } => item.scope.is_some(),
             // A Pending message shows where it was sent, though a later Turn may take it.
             ItemKind::UserMessage { .. } => self.finished.is_none(),
             _ => is_own || item.turn_id.is_none() && self.finished.is_none(),
@@ -479,7 +479,7 @@ impl<'a> Builder<'a> {
             if let Some(turn) = turn.take() {
                 self.turn(&turn);
             }
-            let starts = item.scope.is_none() && item.kind == ItemKind::TurnStarted;
+            let starts = item.scope.is_none() && matches!(item.kind, ItemKind::TurnStarted { .. });
             // The start of a Turn may not be loaded.
             let is_in_one =
                 item.turn_id.is_some() && !matches!(item.kind, ItemKind::UserMessage { .. });
@@ -507,7 +507,7 @@ impl<'a> Builder<'a> {
         let over = turn.finished.is_some() && !is_held;
         // Without the item that started it, such as before the tail window, how long it took isn't
         // known.
-        let is_start = self.items[first].kind == ItemKind::TurnStarted;
+        let is_start = matches!(self.items[first].kind, ItemKind::TurnStarted { .. });
         let started = is_start.then(|| created(&self.items[first])).flatten();
         let ended = turn.finished.and_then(|at| created(&self.items[at]));
         let mut rest = 0;
@@ -858,7 +858,7 @@ struct Stretch<'s> {
 /// Whether an item shows if no setting hides it. Text that hasn't started streaming doesn't.
 fn shows(item: &Item) -> bool {
     match &item.kind {
-        ItemKind::TurnStarted
+        ItemKind::TurnStarted { .. }
         | ItemKind::ContextUsage { .. }
         | ItemKind::TurnFinished {
             outcome: TurnOutcome::Completed,
@@ -902,7 +902,10 @@ pub(crate) fn is_done(item: &Item) -> bool {
 
 /// Whether work that has got this far is over.
 pub(crate) fn has_ended(status: ItemStatus) -> bool {
-    matches!(status, ItemStatus::Completed | ItemStatus::Failed)
+    matches!(
+        status,
+        ItemStatus::Completed | ItemStatus::Failed | ItemStatus::Stopped
+    )
 }
 
 pub(super) fn has_failed(item: &Item) -> bool {
@@ -923,7 +926,7 @@ pub(super) fn thought_end(items: &[Item], at: usize) -> Option<&Item> {
                     | ItemKind::ApprovalRequest { .. }
                     | ItemKind::Question { .. }
                     | ItemKind::Plan { .. }
-                    | ItemKind::TurnStarted
+                    | ItemKind::TurnStarted { .. }
                     | ItemKind::TurnFinished { .. }
             )
     };

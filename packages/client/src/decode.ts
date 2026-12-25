@@ -1,5 +1,9 @@
 import type {
+	ApprovalOption,
+	ApprovalOptionKind,
 	Attachment,
+	BackgroundWork,
+	BackgroundWorkKind,
 	Entry,
 	EntryBody,
 	HandoffReason,
@@ -21,6 +25,7 @@ import type {
 	Todo,
 	TodoStatus,
 	ToolKind,
+	TurnCause,
 	TurnOutcome,
 } from "./generated/protocol.ts";
 
@@ -53,6 +58,21 @@ const ITEM_STATUSES = new Set<ItemStatus>([
 	"in_progress",
 	"completed",
 	"failed",
+	"stopped",
+]);
+
+const APPROVAL_OPTION_KINDS = new Set<ApprovalOptionKind>([
+	"allow_once",
+	"allow_always",
+	"deny_once",
+	"deny_always",
+]);
+
+const BACKGROUND_WORK_KINDS = new Set<BackgroundWorkKind>([
+	"command",
+	"monitor",
+	"subagent",
+	"other",
 ]);
 
 const INTERRUPT_REASONS = new Set<InterruptReason>([
@@ -260,6 +280,70 @@ function decodeU32(value: unknown): number | undefined {
 	return isU32(value) ? value : undefined;
 }
 
+function decodeNonNegativeSafeInt(value: unknown): number | undefined {
+	return isNonNegativeSafeInt(value) ? value : undefined;
+}
+
+function decodeApprovalOption(value: unknown): ApprovalOption | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.id !== "string" ||
+		!isOneOf(APPROVAL_OPTION_KINDS, value.kind) ||
+		typeof value.label !== "string"
+	) {
+		return undefined;
+	}
+	return {
+		id: value.id,
+		kind: value.kind,
+		label: value.label,
+	};
+}
+
+function decodeBackgroundWork(value: unknown): BackgroundWork | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.id !== "string" ||
+		!isOneOf(BACKGROUND_WORK_KINDS, value.kind) ||
+		typeof value.description !== "string"
+	) {
+		return undefined;
+	}
+	const startedAt = decodeOptionalString(value.started_at);
+	if (!startedAt.ok) {
+		return undefined;
+	}
+	return {
+		id: value.id,
+		kind: value.kind,
+		description: value.description,
+		...(startedAt.value !== undefined ? { started_at: startedAt.value } : {}),
+	};
+}
+
+function decodeTurnCause(value: unknown): TurnCause | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return undefined;
+	}
+	switch (value.type) {
+		case "message":
+			return { type: "message" };
+		case "harness":
+			return { type: "harness" };
+		case "background_work": {
+			const finished =
+				value.finished === undefined
+					? []
+					: decodeArray(value.finished, decodeBackgroundWork);
+			return finished !== undefined
+				? { type: "background_work", finished }
+				: undefined;
+		}
+		default:
+			return undefined;
+	}
+}
+
 function decodeTodo(value: unknown): Todo | undefined {
 	return isRecord(value) &&
 		typeof value.text === "string" &&
@@ -406,8 +490,20 @@ export function decodeItem(value: unknown): Item | undefined {
 	}
 
 	switch (value.type) {
-		case "turn_started":
-			return { ...common, type: "turn_started" };
+		case "turn_started": {
+			const cause = decodeOptional(value.cause, decodeTurnCause);
+			if (!cause.ok) {
+				return undefined;
+			}
+			// Omit the default message cause so Rust and TypeScript normalize identically.
+			return {
+				...common,
+				type: "turn_started",
+				...(cause.value !== undefined && cause.value.type !== "message"
+					? { cause: cause.value }
+					: {}),
+			};
+		}
 		case "turn_finished": {
 			const outcome = decodeTurnOutcome(value.outcome);
 			if (outcome === undefined) {
@@ -469,9 +565,15 @@ export function decodeItem(value: unknown): Item | undefined {
 		}
 		case "approval_request": {
 			const callId = decodeOptionalString(value.call_id);
+			const reason = decodeOptionalString(value.reason);
+			const options = decodeOptional(value.options, (raw) =>
+				decodeArray(raw, decodeApprovalOption),
+			);
 			if (
 				typeof value.request_id !== "string" ||
 				!callId.ok ||
+				!reason.ok ||
+				!options.ok ||
 				typeof value.tool_name !== "string" ||
 				!isOneOf(TOOL_KINDS, value.tool_kind) ||
 				!Object.hasOwn(value, "input") ||
@@ -491,6 +593,10 @@ export function decodeItem(value: unknown): Item | undefined {
 				input: cloneJson(value.input),
 				title: value.title,
 				can_always_allow: value.can_always_allow,
+				...(reason.value !== undefined ? { reason: reason.value } : {}),
+				...(options.value !== undefined && options.value.length > 0
+					? { options: options.value }
+					: {}),
 			};
 		}
 		case "question": {
@@ -532,16 +638,22 @@ export function decodeItem(value: unknown): Item | undefined {
 						end_ref: value.end_ref,
 					}
 				: undefined;
-		case "context_usage":
-			return isNonNegativeSafeInt(value.used_tokens) &&
-				isNonNegativeSafeInt(value.window_tokens)
+		case "context_usage": {
+			const windowTokens = decodeOptional(
+				value.window_tokens,
+				decodeNonNegativeSafeInt,
+			);
+			return isNonNegativeSafeInt(value.used_tokens) && windowTokens.ok
 				? {
 						...common,
 						type: "context_usage",
 						used_tokens: value.used_tokens,
-						window_tokens: value.window_tokens,
+						...(windowTokens.value !== undefined
+							? { window_tokens: windowTokens.value }
+							: {}),
 					}
 				: undefined;
+		}
 		case "subagent_started": {
 			const harnessIds = decodeArray(value.harness_ids, decodeString);
 			const model = decodeOptionalString(value.model);
@@ -699,15 +811,21 @@ export function decodePatch(value: unknown): Patch | undefined {
 			const todos = decodeArray(value.todos, decodeTodo);
 			return todos !== undefined ? { type: "set_todos", todos } : undefined;
 		}
-		case "set_context_usage":
-			return isNonNegativeSafeInt(value.used_tokens) &&
-				isNonNegativeSafeInt(value.window_tokens)
+		case "set_context_usage": {
+			const windowTokens = decodeOptional(
+				value.window_tokens,
+				decodeNonNegativeSafeInt,
+			);
+			return isNonNegativeSafeInt(value.used_tokens) && windowTokens.ok
 				? {
 						type: "set_context_usage",
 						used_tokens: value.used_tokens,
-						window_tokens: value.window_tokens,
+						...(windowTokens.value !== undefined
+							? { window_tokens: windowTokens.value }
+							: {}),
 					}
 				: undefined;
+		}
 		case "set_anchor":
 			return typeof value.anchor === "string"
 				? { type: "set_anchor", anchor: value.anchor }

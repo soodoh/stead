@@ -6,13 +6,15 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use stead_protocol::Timestamp;
+use stead_protocol::thread::{BackgroundWork, BackgroundWorkId, BackgroundWorkKind};
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId,
-    Entry, EntryBody, HandoffReason, HarnessAnchor, HarnessRequestId, HarnessSubagentId,
-    InterruptReason, Item, ItemId, ItemKind, ItemStatus, Items, NoticeLevel, Origin, Patch,
-    ProfileSlug, ProfileSwitch, PromptAnswer, PromptId, QuestionAnswer, QuestionChoice,
-    QuestionPrompt, Resolution, RewindId, SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus,
-    ToolCallId, ToolKind, TurnId, TurnOutcome, fold,
+    ApprovalAnswer, ApprovalDecision, ApprovalOption, ApprovalOptionId, ApprovalOptionKind,
+    Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId, Entry, EntryBody, HandoffReason,
+    HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
+    ItemStatus, Items, NoticeLevel, Origin, Patch, ProfileSlug, ProfileSwitch, PromptAnswer,
+    PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution, RewindId, SubagentId,
+    ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnCause, TurnId,
+    TurnOutcome, fold,
 };
 
 fn item(id: &str, kind: ItemKind) -> Item {
@@ -158,6 +160,12 @@ fn approval_request() -> ItemKind {
         input: json!({ "command": "cargo publish" }),
         title: "cargo publish".to_owned(),
         can_always_allow: false,
+        reason: None,
+        options: vec![ApprovalOption {
+            id: ApprovalOptionId::new("allow"),
+            kind: ApprovalOptionKind::AllowOnce,
+            label: "Allow once".to_owned(),
+        }],
     }
 }
 
@@ -228,7 +236,7 @@ fn every_m2_kind() -> Vec<ItemKind> {
         },
         ItemKind::ContextUsage {
             used_tokens: 10,
-            window_tokens: 100,
+            window_tokens: Some(100),
         },
         subagent("reviewer", ItemStatus::InProgress),
         ItemKind::Handoff {
@@ -275,6 +283,8 @@ fn an_approval_request_and_a_question_keep_their_answer_and_who_gave_it() {
     let approved = Resolution {
         answer: serde_json::to_value(ApprovalAnswer {
             decision: ApprovalDecision::AllowOnce,
+            option_id: Some(ApprovalOptionId::new("allow")),
+            message: None,
         })
         .unwrap(),
         device_id: Some(DeviceId::new("phone")),
@@ -312,7 +322,7 @@ fn an_approval_request_and_a_question_keep_their_answer_and_who_gave_it() {
 fn a_plan_a_todo_list_and_context_usage_are_rewritten_in_place() {
     let usage = |used_tokens| ItemKind::ContextUsage {
         used_tokens,
-        window_tokens: 200,
+        window_tokens: Some(200),
     };
     let half_done = todos(&[
         ("Read the error", TodoStatus::Completed),
@@ -344,7 +354,7 @@ fn a_plan_a_todo_list_and_context_usage_are_rewritten_in_place() {
             "usage",
             Patch::SetContextUsage {
                 used_tokens: 150,
-                window_tokens: 1_000,
+                window_tokens: Some(1_000),
             },
         ),
     ]);
@@ -357,7 +367,7 @@ fn a_plan_a_todo_list_and_context_usage_are_rewritten_in_place() {
                 "usage",
                 ItemKind::ContextUsage {
                     used_tokens: 150,
-                    window_tokens: 1_000,
+                    window_tokens: Some(1_000),
                 }
             ),
             item("say", assistant("Hi")),
@@ -474,7 +484,12 @@ fn anchor_turn_resolution_and_rewind_patch_any_item() {
         thread_id: None,
     };
     let items = fold_bodies(vec![
-        create(item("turn", ItemKind::TurnStarted)),
+        create(item(
+            "turn",
+            ItemKind::TurnStarted {
+                cause: TurnCause::Message,
+            },
+        )),
         patch(
             "turn",
             Patch::SetAnchor {
@@ -500,7 +515,12 @@ fn anchor_turn_resolution_and_rewind_patch_any_item() {
             },
         ),
     ]);
-    let mut expected = item("turn", ItemKind::TurnStarted);
+    let mut expected = item(
+        "turn",
+        ItemKind::TurnStarted {
+            cause: TurnCause::Message,
+        },
+    );
     expected.anchor = Some(HarnessAnchor::new("uuid-1"));
     expected.turn_id = Some(TurnId::new("turn-1"));
     expected.resolution = Some(resolution);
@@ -555,7 +575,7 @@ fn a_patch_that_does_not_fit_the_kind_is_ignored() {
             "plan",
             Patch::SetContextUsage {
                 used_tokens: 1,
-                window_tokens: 2,
+                window_tokens: Some(2),
             },
         ),
     ]);
@@ -692,9 +712,11 @@ fn m2_item_kind() -> impl Strategy<Value = ItemKind> {
         prop::sample::select(every_m2_kind()),
         text().prop_map(|text| ItemKind::Plan { text }),
         generated_todos().prop_map(|todos| ItemKind::TodoList { todos }),
-        (tokens(), tokens()).prop_map(|(used_tokens, window_tokens)| ItemKind::ContextUsage {
-            used_tokens,
-            window_tokens,
+        (tokens(), prop::option::of(tokens())).prop_map(|(used_tokens, window_tokens)| {
+            ItemKind::ContextUsage {
+                used_tokens,
+                window_tokens,
+            }
         }),
         (text(), status()).prop_map(|(id, status)| subagent(&id, status)),
     ]
@@ -734,7 +756,19 @@ fn item_kind() -> impl Strategy<Value = ItemKind> {
 
 fn m1_item_kind() -> impl Strategy<Value = ItemKind> {
     prop_oneof![
-        Just(ItemKind::TurnStarted),
+        prop_oneof![
+            Just(TurnCause::Message),
+            Just(TurnCause::Harness),
+            text().prop_map(|description| TurnCause::BackgroundWork {
+                finished: vec![BackgroundWork {
+                    id: BackgroundWorkId::new("bg-1"),
+                    kind: BackgroundWorkKind::Command,
+                    description,
+                    started_at: None,
+                }],
+            }),
+        ]
+        .prop_map(|cause| ItemKind::TurnStarted { cause }),
         prop_oneof![
             Just(TurnOutcome::Completed),
             Just(TurnOutcome::Failed),
@@ -795,6 +829,7 @@ fn status() -> impl Strategy<Value = ItemStatus> {
             ItemStatus::InProgress,
             ItemStatus::Completed,
             ItemStatus::Failed,
+            ItemStatus::Stopped,
         ][..],
     )
 }
@@ -848,9 +883,11 @@ fn generated_patch() -> impl Strategy<Value = Patch> {
         status().prop_map(|status| Patch::SetStatus { status }),
         text().prop_map(|text| Patch::SetPlan { text }),
         generated_todos().prop_map(|todos| Patch::SetTodos { todos }),
-        (tokens(), tokens()).prop_map(|(used_tokens, window_tokens)| Patch::SetContextUsage {
-            used_tokens,
-            window_tokens,
+        (tokens(), prop::option::of(tokens())).prop_map(|(used_tokens, window_tokens)| {
+            Patch::SetContextUsage {
+                used_tokens,
+                window_tokens,
+            }
         }),
         text().prop_map(|anchor| Patch::SetAnchor {
             anchor: HarnessAnchor::new(anchor)

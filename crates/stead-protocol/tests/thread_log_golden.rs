@@ -9,13 +9,15 @@ use serde_json::json;
 use std::fmt::Debug;
 use std::path::PathBuf;
 use stead_protocol::Timestamp;
+use stead_protocol::thread::{BackgroundWork, BackgroundWorkId, BackgroundWorkKind};
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId,
-    Entry, EntryBody, HandoffReason, HarnessAnchor, HarnessRequestId, HarnessSubagentId,
-    InterruptReason, Item, ItemId, ItemKind, ItemStatus, Items, NoticeLevel, Origin, Patch,
-    ProfileSlug, ProfileSwitch, PromptAnswer, PromptDefault, PromptId, QuestionAnswer,
-    QuestionChoice, QuestionPrompt, Resolution, RewindId, SubagentId, ThreadId, ThreadRelation,
-    Todo, TodoStatus, ToolCallId, ToolKind, TurnId, TurnOutcome,
+    ApprovalAnswer, ApprovalDecision, ApprovalOption, ApprovalOptionId, ApprovalOptionKind,
+    Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId, Entry, EntryBody, HandoffReason,
+    HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
+    ItemStatus, Items, NoticeLevel, Origin, Patch, ProfileSlug, ProfileSwitch, PromptAnswer,
+    PromptDefault, PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution, RewindId,
+    SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnCause,
+    TurnId, TurnOutcome,
 };
 
 fn golden_text(name: &str) -> String {
@@ -119,9 +121,45 @@ fn turn_started() {
         create(
             1,
             "2026-12-18T09:30:00.000Z",
-            live_item("01KCRT0000ITEM000000000001", ItemKind::TurnStarted),
+            live_item(
+                "01KCRT0000ITEM000000000001",
+                ItemKind::TurnStarted {
+                    cause: TurnCause::Message,
+                },
+            ),
         ),
     );
+    // An older entry without `cause` decodes as `TurnCause::Message`, and non-message causes
+    // round-trip with their details.
+    let old: Item = serde_json::from_value(json!({
+        "id": "a", "session_index": 0, "origin": "live", "type": "turn_started",
+    }))
+    .unwrap();
+    assert_eq!(
+        old.kind,
+        ItemKind::TurnStarted {
+            cause: TurnCause::Message,
+        }
+    );
+    for cause in [
+        TurnCause::BackgroundWork {
+            finished: vec![BackgroundWork {
+                id: BackgroundWorkId::new("bg-1"),
+                kind: BackgroundWorkKind::Command,
+                description: "npm test".to_owned(),
+                started_at: Some(at("2026-12-18T09:29:00.000Z")),
+            }],
+        },
+        TurnCause::BackgroundWork { finished: vec![] },
+        TurnCause::Harness,
+    ] {
+        let item = live_item(
+            "01KCRT0000ITEM000000000001",
+            ItemKind::TurnStarted { cause },
+        );
+        let wire = serde_json::to_string(&item).unwrap();
+        assert_eq!(serde_json::from_str::<Item>(&wire).unwrap(), item);
+    }
 }
 
 #[test]
@@ -270,8 +308,41 @@ fn approval_request() {
             input: json!({ "command": "cargo publish" }),
             title: "cargo publish".to_owned(),
             can_always_allow: true,
+            reason: Some("Publishing pushes to crates.io".to_owned()),
+            options: vec![
+                ApprovalOption {
+                    id: ApprovalOptionId::new("allow"),
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow once".to_owned(),
+                },
+                ApprovalOption {
+                    id: ApprovalOptionId::new("allow_always"),
+                    kind: ApprovalOptionKind::AllowAlways,
+                    label: "Always allow".to_owned(),
+                },
+                ApprovalOption {
+                    id: ApprovalOptionId::new("deny"),
+                    kind: ApprovalOptionKind::DenyOnce,
+                    label: "Deny".to_owned(),
+                },
+            ],
         },
     );
+    // An older approval_request without `reason` or `options` still decodes.
+    let old: Item = serde_json::from_value(json!({
+        "id": "a", "session_index": 0, "origin": "live", "type": "approval_request",
+        "request_id": "r", "tool_name": "Bash", "tool_kind": "command", "input": {},
+        "title": "ls", "can_always_allow": false,
+    }))
+    .unwrap();
+    assert!(matches!(
+        old.kind,
+        ItemKind::ApprovalRequest {
+            reason: None,
+            ref options,
+            ..
+        } if options.is_empty()
+    ));
 }
 
 #[test]
@@ -403,8 +474,21 @@ fn context_usage() {
         25,
         ItemKind::ContextUsage {
             used_tokens: 48_210,
-            window_tokens: 200_000,
+            window_tokens: Some(200_000),
         },
+    );
+    let without_window = live_item(
+        "01KCRT0000ITEM000000000025",
+        ItemKind::ContextUsage {
+            used_tokens: 4_096,
+            window_tokens: None,
+        },
+    );
+    let wire = serde_json::to_value(&without_window).unwrap();
+    assert!(wire.get("window_tokens").is_none());
+    assert_eq!(
+        serde_json::from_value::<Item>(wire).unwrap(),
+        without_window
     );
 }
 
@@ -546,6 +630,13 @@ fn every_other_value_has_its_wire_name() {
         (ApprovalDecision::Deny, "deny"),
         (ApprovalDecision::Cancelled, "cancelled"),
     ]);
+    named([(ItemStatus::Stopped, "stopped")]);
+    named([
+        (ApprovalOptionKind::AllowOnce, "allow_once"),
+        (ApprovalOptionKind::AllowAlways, "allow_always"),
+        (ApprovalOptionKind::DenyOnce, "deny_once"),
+        (ApprovalOptionKind::DenyAlways, "deny_always"),
+    ]);
     for (answer, name) in [
         (QuestionAnswer::Dismissed, "dismissed"),
         (QuestionAnswer::Cancelled, "cancelled"),
@@ -650,6 +741,8 @@ fn resolve_outside_a_turn() {
             resolution: Resolution {
                 answer: serde_json::to_value(ApprovalAnswer {
                     decision: ApprovalDecision::AllowOnce,
+                    option_id: None,
+                    message: None,
                 })
                 .unwrap(),
                 device_id: Some(DeviceId::new("01KCRT0000DEVC000000000001")),
@@ -766,7 +859,7 @@ fn set_context_usage() {
             "01KCRT0000ITEM000000000025",
             Patch::SetContextUsage {
                 used_tokens: 51_877,
-                window_tokens: 200_000,
+                window_tokens: Some(200_000),
             },
         ),
     );

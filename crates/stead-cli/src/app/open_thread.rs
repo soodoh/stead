@@ -216,14 +216,15 @@ impl OpenThread {
 
 /// Whether a Turn of the Thread is running. `is_cut` says that items before these may be missing.
 fn is_turn_running(items: &[Item], is_cut: bool) -> bool {
+    let is_start = |item: &Item| matches!(item.kind, ItemKind::TurnStarted { .. });
     let is_end = |item: &Item| matches!(item.kind, ItemKind::TurnFinished { .. });
     // A Subagent's items say nothing about the Thread's Turn.
     let last_boundary = items
         .iter()
         .rev()
-        .find(|item| item.scope.is_none() && (item.kind == ItemKind::TurnStarted || is_end(item)));
+        .find(|item| item.scope.is_none() && (is_start(item) || is_end(item)));
     match last_boundary {
-        Some(item) => item.kind == ItemKind::TurnStarted,
+        Some(item) => is_start(item),
         // It began before what is held, and nothing here has ended it.
         None => is_cut && items.iter().any(|item| item.turn_id.is_some()),
     }

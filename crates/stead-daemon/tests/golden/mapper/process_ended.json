@@ -26,7 +26,8 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	},
 	{
 		"input": {
@@ -48,7 +49,8 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	},
 	{
 		"input": {
@@ -207,7 +209,8 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	},
 	{
 		"input": "user_interrupted"
@@ -262,7 +265,8 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	},
 	{
 		"input": {
@@ -293,7 +297,8 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	},
 	{
 		"input": {
@@ -320,6 +325,7 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	}
 ]
