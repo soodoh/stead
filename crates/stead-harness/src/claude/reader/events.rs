@@ -82,6 +82,7 @@ pub(super) fn map(
         reply: None,
         open_calls: Vec::new(),
         never_ran: never_ran(sources, agents),
+        endings: endings(sources),
         agents: agents
             .iter()
             .filter(|agent| agent.is_told_of())
@@ -191,6 +192,8 @@ struct Mapper {
     open_calls: Vec<ToolCallId>,
     /// The failed calls for a Subagent that never started.
     never_ran: BTreeSet<ToolCallId>,
+    /// The outcome and result told by each non-rewound notification that names a tool call.
+    endings: BTreeMap<ToolCallId, Ending>,
     /// The scope of each Subagent, by its id.
     agents: BTreeMap<String, SubagentScope>,
     subagents: BTreeMap<SubagentScope, Subagent>,
@@ -697,6 +700,16 @@ impl Mapper {
         // Nothing names the first call when the session's Subagents are gone, as in a Fork.
         let scope = self.agents.entry(agent.to_owned());
         let scope = scope.or_insert_with(|| call_scope(&call_id)).clone();
+        // A result with `resumedAgentId` shows the earlier run had ended even when its
+        // notification is stored later or missing.
+        if let Some(known) = self.subagents.get(&scope).filter(|known| known.running) {
+            let ended = known.call.as_ref().and_then(|call| self.endings.get(call));
+            let (outcome, result) = match ended {
+                Some(ended) => (ended.outcome(&known.description), ended.result.clone()),
+                None => (SubagentOutcome::Completed, None),
+            };
+            self.finish_subagent(at, scope.clone(), outcome, result);
+        }
         self.start_subagent(at, scope.clone(), Some(call_id), message);
         self.send_to_background(&scope);
     }
@@ -777,21 +790,13 @@ impl Mapper {
             .unwrap_or_default();
         ended.extend(self.ended_by(at, call.as_ref(), notification.task()));
         for subagent in ended {
-            let outcome = match notification.status() {
-                Some("completed") => SubagentOutcome::Completed,
-                Some("failed") => {
-                    let summary = notification.summary().unwrap_or_default();
-                    let known = self.subagents.get(&subagent);
-                    let description = known.map_or("", |known| &known.description);
-                    let start = format!("Agent \"{description}\" failed: ");
-                    let error = summary.strip_prefix(&start).unwrap_or(&summary);
-                    let error = if error.is_empty() { "failed" } else { error };
-                    SubagentOutcome::Failed {
-                        error: error.to_owned(),
-                    }
-                }
-                _ => SubagentOutcome::Stopped,
-            };
+            let description = self
+                .subagents
+                .get(&subagent)
+                .map_or("", |known| known.description.as_str());
+            let summary = notification.summary();
+            let outcome =
+                notification_outcome(notification.status(), summary.as_deref(), description);
             self.finish_subagent(at, subagent, outcome, notification.result());
         }
     }
@@ -836,6 +841,94 @@ impl Mapper {
             _ => return,
         };
         self.finish_subagent(at, subagent, outcome, None);
+    }
+}
+
+/// What a notification tells about how a Subagent run ended.
+struct Ending {
+    status: Option<String>,
+    summary: Option<String>,
+    result: Option<String>,
+}
+
+impl Ending {
+    fn of(notification: &Notification<'_>) -> Self {
+        Self {
+            status: notification.status().map(str::to_owned),
+            summary: notification.summary(),
+            result: notification.result(),
+        }
+    }
+
+    fn outcome(&self, description: &str) -> SubagentOutcome {
+        notification_outcome(self.status.as_deref(), self.summary.as_deref(), description)
+    }
+}
+
+/// The content of a record that holds Claude Code's background notifications.
+fn notification_content(value: &Value) -> Option<&Value> {
+    match value["type"].as_str() {
+        Some("user")
+            if !transcript::holds_tool_result(value)
+                && !transcript::is_added_by_claude(value)
+                && transcript::is_notification(value) =>
+        {
+            Some(&value["message"]["content"])
+        }
+        Some("attachment")
+            if transcript::holds_items(value)
+                && value["attachment"]["type"] == "queued_command"
+                && transcript::is_notification(value) =>
+        {
+            Some(&value["attachment"]["prompt"])
+        }
+        _ => None,
+    }
+}
+
+/// The outcome and result told by each non-rewound notification that names a tool call.
+/// A Subagent resumed before its earlier run's notification is stored takes that run's ending
+/// from here.
+fn endings(sources: &[Source<'_>]) -> BTreeMap<ToolCallId, Ending> {
+    let mut endings = BTreeMap::new();
+    for source in sources
+        .iter()
+        .filter(|source| !source.rewound && source.starts.is_none())
+    {
+        let Some(content) = notification_content(&source.record.value) else {
+            continue;
+        };
+        for note in notification::notes(content) {
+            let Note::Ended(note) = note else {
+                continue;
+            };
+            if let Some(call) = note.call() {
+                endings
+                    .entry(ToolCallId::new(call))
+                    .or_insert_with(|| Ending::of(&note));
+            }
+        }
+    }
+    endings
+}
+
+fn notification_outcome(
+    status: Option<&str>,
+    summary: Option<&str>,
+    description: &str,
+) -> SubagentOutcome {
+    match status {
+        Some("completed") => SubagentOutcome::Completed,
+        Some("failed") => {
+            let summary = summary.unwrap_or_default();
+            let start = format!("Agent \"{description}\" failed: ");
+            let error = summary.strip_prefix(&start).unwrap_or(summary);
+            let error = if error.is_empty() { "failed" } else { error };
+            SubagentOutcome::Failed {
+                error: error.to_owned(),
+            }
+        }
+        _ => SubagentOutcome::Stopped,
     }
 }
 

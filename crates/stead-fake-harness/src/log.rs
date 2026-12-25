@@ -13,12 +13,20 @@ use serde_json::Value;
 pub enum StdinFrameKind {
     /// A Claude `control_request` message.
     ControlRequest,
+    /// A Claude `control_response` message.
+    ControlResponse,
     /// A Claude `control_cancel_request` message.
     ControlCancelRequest,
     /// A Claude `keep_alive` message.
     KeepAlive,
     /// A user prompt message (`{"type": "user", ...}`).
     User,
+    /// A pi `extension_ui_response` message.
+    ExtensionUiResponse,
+    /// A pi RPC command (`get_state`, `prompt`, `abort`, `clear_queue`, etc.).
+    RpcCommand,
+    /// An ACP JSON-RPC 2.0 request, notification, or response.
+    JsonRpc,
     /// Valid JSON with any other `type`.
     Other,
     /// Non-JSON line received on stdin.
@@ -58,6 +66,21 @@ impl StdinLogEntry {
             };
         };
 
+        if raw.get("jsonrpc").and_then(Value::as_str) == Some("2.0") {
+            let request_id = raw.get("id").and_then(json_id_to_string);
+            let control_subtype = raw.get("method").and_then(Value::as_str).map(str::to_owned);
+            let prompt_text = (control_subtype.as_deref() == Some("session/prompt"))
+                .then(|| extract_acp_prompt_text(&raw));
+            return Self {
+                seq,
+                kind: StdinFrameKind::JsonRpc,
+                prompt_text,
+                control_subtype,
+                request_id,
+                raw,
+            };
+        }
+
         match raw.get("type").and_then(Value::as_str) {
             Some("control_request") => Self {
                 seq,
@@ -70,6 +93,20 @@ impl StdinLogEntry {
                     .map(str::to_owned),
                 request_id: raw
                     .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                raw,
+            },
+            Some("control_response") => Self {
+                seq,
+                kind: StdinFrameKind::ControlResponse,
+                prompt_text: None,
+                control_subtype: raw
+                    .pointer("/response/subtype")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                request_id: raw
+                    .pointer("/response/request_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 raw,
@@ -101,6 +138,30 @@ impl StdinLogEntry {
                 request_id: None,
                 raw,
             },
+            Some("extension_ui_response") => Self {
+                seq,
+                kind: StdinFrameKind::ExtensionUiResponse,
+                prompt_text: None,
+                control_subtype: None,
+                request_id: raw.get("id").and_then(json_id_to_string),
+                raw,
+            },
+            Some(
+                cmd @ ("get_state" | "prompt" | "steer" | "follow_up" | "abort" | "clear_queue"
+                | "compact" | "new_session" | "set_session_name" | "get_entries"),
+            ) => Self {
+                seq,
+                kind: StdinFrameKind::RpcCommand,
+                prompt_text: matches!(cmd, "prompt" | "steer" | "follow_up").then(|| {
+                    raw.get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                }),
+                control_subtype: Some(cmd.to_owned()),
+                request_id: raw.get("id").and_then(json_id_to_string),
+                raw,
+            },
             _ => Self {
                 seq,
                 kind: StdinFrameKind::Other,
@@ -111,6 +172,31 @@ impl StdinLogEntry {
             },
         }
     }
+}
+
+fn json_id_to_string(id: &Value) -> Option<String> {
+    if let Some(s) = id.as_str() {
+        Some(s.to_owned())
+    } else if let Some(n) = id.as_i64() {
+        Some(n.to_string())
+    } else {
+        id.as_u64().map(|n| n.to_string())
+    }
+}
+
+pub(crate) fn extract_acp_prompt_text(msg: &Value) -> String {
+    let Some(blocks) = msg.pointer("/params/prompt").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(t) = block.get("text").and_then(Value::as_str)
+        {
+            out.push_str(t);
+        }
+    }
+    out
 }
 
 pub(crate) fn extract_user_prompt_text(msg: &Value) -> String {
