@@ -1,5 +1,5 @@
 //! Git operations for Projects: resolving any directory inside a repository or one of its
-//! Worktrees to the main repository path, extracting and normalising remote URLs, parsing clone
+//! worktrees to the main repository path, extracting and normalising remote URLs, parsing clone
 //! sources, and cloning repositories.
 
 use std::ffi::OsStr;
@@ -27,8 +27,7 @@ const MAX_CLONE_ERROR_LEN: usize = 512;
 /// Why a directory could not be resolved to a git repository.
 #[derive(Debug)]
 pub enum ResolveError {
-    /// The directory is not inside a git working tree (including non-git folders, bare repos,
-    /// and `.git` metadata directories).
+    /// The directory is not inside a git repository, or is inside its `.git` directory.
     NotAGitRepository,
     /// Running `git` or canonicalising the path failed.
     Io(io::Error),
@@ -62,8 +61,9 @@ pub struct CloneSpec {
     pub repo_name: String,
 }
 
-/// Resolves any directory inside a git repository or one of its Worktrees to the canonical path
-/// of the repository's main working tree, via `git rev-parse --git-common-dir`.
+/// Resolves any directory inside a git repository or one of its worktrees to the canonical path
+/// of the repository's main working tree, via `git rev-parse --git-common-dir`. A bare
+/// repository has no main working tree, so it and its worktrees resolve to its own directory.
 pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
     let output = git_command(None)
         // The message below is git's, which it translates.
@@ -72,6 +72,7 @@ pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
         .arg(dir)
         .args([
             "rev-parse",
+            "--git-dir",
             "--git-common-dir",
             "--is-bare-repository",
             "--is-inside-work-tree",
@@ -89,49 +90,53 @@ pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines = stdout.lines();
-    let (Some(common_dir_raw), Some(is_bare), Some(is_inside_work_tree)) =
-        (lines.next(), lines.next(), lines.next())
+    let (Some(git_dir), Some(common_dir), Some(is_bare), Some(is_inside_work_tree)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
     else {
         return Err(ResolveError::NotAGitRepository);
     };
-    if is_bare.trim() != "false" || is_inside_work_tree.trim() != "true" {
+    let is_bare = is_bare == "true";
+    if !is_bare && is_inside_work_tree != "true" {
         return Err(ResolveError::NotAGitRepository);
     }
+    // Both are relative to `dir`, unless they are absolute.
+    let canonical = |path: &str| fs::canonicalize(dir.join(path)).map_err(ResolveError::Io);
+    let git_dir = canonical(git_dir)?;
+    let common_dir = canonical(common_dir)?;
 
-    let common_dir = Path::new(common_dir_raw.trim());
-    let common_dir = if common_dir.is_absolute() {
-        common_dir.to_path_buf()
-    } else {
-        dir.join(common_dir)
-    };
-    let common_dir = fs::canonicalize(&common_dir).map_err(ResolveError::Io)?;
     let repo = if common_dir.file_name() == Some(OsStr::new(".git")) {
         common_dir
             .parent()
             .ok_or(ResolveError::NotAGitRepository)?
             .to_path_buf()
+    } else if let Some(top) = top_level(&common_dir)? {
+        // A submodule's git directory says where its main working tree is.
+        top
+    } else if is_bare || git_dir != common_dir {
+        common_dir
     } else {
-        // Submodules and `--separate-git-dir` repositories don't place `.git` as a direct child
-        // of the working tree; fall back to `--show-toplevel`.
-        let top = git_command(None)
-            .arg("-C")
-            .arg(dir)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .map_err(ResolveError::Io)?;
-        if !top.status.success() {
-            return Err(ResolveError::NotAGitRepository);
-        }
-        let top = String::from_utf8_lossy(&top.stdout);
-        let top = top.trim();
-        if top.is_empty() {
-            return Err(ResolveError::NotAGitRepository);
-        }
-        fs::canonicalize(top).map_err(ResolveError::Io)?
+        // `git init --separate-git-dir`.
+        top_level(dir)?.ok_or(ResolveError::NotAGitRepository)?
     };
     repo.into_os_string()
         .into_string()
         .map_err(|raw| ResolveError::NonUtf8Path(PathBuf::from(raw)))
+}
+
+/// The top of the working tree that `dir` is in or, for a git directory, that it names.
+fn top_level(dir: &Path) -> Result<Option<PathBuf>, ResolveError> {
+    let output = git_command(None)
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(ResolveError::Io)?;
+    let top = String::from_utf8_lossy(&output.stdout);
+    let top = top.trim();
+    if !output.status.success() || top.is_empty() {
+        return Ok(None);
+    }
+    fs::canonicalize(top).map(Some).map_err(ResolveError::Io)
 }
 
 /// Reads the repository's normalised remote URL, preferring `upstream` and falling back to
@@ -289,8 +294,55 @@ pub fn parse_clone_source(raw: &str) -> Option<CloneSpec> {
 
 /// Clones `url` into `destination`, using `home` as `HOME` when given so git reads that user's
 /// configuration without prompting on any terminal.
-pub fn clone(url: &str, destination: &Path, home: Option<&OsStr>) -> Result<(), String> {
+///
+/// The clone goes to a hidden directory beside `destination` first, named after `attempt_of` and
+/// `attempt`, so that `destination` only ever holds a whole clone. What earlier attempts of the
+/// same `attempt_of` left when Steady crashed is removed.
+pub fn clone(
+    url: &str,
+    destination: &Path,
+    home: Option<&OsStr>,
+    attempt_of: &str,
+    attempt: &str,
+) -> Result<(), String> {
+    let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
+        return Err("the destination isn't the path of a directory".to_owned());
+    };
+    let prefix = format!(".{}.{attempt_of}-", name.to_string_lossy());
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    let unfinished = parent.join(format!("{prefix}{attempt}"));
+    let cloned = run_clone(url, &unfinished, home)
+        .map_err(|reason| {
+            reason.replace(
+                &*unfinished.to_string_lossy(),
+                &destination.to_string_lossy(),
+            )
+        })
+        .and_then(|()| {
+            // It fails when something has been put there meanwhile.
+            fs::rename(&unfinished, destination).map_err(|error| {
+                format!(
+                    "cannot move the clone to `{}`: {error}",
+                    destination.display()
+                )
+            })
+        });
+    if cloned.is_err() {
+        // Git removes what it made itself, unless it was killed.
+        let _ = fs::remove_dir_all(&unfinished);
+    }
+    cloned
+}
+
+fn run_clone(url: &str, destination: &Path, home: Option<&OsStr>) -> Result<(), String> {
     let output = git_command(home)
+        // Gives up on an HTTP server that sends nothing for 5 minutes.
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "300")
         .args(["-c", "protocol.ext.allow=never", "clone", "--"])
         .arg(url)
         .arg(destination)
@@ -347,10 +399,13 @@ fn normalize_network_path(path: &str) -> Option<String> {
 }
 
 fn strip_git_suffix(text: &str) -> &str {
-    if text.len() >= 4 && text[text.len() - 4..].eq_ignore_ascii_case(".git") {
-        &text[..text.len() - 4]
-    } else {
-        text
+    let split = text
+        .len()
+        .checked_sub(".git".len())
+        .and_then(|at| text.split_at_checked(at));
+    match split {
+        Some((name, suffix)) if suffix.eq_ignore_ascii_case(".git") => name,
+        _ => text,
     }
 }
 

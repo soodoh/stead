@@ -66,13 +66,6 @@ impl TempRepos {
         fs::canonicalize(dir).unwrap()
     }
 
-    fn init_bare(&self, name: &str) -> PathBuf {
-        let dir = self.path(name);
-        fs::create_dir_all(&dir).unwrap();
-        run_git(&dir, &["init", "--bare"]);
-        fs::canonicalize(dir).unwrap()
-    }
-
     fn add_worktree(&self, repo: &Path, name: &str, branch: &str) -> PathBuf {
         let dir = self.path(name);
         run_git(
@@ -136,11 +129,25 @@ fn resolve_repo_maps_repo_subdirs_worktrees_and_symlinks_to_main_repo() {
         Err(ResolveError::NotAGitRepository)
     ));
 
-    let bare = repos.init_bare("bare.git");
-    assert!(matches!(
-        resolve_repo(&bare),
-        Err(ResolveError::NotAGitRepository)
-    ));
+    // The worktrees of a bare repository are all worktrees of the same Project.
+    let bare = repos.path("bare.git");
+    run_git(&repo, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+    let first = repos.add_worktree(&bare, "of-bare-1", "first");
+    let second = repos.add_worktree(&bare, "of-bare-2", "second");
+    for path in [&bare, &first, &second] {
+        assert_eq!(resolve_repo(path).unwrap(), bare.to_str().unwrap());
+    }
+
+    // As are those of a submodule, which has its git directory in its parent's.
+    let parent = repos.init("parent");
+    let allow = "protocol.file.allow=always";
+    let source = repo.to_str().unwrap();
+    run_git(&parent, &["-c", allow, "submodule", "add", source, "sub"]);
+    let submodule = parent.join("sub");
+    let of_submodule = repos.add_worktree(&submodule, "of-submodule", "third");
+    for path in [&submodule, &of_submodule] {
+        assert_eq!(resolve_repo(path).unwrap(), submodule.to_str().unwrap());
+    }
 
     assert!(matches!(
         resolve_repo(&repo.join(".git")),
@@ -194,6 +201,7 @@ fn remote_url_prefers_upstream_then_origin_and_normalizes_all_formats() {
         ),
         ("file:///tmp/origin.git", "file:///tmp/origin"),
         ("/tmp/origin.git", "file:///tmp/origin"),
+        ("/srv/日本", "file:///srv/日本"),
     ] {
         assert_eq!(
             normalize_remote_url(raw).as_deref(),
@@ -279,6 +287,7 @@ fn clone_source_parses_urls_and_owner_repo_and_rejects_unsafe_inputs() {
         "a/b/c",
         "/local/path",
         "owner/repo with space",
+        "owner/日本",
         "https://github.com/",
         "ext::/bin/sh/repo",
         "fd::17/repo",
@@ -291,7 +300,7 @@ fn clone_source_parses_urls_and_owner_repo_and_rejects_unsafe_inputs() {
     let origin = repos.init("origin-repo");
     let dest = repos.path("cloned-repo");
     let url = format!("file://{}", origin.display());
-    git_clone(&url, &dest, None).unwrap();
+    git_clone(&url, &dest, None, "request", "attempt").unwrap();
     assert_eq!(
         resolve_repo(&dest).unwrap(),
         fs::canonicalize(&dest).unwrap().to_str().unwrap()
@@ -770,6 +779,9 @@ fn a_slow_project_clone_leaves_its_connection_and_other_requests_running() {
         title: None,
     };
     let id: UuidV7 = "017f22e2-79b0-7cc3-98c4-dc0c0c07398d".parse().unwrap();
+    // What a Steady that crashed during the same request left.
+    let left_over = repos.path(&format!(".cloned.{id}-01KCRT0000ATTEMPT000000001"));
+    fs::create_dir_all(left_over.join(".git")).unwrap();
     let cloning = client.request_with_client_request_id(body.clone(), Some(id));
 
     // The connection that asked for it still answers, and so do others.
@@ -788,6 +800,12 @@ fn a_slow_project_clone_leaves_its_connection_and_other_requests_running() {
     assert_eq!(project.path, repos.path("cloned").to_str().unwrap());
     assert_eq!(outcome(&other, repeated), cloned);
     assert_eq!(list_projects(&client), [added, project.clone()]);
+    let mut names: Vec<_> = fs::read_dir(&repos.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["cloned", "gate", "slow"]);
 }
 
 #[test]
@@ -877,6 +895,10 @@ fn project_rename_and_move_update_database_index_and_settings_overrides() {
         ErrorCode::ProjectExists
     );
 
+    // A Thread made where the Project is about to move to is linked to it then.
+    let early = create_thread(&client, &repo_b);
+    assert_eq!(early.project_id, None);
+
     // Move `repo_a` -> `repo_b`: updates DB, publishes index, rewrites `steady.toml` via CAS,
     // and immediately applies the moved override to new Threads.
     let ResponseBody::ProjectMoved { project: moved } = result(
@@ -910,9 +932,10 @@ fn project_rename_and_move_update_database_index_and_settings_overrides() {
     let thread_b = create_thread(&client, &repo_b);
     assert_eq!(thread_b.project_id.as_ref(), Some(&project.id));
     assert_eq!(thread_b.access_level, AccessLevel::Supervised);
-    // Original Thread stayed linked to the same Project id.
-    let threads = list_threads(&client);
-    assert_eq!(threads[0].project_id.as_ref(), Some(&project.id));
+    // The Threads from before belong to the same Project.
+    for thread in list_threads(&client) {
+        assert_eq!(thread.project_id.as_ref(), Some(&project.id));
+    }
 
     // Moving onto a destination that already has overrides in `steady.toml` is refused without
     // modifying the Project or `steady.toml`.
@@ -1207,6 +1230,14 @@ fn project_delete_requires_confirmation_permanently_deletes_threads_and_keeps_re
             .code,
             ErrorCode::UnknownThread
         );
+        let (reader, _) = home.connect();
+        reader.subscribe_thread_log(deleted_id.clone(), None);
+        let refused = loop {
+            if let ClientEvent::SubscribeFailed { error, .. } = next_event(&reader) {
+                break error;
+            }
+        };
+        assert_eq!(refused.code, ErrorCode::UnknownThread);
     }
 
     // The deleted Thread's holder stops cleanly.
@@ -1217,6 +1248,46 @@ fn project_delete_requires_confirmation_permanently_deletes_threads_and_keeps_re
     // The repository on disk is untouched.
     assert!(repo.join("README.md").exists());
     assert!(repo.join(".git").is_dir());
+}
+
+#[test]
+fn a_harness_that_outlives_the_delete_of_its_thread_is_stopped_by_the_next_steady() {
+    let repos = TempRepos::new();
+    let repo = repos.init("doomed");
+    let home = Home::new();
+    let scenario =
+        Scenario::claude().with_turn(says("Working").with_action(Action::wait_for_interrupt()));
+    FakeClaude::install(&home, &scenario);
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let project = add_project(&client, &repo, None);
+    let running = Follower::follow(home.connect().0, create_thread(&client, &repo).id);
+    running.send("Start");
+    running.wait_for_text("Working");
+    drop((running, client, steady));
+    assert_eq!(home.holder_sockets().len(), 1);
+
+    // A Steady that crashes right after it commits the delete.
+    let paths = home.paths();
+    let now = Timestamp::from_unix_millis(1).unwrap();
+    let database = Database::open(
+        &paths.database(),
+        &paths.progress_note(),
+        MIGRATIONS,
+        now,
+        |_| (),
+    )
+    .unwrap();
+    let deleted = database
+        .write(move |tx| db_projects::delete_with_threads(tx, &project.id, now))
+        .unwrap();
+    assert_eq!(deleted, Some(1));
+    drop(database);
+
+    let _steady = home.start(options(&home));
+    wait_for("the deleted Thread's holder to stop", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
 }
 
 #[test]

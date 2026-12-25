@@ -61,7 +61,13 @@ pub fn check(
     }
 }
 
-fn check_text(text: &str, max_len: usize, what: &str, code: ErrorCode) -> Option<RequestError> {
+/// Why `text` can't be the `what` of something, if it can't.
+pub(crate) fn check_text(
+    text: &str,
+    max_len: usize,
+    what: &str,
+    code: ErrorCode,
+) -> Option<RequestError> {
     (text.trim().is_empty() || text.len() > max_len).then(|| RequestError {
         code,
         message: format!("a {what} can't be blank or longer than {max_len} bytes"),
@@ -257,7 +263,7 @@ fn unknown_thread() -> Outcome {
     refuse(ErrorCode::UnknownThread, "there is no such Thread")
 }
 
-fn refuse(code: ErrorCode, message: &str) -> Outcome {
+pub(crate) fn refuse(code: ErrorCode, message: &str) -> Outcome {
     Outcome::Error(RequestError {
         code,
         message: message.to_owned(),
@@ -266,7 +272,7 @@ fn refuse(code: ErrorCode, message: &str) -> Outcome {
 
 /// A fresh id. Without one the transaction can't go on, so a failure rolls it back as one
 /// of the database would.
-fn fresh_id(now: Timestamp) -> rusqlite::Result<Ulid> {
+pub(crate) fn fresh_id(now: Timestamp) -> rusqlite::Result<Ulid> {
     random::ulid(now).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 

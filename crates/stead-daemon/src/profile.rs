@@ -294,12 +294,17 @@ impl Profiles {
 
     /// A path from the settings, where `~` is the user's home directory.
     fn expand(&self, path: &str) -> PathBuf {
-        let home = || PathBuf::from((self.variables)("HOME").unwrap_or_default());
-        match path.strip_prefix('~') {
-            Some("") => home(),
-            Some(rest) if rest.starts_with('/') => home().join(&rest[1..]),
-            _ => path.into(),
-        }
+        expand_home(path, &self.variables)
+    }
+}
+
+/// `path`, where `~` is the home directory that `variables` name.
+pub(crate) fn expand_home(path: &str, variables: &Variables) -> PathBuf {
+    let home = || PathBuf::from(variables("HOME").unwrap_or_default());
+    match path.strip_prefix('~') {
+        Some("") => home(),
+        Some(rest) if rest.starts_with('/') => home().join(&rest[1..]),
+        _ => path.into(),
     }
 }
 

@@ -9,7 +9,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, environment_index, holders, json};
+use super::{WriteTx, environment_index, json};
 
 /// Selects the columns that [`decode`] reads.
 macro_rules! select {
@@ -183,18 +183,17 @@ pub fn unlinked(connection: &Connection) -> rusqlite::Result<Vec<(ThreadId, Stri
         .collect()
 }
 
-/// Links each unlinked Thread in `thread_ids` to `project_id`.
-pub fn link_to_project(
+/// Links a Thread that is in no Project to the one whose repository is at `path`, if there is one.
+pub fn link_to_project_at(
     tx: &mut WriteTx<'_>,
-    thread_ids: &[ThreadId],
-    project_id: &ProjectId,
+    thread_id: &ThreadId,
+    path: &str,
 ) -> rusqlite::Result<()> {
-    let mut statement = tx.prepare_cached(
-        "UPDATE threads SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL",
-    )?;
-    for thread_id in thread_ids {
-        statement.execute(params![thread_id.as_str(), project_id.as_str()])?;
-    }
+    tx.prepare_cached(
+        "UPDATE threads SET project_id = (SELECT id FROM projects WHERE path = ?2)
+         WHERE id = ?1 AND project_id IS NULL",
+    )?
+    .execute([thread_id.as_str(), path])?;
     Ok(())
 }
 
@@ -205,29 +204,24 @@ pub fn unlink_project(tx: &mut WriteTx<'_>, project_id: &ProjectId) -> rusqlite:
     Ok(())
 }
 
-/// Permanently deletes a Thread together with its log, outbox, Harness sessions, holder rows, and
-/// any `thread` record in the Environment index. Tells the Harness supervisor to stop any holder
-/// that was still open for it. Returns whether a Thread was deleted.
+/// Permanently deletes a Thread together with its log, outbox, Harness sessions and any `thread`
+/// record in the Environment index. Its holders stay in the registry until the Harness supervisor,
+/// which this tells, has ended them. Returns whether a Thread was deleted.
 pub fn delete(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
-    let holder_sockets = holders::open_for_thread(tx, thread_id)?;
-    tx.prepare_cached("DELETE FROM outbox WHERE thread_id = ?1")?
-        .execute([thread_id.as_str()])?;
-    tx.prepare_cached("DELETE FROM harness_sessions WHERE thread_id = ?1")?
-        .execute([thread_id.as_str()])?;
-    tx.prepare_cached("DELETE FROM thread_log WHERE thread_id = ?1")?
-        .execute([thread_id.as_str()])?;
-    tx.prepare_cached("DELETE FROM holders WHERE owner_kind = 'thread' AND owner_id = ?1")?
-        .execute([thread_id.as_str()])?;
+    for table in ["outbox", "harness_sessions", "thread_log"] {
+        tx.prepare_cached(&format!("DELETE FROM {table} WHERE thread_id = ?1"))?
+            .execute([thread_id.as_str()])?;
+    }
     let deleted = tx
         .prepare_cached("DELETE FROM threads WHERE id = ?1")?
         .execute([thread_id.as_str()])?;
     if deleted > 0 {
         environment_index::delete(tx, "thread", thread_id.as_str(), now)?;
-        tx.thread_deleted(thread_id.clone(), holder_sockets);
+        tx.thread_deleted(thread_id);
     }
     Ok(deleted > 0)
 }

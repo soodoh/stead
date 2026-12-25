@@ -1,4 +1,5 @@
-//! Requests that Steady core begins and answers later, which the conformance fixtures can't reach.
+//! What a session owes for the requests that Steady core begins and answers later. The conformance
+//! fixtures cover how the answers reach the client.
 
 mod common;
 

@@ -20,7 +20,7 @@ use stead_protocol::keepalive;
 
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
-use crate::database::{self, Changes, Database};
+use crate::database::{self, Changes, Database, projects as db_projects};
 use crate::harnesses::{self, Harnesses, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
@@ -298,8 +298,8 @@ impl Recovery for Steady {
                 for thread_id in &changes.outboxes {
                     notifier.command_accepted(thread_id);
                 }
-                for deleted in &changes.deleted_threads {
-                    notifier.thread_deleted(&deleted.thread_id, deleted.holder_sockets.clone());
+                for thread_id in &changes.deleted_threads {
+                    notifier.thread_deleted(thread_id);
                 }
             },
         )
@@ -311,7 +311,10 @@ impl Recovery for Steady {
     fn load_settings(&mut self) -> io::Result<()> {
         let database = Arc::clone(self.database.as_ref().expect("the database is open"));
         let clock = Arc::clone(&self.options.clock);
-        let project_paths = projects::sync_startup(&database, clock()).map_err(io::Error::other)?;
+        projects::reconcile(&database, clock()).map_err(io::Error::other)?;
+        let project_paths = database
+            .read(db_projects::paths)
+            .map_err(io::Error::other)?;
         self.settings_files.set_projects(project_paths);
         let file = self.paths.settings();
         let watcher_database = Arc::clone(&database);
@@ -363,7 +366,7 @@ impl Recovery for Steady {
             settings: Arc::clone(&self.settings_files),
             profiles: self.profiles(),
             settings_reloader: settings.reloader(),
-            clone_lock: Arc::default(),
+            clones: Arc::default(),
             upgrader: Arc::clone(&self.upgrader),
         };
         let mut handler = Handler {

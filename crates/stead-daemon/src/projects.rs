@@ -1,32 +1,30 @@
 //! Projects: git repository lifecycle, cwd resolution via `git rev-parse --git-common-dir`,
 //! remote URL normalization, and missing/restored directory tracking.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use stead_protocol::Timestamp;
 use stead_protocol::project::{Project, ProjectId};
 use stead_protocol::request::{
     ErrorCode, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
 };
 use stead_protocol::server::DedupeKey;
-use stead_protocol::thread_log::ThreadId;
-use stead_protocol::{Timestamp, Ulid};
 
 use crate::connections::Clock;
 use crate::database::projects::RemoteUpdate;
 use crate::database::{Database, WriteTx, dedupe, projects as db_projects, threads as db_threads};
-use crate::profile::ProfileSource;
-use crate::random;
+use crate::profile::{ProfileSource, expand_home};
 use crate::settings::files::SettingsFiles;
 use crate::settings::sections::ProjectClones;
 use crate::settings::watch::SettingsReloader;
+use crate::threads::{check_text, fresh_id, refuse};
 use crate::upgrade::Upgrader;
 
 pub mod git;
@@ -50,11 +48,49 @@ pub struct ProjectContext {
     pub profiles: ProfileSource,
     /// Wakes the settings watcher after Project changes.
     pub settings_reloader: SettingsReloader,
-    /// Has one `project_clone` run at a time, so that a repeat of one waits for the clone under
-    /// way and gets its outcome.
-    pub clone_lock: Arc<Mutex<()>>,
+    /// The clones under way.
+    pub clones: Arc<Clones>,
     /// Held off while a clone or a change to `steady.toml` is under way.
     pub upgrader: Arc<Upgrader>,
+}
+
+/// The `project_clone` requests under way. A repeat of one, on another connection, waits for it
+/// and gets its outcome.
+#[derive(Default)]
+pub struct Clones {
+    under_way: Mutex<HashSet<DedupeKey>>,
+    ended: Condvar,
+}
+
+impl Clones {
+    fn begin(&self, key: DedupeKey) -> Cloning<'_> {
+        let under_way = self
+            .under_way
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.ended
+            .wait_while(under_way, |under_way| under_way.contains(&key))
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
+        Cloning { clones: self, key }
+    }
+}
+
+/// One of the [`Clones`], until it is dropped.
+struct Cloning<'a> {
+    clones: &'a Clones,
+    key: DedupeKey,
+}
+
+impl Drop for Cloning<'_> {
+    fn drop(&mut self) {
+        self.clones
+            .under_way
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+        self.clones.ended.notify_all();
+    }
 }
 
 /// Whether [`answer`] handles this non-mutating request.
@@ -128,38 +164,6 @@ pub fn handle(
     }
 }
 
-/// Reconciles every persisted Project against disk on startup, ensures each has its `project`
-/// record published in the Environment index, and returns all known repository paths for
-/// `SettingsFiles::set_projects`.
-pub fn sync_startup(database: &Database, now: Timestamp) -> rusqlite::Result<BTreeSet<String>> {
-    let projects = database.read(db_projects::all)?;
-    if projects.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let updates: Vec<_> = projects
-        .into_iter()
-        .map(|project| {
-            let now_missing = !Path::new(&project.path).is_dir();
-            let remote = if project.missing && !now_missing {
-                Some(git::remote_url(Path::new(&project.path)))
-            } else {
-                None
-            };
-            (project, now_missing, remote)
-        })
-        .collect();
-    database.write(move |tx| {
-        for (project, now_missing, remote) in updates {
-            let remote = match &remote {
-                Some(url) => RemoteUpdate::Replace(url.as_deref()),
-                None => RemoteUpdate::Keep,
-            };
-            db_projects::update_presence(tx, &project.id, &project.path, now_missing, remote, now)?;
-        }
-        db_projects::paths(tx)
-    })
-}
-
 /// Checks every persisted Project against disk and transitions any vanished or returned
 /// directory between missing and present, publishing updated Environment index records.
 /// Performs no write transaction when nothing changed.
@@ -231,8 +235,11 @@ impl Monitor {
         let thread = thread::Builder::new()
             .name("steady-projects".to_owned())
             .spawn(move || {
-                if let Err(error) = refresh_remotes(&database, clock()) {
-                    tracing::warn!(%error, "cannot refresh the Projects' remote URLs");
+                // What can have changed while no Steady ran.
+                let caught_up =
+                    refresh_remotes(&database, clock()).and_then(|()| link_threads(&database));
+                if let Err(error) = caught_up {
+                    tracing::warn!(%error, "cannot catch up with the Projects' repositories");
                 }
                 loop {
                     match stopped.recv_timeout(MONITOR_INTERVAL) {
@@ -339,25 +346,40 @@ fn insert_project(
     Ok(Ok(project))
 }
 
-/// Finds unlinked Threads whose working directory resolves to `repo_path` (including Worktrees),
-/// running outside the write transaction so git never blocks the SQLite writer.
-fn matching_unlinked_threads(
-    database: &Database,
-    repo_path: &str,
-) -> rusqlite::Result<Vec<ThreadId>> {
-    let candidates = database.read(db_threads::unlinked)?;
+/// Links every Thread that is in no Project to the one its directory is in, if there is one. A
+/// Thread that is created from now on finds its Project itself.
+fn link_threads(database: &Database) -> rusqlite::Result<()> {
+    let (paths, unlinked) = database.read(|connection| {
+        Ok((
+            db_projects::paths(connection)?,
+            db_threads::unlinked(connection)?,
+        ))
+    })?;
+    if paths.is_empty() {
+        return Ok(());
+    }
     // Many Threads share a directory, and git runs once for each.
-    let mut is_inside = BTreeMap::new();
-    Ok(candidates
-        .into_iter()
-        .filter(|(_, cwd)| {
-            *is_inside.entry(cwd.clone()).or_insert_with(|| {
-                let dir = Path::new(cwd);
-                dir.is_dir() && git::resolve_repo(dir).is_ok_and(|repo| repo == repo_path)
-            })
-        })
-        .map(|(thread_id, _)| thread_id)
-        .collect())
+    let mut repos = BTreeMap::new();
+    let mut inside = Vec::new();
+    for (thread_id, cwd) in unlinked {
+        let repo = repos.entry(cwd).or_insert_with_key(|cwd| {
+            let dir = Path::new(cwd);
+            let repo = dir.is_dir().then(|| git::resolve_repo(dir).ok()).flatten();
+            repo.filter(|repo| paths.contains(repo))
+        });
+        if let Some(repo) = repo {
+            inside.push((thread_id, repo.clone()));
+        }
+    }
+    if inside.is_empty() {
+        return Ok(());
+    }
+    database.write(move |tx| {
+        for (thread_id, repo) in &inside {
+            db_threads::link_to_project_at(tx, thread_id, repo)?;
+        }
+        Ok(())
+    })
 }
 
 fn add(
@@ -369,10 +391,6 @@ fn add(
 ) -> rusqlite::Result<Outcome> {
     let prepared =
         check_optional_title(title.as_deref()).and_then(|()| prepare_existing_repo(&path));
-    let to_link = match &prepared {
-        Ok(repo) => matching_unlinked_threads(&ctx.database, &repo.path)?,
-        Err(_) => Vec::new(),
-    };
     let outcome = ctx.database.write(move |tx| {
         dedupe::once(tx, &key, now, |tx| {
             let prepared = match prepared {
@@ -380,18 +398,14 @@ fn add(
                 Err(error) => return Ok(Outcome::Error(error)),
             };
             match insert_project(tx, prepared, title, now)? {
-                Ok(project) => {
-                    if !to_link.is_empty() {
-                        db_threads::link_to_project(tx, &to_link, &project.id)?;
-                    }
-                    Ok(Outcome::Result(ResponseBody::ProjectAdded { project }))
-                }
+                Ok(project) => Ok(Outcome::Result(ResponseBody::ProjectAdded { project })),
                 Err(exists) => Ok(exists),
             }
         })
     })?;
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectAdded { .. })) {
         refresh_live_settings(ctx);
+        link_threads(&ctx.database)?;
     }
     Ok(outcome)
 }
@@ -404,11 +418,9 @@ fn clone_project(
     title: Option<String>,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
+    // An upgrade would cut it short.
     let _holding_off = ctx.upgrader.hold_off();
-    let cloning = ctx
-        .clone_lock
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _cloning = ctx.clones.begin(key);
     if let Some(recorded) = ctx
         .database
         .write(move |tx| dedupe::current(tx, &key, now))?
@@ -416,13 +428,18 @@ fn clone_project(
         return Ok(recorded);
     }
 
-    let cloned = prepare_and_clone(
-        &ctx.database,
-        &ctx.profiles,
-        &source,
-        destination.as_deref(),
-        title.as_deref(),
-    )?;
+    let known = ctx.database.read(db_projects::paths)?;
+    let attempt = fresh_id(now)?.to_string();
+    let cloned = check_optional_title(title.as_deref())
+        .and_then(|()| clone_target(&ctx.profiles, &source, destination.as_deref()))
+        .and_then(|(url, target)| {
+            check_vacant(&target, &known)?;
+            let home = (ctx.profiles.variables)("HOME");
+            let request = key.client_request_id.to_string();
+            git::clone(&url, &target, home.as_deref(), &request, &attempt)
+                .map_err(|reason| refusal(ErrorCode::CloneFailed, reason))?;
+            prepare_existing_repo(&target.to_string_lossy())
+        });
 
     let outcome = ctx.database.write(move |tx| {
         dedupe::once(tx, &key, now, |tx| {
@@ -436,131 +453,86 @@ fn clone_project(
             }
         })
     })?;
-    drop(cloning);
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectCloned { .. })) {
         refresh_live_settings(ctx);
     }
     Ok(outcome)
 }
 
-fn prepare_and_clone(
-    database: &Database,
+/// The URL that `source` stands for, and the directory to clone it into.
+fn clone_target(
     profiles: &ProfileSource,
     source: &str,
     destination: Option<&str>,
-    title: Option<&str>,
-) -> rusqlite::Result<Result<PreparedRepo, RequestError>> {
-    if let Err(error) = check_optional_title(title) {
-        return Ok(Err(error));
+) -> Result<(String, PathBuf), RequestError> {
+    let spec = git::parse_clone_source(source).ok_or_else(|| {
+        refusal(
+            ErrorCode::InvalidCloneSource,
+            "expected a git remote URL or `owner/repo` shorthand",
+        )
+    })?;
+    if let Some(destination) = destination {
+        let target = PathBuf::from(destination);
+        if !target.is_absolute() {
+            return Err(refusal(
+                ErrorCode::InvalidProjectPath,
+                "the clone destination must be an absolute path",
+            ));
+        }
+        return Ok((spec.url, target));
     }
-    let Some(spec) = git::parse_clone_source(source) else {
-        return Ok(Err(RequestError {
-            code: ErrorCode::InvalidCloneSource,
-            message: "expected a git remote URL or `owner/repo` shorthand".to_owned(),
-        }));
-    };
     let settings = profiles.settings.current();
-    let home = (profiles.variables)("HOME");
-    let target = match destination {
-        Some(dest) => {
-            let path = PathBuf::from(dest);
-            if !path.is_absolute() {
-                return Ok(Err(RequestError {
-                    code: ErrorCode::InvalidProjectPath,
-                    message: "the clone destination must be an absolute path".to_owned(),
-                }));
-            }
-            path
-        }
-        None => {
-            let Some(clone_dir) = settings
-                .get::<ProjectClones>()
-                .clone_dir
-                .as_deref()
-                .filter(|dir| !dir.trim().is_empty())
-            else {
-                return Ok(Err(RequestError {
-                    code: ErrorCode::CloneFailed,
-                    message: "set `project.clone_dir` in steady.toml or provide a destination"
-                        .to_owned(),
-                }));
-            };
-            let base = expand_home(clone_dir, home.as_deref());
-            if !base.is_absolute() {
-                return Ok(Err(RequestError {
-                    code: ErrorCode::InvalidProjectPath,
-                    message: "`project.clone_dir` must be an absolute path".to_owned(),
-                }));
-            }
-            base.join(&spec.repo_name)
-        }
-    };
-
-    if target.exists() {
-        if let Ok(repo_path) = git::resolve_repo(&target)
-            && database
-                .read(|connection| db_projects::by_path(connection, &repo_path))?
-                .is_some()
-        {
-            return Ok(Err(RequestError {
-                code: ErrorCode::ProjectExists,
-                message: format!("a Project already exists at `{repo_path}`"),
-            }));
-        }
-        return Ok(Err(RequestError {
-            code: ErrorCode::CloneFailed,
-            message: format!("destination `{}` already exists", target.display()),
-        }));
+    let clone_dir = settings.get::<ProjectClones>().clone_dir.as_deref();
+    let clone_dir = clone_dir
+        .filter(|dir| !dir.trim().is_empty())
+        .ok_or_else(|| {
+            refusal(
+                ErrorCode::CloneFailed,
+                "set `project.clone_dir` in steady.toml or provide a destination",
+            )
+        })?;
+    let clone_dir = expand_home(clone_dir, &profiles.variables);
+    if !clone_dir.is_absolute() {
+        return Err(refusal(
+            ErrorCode::InvalidProjectPath,
+            "`project.clone_dir` must be an absolute path",
+        ));
     }
-
-    if let Some(parent) = target.parent() {
-        if let Err(error) = fs::create_dir_all(parent) {
-            return Ok(Err(RequestError {
-                code: ErrorCode::CloneFailed,
-                message: format!(
-                    "cannot create clone directory `{}`: {error}",
-                    parent.display()
-                ),
-            }));
-        }
-        if let Ok(canonical_parent) = fs::canonicalize(parent)
-            && let Some(name) = target.file_name()
-            && let Some(candidate) = canonical_parent.join(name).to_str()
-            && database
-                .read(|connection| db_projects::by_path(connection, candidate))?
-                .is_some()
-        {
-            return Ok(Err(RequestError {
-                code: ErrorCode::ProjectExists,
-                message: format!("a Project already exists at `{candidate}`"),
-            }));
-        }
-    }
-
-    if let Err(message) = git::clone(&spec.url, &target, home.as_deref()) {
-        return Ok(Err(RequestError {
-            code: ErrorCode::CloneFailed,
-            message,
-        }));
-    }
-    let repo_path = match git::resolve_repo(&target) {
-        Ok(path) => path,
-        Err(error) => return Ok(Err(resolve_error(error))),
-    };
-    let remote_url = git::remote_url(Path::new(&repo_path));
-    Ok(Ok(PreparedRepo {
-        path: repo_path,
-        remote_url,
-    }))
+    Ok((spec.url, clone_dir.join(&spec.repo_name)))
 }
 
-fn expand_home(path: &str, home: Option<&OsStr>) -> PathBuf {
-    let home_dir = || PathBuf::from(home.unwrap_or_default());
-    match path.strip_prefix('~') {
-        Some("") => home_dir(),
-        Some(rest) if rest.starts_with('/') => home_dir().join(&rest[1..]),
-        _ => path.into(),
+/// Refuses to clone into `target` when something is there, or when one of the `known` Projects
+/// has its repository there, even if that is missing now. It makes the directory `target` goes in.
+fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<(), RequestError> {
+    let failed = |message: String| refusal(ErrorCode::CloneFailed, message);
+    let parent = target
+        .parent()
+        .ok_or_else(|| failed("the destination can't be `/`".to_owned()))?;
+    fs::create_dir_all(parent).map_err(|error| {
+        failed(format!(
+            "cannot create clone directory `{}`: {error}",
+            parent.display()
+        ))
+    })?;
+    let parent = fs::canonicalize(parent)
+        .map_err(|error| failed(format!("cannot read `{}`: {error}", parent.display())))?;
+    let path = match target.file_name() {
+        Some(name) => parent.join(name),
+        None => parent,
+    };
+    if path.to_str().is_some_and(|path| known.contains(path)) {
+        return Err(refusal(
+            ErrorCode::ProjectExists,
+            format!("a Project already exists at `{}`", path.display()),
+        ));
     }
+    if target.exists() {
+        return Err(failed(format!(
+            "destination `{}` already exists",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 fn rename(
@@ -686,6 +658,7 @@ fn move_project(
 
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectMoved { .. })) {
         refresh_live_settings(ctx);
+        link_threads(&ctx.database)?;
     }
     Ok(outcome)
 }
@@ -775,16 +748,17 @@ fn refresh_live_settings(ctx: &ProjectContext) {
 }
 
 fn check_optional_title(title: Option<&str>) -> Result<(), RequestError> {
-    let Some(title) = title else {
-        return Ok(());
-    };
-    if title.trim().is_empty() || title.len() > MAX_TITLE_LEN {
-        return Err(RequestError {
-            code: ErrorCode::InvalidTitle,
-            message: format!("a title can't be blank or longer than {MAX_TITLE_LEN} bytes"),
-        });
+    title
+        .and_then(|title| check_text(title, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle))
+        .map_or(Ok(()), Err)
+}
+
+/// A [`RequestError`].
+fn refusal(code: ErrorCode, message: impl Into<String>) -> RequestError {
+    RequestError {
+        code,
+        message: message.into(),
     }
-    Ok(())
 }
 
 fn resolve_error(error: git::ResolveError) -> RequestError {
@@ -809,15 +783,4 @@ fn project_exists(path: &str) -> Outcome {
         ErrorCode::ProjectExists,
         &format!("a Project already exists at `{path}`"),
     )
-}
-
-fn refuse(code: ErrorCode, message: &str) -> Outcome {
-    Outcome::Error(RequestError {
-        code,
-        message: message.to_owned(),
-    })
-}
-
-fn fresh_id(now: Timestamp) -> rusqlite::Result<Ulid> {
-    random::ulid(now).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }

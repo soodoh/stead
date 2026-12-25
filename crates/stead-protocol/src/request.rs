@@ -250,7 +250,7 @@ pub enum RequestBody {
     },
     /// Asks for every Project. Steady answers [`ResponseBody::ProjectList`].
     ProjectList,
-    /// Resolves a directory inside a repository or one of its Worktrees to its Project, via
+    /// Resolves a directory inside a repository or one of its git worktrees to its Project, via
     /// `git rev-parse --git-common-dir`. Steady answers [`ResponseBody::ProjectResolved`].
     ProjectResolve {
         /// An absolute path to a directory on the Environment.

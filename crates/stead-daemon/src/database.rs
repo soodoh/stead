@@ -100,16 +100,6 @@ impl From<io::Error> for OpenError {
     }
 }
 
-/// A Thread permanently deleted in a transaction, with the sockets of any holders that were still
-/// open for it so the Harness supervisor can stop them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeletedThread {
-    /// The deleted Thread's id.
-    pub thread_id: ThreadId,
-    /// Sockets of holders that were `spawning` or `running` for this Thread.
-    pub holder_sockets: Vec<PathBuf>,
-}
-
 /// What a commit changed that others wait to hear of.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "nobody hears of the changes until they are published"]
@@ -120,8 +110,8 @@ pub struct Changes {
     pub index: bool,
     /// The Threads whose Harnesses were sent commands, or are to be replaced.
     pub outboxes: BTreeSet<ThreadId>,
-    /// The Threads permanently deleted in this commit.
-    pub deleted_threads: Vec<DeletedThread>,
+    /// The Threads that were permanently deleted, whose holders are still to be ended.
+    pub deleted_threads: BTreeSet<ThreadId>,
     /// The complete set of known Project repository paths after a commit that added, moved, or
     /// removed a Project. Applied in strict commit order inside `on_commit` so concurrent
     /// Project mutations never lose an update.
@@ -158,11 +148,8 @@ impl WriteTx<'_> {
     }
 
     /// Tells the Harness supervisor that a Thread was permanently deleted, once this commits.
-    pub fn thread_deleted(&mut self, thread_id: ThreadId, holder_sockets: Vec<PathBuf>) {
-        self.changes.deleted_threads.push(DeletedThread {
-            thread_id,
-            holder_sockets,
-        });
+    pub fn thread_deleted(&mut self, thread_id: &ThreadId) {
+        self.changes.deleted_threads.insert(thread_id.clone());
     }
 
     /// Records the updated set of known Project repository paths to publish to `SettingsFiles`

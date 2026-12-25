@@ -44,8 +44,7 @@ pub fn create(tx: &mut WriteTx<'_>, project: &Project, now: Timestamp) -> rusqli
         project.remote_url,
     ])?;
     publish_record(tx, project, now)?;
-    let all_paths = paths(tx)?;
-    tx.projects_changed(all_paths);
+    paths_changed(tx)?;
     Ok(())
 }
 
@@ -63,6 +62,13 @@ pub fn paths(connection: &Connection) -> rusqlite::Result<BTreeSet<String>> {
         .prepare_cached("SELECT path FROM projects")?
         .query_map([], |row| row.get(0))?
         .collect()
+}
+
+/// Has the settings hear of the Projects' paths as they are now.
+fn paths_changed(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
+    let all = paths(tx)?;
+    tx.projects_changed(all);
+    Ok(())
 }
 
 /// The Project with this id, if there is one.
@@ -119,8 +125,7 @@ pub fn set_path(
     }
     let project = get(tx, project_id)?.expect("just updated");
     publish_record(tx, &project, now)?;
-    let all_paths = paths(tx)?;
-    tx.projects_changed(all_paths);
+    paths_changed(tx)?;
     Ok(Some(project))
 }
 
@@ -166,8 +171,7 @@ pub fn remove(
         .execute([project_id.as_str()])?;
     if deleted > 0 {
         environment_index::delete(tx, PROJECT_RECORD_KIND, project_id.as_str(), now)?;
-        let all_paths = paths(tx)?;
-        tx.projects_changed(all_paths);
+        paths_changed(tx)?;
     }
     Ok(deleted > 0)
 }
@@ -193,17 +197,12 @@ pub fn delete_with_threads(
     tx.prepare_cached("DELETE FROM projects WHERE id = ?1")?
         .execute([project_id.as_str()])?;
     environment_index::delete(tx, PROJECT_RECORD_KIND, project_id.as_str(), now)?;
-    let all_paths = paths(tx)?;
-    tx.projects_changed(all_paths);
+    paths_changed(tx)?;
     Ok(Some(deleted_threads))
 }
 
 /// Publishes `project` to the Environment index under [`PROJECT_RECORD_KIND`].
-pub fn publish_record(
-    tx: &mut WriteTx<'_>,
-    project: &Project,
-    now: Timestamp,
-) -> rusqlite::Result<()> {
+fn publish_record(tx: &mut WriteTx<'_>, project: &Project, now: Timestamp) -> rusqlite::Result<()> {
     let record = IndexRecord {
         kind: PROJECT_RECORD_KIND.to_owned(),
         key: project.id.as_str().to_owned(),
