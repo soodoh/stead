@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::wire::{Background, Change, ToolCallKind, ToolCallPatch, ToolCallProgress, ToolContent};
 use crate::blocks::BlockKind;
-use crate::event::{Anchor, Event, EventKind, ToolCallId, ToolCallStatus};
+use crate::event::{Anchor, Event, EventKind, ToolCallId, ToolCallStatus, ToolKind};
 
 /// How much output of a terminal is kept while no tool call has claimed the terminal.
 const UNCLAIMED_OUTPUT: usize = 64 * 1024;
@@ -54,6 +54,13 @@ struct OpenText {
     anchor: Option<Anchor>,
 }
 
+/// What to tell the user about a tool call.
+pub(super) struct CallSummary {
+    pub(super) kind: ToolKind,
+    pub(super) title: String,
+    pub(super) input: Value,
+}
+
 /// A tool call without a result yet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Call {
@@ -71,12 +78,26 @@ struct Call {
     raw_output: Option<Value>,
 }
 
+impl Call {
+    fn tool_name(&self) -> &str {
+        self.name.as_ref().unwrap_or(&self.kind.name)
+    }
+
+    fn title(&self) -> &str {
+        let title = self.title.as_deref().filter(|title| !title.is_empty());
+        title.unwrap_or_else(|| self.tool_name())
+    }
+}
+
 /// A terminal the agent runs, whose output belongs to a tool call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Terminal {
     id: String,
     /// The call that shows it, once that is known.
     call_id: Option<ToolCallId>,
+    /// What that call was called, if it is over. The terminal can go on without it.
+    #[serde(default)]
+    title: Option<String>,
     output: SeenText,
     /// The start of a character that the last chunk cut in half.
     partial: Vec<u8>,
@@ -141,15 +162,62 @@ impl Transcript {
     /// Fails the calls that will get no result any more: those that don't go on in the
     /// `background`.
     pub(super) fn abandon_calls(&mut self, background: &Background, events: &mut Vec<Event>) {
-        while let Some(index) = self.calls.iter().position(|call| {
-            let shows_live_terminal = self.terminals.iter().any(|terminal| {
-                terminal.call_id.as_ref() == Some(&call.id)
-                    && background.terminals.contains(&terminal.id)
-            });
-            !shows_live_terminal && !background.calls.contains(&call.id)
-        }) {
+        while let Some(index) = self
+            .calls
+            .iter()
+            .position(|call| !self.is_in_background(Some(&call.id), None, Some(background)))
+        {
             self.finish_call(index, ToolCallStatus::Failed, events);
         }
+    }
+
+    /// Whether a terminal goes on in the `background`, or a call does, by itself or in a terminal
+    /// it shows.
+    pub(super) fn is_in_background(
+        &self,
+        call_id: Option<&ToolCallId>,
+        terminal_id: Option<&str>,
+        background: Option<&Background>,
+    ) -> bool {
+        let Some(background) = background else {
+            return false;
+        };
+        let mut terminals = self.terminals.iter();
+        terminal_id.is_some_and(|id| background.has_terminal(id))
+            || call_id.is_some_and(|call_id| {
+                background.has_call(call_id)
+                    || terminals.any(|terminal| {
+                        terminal.call_id.as_ref() == Some(call_id)
+                            && background.has_terminal(&terminal.id)
+                    })
+            })
+    }
+
+    /// Reports a call that waits for something before it can run. It has to be known by then.
+    pub(super) fn start_waiting(&mut self, call_id: &ToolCallId, events: &mut Vec<Event>) {
+        if let Some(index) = self.calls.iter().position(|call| call.id == *call_id) {
+            self.start_call(index, events);
+        }
+    }
+
+    /// Describes a call that isn't over.
+    pub(super) fn describe_call(&self, call_id: &ToolCallId) -> Option<CallSummary> {
+        let call = self.calls.iter().find(|call| call.id == *call_id)?;
+        Some(CallSummary {
+            kind: call.kind.kind,
+            title: call.title().to_owned(),
+            input: call.input.clone().unwrap_or_default(),
+        })
+    }
+
+    /// The title of the call that shows a terminal, even if that is over.
+    pub(super) fn describe_terminal(&self, id: &str) -> Option<String> {
+        let terminal = self.terminals.iter().find(|terminal| terminal.id == id)?;
+        let running = terminal.call_id.as_ref();
+        let running = running.and_then(|call_id| self.describe_call(call_id));
+        running
+            .map(|call| call.title)
+            .or_else(|| terminal.title.clone())
     }
 
     /// Takes a change of a message's text. A message without an id goes on until something
@@ -334,14 +402,12 @@ impl Transcript {
         self.close_text(events);
         let call = &mut self.calls[index];
         call.started = true;
-        let tool_name = call.name.as_ref().unwrap_or(&call.kind.name);
-        let title = call.title.as_ref().filter(|title| !title.is_empty());
         events.push(Event::new(EventKind::ToolCallStarted {
             call_id: call.id.clone(),
-            tool_name: tool_name.clone(),
+            tool_name: call.tool_name().to_owned(),
             tool_kind: call.kind.kind,
             input: call.input.clone().unwrap_or_default(),
-            title: title.unwrap_or(tool_name).clone(),
+            title: call.title().to_owned(),
         }));
     }
 
@@ -359,6 +425,11 @@ impl Transcript {
     fn finish_call(&mut self, index: usize, status: ToolCallStatus, events: &mut Vec<Event>) {
         self.start_call(index, events);
         let call = self.calls.remove(index);
+        for terminal in &mut self.terminals {
+            if terminal.call_id.as_ref() == Some(&call.id) {
+                terminal.title = Some(call.title().to_owned());
+            }
+        }
         let result = if call.items.is_empty() {
             call.raw_output.filter(|output| !output.is_null())
         } else {
@@ -411,6 +482,7 @@ impl Transcript {
             self.terminals.push(Terminal {
                 id: id.to_owned(),
                 call_id: None,
+                title: None,
                 output: SeenText::default(),
                 partial: Vec::new(),
                 unclaimed: String::new(),
