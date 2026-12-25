@@ -11,10 +11,10 @@ use stead_harness::capabilities::{
 };
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
-    NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
-    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
-    WithdrawalOutcome,
+    Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
+    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId,
+    NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
+    TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchProfile, LaunchSpec,
@@ -203,9 +203,11 @@ fn m1_events_roundtrip_with_scope_and_anchor() {
         }),
     );
 
-    let turn_started = Event::new(EventKind::TurnStarted)
-        .with_scope(SubagentScope::new("toolu_parent"))
-        .with_anchor(Anchor::claude_uuid("uuid-1"));
+    let turn_started = Event::new(EventKind::TurnStarted {
+        cause: TurnCause::Message,
+    })
+    .with_scope(SubagentScope::new("toolu_parent"))
+    .with_anchor(Anchor::claude_uuid("uuid-1"));
     assert_json_roundtrip(
         &turn_started,
         json!({
@@ -972,6 +974,100 @@ fn subagent_events_name_the_subagent_apart_from_the_scope_that_started_it() {
 }
 
 #[test]
+fn a_turn_says_what_started_it() {
+    let build = BackgroundWork {
+        id: BackgroundWorkId::new("task-1"),
+        kind: BackgroundWorkKind::Command,
+        description: "npm test".to_owned(),
+        started_at: Some(Timestamp::from_unix_millis(1_798_148_772_373)),
+    };
+    let cases = [
+        // Left out, so that events from before Turns had causes still decode.
+        (TurnCause::Message, json!({ "type": "turn_started" })),
+        (
+            TurnCause::BackgroundWork {
+                finished: vec![build],
+            },
+            json!({
+                "type": "turn_started",
+                "cause": {
+                    "type": "background_work",
+                    "finished": [{
+                        "id": "task-1",
+                        "kind": "command",
+                        "description": "npm test",
+                        "started_at": 1_798_148_772_373_u64
+                    }]
+                }
+            }),
+        ),
+        (
+            TurnCause::Harness,
+            json!({ "type": "turn_started", "cause": { "type": "harness" } }),
+        ),
+    ];
+    for (cause, expected) in cases {
+        assert_json_roundtrip(&Event::new(EventKind::TurnStarted { cause }), expected);
+    }
+    let explicit: Event =
+        serde_json::from_value(json!({ "type": "turn_started", "cause": { "type": "message" } }))
+            .unwrap();
+    assert_eq!(
+        explicit,
+        Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        })
+    );
+}
+
+#[test]
+fn background_work_that_isnt_reported_differs_from_none() {
+    let changed = |report| Event::new(EventKind::BackgroundWorkChanged { report });
+    let entry = |id: &str, kind| BackgroundWork {
+        id: BackgroundWorkId::new(id),
+        kind,
+        description: String::new(),
+        started_at: None,
+    };
+    let entries = vec![
+        entry("1", BackgroundWorkKind::Command),
+        entry("2", BackgroundWorkKind::Monitor),
+        entry("3", BackgroundWorkKind::Subagent),
+        entry("4", BackgroundWorkKind::Other),
+    ];
+    assert_json_roundtrip(
+        &changed(BackgroundWorkReport::Reported { entries }),
+        json!({
+            "type": "background_work_changed",
+            "report": {
+                "type": "reported",
+                "entries": [
+                    { "id": "1", "kind": "command", "description": "" },
+                    { "id": "2", "kind": "monitor", "description": "" },
+                    { "id": "3", "kind": "subagent", "description": "" },
+                    { "id": "4", "kind": "other", "description": "" }
+                ]
+            }
+        }),
+    );
+    let none = BackgroundWorkReport::Reported {
+        entries: Vec::new(),
+    };
+    assert_json_roundtrip(
+        &changed(none),
+        json!({
+            "type": "background_work_changed",
+            "report": { "type": "reported", "entries": [] }
+        }),
+    );
+    // What Steady knows until an adapter says something.
+    assert_json_roundtrip(
+        &changed(BackgroundWorkReport::default()),
+        json!({ "type": "background_work_changed", "report": { "type": "not_reported" } }),
+    );
+}
+
+#[test]
 fn a_finished_steer_withdrawal_names_the_steer_and_says_whether_it_was_in_time() {
     for (outcome, expected) in [
         (WithdrawalOutcome::Withdrawn, "withdrawn"),
@@ -1183,6 +1279,12 @@ fn m2_commands_roundtrip_with_their_command_id() {
             json!({ "type": "background_subagent", "subagent": "toolu_child" }),
         ),
         (
+            CommandBody::StopBackgroundWork {
+                work: BackgroundWorkId::new("task-1"),
+            },
+            json!({ "type": "stop_background_work", "work": "task-1" }),
+        ),
+        (
             CommandBody::SteerSubagent {
                 subagent,
                 content: vec![ContentBlock::text("stop there")],
@@ -1358,7 +1460,10 @@ fn session_reader_records_roundtrip() {
     assert_json_roundtrip(
         &SessionEvent {
             timestamp: Some(Timestamp::from_unix_millis(1_700_000_000_123)),
-            event: Event::new(EventKind::TurnStarted).with_anchor(Anchor::pi_entry_id("e-1")),
+            event: Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            })
+            .with_anchor(Anchor::pi_entry_id("e-1")),
         },
         json!({
             "timestamp": 1_700_000_000_123_i64,

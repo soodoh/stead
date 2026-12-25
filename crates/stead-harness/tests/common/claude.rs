@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::CommandId;
-use stead_harness::event::{Event, EventKind, NativeSessionId};
+use stead_harness::event::{BackgroundWorkReport, Event, EventKind, NativeSessionId};
 
 pub const SESSION: &str = "92f49b02-96ed-4b03-bedf-f4a0a01f89ec";
 
@@ -112,6 +112,14 @@ pub fn tool_result(uuid: &str, call_id: &str, content: Value, is_error: bool) ->
 pub fn success() -> Value {
     json!({"type": "result", "subtype": "success", "is_error": false, "result": "done",
         "terminal_reason": "completed", "total_cost_usd": 0.0035318, "session_id": SESSION})
+}
+
+/// The report that nothing runs in the background, as every new process starts.
+pub fn no_background_work() -> Event {
+    let entries = Vec::new();
+    Event::new(EventKind::BackgroundWorkChanged {
+        report: BackgroundWorkReport::Reported { entries },
+    })
 }
 
 pub fn unrecognized(wire_type: &str, raw: Value) -> Event {

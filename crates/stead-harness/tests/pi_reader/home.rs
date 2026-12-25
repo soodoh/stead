@@ -64,7 +64,7 @@ pub fn turns(events: &[SessionEvent]) -> Vec<Option<TurnOutcome>> {
     events
         .iter()
         .filter_map(|event| match &event.event.kind {
-            EventKind::TurnStarted => Some(None),
+            EventKind::TurnStarted { .. } => Some(None),
             EventKind::TurnFinished { outcome } => Some(Some(outcome.clone())),
             _ => None,
         })

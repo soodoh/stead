@@ -1,0 +1,53 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Use the Monitor tool once to watch the command `sleep 4; echo tick; sleep 4`, not persistent, with the description 'ticks'. Then reply at once with the single word: watching. Reply to every notification with the single word: noticed"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000023"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Monitor","tool_kind":"command","input":{"command":"sleep 4; echo tick; sleep 4","description":"ticks","timeout_ms":0},"title":"ticks"}
+{"type":"context_usage","used_tokens":5505}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"bvihnqdf9","kind":"command","description":"ticks","started_at":1798149686033}]}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"bvihnqdf9","kind":"monitor","description":"ticks","started_at":1798149686033}]}}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000029"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Monitor started (task bvihnqdf9, expires in 30s unless the source ends first; you get one notice at expiry — re-arm if you still need the watch). You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000029"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Monitor started (task bvihnqdf9, expires in 30s unless the source ends first; you get one notice at expiry — re-arm if you still need the watch). You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply."}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"wat"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"ching"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000035"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":5613}
+{"type":"context_usage","used_tokens":5613,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5390,"cache_write_tokens":5607,"output_tokens":117,"model":"claude-haiku-5-5","cost":{"nanos":813675,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"turn_started","cause":{"type":"background_work","finished":[]}}
+{"type":"assistant_message_started","message_id":"msg_0003"}
+{"type":"assistant_text_delta","message_id":"msg_0003","delta":"noticed"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000046"},"type":"assistant_message_finished","message_id":"msg_0003"}
+{"type":"context_usage","used_tokens":5852,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5607,"cache_write_tokens":236,"output_tokens":5,"model":"claude-haiku-5-5","cost":{"nanos":88470,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"bvihnqdf9","kind":"monitor","description":"ticks","started_at":1798149686033}]}}
+{"type":"reasoning_started","reasoning_id":"msg_0004:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"'m checking whether the mon"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"itor's"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" notification need"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"s a reply. The ear"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"lier instruction says"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" to answer each"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" notification with one"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" word, \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"noticed,\" and this message"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" looks like a system"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" notification rather than an"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" injection, so I'll"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" send"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" that word."}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000092"},"type":"reasoning_finished","reasoning_id":"msg_0004:0"}
+{"type":"assistant_message_started","message_id":"msg_0004"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"no"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"ticed"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000097"},"type":"assistant_message_finished","message_id":"msg_0004"}
+{"type":"context_usage","used_tokens":6350,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5843,"cache_write_tokens":379,"output_tokens":124,"model":"claude-haiku-5-5","cost":{"nanos":168205,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
