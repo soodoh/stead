@@ -20,6 +20,7 @@
 //! - [`startup`]: the ordered recovery start;
 //! - [`upgrade`]: replacing this Steady with another in place;
 //! - [`mapper`]: Harness events mapped into Thread log entries;
+//! - [`prices`]: the bundled model price table;
 //! - [`t3_store`]: T3 Code's store, read for Migration's metadata overlay;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
@@ -36,6 +37,7 @@ pub mod lock;
 pub mod logging;
 pub mod mapper;
 pub mod paths;
+pub mod prices;
 pub mod profile;
 pub mod projects;
 pub mod random;

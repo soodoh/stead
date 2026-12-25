@@ -734,14 +734,17 @@ fn turn_down(event: &EventKind) -> Option<CommandBody> {
             options,
             ..
         } => {
-            let deny = options
-                .iter()
-                .find(|option| option.kind == ApprovalOptionKind::DenyOnce)?;
-            Some(CommandBody::AnswerApproval {
-                request_id: request_id.clone(),
-                option_id: deny.id.clone(),
-                message: None,
-            })
+            let of_kind = |kind| options.iter().find(|option| option.kind == kind);
+            let deny = of_kind(ApprovalOptionKind::DenyOnce)
+                .or_else(|| of_kind(ApprovalOptionKind::DenyAlways));
+            // An ACP agent chooses the options, and may offer no way to say no.
+            Some(
+                deny.map_or(CommandBody::Interrupt, |deny| CommandBody::AnswerApproval {
+                    request_id: request_id.clone(),
+                    option_id: deny.id.clone(),
+                    message: None,
+                }),
+            )
         }
         EventKind::QuestionAsked { request_id, .. } => Some(CommandBody::DismissQuestion {
             request_id: request_id.clone(),
@@ -753,9 +756,35 @@ fn turn_down(event: &EventKind) -> Option<CommandBody> {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use stead_harness::request::{ApprovalOption, OptionId, RequestId};
     use stead_harness::{ClaudeAdapter, NativeSessionId};
 
     use super::*;
+
+    #[test]
+    fn a_request_without_a_way_to_deny_it_once_does_not_wait_forever() {
+        let answer = |kinds: &[ApprovalOptionKind]| {
+            let options = kinds.iter().map(|kind| ApprovalOption {
+                id: OptionId::new(format!("{kind:?}")),
+                kind: *kind,
+                label: String::new(),
+            });
+            turn_down(&EventKind::ApprovalRequested {
+                request_id: RequestId::new("r"),
+                call_id: None,
+                title: String::new(),
+                reason: None,
+                input: Value::Null,
+                options: options.collect(),
+            })
+        };
+        let (once, always) = (ApprovalOptionKind::DenyOnce, ApprovalOptionKind::DenyAlways);
+        let allow = ApprovalOptionKind::AllowOnce;
+        let denies = |answer, with| matches!(answer, Some(CommandBody::AnswerApproval { option_id, .. }) if option_id == OptionId::new(with));
+        assert!(denies(answer(&[allow, always, once]), "DenyOnce"));
+        assert!(denies(answer(&[allow, always]), "DenyAlways"));
+        assert_eq!(answer(&[allow]), Some(CommandBody::Interrupt));
+    }
 
     /// What Steady writes back when Claude asks to use `tool`.
     fn answer_to(tool: &str, input: Value) -> Value {
