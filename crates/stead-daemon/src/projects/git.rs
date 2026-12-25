@@ -1,0 +1,598 @@
+//! Git operations for Projects: resolving any directory inside a repository or one of its
+//! worktrees to the main repository path, extracting and normalising remote URLs, parsing clone
+//! sources, and cloning repositories.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+/// Ambient git variables that could redirect `git -C <dir>` away from `<dir>`.
+const STRIPPED_GIT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+];
+
+/// Maximum length of a `git clone` failure message returned to clients.
+const MAX_CLONE_ERROR_LEN: usize = 512;
+
+/// How often a clone looks whether it is done, or to be cut short.
+const CLONE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Why a directory could not be resolved to a git repository.
+#[derive(Debug)]
+pub enum ResolveError {
+    /// The directory is not inside a git repository, or is inside its `.git` directory.
+    NotAGitRepository,
+    /// Running `git` or canonicalising the path failed.
+    Io(io::Error),
+    /// The resolved repository path is not valid UTF-8.
+    NonUtf8Path(PathBuf),
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAGitRepository => {
+                f.write_str("the directory isn't a git repository; run `git init` there first")
+            }
+            Self::Io(error) => write!(f, "cannot inspect the git repository: {error}"),
+            Self::NonUtf8Path(path) => {
+                write!(f, "repository path `{}` isn't UTF-8", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// A validated clone source and the directory name it defaults to under `project.clone_dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloneSpec {
+    /// The URL passed to `git clone`.
+    pub url: String,
+    /// The repository's directory name (without `.git`), guaranteed to be a safe single path
+    /// component.
+    pub repo_name: String,
+}
+
+/// Resolves any directory inside a git repository or one of its worktrees to the canonical path
+/// of the repository's main working tree, via `git rev-parse --git-common-dir`. A bare
+/// repository has no main working tree, so it and its worktrees resolve to its own directory.
+pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
+    let output = git_command(None)
+        // The message below is git's, which it translates.
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "rev-parse",
+            "--git-dir",
+            "--git-common-dir",
+            "--is-bare-repository",
+            "--is-inside-work-tree",
+        ])
+        .output()
+        .map_err(ResolveError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("not a git repository") {
+            return Err(ResolveError::NotAGitRepository);
+        }
+        // Such as a repository of another user, which `git init` wouldn't help with.
+        let reason = stderr.lines().next().unwrap_or_default().to_owned();
+        return Err(ResolveError::Io(io::Error::other(reason)));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let (Some(git_dir), Some(common_dir), Some(is_bare), Some(is_inside_work_tree)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return Err(ResolveError::NotAGitRepository);
+    };
+    let is_bare = is_bare == "true";
+    if !is_bare && is_inside_work_tree != "true" {
+        return Err(ResolveError::NotAGitRepository);
+    }
+    // Both are relative to `dir`, unless they are absolute.
+    let canonical = |path: &str| fs::canonicalize(dir.join(path)).map_err(ResolveError::Io);
+    let git_dir = canonical(git_dir)?;
+    let common_dir = canonical(common_dir)?;
+
+    let repo = if common_dir.file_name() == Some(OsStr::new(".git")) {
+        common_dir
+            .parent()
+            .ok_or(ResolveError::NotAGitRepository)?
+            .to_path_buf()
+    } else if let Some(top) = top_level(&common_dir)? {
+        // A submodule's git directory says where its main working tree is.
+        top
+    } else if is_bare || git_dir != common_dir {
+        common_dir
+    } else {
+        // `git init --separate-git-dir`.
+        top_level(dir)?.ok_or(ResolveError::NotAGitRepository)?
+    };
+    repo.into_os_string()
+        .into_string()
+        .map_err(|raw| ResolveError::NonUtf8Path(PathBuf::from(raw)))
+}
+
+/// The top of the working tree that `dir` is in or, for a git directory, that it names.
+fn top_level(dir: &Path) -> Result<Option<PathBuf>, ResolveError> {
+    let output = git_command(None)
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(ResolveError::Io)?;
+    let top = String::from_utf8_lossy(&output.stdout);
+    let top = top.trim();
+    if !output.status.success() || top.is_empty() {
+        return Ok(None);
+    }
+    fs::canonicalize(top).map(Some).map_err(ResolveError::Io)
+}
+
+/// Reads the repository's normalised remote URL, preferring `upstream` and falling back to
+/// `origin`. Returns `None` when neither remote is configured.
+pub fn remote_url(repo: &Path) -> Option<String> {
+    for remote in ["upstream", "origin"] {
+        if let Some(raw) = read_remote_config(repo, remote)
+            && let Some(normalised) = normalize_remote_url(&raw)
+        {
+            return Some(normalised);
+        }
+    }
+    None
+}
+
+/// Reads `remote.<name>.url` directly from git config so machine-local `url.*.insteadOf` rules
+/// don't skew cross-Environment remote matching.
+fn read_remote_config(repo: &Path, remote: &str) -> Option<String> {
+    let key = format!("remote.{remote}.url");
+    let output = git_command(None)
+        .arg("-C")
+        .arg(repo)
+        .args(["config", "--get", &key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!url.is_empty()).then_some(url)
+}
+
+/// Normalises a git remote URL into a canonical form for grouping Projects across Environments.
+///
+/// Network remotes (`https://`, `http://`, `ssh://`, `git://`, `git+ssh://`, `git+https://`,
+/// and SCP-style `git@host:path`) become `<host>[:<non-default-port>]/<path>` in lowercase,
+/// without credentials, trailing slashes, or `.git`. Local `file://` URLs and filesystem paths
+/// become `file://<path>` preserving filesystem case.
+pub fn normalize_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.starts_with('/') {
+        return normalize_file_url(trimmed);
+    }
+
+    if let Some((scheme, rest)) = split_scheme(trimmed) {
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme == "file" {
+            return normalize_file_url(rest);
+        }
+        let rest = strip_query_and_fragment(rest);
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = strip_userinfo(authority);
+        let (host, port) = split_host_port(host_port)?;
+        let host = host.to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        let port = port.filter(|port| Some(*port) != default_port(&scheme));
+        let path = normalize_network_path(path)?;
+        return Some(match port {
+            Some(port) => format!("{host}:{port}/{path}"),
+            None => format!("{host}/{path}"),
+        });
+    }
+
+    // SCP-style `[user@]host:path` (or `[user@][ipv6]:path`).
+    if !trimmed.starts_with(['.', '~']) {
+        let (host_part, path) = split_scp(trimmed)?;
+        let host = strip_userinfo(host_part).to_ascii_lowercase();
+        if host.is_empty() || host.contains('/') {
+            return None;
+        }
+        let path = normalize_network_path(path)?;
+        return Some(format!("{host}/{path}"));
+    }
+
+    None
+}
+
+/// Parses a `project_clone` source: either a GitHub `owner/repo` shorthand or a git remote URL
+/// (`https://`, `http://`, `ssh://`, `git://`, `git+ssh://`, `git+https://`, `file://`, or
+/// SCP-style `[user@]host:path`). Rejects unsafe inputs such as leading `-` options or
+/// traversal names.
+pub fn parse_clone_source(raw: &str) -> Option<CloneSpec> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+
+    if let Some((scheme, rest)) = split_scheme(raw) {
+        let scheme = scheme.to_ascii_lowercase();
+        let supported = matches!(
+            scheme.as_str(),
+            "https" | "http" | "ssh" | "git" | "git+ssh" | "git+https" | "git+http" | "file"
+        );
+        if !supported {
+            return None;
+        }
+        let path = if scheme == "file" {
+            strip_query_and_fragment(rest)
+        } else {
+            let (authority, path) = strip_query_and_fragment(rest).split_once('/')?;
+            let host = strip_userinfo(authority);
+            if host.is_empty() || host.starts_with('-') {
+                return None;
+            }
+            path
+        };
+        let repo_name = extract_repo_name(path)?;
+        return Some(CloneSpec {
+            url: raw.to_owned(),
+            repo_name,
+        });
+    }
+
+    if raw.starts_with(['/', '.', '~']) {
+        return None;
+    }
+
+    // SCP-style `[user@]host:path`.
+    if let Some((host_part, path)) = split_scp(raw) {
+        let host = strip_userinfo(host_part);
+        if host.is_empty() || host.contains('/') || host.starts_with('-') {
+            return None;
+        }
+        let repo_name = extract_repo_name(path)?;
+        return Some(CloneSpec {
+            url: raw.to_owned(),
+            repo_name,
+        });
+    }
+
+    // GitHub `owner/repo` shorthand.
+    let (owner, repo) = raw.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    if !is_safe_shorthand_segment(owner) {
+        return None;
+    }
+    let repo_name = strip_git_suffix(repo);
+    if !is_safe_shorthand_segment(repo_name) {
+        return None;
+    }
+    Some(CloneSpec {
+        url: format!("https://github.com/{owner}/{repo_name}.git"),
+        repo_name: repo_name.to_owned(),
+    })
+}
+
+/// Clones `url` into `destination`, using `home` as `HOME` when given so git reads that user's
+/// configuration without prompting on any terminal.
+///
+/// The clone goes to a hidden directory beside `destination` first, named after `attempt_of` and
+/// `attempt`, so that `destination` only ever holds a whole clone. What earlier attempts of the
+/// same `attempt_of` left when Steady crashed is removed. The clone is cut short once
+/// `is_stopping`.
+pub fn clone(
+    url: &str,
+    destination: &Path,
+    home: Option<&OsStr>,
+    attempt_of: &str,
+    attempt: &str,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
+        return Err("the destination isn't the path of a directory".to_owned());
+    };
+    let prefix = format!(".{}.{attempt_of}-", name.to_string_lossy());
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    let unfinished = parent.join(format!("{prefix}{attempt}"));
+    let cloned = run_clone(url, &unfinished, home, is_stopping)
+        .map_err(|reason| {
+            reason.replace(
+                &*unfinished.to_string_lossy(),
+                &destination.to_string_lossy(),
+            )
+        })
+        .and_then(|()| {
+            // It fails when something has been put there meanwhile.
+            fs::rename(&unfinished, destination).map_err(|error| {
+                format!(
+                    "cannot move the clone to `{}`: {error}",
+                    destination.display()
+                )
+            })
+        });
+    if cloned.is_err() {
+        // Git removes what it made itself, unless it was killed.
+        let _ = fs::remove_dir_all(&unfinished);
+    }
+    cloned
+}
+
+fn run_clone(
+    url: &str,
+    destination: &Path,
+    home: Option<&OsStr>,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let mut command = git_command(home);
+    command
+        // Gives up on an HTTP server that sends nothing for 5 minutes.
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "300")
+        .args(["-c", "protocol.ext.allow=never", "clone", "--"])
+        .arg(url)
+        .arg(destination)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: the closure runs in the forked child before exec and calls only `setsid`, which is
+    // async-signal-safe.
+    unsafe {
+        // The process group is for `kill_group`. Without a terminal, ssh fails where it would ask.
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let failed = |error: io::Error| format!("cannot run `git clone`: {error}");
+    let mut git = command.spawn().map_err(failed)?;
+    let mut pipe = git.stderr.take().expect("it is piped");
+    let reading = thread::spawn(move || {
+        let mut stderr = Vec::new();
+        let _ = pipe.read_to_end(&mut stderr);
+        stderr
+    });
+    let status = loop {
+        if let Some(status) = git.try_wait().map_err(failed)? {
+            break status;
+        }
+        if is_stopping() {
+            kill_group(&git);
+            let _ = git.wait();
+            return Err("Steady is stopping".to_owned());
+        }
+        thread::sleep(CLONE_POLL_INTERVAL);
+    };
+    let stderr = reading.join().unwrap_or_default();
+    if status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&stderr);
+    let reason = redact_credentials(stderr.trim());
+    if reason.is_empty() {
+        return Err(format!("`git clone` failed with {status}"));
+    }
+    let mut message = reason.replace('\n', "; ");
+    if message.len() > MAX_CLONE_ERROR_LEN {
+        message.truncate(message.floor_char_boundary(MAX_CLONE_ERROR_LEN));
+        message.push('…');
+    }
+    Err(format!("`git clone` failed: {message}"))
+}
+
+/// Kills `leader`, which leads its process group and hasn't been waited for, with all its group,
+/// such as the `ssh` that git runs.
+fn kill_group(leader: &Child) {
+    let group = libc::pid_t::try_from(leader.id()).expect("a process id fits");
+    // SAFETY: `kill` takes no pointers, and no other group can have the id of a process that
+    // hasn't been waited for.
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
+}
+
+fn git_command(home: Option<&OsStr>) -> Command {
+    let mut command = Command::new("git");
+    command.stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
+    for var in STRIPPED_GIT_ENV {
+        command.env_remove(var);
+    }
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    command
+}
+
+fn normalize_file_url(rest: &str) -> Option<String> {
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    let trimmed = strip_git_suffix(trimmed).trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("file://{trimmed}"))
+}
+
+fn normalize_network_path(path: &str) -> Option<String> {
+    let trimmed = path.trim_matches('/');
+    let trimmed = strip_git_suffix(trimmed).trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn strip_git_suffix(text: &str) -> &str {
+    let split = text
+        .len()
+        .checked_sub(".git".len())
+        .and_then(|at| text.split_at_checked(at));
+    match split {
+        Some((name, suffix)) if suffix.eq_ignore_ascii_case(".git") => name,
+        _ => text,
+    }
+}
+
+fn strip_query_and_fragment(text: &str) -> &str {
+    text.split(['?', '#']).next().unwrap_or(text)
+}
+
+fn strip_userinfo(authority: &str) -> &str {
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+}
+
+fn split_scheme(text: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = text.split_once("://")?;
+    let valid = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    valid.then_some((scheme, rest))
+}
+
+fn split_host_port(host_port: &str) -> Option<(&str, Option<&str>)> {
+    if host_port.is_empty() {
+        return None;
+    }
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        let host = &host_port[..=end];
+        let after = &host_port[end + 1..];
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port))
+            if !host.is_empty()
+                && !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Some((host, Some(port)))
+        }
+        Some(_) => None,
+        None => Some((host_port, None)),
+    }
+}
+
+fn split_scp(text: &str) -> Option<(&str, &str)> {
+    if let Some(after_at) = text.find("@[") {
+        let bracket_end = text[after_at + 1..].find(']')? + after_at + 1;
+        let path = text[bracket_end + 1..].strip_prefix(':')?;
+        if path.is_empty() || path.starts_with(':') {
+            return None;
+        }
+        return Some((&text[..=bracket_end], path));
+    }
+    if text.starts_with('[') {
+        let bracket_end = text.find(']')?;
+        let path = text[bracket_end + 1..].strip_prefix(':')?;
+        if path.is_empty() || path.starts_with(':') {
+            return None;
+        }
+        return Some((&text[..=bracket_end], path));
+    }
+    let (host, path) = text.split_once(':')?;
+    // Reject git remote-helper `<helper>::<address>` syntax (e.g. `ext::...`, `fd::...`).
+    if host.is_empty() || path.is_empty() || path.starts_with(':') {
+        return None;
+    }
+    Some((host, path))
+}
+
+fn default_port(scheme: &str) -> Option<&'static str> {
+    match scheme {
+        "https" | "git+https" => Some("443"),
+        "http" | "git+http" => Some("80"),
+        "ssh" | "git+ssh" => Some("22"),
+        "git" => Some("9418"),
+        _ => None,
+    }
+}
+
+fn extract_repo_name(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    let segment = trimmed.rsplit('/').next()?;
+    let name = strip_git_suffix(segment);
+    is_safe_repo_name(name).then(|| name.to_owned())
+}
+
+fn is_safe_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name
+            .chars()
+            .any(|ch| ch == '/' || ch == '\\' || ch == '\0' || ch.is_control())
+}
+
+fn is_safe_shorthand_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('-')
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Replaces `://userinfo@` in `text` so credentials embedded in a clone URL never leak in error
+/// messages.
+fn redact_credentials(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://") {
+        let after_scheme = scheme_end + 3;
+        result.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let token_end = rest
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '\'' | '"'))
+            .unwrap_or(rest.len());
+        let authority_end = rest[..token_end].find('/').unwrap_or(token_end);
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            result.push_str("***@");
+            rest = &rest[at + 1..];
+        }
+    }
+    result.push_str(rest);
+    result
+}

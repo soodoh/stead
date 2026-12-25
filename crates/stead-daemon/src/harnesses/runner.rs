@@ -21,6 +21,7 @@
 //! messages that wait, and that launches the next one.
 
 use std::convert::Infallible;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,7 +35,7 @@ use stead_harness::{
     ExitRequest,
 };
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
-use stead_holder::paths::HolderId;
+use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{HolderMessage, Signal};
 use stead_holder::spool::{self, OutputStream, Record, Seq, SpooledRecord};
 use stead_protocol::Timestamp;
@@ -44,9 +45,9 @@ use super::adapter::HarnessAdapter;
 use super::ingest::{self, Batch, ProcessEnd};
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, launch};
-use crate::database::holders::HolderState;
+use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
-use crate::database::{harness_sessions, holders, outbox};
+use crate::database::{harness_sessions, holders, outbox, threads};
 use crate::random;
 
 /// How long a batch waits for more records after its first, so that streamed text doesn't
@@ -187,6 +188,9 @@ impl Runner {
     fn attempt(&self, progress: &mut Progress) -> Result<Attempt, Error> {
         let database = &self.context.database;
         let (running, waiting) = database.read(|connection| {
+            if threads::get(connection, &self.thread_id)?.is_none() {
+                return Ok((None, Vec::new()));
+            }
             let session = harness_sessions::current(connection, &self.thread_id)?;
             let running = match session.process {
                 Some(process) => {
@@ -519,6 +523,35 @@ fn stop_holder(socket: &Path) -> Result<(), ClientError> {
                 holder.read_from(acknowledged)?;
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Stops a holder whose Thread is deleted. One that has gone already, however it went, leaves
+/// nothing behind.
+pub(super) fn end_holder(holder: &Holder) -> Result<(), ClientError> {
+    let grace = match holder.state {
+        HolderState::Spawning => SPAWN_GRACE,
+        _ => Duration::ZERO,
+    };
+    let until = Instant::now() + grace;
+    loop {
+        match stop_holder(&holder.paths.socket) {
+            Err(error) if is_gone(&error) && Instant::now() < until => thread::sleep(FIRST_RETRY),
+            Err(error) if is_gone(&error) => break,
+            stopped => return stopped,
+        }
+    }
+    // A holder that ends in order removes these itself.
+    let HolderPaths { socket, spool } = &holder.paths;
+    let mut unfinished_spool = spool.clone().into_os_string();
+    unfinished_spool.push(".tmp");
+    for path in [socket.as_os_str(), spool.as_os_str(), &unfinished_spool] {
+        if let Err(error) = fs::remove_file(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error.into());
         }
     }
     Ok(())

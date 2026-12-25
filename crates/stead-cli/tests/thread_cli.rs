@@ -80,7 +80,7 @@ fn new_creates_a_thread_in_the_current_directory_and_prints_it() {
     world.steady.respond_with(|body, _| match body {
         RequestBody::ThreadCreate { cwd, title, .. } => {
             Some(Outcome::Result(ResponseBody::ThreadCreated {
-                thread: a_thread(THREAD, cwd, title.as_deref(), ThreadState::Idle),
+                thread: Box::new(a_thread(THREAD, cwd, title.as_deref(), ThreadState::Idle)),
             }))
         }
         _ => None,

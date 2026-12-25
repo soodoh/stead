@@ -36,6 +36,8 @@ pub struct Steady {
     pub resynced: Rc<RefCell<Vec<(TerminalViewId, TerminalViewId)>>>,
     /// The snapshot it resyncs a View with, or `None` once the Terminal is gone.
     pub resync: Rc<RefCell<Option<TerminalSnapshot>>>,
+    /// The ids of the mutating requests it has begun, which the test answers.
+    pub begun: Rc<RefCell<Vec<u64>>>,
 }
 
 impl TerminalSource for Steady {
@@ -81,6 +83,17 @@ impl DedupeStore for Steady {
 }
 
 impl RequestHandler for Steady {
+    fn begin_request(
+        &mut self,
+        id: u64,
+        _: RequestBody,
+        _: DedupeKey,
+        _: Timestamp,
+    ) -> Option<RequestBody> {
+        self.begun.borrow_mut().push(id);
+        None
+    }
+
     fn handle_request(
         &mut self,
         _: Principal,

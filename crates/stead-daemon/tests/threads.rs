@@ -62,7 +62,7 @@ fn create_request(cwd: &str, title: Option<&str>) -> RequestBody {
 
 fn create(client: &Client, title: Option<&str>) -> Thread {
     match result(client, create_request("/", title)) {
-        ResponseBody::ThreadCreated { thread } => thread,
+        ResponseBody::ThreadCreated { thread } => *thread,
         other => panic!("not a new Thread: {other:?}"),
     }
 }
@@ -166,6 +166,7 @@ fn a_new_thread_is_idle_under_the_implicit_claude_profile() {
         thread,
         Thread {
             id: thread.id.clone(),
+            project_id: None,
             cwd: "/".to_owned(),
             title: Some("Fix the build".to_owned()),
             state: ThreadState::Idle,
@@ -306,6 +307,7 @@ impl Requests for CreatesChildren {
         _: Principal,
         _: RequestBody,
         _: &Profiles,
+        _: Option<&str>,
         _: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let parents = [
@@ -325,6 +327,7 @@ impl Requests for CreatesChildren {
         for (at, parent) in parents.into_iter().enumerate() {
             let thread = Thread {
                 id: ThreadId::new(format!("child-{at}")),
+                project_id: None,
                 cwd: "/".to_owned(),
                 title: None,
                 state: ThreadState::Idle,
@@ -339,7 +342,9 @@ impl Requests for CreatesChildren {
             created.push(thread);
         }
         let thread = created.pop().expect("there are three");
-        Ok(Outcome::Result(ResponseBody::ThreadCreated { thread }))
+        Ok(Outcome::Result(ResponseBody::ThreadCreated {
+            thread: Box::new(thread),
+        }))
     }
 
     fn answer(
@@ -388,10 +393,11 @@ impl Requests for FailsOneSend {
         principal: Principal,
         body: RequestBody,
         profiles: &Profiles,
+        repo: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let is_send = matches!(body, RequestBody::ThreadSend { .. });
-        let outcome = SteadyRequests.apply(tx, principal, body, profiles, now)?;
+        let outcome = SteadyRequests.apply(tx, principal, body, profiles, repo, now)?;
         if is_send && !self.failed.swap(true, Ordering::SeqCst) {
             return Err(rusqlite::Error::InvalidQuery);
         }

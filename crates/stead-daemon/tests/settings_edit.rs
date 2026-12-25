@@ -801,6 +801,74 @@ fn an_edit_that_would_break_the_file_is_not_written() {
 }
 
 #[test]
+fn renaming_a_project_rewrites_every_override_key_and_keeps_formatting() {
+    let text = "\u{feff}# Mine.\r\n\
+[[projects.roots]]\r\n\
+path = \"/code\"\r\n\
+\r\n\
+[projects.\"/old/stead\"] # primary\r\n\
+archive.after_days = 30\r\n\
+\r\n\
+[projects . '/old/stead' . worktree]\r\n\
+setup_command = \"bun install\"\r\n\
+\r\n\
+[projects.\"/other/repo\"]\r\n\
+archive.after_days = 10\r\n";
+    let expected = "\u{feff}# Mine.\r\n\
+[[projects.roots]]\r\n\
+path = \"/code\"\r\n\
+\r\n\
+[projects.\"/new/my stead\"] # primary\r\n\
+archive.after_days = 30\r\n\
+\r\n\
+[projects . \"/new/my stead\" . worktree]\r\n\
+setup_command = \"bun install\"\r\n\
+\r\n\
+[projects.\"/other/repo\"]\r\n\
+archive.after_days = 10\r\n";
+    let renamed = registry()
+        .rename_project(text, "/old/stead", "/new/my stead")
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed, expected);
+
+    // Dotted keys and inline tables.
+    for (input, output) in [
+        (
+            "projects.\"/old\".archive.after_days = 5\n",
+            "projects.\"/new\".archive.after_days = 5\n",
+        ),
+        (
+            "projects = { \"/old\" = { archive = { after_days = 5 } } }\n",
+            "projects = { \"/new\" = { archive = { after_days = 5 } } }\n",
+        ),
+    ] {
+        assert_eq!(
+            registry()
+                .rename_project(input, "/old", "/new")
+                .unwrap()
+                .as_deref(),
+            Some(output),
+            "{input}"
+        );
+    }
+
+    // Absent key is a no-op; colliding destination key is refused.
+    assert_eq!(
+        registry()
+            .rename_project("[archive]\nafter_days = 3\n", "/old", "/new")
+            .unwrap(),
+        None
+    );
+    let collision = "[projects.\"/old\"]\narchive.after_days = 1\n\
+                     [projects.\"/new\"]\narchive.after_days = 2\n";
+    let error = registry()
+        .rename_project(collision, "/old", "/new")
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidSettingsEdit);
+}
+
+#[test]
 fn a_linked_file_stays_a_link_and_keeps_its_mode() {
     let home = Home::new();
     let paths = home.paths();
