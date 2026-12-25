@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+	loadTestSources,
 	selectTestBinaries,
 	stressFilterset,
 	type TestBinary,
@@ -251,17 +252,55 @@ test("a hub method or std:: path sharing a submodule name does not trigger fallb
 	).toEqual([serve]);
 });
 
-test("review edge cases: helper #[path], braced/aliased globs, super::*, #[macro_use], and cross-hub refs", () => {
-	// #[path] inside a non-root helper resolves relative to helper/
+test("#[path] inside a non-root helper resolves relative to dirname(file) and grants directory ownership", () => {
 	expect(
-		select(["crates/daemon/tests/helper/leaf.rs"], {
+		select(["crates/daemon/tests/leaf.rs"], {
 			"crates/daemon/tests/hold.rs": "mod helper;\n",
 			"crates/daemon/tests/helper.rs": '#[path = "leaf.rs"]\nmod leaf;\n',
-			"crates/daemon/tests/helper/leaf.rs": "",
+			"crates/daemon/tests/leaf.rs": "",
 		}),
 	).toEqual([hold]);
+	expect(
+		select(["crates/daemon/tests/other/child.rs"], {
+			"crates/daemon/tests/hold.rs":
+				'#[path = "other/entry.rs"]\nmod helper;\n',
+			"crates/daemon/tests/other/entry.rs": "mod child;\n",
+			"crates/daemon/tests/other/child.rs": "",
+		}),
+	).toEqual([hold]);
+});
 
-	// Braced glob and aliased hub glob imports stay selected
+test("loadTestSources follows #[path] targets outside tests/ such as examples/session_check.rs", () => {
+	const sessionCheck = binary("stead-harness", "session_check");
+	const other = binary("stead-harness", "other");
+	const files: Record<string, string> = {
+		"crates/stead-harness/tests/session_check.rs":
+			'#[path = "../examples/session_check.rs"]\nmod example;\n',
+		"crates/stead-harness/examples/session_check.rs":
+			'#[path = "../tests/session_checks/mod.rs"]\nmod session_checks;\n',
+		"crates/stead-harness/tests/session_checks/mod.rs": "pub fn check() {}\n",
+		"crates/stead-harness/tests/other.rs": "fn main() {}\n",
+	};
+	const sources = loadTestSources(
+		[
+			"crates/stead-harness/tests/session_check.rs",
+			"crates/stead-harness/tests/session_checks/mod.rs",
+			"crates/stead-harness/tests/other.rs",
+		],
+		(file) => files[file] ?? "",
+		(file) => file in files,
+	);
+	expect(sources.has("crates/stead-harness/examples/session_check.rs")).toBe(
+		true,
+	);
+	expect(
+		selectTestBinaries([sessionCheck, other], sources, [
+			"crates/stead-harness/tests/session_checks/mod.rs",
+		]),
+	).toEqual([sessionCheck]);
+});
+
+test("braced and aliased glob imports stay selected", () => {
 	expect(
 		select(["crates/daemon/tests/common/claude.rs"], {
 			"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
@@ -271,8 +310,53 @@ test("review edge cases: helper #[path], braced/aliased globs, super::*, #[macro
 				"mod common;\nuse common as c;\nuse c::*;\n",
 		}),
 	).toEqual([hold, serve]);
+});
 
-	// Sibling with `use super::*;` pulls in changed sibling module
+test("qualified paths through hub aliases, nested sub-hubs, and helper mounts stay selected", () => {
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
+			"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+			"crates/daemon/tests/serve.rs":
+				"mod common;\nuse common as c;\nfn f() { c::claude::FakeClaude::new(); }\n",
+			"crates/daemon/tests/hold.rs":
+				"mod helper;\nfn t() { helper::common::claude::FakeClaude::new(); }\n",
+			"crates/daemon/tests/helper.rs":
+				'#[path = "common/mod.rs"]\npub mod common;\n',
+		}),
+	).toEqual([hold, serve]);
+
+	// Nested narrowed sub-hub called or glob-imported or self-aliased inside outer hub falls back.
+	const nested = {
+		"crates/daemon/tests/common/sub/mod.rs": "pub mod leaf;\n",
+		"crates/daemon/tests/common/sub/leaf.rs": "pub fn run() {}\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+		"crates/daemon/tests/hold.rs": "fn main() {}\n",
+	};
+	expect(
+		select(["crates/daemon/tests/common/sub/leaf.rs"], {
+			...nested,
+			"crates/daemon/tests/common/mod.rs":
+				"pub mod sub;\npub fn helper() { sub::leaf::run(); }\n",
+		}),
+	).toEqual([serve]);
+	expect(
+		select(["crates/daemon/tests/common/sub/leaf.rs"], {
+			...nested,
+			"crates/daemon/tests/common/mod.rs":
+				"pub mod sub;\nuse crate::common::sub::*;\n",
+		}),
+	).toEqual([serve]);
+	expect(
+		select(["crates/daemon/tests/common/sub/leaf.rs"], {
+			...nested,
+			"crates/daemon/tests/common/mod.rs":
+				"pub mod sub;\npub use sub::{self as s};\npub fn h() { s::leaf::run(); }\n",
+		}),
+	).toEqual([serve]);
+});
+
+test("a sibling submodule with use super::* pulls in a changed sibling", () => {
 	expect(
 		select(["crates/daemon/tests/common/claude.rs"], {
 			"crates/daemon/tests/common/mod.rs": "pub mod claude;\npub mod other;\n",
@@ -282,8 +366,9 @@ test("review edge cases: helper #[path], braced/aliased globs, super::*, #[macro
 			"crates/daemon/tests/hold.rs": "mod common;\n",
 		}),
 	).toEqual([serve]);
+});
 
-	// #[macro_use] on a hub submodule falls back to all hub importers
+test("#[macro_use] on a hub submodule and inner #![macro_use] fall back to all hub importers", () => {
 	expect(
 		select(["crates/daemon/tests/common/claude.rs"], {
 			"crates/daemon/tests/common/mod.rs": "#[macro_use]\npub mod claude;\n",
@@ -292,26 +377,56 @@ test("review edge cases: helper #[path], braced/aliased globs, super::*, #[macro
 			"crates/daemon/tests/hold.rs": "fn main() {}\n",
 		}),
 	).toEqual([serve]);
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
+			"crates/daemon/tests/common/claude.rs":
+				"#![macro_use]\nmacro_rules! m { () => {} }\n",
+			"crates/daemon/tests/serve.rs": "mod common;\n",
+			"crates/daemon/tests/hold.rs": "fn main() {}\n",
+		}),
+	).toEqual([serve]);
+});
 
-	// Two narrowed hubs where hub B references hub A's changed submodule
+test("a narrowed hub whose submodule references another narrowed hub stays selected", () => {
+	const base = {
+		"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
+		"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+		"crates/daemon/tests/support/mod.rs": "pub mod wire;\npub mod other;\n",
+		"crates/daemon/tests/support/wire.rs": "pub struct Wire;\n",
+		"crates/daemon/tests/support/other.rs":
+			"use crate::common::claude::FakeClaude;\npub struct Other;\n",
+		"crates/daemon/tests/serve.rs":
+			"mod common;\nmod support;\nuse support::other::Other;\n",
+		"crates/daemon/tests/hold.rs": "mod common;\n",
+	};
 	expect(
 		select(
 			[
 				"crates/daemon/tests/common/claude.rs",
 				"crates/daemon/tests/support/wire.rs",
 			],
-			{
-				"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
-				"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
-				"crates/daemon/tests/support/mod.rs":
-					"pub mod wire;\npub mod other;\nuse crate::common::claude::FakeClaude;\n",
-				"crates/daemon/tests/support/wire.rs": "pub struct Wire;\n",
-				"crates/daemon/tests/support/other.rs": "pub struct Other;\n",
-				"crates/daemon/tests/serve.rs":
-					"mod common;\nmod support;\nuse support::other::Other;\n",
-				"crates/daemon/tests/hold.rs": "mod common;\n",
-			},
+			base,
 		),
+	).toEqual([serve]);
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			...base,
+			"crates/daemon/tests/support/mod.rs":
+				"pub mod wire;\npub mod other;\nuse crate::common::claude::FakeClaude;\n",
+			"crates/daemon/tests/support/other.rs": "pub struct Other;\n",
+		}),
+	).toEqual([serve]);
+});
+
+test("escaped quote char literals do not hide subsequent mod declarations", () => {
+	expect(
+		select(["crates/daemon/tests/common/mod.rs"], {
+			"crates/daemon/tests/common/mod.rs": "pub struct Home;\n",
+			"crates/daemon/tests/serve.rs":
+				"fn q(c: char) -> bool { matches!(c, '\\'' | '\"') }\nmod common;\n",
+			"crates/daemon/tests/hold.rs": "fn main() {}\n",
+		}),
 	).toEqual([serve]);
 });
 
