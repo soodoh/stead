@@ -121,10 +121,7 @@ impl Record {
 /// The uuid an anchor names the record by. A message sent while Claude was working is stored
 /// under a new uuid, but its echo on the live wire has the one it was sent with.
 fn anchor(value: &Value) -> Option<&str> {
-    let sent = is_queued_prompt(value)
-        .then(|| value["attachment"]["source_uuid"].as_str())
-        .flatten();
-    sent.or_else(|| value["uuid"].as_str())
+    queued_source_uuid(value).or_else(|| value["uuid"].as_str())
 }
 
 /// The uuids that earlier messages in the record were sent with. Claude joins the messages that
@@ -313,6 +310,40 @@ pub(super) fn endings(path: &Path, ids: &BTreeSet<&str>) -> io::Result<Vec<Recor
     Ok(endings)
 }
 
+/// How the lines begin that the user typed for something other than the conversation, and what
+/// they printed: a `!` line, and a `#` line for Claude's memory.
+pub(super) const ASIDES: &[&str] = &["<bash-input>", "<bash-std", "<user-memory-input>"];
+
+/// What Claude Code writes when there is nothing to say.
+pub(super) const NO_CONTENT: &str = "(no content)";
+
+/// Whether `value` is a conversation item that `ClaudeReader` can emit an anchored event for
+/// (tighter than [`holds_items`], which is a fast prefilter for the growth check).
+fn is_conversation_item(value: &Value) -> bool {
+    if !holds_items(value) {
+        return false;
+    }
+    match value["type"].as_str() {
+        Some("user") => {
+            if holds_tool_result(value) || is_notification(value) {
+                return true;
+            }
+            if has_other_origin(value) {
+                return false;
+            }
+            if is_sent_over_sdk(value) {
+                return true;
+            }
+            let text = output_text(&value["message"]["content"]);
+            text != NO_CONTENT && !ASIDES.iter().any(|start| text.starts_with(start))
+        }
+        Some("attachment") if value["attachment"]["type"] == "queued_command" => {
+            is_queued_prompt(value) || is_notification(value)
+        }
+        _ => true,
+    }
+}
+
 /// The `source_uuid` of a queued prompt, when present and non-empty.
 fn queued_source_uuid(value: &Value) -> Option<&str> {
     is_queued_prompt(value)
@@ -339,7 +370,7 @@ pub(super) fn fork_map_from_metadata(
     for (record, _) in records
         .iter()
         .zip(rewound)
-        .filter(|(record, is_rewound)| !*is_rewound && holds_items(&record.value))
+        .filter(|(record, is_rewound)| !*is_rewound && is_conversation_item(&record.value))
     {
         if record.value["forkedFrom"]["sessionId"].as_str() != Some(parent_session_id) {
             continue;
@@ -385,7 +416,10 @@ pub(super) fn fork_map_against_parent(
     fork_rewound: &[bool],
 ) -> BTreeMap<Anchor, Anchor> {
     let mut parent_anchors: BTreeSet<&str> = BTreeSet::new();
-    for record in parent_records.iter().filter(|r| holds_items(&r.value)) {
+    for record in parent_records
+        .iter()
+        .filter(|r| is_conversation_item(&r.value))
+    {
         let anchor = record.anchor();
         if !anchor.is_empty() {
             parent_anchors.insert(anchor);
@@ -398,7 +432,7 @@ pub(super) fn fork_map_against_parent(
     for (record, _) in fork_records
         .iter()
         .zip(fork_rewound)
-        .filter(|(record, is_rewound)| !*is_rewound && holds_items(&record.value))
+        .filter(|(record, is_rewound)| !*is_rewound && is_conversation_item(&record.value))
     {
         let anchor = record.anchor();
         if !anchor.is_empty() && parent_anchors.contains(anchor) {

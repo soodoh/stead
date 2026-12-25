@@ -115,12 +115,17 @@ impl ClaudeReader {
     /// writes no matching `forkedFrom` (observed in Claude Code 2.1.348–2.1.354), copied items
     /// are matched against `parent` and map to themselves. Non-item records, records later
     /// rewound in `forked`, and items added after the fork are excluded.
+    ///
+    /// Because Claude's CLI `--fork-session` writes no transcript file until the forked process
+    /// starts its first Turn (at `system/init`), call this after that Turn begins; calling it
+    /// before the file exists returns [`ReaderError::SessionNotFound`].
     pub fn fork_anchor_map(
         &self,
         parent: &NativeSessionId,
         forked: &NativeSessionId,
     ) -> Result<BTreeMap<Anchor, Anchor>, ReaderError> {
-        let fork_records = self.load_transcript_records(forked)?;
+        let fork_target = self.find(forked)?;
+        let fork_records = self.read_records(&fork_target)?;
         let fork_rewound = transcript::rewound(&fork_records);
         if transcript::has_forked_from(&fork_records, parent.as_str()) {
             return Ok(transcript::fork_map_from_metadata(
@@ -129,7 +134,8 @@ impl ClaudeReader {
                 parent.as_str(),
             ));
         }
-        let parent_records = self.load_transcript_records(parent)?;
+        let parent_target = self.find(parent)?;
+        let parent_records = self.read_records(&parent_target)?;
         Ok(transcript::fork_map_against_parent(
             &parent_records,
             &fork_records,
@@ -137,11 +143,7 @@ impl ClaudeReader {
         ))
     }
 
-    fn load_transcript_records(
-        &self,
-        session: &NativeSessionId,
-    ) -> Result<Vec<Record>, ReaderError> {
-        let target = self.find(session)?;
+    fn read_records(&self, target: &Target) -> Result<Vec<Record>, ReaderError> {
         if let Some(reason) = self.unsupported(&target.files) {
             return Err(ReaderError::Flagged(reason));
         }
@@ -422,15 +424,7 @@ impl ClaudeReader {
         after: Option<&Anchor>,
         elsewhere: Vec<(Record, Option<&Agent>)>,
     ) -> Result<Vec<SessionEvent>, ReaderError> {
-        if let Some(reason) = self.unsupported(&target.files) {
-            return Err(ReaderError::Flagged(reason));
-        }
-        let path = target.transcript();
-        let main = transcript::records(path).map_err(|source| io_error(path, source))?;
-        if main.undecodable {
-            return Err(ReaderError::Flagged(undecodable()));
-        }
-        let main = main.records;
+        let main = self.read_records(target)?;
         let rewound = transcript::rewound(&main);
         let taken_back = TakenBack::of(&main, &rewound);
 

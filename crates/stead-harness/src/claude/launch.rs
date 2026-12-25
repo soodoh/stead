@@ -47,11 +47,7 @@ pub(super) fn headless(
     pending_rewind: Option<&Anchor>,
     request: &HeadlessLaunchRequest,
 ) -> Result<LaunchSpec, LaunchError> {
-    if Uuid::try_parse(own_id.as_str()).is_err() {
-        return Err(LaunchError::InvalidRequest(format!(
-            "Claude session ids are UUIDs, but got {own_id:?}"
-        )));
-    }
+    check_session_uuid(own_id)?;
     let session_args = session_args(own_id, fork_origin, pending_rewind, &request.session)?;
 
     let mut spec = base(&request.cwd, &request.profile)?;
@@ -70,6 +66,15 @@ pub(super) fn headless(
     let (name, format) = QUESTION_PREVIEWS;
     spec.env.insert(name.to_owned(), format.to_owned());
     Ok(spec)
+}
+
+fn check_session_uuid(id: &NativeSessionId) -> Result<(), LaunchError> {
+    if Uuid::try_parse(id.as_str()).is_err() {
+        return Err(LaunchError::InvalidRequest(format!(
+            "Claude session ids are UUIDs, but got {id:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn check_target_id(
@@ -147,18 +152,18 @@ fn session_args(
                 ));
             }
             check_target_id(own_id, session_id.as_ref())?;
-            if let Some(expected) = fork_origin
-                && expected != parent_session_id
-            {
+            let Some(expected) = fork_origin else {
+                return Err(LaunchError::InvalidRequest(format!(
+                    "construct the adapter with ClaudeAdapter::with_fork_origin({parent_session_id}) \
+                     to launch a native Fork"
+                )));
+            };
+            if expected != parent_session_id {
                 return Err(LaunchError::InvalidRequest(format!(
                     "the adapter forks session {expected}, not {parent_session_id}"
                 )));
             }
-            if Uuid::try_parse(parent_session_id.as_str()).is_err() {
-                return Err(LaunchError::InvalidRequest(format!(
-                    "Claude session ids are UUIDs, but got {parent_session_id:?}"
-                )));
-            }
+            check_session_uuid(parent_session_id)?;
             if parent_session_id == own_id {
                 return Err(LaunchError::InvalidRequest(format!(
                     "a forked Claude session needs a new session id, not {own_id}"

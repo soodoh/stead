@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{ClaudeAdapter, wire};
 use crate::adapter::AdapterOutput;
 use crate::command::CommandId;
-use crate::event::{Anchor, AnchorKind, EventKind, NativeSessionId, SwitchCause};
+use crate::event::{Anchor, AnchorKind, EventKind, NativeSessionId, NoticeLevel, SwitchCause};
 
 /// What a Fresh session sends.
 const CLEAR: &str = "/clear";
@@ -45,6 +45,9 @@ pub(super) struct Identity {
     fork_origin: Option<NativeSessionId>,
     /// A Rewind cut waiting for restart or for the resumed process to persist a new Turn.
     pending_rewind: Option<PendingRewind>,
+    /// Set if a session switch cancelled a staged Rewind while commands were already held, so the
+    /// process still exits once idle and Steady hands those commands to the next process.
+    restart_for_held: bool,
 }
 
 impl Identity {
@@ -76,6 +79,7 @@ impl Identity {
         self.pending_rewind
             .as_ref()
             .is_some_and(|cut| cut.needs_restart)
+            || self.restart_for_held
     }
 
     /// Clears a pending Rewind once a resumed process launched at the cut has persisted a Turn.
@@ -135,8 +139,22 @@ impl ClaudeAdapter {
         }
         if let Some(cause) = self.identity.switching.take() {
             let from = std::mem::replace(&mut self.session_id, to.clone());
-            self.identity.pending_rewind = None;
+            let staged_rewind = self.identity.needs_rewind_restart();
+            if staged_rewind {
+                self.identity.pending_rewind = None;
+                self.emit_notice(
+                    NoticeLevel::Warning,
+                    "Skipped the pending Rewind because Claude switched to a new session."
+                        .to_owned(),
+                );
+            } else {
+                self.identity.settle_rewind();
+            }
             self.emit(None, None, EventKind::SessionSwitched { from, to, cause });
+            if staged_rewind && !self.held_commands.is_empty() {
+                self.identity.restart_for_held = true;
+                self.maybe_request_rewind_exit();
+            }
         }
     }
 
@@ -176,8 +194,8 @@ impl ClaudeAdapter {
         Ok(())
     }
 
-    /// Emits [`AdapterOutput::RequestExit`] once the process is idle and a Rewind restart is
-    /// still waiting to be requested.
+    /// Emits [`AdapterOutput::RequestExit`] once the process is idle and a Rewind restart (or
+    /// held-command flush after a cancelled Rewind) is still waiting to be requested.
     pub(super) fn maybe_request_rewind_exit(&mut self) {
         if self.turn_active || !self.pending_prompts.is_empty() {
             return;
@@ -188,6 +206,12 @@ impl ClaudeAdapter {
         {
             cut.exit_requested = true;
             let reason = format!("rewinding Claude session to {}", cut.anchor.value);
+            self.outputs
+                .push_back(AdapterOutput::request_exit(reason, false));
+            return;
+        }
+        if std::mem::take(&mut self.identity.restart_for_held) {
+            let reason = "restarting Claude to deliver commands held during a cancelled Rewind";
             self.outputs
                 .push_back(AdapterOutput::request_exit(reason, false));
         }

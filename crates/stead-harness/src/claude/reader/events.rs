@@ -18,7 +18,7 @@ use crate::tool_output::output_text;
 
 use super::notification::{self, Note, Notification, Stopped};
 use super::store::Agent;
-use super::transcript::{self, Record};
+use super::transcript::{self, ASIDES, NO_CONTENT, Record};
 
 /// How Claude Code's own records that make Claude go on begin. The reply or the command's output
 /// before one didn't end the Turn.
@@ -32,13 +32,6 @@ const CONTINUATIONS: &[&str] = &[
     // `/goal` prints that the goal is set, and then Claude works towards it.
     "A session-scoped Stop hook is now active",
 ];
-
-/// How the lines begin that the user typed for something other than the conversation, and what they
-/// printed: a `!` line, and a `#` line for Claude's memory. The adapter never sees any.
-const ASIDES: &[&str] = &["<bash-input>", "<bash-std", "<user-memory-input>"];
-
-/// What Claude Code writes when there is nothing to say.
-const NO_CONTENT: &str = "(no content)";
 
 /// How the result of a call begins whose Subagent the user stopped.
 const INTERRUPTED: &str = "[Request interrupted by user";

@@ -867,18 +867,18 @@ impl ClaudeAdapter {
     /// Whether a command must wait for the rewound process rather than run on this one.
     fn holds_for_rewind(&self, body: &CommandBody) -> bool {
         self.identity.needs_rewind_restart()
-            && match body {
+            && matches!(
+                body,
                 CommandBody::Prompt { .. }
-                | CommandBody::Compact { .. }
-                | CommandBody::Rename { .. }
-                | CommandBody::FreshSession
-                | CommandBody::SetAccessLevel { .. }
-                | CommandBody::SetPlanMode { .. }
-                | CommandBody::SetModel { .. }
-                | CommandBody::SetEffort { .. } => true,
-                CommandBody::Steer { .. } => !self.turn_active,
-                _ => false,
-            }
+                    | CommandBody::Steer { .. }
+                    | CommandBody::Compact { .. }
+                    | CommandBody::Rename { .. }
+                    | CommandBody::FreshSession
+                    | CommandBody::SetAccessLevel { .. }
+                    | CommandBody::SetPlanMode { .. }
+                    | CommandBody::SetModel { .. }
+                    | CommandBody::SetEffort { .. }
+            )
     }
 
     /// Carries out a command. Returns the bytes to write for it, if it takes any, or why it
@@ -1360,8 +1360,13 @@ impl Adapter for ClaudeAdapter {
 
     /// Launches `claude -p` at the requested access level.
     ///
-    /// The request must name the session this adapter was created for, or, for a new session,
-    /// leave its id out. A profile home directory becomes `CLAUDE_CONFIG_DIR`.
+    /// - For a new or resumed session, the request must name the session this adapter was created
+    ///   for (or leave the id out for a new session). If the adapter has a
+    ///   [pending Rewind](Self::pending_rewind), resuming includes `--resume-session-at`.
+    /// - For a native Fork, construct the adapter with [`with_fork_origin`](Self::with_fork_origin)
+    ///   matching the request's parent session id; the launch uses `--resume`, `--fork-session`,
+    ///   optional `--resume-session-at`, and `--session-id`.
+    /// - A profile home directory becomes `CLAUDE_CONFIG_DIR`.
     fn headless_launch_spec(
         &self,
         request: &HeadlessLaunchRequest,

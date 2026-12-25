@@ -67,6 +67,18 @@ fn remapped_fork_maps_old_anchors_to_new_anchors_and_skips_new_and_non_item_reco
             }),
         ),
     );
+    let mut peer_message = forked_record(
+        SESSION,
+        "peer-1",
+        after(Some("f_x1"), prompt("f_peer_1", 3, "Peer sync")),
+    );
+    peer_message["origin"] = json!({"kind": "peer"});
+    let mut queued_bash = forked_record(
+        SESSION,
+        "qb-1",
+        after(Some("f_peer_1"), queued("f_qb_1", "", 3, "ls")),
+    );
+    queued_bash["attachment"]["commandMode"] = json!("bash");
     home.session(
         FORK,
         &[
@@ -81,9 +93,22 @@ fn remapped_fork_maps_old_anchors_to_new_anchors_and_skips_new_and_non_item_reco
             ),
             forked_record(
                 SESSION,
-                "a1",
+                "bash-1",
                 after(
                     Some("f_m1"),
+                    prompt("f_bash_1", 0, "<bash-input>ls</bash-input>"),
+                ),
+            ),
+            forked_record(
+                SESSION,
+                "empty-1",
+                after(Some("f_bash_1"), prompt("f_empty_1", 0, "(no content)")),
+            ),
+            forked_record(
+                SESSION,
+                "a1",
+                after(
+                    Some("f_empty_1"),
                     tool_use(
                         "f_a1",
                         1,
@@ -104,7 +129,9 @@ fn remapped_fork_maps_old_anchors_to_new_anchors_and_skips_new_and_non_item_reco
                 after(Some("f_r1"), text("f_a2", 3, "msg_2", "It says 12.")),
             ),
             non_item,
-            after(Some("f_x1"), prompt("f_u3", 10, "Different branch")),
+            peer_message,
+            queued_bash,
+            after(Some("f_qb_1"), prompt("f_u3", 10, "Different branch")),
             after(Some("f_u3"), text("f_a4", 11, "msg_4", "Branched.")),
         ],
     );

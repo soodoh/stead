@@ -1290,8 +1290,11 @@ fn native_fork_launches_with_resume_fork_session_and_optional_cut_point() {
     assert_eq!(spec.args, expected);
 
     // Explicit matching session_id and whole-session fork (no --resume-session-at).
-    let whole = HeadlessLaunchRequest::fork("/work", parent, None).with_session_id(fork_id);
-    let spec = adapter().headless_launch_spec(&whole).unwrap();
+    let whole = HeadlessLaunchRequest::fork("/work", parent.clone(), None).with_session_id(fork_id);
+    let spec = adapter()
+        .with_fork_origin(parent)
+        .headless_launch_spec(&whole)
+        .unwrap();
     let mut expected = WIRE_FLAGS.to_vec();
     expected.extend([
         "--permission-mode",
@@ -1310,17 +1313,29 @@ fn native_fork_rejects_invalid_ids_or_foreign_anchors() {
     let parent = NativeSessionId::new(PARENT_SESSION);
     let other = NativeSessionId::new("44444444-4444-4444-8444-444444444444");
 
-    // Non-UUID parent session id.
-    let bad_parent = HeadlessLaunchRequest::fork("/work", NativeSessionId::new("not-a-uuid"), None);
+    // A plain adapter without with_fork_origin cannot launch a Fork (would skip SessionSwitched).
     assert!(matches!(
-        adapter().headless_launch_spec(&bad_parent),
+        adapter().headless_launch_spec(&HeadlessLaunchRequest::fork("/work", parent.clone(), None)),
+        Err(LaunchError::InvalidRequest(_))
+    ));
+
+    // Non-UUID parent session id.
+    let bad_id = NativeSessionId::new("not-a-uuid");
+    let bad_parent = HeadlessLaunchRequest::fork("/work", bad_id.clone(), None);
+    assert!(matches!(
+        adapter()
+            .with_fork_origin(bad_id)
+            .headless_launch_spec(&bad_parent),
         Err(LaunchError::InvalidRequest(_))
     ));
 
     // Forking into the parent's own session id would collide with it.
-    let same_id = HeadlessLaunchRequest::fork("/work", NativeSessionId::new(SESSION), None);
+    let same = NativeSessionId::new(SESSION);
+    let same_id = HeadlessLaunchRequest::fork("/work", same.clone(), None);
     assert!(matches!(
-        adapter().headless_launch_spec(&same_id),
+        adapter()
+            .with_fork_origin(same)
+            .headless_launch_spec(&same_id),
         Err(LaunchError::InvalidRequest(_))
     ));
 
@@ -1328,7 +1343,9 @@ fn native_fork_rejects_invalid_ids_or_foreign_anchors() {
     let wrong_target =
         HeadlessLaunchRequest::fork("/work", parent.clone(), None).with_session_id(other.clone());
     assert!(matches!(
-        adapter().headless_launch_spec(&wrong_target),
+        adapter()
+            .with_fork_origin(parent.clone())
+            .headless_launch_spec(&wrong_target),
         Err(LaunchError::InvalidRequest(_))
     ));
 
@@ -1336,7 +1353,9 @@ fn native_fork_rejects_invalid_ids_or_foreign_anchors() {
     let foreign_anchor =
         HeadlessLaunchRequest::fork("/work", parent.clone(), Some(Anchor::pi_entry_id("e1")));
     assert!(matches!(
-        adapter().headless_launch_spec(&foreign_anchor),
+        adapter()
+            .with_fork_origin(parent.clone())
+            .headless_launch_spec(&foreign_anchor),
         Err(LaunchError::Unsupported(_))
     ));
 
@@ -1344,12 +1363,14 @@ fn native_fork_rejects_invalid_ids_or_foreign_anchors() {
     let empty_anchor =
         HeadlessLaunchRequest::fork("/work", parent.clone(), Some(Anchor::claude_uuid("")));
     assert!(matches!(
-        adapter().headless_launch_spec(&empty_anchor),
+        adapter()
+            .with_fork_origin(parent.clone())
+            .headless_launch_spec(&empty_anchor),
         Err(LaunchError::InvalidRequest(_))
     ));
 
     // Fork origin set on the adapter must match the launch request.
-    let forked = adapter().with_fork_origin(parent.clone());
+    let forked = adapter().with_fork_origin(parent);
     assert!(matches!(
         forked.headless_launch_spec(&HeadlessLaunchRequest::fork("/work", other, None)),
         Err(LaunchError::InvalidRequest(_))
@@ -1482,8 +1503,14 @@ fn rewind_to_mid_turn_waits_for_the_turn_to_finish_and_holds_subsequent_commands
     assert_eq!(adapter.drain_outputs(), []);
     assert_eq!(adapter.pending_rewind(), Some(&cut));
 
-    // New conversation-mutating commands wait for the rewound process instead of hitting this one.
+    // New conversation-mutating commands (including mid-Turn steers) wait for the rewound process.
     adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "After cut"));
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-2b"),
+        CommandBody::Steer {
+            content: vec![ContentBlock::text("Don't steer pre-rewind turn")],
+        },
+    ));
     adapter.handle_command(Command::new(
         CommandId::new("cmd-3"),
         CommandBody::Rename {
@@ -1493,7 +1520,11 @@ fn rewind_to_mid_turn_waits_for_the_turn_to_finish_and_holds_subsequent_commands
     assert_eq!(adapter.drain_outputs(), []);
     assert_eq!(
         adapter.held_commands(),
-        [CommandId::new("cmd-2"), CommandId::new("cmd-3")]
+        [
+            CommandId::new("cmd-2"),
+            CommandId::new("cmd-2b"),
+            CommandId::new("cmd-3"),
+        ]
     );
 
     // Interrupting the in-flight Turn still reaches Claude so the Turn can settle.
@@ -1507,7 +1538,11 @@ fn rewind_to_mid_turn_waits_for_the_turn_to_finish_and_holds_subsequent_commands
     assert_eq!(restored.pending_rewind(), Some(&cut));
     assert_eq!(
         restored.held_commands(),
-        [CommandId::new("cmd-2"), CommandId::new("cmd-3")]
+        [
+            CommandId::new("cmd-2"),
+            CommandId::new("cmd-2b"),
+            CommandId::new("cmd-3"),
+        ]
     );
     feed(
         &mut restored,
@@ -1677,7 +1712,9 @@ fn a_session_switch_clears_a_pending_rewind_and_withdrawn_prompts_release_a_defe
     let mut waiting = prompted();
     waiting.handle_command(Command::new(
         CommandId::new("cmd-rewind"),
-        CommandBody::RewindTo { anchor: cut },
+        CommandBody::RewindTo {
+            anchor: cut.clone(),
+        },
     ));
     assert_eq!(waiting.drain_outputs(), []);
     feed(
@@ -1685,6 +1722,50 @@ fn a_session_switch_clears_a_pending_rewind_and_withdrawn_prompts_release_a_defe
         &[json!({"type": "command_lifecycle", "command_uuid": PROMPT_1, "state": "cancelled"})],
     );
     let outputs = waiting.drain_outputs();
+    assert!(
+        matches!(outputs.last(), Some(AdapterOutput::RequestExit(exit)) if !exit.force),
+        "{outputs:?}"
+    );
+
+    // If an in-flight /clear switches sessions after RewindTo already held commands, the
+    // pending rewind is cancelled with a warning and the process still requests exit so
+    // Steady delivers the held commands to the next process instead of stranding them.
+    let mut clearing = ready();
+    clearing.handle_command(Command::new(
+        CommandId::new("cmd-fresh"),
+        CommandBody::FreshSession,
+    ));
+    let (_, clear_line) = written(&mut clearing);
+    let clear_uuid = clear_line["uuid"].as_str().unwrap().to_owned();
+    clearing.handle_command(Command::new(
+        CommandId::new("cmd-rewind"),
+        CommandBody::RewindTo { anchor: cut },
+    ));
+    clearing.handle_command(Command::prompt_text(CommandId::new("cmd-held"), "Next"));
+    assert_eq!(clearing.drain_outputs(), []);
+    assert_eq!(clearing.held_commands(), [CommandId::new("cmd-held")]);
+
+    let mut clear_init = init();
+    clear_init["session_id"] = json!(new_session);
+    feed(
+        &mut clearing,
+        &[
+            json!({"type": "conversation_reset", "user_message_uuid": clear_uuid}),
+            clear_init,
+            replay(&clear_uuid, json!([{"type": "text", "text": "/clear"}])),
+            success(),
+        ],
+    );
+    let outputs = clearing.drain_outputs();
+    assert_eq!(clearing.pending_rewind(), None);
+    assert!(
+        outputs.iter().any(|output| matches!(
+            output,
+            AdapterOutput::Event { event }
+                if matches!(event.kind, EventKind::Notice { level: NoticeLevel::Warning, .. })
+        )),
+        "{outputs:?}"
+    );
     assert!(
         matches!(outputs.last(), Some(AdapterOutput::RequestExit(exit)) if !exit.force),
         "{outputs:?}"
