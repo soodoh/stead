@@ -8,9 +8,11 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::upgrade::Upgrader;
 
 /// Ambient git variables that could redirect `git -C <dir>` away from `<dir>`.
 const STRIPPED_GIT_ENV: &[&str] = &[
@@ -74,9 +76,11 @@ pub struct RepoStatus {
 }
 
 /// Inspects `dir`'s working tree status with `--no-optional-locks` so polling never contends on
-/// `.git/index.lock`.
-pub fn status(dir: &Path) -> Result<RepoStatus, ResolveError> {
-    let output = git_command(None)
+/// `.git/index.lock`. When `upgrader` is provided, holds `upgrader.hold_off()` strictly around
+/// `Command::spawn()` so in-place upgrades cannot leak descriptors into `git`.
+pub fn status(dir: &Path, upgrader: Option<&Upgrader>) -> Result<RepoStatus, ResolveError> {
+    let mut command = git_command(None);
+    command
         .env("LC_ALL", "C")
         .args(["--no-optional-locks", "-C"])
         .arg(dir)
@@ -86,9 +90,8 @@ pub fn status(dir: &Path) -> Result<RepoStatus, ResolveError> {
             "--branch",
             "-z",
             "--untracked-files=normal",
-        ])
-        .output()
-        .map_err(ResolveError::Io)?;
+        ]);
+    let output = output_guarded(&mut command, upgrader).map_err(ResolveError::Io)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
@@ -146,77 +149,164 @@ pub fn parse_status(bytes: &[u8]) -> RepoStatus {
 pub fn fetch(
     dir: &Path,
     home: Option<&OsStr>,
+    upgrader: Option<&Upgrader>,
     is_stopping: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + FETCH_TIMEOUT;
-    let Some(remote_arg) = select_fetch_remote(dir, home, deadline, is_stopping)? else {
-        return Ok(());
-    };
-    let mut command = git_command(home);
-    command
-        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
-        .env("GIT_HTTP_LOW_SPEED_TIME", "30")
-        .args(["-c", "protocol.ext.allow=never", "-C"])
-        .arg(dir)
-        .arg("fetch");
-    if let Some(remote) = remote_arg {
-        command.arg("--").arg(remote);
-    }
-    run_cancellable_git(command, "git fetch", Some(deadline), false, is_stopping).map(drop)
+    fetch_targets(&[dir], home, upgrader, is_stopping)
 }
 
-/// Returns `Ok(None)` when no remote is configured, `Ok(Some(None))` when the current branch
-/// tracks an upstream (so plain `git fetch` picks the right remote), or `Ok(Some(Some(name)))`
-/// for a fallback remote name.
-fn select_fetch_remote(
-    dir: &Path,
+/// Fetches every distinct remote needed by the given working directories of a single repository
+/// sequentially so concurrent fetches never contend on repository locks. Holds `upgrader.hold_off()`
+/// strictly around each `Command::spawn()` call, skips repositories with no configured remotes,
+/// and continues to remaining remotes if one fails.
+pub fn fetch_targets(
+    dirs: &[impl AsRef<Path>],
+    home: Option<&OsStr>,
+    upgrader: Option<&Upgrader>,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let Some(first_dir) = dirs.first().map(AsRef::as_ref) else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let remotes = select_fetch_remotes(first_dir, dirs, home, deadline, upgrader, is_stopping)?;
+    if remotes.is_empty() {
+        return Ok(());
+    }
+    let mut first_error = None;
+    for remote in remotes {
+        if is_stopping() {
+            return Err("Steady is stopping".to_owned());
+        }
+        if Instant::now() >= deadline {
+            return Err("`git fetch` timed out".to_owned());
+        }
+        let mut command = git_command(home);
+        command
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+            .env("GIT_HTTP_LOW_SPEED_TIME", "30")
+            .args(["-c", "protocol.ext.allow=never", "-C"])
+            .arg(first_dir)
+            .args(["fetch", "--"])
+            .arg(&remote);
+        if let Err(error) = run_cancellable_git(
+            command,
+            "git fetch",
+            Some(deadline),
+            false,
+            upgrader,
+            is_stopping,
+        ) {
+            if is_stopping() {
+                return Err(error);
+            }
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Resolves the deduplicated list of remote names to fetch for `dirs` (all belonging to the same
+/// repository). Returns an empty list when no remotes are configured.
+fn select_fetch_remotes(
+    first_dir: &Path,
+    dirs: &[impl AsRef<Path>],
     home: Option<&OsStr>,
     deadline: Instant,
+    upgrader: Option<&Upgrader>,
     is_stopping: &dyn Fn() -> bool,
-) -> Result<Option<Option<String>>, String> {
+) -> Result<Vec<String>, String> {
     let mut list_cmd = git_command(home);
-    list_cmd.arg("-C").arg(dir).arg("remote");
-    let stdout = run_cancellable_git(list_cmd, "git remote", Some(deadline), true, is_stopping)?;
-    let remotes: Vec<String> = String::from_utf8_lossy(&stdout)
+    list_cmd.arg("-C").arg(first_dir).arg("remote");
+    let stdout = run_cancellable_git(
+        list_cmd,
+        "git remote",
+        Some(deadline),
+        true,
+        upgrader,
+        is_stopping,
+    )?;
+    let configured: Vec<String> = String::from_utf8_lossy(&stdout)
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect();
-    if remotes.is_empty() {
-        return Ok(None);
+    if configured.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut upstream_cmd = git_command(home);
-    upstream_cmd.arg("-C").arg(dir).args([
-        "rev-parse",
-        "--abbrev-ref",
-        "--symbolic-full-name",
-        "@{upstream}",
-    ]);
-    if run_cancellable_git(
-        upstream_cmd,
-        "git rev-parse",
-        Some(deadline),
-        false,
-        is_stopping,
-    )
-    .is_ok()
-    {
-        return Ok(Some(None));
-    }
-    if is_stopping() {
-        return Err("Steady is stopping".to_owned());
-    }
-    if Instant::now() >= deadline {
-        return Err("`git fetch` timed out".to_owned());
-    }
-    let fallback = remotes
+    let fallback = configured
         .iter()
         .find(|name| name.as_str() == "origin")
-        .or_else(|| remotes.iter().find(|name| name.as_str() == "upstream"))
-        .or_else(|| remotes.first())
+        .or_else(|| configured.iter().find(|name| name.as_str() == "upstream"))
+        .or_else(|| configured.first())
         .cloned();
-    Ok(fallback.map(Some))
+    let mut selected = Vec::new();
+    for dir in dirs {
+        let dir = dir.as_ref();
+        if is_stopping() {
+            return Err("Steady is stopping".to_owned());
+        }
+        if Instant::now() >= deadline {
+            return Err("`git fetch` timed out".to_owned());
+        }
+        let remote =
+            branch_remote(dir, home, deadline, upgrader, is_stopping).or_else(|| fallback.clone());
+        if let Some(remote) = remote
+            && remote != "."
+            && !selected.contains(&remote)
+        {
+            selected.push(remote);
+        }
+    }
+    Ok(selected)
+}
+
+/// Reads `branch.<current>.remote` for `dir`, returning `None` when `HEAD` is detached or no
+/// tracking remote is configured.
+fn branch_remote(
+    dir: &Path,
+    home: Option<&OsStr>,
+    deadline: Instant,
+    upgrader: Option<&Upgrader>,
+    is_stopping: &dyn Fn() -> bool,
+) -> Option<String> {
+    let mut head_cmd = git_command(home);
+    head_cmd
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let head = run_cancellable_git(
+        head_cmd,
+        "git symbolic-ref",
+        Some(deadline),
+        true,
+        upgrader,
+        is_stopping,
+    )
+    .ok()?;
+    let branch = String::from_utf8_lossy(&head).trim().to_owned();
+    if branch.is_empty() {
+        return None;
+    }
+    let mut remote_cmd = git_command(home);
+    remote_cmd
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "--get", &format!("branch.{branch}.remote")]);
+    let remote = run_cancellable_git(
+        remote_cmd,
+        "git config",
+        Some(deadline),
+        true,
+        upgrader,
+        is_stopping,
+    )
+    .ok()?;
+    let remote = String::from_utf8_lossy(&remote).trim().to_owned();
+    (!remote.is_empty()).then_some(remote)
 }
 
 /// A validated clone source and the directory name it defaults to under `project.clone_dir`.
@@ -233,7 +323,17 @@ pub struct CloneSpec {
 /// of the repository's main working tree, via `git rev-parse --git-common-dir`. A bare
 /// repository has no main working tree, so it and its worktrees resolve to its own directory.
 pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
-    let output = git_command(None)
+    resolve_repo_with_upgrader(dir, None)
+}
+
+/// Like [`resolve_repo`], holding `upgrader.hold_off()` strictly around each `Command::spawn()`
+/// call so in-place upgrades cannot leak descriptors into `git`.
+pub fn resolve_repo_with_upgrader(
+    dir: &Path,
+    upgrader: Option<&Upgrader>,
+) -> Result<String, ResolveError> {
+    let mut command = git_command(None);
+    command
         // The message below is git's, which it translates.
         .env("LC_ALL", "C")
         .arg("-C")
@@ -244,9 +344,8 @@ pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
             "--git-common-dir",
             "--is-bare-repository",
             "--is-inside-work-tree",
-        ])
-        .output()
-        .map_err(ResolveError::Io)?;
+        ]);
+    let output = output_guarded(&mut command, upgrader).map_err(ResolveError::Io)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("not a git repository") {
@@ -277,14 +376,14 @@ pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
             .parent()
             .ok_or(ResolveError::NotAGitRepository)?
             .to_path_buf()
-    } else if let Some(top) = top_level(&common_dir)? {
+    } else if let Some(top) = top_level(&common_dir, upgrader)? {
         // A submodule's git directory says where its main working tree is.
         top
     } else if is_bare || git_dir != common_dir {
         common_dir
     } else {
         // `git init --separate-git-dir`.
-        top_level(dir)?.ok_or(ResolveError::NotAGitRepository)?
+        top_level(dir, upgrader)?.ok_or(ResolveError::NotAGitRepository)?
     };
     repo.into_os_string()
         .into_string()
@@ -292,13 +391,13 @@ pub fn resolve_repo(dir: &Path) -> Result<String, ResolveError> {
 }
 
 /// The top of the working tree that `dir` is in or, for a git directory, that it names.
-fn top_level(dir: &Path) -> Result<Option<PathBuf>, ResolveError> {
-    let output = git_command(None)
+fn top_level(dir: &Path, upgrader: Option<&Upgrader>) -> Result<Option<PathBuf>, ResolveError> {
+    let mut command = git_command(None);
+    command
         .arg("-C")
         .arg(dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .map_err(ResolveError::Io)?;
+        .args(["rev-parse", "--show-toplevel"]);
+    let output = output_guarded(&mut command, upgrader).map_err(ResolveError::Io)?;
     let top = String::from_utf8_lossy(&output.stdout);
     let top = top.trim();
     if !output.status.success() || top.is_empty() {
@@ -523,7 +622,18 @@ fn run_clone(
         .args(["-c", "protocol.ext.allow=never", "clone", "--"])
         .arg(url)
         .arg(destination);
-    run_cancellable_git(command, "git clone", None, false, is_stopping).map(drop)
+    run_cancellable_git(command, "git clone", None, false, None, is_stopping).map(drop)
+}
+
+fn spawn_guarded(command: &mut Command, upgrader: Option<&Upgrader>) -> io::Result<Child> {
+    let _guard = upgrader.map(Upgrader::hold_off);
+    command.spawn()
+}
+
+fn output_guarded(command: &mut Command, upgrader: Option<&Upgrader>) -> io::Result<Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = spawn_guarded(command, upgrader)?;
+    child.wait_with_output()
 }
 
 fn run_cancellable_git(
@@ -531,6 +641,7 @@ fn run_cancellable_git(
     label: &str,
     deadline: Option<Instant>,
     capture_stdout: bool,
+    upgrader: Option<&Upgrader>,
     is_stopping: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
     command
@@ -550,7 +661,7 @@ fn run_cancellable_git(
         });
     }
     let failed = |error: io::Error| format!("cannot run `{label}`: {error}");
-    let mut git = command.spawn().map_err(failed)?;
+    let mut git = spawn_guarded(&mut command, upgrader).map_err(failed)?;
     let stdout_reader = git.stdout.take().map(|mut pipe| {
         thread::spawn(move || {
             let mut stdout = Vec::new();

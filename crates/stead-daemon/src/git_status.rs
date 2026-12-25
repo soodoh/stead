@@ -26,6 +26,7 @@ use crate::database::{
 use crate::profile::ProfileSource;
 use crate::projects::git::{self, RepoStatus, ResolveError};
 use crate::settings::sections::Git;
+use crate::upgrade::Upgrader;
 use crate::view_activity::ViewActivityTracker;
 
 /// How often local `git status` refreshes for a Project or Thread directory that is viewed.
@@ -110,6 +111,7 @@ impl Monitor {
         clock: Clock,
         profiles: ProfileSource,
         view_activity: Arc<ViewActivityTracker>,
+        upgrader: Arc<Upgrader>,
         notifier: &Notifier,
         notifications: Notifications,
     ) -> std::io::Result<Self> {
@@ -147,6 +149,7 @@ impl Monitor {
                     clock,
                     profiles,
                     view_activity,
+                    upgrader,
                     event_tx: loop_tx,
                     stopping: loop_stopping,
                     last_fetch_attempt: BTreeMap::new(),
@@ -216,45 +219,74 @@ impl Target {
     }
 }
 
+struct StatusTimers {
+    next_unviewed: Instant,
+    next_viewed: Option<Instant>,
+}
+
+impl StatusTimers {
+    fn new(now: Instant, has_viewed: bool) -> Self {
+        Self {
+            next_unviewed: now + UNVIEWED_STATUS_INTERVAL,
+            next_viewed: has_viewed
+                .then(|| now.checked_add(VIEWED_STATUS_INTERVAL))
+                .flatten(),
+        }
+    }
+
+    fn reset_all(&mut self, after: Instant, has_viewed: bool) {
+        self.next_unviewed = after + UNVIEWED_STATUS_INTERVAL;
+        self.next_viewed = has_viewed
+            .then(|| after.checked_add(VIEWED_STATUS_INTERVAL))
+            .flatten();
+    }
+
+    fn reset_viewed(&mut self, after: Instant, has_viewed: bool) {
+        self.next_viewed = has_viewed
+            .then(|| after.checked_add(VIEWED_STATUS_INTERVAL))
+            .flatten();
+    }
+
+    fn earliest(&self, next_fetch: Option<Instant>) -> Instant {
+        [Some(self.next_unviewed), self.next_viewed, next_fetch]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(self.next_unviewed)
+    }
+}
+
 struct MonitorState {
     database: Arc<Database>,
     clock: Clock,
     profiles: ProfileSource,
     view_activity: Arc<ViewActivityTracker>,
+    upgrader: Arc<Upgrader>,
     event_tx: Sender<Event>,
     stopping: Arc<AtomicBool>,
     /// When the last fetch attempt was dispatched per resolved repository key.
     last_fetch_attempt: BTreeMap<RepoKey, Instant>,
     /// Repositories with a fetch currently running, paired with their cancellation handle.
     in_flight: BTreeMap<RepoKey, InFlightFetch>,
-    /// Cached canonical common repo root per working directory, cleared when targets change so a
-    /// replaced directory is re-resolved.
-    repo_keys_by_dir: BTreeMap<PathBuf, RepoKey>,
+    /// Cached canonical common repo root per working directory (`None` when confirmed non-git),
+    /// cleared when targets change or when a previously non-git directory reports a valid status.
+    repo_keys_by_dir: BTreeMap<PathBuf, Option<RepoKey>>,
 }
 
 impl MonitorState {
     fn run(&mut self, rx: mpsc::Receiver<Event>) {
         let mut targets = self.load_targets();
-        let now = Instant::now();
-        self.refresh_statuses(&targets, Filter::All);
-        let mut next_viewed_status: Option<Instant> = None;
-        let mut next_unviewed_status = now + UNVIEWED_STATUS_INTERVAL;
+        let mut timers = StatusTimers::new(Instant::now(), false);
+        self.refresh_all(&targets, &mut timers);
         let mut next_fetch = self.dispatch_due_fetches(&targets);
-        if self.has_live_viewed_target(&targets) {
-            next_viewed_status = now.checked_add(VIEWED_STATUS_INTERVAL);
-        }
 
         loop {
             if self.stopping.load(Ordering::SeqCst) {
                 return;
             }
-            let now = Instant::now();
-            let deadline = [Some(next_unviewed_status), next_viewed_status, next_fetch]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(next_unviewed_status);
-            let wait = deadline.saturating_duration_since(now);
+            let wait = timers
+                .earliest(next_fetch)
+                .saturating_duration_since(Instant::now());
             match rx.recv_timeout(wait) {
                 Ok(first) => {
                     let mut reload_targets = false;
@@ -294,27 +326,26 @@ impl MonitorState {
                             let _ = flight.handle.join();
                         }
                     }
-                    let after = Instant::now();
                     if reload_targets {
                         self.repo_keys_by_dir.clear();
                         targets = self.load_targets();
-                        self.refresh_statuses(&targets, Filter::All);
-                        next_unviewed_status = after + UNVIEWED_STATUS_INTERVAL;
-                        next_viewed_status = self
-                            .has_live_viewed_target(&targets)
-                            .then(|| after.checked_add(VIEWED_STATUS_INTERVAL))
-                            .flatten();
+                        self.refresh_all(&targets, &mut timers);
                     } else if refresh_viewed {
                         let (viewed_projects, viewed_threads) = self.view_activity.viewed_targets();
-                        self.refresh_statuses(
-                            &targets,
-                            Filter::Viewed(&viewed_projects, &viewed_threads),
-                        );
-                        next_viewed_status = targets
+                        let filter = if finished_repos.is_empty() {
+                            Filter::Viewed(&viewed_projects, &viewed_threads)
+                        } else {
+                            Filter::ViewedOrRepos(
+                                &viewed_projects,
+                                &viewed_threads,
+                                &finished_repos,
+                            )
+                        };
+                        self.refresh_statuses(&targets, filter);
+                        let has_viewed = targets
                             .iter()
-                            .any(|t| t.is_viewed(&viewed_projects, &viewed_threads))
-                            .then(|| after.checked_add(VIEWED_STATUS_INTERVAL))
-                            .flatten();
+                            .any(|t| t.is_viewed(&viewed_projects, &viewed_threads));
+                        timers.reset_viewed(Instant::now(), has_viewed);
                     } else if !finished_repos.is_empty() {
                         self.refresh_statuses(&targets, Filter::Repos(&finished_repos));
                     }
@@ -325,33 +356,32 @@ impl MonitorState {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
-                    if now >= next_unviewed_status {
+                    if now >= timers.next_unviewed {
                         targets = self.load_targets();
-                        self.refresh_statuses(&targets, Filter::All);
-                        next_unviewed_status = now + UNVIEWED_STATUS_INTERVAL;
-                        next_viewed_status = self
-                            .has_live_viewed_target(&targets)
-                            .then(|| now.checked_add(VIEWED_STATUS_INTERVAL))
-                            .flatten();
-                    } else if next_viewed_status.is_some_and(|at| now >= at) {
+                        self.refresh_all(&targets, &mut timers);
+                    } else if timers.next_viewed.is_some_and(|at| now >= at) {
                         let (viewed_projects, viewed_threads) = self.view_activity.viewed_targets();
-                        if targets
+                        let has_viewed = targets
                             .iter()
-                            .any(|t| t.is_viewed(&viewed_projects, &viewed_threads))
-                        {
+                            .any(|t| t.is_viewed(&viewed_projects, &viewed_threads));
+                        if has_viewed {
                             self.refresh_statuses(
                                 &targets,
                                 Filter::Viewed(&viewed_projects, &viewed_threads),
                             );
-                            next_viewed_status = now.checked_add(VIEWED_STATUS_INTERVAL);
-                        } else {
-                            next_viewed_status = None;
                         }
+                        timers.reset_viewed(Instant::now(), has_viewed);
                     }
                     next_fetch = self.dispatch_due_fetches(&targets);
                 }
             }
         }
+    }
+
+    fn refresh_all(&mut self, targets: &[Target], timers: &mut StatusTimers) {
+        self.refresh_statuses(targets, Filter::All);
+        let has_viewed = self.has_live_viewed_target(targets);
+        timers.reset_all(Instant::now(), has_viewed);
     }
 
     fn cancel_and_join_all_fetches(&mut self) {
@@ -408,10 +438,9 @@ impl MonitorState {
             let selected = match filter {
                 Filter::All => true,
                 Filter::Viewed(projects, threads) => target.is_viewed(projects, threads),
-                Filter::Repos(repos) => {
-                    !target.missing
-                        && target.dir.is_dir()
-                        && repos.contains(&self.resolve_repo_key(&target.dir))
+                Filter::Repos(repos) => self.target_in_repos(target, repos),
+                Filter::ViewedOrRepos(projects, threads, repos) => {
+                    target.is_viewed(projects, threads) || self.target_in_repos(target, repos)
                 }
             };
             if !selected {
@@ -423,12 +452,17 @@ impl MonitorState {
             } else {
                 status_cache
                     .entry(target.dir.as_path())
-                    .or_insert_with(|| inspect_dir(&target.dir))
+                    .or_insert_with(|| inspect_dir(&target.dir, &self.upgrader))
                     .clone()
             };
 
             let status = match outcome {
-                StatusOutcome::Available(status) => Some(status),
+                StatusOutcome::Available(status) => {
+                    if matches!(self.repo_keys_by_dir.get(&target.dir), Some(None)) {
+                        self.repo_keys_by_dir.remove(&target.dir);
+                    }
+                    Some(status)
+                }
                 StatusOutcome::Unavailable => None,
                 StatusOutcome::TransientError => continue,
             };
@@ -456,6 +490,14 @@ impl MonitorState {
         }
     }
 
+    fn target_in_repos(&mut self, target: &Target, repos: &BTreeSet<RepoKey>) -> bool {
+        !target.missing
+            && target.dir.is_dir()
+            && self
+                .resolve_repo_key(&target.dir)
+                .is_some_and(|key| repos.contains(&key))
+    }
+
     /// Cancels fetches for repos that are no longer viewed, dispatches due `git fetch` jobs
     /// strictly for repositories currently viewed via `view_activity`, and returns the earliest
     /// future instant when another fetch becomes due.
@@ -474,7 +516,7 @@ impl MonitorState {
             .retain(|_, last| now.duration_since(*last) < interval);
 
         let (viewed_projects, viewed_threads) = self.view_activity.viewed_targets();
-        let mut viewed_repos: BTreeMap<RepoKey, PathBuf> = BTreeMap::new();
+        let mut viewed_repos: BTreeMap<RepoKey, BTreeSet<PathBuf>> = BTreeMap::new();
         for target in targets {
             if !target.is_viewed(&viewed_projects, &viewed_threads)
                 || target.missing
@@ -482,10 +524,13 @@ impl MonitorState {
             {
                 continue;
             }
-            let repo_key = self.resolve_repo_key(&target.dir);
+            let Some(repo_key) = self.resolve_repo_key(&target.dir) else {
+                continue;
+            };
             viewed_repos
                 .entry(repo_key)
-                .or_insert_with(|| target.dir.clone());
+                .or_default()
+                .insert(target.dir.clone());
         }
 
         // Cancel any in-flight fetch whose repository is no longer viewed.
@@ -497,15 +542,18 @@ impl MonitorState {
 
         let home = (self.profiles.variables)("HOME");
         let mut next_due: Option<Instant> = None;
-        for (repo_key, dir) in viewed_repos {
+        for (repo_key, dirs) in viewed_repos {
             if self.in_flight.contains_key(&repo_key) {
                 continue;
             }
-            if let Some(&last) = self.last_fetch_attempt.get(&repo_key)
-                && let Some(due_at) = last.checked_add(interval)
-                && now < due_at
-            {
-                next_due = Some(next_due.map_or(due_at, |earliest| earliest.min(due_at)));
+            if let Some(&last) = self.last_fetch_attempt.get(&repo_key) {
+                // Cooldown entries retained above are still within `interval`, even when
+                // `last.checked_add(interval)` overflows `Instant`.
+                if let Some(due_at) = last.checked_add(interval)
+                    && now < due_at
+                {
+                    next_due = Some(next_due.map_or(due_at, |earliest| earliest.min(due_at)));
+                }
                 continue;
             }
             if self.in_flight.len() >= MAX_CONCURRENT_FETCHES {
@@ -514,19 +562,25 @@ impl MonitorState {
             let cancel = Arc::new(AtomicBool::new(false));
             let job_cancel = Arc::clone(&cancel);
             let job_stopping = Arc::clone(&self.stopping);
+            let job_upgrader = Arc::clone(&self.upgrader);
             let job_done = self.event_tx.clone();
             let job_key = repo_key.clone();
             let job_home = home.clone();
+            let dirs: Vec<PathBuf> = dirs.into_iter().collect();
             match thread::Builder::new()
                 .name("steady-git-fetch".to_owned())
                 .spawn(move || {
                     let is_stopping =
                         || job_stopping.load(Ordering::SeqCst) || job_cancel.load(Ordering::SeqCst);
-                    if let Err(error) = git::fetch(&dir, job_home.as_deref(), &is_stopping)
-                        && !is_stopping()
+                    if let Err(error) = git::fetch_targets(
+                        &dirs,
+                        job_home.as_deref(),
+                        Some(&job_upgrader),
+                        &is_stopping,
+                    ) && !is_stopping()
                     {
                         tracing::debug!(
-                            dir = %dir.display(),
+                            repo = %job_key.0.display(),
                             %error,
                             "background git fetch failed"
                         );
@@ -549,18 +603,26 @@ impl MonitorState {
         next_due
     }
 
-    fn resolve_repo_key(&mut self, dir: &Path) -> RepoKey {
+    fn resolve_repo_key(&mut self, dir: &Path) -> Option<RepoKey> {
         if let Some(cached) = self.repo_keys_by_dir.get(dir) {
             return cached.clone();
         }
-        let path = git::resolve_repo(dir)
-            .map(PathBuf::from)
-            .ok()
-            .or_else(|| std::fs::canonicalize(dir).ok())
-            .unwrap_or_else(|| dir.to_path_buf());
-        let key = RepoKey(path);
-        self.repo_keys_by_dir.insert(dir.to_path_buf(), key.clone());
-        key
+        match git::resolve_repo_with_upgrader(dir, Some(&self.upgrader)) {
+            Ok(path) => {
+                let key = RepoKey(PathBuf::from(path));
+                self.repo_keys_by_dir
+                    .insert(dir.to_path_buf(), Some(key.clone()));
+                Some(key)
+            }
+            Err(ResolveError::NotAGitRepository) => {
+                self.repo_keys_by_dir.insert(dir.to_path_buf(), None);
+                None
+            }
+            Err(error) => {
+                tracing::debug!(dir = %dir.display(), %error, "cannot resolve git repository");
+                None
+            }
+        }
     }
 }
 
@@ -568,6 +630,11 @@ enum Filter<'a> {
     All,
     Viewed(&'a BTreeSet<ProjectId>, &'a BTreeSet<ThreadId>),
     Repos(&'a BTreeSet<RepoKey>),
+    ViewedOrRepos(
+        &'a BTreeSet<ProjectId>,
+        &'a BTreeSet<ThreadId>,
+        &'a BTreeSet<RepoKey>,
+    ),
 }
 
 #[derive(Clone)]
@@ -577,8 +644,8 @@ enum StatusOutcome {
     TransientError,
 }
 
-fn inspect_dir(dir: &Path) -> StatusOutcome {
-    match git::status(dir) {
+fn inspect_dir(dir: &Path, upgrader: &Upgrader) -> StatusOutcome {
+    match git::status(dir, Some(upgrader)) {
         Ok(status) => StatusOutcome::Available(status),
         Err(ResolveError::NotAGitRepository) => StatusOutcome::Unavailable,
         Err(error) => {

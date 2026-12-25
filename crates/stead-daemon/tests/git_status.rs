@@ -143,7 +143,7 @@ fn git_status_reports_branch_dirty_ahead_behind_and_detached_head() {
 
     // Clean checkout in sync with origin/main.
     assert_eq!(
-        git::status(&work).unwrap(),
+        git::status(&work, None).unwrap(),
         RepoStatus {
             branch: Some("main".to_owned()),
             dirty_count: 0,
@@ -160,7 +160,7 @@ fn git_status_reports_branch_dirty_ahead_behind_and_detached_head() {
     run_git(&work, &["commit", "-m", "local 1"]);
     run_git(&work, &["mv", "a.txt", "b.txt"]);
     assert_eq!(
-        git::status(&work).unwrap(),
+        git::status(&work, None).unwrap(),
         RepoStatus {
             branch: Some("main".to_owned()),
             dirty_count: 3,
@@ -181,11 +181,11 @@ fn git_status_reports_branch_dirty_ahead_behind_and_detached_head() {
     run_git(&seed, &["push", "origin", "main"]);
 
     // Before fetch, behind is still 0.
-    assert_eq!(git::status(&work).unwrap().behind, Some(0));
+    assert_eq!(git::status(&work, None).unwrap().behind, Some(0));
 
-    git::fetch(&work, None, &|| false).unwrap();
+    git::fetch(&work, None, None, &|| false).unwrap();
     assert_eq!(
-        git::status(&work).unwrap(),
+        git::status(&work, None).unwrap(),
         RepoStatus {
             branch: Some("main".to_owned()),
             dirty_count: 2,
@@ -197,7 +197,7 @@ fn git_status_reports_branch_dirty_ahead_behind_and_detached_head() {
     // Detached HEAD reports branch: None and no upstream ahead/behind.
     run_git(&work, &["checkout", "--detach", "HEAD"]);
     assert_eq!(
-        git::status(&work).unwrap(),
+        git::status(&work, None).unwrap(),
         RepoStatus {
             branch: None,
             dirty_count: 2,
@@ -209,7 +209,7 @@ fn git_status_reports_branch_dirty_ahead_behind_and_detached_head() {
     // A branch with no upstream reports ahead/behind as None.
     run_git(&work, &["checkout", "-b", "local-only"]);
     assert_eq!(
-        git::status(&work).unwrap(),
+        git::status(&work, None).unwrap(),
         RepoStatus {
             branch: Some("local-only".to_owned()),
             dirty_count: 2,
@@ -222,7 +222,7 @@ fn git_status_reports_branch_dirty_ahead_behind_and_detached_head() {
     let plain = tmp.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
     assert!(matches!(
-        git::status(&plain),
+        git::status(&plain, None),
         Err(ResolveError::NotAGitRepository)
     ));
 }
@@ -235,7 +235,7 @@ fn git_status_handles_unborn_branch_and_fetch_skips_repo_without_remote() {
     run_git(&repo, &["init", "--initial-branch=main"]);
     fs::write(repo.join("hello.txt"), "hi\n").unwrap();
     assert_eq!(
-        git::status(&repo).unwrap(),
+        git::status(&repo, None).unwrap(),
         RepoStatus {
             branch: Some("main".to_owned()),
             dirty_count: 1,
@@ -243,7 +243,7 @@ fn git_status_handles_unborn_branch_and_fetch_skips_repo_without_remote() {
             behind: None,
         }
     );
-    git::fetch(&repo, None, &|| false).unwrap();
+    git::fetch(&repo, None, None, &|| false).unwrap();
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn git_fetch_handles_non_origin_remote_without_tracking_branch() {
     let expected = run_git(&seed, &["rev-parse", "HEAD"]);
     run_git(&seed, &["push", bare.to_str().unwrap(), "main"]);
 
-    git::fetch(&work, None, &|| false).unwrap();
+    git::fetch(&work, None, None, &|| false).unwrap();
     let after = run_git(&work, &["rev-parse", "refs/remotes/upstream/main"]);
     assert_ne!(before, expected);
     assert_eq!(after, expected);
@@ -645,4 +645,183 @@ fn hot_reloading_fetch_interval_wakes_periodic_fetch_without_restart() {
     configure(&home, "[git]\nfetch_interval = \"1s\"\n");
     // Without hot-reload, this would wait 60s (far past PATIENCE = 25s).
     wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(2));
+}
+
+#[test]
+fn fetch_interval_overflowing_instant_does_not_loop() {
+    let home = Home::new();
+    configure(&home, "[git]\nfetch_interval = \"10000000000000000000s\"\n");
+    let tmp = TempDir::new("seam1-overflow");
+    let (_bare, seed, work) = init_bare_and_clone(tmp.path());
+
+    let _steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    let index = subscribe_index(&client);
+    let project_id = add_project(&client, &work);
+    wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(0));
+
+    let commit1 = push_commit(&seed, "c1.txt");
+    request_ok(
+        &client,
+        RequestBody::ViewActivity {
+            object: ViewedObject::Project {
+                project_id: project_id.clone(),
+            },
+            focused: true,
+            last_input: ts(1_700_000_000),
+        },
+    );
+    wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(1));
+    assert_eq!(run_git(&work, &["rev-parse", "origin/main"]), commit1);
+
+    let _commit2 = push_commit(&seed, "c2.txt");
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(
+        read_git_status(&client, index, project_id.as_str())
+            .unwrap()
+            .behind,
+        Some(1)
+    );
+    assert_eq!(run_git(&work, &["rev-parse", "origin/main"]), commit1);
+}
+
+#[test]
+fn multi_remote_viewed_project_and_worktree_thread_fetch_both_remotes() {
+    let home = Home::new();
+    configure(&home, "[git]\nfetch_interval = \"1s\"\n");
+    let tmp = TempDir::new("seam1-multi-remote");
+    let (origin_bare, seed_origin, work) = init_bare_and_clone(tmp.path());
+    let upstream_bare = tmp.path().join("upstream.git");
+    let seed_upstream = tmp.path().join("seed-upstream");
+    fs::create_dir_all(&upstream_bare).unwrap();
+    run_git(&upstream_bare, &["init", "--bare", "--initial-branch=main"]);
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            origin_bare.to_str().unwrap(),
+            seed_upstream.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &seed_upstream,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            upstream_bare.to_str().unwrap(),
+        ],
+    );
+    run_git(&seed_upstream, &["push", "origin", "main"]);
+
+    // Project checkout tracks `upstream/main`; linked worktree Thread tracks `origin/feat`.
+    run_git(
+        &work,
+        &["remote", "add", "upstream", upstream_bare.to_str().unwrap()],
+    );
+    run_git(&work, &["fetch", "upstream"]);
+    run_git(
+        &work,
+        &["branch", "--set-upstream-to=upstream/main", "main"],
+    );
+
+    run_git(&seed_origin, &["checkout", "-b", "feat"]);
+    run_git(&seed_origin, &["push", "-u", "origin", "feat"]);
+    run_git(&work, &["fetch", "origin"]);
+    let worktree = tmp.path().join("wt");
+    run_git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "--track",
+            "-b",
+            "feat",
+            worktree.to_str().unwrap(),
+            "origin/feat",
+        ],
+    );
+
+    let _steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    let index = subscribe_index(&client);
+    let project_id = add_project(&client, &work);
+    let thread_id = create_thread(&client, &worktree);
+    wait_git_status(&client, index, project_id.as_str(), |s| {
+        s.branch.as_deref() == Some("main") && s.behind == Some(0)
+    });
+    wait_git_status(&client, index, thread_id.as_str(), |s| {
+        s.branch.as_deref() == Some("feat") && s.behind == Some(0)
+    });
+
+    // View both Project and worktree Thread, then push to both remotes.
+    request_ok(
+        &client,
+        RequestBody::ViewActivity {
+            object: ViewedObject::Project {
+                project_id: project_id.clone(),
+            },
+            focused: true,
+            last_input: ts(1_700_000_000),
+        },
+    );
+    request_ok(
+        &client,
+        RequestBody::ViewActivity {
+            object: ViewedObject::Thread {
+                thread_id: thread_id.clone(),
+            },
+            focused: false,
+            last_input: ts(1_700_000_000),
+        },
+    );
+
+    push_commit(&seed_upstream, "up1.txt");
+    fs::write(seed_origin.join("feat1.txt"), "f1\n").unwrap();
+    run_git(&seed_origin, &["add", "feat1.txt"]);
+    run_git(&seed_origin, &["commit", "-m", "feat1"]);
+    run_git(&seed_origin, &["push", "origin", "feat"]);
+
+    wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(1));
+    wait_git_status(&client, index, thread_id.as_str(), |s| s.behind == Some(1));
+}
+
+#[test]
+fn viewing_non_git_thread_recovers_after_git_init() {
+    let home = Home::new();
+    configure(&home, "[git]\nfetch_interval = \"1s\"\n");
+    let tmp = TempDir::new("seam1-non-git");
+    let plain = tmp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+
+    let _steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    let index = subscribe_index(&client);
+    let thread_id = create_thread(&client, &plain);
+    request_ok(
+        &client,
+        RequestBody::ViewActivity {
+            object: ViewedObject::Thread {
+                thread_id: thread_id.clone(),
+            },
+            focused: true,
+            last_input: ts(1_700_000_000),
+        },
+    );
+    thread::sleep(Duration::from_millis(1_200));
+    assert!(read_git_status(&client, index, thread_id.as_str()).is_none());
+
+    run_git(&plain, &["init", "--initial-branch=main"]);
+    wait_git_status(&client, index, thread_id.as_str(), |s| {
+        s.branch.as_deref() == Some("main") && s.dirty_count == 0
+    });
 }

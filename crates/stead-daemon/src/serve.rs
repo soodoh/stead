@@ -395,6 +395,7 @@ impl Recovery for Steady {
             clock,
             self.profiles(),
             Arc::clone(&self.view_activity),
+            Arc::clone(&self.upgrader),
             &self.git_status_notifier,
             git_status_notifications,
         )?);
