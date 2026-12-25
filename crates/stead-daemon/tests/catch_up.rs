@@ -372,6 +372,7 @@ fn external_turns_are_detected_before_a_turn_and_replace_a_stale_headless_proces
             "user: First",
             "started",
             "assistant: One",
+            "context: 10/None",
             "completed",
             "ExternalCatchUp",
             "started",
@@ -381,17 +382,18 @@ fn external_turns_are_detected_before_a_turn_and_replace_a_stale_headless_proces
             "user: Second",
             "started",
             "assistant: Two",
+            "context: 10/None",
             "completed",
         ]
     );
-    assert_eq!(items[4].kind, ItemKind::ExternalCatchUp);
-    assert_eq!(items[4].origin, Origin::Live);
-    assert_eq!(items[4].turn_id, None);
-    for item in &items[5..=8] {
+    assert_eq!(items[5].kind, ItemKind::ExternalCatchUp);
+    assert_eq!(items[5].origin, Origin::Live);
+    assert_eq!(items[5].turn_id, None);
+    for item in &items[6..=9] {
         assert_eq!(item.origin, Origin::External, "{item:?}");
         assert_eq!(item.session_index, 0);
     }
-    for item in &items[9..] {
+    for item in &items[10..] {
         assert_eq!(item.origin, Origin::Live, "{item:?}");
     }
 
@@ -454,6 +456,7 @@ fn external_turns_are_detected_on_view_open_and_replace_a_stale_headless_process
             "user: First",
             "started",
             "assistant: One",
+            "context: 10/None",
             "completed",
             "ExternalCatchUp",
             "started",
@@ -462,8 +465,8 @@ fn external_turns_are_detected_on_view_open_and_replace_a_stale_headless_process
             "completed",
         ]
     );
-    assert_eq!(view_items[4].origin, Origin::Live);
-    for item in &view_items[5..=8] {
+    assert_eq!(view_items[5].origin, Origin::Live);
+    for item in &view_items[6..=9] {
         assert_eq!(item.origin, Origin::External);
     }
 
@@ -480,11 +483,12 @@ fn external_turns_are_detected_on_view_open_and_replace_a_stale_headless_process
     thread.send("Third");
     let final_items = thread.wait_for_turns(3);
     assert_eq!(
-        shape(&final_items)[9..],
+        shape(&final_items)[10..],
         [
             "user: Third",
             "started",
             "assistant: After view",
+            "context: 10/None",
             "completed"
         ]
     );
@@ -533,10 +537,12 @@ fn no_growth_keeps_the_running_process_and_writes_no_catch_up_item() {
             "user: First",
             "started",
             "assistant: One",
+            "context: 10/None",
             "completed",
             "user: Second",
             "started",
             "assistant: Two",
+            "context: 10/None",
             "completed",
         ]
     );
@@ -788,7 +794,7 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
         let items = thread.wait_for_turns(4);
 
         assert_eq!(
-            shape(&items)[8..],
+            shape(&items)[10..],
             [
                 "ExternalCatchUp",
                 "started",
@@ -798,10 +804,11 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
                 "user: Next turn",
                 "started",
                 "assistant: Kept external",
+                "context: 10/None",
                 "completed",
             ]
         );
-        for item in &items[9..=12] {
+        for item in &items[11..=14] {
             assert_eq!(item.origin, Origin::External);
         }
         let launches = claude.launches();
@@ -867,7 +874,7 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
         let (viewer, _) = home.connect();
         let viewed = Follower::follow(viewer, thread.thread_id.clone()).wait_for_turns(3);
         assert_eq!(
-            shape(&viewed)[8..],
+            shape(&viewed)[10..],
             [
                 "ExternalCatchUp",
                 "started",
@@ -985,7 +992,7 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
         let thread = Follower::follow(viewer, thread_id);
         let caught_up = thread.wait_for_turns(3);
         assert_eq!(
-            shape(&caught_up)[8..],
+            shape(&caught_up)[10..],
             [
                 "ExternalCatchUp",
                 "started",
@@ -1173,7 +1180,7 @@ done
             "started",
             "assistant: Started",
             "completed",
-            "started",
+            "started (harness)",
             "assistant: Bg done",
             "completed",
         ]
@@ -1319,7 +1326,7 @@ fn truncated_session_and_migrated_database_catch_up_cleanly() {
         let (viewer, _) = home.connect();
         let viewed = Follower::follow(viewer, thread.thread_id.clone()).wait_for_turns(3);
         assert_eq!(
-            shape(&viewed)[8..],
+            shape(&viewed)[10..],
             [
                 "ExternalCatchUp",
                 "started",

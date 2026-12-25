@@ -52,7 +52,8 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	},
 	{
 		"input": {
@@ -114,7 +115,8 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	},
 	{
 		"input": {
@@ -187,7 +189,8 @@
 					}
 				}
 			}
-		]
+		],
+		"updates": { "owner_activity": true }
 	},
 	{
 		"input": {

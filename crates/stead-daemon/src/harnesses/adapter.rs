@@ -5,10 +5,11 @@ use std::path::Path;
 
 use stead_harness::catalogue::Protocol;
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
+use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
     AcpAdapter, Adapter, AdapterOutput, Anchor, Capabilities, ClaudeAdapter, ClockTick, Command,
-    CommandId, LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream, PiAdapter,
-    StateBlob, StateError, TestedVersionRange,
+    CommandId, Event, LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream,
+    PiAdapter, StateBlob, StateError, TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -205,6 +206,20 @@ impl HarnessAdapter {
     /// [`Adapter::save_state`].
     pub fn save_state(&self) -> Result<StateBlob, StateError> {
         with!(self, adapter => adapter.save_state())
+    }
+
+    /// [`Adapter::open_requests`].
+    pub fn open_requests(&self) -> Vec<Event> {
+        with!(self, adapter => adapter.open_requests())
+    }
+
+    /// [`Adapter::check_answers`].
+    pub fn check_answers(
+        &self,
+        request_id: &RequestId,
+        answers: &[QuestionAnswer],
+    ) -> Result<(), AnswerError> {
+        with!(self, adapter => adapter.check_answers(request_id, answers))
     }
 }
 

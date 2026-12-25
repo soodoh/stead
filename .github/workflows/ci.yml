@@ -78,6 +78,7 @@ jobs:
             crates/stead-daemon/src/start.rs
             crates/stead-daemon/src/upgrade
             crates/stead-daemon/src/upgrade.rs
+            crates/stead-daemon/tests/approvals_and_subagents.rs
             crates/stead-daemon/tests/catch_up.rs
             crates/stead-daemon/tests/common/process.rs
             crates/stead-daemon/tests/durability.rs

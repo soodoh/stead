@@ -12,12 +12,48 @@ export type ApprovalAnswer = {
 /**
  * What was decided.
  */
-decision: ApprovalDecision, };
+decision: ApprovalDecision, 
+/**
+ * The [`ApprovalOption::id`] that was chosen, when the answer picked one of the request's
+ * options.
+ */
+option_id?: ApprovalOptionId | null, 
+/**
+ * What the user told the Harness along with the answer, such as why it was denied.
+ */
+message?: string | null, };
 
 /**
  * What became of an approval request.
  */
 export type ApprovalDecision = "allow_once" | "allow_always" | "deny" | "cancelled";
+
+/**
+ * One way to answer an [`ItemKind::ApprovalRequest`].
+ */
+export type ApprovalOption = { 
+/**
+ * The id to answer with, unique within the request.
+ */
+id: ApprovalOptionId, 
+/**
+ * What choosing it does.
+ */
+kind: ApprovalOptionKind, 
+/**
+ * Short text to show for it.
+ */
+label: string, };
+
+/**
+ * The id of an [`ApprovalOption`], unique within its approval request.
+ */
+export type ApprovalOptionId = string;
+
+/**
+ * What choosing an [`ApprovalOption`] does.
+ */
+export type ApprovalOptionKind = "allow_once" | "allow_always" | "deny_once" | "deny_always";
 
 /**
  * A file sent with a user message.
@@ -36,6 +72,47 @@ content_ref: ContentRef, };
  * The auth block of a [`Hello`].
  */
 export type Auth = { "type": "local" } | { "type": "unsupported" };
+
+/**
+ * One thing a Harness keeps running after the Turn that started it moved on or ended.
+ */
+export type BackgroundWork = { 
+/**
+ * Identifies the entry, also to stop it via
+ * [`RequestBody::BackgroundWorkStop`](crate::request::RequestBody::BackgroundWorkStop).
+ */
+id: BackgroundWorkId, 
+/**
+ * What sort of work it is.
+ */
+kind: BackgroundWorkKind, 
+/**
+ * Short human-readable description.
+ */
+description: string, 
+/**
+ * When it started, if the Harness says so.
+ */
+started_at?: Timestamp | null, };
+
+/**
+ * A Harness's identifier for one entry of its Background work.
+ */
+export type BackgroundWorkId = string;
+
+/**
+ * What sort of [`BackgroundWork`] an entry is.
+ */
+export type BackgroundWorkKind = "command" | "monitor" | "subagent" | "other";
+
+/**
+ * What is known about a Thread's Background work.
+ */
+export type BackgroundWorkReport = { "type": "not_reported" } | { "type": "reported", 
+/**
+ * All of it. Empty means that nothing is running.
+ */
+entries: Array<BackgroundWork>, };
 
 /**
  * The build of a `stead` or Steady binary: the workspace version and the git commit it
@@ -216,7 +293,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work";
 
 /**
  * Why a Handoff was needed.
@@ -228,6 +305,32 @@ export type HandoffReason = "profile_switch" | "fork" | "rewind" | "recovery";
  * It is opaque to the protocol, and Steady uses it for catch-up and Fork translation.
  */
 export type HarnessAnchor = string;
+
+/**
+ * A slash command or skill that a Thread's running Harness advertises.
+ */
+export type HarnessCommand = { 
+/**
+ * Its name, without the leading `/` or `$`.
+ */
+name: string, 
+/**
+ * Whether it is a command or a skill.
+ */
+kind: HarnessCommandKind, 
+/**
+ * What it does, if the Harness says.
+ */
+description?: string | null, 
+/**
+ * What to type after the name, such as `[instructions]`.
+ */
+argument_hint?: string | null, };
+
+/**
+ * Whether a [`HarnessCommand`] is a command or a skill.
+ */
+export type HarnessCommandKind = "command" | "skill";
 
 /**
  * The id the Harness gave an approval request or a question. It stays the same when the
@@ -345,7 +448,12 @@ rewound_by?: RewindId | null,
 /**
  * How the item was answered, for items that wait on the user.
  */
-resolution?: Resolution | null, } & ({ "type": "turn_started" } | { "type": "turn_finished", 
+resolution?: Resolution | null, } & ({ "type": "turn_started", 
+/**
+ * Why the Turn started. Omitted on the wire when it is a message, so older entries
+ * with no cause still decode as [`TurnCause::Message`].
+ */
+cause?: TurnCause | null, } | { "type": "turn_finished", 
 /**
  * How it ended.
  */
@@ -421,7 +529,15 @@ title: string,
 /**
  * Whether the Harness takes [`ApprovalDecision::AllowAlways`] as an answer.
  */
-can_always_allow: boolean, } | { "type": "question", 
+can_always_allow: boolean, 
+/**
+ * Why the Harness asks, if it says so.
+ */
+reason?: string | null, 
+/**
+ * The possible answers the Harness offered, in the order to show them.
+ */
+options?: Array<ApprovalOption> | null, } | { "type": "question", 
 /**
  * The Harness's id for the question.
  */
@@ -460,9 +576,9 @@ end_ref: CheckpointRef, } | { "type": "context_usage",
  */
 used_tokens: number, 
 /**
- * The most tokens it can hold.
+ * The most tokens it can hold, if known.
  */
-window_tokens: number, } | { "type": "subagent_started", 
+window_tokens?: number | null, } | { "type": "subagent_started", 
 /**
  * The Subagent, which the items it produces have as their scope.
  */
@@ -565,7 +681,7 @@ export type ItemId = string;
 /**
  * Where an item's work has got to.
  */
-export type ItemStatus = "pending" | "in_progress" | "completed" | "failed";
+export type ItemStatus = "pending" | "in_progress" | "completed" | "failed" | "stopped";
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
@@ -644,9 +760,9 @@ todos: Array<Todo>, } | { "type": "set_context_usage",
  */
 used_tokens: number, 
 /**
- * The most tokens it can hold now.
+ * The most tokens it can hold now, if known.
  */
-window_tokens: number, } | { "type": "set_anchor", 
+window_tokens?: number | null, } | { "type": "set_anchor", 
 /**
  * The Harness's id.
  */
@@ -976,7 +1092,51 @@ subagent_id: SubagentId,
 /**
  * The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
  */
-text: string, } | { "type": "settings_schema" } | { "type": "settings_text" } | { "type": "settings_edit", 
+text: string, } | { "type": "approval_answer", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The Harness's id for the approval request.
+ */
+request_id: HarnessRequestId, 
+/**
+ * The option chosen from the request's options.
+ */
+option_id: ApprovalOptionId, 
+/**
+ * Optional message sent along with the answer, such as why it was denied.
+ */
+message?: string | null, } | { "type": "question_answer", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The Harness's id for the question.
+ */
+request_id: HarnessRequestId, 
+/**
+ * One answer to each of the question's prompts.
+ */
+answers: Array<PromptAnswer>, } | { "type": "question_dismiss", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The Harness's id for the question.
+ */
+request_id: HarnessRequestId, } | { "type": "background_work_stop", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The entry's id, as reported in the Thread's Environment index record.
+ */
+work_id: BackgroundWorkId, } | { "type": "settings_schema" } | { "type": "settings_text" } | { "type": "settings_edit", 
 /**
  * The revision that the edits are for.
  */
@@ -1170,7 +1330,7 @@ item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "threa
 /**
  * The Thread as it is now.
  */
-thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_marked_read" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "settings_schema", 
+thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_marked_read" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -1662,9 +1822,9 @@ export type ThreadRelation = "delegated";
 /**
  * What a Thread is doing.
  *
- * Later work adds states, so matches outside this crate need a wildcard arm.
+ * Later work may add states, so matches outside this crate need a wildcard arm.
  */
-export type ThreadState = "idle" | "working";
+export type ThreadState = "idle" | "working" | "waiting_on_user" | "waiting_for_reset" | "setup_failed" | "interrupted";
 
 /**
  * An instant, to the millisecond, between years 0000 and 9999 UTC.
@@ -1701,6 +1861,16 @@ export type ToolCallId = string;
  * What sort of tool a tool call used.
  */
 export type ToolKind = "command" | "edit" | "read" | "search" | "mcp" | "other";
+
+/**
+ * Why a Turn started.
+ */
+export type TurnCause = { "type": "message" } | { "type": "background_work", 
+/**
+ * The entries known to have ended, with their descriptions. Empty when the work goes on
+ * or when the Harness doesn't say which entry it was.
+ */
+finished: Array<BackgroundWork>, } | { "type": "harness" };
 
 /**
  * A Steady-assigned Turn id (a ULID).

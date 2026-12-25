@@ -9,9 +9,13 @@ use std::fmt::Debug;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{ErrorCode, RequestBody, ResponseBody};
 use stead_protocol::thread::{
-    AccessLevel, RunId, Thread, ThreadOptions, ThreadParent, ThreadState,
+    AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, RunId,
+    Thread, ThreadOptions, ThreadParent, ThreadState,
 };
-use stead_protocol::thread_log::{ItemId, SubagentId, ThreadId};
+use stead_protocol::thread_log::{
+    ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, SubagentId,
+    ThreadId,
+};
 
 const THREAD_ID: &str = "01KCRT0000THREAD0000000001";
 const PROJECT_ID: &str = "01KCRT0000PROJECT000000001";
@@ -236,9 +240,28 @@ fn only_thread_list_is_a_plain_request() {
             subagent_id: SubagentId::new(SUBAGENT_ID),
         },
         RequestBody::SubagentSteer {
-            thread_id,
+            thread_id: thread_id.clone(),
             subagent_id: SubagentId::new(SUBAGENT_ID),
             text: "Hello".to_owned(),
+        },
+        RequestBody::ApprovalAnswer {
+            thread_id: thread_id.clone(),
+            request_id: HarnessRequestId::new("req-1"),
+            option_id: ApprovalOptionId::new("allow"),
+            message: None,
+        },
+        RequestBody::QuestionAnswer {
+            thread_id: thread_id.clone(),
+            request_id: HarnessRequestId::new("req-2"),
+            answers: vec![],
+        },
+        RequestBody::QuestionDismiss {
+            thread_id: thread_id.clone(),
+            request_id: HarnessRequestId::new("req-2"),
+        },
+        RequestBody::BackgroundWorkStop {
+            thread_id,
+            work_id: BackgroundWorkId::new("bg-1"),
         },
     ] {
         assert!(body.mutates(), "{body:?}");
@@ -335,7 +358,111 @@ fn a_refused_thread_request_says_why() {
         (ErrorCode::ThreadWorking, "thread_working"),
         (ErrorCode::ProfileUnavailable, "profile_unavailable"),
         (ErrorCode::UnsupportedOption, "unsupported_option"),
+        (ErrorCode::UnknownRequestId, "unknown_request_id"),
+        (ErrorCode::AlreadyAnswered, "already_answered"),
+        (ErrorCode::InvalidAnswer, "invalid_answer"),
+        (ErrorCode::UnsupportedCapability, "unsupported_capability"),
+        (ErrorCode::UnknownSubagent, "unknown_subagent"),
+        (ErrorCode::UnknownBackgroundWork, "unknown_background_work"),
     ] {
         assert_golden(code, json!(name));
     }
+}
+
+#[test]
+fn approvals_questions_background_work_and_m2_states_match_the_wire() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    assert_golden(
+        RequestBody::ApprovalAnswer {
+            thread_id: thread_id.clone(),
+            request_id: HarnessRequestId::new("req-1"),
+            option_id: ApprovalOptionId::new("deny"),
+            message: Some("Use mktemp instead".to_owned()),
+        },
+        json!({
+            "type": "approval_answer",
+            "thread_id": THREAD_ID,
+            "request_id": "req-1",
+            "option_id": "deny",
+            "message": "Use mktemp instead",
+        }),
+    );
+    assert_golden(
+        RequestBody::QuestionAnswer {
+            thread_id: thread_id.clone(),
+            request_id: HarnessRequestId::new("req-2"),
+            answers: vec![PromptAnswer {
+                prompt_id: PromptId::new("1"),
+                choices: vec![ChoiceId::new("sqlite")],
+                other: None,
+            }],
+        },
+        json!({
+            "type": "question_answer",
+            "thread_id": THREAD_ID,
+            "request_id": "req-2",
+            "answers": [{ "prompt_id": "1", "choices": ["sqlite"] }],
+        }),
+    );
+    assert_golden(
+        RequestBody::QuestionDismiss {
+            thread_id: thread_id.clone(),
+            request_id: HarnessRequestId::new("req-2"),
+        },
+        json!({
+            "type": "question_dismiss",
+            "thread_id": THREAD_ID,
+            "request_id": "req-2",
+        }),
+    );
+    assert_golden(
+        RequestBody::BackgroundWorkStop {
+            thread_id,
+            work_id: BackgroundWorkId::new("bg-1"),
+        },
+        json!({
+            "type": "background_work_stop",
+            "thread_id": THREAD_ID,
+            "work_id": "bg-1",
+        }),
+    );
+    for (response, name) in [
+        (ResponseBody::ApprovalAnswered, "approval_answered"),
+        (ResponseBody::QuestionAnswered, "question_answered"),
+        (ResponseBody::QuestionDismissed, "question_dismissed"),
+        (
+            ResponseBody::BackgroundWorkStopRequested,
+            "background_work_stop_requested",
+        ),
+    ] {
+        assert_golden(response, json!({ "type": name }));
+    }
+    for (state, name) in [
+        (ThreadState::Idle, "idle"),
+        (ThreadState::Working, "working"),
+        (ThreadState::WaitingOnUser, "waiting_on_user"),
+        (ThreadState::WaitingForReset, "waiting_for_reset"),
+        (ThreadState::SetupFailed, "setup_failed"),
+        (ThreadState::Interrupted, "interrupted"),
+    ] {
+        assert_golden(state, json!(name));
+    }
+    assert_golden(
+        BackgroundWorkReport::NotReported,
+        json!({ "type": "not_reported" }),
+    );
+    assert_golden(
+        BackgroundWorkReport::Reported {
+            entries: vec![BackgroundWork {
+                id: BackgroundWorkId::new("bg-1"),
+                kind: BackgroundWorkKind::Monitor,
+                description: "watch tests".to_owned(),
+                started_at: None,
+            }],
+        },
+        json!({
+            "type": "reported",
+            "entries": [{ "id": "bg-1", "kind": "monitor", "description": "watch tests" }],
+        }),
+    );
 }

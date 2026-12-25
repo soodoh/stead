@@ -3,13 +3,22 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Timestamp;
 use crate::project::ProjectId;
 use crate::string_id::string_id;
 use crate::thread_log::{ItemId, ThreadId};
 
+/// The Environment index record kind for Threads.
+pub const THREAD_RECORD_KIND: &str = "thread";
+
 string_id!(
     /// The id of a Run: one execution of a Workflow.
     RunId
+);
+
+string_id!(
+    /// A Harness's identifier for one entry of its Background work.
+    BackgroundWorkId
 );
 
 /// A Thread's metadata.
@@ -50,7 +59,7 @@ pub struct Thread {
 
 /// What a Thread is doing.
 ///
-/// Later work adds states, so matches outside this crate need a wildcard arm.
+/// Later work may add states, so matches outside this crate need a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +69,89 @@ pub enum ThreadState {
     Idle,
     /// A Turn is running, or is about to: Steady has accepted a message that starts one.
     Working,
+    /// An approval request or blocking question waits for the user.
+    WaitingOnUser,
+    /// The Harness reached a usage limit and waits for it to reset.
+    WaitingForReset,
+    /// The Worktree setup command failed.
+    SetupFailed,
+    /// A Turn was interrupted before it finished.
+    Interrupted,
+}
+
+/// One thing a Harness keeps running after the Turn that started it moved on or ended.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BackgroundWork {
+    /// Identifies the entry, also to stop it via
+    /// [`RequestBody::BackgroundWorkStop`](crate::request::RequestBody::BackgroundWorkStop).
+    pub id: BackgroundWorkId,
+    /// What sort of work it is.
+    pub kind: BackgroundWorkKind,
+    /// Short human-readable description.
+    pub description: String,
+    /// When it started, if the Harness says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+}
+
+/// What sort of [`BackgroundWork`] an entry is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BackgroundWorkKind {
+    /// A shell command.
+    Command,
+    /// Something that watches for events and reports them to the agent.
+    Monitor,
+    /// A Subagent.
+    Subagent,
+    /// Any other work.
+    Other,
+}
+
+/// What is known about a Thread's Background work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BackgroundWorkReport {
+    /// The Harness doesn't say, so something may be running.
+    #[default]
+    NotReported,
+    /// The Harness says what is running.
+    Reported {
+        /// All of it. Empty means that nothing is running.
+        entries: Vec<BackgroundWork>,
+    },
+}
+
+/// A slash command or skill that a Thread's running Harness advertises.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct HarnessCommand {
+    /// Its name, without the leading `/` or `$`.
+    pub name: String,
+    /// Whether it is a command or a skill.
+    pub kind: HarnessCommandKind,
+    /// What it does, if the Harness says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What to type after the name, such as `[instructions]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+}
+
+/// Whether a [`HarnessCommand`] is a command or a skill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HarnessCommandKind {
+    /// A slash command.
+    Command,
+    /// A skill.
+    Skill,
 }
 
 /// How much an agent may do without asking.

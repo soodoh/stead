@@ -1,0 +1,446 @@
+[
+	{
+		"input": {
+			"event": { "type": "turn_started" }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		],
+		"updates": { "owner_activity": true }
+	},
+	{
+		"input": {
+			"event": {
+				"type": "subagent_started",
+				"subagent": "s1",
+				"call_id": "c1",
+				"description": "Research repo"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000004",
+						"session_index": 0,
+						"origin": "live",
+						"type": "subagent_started",
+						"subagent_id": "00000000000000000000000003",
+						"description": "Research repo",
+						"harness_ids": ["s1", "c1"],
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s1",
+				"type": "model_changed",
+				"model": "claude-haiku-4-5"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000004",
+						"session_index": 0,
+						"origin": "live",
+						"type": "subagent_started",
+						"subagent_id": "00000000000000000000000003",
+						"description": "Research repo",
+						"harness_ids": ["s1", "c1"],
+						"model": "claude-haiku-4-5",
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s1",
+				"type": "subagent_started",
+				"subagent": "s2",
+				"call_id": "c2",
+				"description": "Inspect module"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000006",
+						"scope": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "subagent_started",
+						"subagent_id": "00000000000000000000000005",
+						"description": "Inspect module",
+						"harness_ids": ["s2", "c2"],
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s2",
+				"type": "subagent_started",
+				"subagent": "s3",
+				"description": "Read file"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000008",
+						"scope": "00000000000000000000000005",
+						"session_index": 0,
+						"origin": "live",
+						"type": "subagent_started",
+						"subagent_id": "00000000000000000000000007",
+						"description": "Read file",
+						"harness_ids": ["s3"],
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s3",
+				"type": "tool_call_started",
+				"call_id": "tc-1",
+				"tool_name": "Read",
+				"tool_kind": "read",
+				"input": { "path": "src/lib.rs" },
+				"title": "Read src/lib.rs"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000009",
+						"scope": "00000000000000000000000007",
+						"session_index": 0,
+						"origin": "live",
+						"type": "tool_call",
+						"call_id": "tc-1",
+						"tool_name": "Read",
+						"tool_kind": "read",
+						"input": { "path": "src/lib.rs" },
+						"title": "Read src/lib.rs",
+						"output": "",
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s3",
+				"type": "tool_call_finished",
+				"call_id": "tc-1",
+				"status": "completed",
+				"result": "ok"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000009",
+					"patch": { "type": "append_output", "output": "ok" }
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000009",
+					"patch": { "type": "set_status", "status": "completed" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s2",
+				"type": "subagent_finished",
+				"subagent": "s3",
+				"outcome": { "type": "completed" },
+				"result": "Found it"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000A",
+						"scope": "00000000000000000000000007",
+						"session_index": 0,
+						"origin": "live",
+						"type": "assistant_message",
+						"text": "Found it"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "0000000000000000000000000A",
+					"patch": { "type": "set_status", "status": "completed" }
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000008",
+					"patch": { "type": "set_status", "status": "completed" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s1",
+				"type": "subagent_finished",
+				"subagent": "s2",
+				"outcome": { "type": "stopped" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000006",
+					"patch": { "type": "set_status", "status": "stopped" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s2",
+				"type": "notice",
+				"level": "info",
+				"text": "Late message after stop"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000B",
+						"scope": "00000000000000000000000005",
+						"session_index": 0,
+						"origin": "live",
+						"type": "notice",
+						"level": "info",
+						"text": "Late message after stop"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s1",
+				"type": "subagent_started",
+				"subagent": "s2",
+				"call_id": "c2-again",
+				"description": "Inspect module"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000006",
+						"scope": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "subagent_started",
+						"subagent_id": "00000000000000000000000005",
+						"description": "Inspect module",
+						"harness_ids": ["s2", "c2", "c2-again"],
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s1",
+				"type": "subagent_finished",
+				"subagent": "s2",
+				"outcome": { "type": "failed", "error": "boom" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000006",
+					"patch": { "type": "set_status", "status": "failed" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s1",
+				"type": "assistant_message_started",
+				"message_id": "m-s1"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000C",
+						"scope": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "assistant_message",
+						"text": ""
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s1",
+				"type": "assistant_text_delta",
+				"message_id": "m-s1",
+				"delta": "Done researching"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "0000000000000000000000000C",
+					"patch": { "type": "append_text", "text": "Done researching" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "s1",
+				"type": "assistant_message_finished",
+				"message_id": "m-s1"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "0000000000000000000000000C",
+					"patch": { "type": "set_status", "status": "completed" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "subagent_finished",
+				"subagent": "s1",
+				"outcome": { "type": "completed" },
+				"result": "Duplicate summary"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000004",
+					"patch": { "type": "set_status", "status": "completed" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": { "type": "turn_finished", "outcome": { "type": "completed" } }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000D",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": { "type": "completed" }
+					}
+				}
+			}
+		],
+		"updates": { "owner_activity": true }
+	}
+]

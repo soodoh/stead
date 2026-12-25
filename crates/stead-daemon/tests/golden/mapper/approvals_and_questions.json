@@ -1,0 +1,426 @@
+[
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		],
+		"updates": {
+			"owner_activity": true
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "tool_call_started",
+				"call_id": "call-1",
+				"tool_name": "Bash",
+				"tool_kind": "command",
+				"input": { "command": "rm -rf /tmp/scratch" },
+				"title": "rm -rf /tmp/scratch"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "tool_call",
+						"call_id": "call-1",
+						"tool_name": "Bash",
+						"tool_kind": "command",
+						"input": { "command": "rm -rf /tmp/scratch" },
+						"title": "rm -rf /tmp/scratch",
+						"output": "",
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "approval_requested",
+				"request_id": "req-1",
+				"call_id": "call-1",
+				"title": "Run rm?",
+				"reason": "Deletes files",
+				"input": { "command": "rm -rf /tmp/scratch" },
+				"options": [
+					{ "id": "allow", "kind": "allow_once", "label": "Allow once" },
+					{ "id": "always", "kind": "allow_always", "label": "Always allow" },
+					{ "id": "deny", "kind": "deny_once", "label": "Deny" }
+				]
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000004",
+						"session_index": 0,
+						"origin": "live",
+						"type": "approval_request",
+						"request_id": "req-1",
+						"call_id": "call-1",
+						"tool_name": "Bash",
+						"tool_kind": "command",
+						"input": { "command": "rm -rf /tmp/scratch" },
+						"title": "Run rm?",
+						"can_always_allow": true,
+						"reason": "Deletes files",
+						"options": [
+							{ "id": "allow", "kind": "allow_once", "label": "Allow once" },
+							{
+								"id": "always",
+								"kind": "allow_always",
+								"label": "Always allow"
+							},
+							{ "id": "deny", "kind": "deny_once", "label": "Deny" }
+						]
+					}
+				}
+			}
+		],
+		"updates": {
+			"requests": [
+				{
+					"type": "opened",
+					"request": {
+						"type": "approval",
+						"request_id": "req-1",
+						"item_id": "00000000000000000000000004",
+						"options": [
+							{ "id": "allow", "kind": "allow_once", "label": "Allow once" },
+							{
+								"id": "always",
+								"kind": "allow_always",
+								"label": "Always allow"
+							},
+							{ "id": "deny", "kind": "deny_once", "label": "Deny" }
+						]
+					}
+				}
+			]
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "approval_requested",
+				"request_id": "req-1",
+				"call_id": "call-1",
+				"title": "Run rm?",
+				"reason": "Deletes files",
+				"input": { "command": "rm -rf /tmp/scratch" },
+				"options": [
+					{ "id": "allow", "kind": "allow_once", "label": "Allow once" }
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "request_withdrawn",
+				"request_id": "req-1"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000004",
+					"patch": {
+						"type": "resolve",
+						"resolution": {
+							"answer": { "decision": "cancelled" }
+						}
+					}
+				}
+			}
+		],
+		"updates": {
+			"requests": [
+				{
+					"type": "withdrawn",
+					"request_id": "req-1"
+				}
+			]
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "question_asked",
+				"request_id": "q-1",
+				"blocking": true,
+				"questions": [
+					{
+						"id": "env",
+						"header": "Target",
+						"text": "Which environment?",
+						"options": [
+							{ "id": "dev", "label": "Dev", "description": "Local" },
+							{
+								"id": "prod",
+								"label": "Prod",
+								"preview": "```sh\ndeploy prod\n```"
+							}
+						],
+						"multi_select": false,
+						"free_text": true,
+						"required": true,
+						"default": { "type": "options", "selected": ["dev"] },
+						"min_selected": 1,
+						"max_selected": 1
+					},
+					{
+						"id": "note",
+						"text": "Release note?",
+						"free_text": true,
+						"required": false,
+						"default": { "type": "text", "text": "v1" }
+					}
+				]
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"session_index": 0,
+						"origin": "live",
+						"type": "question",
+						"request_id": "q-1",
+						"prompts": [
+							{
+								"id": "env",
+								"header": "Target",
+								"text": "Which environment?",
+								"choices": [
+									{ "id": "dev", "label": "Dev", "description": "Local" },
+									{
+										"id": "prod",
+										"label": "Prod",
+										"preview": "```sh\ndeploy prod\n```"
+									}
+								],
+								"multi_select": false,
+								"free_text": true,
+								"required": true,
+								"default": { "type": "choices", "choices": ["dev"] },
+								"min_choices": 1,
+								"max_choices": 1
+							},
+							{
+								"id": "note",
+								"text": "Release note?",
+								"choices": [],
+								"multi_select": false,
+								"free_text": true,
+								"required": false,
+								"default": { "type": "text", "text": "v1" }
+							}
+						],
+						"blocking": true
+					}
+				}
+			}
+		],
+		"updates": {
+			"requests": [
+				{
+					"type": "opened",
+					"request": {
+						"type": "question",
+						"request_id": "q-1",
+						"item_id": "00000000000000000000000005",
+						"blocking": true,
+						"questions": [
+							{
+								"id": "env",
+								"header": "Target",
+								"text": "Which environment?",
+								"options": [
+									{ "id": "dev", "label": "Dev", "description": "Local" },
+									{
+										"id": "prod",
+										"label": "Prod",
+										"preview": "```sh\ndeploy prod\n```"
+									}
+								],
+								"multi_select": false,
+								"free_text": true,
+								"required": true,
+								"default": { "type": "options", "selected": ["dev"] },
+								"min_selected": 1,
+								"max_selected": 1
+							},
+							{
+								"id": "note",
+								"text": "Release note?",
+								"multi_select": false,
+								"free_text": true,
+								"required": false,
+								"default": { "type": "text", "text": "v1" }
+							}
+						]
+					}
+				}
+			]
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "question_asked",
+				"request_id": "q-2",
+				"blocking": false,
+				"questions": [
+					{
+						"id": "hint",
+						"text": "Any preference?",
+						"free_text": true
+					}
+				]
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000006",
+						"session_index": 0,
+						"origin": "live",
+						"type": "question",
+						"request_id": "q-2",
+						"prompts": [
+							{
+								"id": "hint",
+								"text": "Any preference?",
+								"choices": [],
+								"multi_select": false,
+								"free_text": true,
+								"required": false
+							}
+						],
+						"blocking": false
+					}
+				}
+			}
+		],
+		"updates": {
+			"requests": [
+				{
+					"type": "opened",
+					"request": {
+						"type": "question",
+						"request_id": "q-2",
+						"item_id": "00000000000000000000000006",
+						"blocking": false,
+						"questions": [
+							{
+								"id": "hint",
+								"text": "Any preference?",
+								"multi_select": false,
+								"free_text": true,
+								"required": false
+							}
+						]
+					}
+				}
+			]
+		}
+	},
+	{
+		"input": {
+			"process_ended": {
+				"outcome": { "type": "interrupted", "reason": "holder_lost" },
+				"kept": []
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000003",
+					"patch": { "type": "set_status", "status": "failed" }
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000005",
+					"patch": {
+						"type": "resolve",
+						"resolution": {
+							"answer": { "type": "cancelled" }
+						}
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000006",
+					"patch": {
+						"type": "resolve",
+						"resolution": {
+							"answer": { "type": "cancelled" }
+						}
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000007",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": { "type": "interrupted", "reason": "holder_lost" }
+					}
+				}
+			}
+		],
+		"updates": {
+			"requests": [
+				{ "type": "cancelled", "request_id": "q-1" },
+				{ "type": "cancelled", "request_id": "q-2" }
+			]
+		}
+	}
+]
