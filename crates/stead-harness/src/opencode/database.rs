@@ -430,9 +430,10 @@ struct V1Row {
     /// What became of the compaction, if it is a step that 1.x ran an automatic compaction after
     /// and 2.x's import dropped its summary step.
     compaction: Option<Compaction>,
-    /// Precomputed outcome for a 1.x `summary: true` step of an asked compaction during a
-    /// `tool-calls` run (or a duplicate summary sharing a dropped request), whether 2.x's import
-    /// kept it in `session_message` or dropped it and `v1_rows` restored it.
+    /// Precomputed outcome for a 1.x `summary: true` step of an asked compaction after a
+    /// `tool-calls` step or a summarized overflow compaction (or a duplicate summary sharing a
+    /// dropped request), whether 2.x's import kept it in `session_message` or dropped it and
+    /// `v1_rows` restored it.
     asked_outcome: Option<AskedSummaryOutcome>,
     /// Metadata from any 1.x `summary: true` assistant step.
     summary: Option<V1Summary>,
@@ -450,15 +451,16 @@ struct V1Summary {
     asked: Option<AskedSummaryMeta>,
 }
 
-/// How a `summary: true` step reads when 1.x ran its asked compaction during a `tool-calls` step
-/// (or duplicated a dropped summary for the same request).
+/// How a `summary: true` step reads when 1.x ran its asked compaction after a `tool-calls` step
+/// or a summarized overflow compaction (or duplicated a dropped summary for the same request).
 enum AskedSummaryOutcome {
     /// It wrote its summary and the run went on (to another user message, or because `finish` was
     /// `"unknown"` or `"tool-calls"`).
     SummaryInRun { ended_at: i64 },
     /// It wrote its summary and ended the run.
     CompactionEnd { completes: bool },
-    /// It wrote its summary with no `completed` time, so 1.x reads it as `Body::Quiet`.
+    /// 1.x reads it as `Body::Quiet` (no open Turn at the compaction, or a written summary with
+    /// no `completed` time).
     Quiet,
     /// A second summary sharing the same request as an earlier dropped summary that ended the run.
     DuplicateSummary,
@@ -1251,10 +1253,11 @@ impl<'a> Database<'a> {
             })
             .collect();
 
-        // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls.
-        // 2.6.7 drops only the first summary whose `parentID` is a compaction request; when such a
-        // dropped asked-compaction summary ends the run, restore it as a synthetic `MessageRow` at
-        // its original `(created, id)` position. Every other summary stays in `session_message`,
+        // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls, and
+        // for kept asked summaries after a summarized overflow compaction. 2.6.7 drops only the
+        // first summary whose `parentID` is a compaction request; when such a dropped
+        // asked-compaction summary ends the run, restore it as a synthetic `MessageRow` at its
+        // original `(created, id)` position. Every other summary stays in `session_message`,
         // records its `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
         let mut asked_summaries = BTreeMap::new();
@@ -1277,7 +1280,7 @@ impl<'a> Database<'a> {
                 let wrote_summary = message.finish.is_some() && !message.has_error;
                 let stops_at =
                     summary_end(message.finish.as_deref(), message.has_error, message.ended);
-                let asked_ref = message.summary_parent.as_deref().and_then(|parent| {
+                let asked_meta = message.summary_parent.as_deref().and_then(|parent| {
                     let asked_at = asked_at(&v1_messages[..index], parent)?;
                     Some(AskedSummaryMeta {
                         v1_index: index,
@@ -1286,20 +1289,17 @@ impl<'a> Database<'a> {
                         stops_at,
                     })
                 });
-                let asked = asked_ref.as_ref().map(|asked| asked.asked_at);
+                let asked = asked_meta.as_ref().map(|asked| asked.asked_at);
                 summaries.insert(
                     message.id.clone(),
                     V1Summary {
                         wrote_summary,
                         finish: message.finish.clone(),
                         error: message.error.clone(),
-                        asked: asked_ref,
+                        asked: asked_meta,
                     },
                 );
-                let Some(parent) = message.summary_parent.as_deref() else {
-                    continue;
-                };
-                if let Some(asked) = asked {
+                if let Some((parent, asked)) = message.summary_parent.as_deref().zip(asked) {
                     let is_kept = kept.contains(&message.id);
                     let Some(last) = tracker.last_step else {
                         if is_kept && tracker.ended_by_dropped_request == Some(parent) {
@@ -1315,6 +1315,9 @@ impl<'a> Database<'a> {
                         continue;
                     };
                     if !(asked < seen || tracker.last_waiting_at.is_some_and(|sent| sent >= seen)) {
+                        if is_kept {
+                            asked_summaries.insert(message.id.clone(), AskedSummaryOutcome::Quiet);
+                        }
                         continue;
                     }
                     let completes =
@@ -1373,7 +1376,11 @@ impl<'a> Database<'a> {
                             }
                         }
                     }
-                } else if let Some(&overflow) = auto_requests.get(parent) {
+                } else if let Some(&overflow) = message
+                    .summary_parent
+                    .as_deref()
+                    .and_then(|parent| auto_requests.get(parent))
+                {
                     let Some(last) = tracker.last_step else {
                         continue;
                     };
@@ -1397,6 +1404,10 @@ impl<'a> Database<'a> {
                         }
                         tracker.end_run(None);
                     }
+                } else if wrote_summary {
+                    tracker.advance_seen(message.ended);
+                } else {
+                    tracker.end_run(None);
                 }
             } else if message.is_user && waiting_ids.contains(&message.id) {
                 tracker.record_waiting(message.created);

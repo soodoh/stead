@@ -7048,8 +7048,46 @@ fn a_kept_asked_summary_after_a_step_without_1x_completed_matches_1x() {
     let failed = TurnOutcome::Failed {
         error: "Overloaded".to_owned(),
     };
-    // Member 1: `finish: "stop"` with unrecorded 1.x `time.completed`, followed by `/compact`,
-    // `meanwhile` (or forked `next` with `time_updated = t + 1000`), and an errored/open summary.
+    let add_unended_step = |home: &Home,
+                            main: &NativeSessionId,
+                            layout: Layout,
+                            finish: &str,
+                            updated_offset: i64,
+                            text: Option<&str>| {
+        let v1_step = json!({
+            "role": "assistant", "finish": finish, "time": {"created": time + 1},
+        });
+        home.execute(&format!(
+            "INSERT INTO message VALUES ('msg_unended', '{main}', {}, {}, '{v1_step}')",
+            time + 1,
+            time + updated_offset,
+        ));
+        let content = match text {
+            Some(text) => {
+                let part = json!({"type": "text", "text": text});
+                home.execute(&format!(
+                    "INSERT INTO part VALUES ('prt_unended', 'msg_unended', '{main}', {}, {}, \
+                     '{part}')",
+                    time + 1,
+                    time + updated_offset,
+                ));
+                json!([part])
+            }
+            None => json!([]),
+        };
+        if layout == Layout::Imported {
+            let v2_step = json!({
+                "finish": finish,
+                "time": {"created": time + 1, "completed": time + updated_offset},
+                "content": content,
+            });
+            add_to_2x(home, main, "unended", "assistant", time + 1, &v2_step);
+        }
+    };
+
+    // Unended answered step (`finish: "stop"` without 1.x `time.completed`), followed by
+    // `/compact`, `meanwhile` (or a forked `time_updated = t + 1000`), and an errored or open
+    // summary.
     for (step_updated, sent_at, summary_completed, error, expected_second) in [
         (10, 5, Some(12), Some("APIError"), Some(failed.clone())),
         (1000, 20, Some(22), Some("APIError"), Some(failed)),
@@ -7063,26 +7101,7 @@ fn a_kept_asked_summary_after_a_step_without_1x_completed_matches_1x() {
             let (home, main) = empty_home(layout);
             let before = home.read(&main).len();
             say(&home, &main, "first", time, layout);
-            let v1_step = json!({
-                "role": "assistant", "finish": "stop", "time": {"created": time + 1},
-            });
-            home.execute(&format!(
-                "INSERT INTO message VALUES ('msg_unended', '{main}', {}, {}, '{v1_step}'); \
-                 INSERT INTO part VALUES ('prt_unended', 'msg_unended', '{main}', {}, {}, \
-                 '{{\"type\":\"text\",\"text\":\"partial\"}}')",
-                time + 1,
-                time + step_updated,
-                time + 1,
-                time + step_updated,
-            ));
-            if layout == Layout::Imported {
-                let v2_step = json!({
-                    "finish": "stop",
-                    "time": {"created": time + 1, "completed": time + step_updated},
-                    "content": [{"type": "text", "text": "partial"}],
-                });
-                add_to_2x(&home, &main, "unended", "assistant", time + 1, &v2_step);
-            }
+            add_unended_step(&home, &main, layout, "stop", step_updated, Some("partial"));
             ask_for_compaction_in_1x(&home, &main, "compact", time + 4);
             say(&home, &main, "meanwhile", time + sent_at, layout);
             let summary_at = time + sent_at + 6;
@@ -7123,28 +7142,13 @@ fn a_kept_asked_summary_after_a_step_without_1x_completed_matches_1x() {
         }
     }
 
-    // Member 2: `finish: "tool-calls"` with unrecorded 1.x `time.completed`, `/compact`,
-    // `meanwhile`, and a kept written summary leaves Turn 1 Interrupted (not Completed).
+    // Unended `tool-calls` step (without 1.x `time.completed`), followed by `/compact`,
+    // `meanwhile`, and a kept written summary: Turn 1 stays Interrupted rather than Completed.
     for layout in [Layout::V1, Layout::Imported] {
         let (home, main) = empty_home(layout);
         let before = home.read(&main).len();
         say(&home, &main, "first", time, layout);
-        let v1_step = json!({
-            "role": "assistant", "finish": "tool-calls", "time": {"created": time + 1},
-        });
-        home.execute(&format!(
-            "INSERT INTO message VALUES ('msg_unended', '{main}', {}, {}, '{v1_step}')",
-            time + 1,
-            time + 10,
-        ));
-        if layout == Layout::Imported {
-            let v2_step = json!({
-                "finish": "tool-calls",
-                "time": {"created": time + 1, "completed": time + 10},
-                "content": [],
-            });
-            add_to_2x(&home, &main, "unended", "assistant", time + 1, &v2_step);
-        }
+        add_unended_step(&home, &main, layout, "tool-calls", 10, None);
         ask_for_compaction_in_1x(&home, &main, "compact", time + 4);
         say(&home, &main, "meanwhile", time + 5, layout);
         add_1x_summary_row(
@@ -7229,6 +7233,234 @@ fn an_imported_asked_summary_during_an_overflow_compaction_matches_1x() {
                 "{case}"
             );
         }
+    }
+}
+
+/// An idle kept asked summary after a dropped written summary (`overflow: true`, `auto: true`
+/// after `tool-calls`, `went_on_to_answer`, or `finish: "unknown"`) with a waiting prompt sent
+/// during that earlier summary reads as `Quiet`, matching 1.x without prematurely closing or
+/// splitting the Turn.
+#[test]
+fn an_idle_kept_asked_summary_after_a_dropped_written_summary_matches_1x() {
+    #[derive(Debug, Clone, Copy)]
+    enum Earlier {
+        Overflow,
+        AutoAfterToolCalls,
+        AskedWentOnToAnswer,
+        AskedUnknownFinish,
+    }
+
+    let time = now() - 1000;
+    for earlier in [
+        Earlier::Overflow,
+        Earlier::AutoAfterToolCalls,
+        Earlier::AskedWentOnToAnswer,
+        Earlier::AskedUnknownFinish,
+    ] {
+        for (finish, error) in [(Some("stop"), None), (None, Some("APIError"))] {
+            for answered in [false, true] {
+                for layout in [Layout::V1, Layout::Imported] {
+                    let case = format!(
+                        "{earlier:?}, {finish:?}, {error:?}, answered: {answered}, {layout:?}"
+                    );
+                    let (home, main) = match earlier {
+                        Earlier::Overflow => {
+                            let (home, main) = filled_home(Filled::Overflowed, layout, time);
+                            end_in_1x(&home, "overflowed", time + 10);
+                            (home, main)
+                        }
+                        Earlier::AutoAfterToolCalls
+                        | Earlier::AskedWentOnToAnswer
+                        | Earlier::AskedUnknownFinish => {
+                            let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+                            end_in_1x(&home, "last", time + 10);
+                            (home, main)
+                        }
+                    };
+                    let (req_time, earlier_finish) = match earlier {
+                        Earlier::Overflow => {
+                            let part =
+                                json!({"type": "compaction", "auto": true, "overflow": true});
+                            send_part_in_1x(&home, &main, "earlier", time + 10, &part);
+                            (time + 10, Some("stop"))
+                        }
+                        Earlier::AutoAfterToolCalls => {
+                            let part =
+                                json!({"type": "compaction", "auto": true, "overflow": false});
+                            send_part_in_1x(&home, &main, "earlier", time + 10, &part);
+                            (time + 10, Some("stop"))
+                        }
+                        Earlier::AskedWentOnToAnswer => {
+                            ask_for_compaction_in_1x(&home, &main, "earlier", time + 5);
+                            (time + 5, Some("stop"))
+                        }
+                        Earlier::AskedUnknownFinish => {
+                            ask_for_compaction_in_1x(&home, &main, "earlier", time + 5);
+                            (time + 5, Some("unknown"))
+                        }
+                    };
+                    summarize_until_in_1x(
+                        &home,
+                        &main,
+                        ("earlier_summary", "earlier"),
+                        (time + 11, time + 20),
+                        (earlier_finish, None),
+                    );
+                    maybe_add_compaction_to_2x(&home, &main, "earlier", req_time, None, layout);
+
+                    say(&home, &main, "queued", time + 15, layout);
+                    ask_for_compaction_in_1x(&home, &main, "asked", time + 25);
+                    add_synthetic_to_1x(&home, &main, "move", time + 26, "Moved");
+                    summarize_until_in_1x(
+                        &home,
+                        &main,
+                        ("last_summary", "move"),
+                        (time + 27, time + 30),
+                        (finish, error),
+                    );
+                    if layout == Layout::Imported {
+                        add_synthetic_to_2x(&home, &main, "move", time + 26, "Moved");
+                        add_kept_summary_to_2x(
+                            &home,
+                            &main,
+                            "last_summary",
+                            (time + 27, time + 40),
+                            (finish, error),
+                        );
+                    }
+
+                    let read = turns_after_compaction(&home, &main, time, answered, layout);
+                    let expected = if answered {
+                        "first queued next: completed"
+                    } else {
+                        "first queued: open"
+                    };
+                    assert_eq!(read, expected, "{case}");
+                    assert!(
+                        !texts(&check_session(&home.reader(), &main)).contains(&"last_summary"),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A kept non-asked summary (written or unwritten, with or without a parent) updates run tracking
+/// in `v1_rows` so a following kept asked summary matches 1.x.
+#[test]
+fn a_kept_non_asked_summary_before_a_kept_asked_summary_matches_1x() {
+    let time = now() - 1000;
+
+    // Written kept non-asked summary advances `seen` past the `tool-calls` step, so a `/compact`
+    // requested during that summary still completes the Turn.
+    for parent in [Some("move1"), None] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let case = format!("written, parent: {parent:?}, {layout:?}");
+            let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+            end_in_1x(&home, "last", time + 10);
+            if let Some(move1) = parent {
+                add_synthetic_to_1x(&home, &main, move1, time + 10, "Moved");
+                if layout == Layout::Imported {
+                    add_synthetic_to_2x(&home, &main, move1, time + 10, "Moved");
+                }
+            }
+            add_1x_summary_row(
+                &home,
+                &main,
+                "mid",
+                parent,
+                (time + 11, Some(time + 20), time + 20),
+                (Some("stop"), None),
+                &[("prt_mid", json!({"type": "text", "text": "MID"}))],
+            );
+            ask_for_compaction_in_1x(&home, &main, "asked", time + 15);
+            add_synthetic_to_1x(&home, &main, "move2", time + 21, "Moved again");
+            summarize_until_in_1x(
+                &home,
+                &main,
+                ("last_summary", "move2"),
+                (time + 22, time + 25),
+                (Some("stop"), None),
+            );
+            if layout == Layout::Imported {
+                add_kept_summary_to_2x(
+                    &home,
+                    &main,
+                    "mid",
+                    (time + 11, time + 40),
+                    (Some("stop"), None),
+                );
+                add_synthetic_to_2x(&home, &main, "move2", time + 21, "Moved again");
+                add_kept_summary_to_2x(
+                    &home,
+                    &main,
+                    "last_summary",
+                    (time + 22, time + 45),
+                    (Some("stop"), None),
+                );
+            }
+
+            let read = turns_after_compaction(&home, &main, time, true, layout);
+            assert_eq!(read, "first: completed | next: completed", "{case}");
+            let events = check_session(&home.reader(), &main);
+            let session_texts = texts(&events);
+            assert!(!session_texts.contains(&"MID"), "{case}");
+            assert!(!session_texts.contains(&"mid"), "{case}");
+            assert!(!session_texts.contains(&"last_summary"), "{case}");
+        }
+    }
+
+    // Unwritten kept non-asked summary (`APIError`) ends the `tool-calls` run, so a following
+    // kept asked summary reads against that failed summary rather than the earlier `tool-calls`
+    // step.
+    for layout in [Layout::V1, Layout::Imported] {
+        let case = format!("unwritten, {layout:?}");
+        let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+        end_in_1x(&home, "last", time + 10);
+        add_synthetic_to_1x(&home, &main, "move1", time + 10, "Moved");
+        summarize_until_in_1x(
+            &home,
+            &main,
+            ("mid", "move1"),
+            (time + 11, time + 20),
+            (None, Some("APIError")),
+        );
+        say(&home, &main, "queued", time + 15, layout);
+        ask_for_compaction_in_1x(&home, &main, "asked", time + 18);
+        add_synthetic_to_1x(&home, &main, "move2", time + 21, "Moved again");
+        summarize_until_in_1x(
+            &home,
+            &main,
+            ("last_summary", "move2"),
+            (time + 22, time + 25),
+            (Some("stop"), None),
+        );
+        if layout == Layout::Imported {
+            add_synthetic_to_2x(&home, &main, "move1", time + 10, "Moved");
+            add_kept_summary_to_2x(
+                &home,
+                &main,
+                "mid",
+                (time + 11, time + 40),
+                (None, Some("APIError")),
+            );
+            add_synthetic_to_2x(&home, &main, "move2", time + 21, "Moved again");
+            add_kept_summary_to_2x(
+                &home,
+                &main,
+                "last_summary",
+                (time + 22, time + 45),
+                (Some("stop"), None),
+            );
+        }
+
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first queued: failed | next: completed", "{case}");
+        let events = check_session(&home.reader(), &main);
+        let session_texts = texts(&events);
+        assert!(!session_texts.contains(&"mid"), "{case}");
+        assert!(!session_texts.contains(&"last_summary"), "{case}");
     }
 }
 
