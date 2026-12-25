@@ -55,28 +55,200 @@ test("a deleted test file selects nothing", () => {
 	expect(select(["crates/daemon/tests/removed.rs"])).toEqual([]);
 });
 
-test("a shared module selects all of its crate's binaries", () => {
-	expect(select(["crates/daemon/tests/common/mod.rs"])).toEqual([hold, serve]);
-	expect(select(["crates/daemon/tests/support/wire.rs"])).toEqual([
-		hold,
+test("a shared module selects only binaries that declare it", () => {
+	const sources = {
+		"crates/daemon/tests/common/mod.rs": "pub struct Home;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+		"crates/daemon/tests/hold.rs": "// no common module\n",
+	};
+	expect(select(["crates/daemon/tests/common/mod.rs"], sources)).toEqual([
 		serve,
 	]);
+	expect(select(["crates/daemon/tests/support/wire.rs"], sources)).toEqual([]);
 });
 
 test("a module of a directory binary selects only that binary", () => {
-	expect(select(["crates/protocol/tests/protocol_fixtures/server.rs"])).toEqual(
-		[serverFixtures],
-	);
+	const sources = {
+		"crates/protocol/tests/protocol_fixtures/main.rs":
+			"mod script;\nmod server;\n",
+		"crates/protocol/tests/protocol_fixtures/server.rs": "",
+	};
+	expect(
+		select(["crates/protocol/tests/protocol_fixtures/server.rs"], sources),
+	).toEqual([serverFixtures]);
 });
 
 test("a file included by #[path] also selects the binaries including it", () => {
 	const sources = {
+		"crates/protocol/tests/protocol_fixtures/main.rs":
+			"mod script;\nmod server;\n",
 		"crates/client/tests/protocol_fixtures/main.rs":
 			'#[path = "../../../protocol/tests/protocol_fixtures/script.rs"]\nmod script;\n',
 	};
 	expect(
 		select(["crates/protocol/tests/protocol_fixtures/script.rs"], sources),
 	).toEqual([serverFixtures, clientFixtures]);
+});
+
+test("transitive mod and #[path] edges select every consuming binary", () => {
+	const sources = {
+		"crates/daemon/tests/hold.rs": "mod helper;\n",
+		"crates/daemon/tests/helper.rs": "mod nested;\n",
+		"crates/daemon/tests/helper/nested.rs": "",
+		"crates/daemon/tests/serve.rs":
+			'#[path = "helper/nested.rs"]\n#[cfg(unix)]\nmod nested;\n',
+	};
+	expect(select(["crates/daemon/tests/helper/nested.rs"], sources)).toEqual([
+		hold,
+		serve,
+	]);
+});
+
+test("a changed submodule of a hub selects only binaries that reference it", () => {
+	const durability = binary("daemon", "durability");
+	const daemonBins = [hold, serve, durability];
+	const sources = {
+		"crates/daemon/tests/common/mod.rs":
+			"pub mod claude;\npub mod process;\npub struct Home;\n",
+		"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+		"crates/daemon/tests/common/process.rs": "pub struct Scratch;\n",
+		"crates/daemon/tests/hold.rs": "fn main() {}\n",
+		"crates/daemon/tests/serve.rs":
+			"mod common;\nuse common::process::Scratch;\n// doc mentions common::claude\n",
+		"crates/daemon/tests/durability.rs":
+			"mod common;\nuse common::claude::FakeClaude;\n",
+	};
+	expect(
+		selectTestBinaries(daemonBins, new Map(Object.entries(sources)), [
+			"crates/daemon/tests/common/claude.rs",
+		]),
+	).toEqual([durability]);
+});
+
+test("re-exported identifiers and sibling submodule references stay selected", () => {
+	const cli = binary("cli", "cli");
+	const connect = binary("cli", "connect");
+	const browsing = binary("cli", "browsing");
+	const outline = binary("cli", "outline");
+	const config = binary("cli", "config");
+	const cliBins = [cli, connect, browsing, outline, config];
+	const sources = {
+		"crates/cli/tests/common/mod.rs": [
+			"//! Mentions [`fake_steady`] and [`FakeSteady`] only in docs.",
+			"pub mod app_driver;",
+			"pub mod fake_steady;",
+			"pub mod open_thread;",
+			"pub use fake_steady::{ENVIRONMENT_ID, FakeSteady};",
+			"pub struct Scratch;",
+		].join("\n"),
+		"crates/cli/tests/common/fake_steady.rs":
+			'pub const ENVIRONMENT_ID: &str = "x";\npub struct FakeSteady;\n',
+		"crates/cli/tests/common/open_thread.rs":
+			"use super::fake_steady::FakeSteady;\npub fn open(_: &FakeSteady) {}\n",
+		"crates/cli/tests/common/app_driver.rs":
+			"//! Uses [`FakeSteady`](super::FakeSteady) in docs only.\npub const SIZES: usize = 3;\n",
+		"crates/cli/tests/cli.rs":
+			"mod common;\nuse common::{FakeSteady, Scratch};\n",
+		"crates/cli/tests/connect.rs":
+			"mod common;\nuse common::{ENVIRONMENT_ID, Scratch};\n",
+		"crates/cli/tests/browsing.rs":
+			"mod common;\nuse common::open_thread::*;\n",
+		"crates/cli/tests/outline.rs":
+			"mod common;\nuse common::app_driver::SIZES;\n",
+		"crates/cli/tests/config.rs": "fn standalone() {}\n",
+	};
+	expect(
+		selectTestBinaries(cliBins, new Map(Object.entries(sources)), [
+			"crates/cli/tests/common/fake_steady.rs",
+		]),
+	).toEqual([cli, connect, browsing]);
+});
+
+test("hub edits fall back to all hub importers when the hub calls into the submodule", () => {
+	const sources = {
+		"crates/daemon/tests/common/mod.rs":
+			"pub mod claude;\npub use claude::FakeClaude;\npub fn make() -> FakeClaude { todo!() }\n",
+		"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+		"crates/daemon/tests/hold.rs": "fn standalone() {}\n",
+	};
+	expect(select(["crates/daemon/tests/common/claude.rs"], sources)).toEqual([
+		serve,
+	]);
+});
+
+test("hub narrowing falls back on private use, glob re-export, or #[macro_export]", () => {
+	const base = {
+		"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+		"crates/daemon/tests/hold.rs": "fn standalone() {}\n",
+	};
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			...base,
+			"crates/daemon/tests/common/mod.rs":
+				"pub mod claude;\nuse claude::FakeClaude;\n",
+		}),
+	).toEqual([serve]);
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			...base,
+			"crates/daemon/tests/common/mod.rs":
+				"pub mod claude;\npub use claude::*;\n",
+		}),
+	).toEqual([serve]);
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			...base,
+			"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
+			"crates/daemon/tests/common/claude.rs":
+				"#[macro_export]\nmacro_rules! helper { () => {} }\n",
+		}),
+	).toEqual([serve]);
+});
+
+test("a binary referencing a narrowed submodule from its own helper or via glob import stays selected", () => {
+	const sources = {
+		"crates/daemon/tests/common/mod.rs": "pub mod claude;\npub mod other;\n",
+		"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+		"crates/daemon/tests/common/other.rs": "pub struct Other;\n",
+		"crates/daemon/tests/hold.rs": "mod common;\nmod helper;\n",
+		"crates/daemon/tests/helper.rs": "use crate::common::claude::FakeClaude;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\nuse common::*;\n",
+	};
+	expect(select(["crates/daemon/tests/common/claude.rs"], sources)).toEqual([
+		hold,
+		serve,
+	]);
+});
+
+test("a hub method or std:: path sharing a submodule name does not trigger fallback", () => {
+	const durability = binary("daemon", "durability");
+	const daemonBins = [hold, serve, durability];
+	const sources = {
+		"crates/daemon/tests/common/mod.rs": [
+			"pub mod claude;",
+			"pub mod process;",
+			"pub fn claude(&self) -> usize { std::process::id() as usize }",
+		].join("\n"),
+		"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+		"crates/daemon/tests/common/process.rs": "pub struct Scratch;\n",
+		"crates/daemon/tests/hold.rs": "fn main() {}\n",
+		"crates/daemon/tests/serve.rs":
+			"mod common;\nuse std::process::Command;\nuse common::process::Scratch;\nfn go() { let _ = common::claude(); }\n",
+		"crates/daemon/tests/durability.rs":
+			"mod common;\nuse common::claude::FakeClaude;\n",
+	};
+	expect(
+		selectTestBinaries(daemonBins, new Map(Object.entries(sources)), [
+			"crates/daemon/tests/common/claude.rs",
+		]),
+	).toEqual([durability]);
+	expect(
+		selectTestBinaries(daemonBins, new Map(Object.entries(sources)), [
+			"crates/daemon/tests/common/process.rs",
+		]),
+	).toEqual([serve]);
 });
 
 test("the filterset names each binary with its crate", () => {
@@ -95,4 +267,32 @@ test("the filterset leaves a pure test out of the binary listed for it", () => {
 		"(binary_id(daemon::hold) + binary_id(harness::replay))" +
 			" - (binary_id(harness::replay) & test(=every_cut_resumes))",
 	);
+});
+
+test("the filterset excludes pure binaries and returns null when none remain", () => {
+	const pureBinary = binary("stead-protocol", "codec");
+	const pureReplay = binary("stead-harness", "claude_replay");
+	const serverBackpressure = binary("stead-protocol", "server_backpressure");
+	const serverTerminals = binary("stead-protocol", "server_terminals");
+	const driver = binary("stead-harness", "driver");
+	const claude = binary("stead-harness", "claude");
+
+	expect(stressFilterset([pureBinary, pureReplay, claude])).toBeNull();
+	expect(
+		stressFilterset([
+			pureBinary,
+			serverBackpressure,
+			serverTerminals,
+			driver,
+			claude,
+		]),
+	).toBe(
+		"(binary_id(stead-protocol::server_backpressure) + binary_id(stead-protocol::server_terminals) + binary_id(stead-harness::driver))",
+	);
+	expect(
+		stressFilterset(
+			[hold, pureBinary],
+			[{ package: "stead-protocol", name: "codec", test: "roundtrip" }],
+		),
+	).toBe("(binary_id(daemon::hold))");
 });
