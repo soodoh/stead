@@ -1484,3 +1484,37 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
             if name == "tty-key" && *value == SecretText("super-hidden-token".to_owned())
     )));
 }
+
+#[test]
+fn pty_wait_drains_output_written_right_before_exit() {
+    const MARKER: &str = "final-line-before-exit";
+    const IN_PTY: &str = "STEAD_TEST_PTY_FINAL_OUTPUT";
+    if std::env::var_os(IN_PTY).is_some() {
+        let mut stdout = std::io::stdout().lock();
+        // Write more than one emulator read chunk so bytes remain buffered when we exit.
+        let padding = vec![b'.'; 64 * 1024];
+        stdout.write_all(&padding).unwrap();
+        writeln!(stdout, "\n{MARKER}").unwrap();
+        stdout.flush().unwrap();
+        std::process::exit(0);
+    }
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "--nocapture",
+            "pty_wait_drains_output_written_right_before_exit",
+        ])
+        .env(IN_PTY, "1");
+    let mut pty = Pty::spawn(command, false);
+    let status = pty.wait();
+    assert_eq!(status.code(), Some(0));
+    let screen = pty.screen().contents();
+    assert!(screen.contains(MARKER), "{screen}");
+    assert!(pty.has_written(MARKER));
+    assert!(pty.is_cooked());
+    // Waiting again is idempotent and keeps the cached terminal mode.
+    assert_eq!(pty.wait().code(), Some(0));
+    assert!(pty.is_cooked());
+}
