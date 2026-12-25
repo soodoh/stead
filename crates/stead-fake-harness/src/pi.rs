@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::cli::CliOptions;
 use crate::engine::{
     CrashResumeState, DEFAULT_WAIT_FOR_INTERRUPT_MS, HOLD_TIMEOUT, InboundEvent, RunError,
-    spawn_stdin_reader,
+    next_inbound_entry, spawn_stdin_reader,
 };
 use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger};
 use crate::mcp;
@@ -99,11 +99,14 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.state.pi_entries.clone_from(&self.entries);
         self.state.pi_leaf_id.clone_from(&self.leaf_id);
         self.state.pi_session_name.clone_from(&self.session_name);
+        self.state.pi_seq = self.seq;
+        self.state.pi_timestamp_ms = self.timestamp_ms;
         self.state.save(self.scenario.state_file.as_deref())
     }
 
     fn emit_stead_status(&mut self, payload: Value) -> Result<(), RunError> {
         let id = self.next_id("00000000-0000-4000-8000");
+        self.persist_state()?;
         let text = serde_json::to_string(&payload)?;
         self.write_json(&json!({
             "type": "extension_ui_request",
@@ -490,52 +493,16 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
     }
 
     fn wait_or_poll(&mut self, duration: Duration, stop_on_eof: bool) -> Result<PiFlow, RunError> {
-        loop {
-            match self.rx.try_recv() {
-                Ok(InboundEvent::Entry(entry)) => match self.handle_mid_turn_entry(entry)? {
-                    PiFlow::Continue => {}
-                    flow => return Ok(flow),
-                },
-                Ok(InboundEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
-                    self.stdin_eof = true;
-                    break;
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(mpsc::TryRecvError::Empty) => break,
+        let deadline = (!duration.is_zero()).then(|| Instant::now() + duration);
+        while let Some(entry) =
+            next_inbound_entry(&self.rx, &mut self.stdin_eof, deadline, stop_on_eof)?
+        {
+            match self.handle_mid_turn_entry(entry)? {
+                PiFlow::Continue => {}
+                flow => return Ok(flow),
             }
         }
-        if duration.is_zero() {
-            return Ok(PiFlow::Continue);
-        }
-        if self.stdin_eof {
-            if !stop_on_eof {
-                thread::sleep(duration);
-            }
-            return Ok(PiFlow::Continue);
-        }
-        let deadline = Instant::now() + duration;
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(PiFlow::Continue);
-            };
-            if remaining.is_zero() {
-                return Ok(PiFlow::Continue);
-            }
-            match self.rx.recv_timeout(remaining) {
-                Ok(InboundEvent::Entry(entry)) => match self.handle_mid_turn_entry(entry)? {
-                    PiFlow::Continue => {}
-                    flow => return Ok(flow),
-                },
-                Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    self.stdin_eof = true;
-                    if stop_on_eof {
-                        return Ok(PiFlow::Continue);
-                    }
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(RecvTimeoutError::Timeout) => return Ok(PiFlow::Continue),
-            }
-        }
+        Ok(PiFlow::Continue)
     }
 
     fn wait_for_file(&mut self, path: &Path) -> Result<PiFlow, RunError> {
@@ -555,37 +522,26 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         timeout_ms: Option<u64>,
     ) -> Result<PiFlow, RunError> {
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_INTERRUPT_MS));
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.stdin_eof {
-                return Ok(PiFlow::Continue);
+        let deadline = Some(Instant::now() + timeout);
+        while let Some(entry) = next_inbound_entry(&self.rx, &mut self.stdin_eof, deadline, true)? {
+            if entry.kind == StdinFrameKind::ExtensionUiResponse
+                && entry.request_id.as_deref() == Some(dialog_id)
+            {
+                // PiAdapter::interrupt writes cancelled:true (and optional clear_queue) + abort in one write.
+                let cancelled = entry.raw.get("cancelled").and_then(Value::as_bool) == Some(true);
+                let grace = if cancelled {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::ZERO
+                };
+                return self.wait_or_poll(grace, true);
             }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(PiFlow::Continue);
-            };
-            if remaining.is_zero() {
-                return Ok(PiFlow::Continue);
-            }
-            match self.rx.recv_timeout(remaining) {
-                Ok(InboundEvent::Entry(entry)) => {
-                    if entry.kind == StdinFrameKind::ExtensionUiResponse
-                        && entry.request_id.as_deref() == Some(dialog_id)
-                    {
-                        return Ok(PiFlow::Continue);
-                    }
-                    match self.handle_mid_turn_entry(entry)? {
-                        PiFlow::Continue => {}
-                        flow => return Ok(flow),
-                    }
-                }
-                Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    self.stdin_eof = true;
-                    return Ok(PiFlow::Continue);
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(RecvTimeoutError::Timeout) => return Ok(PiFlow::Continue),
+            match self.handle_mid_turn_entry(entry)? {
+                PiFlow::Continue => {}
+                flow => return Ok(flow),
             }
         }
+        Ok(PiFlow::Continue)
     }
 
     fn emit_user_message(&mut self, text: &str) -> Result<Value, RunError> {
@@ -626,12 +582,8 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         content: Vec<Value>,
         stop_reason: &str,
         error_message: Option<&str>,
+        usage: Value,
     ) -> Result<Value, RunError> {
-        let usage = if stop_reason == "aborted" {
-            Self::zero_usage_json()
-        } else {
-            self.usage_json()
-        };
         let mut msg = json!({
             "role": "assistant",
             "content": content,
@@ -851,7 +803,14 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     turn.assistant_content.push(call);
                     let msg_ts = turn.assistant_ts.take().unwrap();
                     let content = std::mem::take(&mut turn.assistant_content);
-                    self.end_assistant_message(msg_ts, content, "toolUse", None)?;
+                    // Intermediate assistant messages carry zero usage so PiAdapter sums Turn usage once.
+                    self.end_assistant_message(
+                        msg_ts,
+                        content,
+                        "toolUse",
+                        None,
+                        Self::zero_usage_json(),
+                    )?;
                     turn.pending_tool_names
                         .insert(tool_use_id.clone(), name.clone());
                     turn.tool_outputs.insert(tool_use_id.clone(), String::new());
@@ -963,7 +922,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     self.turn_usage = Some(spec.clone());
                 }
                 Action::ConsumeSteers => {
-                    self.consume_steers()?;
+                    self.consume_steers(turn)?;
                 }
                 Action::McpCall(spec) => {
                     self.run_mcp_call(spec, turn)?;
@@ -973,13 +932,14 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     self.stderr.write_all(text.as_bytes())?;
                     self.stderr.flush()?;
                 }
-                Action::Result(_) => {}
                 Action::Exit { code } => {
+                    self.persist_state()?;
                     self.stdout.flush()?;
                     self.stderr.flush()?;
                     return Ok(PiFlow::Exited(*code));
                 }
-                Action::Approval(_)
+                Action::Result(_)
+                | Action::Approval(_)
                 | Action::Subagent(_)
                 | Action::Plan { .. }
                 | Action::Mode { .. }
@@ -1125,20 +1085,21 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         if turn.assistant_ts.is_none() {
             turn.assistant_ts = Some(self.start_assistant_message()?);
         }
+        let tool_name = format!("mcp__{}__{}", spec.server, spec.tool);
         let call = json!({
             "type": "toolCall",
             "id": call_id,
-            "name": spec.tool,
+            "name": tool_name,
             "arguments": spec.arguments,
         });
         turn.assistant_content.push(call);
         let msg_ts = turn.assistant_ts.take().unwrap();
         let content = std::mem::take(&mut turn.assistant_content);
-        self.end_assistant_message(msg_ts, content, "toolUse", None)?;
+        self.end_assistant_message(msg_ts, content, "toolUse", None, Self::zero_usage_json())?;
         self.write_json(&json!({
             "type": "tool_execution_start",
             "toolCallId": call_id,
-            "toolName": spec.tool,
+            "toolName": tool_name,
             "args": spec.arguments,
         }))?;
         let blocks = if outcome.content.is_array() {
@@ -1149,7 +1110,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.write_json(&json!({
             "type": "tool_execution_end",
             "toolCallId": call_id,
-            "toolName": spec.tool,
+            "toolName": tool_name,
             "result": { "content": blocks },
             "isError": outcome.is_error,
         }))?;
@@ -1157,7 +1118,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         let msg = json!({
             "role": "toolResult",
             "toolCallId": call_id,
-            "toolName": spec.tool,
+            "toolName": tool_name,
             "content": blocks,
             "isError": outcome.is_error,
             "timestamp": ts,
@@ -1173,7 +1134,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.write_json(&json!({ "type": "turn_start" }))
     }
 
-    fn consume_steers(&mut self) -> Result<usize, RunError> {
+    fn consume_steers(&mut self, turn: &mut TurnState) -> Result<usize, RunError> {
         let count = if self.steering_queue.is_empty() {
             0
         } else if self.scenario.pi.steering_mode == "all" {
@@ -1181,6 +1142,21 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         } else {
             1
         };
+        if count == 0 {
+            return Ok(0);
+        }
+        // Close any open assistant message and step before emitting steered user messages.
+        if let Some(ts) = turn.assistant_ts.take() {
+            let content = std::mem::take(&mut turn.assistant_content);
+            let msg =
+                self.end_assistant_message(ts, content, "stop", None, Self::zero_usage_json())?;
+            self.write_json(&json!({
+                "type": "turn_end",
+                "message": msg,
+                "toolResults": std::mem::take(&mut turn.tool_results),
+            }))?;
+            self.write_json(&json!({ "type": "turn_start" }))?;
+        }
         let mut taken = Vec::with_capacity(count);
         for _ in 0..count {
             if let Some(item) = self.steering_queue.pop_front() {
@@ -1213,7 +1189,10 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.persist_state()?;
 
         self.streaming = true;
-        self.turn_usage = None;
+        self.turn_usage = turn.actions.iter().find_map(|action| match action {
+            Action::TurnUsage(spec) => Some(spec.clone()),
+            _ => None,
+        });
         self.active_messages.clear();
 
         self.write_json(&json!({ "type": "agent_start" }))?;
@@ -1221,7 +1200,10 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.emit_user_message(prompt)?;
 
         let mut turn_state = TurnState::default();
-        let flow = self.run_actions(&turn.actions, &mut turn_state)?;
+        let mut flow = self.run_actions(&turn.actions, &mut turn_state)?;
+        if matches!(flow, PiFlow::Continue) {
+            flow = self.wait_or_poll(Duration::ZERO, false)?;
+        }
 
         let aborted = match flow {
             PiFlow::Exited(code) => {
@@ -1240,7 +1222,12 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     None => self.start_assistant_message()?,
                 };
                 let content = std::mem::take(&mut turn_state.assistant_content);
-                let msg = self.end_assistant_message(ts, content, stop_reason, error_msg)?;
+                let usage = if stop_reason == "aborted" {
+                    Self::zero_usage_json()
+                } else {
+                    self.usage_json()
+                };
+                let msg = self.end_assistant_message(ts, content, stop_reason, error_msg, usage)?;
                 self.write_json(&json!({
                     "type": "turn_end",
                     "message": msg,
@@ -1264,6 +1251,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     content,
                     "aborted",
                     Some("This operation was aborted"),
+                    Self::zero_usage_json(),
                 )?;
                 self.write_json(&json!({
                     "type": "turn_end",
@@ -1288,16 +1276,18 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
     }
 
     fn drain_queues_after_turn(&mut self) -> Result<(), RunError> {
+        let mut drained = TurnState::default();
         loop {
             if !self.steering_queue.is_empty() {
                 self.write_json(&json!({ "type": "turn_start" }))?;
-                let _ = self.consume_steers()?;
+                let _ = self.consume_steers(&mut drained)?;
                 let ts = self.start_assistant_message()?;
                 let msg = self.end_assistant_message(
                     ts,
                     vec![json!({ "type": "text", "text": "ok" })],
                     "stop",
                     None,
+                    Self::zero_usage_json(),
                 )?;
                 self.write_json(&json!({ "type": "turn_end", "message": msg, "toolResults": [] }))?;
                 continue;
@@ -1312,6 +1302,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     vec![json!({ "type": "text", "text": "ok" })],
                     "stop",
                     None,
+                    Self::zero_usage_json(),
                 )?;
                 self.write_json(&json!({ "type": "turn_end", "message": msg, "toolResults": [] }))?;
                 continue;
@@ -1365,6 +1356,12 @@ where
     };
     let rx = spawn_stdin_reader(stdin, logger);
 
+    let initial_seq = state.pi_seq.max(entries.len() as u64);
+    let initial_ts = if state.pi_timestamp_ms > 0 {
+        state.pi_timestamp_ms
+    } else {
+        1_798_000_000_000
+    };
     let mut ctx = PiContext {
         cli,
         env,
@@ -1382,16 +1379,14 @@ where
         leaf_id,
         state,
         using_resume_turns,
-        seq: 0,
-        timestamp_ms: 1_798_000_000_000,
+        seq: initial_seq,
+        timestamp_ms: initial_ts,
         turn_usage: None,
         active_messages: Vec::new(),
         streaming: false,
         compacting: false,
         pending_aborts: Vec::new(),
     };
-    // Ensure new entry ids never collide with pre-seeded entries.
-    ctx.seq = ctx.entries.len() as u64;
 
     while let Ok(event) = ctx.rx.recv() {
         match event {
@@ -1416,7 +1411,7 @@ where
                         let since = entry.raw.get("since").and_then(Value::as_str);
                         ctx.handle_get_entries(&id, since)?;
                     }
-                    Some("prompt" | "steer" | "follow_up") => {
+                    Some(cmd @ ("prompt" | "steer" | "follow_up")) => {
                         let prompt = entry.prompt_text.unwrap_or_default();
                         if let Some(target) = prompt.strip_prefix("/stead-rewind ") {
                             ctx.handle_rewind(&id, target.trim())?;
@@ -1438,7 +1433,7 @@ where
                                 prompt,
                             });
                         };
-                        ctx.respond_ok(&id, "prompt", Some(json!({ "disposition": "started" })))?;
+                        ctx.respond_ok(&id, cmd, Some(json!({ "disposition": "started" })))?;
                         if let Some(code) = ctx.run_turn(turn_idx, turn_spec, &prompt)? {
                             return Ok(code);
                         }

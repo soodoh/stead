@@ -195,17 +195,29 @@ pub(crate) struct CrashResumeState {
     #[serde(default)]
     pub(crate) cumulative_cost_usd: f64,
     #[serde(default)]
+    pub(crate) claude_uuid_seq: u64,
+    #[serde(default)]
+    pub(crate) claude_msg_seq: u64,
+    #[serde(default)]
+    pub(crate) claude_req_seq: u64,
+    #[serde(default)]
     pub(crate) pi_entries: Vec<Value>,
     #[serde(default)]
     pub(crate) pi_leaf_id: Option<String>,
     #[serde(default)]
     pub(crate) pi_session_name: Option<String>,
     #[serde(default)]
+    pub(crate) pi_seq: u64,
+    #[serde(default)]
+    pub(crate) pi_timestamp_ms: i64,
+    #[serde(default)]
     pub(crate) acp_history: Vec<Value>,
     #[serde(default)]
     pub(crate) acp_mode: Option<String>,
     #[serde(default)]
     pub(crate) acp_model: Option<String>,
+    #[serde(default)]
+    pub(crate) acp_seq: u64,
 }
 
 impl CrashResumeState {
@@ -257,6 +269,53 @@ impl CrashResumeState {
         };
         let queue = list.iter().enumerate().skip(start).collect();
         (use_resume, queue)
+    }
+}
+
+pub(crate) fn next_inbound_entry(
+    rx: &Receiver<InboundEvent>,
+    stdin_eof: &mut bool,
+    deadline: Option<Instant>,
+    stop_on_eof: bool,
+) -> Result<Option<StdinLogEntry>, RunError> {
+    match rx.try_recv() {
+        Ok(InboundEvent::Entry(entry)) => return Ok(Some(entry)),
+        Ok(InboundEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
+            *stdin_eof = true;
+        }
+        Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
+        Err(mpsc::TryRecvError::Empty) => {}
+    }
+
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Ok(None);
+    };
+    if remaining.is_zero() {
+        return Ok(None);
+    }
+    if *stdin_eof {
+        if !stop_on_eof {
+            thread::sleep(remaining);
+        }
+        return Ok(None);
+    }
+    match rx.recv_timeout(remaining) {
+        Ok(InboundEvent::Entry(entry)) => Ok(Some(entry)),
+        Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
+            *stdin_eof = true;
+            if !stop_on_eof
+                && let Some(left) = deadline.checked_duration_since(Instant::now())
+                && !left.is_zero()
+            {
+                thread::sleep(left);
+            }
+            Ok(None)
+        }
+        Ok(InboundEvent::IoError(err)) => Err(RunError::Io(err)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
     }
 }
 
@@ -449,6 +508,9 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         self.state.effort.clone_from(&self.effort);
         self.state.permission_mode = Some(self.permission_mode.clone());
         self.state.cumulative_cost_usd = self.cumulative_cost_usd;
+        self.state.claude_uuid_seq = self.uuid_seq;
+        self.state.claude_msg_seq = self.msg_seq;
+        self.state.claude_req_seq = self.req_seq;
         self.state.save(self.scenario.state_file.as_deref())
     }
 
@@ -651,62 +713,17 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         duration: Duration,
         kind: WaitKind,
     ) -> Result<StepFlow, RunError> {
-        loop {
-            match self.rx.try_recv() {
-                Ok(InboundEvent::Entry(entry)) => match self.process_mid_turn_entry(entry)? {
-                    StepFlow::Continue => {}
-                    flow => return Ok(flow),
-                },
-                Ok(InboundEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
-                    self.stdin_eof = true;
-                    break;
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(mpsc::TryRecvError::Empty) => break,
+        let stop_on_eof = kind == WaitKind::InterruptBarrier;
+        let deadline = (!duration.is_zero()).then(|| Instant::now() + duration);
+        while let Some(entry) =
+            next_inbound_entry(&self.rx, &mut self.stdin_eof, deadline, stop_on_eof)?
+        {
+            match self.process_mid_turn_entry(entry)? {
+                StepFlow::Continue => {}
+                flow => return Ok(flow),
             }
         }
-
-        if duration.is_zero() {
-            return Ok(StepFlow::Continue);
-        }
-
-        if self.stdin_eof {
-            if kind == WaitKind::Delay {
-                thread::sleep(duration);
-            }
-            return Ok(StepFlow::Continue);
-        }
-
-        let deadline = Instant::now() + duration;
-        loop {
-            let now = Instant::now();
-            let Some(remaining) = deadline.checked_duration_since(now) else {
-                return Ok(StepFlow::Continue);
-            };
-            if remaining.is_zero() {
-                return Ok(StepFlow::Continue);
-            }
-            if self.stdin_eof {
-                if kind == WaitKind::Delay {
-                    thread::sleep(remaining);
-                }
-                return Ok(StepFlow::Continue);
-            }
-            match self.rx.recv_timeout(remaining) {
-                Ok(InboundEvent::Entry(entry)) => match self.process_mid_turn_entry(entry)? {
-                    StepFlow::Continue => {}
-                    flow => return Ok(flow),
-                },
-                Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    self.stdin_eof = true;
-                    if kind == WaitKind::InterruptBarrier {
-                        return Ok(StepFlow::Continue);
-                    }
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(RecvTimeoutError::Timeout) => return Ok(StepFlow::Continue),
-            }
-        }
+        Ok(StepFlow::Continue)
     }
 
     /// Returns once `path` exists, or after [`HOLD_TIMEOUT`].
@@ -726,45 +743,27 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         request_id: &str,
         timeout: Duration,
     ) -> Result<StepFlow, RunError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.stdin_eof {
+        let deadline = Some(Instant::now() + timeout);
+        while let Some(entry) = next_inbound_entry(&self.rx, &mut self.stdin_eof, deadline, true)? {
+            if entry.kind == StdinFrameKind::ControlResponse
+                && entry.request_id.as_deref() == Some(request_id)
+            {
+                self.apply_permission_response(&entry.raw)?;
                 return Ok(StepFlow::Continue);
             }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(StepFlow::Continue);
-            };
-            if remaining.is_zero() {
-                return Ok(StepFlow::Continue);
-            }
-            match self.rx.recv_timeout(remaining) {
-                Ok(InboundEvent::Entry(entry)) => {
-                    if entry.kind == StdinFrameKind::ControlResponse
-                        && entry.request_id.as_deref() == Some(request_id)
-                    {
-                        self.apply_permission_response(&entry.raw)?;
-                        return Ok(StepFlow::Continue);
-                    }
-                    match self.process_mid_turn_entry(entry)? {
-                        StepFlow::Continue => {}
-                        StepFlow::Interrupted(req) => {
-                            self.write_stdout_json(&json!({
-                                "type": "control_cancel_request",
-                                "request_id": request_id,
-                            }))?;
-                            return Ok(StepFlow::Interrupted(req));
-                        }
-                        flow => return Ok(flow),
-                    }
+            match self.process_mid_turn_entry(entry)? {
+                StepFlow::Continue => {}
+                StepFlow::Interrupted(req) => {
+                    self.write_stdout_json(&json!({
+                        "type": "control_cancel_request",
+                        "request_id": request_id,
+                    }))?;
+                    return Ok(StepFlow::Interrupted(req));
                 }
-                Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    self.stdin_eof = true;
-                    return Ok(StepFlow::Continue);
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(RecvTimeoutError::Timeout) => return Ok(StepFlow::Continue),
+                flow => return Ok(flow),
             }
         }
+        Ok(StepFlow::Continue)
     }
 
     fn apply_permission_response(&mut self, raw: &Value) -> Result<(), RunError> {
@@ -1360,6 +1359,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     *emitted_result = true;
                 }
                 Action::Exit { code } => {
+                    self.persist_state()?;
                     self.stdout.flush()?;
                     self.stderr.flush()?;
                     return Ok(StepFlow::Exited(*code));
@@ -1563,8 +1563,17 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         });
         let mut sub_open = None;
         let flow = self.execute_actions(&spec.actions, &mut sub_open, emitted_result)?;
-        if let Some(open) = sub_open.take() {
-            self.close_assistant_message(&open.message_id, Some("end_turn"))?;
+        // Close or abort while `active_subagent` is still set so snapshots stay scoped.
+        match &flow {
+            StepFlow::Continue => {
+                if let Some(open) = sub_open.take() {
+                    self.close_assistant_message(&open.message_id, Some("end_turn"))?;
+                }
+            }
+            StepFlow::StoppedSubagent | StepFlow::Interrupted(_) => {
+                self.abort_open_assistant_message(&mut sub_open)?;
+            }
+            StepFlow::Exited(_) => {}
         }
         self.active_subagent = prev_scope;
 
@@ -1667,8 +1676,13 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         user_entry: &StdinLogEntry,
     ) -> Result<Option<i32>, RunError> {
         let Some((turn_idx, turn_spec)) = turns.pop_front() else {
+            let scripted_turns = if self.using_resume_turns {
+                self.scenario.resume_turns.len()
+            } else {
+                self.scenario.turns.len()
+            };
             return Err(RunError::UnexpectedTurn {
-                scripted_turns: self.scenario.turns.len(),
+                scripted_turns,
                 prompt: user_entry.prompt_text.clone().unwrap_or_default(),
             });
         };
@@ -1992,9 +2006,9 @@ where
         queued_users: VecDeque::new(),
         active_command_uuids: Vec::new(),
         stdin_eof: false,
-        uuid_seq: 0,
-        msg_seq: 0,
-        req_seq: 0,
+        uuid_seq: state.claude_uuid_seq,
+        msg_seq: state.claude_msg_seq,
+        req_seq: state.claude_req_seq,
         last_text: None,
         model,
         effort,

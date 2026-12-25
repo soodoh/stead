@@ -177,11 +177,8 @@ impl CliOptions {
                     ));
                 }
                 new_session_id = Some(val);
-            } else if let Some(val) = take_opt_alias(&args, &mut i, "--resume", "-r")?.or(take_opt(
-                &args,
-                &mut i,
-                "--session",
-            )?) {
+            } else if let Some(val) = take_opt_any(&args, &mut i, &["--resume", "-r", "--session"])?
+            {
                 if val.is_empty() {
                     return Err(ConfigError::InvalidArgs(
                         "--resume/--session requires a non-empty value".to_owned(),
@@ -327,16 +324,17 @@ fn take_opt(args: &[String], index: &mut usize, name: &str) -> Result<Option<Str
     }
 }
 
-fn take_opt_alias(
+fn take_opt_any(
     args: &[String],
     index: &mut usize,
-    long: &str,
-    short: &str,
+    names: &[&str],
 ) -> Result<Option<String>, ConfigError> {
-    if let Some(val) = take_opt(args, index, long)? {
-        return Ok(Some(val));
+    for name in names {
+        if let Some(val) = take_opt(args, index, name)? {
+            return Ok(Some(val));
+        }
     }
-    take_opt(args, index, short)
+    Ok(None)
 }
 
 fn is_known_harness_bool_flag(arg: &str) -> bool {
@@ -398,4 +396,20 @@ fn is_known_harness_value_flag(arg: &str) -> bool {
             | "--json-schema"
             | "--debug-file"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliOptions, SessionFlag};
+
+    #[test]
+    fn resume_accepts_flag_like_value_without_eagerly_parsing_session_flag() {
+        let parsed = CliOptions::parse(["--resume", "--session"]).expect("parse --resume value");
+        assert_eq!(
+            parsed.session_flag,
+            SessionFlag::Resume {
+                session_id: "--session".to_owned(),
+            }
+        );
+    }
 }

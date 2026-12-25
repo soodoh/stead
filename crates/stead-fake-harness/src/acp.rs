@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::cli::CliOptions;
 use crate::engine::{
     CrashResumeState, DEFAULT_WAIT_FOR_INTERRUPT_MS, HOLD_TIMEOUT, InboundEvent, RunError,
-    spawn_stdin_reader,
+    next_inbound_entry, spawn_stdin_reader,
 };
 use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger, extract_acp_prompt_text};
 use crate::mcp::{self, McpServerConfig};
@@ -68,6 +68,8 @@ struct AcpContext<'a, W, E> {
     current_model: String,
     mcp_servers: BTreeMap<String, McpServerConfig>,
     history: Vec<Value>,
+    v1_tool_outputs: BTreeMap<String, String>,
+    cumulative_cost_usd: f64,
     state: CrashResumeState,
     using_resume_turns: bool,
     stdout: W,
@@ -129,13 +131,19 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         self.state.acp_history.clone_from(&self.history);
         self.state.acp_mode = Some(self.current_mode.clone());
         self.state.acp_model = Some(self.current_model.clone());
+        self.state.acp_seq = self.seq;
+        self.state.cumulative_cost_usd = self.cumulative_cost_usd;
         self.state.save(self.scenario.state_file.as_deref())
     }
 
     fn config_options(&self) -> Value {
+        let id_key = match self.version {
+            AcpVersion::V1 => "id",
+            AcpVersion::V2 => "configId",
+        };
         json!([
             {
-                "id": "mode",
+                id_key: "mode",
                 "name": "Mode",
                 "category": "mode",
                 "type": "select",
@@ -143,7 +151,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 "options": self.scenario.acp.modes,
             },
             {
-                "id": "model",
+                id_key: "model",
                 "name": "Model",
                 "category": "model",
                 "type": "select",
@@ -209,6 +217,13 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 if self.scenario.acp.supports_embedded_context {
                     prompt_caps["embeddedContext"] = json!({});
                 }
+                let mut session_caps = json!({
+                    "prompt": prompt_caps,
+                    "mcp": { "stdio": {} },
+                });
+                if self.scenario.acp.supports_fork {
+                    session_caps["fork"] = json!({});
+                }
                 self.respond_result(
                     id,
                     json!({
@@ -219,9 +234,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                             "version": self.scenario.acp.version,
                         },
                         "capabilities": {
-                            "session": {
-                                "prompt": prompt_caps,
-                            }
+                            "session": session_caps
                         },
                     }),
                 )
@@ -294,11 +307,9 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
     }
 
     fn handle_session_fork(&mut self, id: &Value, params: &Value) -> Result<(), RunError> {
+        self.capture_mcp_servers(params);
         let new_id = self.next_id("sess-fork");
-        if let Some(target) = params
-            .get("messageId")
-            .or_else(|| params.get("at"))
-            .and_then(Value::as_str)
+        if let Some(target) = params.get("cursorId").and_then(Value::as_str)
             && let Some(pos) = self
                 .history
                 .iter()
@@ -319,22 +330,24 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
     }
 
     fn handle_session_rewind(&mut self, id: &Value, params: &Value) -> Result<(), RunError> {
-        let target = params
-            .get("messageId")
-            .or_else(|| params.get("anchor"))
-            .and_then(Value::as_str);
-        let Some(target) = target else {
-            return self.respond_error(id, -32602, "missing messageId");
+        let Some(target) = params.get("cursorId").and_then(Value::as_str) else {
+            return self.respond_error(id, -32602, "missing cursorId");
         };
         let Some(pos) = self
             .history
             .iter()
             .position(|h| h.get("messageId").and_then(Value::as_str) == Some(target))
         else {
-            return self.respond_error(id, -32602, format!("unknown messageId {target}"));
+            return self.respond_error(id, -32602, format!("unknown cursorId {target}"));
         };
         self.history.truncate(pos + 1);
         self.persist_state()?;
+        if self.version == AcpVersion::V2 {
+            self.emit_update(json!({
+                "sessionUpdate": "session_rewound",
+                "cursorId": target,
+            }))?;
+        }
         self.respond_result(id, json!({}))
     }
 
@@ -368,8 +381,11 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
             "used": used,
             "size": size,
         });
-        if let Some(cost) = spec.cost_usd {
-            usage_update["cost"] = json!({ "amount": cost, "currency": "USD" });
+        if spec.cost_usd.is_some() {
+            usage_update["cost"] = json!({
+                "amount": self.cumulative_cost_usd,
+                "currency": "USD",
+            });
         }
         self.emit_update(usage_update)
     }
@@ -463,52 +479,16 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
     }
 
     fn wait_or_poll(&mut self, duration: Duration, stop_on_eof: bool) -> Result<AcpFlow, RunError> {
-        loop {
-            match self.rx.try_recv() {
-                Ok(InboundEvent::Entry(entry)) => match self.handle_mid_turn_entry(entry)? {
-                    AcpFlow::Continue => {}
-                    flow => return Ok(flow),
-                },
-                Ok(InboundEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
-                    self.stdin_eof = true;
-                    break;
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(mpsc::TryRecvError::Empty) => break,
+        let deadline = (!duration.is_zero()).then(|| Instant::now() + duration);
+        while let Some(entry) =
+            next_inbound_entry(&self.rx, &mut self.stdin_eof, deadline, stop_on_eof)?
+        {
+            match self.handle_mid_turn_entry(entry)? {
+                AcpFlow::Continue => {}
+                flow => return Ok(flow),
             }
         }
-        if duration.is_zero() {
-            return Ok(AcpFlow::Continue);
-        }
-        if self.stdin_eof {
-            if !stop_on_eof {
-                thread::sleep(duration);
-            }
-            return Ok(AcpFlow::Continue);
-        }
-        let deadline = Instant::now() + duration;
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(AcpFlow::Continue);
-            };
-            if remaining.is_zero() {
-                return Ok(AcpFlow::Continue);
-            }
-            match self.rx.recv_timeout(remaining) {
-                Ok(InboundEvent::Entry(entry)) => match self.handle_mid_turn_entry(entry)? {
-                    AcpFlow::Continue => {}
-                    flow => return Ok(flow),
-                },
-                Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    self.stdin_eof = true;
-                    if stop_on_eof {
-                        return Ok(AcpFlow::Continue);
-                    }
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(RecvTimeoutError::Timeout) => return Ok(AcpFlow::Continue),
-            }
-        }
+        Ok(AcpFlow::Continue)
     }
 
     fn wait_for_file(&mut self, path: &Path) -> Result<AcpFlow, RunError> {
@@ -535,59 +515,67 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         } else {
             Value::Array(spec.options.clone())
         };
-        let mut tool_call = json!({
-            "toolCallId": spec.tool_use_id,
-            "name": spec.tool_name,
-            "title": spec.title.as_deref().unwrap_or(&spec.tool_name),
-            "rawInput": spec.input,
-        });
-        if let Some(reason) = &spec.decision_reason {
-            tool_call["description"] = Value::String(reason.clone());
-        }
+        let title = spec.title.as_deref().unwrap_or(&spec.tool_name);
+        let params = match self.version {
+            AcpVersion::V1 => {
+                let mut tool_call = json!({
+                    "toolCallId": spec.tool_use_id,
+                    "name": spec.tool_name,
+                    "title": title,
+                    "rawInput": spec.input,
+                });
+                if let Some(reason) = &spec.decision_reason {
+                    tool_call["description"] = Value::String(reason.clone());
+                }
+                json!({
+                    "sessionId": self.active_session_id,
+                    "toolCall": tool_call,
+                    "options": options,
+                })
+            }
+            AcpVersion::V2 => {
+                let mut p = json!({
+                    "sessionId": self.active_session_id,
+                    "title": title,
+                    "subject": {
+                        "type": "tool_call",
+                        "toolCall": {
+                            "toolCallId": spec.tool_use_id,
+                            "name": spec.tool_name,
+                            "title": title,
+                            "rawInput": spec.input,
+                        }
+                    },
+                    "options": options,
+                });
+                if let Some(reason) = &spec.decision_reason {
+                    p["description"] = Value::String(reason.clone());
+                }
+                p
+            }
+        };
         self.write_json(&json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "method": "session/request_permission",
-            "params": {
-                "sessionId": self.active_session_id,
-                "toolCall": tool_call,
-                "options": options,
-            }
+            "params": params,
         }))?;
         let timeout =
             Duration::from_millis(spec.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_INTERRUPT_MS));
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.stdin_eof {
+        let deadline = Some(Instant::now() + timeout);
+        while let Some(entry) = next_inbound_entry(&self.rx, &mut self.stdin_eof, deadline, true)? {
+            if entry.kind == StdinFrameKind::JsonRpc
+                && entry.request_id.as_deref() == Some(req_id.as_str())
+                && entry.control_subtype.is_none()
+            {
                 return Ok(AcpFlow::Continue);
             }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(AcpFlow::Continue);
-            };
-            if remaining.is_zero() {
-                return Ok(AcpFlow::Continue);
-            }
-            match self.rx.recv_timeout(remaining) {
-                Ok(InboundEvent::Entry(entry)) => {
-                    if entry.kind == StdinFrameKind::JsonRpc
-                        && entry.request_id.as_deref() == Some(req_id.as_str())
-                        && entry.control_subtype.is_none()
-                    {
-                        return Ok(AcpFlow::Continue);
-                    }
-                    match self.handle_mid_turn_entry(entry)? {
-                        AcpFlow::Continue => {}
-                        flow => return Ok(flow),
-                    }
-                }
-                Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    self.stdin_eof = true;
-                    return Ok(AcpFlow::Continue);
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(RecvTimeoutError::Timeout) => return Ok(AcpFlow::Continue),
+            match self.handle_mid_turn_entry(entry)? {
+                AcpFlow::Continue => {}
+                flow => return Ok(flow),
             }
         }
+        Ok(AcpFlow::Continue)
     }
 
     fn stream_text<'c, I>(
@@ -773,11 +761,20 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     }))?;
                 }
                 Action::ToolOutput { tool_use_id, delta } => match self.version {
-                    AcpVersion::V1 => self.emit_update(json!({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": tool_use_id,
-                        "content": [{ "type": "content", "content": { "type": "text", "text": delta } }],
-                    }))?,
+                    AcpVersion::V1 => {
+                        // AcpAdapter treats v1 tool_call_update.content as a replacement snapshot.
+                        let cumulative = self
+                            .v1_tool_outputs
+                            .entry(tool_use_id.clone())
+                            .or_default();
+                        cumulative.push_str(delta);
+                        let text = cumulative.clone();
+                        self.emit_update(json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tool_use_id,
+                            "content": [{ "type": "content", "content": { "type": "text", "text": text } }],
+                        }))?
+                    }
                     AcpVersion::V2 => self.emit_update(json!({
                         "sessionUpdate": "tool_call_content_chunk",
                         "toolCallId": tool_use_id,
@@ -790,6 +787,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     is_error,
                     ..
                 } => {
+                    self.v1_tool_outputs.remove(tool_use_id);
                     let status = if *is_error { "failed" } else { "completed" };
                     self.emit_update(json!({
                         "sessionUpdate": "tool_call_update",
@@ -802,16 +800,20 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     AcpFlow::Continue => {}
                     flow => return Ok(flow),
                 },
-                Action::Plan { entries } => {
-                    let update_name = match self.version {
-                        AcpVersion::V1 => "plan",
-                        AcpVersion::V2 => "plan_update",
-                    };
-                    self.emit_update(json!({
-                        "sessionUpdate": update_name,
+                Action::Plan { entries } => match self.version {
+                    AcpVersion::V1 => self.emit_update(json!({
+                        "sessionUpdate": "plan",
                         "entries": entries,
-                    }))?;
-                }
+                    }))?,
+                    AcpVersion::V2 => self.emit_update(json!({
+                        "sessionUpdate": "plan_update",
+                        "plan": {
+                            "type": "items",
+                            "planId": "plan-1",
+                            "entries": entries,
+                        },
+                    }))?,
+                },
                 Action::Mode { mode_id } => self.apply_mode(mode_id)?,
                 Action::Model { model_id } => self.apply_model(model_id)?,
                 Action::Commands { commands } => self.emit_update(json!({
@@ -822,9 +824,34 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     session_id,
                     actions,
                 } => {
+                    if self.version == AcpVersion::V2 {
+                        self.emit_update(json!({
+                            "sessionUpdate": "subagent_update",
+                            "sessionId": session_id,
+                            "capabilities": { "cancel": {} },
+                            "state": { "state": "running" },
+                        }))?;
+                    }
                     let prev = std::mem::replace(&mut self.active_session_id, session_id.clone());
                     let flow = self.run_actions(actions, true)?;
                     self.active_session_id = prev;
+                    if self.version == AcpVersion::V2
+                        && !matches!(flow, AcpFlow::Exited(_))
+                    {
+                        let stop_reason = match flow {
+                            AcpFlow::Cancelled => "cancelled",
+                            _ => "end_turn",
+                        };
+                        self.emit_update(json!({
+                            "sessionUpdate": "subagent_update",
+                            "sessionId": session_id,
+                            "state": {
+                                "state": "idle",
+                                "stopReason": stop_reason,
+                                "background": [],
+                            },
+                        }))?;
+                    }
                     match flow {
                         AcpFlow::Continue => {}
                         other => return Ok(other),
@@ -833,6 +860,10 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 Action::TurnUsage(spec) => {
                     if let Some(model) = &spec.model {
                         self.current_model = model.clone();
+                    }
+                    if let Some(cost) = spec.cost_usd {
+                        self.cumulative_cost_usd += cost;
+                        self.persist_state()?;
                     }
                     self.emit_usage_updates(spec)?;
                     self.turn_usage = Some(spec.clone());
@@ -852,13 +883,16 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     self.stderr.write_all(text.as_bytes())?;
                     self.stderr.flush()?;
                 }
-                Action::Result(_) => {}
                 Action::Exit { code } => {
+                    self.persist_state()?;
                     self.stdout.flush()?;
                     self.stderr.flush()?;
                     return Ok(AcpFlow::Exited(*code));
                 }
-                Action::Question { .. } | Action::Dialog(_) | Action::Subagent(_) => {
+                Action::Result(_)
+                | Action::Question { .. }
+                | Action::Dialog(_)
+                | Action::Subagent(_) => {
                     return Err(RunError::UnsupportedAction {
                         wire: match self.version {
                             AcpVersion::V1 => "acp_v1",
@@ -963,6 +997,76 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         }
         Ok(None)
     }
+    fn handle_idle_entry(
+        &mut self,
+        entry: StdinLogEntry,
+        turns: &mut VecDeque<(usize, &'a TurnSpec)>,
+    ) -> Result<(), RunError> {
+        if entry.kind != StdinFrameKind::JsonRpc {
+            return Ok(());
+        }
+        let id = entry.raw.get("id").cloned().unwrap_or(Value::Null);
+        let params = &entry.raw["params"];
+        match entry.control_subtype.as_deref() {
+            Some("initialize") => self.handle_initialize(&id, params)?,
+            Some("session/new") => {
+                self.capture_mcp_servers(params);
+                self.emit_initial_commands()?;
+                self.respond_result(
+                    &id,
+                    json!({
+                        "sessionId": self.session_id,
+                        "configOptions": self.config_options(),
+                    }),
+                )?;
+            }
+            Some("session/load" | "session/resume") => {
+                let is_load = entry.control_subtype.as_deref() == Some("session/load");
+                self.open_existing_session(params, turns, is_load)?;
+                self.respond_result(
+                    &id,
+                    json!({
+                        "sessionId": self.session_id,
+                        "configOptions": self.config_options(),
+                    }),
+                )?;
+            }
+            Some("session/fork") => self.handle_session_fork(&id, params)?,
+            Some("session/rewind") => self.handle_session_rewind(&id, params)?,
+            Some("session/set_mode") => {
+                if let Some(mode) = params.get("modeId").and_then(Value::as_str) {
+                    self.apply_mode(mode)?;
+                }
+                self.respond_result(&id, json!({}))?;
+            }
+            Some("session/set_model") => {
+                if let Some(model) = params.get("modelId").and_then(Value::as_str) {
+                    self.apply_model(model)?;
+                }
+                self.respond_result(&id, json!({}))?;
+            }
+            Some("session/set_config_option") => {
+                self.apply_config_option(params)?;
+                self.respond_result(&id, json!({ "configOptions": self.config_options() }))?;
+            }
+            Some("session/prompt") => {
+                let prompt = extract_acp_prompt_text(&entry.raw);
+                self.queued_prompts.push_back((id, prompt));
+            }
+            Some("session/cancel") => {
+                if self.version == AcpVersion::V2 {
+                    for (req_id, _) in std::mem::take(&mut self.queued_prompts) {
+                        self.respond_error(&req_id, -32800, "cancelled")?;
+                    }
+                }
+            }
+            Some(other) if !id.is_null() => {
+                self.respond_error(&id, -32601, format!("method not found: {other}"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn run_acp<R, W, E>(
@@ -997,6 +1101,8 @@ where
         .acp_model
         .clone()
         .unwrap_or_else(|| scenario.acp.current_model.clone());
+    let initial_seq = state.acp_seq.max(history.len() as u64);
+    let cumulative_cost_usd = state.cumulative_cost_usd;
     let logger = match cli.resolve_stdin_log(scenario, env) {
         Some(path) => Some(StdinLogger::open(&path)?),
         None => None,
@@ -1014,18 +1120,35 @@ where
         current_model,
         mcp_servers: BTreeMap::new(),
         history,
+        v1_tool_outputs: BTreeMap::new(),
+        cumulative_cost_usd,
         state,
         using_resume_turns,
         stdout,
         stderr,
         rx,
         stdin_eof: false,
-        seq: 0,
+        seq: initial_seq,
         turn_usage: None,
         queued_prompts: VecDeque::new(),
     };
 
     loop {
+        if !ctx.queued_prompts.is_empty()
+            && ctx.version == AcpVersion::V2
+            && ctx.scenario.acp.prompt_ack_delay_ms > 0
+        {
+            // Give a paired `session/cancel` a deterministic window to cancel queued v2 prompts with -32800.
+            let deadline =
+                Some(Instant::now() + Duration::from_millis(ctx.scenario.acp.prompt_ack_delay_ms));
+            while !ctx.queued_prompts.is_empty()
+                && let Some(entry) =
+                    next_inbound_entry(&ctx.rx, &mut ctx.stdin_eof, deadline, true)?
+            {
+                ctx.handle_idle_entry(entry, &mut turns)?;
+            }
+        }
+
         if let Some((req_id, prompt)) = ctx.queued_prompts.pop_front() {
             let Some((turn_idx, turn_spec)) = turns.pop_front() else {
                 let scripted_turns = if ctx.using_resume_turns {
@@ -1047,77 +1170,17 @@ where
             continue;
         }
 
+        if ctx.stdin_eof {
+            break;
+        }
+
         let Ok(event) = ctx.rx.recv() else {
             break;
         };
         match event {
             InboundEvent::Eof => break,
             InboundEvent::IoError(err) => return Err(RunError::Io(err)),
-            InboundEvent::Entry(entry) => {
-                if entry.kind != StdinFrameKind::JsonRpc {
-                    continue;
-                }
-                let id = entry.raw.get("id").cloned().unwrap_or(Value::Null);
-                let params = &entry.raw["params"];
-                match entry.control_subtype.as_deref() {
-                    Some("initialize") => ctx.handle_initialize(&id, params)?,
-                    Some("session/new") => {
-                        ctx.capture_mcp_servers(params);
-                        ctx.emit_initial_commands()?;
-                        ctx.respond_result(
-                            &id,
-                            json!({
-                                "sessionId": ctx.session_id,
-                                "configOptions": ctx.config_options(),
-                            }),
-                        )?;
-                    }
-                    Some("session/load" | "session/resume") => {
-                        let is_load = entry.control_subtype.as_deref() == Some("session/load");
-                        ctx.open_existing_session(params, &mut turns, is_load)?;
-                        ctx.respond_result(
-                            &id,
-                            json!({
-                                "sessionId": ctx.session_id,
-                                "configOptions": ctx.config_options(),
-                            }),
-                        )?;
-                    }
-                    Some("session/fork") => ctx.handle_session_fork(&id, params)?,
-                    Some("session/rewind") => ctx.handle_session_rewind(&id, params)?,
-                    Some("session/set_mode") => {
-                        if let Some(mode) = params.get("modeId").and_then(Value::as_str) {
-                            ctx.apply_mode(mode)?;
-                        }
-                        ctx.respond_result(&id, json!({}))?;
-                    }
-                    Some("session/set_model") => {
-                        if let Some(model) = params.get("modelId").and_then(Value::as_str) {
-                            ctx.apply_model(model)?;
-                        }
-                        ctx.respond_result(&id, json!({}))?;
-                    }
-                    Some("session/set_config_option") => {
-                        ctx.apply_config_option(params)?;
-                        ctx.respond_result(&id, json!({ "configOptions": ctx.config_options() }))?;
-                    }
-                    Some("session/prompt") => {
-                        let prompt = extract_acp_prompt_text(&entry.raw);
-                        ctx.queued_prompts.push_back((id, prompt));
-                    }
-                    Some("session/cancel") => {
-                        if ctx.version == AcpVersion::V2 {
-                            for (req_id, _) in std::mem::take(&mut ctx.queued_prompts) {
-                                ctx.respond_error(&req_id, -32800, "cancelled")?;
-                            }
-                        }
-                    }
-                    Some(other) if !id.is_null() => {
-                        ctx.respond_error(&id, -32601, format!("method not found: {other}"))?;
-                    }
-                    _ => {}
-                }
-            }
+            InboundEvent::Entry(entry) => ctx.handle_idle_entry(entry, &mut turns)?,
         }
     }
 

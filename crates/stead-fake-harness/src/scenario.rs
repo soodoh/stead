@@ -572,6 +572,10 @@ pub struct AcpConfigSpec {
     /// Auth methods returned in v1 `initialize`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auth_methods: Vec<Value>,
+    /// Optional delay in milliseconds before accepting an idle v2 `session/prompt` (allows
+    /// `session/cancel` to cancel unaccepted prompts with `-32800`).
+    #[serde(default)]
+    pub prompt_ack_delay_ms: u64,
 }
 
 impl Default for AcpConfigSpec {
@@ -594,6 +598,7 @@ impl Default for AcpConfigSpec {
             context_size: default_context_window(),
             replay_messages: Vec::new(),
             auth_methods: Vec::new(),
+            prompt_ack_delay_ms: 0,
         }
     }
 }

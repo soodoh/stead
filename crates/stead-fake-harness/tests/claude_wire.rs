@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use stead_fake_harness::{Action, CliOptions, Scenario, TurnSpec, read_stdin_log, run};
-use support::{TempDir, bin, read_ndjson_frames, spawn_claude_m1, spawn_piped};
+use support::{TempDir, bin, read_ndjson_frames, read_until, spawn_claude_m1, spawn_piped};
 
 #[test]
 fn initialize_handshake_honors_scenario_file_and_session_id_flag() {
@@ -1365,15 +1365,8 @@ fn claude_approval_and_question_actions_wait_for_control_response_and_handle_int
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
-    let mut read_until = |pred: &dyn Fn(&Value) -> bool| -> Value {
-        loop {
-            let mut line = String::new();
-            assert!(stdout.read_line(&mut line).unwrap() > 0, "unexpected EOF");
-            let frame: Value = serde_json::from_str(&line).unwrap();
-            if pred(&frame) {
-                return frame;
-            }
-        }
+    let read_one = |stdout: &mut BufReader<_>, pred: &dyn Fn(&Value) -> bool| -> Value {
+        read_until(stdout, pred).pop().unwrap()
     };
 
     writeln!(
@@ -1387,7 +1380,7 @@ fn claude_approval_and_question_actions_wait_for_control_response_and_handle_int
     .unwrap();
     stdin.flush().unwrap();
 
-    let perm = read_until(&|f| {
+    let perm = read_one(&mut stdout, &|f| {
         f["type"] == "control_request" && f["request"]["subtype"] == "can_use_tool"
     });
     assert_eq!(perm["request_id"], "req_perm_1");
@@ -1416,7 +1409,7 @@ fn claude_approval_and_question_actions_wait_for_control_response_and_handle_int
     .unwrap();
     stdin.flush().unwrap();
 
-    let ask = read_until(&|f| {
+    let ask = read_one(&mut stdout, &|f| {
         f["type"] == "control_request" && f["request"]["tool_name"] == "AskUserQuestion"
     });
     assert_eq!(ask["request_id"], "req_ask_1");
@@ -1441,7 +1434,7 @@ fn claude_approval_and_question_actions_wait_for_control_response_and_handle_int
     .unwrap();
     stdin.flush().unwrap();
 
-    let result1 = read_until(&|f| f["type"] == "result");
+    let result1 = read_one(&mut stdout, &|f| f["type"] == "result");
     assert_eq!(result1["result"], "approved and answered");
 
     // Turn 2: interrupt while approval is open -> emits control_cancel_request and interrupted result.
@@ -1456,10 +1449,12 @@ fn claude_approval_and_question_actions_wait_for_control_response_and_handle_int
     .unwrap();
     stdin.flush().unwrap();
 
-    let init2 = read_until(&|f| f["type"] == "system" && f["subtype"] == "init");
+    let init2 = read_one(&mut stdout, &|f| {
+        f["type"] == "system" && f["subtype"] == "init"
+    });
     assert_eq!(init2["permissionMode"], "acceptEdits");
 
-    let _perm2 = read_until(&|f| f["request_id"] == "req_perm_cancel");
+    let _perm2 = read_one(&mut stdout, &|f| f["request_id"] == "req_perm_cancel");
     writeln!(
         stdin,
         "{}",
@@ -1472,9 +1467,9 @@ fn claude_approval_and_question_actions_wait_for_control_response_and_handle_int
     .unwrap();
     stdin.flush().unwrap();
 
-    let cancel = read_until(&|f| f["type"] == "control_cancel_request");
+    let cancel = read_one(&mut stdout, &|f| f["type"] == "control_cancel_request");
     assert_eq!(cancel["request_id"], "req_perm_cancel");
-    let result2 = read_until(&|f| f["type"] == "result");
+    let result2 = read_one(&mut stdout, &|f| f["type"] == "result");
     assert_eq!(result2["terminal_reason"], "aborted_streaming");
 
     drop(stdin);
@@ -1867,10 +1862,66 @@ fn claude_subagent_supports_stop_task_and_background_tasks_control_requests() {
         })
     );
     assert!(frames.iter().any(|f| {
+        f["type"] == "assistant"
+            && f["parent_tool_use_id"] == "toolu_bg_1"
+            && f["agent_id"] == "task_bg_1"
+            && f["aborted"] == true
+    }));
+    assert!(frames.iter().any(|f| {
+        f["type"] == "stream_event"
+            && f["parent_tool_use_id"] == "toolu_bg_1"
+            && f["event"]["type"] == "content_block_stop"
+    }));
+    assert!(!frames.iter().any(|f| {
+        f["type"] == "stream_event"
+            && f["parent_tool_use_id"] == "toolu_bg_1"
+            && f["event"]["delta"]["stop_reason"] == "end_turn"
+    }));
+    assert!(frames.iter().any(|f| {
         f["type"] == "system"
             && f["subtype"] == "task_notification"
             && f["task_id"] == "task_bg_1"
             && f["status"] == "stopped"
+    }));
+}
+
+#[test]
+fn claude_subagent_exit_emits_no_trailing_close_frames() {
+    let scenario_json = serde_json::to_string(&json!({
+        "turns": [{
+            "actions": [{
+                "type": "subagent",
+                "task_id": "task_exit_1",
+                "tool_use_id": "toolu_exit_1",
+                "description": "Crash agent",
+                "actions": [
+                    { "type": "text", "chunks": ["partial"] },
+                    { "type": "exit", "code": 77 }
+                ]
+            }]
+        }]
+    }))
+    .unwrap();
+    let session_id = "12121212-1212-4121-8121-121212121213";
+    let mut child = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "user", "message": { "role": "user", "content": "Go" } })
+        )
+        .unwrap();
+    }
+    let frames = read_ndjson_frames(child.stdout.take().unwrap());
+    assert_eq!(child.wait().unwrap().code(), Some(77));
+    assert!(!frames.iter().any(|f| {
+        f["type"] == "stream_event"
+            && f["parent_tool_use_id"] == "toolu_exit_1"
+            && matches!(
+                f["event"]["type"].as_str(),
+                Some("message_delta" | "message_stop")
+            )
     }));
 }
 
@@ -1974,6 +2025,14 @@ fn claude_crash_and_resume_advances_turn_cursor_and_preserves_cost_and_settings(
     assert_eq!(first_out.status.code(), Some(70));
     let first_frames = read_ndjson_frames(Cursor::new(first_out.stdout));
     assert!(!first_frames.iter().any(|f| f["type"] == "result"));
+    let first_uuids: std::collections::BTreeSet<String> = first_frames
+        .iter()
+        .filter_map(|f| f["uuid"].as_str().map(str::to_owned))
+        .collect();
+    let first_msg_ids: std::collections::BTreeSet<String> = first_frames
+        .iter()
+        .filter_map(|f| f["api_message_id"].as_str().map(str::to_owned))
+        .collect();
 
     // Second invocation resumes with --resume and gets Turn 1 plus persisted mode/cost.
     let mut second = Command::new(bin())
@@ -2042,6 +2101,22 @@ fn claude_crash_and_resume_advances_turn_cursor_and_preserves_cost_and_settings(
         second_frames
             .iter()
             .any(|f| f["type"] == "result" && f["result"] == "after resume")
+    );
+    let second_uuids: std::collections::BTreeSet<String> = second_frames
+        .iter()
+        .filter_map(|f| f["uuid"].as_str().map(str::to_owned))
+        .collect();
+    let second_msg_ids: std::collections::BTreeSet<String> = second_frames
+        .iter()
+        .filter_map(|f| f["api_message_id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        first_uuids.is_disjoint(&second_uuids),
+        "resumed uuids collided: {first_uuids:?} vs {second_uuids:?}"
+    );
+    assert!(
+        first_msg_ids.is_disjoint(&second_msg_ids),
+        "resumed msg ids collided: {first_msg_ids:?} vs {second_msg_ids:?}"
     );
 
     // Also verify `resume_turns` works without a `state_file`.

@@ -155,15 +155,27 @@ fn pi_get_state_streaming_tools_and_turn_usage_follow_stead_extension_contract()
     assert!(frames.iter().any(|f| {
         f["type"] == "tool_execution_end" && f["toolCallId"] == "call_1" && f["isError"] == false
     }));
-    assert!(frames.iter().any(|f| {
-        f["type"] == "message_end"
-            && f["message"]["role"] == "assistant"
-            && f["message"]["usage"]["input"] == 400
-            && f["message"]["usage"]["cacheRead"] == 600
-            && f["message"]["usage"]["cacheWrite"] == 50
-            && f["message"]["usage"]["output"] == 20
-            && f["message"]["usage"]["cost"]["total"] == 0.0025
-    }));
+    let assistant_usages: Vec<&Value> = frames
+        .iter()
+        .filter(|f| f["type"] == "message_end" && f["message"]["role"] == "assistant")
+        .map(|f| &f["message"]["usage"])
+        .collect();
+    assert_eq!(assistant_usages.len(), 2);
+    let sum = |key: &str| -> u64 {
+        assistant_usages
+            .iter()
+            .map(|u| u[key].as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!(sum("input"), 400);
+    assert_eq!(sum("cacheRead"), 600);
+    assert_eq!(sum("cacheWrite"), 50);
+    assert_eq!(sum("output"), 20);
+    let total_cost: f64 = assistant_usages
+        .iter()
+        .map(|u| u["cost"]["total"].as_f64().unwrap())
+        .sum();
+    assert!((total_cost - 0.0025).abs() < 1e-9, "got {total_cost}");
     let turn_reports = stead_reports(&frames);
     for role in ["user", "assistant", "toolResult"] {
         assert!(
@@ -287,7 +299,7 @@ fn pi_dialogs_wait_for_extension_ui_response_and_support_abort() {
     }));
     assert_eq!(t1.last().unwrap()["aborted"], false);
 
-    // Turn 2: abort while dialog is open.
+    // Turn 2: cancelled dialog paired with abort in one write (as PiAdapter::interrupt sends).
     writeln!(
         stdin,
         "{}",
@@ -296,7 +308,12 @@ fn pi_dialogs_wait_for_extension_ui_response_and_support_abort() {
     .unwrap();
     stdin.flush().unwrap();
     read_until(&mut stdout, |f| f["id"] == "dlg-abort");
-    writeln!(stdin, "{}", json!({ "id": "a1", "type": "abort" })).unwrap();
+    let paired = format!(
+        "{}\n{}\n",
+        json!({ "type": "extension_ui_response", "id": "dlg-abort", "cancelled": true }),
+        json!({ "id": "a1", "type": "abort" })
+    );
+    stdin.write_all(paired.as_bytes()).unwrap();
     stdin.flush().unwrap();
     let t2 = read_until(&mut stdout, |f| f["id"] == "a1" && f["command"] == "abort");
     assert!(
@@ -525,18 +542,24 @@ fn pi_compact_new_session_rewind_fork_get_entries_and_crash_resume() {
     }));
     assert_eq!(rw_bad.last().unwrap()["data"]["disposition"], "handled");
 
-    // Turn 3 crashes with exit code 55.
+    // Turn 3 crashes with exit code 55 before assistant message_end.
     writeln!(
         stdin,
         "{}",
         json!({ "id": "p3", "type": "prompt", "message": "Three" })
     )
     .unwrap();
-    stdin.flush().unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(55));
     drop(stdin);
+    let pre_crash_frames = read_ndjson_frames(stdout);
+    assert_eq!(child.wait().unwrap().code(), Some(55));
+    let mut seen_ids = ge3_ids_from_frames(&ge1, &pre_crash_frames);
+    let max_pre_ts = pre_crash_frames
+        .iter()
+        .filter_map(|f| f["message"]["timestamp"].as_i64())
+        .max()
+        .unwrap();
 
-    // Resume via --session and verify entries persisted + Turn 4 runs + new_session rotates id.
+    // Resume via --session and verify entries persisted + unique ids + monotonic timestamps + Turn 4 runs + new_session rotates id.
     let (mut child2, mut stdin2, mut stdout2) = spawn_pi(
         &["--session", "00000000-0000-4000-8000-00000000b001"],
         &scenario.to_string(),
@@ -550,7 +573,11 @@ fn pi_compact_new_session_rewind_fork_get_entries_and_crash_resume() {
     let ge3 = read_until(&mut stdout2, |f| f["id"] == "ge3")
         .pop()
         .unwrap();
-    assert!(ge3["data"]["entries"].as_array().unwrap().len() >= 5);
+    let persisted_entries = ge3["data"]["entries"].as_array().unwrap();
+    assert!(persisted_entries.len() >= 5);
+    for entry in persisted_entries {
+        seen_ids.insert(entry["id"].as_str().unwrap().to_owned());
+    }
 
     writeln!(
         stdin2,
@@ -565,6 +592,20 @@ fn pi_compact_new_session_rewind_fork_get_entries_and_crash_resume() {
             && f["message"]["role"] == "assistant"
             && f["message"]["content"][0]["text"] == "four-after-resume"
     }));
+    for report in stead_reports(&t4) {
+        if report["type"] == "entry" {
+            let id = report["id"].as_str().unwrap();
+            assert!(
+                seen_ids.insert(id.to_owned()),
+                "duplicate entry id {id} after resume"
+            );
+            let ts = report["timestamp"].as_i64().unwrap();
+            assert!(
+                ts > max_pre_ts,
+                "timestamp regressed after resume: {ts} <= {max_pre_ts}"
+            );
+        }
+    }
 
     writeln!(stdin2, "{}", json!({ "id": "ns", "type": "new_session" })).unwrap();
     stdin2.flush().unwrap();
@@ -651,6 +692,7 @@ fn pi_fork_and_mcp_call_work_over_rpc_wire() {
     assert!(frames.iter().any(|f| {
         f["type"] == "tool_execution_end"
             && f["toolCallId"] == "call_mcp_pi"
+            && f["toolName"] == "mcp__stead__submit_output"
             && f["isError"] == false
     }));
     let mcp_lines = read_ndjson_frames(std::fs::File::open(&mcp_log).unwrap());
@@ -739,6 +781,26 @@ fn pi_questions_consume_steers_follow_up_and_steer_command_echo() {
 
     std::fs::write(&release, "").unwrap();
     let settled = read_until(&mut stdout, |f| f["type"] == "agent_settled");
+    let assistant_end_pos = settled
+        .iter()
+        .position(|f| f["type"] == "message_end" && f["message"]["role"] == "assistant")
+        .expect("assistant message_end before steer");
+    let turn_end_pos = settled
+        .iter()
+        .position(|f| f["type"] == "turn_end")
+        .expect("turn_end before steer");
+    let steer_start_pos = settled
+        .iter()
+        .position(|f| {
+            f["type"] == "message_start"
+                && f["message"]["role"] == "user"
+                && f["message"]["content"][0]["text"] == "mid-steer"
+        })
+        .expect("steered user message_start");
+    assert!(
+        assistant_end_pos < turn_end_pos && turn_end_pos < steer_start_pos,
+        "ConsumeSteers must close open assistant message and turn before steered user message"
+    );
     let user_texts: Vec<&str> = settled
         .iter()
         .filter(|f| f["type"] == "message_end" && f["message"]["role"] == "user")
@@ -800,6 +862,49 @@ fn pi_mcp_call_resolves_server_from_pi_coding_agent_dir_mcp_json() {
     assert!(frames.iter().any(|f| {
         f["type"] == "tool_execution_end"
             && f["toolCallId"] == "call_home_mcp"
+            && f["toolName"] == "mcp__stead__submit_output"
             && f["isError"] == false
+    }));
+}
+
+fn ge3_ids_from_frames(ge1: &Value, extra: &[Value]) -> std::collections::BTreeSet<String> {
+    let mut ids: std::collections::BTreeSet<String> = ge1["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().to_owned())
+        .collect();
+    for report in stead_reports(extra) {
+        if report["type"] == "entry" {
+            ids.insert(report["id"].as_str().unwrap().to_owned());
+        }
+    }
+    ids
+}
+
+#[test]
+fn pi_idle_steer_echoes_command_and_delay_after_eof_sleeps() {
+    let scenario = json!({
+        "wire": "pi",
+        "turns": [{ "actions": [{ "type": "delay", "ms": 120 }, { "type": "text", "chunks": ["ok"] }] }]
+    });
+    let (mut child, mut stdin, stdout) = spawn_pi(&[], &scenario.to_string());
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": "idle-st", "type": "steer", "message": "start via steer" })
+    )
+    .unwrap();
+    drop(stdin);
+    let started = std::time::Instant::now();
+    let frames = read_ndjson_frames(stdout);
+    let elapsed = started.elapsed();
+    assert!(child.wait().unwrap().success());
+    assert!(
+        elapsed >= std::time::Duration::from_millis(100),
+        "delay finished too early ({elapsed:?})"
+    );
+    assert!(frames.iter().any(|f| {
+        f["id"] == "idle-st" && f["command"] == "steer" && f["data"]["disposition"] == "started"
     }));
 }
