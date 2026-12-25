@@ -6,3 +6,29 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+
+[dependencies]
+# TypeScript parsing, type stripping and source maps (ADR 0010).
+oxc_allocator = "0.164.0"
+oxc_codegen = "0.164.0"
+oxc_parser = "0.164.0"
+oxc_semantic = "0.164.0"
+oxc_sourcemap = "11.0.0"
+oxc_span = "0.164.0"
+oxc_transformer = "0.164.0"
+# Embedded QuickJS-NG with async futures and custom ES module loading (ADR 0010).
+rquickjs = { version = "0.15.0", default-features = false, features = [
+    "futures",
+    "loader",
+    "std",
+] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", default-features = false, features = [
+    "macros",
+    "rt",
+] }

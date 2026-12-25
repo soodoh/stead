@@ -1,0 +1,1027 @@
+use std::fs;
+use std::path::Path;
+
+use serde_json::json;
+use stead_engine::{DefinitionError, LoadError, ModuleError, TriggerSpec, load_folder};
+use tempfile::tempdir;
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+#[tokio::test]
+async fn loads_single_workflow_with_all_options() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "triage.ts",
+        r#"
+import { workflow, every, daily } from "stead";
+
+interface TriagePayload {
+    issue: string;
+}
+
+const payloadSchema = {
+    toJSONSchema() {
+        return {
+            type: "object",
+            properties: { issue: { type: "string" } },
+            required: ["issue"],
+        };
+    },
+};
+
+const returnsSchema = {
+    toJSONSchema() {
+        return {
+            type: "object",
+            properties: { role: { type: "string" } },
+        };
+    },
+};
+
+export default workflow(
+    "triage",
+    {
+        payload: payloadSchema,
+        returns: returnsSchema,
+        triggers: [
+            every("1 minute"),
+            daily("09:00", { weekdays: ["mon", "fri"] }),
+        ],
+        resumeAfter: ["5m", "10m", "30m"],
+        asks: {
+            external: "External issue — allow triage?",
+        },
+        concurrency: 2,
+        onEnd: async (_payload: TriagePayload, _info: { outcome: string }) => {},
+    },
+    async (_payload: TriagePayload, _run: { id: string }) => {
+        return { role: "ready-for-agent" };
+    },
+);
+"#,
+    );
+
+    let loaded = load_folder(dir.path()).await.expect("folder should load");
+    assert_eq!(loaded.entries().len(), 1);
+    let entry = loaded.entry("triage.ts").expect("triage.ts entry");
+    assert_eq!(entry.version.as_str().len(), 64);
+    assert_eq!(entry.definitions.len(), 1);
+    assert_eq!(entry.sources.len(), 1);
+    assert!(entry.sources.contains_key("triage.ts"));
+
+    let wf = loaded.workflow("triage").expect("triage workflow");
+    assert_eq!(wf.entry_path, "triage.ts");
+    assert_eq!(wf.version, entry.version);
+    assert_eq!(wf.definition.name, "triage");
+    assert_eq!(
+        wf.definition.payload,
+        Some(json!({
+            "type": "object",
+            "properties": { "issue": { "type": "string" } },
+            "required": ["issue"]
+        }))
+    );
+    assert_eq!(
+        wf.definition.returns,
+        Some(json!({
+            "type": "object",
+            "properties": { "role": { "type": "string" } }
+        }))
+    );
+    assert_eq!(
+        wf.definition.triggers,
+        vec![
+            TriggerSpec::Every {
+                interval: "1 minute".to_owned(),
+            },
+            TriggerSpec::Daily {
+                time: "09:00".to_owned(),
+                weekdays: Some(vec!["mon".to_owned(), "fri".to_owned()]),
+            },
+        ]
+    );
+    assert_eq!(
+        wf.definition.resume_after,
+        Some(vec!["5m".to_owned(), "10m".to_owned(), "30m".to_owned()])
+    );
+    assert_eq!(
+        wf.definition.asks.get("external").map(String::as_str),
+        Some("External issue — allow triage?")
+    );
+    assert_eq!(wf.definition.concurrency, Some(2));
+    assert!(wf.definition.has_on_end);
+}
+
+#[tokio::test]
+async fn loads_array_export_and_distinguishes_omitted_vs_empty_resume_after() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "suite.ts",
+        r#"
+import { workflow, daily } from "stead";
+
+const smoke = workflow("smoke", async () => "ok");
+
+const holdImmediately = workflow(
+    "hold-immediately",
+    {
+        payload: { type: "object", properties: { key: { type: "string" } } },
+        triggers: [daily("06:30")],
+        resumeAfter: [],
+    },
+    async () => {
+        return smoke.name;
+    },
+);
+
+export default [smoke, holdImmediately];
+"#,
+    );
+
+    let loaded = load_folder(dir.path()).await.expect("suite should load");
+    assert_eq!(loaded.entries().len(), 1);
+    assert_eq!(loaded.workflows().len(), 2);
+
+    let smoke = loaded.workflow("smoke").expect("smoke");
+    assert_eq!(smoke.definition.resume_after, None);
+    assert_eq!(smoke.definition.concurrency, None);
+    assert!(!smoke.definition.has_on_end);
+    assert!(smoke.definition.triggers.is_empty());
+    assert!(smoke.definition.asks.is_empty());
+    assert_eq!(smoke.definition.payload, None);
+
+    let hold = loaded
+        .workflow("hold-immediately")
+        .expect("hold-immediately");
+    assert_eq!(hold.definition.resume_after, Some(vec![]));
+    assert_eq!(
+        hold.definition.triggers,
+        vec![TriggerSpec::Daily {
+            time: "06:30".to_owned(),
+            weekdays: None,
+        }]
+    );
+    assert_eq!(
+        hold.definition.payload,
+        Some(json!({
+            "type": "object",
+            "properties": { "key": { "type": "string" } }
+        }))
+    );
+    assert_eq!(smoke.version, hold.version);
+}
+
+#[tokio::test]
+async fn ignores_subfolders_and_test_files_as_entry_points() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "real.ts",
+        r#"
+import { workflow } from "stead";
+import { label } from "./_lib/helper.ts";
+
+export default workflow(label("real"), {}, async () => {});
+"#,
+    );
+    write_file(
+        dir.path(),
+        "_lib/helper.ts",
+        r#"
+export function label(name: string): string {
+    return name;
+}
+"#,
+    );
+    // Neither of these should ever be evaluated as an entry point.
+    write_file(
+        dir.path(),
+        "_lib/unloaded.ts",
+        r#"throw new Error("subfolder files must not run as entry points");"#,
+    );
+    write_file(
+        dir.path(),
+        "real.test.ts",
+        r#"
+import fs from "node:fs";
+throw new Error("test files must not run as entry points: " + String(fs));
+"#,
+    );
+    write_file(
+        dir.path(),
+        ".stead/stead.d.ts",
+        r#"declare module "stead" {}"#,
+    );
+    write_file(dir.path(), "README.md", "# workflows\n");
+
+    let loaded = load_folder(dir.path()).await.expect("folder should load");
+    assert_eq!(loaded.entries().len(), 1);
+    assert_eq!(loaded.entries()[0].path, "real.ts");
+    assert!(loaded.workflow("real").is_some());
+}
+
+#[tokio::test]
+async fn resolves_relative_imports_across_subfolders_cycles_and_type_only_imports() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "_lib/types.ts",
+        r#"
+export interface Ticket {
+    number: number;
+    title: string;
+}
+export type Priority = "high" | "low";
+"#,
+    );
+    write_file(
+        dir.path(),
+        "_lib/nested/index.ts",
+        r#"
+export const SUFFIX: string = "v1";
+"#,
+    );
+    write_file(
+        dir.path(),
+        "_lib/cycle_a.ts",
+        r#"
+import { partB } from "./cycle_b.ts";
+export const partA = "alpha";
+export function combined(): string {
+    return `${partA}-${partB()}`;
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "_lib/cycle_b.ts",
+        r#"
+import { partA } from "./cycle_a.ts";
+export function partB(): string {
+    return `${partA}-beta`;
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "_lib/helper.ts",
+        r#"
+import type { Ticket } from "./types.ts";
+import { Priority } from "./types.ts";
+import { SUFFIX } from "./nested";
+import { combined } from "./cycle_a.js";
+
+export function makeName(prefix: string, _p?: Priority, _t?: Ticket): string {
+    return `${prefix}:${combined()}:${SUFFIX}`;
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "main.ts",
+        r#"
+import { workflow } from "stead";
+import { makeName } from "./_lib/helper";
+
+enum Kind {
+    Sync = "sync",
+}
+
+const wfName = makeName(Kind.Sync);
+export default workflow(wfName, {}, async () => {});
+"#,
+    );
+
+    let loaded = load_folder(dir.path())
+        .await
+        .expect("relative imports should resolve");
+    let expected_name = "sync:alpha-alpha-beta:v1";
+    let wf = loaded
+        .workflow(expected_name)
+        .expect("workflow name computed from relative imports");
+    let entry = loaded.entry("main.ts").unwrap();
+    assert_eq!(wf.version, entry.version);
+    assert!(entry.sources.contains_key("main.ts"));
+    assert!(entry.sources.contains_key("_lib/helper.ts"));
+    assert!(entry.sources.contains_key("_lib/nested/index.ts"));
+    assert!(entry.sources.contains_key("_lib/cycle_a.ts"));
+    assert!(entry.sources.contains_key("_lib/cycle_b.ts"));
+}
+
+#[tokio::test]
+async fn rejects_npm_imports_node_builtins_and_root_escapes() {
+    // 1. Node built-in with `node:` prefix.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "bad.ts",
+            r#"
+import fs from "node:fs";
+import { workflow } from "stead";
+export default workflow(String(fs), {}, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::NodeBuiltin { ref specifier, .. }) if specifier == "node:fs"
+            ),
+            "expected NodeBuiltin error, got: {err:?}"
+        );
+    }
+
+    // 2. Bare Node built-in.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "bad.ts",
+            r#"
+import path from "path";
+import { workflow } from "stead";
+export default workflow(String(path), {}, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::NodeBuiltin { ref specifier, .. }) if specifier == "path"
+            ),
+            "expected NodeBuiltin error, got: {err:?}"
+        );
+    }
+
+    // 3. npm package import (including transitive import inside `_lib/`).
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "_lib/ext.ts",
+            r#"import { z } from "zod"; export const schema = z;"#,
+        );
+        write_file(
+            dir.path(),
+            "bad.ts",
+            r#"
+import { workflow } from "stead";
+import { schema } from "./_lib/ext.ts";
+export default workflow(String(schema), {}, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::ExternalImport { ref importer, ref specifier })
+                if importer == "_lib/ext.ts" && specifier == "zod"
+            ),
+            "expected ExternalImport error from _lib/ext.ts, got: {err:?}"
+        );
+    }
+
+    // 4. Relative path escape outside the workflows folder.
+    {
+        let parent = tempdir().unwrap();
+        let workflows = parent.path().join("workflows");
+        fs::create_dir_all(&workflows).unwrap();
+        write_file(parent.path(), "secret.ts", "export const s = 'leaked';");
+        write_file(
+            &workflows,
+            "escape.ts",
+            r#"
+import { workflow } from "stead";
+import { s } from "../secret.ts";
+export default workflow(s, {}, async () => {});
+"#,
+        );
+        let err = load_folder(&workflows).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::EscapesRoot { ref specifier, .. })
+                if specifier == "../secret.ts"
+            ),
+            "expected EscapesRoot error, got: {err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_symlink_escaping_workflows_folder() {
+    use std::os::unix::fs::symlink;
+
+    let parent = tempdir().unwrap();
+    let workflows = parent.path().join("workflows");
+    fs::create_dir_all(workflows.join("_lib")).unwrap();
+    let outside = parent.path().join("outside.ts");
+    fs::write(&outside, "export const x = 'outside';").unwrap();
+    symlink(&outside, workflows.join("_lib/link.ts")).unwrap();
+    write_file(
+        &workflows,
+        "entry.ts",
+        r#"
+import { workflow } from "stead";
+import { x } from "./_lib/link.ts";
+export default workflow(x, {}, async () => {});
+"#,
+    );
+
+    let err = load_folder(&workflows).await.unwrap_err();
+    assert!(
+        matches!(err, LoadError::Module(ModuleError::EscapesRoot { .. })),
+        "expected EscapesRoot for escaping symlink, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_duplicate_workflow_names_across_files_and_within_same_array() {
+    // Across two different entry points.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "a.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow("shared-name", {}, async () => {});
+"#,
+        );
+        write_file(
+            dir.path(),
+            "b.ts",
+            r#"
+import { workflow } from "stead";
+export default [
+    workflow("unique", {}, async () => {}),
+    workflow("shared-name", {}, async () => {}),
+];
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert_eq!(
+            err,
+            LoadError::DuplicateWorkflow {
+                name: "shared-name".to_owned(),
+                first_entry: "a.ts".to_owned(),
+                second_entry: "b.ts".to_owned(),
+            }
+        );
+    }
+
+    // Within one entry point's array export.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "dup.ts",
+            r#"
+import { workflow } from "stead";
+export default [
+    workflow("same", {}, async () => {}),
+    workflow("same", {}, async () => {}),
+];
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert_eq!(
+            err,
+            LoadError::DuplicateWorkflow {
+                name: "same".to_owned(),
+                first_entry: "dup.ts".to_owned(),
+                second_entry: "dup.ts".to_owned(),
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_missing_or_invalid_default_exports_and_unknown_options() {
+    // Missing export default.
+    {
+        let dir = tempdir().unwrap();
+        write_file(dir.path(), "no-default.ts", "export const x = 1;");
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            LoadError::Definition(DefinitionError::MissingDefaultExport { ref entry })
+            if entry == "no-default.ts"
+        ));
+    }
+
+    // Plain object not created by workflow().
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "forged.ts",
+            r#"export default { name: "fake", options: {}, body: async () => {} };"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            LoadError::Definition(DefinitionError::InvalidDefaultExport { ref entry, .. })
+            if entry == "forged.ts"
+        ));
+    }
+
+    // Removed T3 `version` option rejected by workflow().
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "old-version.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow("legacy", { version: 1 } as any, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        match err {
+            LoadError::Script { entry, error } => {
+                assert_eq!(entry, "old-version.ts");
+                assert_eq!(error.name.as_deref(), Some("TypeError"));
+                assert!(error.message.contains("version"), "got: {}", error.message);
+            }
+            other => panic!("expected Script TypeError for unknown option, got: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn version_hash_tracks_full_source_closure_deterministically() {
+    let dir1 = tempdir().unwrap();
+    let dir2 = tempdir().unwrap();
+
+    for root in [dir1.path(), dir2.path()] {
+        write_file(root, "_lib/deep.ts", "export const DEEP = 'v1';\n");
+        write_file(
+            root,
+            "_lib/shared.ts",
+            "import { DEEP } from './deep.ts';\nexport const SHARED = `s:${DEEP}`;\n",
+        );
+        write_file(root, "_lib/unused.ts", "export const UNUSED = 1;\n");
+        write_file(
+            root,
+            "uses_shared.ts",
+            r#"
+import { workflow } from "stead";
+import { SHARED } from "./_lib/shared.ts";
+export default workflow("uses-shared", { asks: { a: SHARED } }, async () => {});
+"#,
+        );
+        write_file(
+            root,
+            "also_uses_shared.ts",
+            r#"
+import { workflow } from "stead";
+import { SHARED } from "./_lib/shared.ts";
+export default workflow("also-uses-shared", { asks: { b: SHARED } }, async () => {});
+"#,
+        );
+        write_file(
+            root,
+            "standalone.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow("standalone", {}, async () => {});
+"#,
+        );
+    }
+
+    let first = load_folder(dir1.path()).await.unwrap();
+    let second_copy = load_folder(dir2.path()).await.unwrap();
+
+    // Deterministic across different directory paths on disk.
+    assert_eq!(
+        first.entry("uses_shared.ts").unwrap().version,
+        second_copy.entry("uses_shared.ts").unwrap().version
+    );
+    assert_eq!(
+        first.entry("also_uses_shared.ts").unwrap().version,
+        second_copy.entry("also_uses_shared.ts").unwrap().version
+    );
+    assert_eq!(
+        first.entry("standalone.ts").unwrap().version,
+        second_copy.entry("standalone.ts").unwrap().version
+    );
+
+    let v_uses_initial = first.entry("uses_shared.ts").unwrap().version.clone();
+    let v_also_initial = first.entry("also_uses_shared.ts").unwrap().version.clone();
+    let v_standalone_initial = first.entry("standalone.ts").unwrap().version.clone();
+
+    // Changing an unimported file changes NO entry point's hash.
+    write_file(dir1.path(), "_lib/unused.ts", "export const UNUSED = 2;\n");
+    let after_unused = load_folder(dir1.path()).await.unwrap();
+    assert_eq!(
+        after_unused.entry("uses_shared.ts").unwrap().version,
+        v_uses_initial
+    );
+    assert_eq!(
+        after_unused.entry("also_uses_shared.ts").unwrap().version,
+        v_also_initial
+    );
+    assert_eq!(
+        after_unused.entry("standalone.ts").unwrap().version,
+        v_standalone_initial
+    );
+
+    // Changing a transitively imported file changes BOTH entry points that depend on it,
+    // and leaves the independent entry point untouched.
+    write_file(dir1.path(), "_lib/deep.ts", "export const DEEP = 'v2';\n");
+    let after_deep = load_folder(dir1.path()).await.unwrap();
+    assert_ne!(
+        after_deep.entry("uses_shared.ts").unwrap().version,
+        v_uses_initial
+    );
+    assert_ne!(
+        after_deep.entry("also_uses_shared.ts").unwrap().version,
+        v_also_initial
+    );
+    assert_eq!(
+        after_deep.entry("standalone.ts").unwrap().version,
+        v_standalone_initial
+    );
+
+    // Changing one entry point changes only that entry point's hash.
+    let v_uses_after_deep = after_deep.entry("uses_shared.ts").unwrap().version.clone();
+    write_file(
+        dir1.path(),
+        "standalone.ts",
+        r#"
+import { workflow } from "stead";
+export default workflow("standalone", { concurrency: 1 }, async () => {});
+"#,
+    );
+    let after_standalone = load_folder(dir1.path()).await.unwrap();
+    assert_eq!(
+        after_standalone.entry("uses_shared.ts").unwrap().version,
+        v_uses_after_deep
+    );
+    assert_ne!(
+        after_standalone.entry("standalone.ts").unwrap().version,
+        v_standalone_initial
+    );
+}
+
+#[tokio::test]
+async fn uncaught_sync_and_async_errors_produce_source_mapped_ts_stacks() {
+    // Multi-file synchronous stack trace with heavy TypeScript type declarations shifting lines.
+    {
+        let dir = tempdir().unwrap();
+        // Line 1..15 in _lib/leaf.ts: throw is on line 14.
+        write_file(
+            dir.path(),
+            "_lib/leaf.ts",
+            "\
+export interface LeafConfig {
+    alpha: string;
+    beta: number;
+    gamma: boolean;
+    delta: string[];
+}
+
+export type LeafMode = \"strict\" | \"loose\";
+
+export function explode(cfg: LeafConfig, mode: LeafMode): never {
+    const label: string = `${cfg.alpha}:${mode}`;
+    if (label.length > 0) {
+        // Intentional error on line 14.
+        throw new Error(`leaf failure: ${label}`);
+    }
+    throw new Error(\"unreachable\");
+}
+",
+        );
+
+        // Line 1..14 in _lib/middle.ts: call to explode() is on line 13.
+        write_file(
+            dir.path(),
+            "_lib/middle.ts",
+            "\
+import { explode, type LeafConfig, type LeafMode } from \"./leaf.ts\";
+
+interface WrapperA {
+    one: number;
+    two: number;
+    three: number;
+}
+
+type WrapperB = WrapperA & { four: string };
+
+export function invokeLeaf(name: string, _unused?: WrapperB): never {
+    const cfg: LeafConfig = { alpha: name, beta: 1, gamma: true, delta: [] };
+    return explode(cfg, \"strict\" as LeafMode);
+}
+",
+        );
+
+        // Line 1..13 in boom.ts: call to invokeLeaf() is on line 12.
+        write_file(
+            dir.path(),
+            "boom.ts",
+            "\
+import { workflow } from \"stead\";
+import { invokeLeaf } from \"./_lib/middle.ts\";
+
+interface TopTypes {
+    a: string;
+    b: string;
+    c: string;
+    d: string;
+}
+
+const _hint: TopTypes | null = null;
+const name = invokeLeaf(\"triage\");
+export default workflow(name, {}, async () => {});
+",
+        );
+
+        let err = load_folder(dir.path()).await.unwrap_err();
+        let LoadError::Script { entry, error } = err else {
+            panic!("expected LoadError::Script, got: {err:?}");
+        };
+        assert_eq!(entry, "boom.ts");
+        assert_eq!(error.name.as_deref(), Some("Error"));
+        assert_eq!(error.message, "leaf failure: triage:strict");
+
+        let leaf_frame = error
+            .frames
+            .iter()
+            .find(|f| f.file == "_lib/leaf.ts")
+            .unwrap_or_else(|| panic!("missing _lib/leaf.ts frame in:\n{}", error.stack));
+        assert_eq!(leaf_frame.function.as_deref(), Some("explode"));
+        assert_eq!(
+            leaf_frame.line,
+            Some(14),
+            "expected _lib/leaf.ts:14 in:\n{}",
+            error.stack
+        );
+
+        let middle_frame = error
+            .frames
+            .iter()
+            .find(|f| f.file == "_lib/middle.ts")
+            .unwrap_or_else(|| panic!("missing _lib/middle.ts frame in:\n{}", error.stack));
+        assert_eq!(middle_frame.function.as_deref(), Some("invokeLeaf"));
+        assert_eq!(
+            middle_frame.line,
+            Some(13),
+            "expected _lib/middle.ts:13 in:\n{}",
+            error.stack
+        );
+
+        let entry_frame = error
+            .frames
+            .iter()
+            .find(|f| f.file == "boom.ts")
+            .unwrap_or_else(|| panic!("missing boom.ts frame in:\n{}", error.stack));
+        assert_eq!(
+            entry_frame.line,
+            Some(12),
+            "expected boom.ts:12 in:\n{}",
+            error.stack
+        );
+
+        assert!(error.stack.contains("_lib/leaf.ts:14:"));
+        assert!(error.stack.contains("_lib/middle.ts:13:"));
+        assert!(error.stack.contains("boom.ts:12:"));
+    }
+
+    // Async rejection via top-level `await` (exercises rquickjs `futures` + source mapping).
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "async_boom.ts",
+            "\
+import { workflow } from \"stead\";
+
+interface Padding {
+    a: number;
+    b: number;
+    c: number;
+    d: number;
+    e: number;
+}
+
+type MorePadding = Padding & { f: string };
+
+async function loadConfig(_p?: MorePadding): Promise<string> {
+    await Promise.resolve();
+    throw new Error(\"async init failed\");
+}
+
+const name = await loadConfig();
+export default workflow(name, {}, async () => {});
+",
+        );
+
+        let err = load_folder(dir.path()).await.unwrap_err();
+        let LoadError::Script { entry, error } = err else {
+            panic!("expected LoadError::Script for async rejection, got: {err:?}");
+        };
+        assert_eq!(entry, "async_boom.ts");
+        assert_eq!(error.message, "async init failed");
+        let async_frame = error
+            .frames
+            .iter()
+            .find(|f| f.function.as_deref() == Some("loadConfig"))
+            .unwrap_or_else(|| panic!("missing loadConfig frame in:\n{}", error.stack));
+        assert_eq!(async_frame.file, "async_boom.ts");
+        assert_eq!(
+            async_frame.line,
+            Some(15),
+            "expected async_boom.ts:15 in:\n{}",
+            error.stack
+        );
+    }
+}
+
+#[tokio::test]
+async fn handles_empty_folder_and_invalid_folder() {
+    let dir = tempdir().unwrap();
+    let loaded = load_folder(dir.path()).await.expect("empty folder loads");
+    assert!(loaded.entries().is_empty());
+    assert!(loaded.workflows().is_empty());
+
+    let missing = dir.path().join("does-not-exist");
+    let err = load_folder(&missing).await.unwrap_err();
+    assert!(matches!(
+        err,
+        LoadError::Module(ModuleError::InvalidFolder { .. })
+    ));
+}
+
+#[tokio::test]
+async fn rejects_dynamic_external_imports_and_reports_ts_syntax_errors_in_imports() {
+    // Uncaught dynamic import of a Node built-in is rejected with NodeBuiltin.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "dyn.ts",
+            r#"
+import { workflow } from "stead";
+const mod = await import("node:child_process");
+export default workflow(String(mod), {}, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::NodeBuiltin { ref specifier, .. })
+                if specifier == "node:child_process"
+            ),
+            "expected NodeBuiltin for dynamic import, got: {err:?}"
+        );
+    }
+
+    // Caught dynamic import followed by a regular JS error surfaces the JS error, not the caught import.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "caught_then_throw.ts",
+            "\
+import { workflow } from \"stead\";
+
+interface Pad {
+    a: number;
+    b: number;
+    c: number;
+}
+
+try {
+    await import(\"node:fs\");
+} catch {}
+
+const _p: Pad = { a: 1, b: 2, c: 3 };
+throw new Error(\"real error after caught import\");
+export default workflow(\"never\", {}, async () => {});
+",
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        match err {
+            LoadError::Script { entry, error } => {
+                assert_eq!(entry, "caught_then_throw.ts");
+                assert_eq!(error.message, "real error after caught import");
+                assert!(
+                    error
+                        .frames
+                        .iter()
+                        .any(|f| f.file == "caught_then_throw.ts" && f.line == Some(14)),
+                    "expected remapped line 14 in:\n{}",
+                    error.stack
+                );
+            }
+            other => panic!("expected Script error, got: {other:?}"),
+        }
+    }
+
+    // Syntax error in an imported `_lib/` TypeScript file reports StripError for that file.
+    {
+        let dir = tempdir().unwrap();
+        write_file(dir.path(), "_lib/bad.ts", "export const broken: = ;");
+        write_file(
+            dir.path(),
+            "entry.ts",
+            r#"
+import { workflow } from "stead";
+import { broken } from "./_lib/bad.ts";
+export default workflow(String(broken), {}, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::Strip(ref strip_err))
+                if strip_err.file == "_lib/bad.ts"
+            ),
+            "expected StripError for _lib/bad.ts, got: {err:?}"
+        );
+    }
+
+    // Non-Error thrown value (e.g. string) is reported cleanly without panicking.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "throw_string.ts",
+            r#"throw "plain string error";"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        match err {
+            LoadError::Script { entry, error } => {
+                assert_eq!(entry, "throw_string.ts");
+                assert_eq!(error.name, None);
+                assert_eq!(error.message, "plain string error");
+            }
+            other => panic!("expected Script error, got: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn accepts_empty_array_export_and_rejects_invalid_option_values() {
+    // Empty array export is valid and still hashes the entry point.
+    {
+        let dir = tempdir().unwrap();
+        write_file(dir.path(), "empty.ts", "export default [];\n");
+        let loaded = load_folder(dir.path()).await.unwrap();
+        assert_eq!(loaded.entries().len(), 1);
+        assert!(loaded.entries()[0].definitions.is_empty());
+        assert!(loaded.workflows().is_empty());
+    }
+
+    // Invalid concurrency (0) fails with a TypeError.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "bad_concurrency.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow("bad", { concurrency: 0 }, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            LoadError::Script { ref error, .. }
+            if error.name.as_deref() == Some("TypeError") && error.message.contains("concurrency")
+        ));
+    }
+
+    // Invalid onEnd (non-function) fails with a TypeError.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "bad_on_end.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow("bad", { onEnd: "nope" as any }, async () => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            LoadError::Script { ref error, .. }
+            if error.name.as_deref() == Some("TypeError") && error.message.contains("onEnd")
+        ));
+    }
+}
