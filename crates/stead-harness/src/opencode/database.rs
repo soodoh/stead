@@ -845,6 +845,16 @@ impl<'a> Database<'a> {
         // The same messages as `messages`, in a 1.x session.
         let mut v1_messages: Vec<V1Message> = Vec::new();
         let mut asked_summaries = Vec::new();
+        let read_summary = |row: &V1Row, summary: &V1Summary, before: &[Message]| -> Body {
+            match &summary.asked {
+                Some(asked) => {
+                    read_asked_summary(before, &imported_v1_messages, asked, row.ended, || {
+                        imported_summary_body(row, summary)
+                    })
+                }
+                None => imported_summary_body(row, summary),
+            }
+        };
         for (index, row) in rows.into_iter().enumerate() {
             let MessageRow {
                 id,
@@ -913,16 +923,7 @@ impl<'a> Database<'a> {
                                     }
                                 }
                             }
-                            _ => match &summary.asked {
-                                Some(asked) => read_asked_summary(
-                                    &messages,
-                                    &imported_v1_messages,
-                                    asked,
-                                    row.ended,
-                                    || imported_summary_body(row, summary),
-                                ),
-                                None => imported_summary_body(row, summary),
-                            },
+                            _ => read_summary(row, summary, &messages),
                         }
                     } else {
                         let parts = parts.into_iter().map(|part| part.data).collect();
@@ -982,16 +983,7 @@ impl<'a> Database<'a> {
                             .as_ref()
                             .and_then(|row| Some((row, row.summary.as_ref()?)))
                         {
-                            Some((row, summary)) => match &summary.asked {
-                                Some(asked) => read_asked_summary(
-                                    &messages,
-                                    &imported_v1_messages,
-                                    asked,
-                                    row.ended,
-                                    || imported_summary_body(row, summary),
-                                ),
-                                None => imported_summary_body(row, summary),
-                            },
+                            Some((row, summary)) => read_summary(row, summary, &messages),
                             None => {
                                 let mut body = v1_body(data, parts);
                                 if let Body::Assistant(step) = &mut body
@@ -1110,7 +1102,7 @@ impl<'a> Database<'a> {
             answer_run_ended: bool,
             /// Whether a prompt or report arrived while `last_step` was `None` (before the first
             /// step, or after a compaction ended the previous run).
-            waiting_after_run_end: bool,
+            waiting_without_step: bool,
             /// The compaction request whose dropped summary ended `last_step`, cleared on the next
             /// non-summary step or message awaiting an answer.
             ended_by_dropped_request: Option<&'a str>,
@@ -1124,7 +1116,7 @@ impl<'a> Database<'a> {
                     waiting_after_step_end: false,
                     waiting_before_step_end: false,
                     answer_run_ended: false,
-                    waiting_after_run_end: false,
+                    waiting_without_step: false,
                     ended_by_dropped_request: None,
                 }
             }
@@ -1135,7 +1127,7 @@ impl<'a> Database<'a> {
                 self.waiting_after_step_end = false;
                 self.waiting_before_step_end = false;
                 self.answer_run_ended = false;
-                self.waiting_after_run_end = false;
+                self.waiting_without_step = false;
                 self.ended_by_dropped_request = None;
             }
             fn mark_summarized_overflow(&mut self) {
@@ -1157,7 +1149,7 @@ impl<'a> Database<'a> {
                         }
                     }
                 } else if self.last_step.is_none() {
-                    self.waiting_after_run_end = true;
+                    self.waiting_without_step = true;
                 }
                 self.ended_by_dropped_request = None;
             }
@@ -1166,12 +1158,19 @@ impl<'a> Database<'a> {
             /// `last_step`'s run.
             fn in_later_run(&self) -> bool {
                 match self.last_step {
-                    None => self.waiting_after_run_end,
+                    None => self.waiting_without_step,
                     Some(last) => {
                         !(last.kind == StepKind::ToolCalls || last.summarized_overflow)
                             && match last.kind {
                                 StepKind::Answer if !last.has_turned_down => {
                                     last.ended.is_some() && self.answer_run_ended
+                                }
+                                StepKind::Other if last.ended_without_a_reason => {
+                                    self.waiting_after_step_end
+                                        && self
+                                            .last_waiting_at
+                                            .zip(self.run_seen_at)
+                                            .is_some_and(|(sent, seen)| sent >= seen)
                                 }
                                 StepKind::Answer | StepKind::Other => self.waiting_after_step_end,
                                 StepKind::ToolCalls => false,
@@ -1188,7 +1187,7 @@ impl<'a> Database<'a> {
             }
             fn end_run(&mut self, dropped_request: Option<&'a str>) {
                 self.last_step = None;
-                self.waiting_after_run_end = false;
+                self.waiting_without_step = false;
                 self.ended_by_dropped_request = dropped_request;
             }
         }
@@ -1408,16 +1407,18 @@ impl<'a> Database<'a> {
                 );
                 if let Some((parent, asked)) = message.summary_parent.as_deref().zip(asked) {
                     let is_kept = kept.contains(&message.id);
+                    let ends_unanswered = || {
+                        stops_at
+                            .is_some_and(|at| !went_on_to_answer(&v1_messages, index, parent, at))
+                            || !wrote_summary
+                    };
+                    let dropped_parent = (!is_kept && message.ended.is_some()).then_some(parent);
                     if tracker.in_later_run() {
                         if !is_kept {
                             dropped_summaries.push(message.as_dropped_row());
                         }
-                        let ended_turn = stops_at
-                            .is_some_and(|at| !went_on_to_answer(&v1_messages, index, parent, at))
-                            || !wrote_summary;
-                        if ended_turn {
-                            tracker
-                                .end_run((!is_kept && message.ended.is_some()).then_some(parent));
+                        if ends_unanswered() {
+                            tracker.end_run(dropped_parent);
                         }
                         continue;
                     }
@@ -1430,9 +1431,9 @@ impl<'a> Database<'a> {
                     };
                     if !(last.kind == StepKind::ToolCalls || last.summarized_overflow) {
                         // Mirror `read_asked_summary` for an answer with an in-step waiting
-                        // message: if this asked compaction ended or replaced Turn 1, end the run
-                        // so a later run's unwritten automatic compaction is not restored onto
-                        // Turn 1.
+                        // message: if this asked compaction ended or replaced Turn 1, restore it
+                        // and end the run so a later run's unwritten automatic compaction is not
+                        // restored onto Turn 1 (or merged into it when Turn 1 ended here).
                         if last.kind == StepKind::Answer
                             && last.ended.is_some()
                             && !last.has_turned_down
@@ -1440,9 +1441,7 @@ impl<'a> Database<'a> {
                             && tracker.waiting_before_step_end
                         {
                             let ended_turn = if tracker.waiting_after_step_end {
-                                stops_at.is_some_and(|at| {
-                                    !went_on_to_answer(&v1_messages, index, parent, at)
-                                }) || !wrote_summary
+                                ends_unanswered()
                             } else {
                                 message.ended.is_some_and(|at| {
                                     !went_on_to_answer(&v1_messages, index, parent, at)
@@ -1452,9 +1451,7 @@ impl<'a> Database<'a> {
                                 if !is_kept {
                                     dropped_summaries.push(message.as_dropped_row());
                                 }
-                                tracker.end_run(
-                                    (!is_kept && message.ended.is_some()).then_some(parent),
-                                );
+                                tracker.end_run(dropped_parent);
                             }
                         }
                         continue;

@@ -3670,9 +3670,9 @@ fn an_imported_auto_compaction_that_wrote_no_summary_after_an_answer_matches_1x(
     }
 }
 
-/// An imported prompt whose run stopped in an automatic compaction before its first step keeps
-/// that compaction's outcome and error instead of merging with the next prompt's Turn, matching 1.x,
-/// unless a staged or committed revert took the prompt or compaction back.
+/// A prompt whose run stopped in an automatic compaction before its first step keeps that
+/// compaction's outcome and error instead of merging with the next prompt's Turn, in both 1.x and
+/// imported layouts, unless a staged or committed revert took the prompt or compaction back.
 #[test]
 fn an_imported_prompt_whose_run_stopped_in_its_own_compaction_matches_1x() {
     let time = now() - 1000;
@@ -4019,9 +4019,8 @@ fn an_asked_compaction_ending_an_answer_run_keeps_later_auto_compaction_off_turn
             assert_eq!(read, expected, "case 2 written {first_wait:?}, {layout:?}");
 
             // Unwritten asked summaries (`!wrote_summary`: Aborted, Failed, TooLarge, CutOff)
-            // followed by Report2 and a failed auto compaction: V1 ends Turn 1 at `/compact`,
-            // while Imported drops `/compact` and leaves Turn 1 Completed instead of attaching
-            // the later run's auto compaction.
+            // followed by Report2 and a failed auto compaction: both Turn 1's `/compact` and the
+            // later run's auto compaction are restored, matching 1.x.
             for (kind, finish, error, v1_turn1_outcome) in [
                 ("aborted", None, Some("MessageAbortedError"), "interrupted"),
                 ("failed", None, Some("APIError"), "failed"),
