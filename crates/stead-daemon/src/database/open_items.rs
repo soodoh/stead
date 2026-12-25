@@ -34,6 +34,8 @@ pub enum OpenItemsError {
     UnknownProject(ProjectId),
     /// There is no such Thread, or it does not belong to the Project.
     UnknownThread(ThreadId),
+    /// There is no such persisted Terminal, or it does not belong to the Project.
+    UnknownTerminal(TerminalId),
     /// Placing a Terminal in a Thread layout requires a Thread id.
     PlacementRequiresThread,
     /// The Thread belongs to the Project but is not currently open in Open items.
@@ -62,6 +64,9 @@ impl fmt::Display for OpenItemsError {
         match self {
             Self::UnknownProject(project_id) => write!(f, "no Project {project_id}"),
             Self::UnknownThread(thread_id) => write!(f, "no Thread {thread_id} in this Project"),
+            Self::UnknownTerminal(terminal_id) => {
+                write!(f, "no Terminal {terminal_id} in this Project")
+            }
             Self::PlacementRequiresThread => {
                 f.write_str("placing a Terminal in a layout requires a Thread")
             }
@@ -402,107 +407,131 @@ impl TerminalPlacement {
     }
 }
 
-/// A pre-validated Open items update for opening a non-ephemeral Terminal (optionally placed in
-/// its Thread's layout), ready to commit once the Terminal row is inserted in the same
-/// transaction.
-pub struct PreparedTerminalOpen {
-    project_id: ProjectId,
-    terminal_id: TerminalId,
-    layout_update: Option<PreparedLayoutUpdate>,
-    index_record: IndexRecord,
-}
-
-struct PreparedLayoutUpdate {
-    thread_id: ThreadId,
-    expected_revision: u64,
-    next: ThreadLayout,
-}
-
-impl PreparedTerminalOpen {
-    /// Commits the prepared Open items and optional Thread layout mutation inside `tx`, publishing
-    /// the pre-validated Environment index record. Must be called only after the Terminal row has
-    /// been inserted into `terminals` in the same transaction.
-    pub fn commit(
-        self,
-        tx: &mut WriteTx<'_>,
-        now: Timestamp,
-    ) -> rusqlite::Result<Option<ThreadLayout>> {
-        tx.prepare_cached(
-            "INSERT INTO open_item_terminals (project_id, terminal_id) VALUES (?1, ?2)",
-        )?
-        .execute([self.project_id.as_str(), self.terminal_id.as_str()])?;
-        let layout = if let Some(update) = self.layout_update {
-            let layout_json = json::encode(&update.next)?;
-            let updated = tx
-                .prepare_cached(
-                    "UPDATE open_item_threads
-                     SET layout = ?3, revision = ?4
-                     WHERE project_id = ?1 AND thread_id = ?2 AND revision = ?5",
-                )?
-                .execute(params![
-                    self.project_id.as_str(),
-                    update.thread_id.as_str(),
-                    layout_json,
-                    to_sql(update.next.revision),
-                    to_sql(update.expected_revision),
-                ])?;
-            debug_assert_eq!(updated, 1, "CAS update inside single-writer tx must match");
-            Some(update.next)
-        } else {
-            None
-        };
-        upsert_checked(tx, &self.index_record, now)?;
-        Ok(layout)
-    }
-}
-
-/// Validates and prepares adding `terminal_id` (not yet inserted into `terminals`) to
-/// `project_id`'s Open items, optionally placing it into `thread_id`'s layout via pure
-/// `stead-protocol` [`LayoutOp`]s, and checking [`MAX_RECORD_LEN`] before any database write.
-pub fn prepare_terminal_open(
-    tx: &WriteTx<'_>,
+/// Read-only pre-flight check for opening `terminal_id` (not yet inserted into `terminals`) in
+/// `project_id`'s Open items with an optional `placement`, verifying Project/Thread ownership,
+/// layout operation validity, safe revision bounds, and [`MAX_RECORD_LEN`] before starting a PTY
+/// holder process.
+pub fn check_terminal_open(
+    connection: &Connection,
     project_id: &ProjectId,
     thread_id: Option<&ThreadId>,
     terminal_id: &TerminalId,
     placement: Option<TerminalPlacement>,
     now: Timestamp,
-) -> rusqlite::Result<Result<PreparedTerminalOpen, OpenItemsError>> {
-    let Some(mut record) = get(tx, project_id)? else {
+) -> rusqlite::Result<Result<(), OpenItemsError>> {
+    let planned = plan_terminal_open(
+        connection,
+        project_id,
+        thread_id,
+        terminal_id,
+        placement,
+        now,
+    )?;
+    Ok(planned.map(|_| ()))
+}
+
+/// Atomically validates opening a non-ephemeral Terminal in `project_id`'s Open items (with an
+/// optional `placement` in `thread_id`'s layout) and [`MAX_RECORD_LEN`], runs `insert_terminal`
+/// to insert the row into `terminals` and publish its `terminal` index record, inserts the row
+/// into `open_item_terminals`, updates `open_item_threads` via CAS when placed, and publishes the
+/// updated Project Open items record — all inside `tx`.
+///
+/// If validation or [`MAX_RECORD_LEN`] fails, `insert_terminal` is never called and nothing in
+/// SQLite or the Environment index is modified.
+pub fn open_terminal_atomically<F>(
+    tx: &mut WriteTx<'_>,
+    project_id: &ProjectId,
+    thread_id: Option<&ThreadId>,
+    terminal_id: &TerminalId,
+    placement: Option<TerminalPlacement>,
+    now: Timestamp,
+    insert_terminal: F,
+) -> rusqlite::Result<Result<Option<ThreadLayout>, OpenItemsError>>
+where
+    F: FnOnce(&mut WriteTx<'_>) -> rusqlite::Result<()>,
+{
+    let planned = match plan_terminal_open(tx, project_id, thread_id, terminal_id, placement, now)?
+    {
+        Ok(planned) => planned,
+        Err(error) => return Ok(Err(error)),
+    };
+    insert_terminal(tx)?;
+    tx.prepare_cached("INSERT INTO open_item_terminals (project_id, terminal_id) VALUES (?1, ?2)")?
+        .execute([project_id.as_str(), terminal_id.as_str()])?;
+    let layout = if let Some(update) = planned.layout_update {
+        update_thread_layout_row(
+            tx,
+            project_id,
+            &update.thread_id,
+            update.expected_revision,
+            &update.next,
+        )?;
+        Some(update.next)
+    } else {
+        None
+    };
+    upsert_checked(tx, &planned.index_record, now)?;
+    Ok(Ok(layout))
+}
+
+struct PlannedLayoutUpdate {
+    thread_id: ThreadId,
+    expected_revision: u64,
+    next: ThreadLayout,
+}
+
+struct PlannedTerminalOpen {
+    layout_update: Option<PlannedLayoutUpdate>,
+    index_record: IndexRecord,
+}
+
+fn plan_terminal_open(
+    connection: &Connection,
+    project_id: &ProjectId,
+    thread_id: Option<&ThreadId>,
+    terminal_id: &TerminalId,
+    placement: Option<TerminalPlacement>,
+    now: Timestamp,
+) -> rusqlite::Result<Result<PlannedTerminalOpen, OpenItemsError>> {
+    let Some(mut record) = get(connection, project_id)? else {
         return Ok(Err(OpenItemsError::UnknownProject(project_id.clone())));
     };
-    if !record.terminals.contains(terminal_id) {
-        record.terminals.push(terminal_id.clone());
+    if record.terminals.contains(terminal_id) {
+        return Ok(Err(OpenItemsError::OpRefused(
+            LayoutRefusal::TerminalInUse(terminal_id.clone()),
+        )));
     }
+    if let Some(thread_id) = thread_id
+        && !thread_belongs_to_project(connection, project_id, thread_id)?
+    {
+        return Ok(Err(OpenItemsError::UnknownThread(thread_id.clone())));
+    }
+    record.terminals.push(terminal_id.clone());
     let layout_update = match placement {
         Some(placement) => {
             let Some(thread_id) = thread_id else {
                 return Ok(Err(OpenItemsError::PlacementRequiresThread));
             };
-            if !thread_belongs_to_project(tx, project_id, thread_id)? {
-                return Ok(Err(OpenItemsError::UnknownThread(thread_id.clone())));
-            }
-            let Some(current) = record.layouts.get(thread_id).cloned() else {
-                return Ok(Err(OpenItemsError::ThreadNotOpen(thread_id.clone())));
-            };
-            let next_revision = match next_safe_revision(current.revision) {
-                Ok(rev) => rev,
+            let planned = match plan_placement(
+                connection,
+                &record,
+                project_id,
+                thread_id,
+                terminal_id,
+                placement,
+                true,
+                now,
+            )? {
+                Ok(planned) => planned,
                 Err(error) => return Ok(Err(error)),
             };
-            let (mut next, _) = match apply_placement(&current, terminal_id, placement, now)? {
-                Ok(applied) => applied,
-                Err(error) => return Ok(Err(error)),
-            };
-            let mut allowed = allowed_thread_terminals(tx, project_id, thread_id)?;
-            allowed.insert(terminal_id.clone());
-            if let Err(violation) = next.validate(|id| allowed.contains(id)) {
-                return Ok(Err(OpenItemsError::InvalidLayout(violation)));
-            }
-            next.revision = next_revision;
-            record.layouts.insert(thread_id.clone(), next.clone());
-            Some(PreparedLayoutUpdate {
+            record
+                .layouts
+                .insert(thread_id.clone(), planned.next.clone());
+            Some(PlannedLayoutUpdate {
                 thread_id: thread_id.clone(),
-                expected_revision: current.revision,
-                next,
+                expected_revision: planned.expected_revision,
+                next: planned.next,
             })
         }
         None => None,
@@ -511,9 +540,7 @@ pub fn prepare_terminal_open(
         Ok(index_record) => index_record,
         Err(error) => return Ok(Err(error)),
     };
-    Ok(Ok(PreparedTerminalOpen {
-        project_id: project_id.clone(),
-        terminal_id: terminal_id.clone(),
+    Ok(Ok(PlannedTerminalOpen {
         layout_update,
         index_record,
     }))
@@ -567,25 +594,80 @@ fn place_terminal_returning_tab(
     placement: TerminalPlacement,
     now: Timestamp,
 ) -> rusqlite::Result<Result<(ThreadLayout, Option<TabId>), OpenItemsError>> {
-    let (mut record, current) = match load_open_thread(tx, project_id, thread_id)? {
-        Ok(loaded) => loaded,
+    let Some(mut record) = get(tx, project_id)? else {
+        return Ok(Err(OpenItemsError::UnknownProject(project_id.clone())));
+    };
+    if !thread_belongs_to_project(tx, project_id, thread_id)? {
+        return Ok(Err(OpenItemsError::UnknownThread(thread_id.clone())));
+    }
+    let planned = match plan_placement(
+        tx,
+        &record,
+        project_id,
+        thread_id,
+        terminal_id,
+        placement,
+        false,
+        now,
+    )? {
+        Ok(planned) => planned,
         Err(error) => return Ok(Err(error)),
+    };
+    let committed = commit_thread_layout(
+        tx,
+        &mut record,
+        thread_id,
+        planned.expected_revision,
+        planned.next,
+        now,
+    )?;
+    Ok(committed.map(|layout| (layout, planned.tab_id)))
+}
+
+struct PlannedPlacement {
+    expected_revision: u64,
+    next: ThreadLayout,
+    tab_id: Option<TabId>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by open_terminal_atomically and place_terminal"
+)]
+fn plan_placement(
+    connection: &Connection,
+    record: &OpenItemsRecord,
+    project_id: &ProjectId,
+    thread_id: &ThreadId,
+    terminal_id: &TerminalId,
+    placement: TerminalPlacement,
+    allow_new_terminal: bool,
+    now: Timestamp,
+) -> rusqlite::Result<Result<PlannedPlacement, OpenItemsError>> {
+    let Some(current) = record.layouts.get(thread_id) else {
+        return Ok(Err(OpenItemsError::ThreadNotOpen(thread_id.clone())));
     };
     let next_revision = match next_safe_revision(current.revision) {
         Ok(rev) => rev,
         Err(error) => return Ok(Err(error)),
     };
-    let (mut next, tab_id) = match apply_placement(&current, terminal_id, placement, now)? {
+    let (mut next, tab_id) = match apply_placement(current, terminal_id, placement, now)? {
         Ok(applied) => applied,
         Err(error) => return Ok(Err(error)),
     };
-    let allowed = allowed_thread_terminals(tx, project_id, thread_id)?;
+    let mut allowed = allowed_thread_terminals(connection, project_id, thread_id)?;
+    if allow_new_terminal {
+        allowed.insert(terminal_id.clone());
+    }
     if let Err(violation) = next.validate(|id| allowed.contains(id)) {
         return Ok(Err(OpenItemsError::InvalidLayout(violation)));
     }
     next.revision = next_revision;
-    let committed = commit_thread_layout(tx, &mut record, thread_id, current.revision, next, now)?;
-    Ok(committed.map(|layout| (layout, tab_id)))
+    Ok(Ok(PlannedPlacement {
+        expected_revision: current.revision,
+        next,
+        tab_id,
+    }))
 }
 
 fn apply_placement(
@@ -660,6 +742,9 @@ pub fn add_terminal(
     let Some(mut record) = get(tx, project_id)? else {
         return Ok(Err(OpenItemsError::UnknownProject(project_id.clone())));
     };
+    if !terminal_belongs_to_project(tx, project_id, terminal_id)? {
+        return Ok(Err(OpenItemsError::UnknownTerminal(terminal_id.clone())));
+    }
     if record.terminals.contains(terminal_id) {
         return Ok(Ok(false));
     }
@@ -712,12 +797,27 @@ pub fn remove_terminal(
         let mut next = op
             .apply(&current)
             .expect("terminal verified present in valid stored layout");
-        let allowed = allowed_thread_terminals(tx, &project_id, thread_id)?;
-        debug_assert!(
-            next.validate(|id| allowed.contains(id)).is_ok(),
-            "removing a Terminal from a valid layout must yield a valid layout"
-        );
-        next.revision = current.revision.saturating_add(1).min(MAX_LAYOUT_REVISION);
+        #[cfg(debug_assertions)]
+        {
+            let allowed = allowed_thread_terminals(tx, &project_id, thread_id)?;
+            debug_assert!(
+                next.validate(|id| allowed.contains(id)).is_ok(),
+                "removing a Terminal from a valid layout must yield a valid layout"
+            );
+        }
+        // Terminal removal cannot be refused; clamp at MAX_LAYOUT_REVISION only if a Thread ever
+        // reaches 2^53 - 1 edits so the revision remains exact in TypeScript.
+        next.revision = if current.revision >= MAX_LAYOUT_REVISION {
+            tracing::error!(
+                %project_id,
+                %thread_id,
+                revision = current.revision,
+                "Thread layout revision reached MAX_LAYOUT_REVISION during Terminal removal"
+            );
+            MAX_LAYOUT_REVISION
+        } else {
+            current.revision + 1
+        };
         let layout_json = json::encode(&next)?;
         tx.prepare_cached(
             "UPDATE open_item_threads
@@ -822,13 +922,24 @@ fn commit_thread_layout(
     next: ThreadLayout,
     now: Timestamp,
 ) -> rusqlite::Result<Result<ThreadLayout, OpenItemsError>> {
-    let next_revision = next.revision;
     record.layouts.insert(thread_id.clone(), next.clone());
     let index_record = match checked_index_record(record)? {
         Ok(index_record) => index_record,
         Err(error) => return Ok(Err(error)),
     };
-    let layout_json = json::encode(&next)?;
+    update_thread_layout_row(tx, &record.project_id, thread_id, expected_revision, &next)?;
+    upsert_checked(tx, &index_record, now)?;
+    Ok(Ok(next))
+}
+
+fn update_thread_layout_row(
+    tx: &mut WriteTx<'_>,
+    project_id: &ProjectId,
+    thread_id: &ThreadId,
+    expected_revision: u64,
+    next: &ThreadLayout,
+) -> rusqlite::Result<()> {
+    let layout_json = json::encode(next)?;
     let updated = tx
         .prepare_cached(
             "UPDATE open_item_threads
@@ -836,15 +947,30 @@ fn commit_thread_layout(
              WHERE project_id = ?1 AND thread_id = ?2 AND revision = ?5",
         )?
         .execute(params![
-            record.project_id.as_str(),
+            project_id.as_str(),
             thread_id.as_str(),
             layout_json,
-            to_sql(next_revision),
+            to_sql(next.revision),
             to_sql(expected_revision),
         ])?;
-    debug_assert_eq!(updated, 1, "CAS update inside single-writer tx must match");
-    upsert_checked(tx, &index_record, now)?;
-    Ok(Ok(next))
+    if updated != 1 {
+        return Err(rusqlite::Error::StatementChangedRows(updated));
+    }
+    Ok(())
+}
+
+fn terminal_belongs_to_project(
+    connection: &Connection,
+    project_id: &ProjectId,
+    terminal_id: &TerminalId,
+) -> rusqlite::Result<bool> {
+    let found: Option<i64> = connection
+        .prepare_cached("SELECT 1 FROM terminals WHERE id = ?1 AND project_id = ?2")?
+        .query_row([terminal_id.as_str(), project_id.as_str()], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(found.is_some())
 }
 
 fn thread_belongs_to_project(

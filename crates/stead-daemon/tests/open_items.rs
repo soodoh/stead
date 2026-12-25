@@ -1621,6 +1621,125 @@ fn standalone_db_hooks_open_worktree_setup_tab_and_guard_revision_overflow() {
     });
     assert_eq!(synced.layouts[&thread_id], layout_2);
 
+    // `add_terminal` rejects a nonexistent Terminal and a Terminal owned by another Project.
+    let repo_other = home.paths().data.join("repo-other");
+    init_git_repo(&repo_other);
+    let project_other = add_project(&client, &repo_other);
+    let nonexistent = TerminalId::new("trm_missing");
+    let missing_err = steady
+        .database()
+        .write({
+            let project_id = project_id.clone();
+            let nonexistent = nonexistent.clone();
+            move |tx| open_items::add_terminal(tx, &project_id, &nonexistent, ts(1_700_000_043_000))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(missing_err, OpenItemsError::UnknownTerminal(nonexistent));
+
+    let cross_project_err = steady
+        .database()
+        .write({
+            let project_other = project_other.clone();
+            let trm_1 = trm_1.clone();
+            move |tx| open_items::add_terminal(tx, &project_other, &trm_1, ts(1_700_000_044_000))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        cross_project_err,
+        OpenItemsError::UnknownTerminal(trm_1.clone())
+    );
+
     steady.terminals().close(&trm_1).unwrap();
     steady.terminals().close(&trm_2).unwrap();
+}
+
+#[test]
+fn failed_terminal_spawn_preserves_layout_revision_and_split_weights() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let sub = subscribe_index(&client);
+
+    let project_id = add_project(&client, &repo);
+    let thread_id = create_thread(&client, &repo, "split-weights");
+
+    // Create a 2-pane horizontal split with weights [1.0, 1.0].
+    let trm_1 = spawn_placed_script(
+        &steady,
+        &project_id,
+        &thread_id,
+        &repo,
+        "sleep 60",
+        TerminalOnExit::Keep,
+        TerminalPlacement::NewTab {
+            position: TabPosition::End,
+            tab_id: None,
+            name: None,
+        },
+    )
+    .unwrap();
+    let trm_2 = spawn_placed_script(
+        &steady,
+        &project_id,
+        &thread_id,
+        &repo,
+        "sleep 60",
+        TerminalOnExit::Keep,
+        TerminalPlacement::Split {
+            target: trm_1.id.clone(),
+            direction: SplitDirection::Beside,
+        },
+    )
+    .unwrap();
+    let before = wait_for_open_items(&client, sub, &project_id, "2-pane split ready", |r| {
+        r.layouts.get(&thread_id).is_some_and(|l| l.revision == 2)
+    });
+    drop(client);
+    drop(steady);
+
+    // Restart Steady with a broken `steady_binary` so `HolderClient::spawn` fails.
+    let broken_steady = home.start(Options {
+        steady_binary: home.paths().data.join("nonexistent-steady-binary"),
+        ..steady_options(&home)
+    });
+    let (client, _) = home.connect();
+    let sub = subscribe_index(&client);
+
+    // Attempting to split `trm_1` again in the same direction fails during holder spawn.
+    let err = spawn_placed_script(
+        &broken_steady,
+        &project_id,
+        &thread_id,
+        &repo,
+        "sleep 60",
+        TerminalOnExit::Keep,
+        TerminalPlacement::Split {
+            target: trm_1.id.clone(),
+            direction: SplitDirection::Beside,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.code,
+        stead_protocol::request::ErrorCode::TerminalSpawnFailed
+    );
+
+    // Layout, revision, split weights ([1.0, 1.0]), and open Terminals must be completely unchanged!
+    let after_db = broken_steady
+        .database()
+        .read(|conn| open_items::get(conn, &project_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_db, before);
+    assert_eq!(
+        open_items_from_index(&client, sub, &project_id),
+        Some(before)
+    );
+
+    broken_steady.terminals().close(&trm_1.id).unwrap();
+    broken_steady.terminals().close(&trm_2.id).unwrap();
 }
