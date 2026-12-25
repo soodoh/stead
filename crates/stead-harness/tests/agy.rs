@@ -2816,8 +2816,48 @@ fn manage_subagents_and_child_send_message_track_nested_descendants() {
         "killed nested subagents must not re-emit Stopped on a later interrupted Turn"
     );
 
-    // Child resuming `grandchild` via `send_message` (even split across two polls) re-inserts
-    // `grandchild` into `running_nested`, so `kill_all` or an interrupted Turn stops it.
+    // Parent resumes `child` before `child` resumes `grandchild` via `send_message` (split across
+    // two polls). `grandchild` re-enters `running_nested`, so `kill_all` stops `grandchild`
+    // before `child`.
+    live_tool(
+        &mut adapter,
+        "resume-child-r2",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Resume for round 2" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    write_transcript(
+        parent,
+        &[
+            invoke(0),
+            started(1, child),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill", "ConversationIds": [child] } }]
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Killed."
+            }),
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Resume for round 2" } }]
+            }),
+            json!({
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Sent."
+            }),
+        ],
+    );
     write_transcript(
         child,
         &[
@@ -2873,11 +2913,74 @@ fn manage_subagents_and_child_send_message_track_nested_descendants() {
             _ => None,
         })
         .collect();
-    assert_eq!(stopped_on_kill_all, [grandchild]);
+    assert_eq!(stopped_on_kill_all, [grandchild, child]);
 
-    // When `child` itself kills `grandchild` on disk via `manage_subagents(kill)` while
-    // `greatgrandchild` is running, polling emits `Stopped` for `greatgrandchild` before
-    // `grandchild`.
+    // Parent resumes `child` again, then `child` resumes and kills `grandchild` on disk via
+    // `manage_subagents(kill)` while `leaf` is running; polling emits `Stopped` for `leaf`
+    // before `grandchild`.
+    live_tool(
+        &mut adapter,
+        "resume-child-r3",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Resume for round 3" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    write_transcript(
+        parent,
+        &[
+            invoke(0),
+            started(1, child),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill", "ConversationIds": [child] } }]
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Killed."
+            }),
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Resume for round 2" } }]
+            }),
+            json!({
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Sent."
+            }),
+            json!({
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill_all" } }]
+            }),
+            json!({
+                "step_index": 7,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Killed all."
+            }),
+            json!({
+                "step_index": 8,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Resume for round 3" } }]
+            }),
+            json!({
+                "step_index": 9,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Sent."
+            }),
+        ],
+    );
     let leaf = "00000000-0000-4000-8000-000000000074";
     write_transcript(
         child,
@@ -3263,5 +3366,614 @@ fn send_message_sync_handles_disk_ahead_omitted_result_and_double_resume_around_
         !drain_events(&mut adapter)
             .iter()
             .any(|e| matches!(e.kind, EventKind::SubagentFinished { .. }))
+    );
+}
+
+#[test]
+fn disk_ahead_multiple_sends_and_stops_do_not_leak_running_subagents() {
+    use std::fs;
+
+    use stead_harness::event::SubagentOutcome;
+
+    let temp = home::Home::empty();
+    let parent = "00000000-0000-4000-8000-000000000090";
+    let child = "00000000-0000-4000-8000-000000000091";
+    let parent_path = temp.transcript(parent);
+    fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
+    let append_parent = |lines: &[Value]| {
+        let mut text = fs::read_to_string(&parent_path).unwrap_or_default();
+        for line in lines {
+            text.push_str(&format!("{line}\n"));
+        }
+        fs::write(&parent_path, text).unwrap();
+    };
+    let live_tool = |adapter: &mut AgyAdapter, id: &str, name: &str, input: Value, output: &str| {
+        feed_json(
+            adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": id,
+                        "name": name,
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": name,
+                        "rawInput": input
+                    }
+                }
+            }),
+        );
+        feed_json(
+            adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": id,
+                        "status": "completed",
+                        "rawOutput": { "output": output }
+                    }
+                }
+            }),
+        );
+    };
+
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, parent);
+    live_tool(
+        &mut adapter,
+        "inv-0",
+        "invoke_subagent",
+        json!({ "Role": "W", "Prompt": "Go" }),
+        &format!("Started {{\"conversationId\":\"{child}\"}} successfully."),
+    );
+    let _ = drain_events(&mut adapter);
+    append_parent(&[
+        json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "W", "Prompt": "Go" } }]
+        }),
+        json!({
+            "step_index": 1,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!("Started {{\"conversationId\":\"{child}\"}} successfully.")
+        }),
+        json!({
+            "step_index": 2,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("<SYSTEM_MESSAGE>[Message] sender={child} content=Initial done</SYSTEM_MESSAGE>")
+        }),
+    ]);
+    assert_eq!(adapter.poll_child_work(&reader).unwrap().len(), 1);
+
+    // Case (1): Disk scans two `send_message` calls (D1, D2) plus `Completed` before live ACP
+    // delivers either `ToolCallFinished`. Neither delayed live send may leave `child` running.
+    append_parent(&[
+        json!({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "D1" } }]
+        }),
+        json!({
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Sent."
+        }),
+        json!({
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "D2" } }]
+        }),
+        json!({
+            "step_index": 6,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Sent."
+        }),
+        json!({
+            "step_index": 7,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("<SYSTEM_MESSAGE>[Message] sender={child} content=D1+D2 done</SYSTEM_MESSAGE>")
+        }),
+    ]);
+    assert!(adapter.poll_child_work(&reader).unwrap().iter().any(|e| {
+        matches!(
+            &e.kind,
+            EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Completed, .. }
+                if subagent.as_str() == child
+        )
+    }));
+    live_tool(
+        &mut adapter,
+        "s1",
+        "send_message",
+        json!({ "Recipient": child, "Message": "D1" }),
+        "Sent.",
+    );
+    live_tool(
+        &mut adapter,
+        "s2",
+        "send_message",
+        json!({ "Recipient": child, "Message": "D2" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    live_tool(
+        &mut adapter,
+        "kill-after-d1-d2",
+        "manage_subagents",
+        json!({ "Action": "kill_all" }),
+        "None.",
+    );
+    assert!(
+        !drain_events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SubagentFinished { .. })),
+        "completed D1+D2 disk-ahead sends must not leave child stuck in running_subagents"
+    );
+
+    // Case (2a-kill): Disk scans `send_message` ahead of live, then live `manage_subagents(kill)`
+    // runs while `child` is not yet in `running_subagents`, then delayed live `send_message`
+    // arrives: `child` must NOT be inserted into `running_subagents`.
+    append_parent(&[
+        json!({
+            "step_index": 8,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Before live kill" } }]
+        }),
+        json!({
+            "step_index": 9,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Sent."
+        }),
+    ]);
+    assert!(adapter.poll_child_work(&reader).unwrap().is_empty());
+    live_tool(
+        &mut adapter,
+        "live-kill-before-send",
+        "manage_subagents",
+        json!({ "Action": "kill", "ConversationIds": [child] }),
+        "Killed.",
+    );
+    let _ = drain_events(&mut adapter);
+    live_tool(
+        &mut adapter,
+        "delayed-send-after-kill",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Before live kill" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    live_tool(
+        &mut adapter,
+        "kill-all-check-2a",
+        "manage_subagents",
+        json!({ "Action": "kill_all" }),
+        "None.",
+    );
+    assert!(
+        !drain_events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SubagentFinished { .. })),
+        "live kill while disk_ahead_sends is queued must stop delayed live send from inserting child"
+    );
+
+    // Case (2a-interrupt): Same scenario with `TurnFinished(Interrupted)`.
+    append_parent(&[
+        json!({
+            "step_index": 10,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Before interrupt" } }]
+        }),
+        json!({
+            "step_index": 11,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Sent."
+        }),
+    ]);
+    assert!(adapter.poll_child_work(&reader).unwrap().is_empty());
+    adapter.handle_command(Command::prompt_text(CommandId::new("p-int"), "Wait"));
+    let pw = drain_writes(&mut adapter);
+    adapter.handle_command(Command::new(CommandId::new("int"), CommandBody::Interrupt));
+    let _ = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({ "jsonrpc": "2.0", "id": pw[0]["id"], "result": { "stopReason": "cancelled" } }),
+    );
+    let _ = drain_events(&mut adapter);
+    live_tool(
+        &mut adapter,
+        "delayed-send-after-interrupt",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Before interrupt" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    live_tool(
+        &mut adapter,
+        "kill-all-check-2a-int",
+        "manage_subagents",
+        json!({ "Action": "kill_all" }),
+        "None.",
+    );
+    assert!(
+        !drain_events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SubagentFinished { .. })),
+        "TurnFinished(Interrupted) while disk_ahead_sends is queued must mark it stopped"
+    );
+
+    // Case (2b): Disk scans BOTH `send_message` AND `manage_subagents(kill)` (`Stopped`) ahead of
+    // live, then delayed live `send_message` arrives: `child` must NOT enter `running_subagents`.
+    append_parent(&[
+        json!({
+            "step_index": 12,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Before disk stop" } }]
+        }),
+        json!({
+            "step_index": 13,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Sent."
+        }),
+        json!({
+            "step_index": 14,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill", "ConversationIds": [child] } }]
+        }),
+        json!({
+            "step_index": 15,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Killed."
+        }),
+    ]);
+    assert!(adapter.poll_child_work(&reader).unwrap().is_empty());
+    live_tool(
+        &mut adapter,
+        "delayed-send-after-disk-stop",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Before disk stop" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    live_tool(
+        &mut adapter,
+        "kill-all-check-2b",
+        "manage_subagents",
+        json!({ "Action": "kill_all" }),
+        "None.",
+    );
+    assert!(
+        !drain_events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SubagentFinished { .. })),
+        "parent-transcript Stopped must mark queued disk_ahead_sends stopped"
+    );
+}
+
+#[test]
+fn unpolled_pre_kill_descendants_and_send_message_from_stopped_ancestors_are_settled() {
+    use std::fs;
+
+    use stead_harness::event::SubagentOutcome;
+
+    let temp = home::Home::empty();
+    let parent = "00000000-0000-4000-8000-000000000095";
+    let child = "00000000-0000-4000-8000-000000000096";
+    let grandchild = "00000000-0000-4000-8000-000000000097";
+    let greatgrandchild = "00000000-0000-4000-8000-000000000098";
+    let unpolled_sibling = "00000000-0000-4000-8000-000000000099";
+
+    let write_transcript = |conv: &str, lines: &[Value]| {
+        let path = temp.transcript(conv);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+    };
+    let invoke = |step: u64| {
+        json!({
+            "step_index": step,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "R", "Prompt": "Go" } }]
+        })
+    };
+    let started = |step: u64, id: &str| {
+        json!({
+            "step_index": step,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!("Started {{\"conversationId\":\"{id}\"}} successfully.")
+        })
+    };
+    let message = |step: u64, sender: &str, text: &str| {
+        json!({
+            "step_index": step,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("<SYSTEM_MESSAGE>[Message] sender={sender} content={text}</SYSTEM_MESSAGE>")
+        })
+    };
+    let reply = |step: u64, text: &str| {
+        json!({
+            "step_index": step,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": text
+        })
+    };
+    let live_tool = |adapter: &mut AgyAdapter, id: &str, name: &str, input: Value, output: &str| {
+        feed_json(
+            adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": id,
+                        "name": name,
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": name,
+                        "rawInput": input
+                    }
+                }
+            }),
+        );
+        feed_json(
+            adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": id,
+                        "status": "completed",
+                        "rawOutput": { "output": output }
+                    }
+                }
+            }),
+        );
+    };
+
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, parent);
+    live_tool(
+        &mut adapter,
+        "inv-child",
+        "invoke_subagent",
+        json!({ "Role": "Child", "Prompt": "Go" }),
+        &format!("Started {{\"conversationId\":\"{child}\"}} successfully."),
+    );
+    let _ = drain_events(&mut adapter);
+
+    // Case (3a): `child` spawns `grandchild`, which spawns `greatgrandchild` on disk BEFORE any
+    // poll runs, and `parent` kills `child` live BEFORE the poll runs (even with `kill` flushed
+    // to parent's transcript). Polling must emit SubagentStarted + transcript items and then
+    // immediately emit Stopped deepest-first (`greatgrandchild`, `grandchild`), leaking nothing.
+    write_transcript(
+        parent,
+        &[
+            invoke(0),
+            started(1, child),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill", "ConversationIds": [child] } }]
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Killed."
+            }),
+        ],
+    );
+    write_transcript(
+        child,
+        &[message(0, parent, "Go"), invoke(1), started(2, grandchild)],
+    );
+    write_transcript(
+        grandchild,
+        &[
+            message(0, child, "Go"),
+            invoke(1),
+            started(2, greatgrandchild),
+            reply(3, "Grandchild work"),
+        ],
+    );
+    write_transcript(
+        greatgrandchild,
+        &[
+            message(0, grandchild, "Go"),
+            reply(1, "Greatgrandchild work"),
+        ],
+    );
+    live_tool(
+        &mut adapter,
+        "kill-child-before-poll",
+        "manage_subagents",
+        json!({ "Action": "kill", "ConversationIds": [child] }),
+        "Killed.",
+    );
+    let live_stopped: Vec<String> = drain_events(&mut adapter)
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EventKind::SubagentFinished {
+                subagent,
+                outcome: SubagentOutcome::Stopped,
+                ..
+            } => Some(subagent.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(live_stopped, [child]);
+
+    let polled = adapter.poll_child_work(&reader).unwrap();
+    let gc_start = polled
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                EventKind::SubagentStarted { subagent, .. } if subagent.as_str() == grandchild
+            )
+        })
+        .expect("SubagentStarted(grandchild)");
+    let ggc_msg = polled
+        .iter()
+        .position(|e| {
+            e.scope == Some(SubagentScope::new(greatgrandchild))
+                && matches!(e.kind, EventKind::AssistantMessageStarted { .. })
+        })
+        .expect("greatgrandchild AssistantMessageStarted");
+    let polled_stopped: Vec<String> = polled
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::SubagentFinished {
+                subagent,
+                outcome: SubagentOutcome::Stopped,
+                ..
+            } => Some(subagent.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(polled_stopped, [greatgrandchild, grandchild]);
+    let ggc_stop = polled
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Stopped, .. }
+                    if subagent.as_str() == greatgrandchild
+            )
+        })
+        .unwrap();
+    assert!(gc_start < ggc_msg && ggc_msg < ggc_stop);
+
+    // Case (3b): `child` had an unpolled pre-kill `send_message(grandchild)` and stale
+    // `SubagentFinished(grandchild, Completed)` while `child` remains killed (never resumed),
+    // plus an unpolled `invoke_subagent -> unpolled_sibling` discovered in a later poll.
+    write_transcript(
+        child,
+        &[
+            message(0, parent, "Go"),
+            invoke(1),
+            started(2, grandchild),
+            json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "send_message", "args": { "Recipient": grandchild, "Message": "Pre-kill ping" } }]
+            }),
+            json!({
+                "step_index": 4,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Sent."
+            }),
+            message(5, grandchild, "Stale report"),
+            invoke(6),
+            started(7, unpolled_sibling),
+        ],
+    );
+    let poll2 = adapter.poll_child_work(&reader).unwrap();
+    assert!(
+        !poll2.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Completed, .. }
+                if subagent.as_str() == grandchild
+        )),
+        "pre-kill send_message from stopped child must not clear suppress_nested_completed"
+    );
+    assert!(
+        poll2.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Stopped, .. }
+                if subagent.as_str() == unpolled_sibling
+        )),
+        "late-polled descendant of already-stopped child must immediately emit Stopped"
+    );
+
+    // A later `kill_all` must emit NO Stopped events (neither grandchild nor unpolled_sibling leaked).
+    live_tool(
+        &mut adapter,
+        "kill-all-after-3ab",
+        "manage_subagents",
+        json!({ "Action": "kill_all" }),
+        "None.",
+    );
+    assert!(
+        !drain_events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SubagentFinished { .. })),
+        "no killed or pre-kill descendant may remain in running_nested"
+    );
+}
+
+#[test]
+fn agy_reader_last_step_anchor_reads_tail_and_handles_missing_or_empty_transcripts() {
+    use std::fs;
+
+    use stead_harness::reader::ReaderError;
+
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let missing = NativeSessionId::new("00000000-0000-4000-8000-0000000000a0");
+    assert!(matches!(
+        reader.last_step_anchor(&missing),
+        Err(ReaderError::SessionNotFound(_))
+    ));
+
+    let empty = NativeSessionId::new("00000000-0000-4000-8000-0000000000a1");
+    let empty_path = temp.transcript(empty.as_str());
+    fs::create_dir_all(empty_path.parent().unwrap()).unwrap();
+    fs::write(&empty_path, "{\"step_index\":0").unwrap();
+    assert_eq!(reader.last_step_anchor(&empty).unwrap(), None);
+
+    let populated = NativeSessionId::new("00000000-0000-4000-8000-0000000000a2");
+    let pop_path = temp.transcript(populated.as_str());
+    fs::create_dir_all(pop_path.parent().unwrap()).unwrap();
+    fs::write(
+        &pop_path,
+        concat!(
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n",
+            "{\"step_index\":7,\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"ok\"}\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        reader.last_step_anchor(&populated).unwrap(),
+        Some(Anchor::agy_step_index("7"))
     );
 }

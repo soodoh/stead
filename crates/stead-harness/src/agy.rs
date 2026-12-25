@@ -104,6 +104,16 @@ impl AgyReader {
         store::children(&self.index(), parent)
     }
 
+    /// The step anchor of `session`'s last complete transcript record on disk, or `None` when
+    /// the transcript has no complete record yet.
+    pub fn last_step_anchor(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<Option<Anchor>, ReaderError> {
+        let transcript = self.existing_transcript(session)?;
+        Ok(transcript::last_step(&transcript)?.map(events::anchor))
+    }
+
     fn database(&self, conversation: &str) -> PathBuf {
         self.home
             .join("conversations")
