@@ -421,9 +421,10 @@ struct OnlyInV1 {
 }
 
 /// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
-/// (asked-compaction summaries and uncompleted automatic summaries after a `tool-calls` step)
-/// restored at their original `(created, id)` position, and the 1.x message index used to read
-/// kept asked-compaction summaries.
+/// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step, and
+/// unwritten non-overflow automatic summaries after an answer with no call turned down and no
+/// prompt or report since it ended) restored at their original `(created, id)` position, and the
+/// 1.x message index used to read kept asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -1036,6 +1037,7 @@ impl<'a> Database<'a> {
             overflow: bool,
             tail_start: Option<String>,
             awaits_answer: bool,
+            turned_down: bool,
         }
         struct V1MessageRow {
             id: String,
@@ -1050,6 +1052,7 @@ impl<'a> Database<'a> {
             has_error: bool,
             error: Option<Failure>,
             is_tool_calls: bool,
+            is_answer: bool,
         }
         impl V1MessageRow {
             fn as_dropped_row(&self) -> MessageRow {
@@ -1068,6 +1071,8 @@ impl<'a> Database<'a> {
             id: &'a str,
             ended: Option<i64>,
             is_tool_calls: bool,
+            is_answer: bool,
+            has_turned_down: bool,
             ended_without_a_reason: bool,
             summarized_overflow: bool,
         }
@@ -1090,21 +1095,9 @@ impl<'a> Database<'a> {
                     ended_by_dropped_request: None,
                 }
             }
-            fn record_step(
-                &mut self,
-                id: &'a str,
-                ended: Option<i64>,
-                is_tool_calls: bool,
-                ended_without_a_reason: bool,
-            ) {
-                self.last_step = Some(LastStep {
-                    id,
-                    ended,
-                    is_tool_calls,
-                    ended_without_a_reason,
-                    summarized_overflow: false,
-                });
-                self.run_seen_at = ended;
+            fn record_step(&mut self, step: LastStep<'a>) {
+                self.run_seen_at = step.ended;
+                self.last_step = Some(step);
                 self.last_waiting_at = None;
                 self.waiting_after_step_end = false;
                 self.ended_by_dropped_request = None;
@@ -1141,6 +1134,7 @@ impl<'a> Database<'a> {
         }
         let mut by_the_model = BTreeSet::new();
         let mut waiting_ids = BTreeSet::new();
+        let mut turned_down = BTreeSet::new();
         // Each compaction request in 1.x's rows, by message id.
         let mut requests: BTreeMap<String, CompactionRequest> = BTreeMap::new();
         // Whether each compaction that 1.x started itself was for an overflow, by its request.
@@ -1159,15 +1153,21 @@ impl<'a> Database<'a> {
                  OR (json_type(data, '$.synthetic') = 'true' \
                      AND json_type(data, '$.text') = 'text' \
                      AND data ->> '$.text' GLOB '<task id=*') \
-             END IS 1 \
+             END IS 1, \
+             (data ->> '$.type' = 'tool' \
+              AND data ->> '$.state.status' = 'error' \
+              AND data ->> '$.state.error' IN (?2, ?3)) IS 1 \
              FROM part \
              WHERE session_id = ?1 AND json_valid(data) \
              AND (data ->> '$.type' IN ('step-start', 'compaction', 'file', 'subtask') \
+             OR (data ->> '$.type' = 'tool' \
+                 AND data ->> '$.state.status' = 'error' \
+                 AND data ->> '$.state.error' IN (?2, ?3)) \
              OR (data ->> '$.type' = 'text' AND message_id IN ( \
                  SELECT id FROM message WHERE session_id = ?1 \
                  AND json_valid(data) AND data ->> '$.role' = 'user'))) \
              ORDER BY message_id, id",
-            params![session.id],
+            params![session.id, TURNED_DOWN_ERRORS[0], TURNED_DOWN_ERRORS[1]],
             |row| {
                 Ok(V1PartRow {
                     message: row.get(0)?,
@@ -1177,6 +1177,7 @@ impl<'a> Database<'a> {
                     overflow: row.get(4)?,
                     tail_start: row.get_ref(5)?.as_str().ok().map(str::to_owned),
                     awaits_answer: row.get(6)?,
+                    turned_down: row.get(7)?,
                 })
             },
         )? {
@@ -1200,6 +1201,9 @@ impl<'a> Database<'a> {
                 }
                 "file" | "subtask" => {
                     waiting_ids.insert(part.message);
+                }
+                "tool" if part.turned_down => {
+                    turned_down.insert(part.message);
                 }
                 _ if part.awaits_answer => {
                     waiting_ids.insert(part.message);
@@ -1229,6 +1233,10 @@ impl<'a> Database<'a> {
                     .filter(|error| error != "null");
                 let has_error = error.is_some();
                 let is_tool_calls = finish.as_deref() == Some("tool-calls") && !has_error;
+                let is_answer = finish
+                    .as_deref()
+                    .is_some_and(|finish| finish != "tool-calls")
+                    && !has_error;
                 let error = error
                     .and_then(|error| serde_json::from_str::<V1Error>(&error).ok())
                     .map(Failure::from);
@@ -1245,6 +1253,7 @@ impl<'a> Database<'a> {
                     has_error,
                     error,
                     is_tool_calls,
+                    is_answer,
                 })
             },
         )?;
@@ -1280,10 +1289,12 @@ impl<'a> Database<'a> {
         // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls, and
         // for asked summaries after a summarized overflow compaction. 2.6.7 drops only the
         // first summary whose `parentID` is a compaction request; when such a dropped
-        // asked-compaction summary ends the run, or an automatic compaction's summary after a
-        // `tool-calls` step has no `time.completed`, restore it as a synthetic `MessageRow` at its
-        // original `(created, id)` position. Every other summary stays in `session_message`,
-        // records its `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
+        // asked-compaction summary ends the run, an automatic compaction's summary after a
+        // `tool-calls` step has no `time.completed`, or a non-overflow automatic compaction's
+        // summary after an answer (with no call turned down and no prompt or report since it
+        // ended) wrote no summary, restore it as a synthetic `MessageRow` at its original
+        // `(created, id)` position. Every other summary stays in `session_message`, records its
+        // `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
         let mut asked_summaries = BTreeMap::new();
         let mut summaries = BTreeMap::new();
@@ -1294,12 +1305,17 @@ impl<'a> Database<'a> {
                 if !message.is_summary {
                     let ended_without_a_reason =
                         message.ended.is_some() && message.finish.is_none() && !message.has_error;
-                    tracker.record_step(
-                        message.id.as_str(),
-                        message.ended,
-                        message.is_tool_calls,
+                    let has_turned_down =
+                        message.ended.is_some() && turned_down.contains(&message.id);
+                    tracker.record_step(LastStep {
+                        id: message.id.as_str(),
+                        ended: message.ended,
+                        is_tool_calls: message.is_tool_calls,
+                        is_answer: message.is_answer,
+                        has_turned_down,
                         ended_without_a_reason,
-                    );
+                        summarized_overflow: false,
+                    });
                     continue;
                 }
                 let wrote_summary = message.finish.is_some() && !message.has_error;
@@ -1422,7 +1438,15 @@ impl<'a> Database<'a> {
                         }
                         tracker.advance_seen(message.ended);
                     } else {
-                        if let Some(at) = message.ended {
+                        let is_unturned_answer = last.is_answer
+                            && last.ended.is_some()
+                            && !last.has_turned_down
+                            && !tracker.waiting_after_step_end;
+                        if !overflow && is_unturned_answer {
+                            if !kept.contains(&message.id) {
+                                dropped_summaries.push(message.as_dropped_row());
+                            }
+                        } else if let Some(at) = message.ended {
                             after_step
                                 .entry(last.id.to_owned())
                                 .or_insert(Compaction::Stopped {
@@ -2163,14 +2187,16 @@ fn v1_body(data: Value, parts: Vec<PartRow<Value>>) -> Body {
     }
 }
 
+/// Error messages 1.x stores on a tool call the user rejected or dismissed.
+const TURNED_DOWN_ERRORS: [&str; 2] = [
+    "The user rejected permission to use this specific tool call.",
+    "The user dismissed this question",
+];
+
 /// When the last call of a step ended that failed because the user rejected its permission
 /// request or dismissed its question, in the words of 1.x. A rejection with feedback has another
 /// error, and opencode goes on after it. A step that hasn't ended has none.
 fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
-    const ERRORS: [&str; 2] = [
-        "The user rejected permission to use this specific tool call.",
-        "The user dismissed this question",
-    ];
     let completed = completed_at(data)?;
     // 2.x's import dates the step's end from when its row was last written, which can be long
     // after the call's, and a 2.x fork's copy of the step keeps that date. So the step's end only
@@ -2182,7 +2208,7 @@ fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
                 state: ToolState::Failed(error),
                 ended,
                 ..
-            }) if ERRORS.contains(&error.as_str()) => Some(ended.unwrap_or(completed)),
+            }) if TURNED_DOWN_ERRORS.contains(&error.as_str()) => Some(ended.unwrap_or(completed)),
             _ => None,
         })
         .max()
