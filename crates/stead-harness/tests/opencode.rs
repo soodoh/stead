@@ -8069,12 +8069,22 @@ fn record_table_mismatch(
     }
 }
 
+/// The imported Turn's last step if it got one, how 2.x's compaction ended, the Turns that this
+/// reads as, the message that the last of them ends at, and why the reader gets it wrong if it does.
+type ImportedThen2x = (
+    Option<LastStep>,
+    V2Compaction,
+    &'static str,
+    &'static str,
+    Option<KnownDefect>,
+);
+
 /// How an imported 1.x Turn, which ended with the given step or got none, reads once 2.x runs a
 /// compaction of its own. That adds a `compaction` row and an `idle` row, and no prompt or step.
 /// The `idle` row says how the compaction ended, so the Turn keeps its own outcome, anchor and
 /// time, and never tells the summary.
 #[rustfmt::skip]
-const IMPORTED_THEN_2X_COMPACTION: &[(Option<LastStep>, V2Compaction, &str, &str, Option<KnownDefect>)] = {
+const IMPORTED_THEN_2X_COMPACTION: &[ImportedThen2x] = {
     use KnownDefect::Issue;
     use LastStep::*;
     use V2Compaction as Marker;
