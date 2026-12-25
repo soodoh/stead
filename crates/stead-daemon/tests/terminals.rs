@@ -31,6 +31,7 @@ use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{
     self as holder_protocol, ClientMessage, HolderMessage, PROTOCOL_VERSION, PtySize,
 };
+use stead_holder::spool::{ExitStatus, Record, SpooledRecord};
 use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR};
 use stead_protocol::project::ProjectId;
@@ -2212,6 +2213,17 @@ struct ScriptedConnection {
 impl ScriptedHolder {
     /// Registers a running Terminal of 80 by 24 that this holds. Steady must not be running.
     fn register(home: &Home, project_id: &ProjectId, terminal_id: &TerminalId) -> Self {
+        Self::register_with_on_exit(home, project_id, terminal_id, TerminalOnExit::Keep)
+    }
+
+    /// Registers a running Terminal of 80 by 24 with `on_exit` that this holds. Steady must not
+    /// be running.
+    fn register_with_on_exit(
+        home: &Home,
+        project_id: &ProjectId,
+        terminal_id: &TerminalId,
+        on_exit: TerminalOnExit,
+    ) -> Self {
         let id = HolderId::new("01HOLD00000000000SCRIPTED0").unwrap();
         let paths = HolderPaths::from_dirs(&home.paths().runtime, &home.paths().state, &id);
         fs::create_dir_all(paths.socket.parent().unwrap()).unwrap();
@@ -2222,7 +2234,7 @@ impl ScriptedHolder {
             project_id: project_id.clone(),
             thread_id: None,
             kind: TerminalKind::Shell,
-            on_exit: TerminalOnExit::Keep,
+            on_exit,
             launch_cwd: cwd.clone(),
             command: TerminalCommand::Shell,
             title: None,
@@ -2405,4 +2417,152 @@ fn attaching_while_steady_loses_touch_with_the_holder_says_it_is_not_attachable(
     };
     assert_eq!(error.code, ErrorCode::TerminalNotAttachable);
     drop(played.join().unwrap());
+}
+
+#[test]
+fn attach_precedes_read_from_on_start_and_reconnect() {
+    let (home, project_id) = home_with_project();
+    let terminal_id = TerminalId::new("01TERM00000000000SCRIPTED0");
+    let holder = ScriptedHolder::register_with_on_exit(
+        &home,
+        &project_id,
+        &terminal_id,
+        TerminalOnExit::Close,
+    );
+    let (attached_tx, attached_rx) = mpsc::channel();
+    let played = thread::spawn(move || {
+        let pty_size = PtySize::new(80, 24).unwrap();
+        let mut first = holder.accept();
+        first.welcome();
+        // On initial start/recovery, Attach must arrive before ReadFrom so an already-exited
+        // holder holds Record::Exit behind the snapshot.
+        let req1 = match first.next() {
+            Some(ClientMessage::Attach { request }) => request,
+            other => panic!("expected Attach before ReadFrom on start, got {other:?}"),
+        };
+        assert_eq!(first.next(), Some(ClientMessage::ReadFrom { cursor: 0 }));
+        first.snapshot(pty_size, true, req1);
+
+        let req2 = match first.next() {
+            Some(ClientMessage::Attach { request }) => request,
+            other => panic!("expected Attach for View, got {other:?}"),
+        };
+        first.snapshot(pty_size, false, req2);
+        attached_rx.recv().unwrap();
+        // Drop the connection to force PtyRunner::reconnect().
+        drop(first);
+
+        let mut second = holder.accept();
+        second.welcome();
+        // On reconnect, Attach/Resize must likewise precede ReadFrom.
+        let req3 = match second.next() {
+            Some(ClientMessage::Attach { request }) => request,
+            other => panic!("expected Attach before ReadFrom on reconnect, got {other:?}"),
+        };
+        assert_eq!(second.next(), Some(ClientMessage::ReadFrom { cursor: 0 }));
+        // Deliver the final snapshot followed immediately by Exit, as a real holder does once
+        // Attach precedes ReadFrom.
+        second.send(&HolderMessage::Snapshot {
+            size: pty_size,
+            resync: true,
+            more: false,
+            answers: req3,
+            bytes: b"final screen".to_vec(),
+        });
+        second.send(&HolderMessage::Record(SpooledRecord {
+            seq: 1,
+            record: Record::Exit {
+                status: ExitStatus::Code(0),
+            },
+        }));
+        assert_eq!(second.next(), Some(ClientMessage::Acknowledge { seq: 1 }));
+        drop(second);
+        holder
+    });
+
+    let _steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let mut view = ViewMirror::attach(&client, &terminal_id, size(80, 24));
+    attached_tx.send(()).unwrap();
+
+    view.until(&client, "final resync before close", |v| {
+        !v.resyncs.is_empty() && v.text().contains("final screen")
+    });
+    wait_for_index_record_absent(&client, index, &terminal_id, "on_exit Close removed");
+    drop(played.join().unwrap());
+}
+
+#[test]
+fn restarting_a_fast_exiting_on_exit_close_terminal_delivers_its_final_screen() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let program = home.paths().data.join("one-shot-program");
+    write_script(&program, "echo first-run; sleep 60");
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let (viewer, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let index = client.subscribe_environment_index();
+
+    let terminal = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            command: TerminalCommand::Exec {
+                program: program.clone(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            on_exit: TerminalOnExit::Close,
+            ..command(&project_id, &repo, "")
+        })
+        .unwrap();
+
+    let mut view = ViewMirror::attach(&viewer, &terminal.id, size(80, 24));
+    view.until(&viewer, "first run output", |v| {
+        v.text().contains("first-run")
+    });
+
+    // Kill the holder so the `on_exit = Close` Terminal transitions to HolderLost with its View
+    // still parked.
+    let holder = registered(&home, &terminal.id).pop().unwrap();
+    let killed = Command::new("kill")
+        .args(["-9", &holder.pid.unwrap().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    wait_for_index_record(&client, index, &terminal.id, "holder lost", |r| {
+        r.state
+            == TerminalState::Ended {
+                reason: TerminalEndReason::HolderLost,
+            }
+    });
+
+    // Replace the program with one that prints a final screen and exits immediately.
+    fs::remove_file(&program).unwrap();
+    write_script(&program, "echo final-close-output; exit 0");
+
+    let restart = client.request(RequestBody::TerminalRestart {
+        terminal_id: terminal.id.clone(),
+    });
+    assert_eq!(
+        outcome(&client, restart),
+        Outcome::Result(ResponseBody::TerminalRestarted)
+    );
+
+    // The attached View must receive the final screen resync before Exit removes the Terminal.
+    view.until(&viewer, "final screen resync on fast exit", |v| {
+        !v.resyncs.is_empty() && v.text().contains("final-close-output")
+    });
+    wait_for_index_record_absent(
+        &client,
+        index,
+        &terminal.id,
+        "restarted on_exit Close removed",
+    );
+    wait_for("every holder to end", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
 }

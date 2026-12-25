@@ -74,9 +74,9 @@ pub(crate) struct TerminalWork {
 impl Feed {
     fn attach(&mut self, request: u64) {
         self.last_request = request;
-        // One that waits, and the output behind it, are as good as a new one. But if a resize is
-        // still to be applied, its snapshot answers this too.
-        if self.wants_snapshot || !self.waiting_snapshot_answers(request) {
+        // One that waits, and the output behind it, are as good as a new one, unless a snapshot or
+        // resize is already queued or being taken.
+        if self.is_owed_snapshot() || !self.waiting_snapshot_answers(request) {
             self.want_snapshot();
         }
     }
@@ -96,7 +96,7 @@ impl Feed {
     fn waiting_snapshot_answers(&mut self, request: u64) -> bool {
         self.waiting.iter_mut().any(|message| match message {
             HolderMessage::Snapshot { answers, .. } => {
-                *answers = request;
+                *answers = (*answers).max(request);
                 true
             }
             _ => false,

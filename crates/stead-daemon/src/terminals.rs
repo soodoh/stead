@@ -262,12 +262,53 @@ struct Inner {
     palettes: Mutex<PaletteTracker>,
     starting: Mutex<HashSet<TerminalId>>,
     start_done: Condvar,
+    /// Holders currently being stopped by a background cleanup thread, so concurrent cleanups
+    /// never fight over a holder's single Steady connection.
+    ending_holders: Mutex<HashSet<HolderId>>,
     /// Runner threads spawned while Steady runs, joined when their runner ends or on shutdown.
     runner_threads: Mutex<BTreeMap<u64, JoinHandle<()>>>,
     next_runner_id: Mutex<u64>,
 }
 
+struct HolderCleanup<'a> {
+    inner: &'a Inner,
+    holder_id: HolderId,
+}
+
+impl Drop for HolderCleanup<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .ending_holders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.holder_id);
+    }
+}
+
 impl Inner {
+    fn wait_while_starting(&self, terminal_id: &TerminalId) {
+        let starting = self.starting.lock().unwrap_or_else(PoisonError::into_inner);
+        let _starting = self
+            .start_done
+            .wait_while(starting, |set| set.contains(terminal_id))
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    fn begin_holder_cleanup(&self, holder_id: HolderId) -> Option<HolderCleanup<'_>> {
+        let mut ending = self
+            .ending_holders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ending.insert(holder_id.clone()) {
+            Some(HolderCleanup {
+                inner: self,
+                holder_id,
+            })
+        } else {
+            None
+        }
+    }
+
     fn entries(&self) -> MutexGuard<'_, BTreeMap<TerminalId, TerminalEntry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -408,6 +449,7 @@ impl TerminalsRuntime {
             palettes: Mutex::new(PaletteTracker::default()),
             starting: Mutex::new(HashSet::new()),
             start_done: Condvar::new(),
+            ending_holders: Mutex::new(HashSet::new()),
             runner_threads: Mutex::new(BTreeMap::new()),
             next_runner_id: Mutex::new(0),
         });
@@ -475,9 +517,8 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
     while let Ok(event) = inbox.recv() {
         match event {
             SupervisorEvent::TerminalDeleted(terminal_id) => {
-                let entry = inner.entries().remove(&terminal_id);
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
-                    clean_up_deleted(inner, entry, &terminal_id);
+                    clean_up_deleted(inner, &terminal_id);
                 });
             }
             SupervisorEvent::HolderAbandoned(holder_id) => {
@@ -523,7 +564,9 @@ fn spawn_cleanup(
 }
 
 /// Ends the runner and the holders of a Terminal that was deleted.
-fn clean_up_deleted(inner: &Inner, entry: Option<TerminalEntry>, terminal_id: &TerminalId) {
+fn clean_up_deleted(inner: &Inner, terminal_id: &TerminalId) {
+    inner.wait_while_starting(terminal_id);
+    let entry = inner.entries().remove(terminal_id);
     if let Some(TerminalEntry::Live(handle)) = entry {
         let (tx, rx) = mpsc::sync_channel(1);
         if handle.send(RunnerCommand::Close {
@@ -548,6 +591,21 @@ fn clean_up_deleted(inner: &Inner, entry: Option<TerminalEntry>, terminal_id: &T
 /// Ends holders that no Terminal uses, and forgets those that ended.
 fn end_holders(inner: &Inner, holders: impl IntoIterator<Item = Holder>) {
     for holder in holders {
+        let Some(_cleaning) = inner.begin_holder_cleanup(holder.id.clone()) else {
+            continue;
+        };
+        let holder = match inner
+            .context
+            .database
+            .read(|connection| holders::get(connection, &holder.id))
+        {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(holder_id = %holder.id, %error, "cannot check unused Terminal holder");
+                holder
+            }
+        };
         // During M2, this leaves an incompatible one running. A Steady that can speak to it ends it.
         if let Err(error) = stop_pty_holder(&holder) {
             tracing::warn!(holder_id = %holder.id, %error, "cannot stop an unused Terminal holder");
@@ -614,8 +672,6 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
                     Ok(())
                 })
                 .map_err(io::Error::other)?;
-
-            let _ = client.read_from(holder.cursor);
 
             let terminal_id = stored.id.clone();
             let record = stored.to_record();
@@ -868,7 +924,6 @@ impl Terminals {
                         }
                     })
                     .map_err(|error| format!("cannot record spawned Terminal: {error}"))?;
-                let _ = client.read_from(0);
                 self.inner
                     .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
                         context: Arc::clone(&self.inner.context),
@@ -888,13 +943,7 @@ impl Terminals {
             });
         if let Err(message) = started {
             self.inner.entries().remove(&terminal_id);
-            let id = terminal_id;
-            let _ = self.inner.context.database.write(move |tx| {
-                if !db_terminals::delete(tx, &id, now)? {
-                    db_terminals::delete_index_record(tx, &id, now)?;
-                }
-                Ok(())
-            });
+            let _ = self.delete_closed(&terminal_id);
             self.abandon_holder(holder_id);
             return Err(spawn_failed(message));
         }
@@ -916,7 +965,7 @@ impl Terminals {
         if ephemeral || !matches!(stored, Ok(None)) {
             return false;
         }
-        if let Some(TerminalEntry::Live(handle)) = self.inner.entries().remove(terminal_id) {
+        if let Some(TerminalEntry::Live(handle)) = self.inner.entries().get(terminal_id) {
             handle.send(RunnerCommand::Close {
                 reason: TerminalEndReason::Closed,
                 done: None,
@@ -1172,7 +1221,6 @@ impl Terminals {
             return Ok(Outcome::Error(unknown_terminal()));
         }
 
-        let _ = client.read_from(0);
         let registered =
             self.inner
                 .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
@@ -1424,16 +1472,7 @@ impl Terminals {
     }
 
     fn wait_while_starting(&self, terminal_id: &TerminalId) {
-        let starting = self
-            .inner
-            .starting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let _starting = self
-            .inner
-            .start_done
-            .wait_while(starting, |set| set.contains(terminal_id))
-            .unwrap_or_else(PoisonError::into_inner);
+        self.inner.wait_while_starting(terminal_id);
     }
 
     fn record_outcome(

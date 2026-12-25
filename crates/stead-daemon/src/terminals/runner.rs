@@ -333,7 +333,12 @@ struct PtyRunner {
 impl PtyRunner {
     fn run(mut self) {
         let mut finish_outcome = RunnerOutcome::Removed;
+        // Ask for the initial snapshot before `ReadFrom` so an already-exited holder holds back
+        // `Record::Exit` until the snapshot has been sent.
         self.update_holder();
+        let _ = self
+            .writer
+            .read_from(self.exit_seq.unwrap_or(self.acked_cursor));
         loop {
             if self.check_timers() {
                 break;
@@ -810,6 +815,9 @@ impl PtyRunner {
         for (command_id, bytes) in &self.unwritten {
             let _ = self.writer.write_input(command_id.clone(), bytes);
         }
+        // Ask for a snapshot before `ReadFrom` so an already-exited holder sends its last screen
+        // before `Record::Exit`.
+        self.update_holder();
         // The exit's record was read, but isn't acknowledged, so it isn't asked for again.
         let read = self.exit_seq.unwrap_or(self.acked_cursor);
         let _ = self.writer.read_from(read);
@@ -820,7 +828,6 @@ impl PtyRunner {
             };
             let _ = self.writer.signal(signal);
         }
-        self.update_holder();
         Dropped::Reconnected
     }
 
@@ -872,11 +879,6 @@ impl PtyRunner {
     /// Leaves a holder running that Steady can't speak to, as recovery does. The next Steady
     /// tries it again.
     fn leave_holder(&mut self) -> RunnerOutcome {
-        tracing::error!(
-            terminal_id = %self.record.id,
-            holder_id = %self.holder_id,
-            "cannot speak to a Terminal's holder; leaving it running as not attachable"
-        );
         let now = (self.context.clock)();
         self.record.attachable = false;
         let holder_id = self.holder_id.clone();
@@ -892,6 +894,11 @@ impl PtyRunner {
             self.fail_pending_views(unknown_terminal);
             return RunnerOutcome::Removed;
         }
+        tracing::error!(
+            terminal_id = %self.record.id,
+            holder_id = %self.holder_id,
+            "cannot speak to a Terminal's holder; leaving it running as not attachable"
+        );
         self.fail_pending_views(not_attachable);
         RunnerOutcome::Unreachable
     }
