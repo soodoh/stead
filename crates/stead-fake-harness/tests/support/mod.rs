@@ -14,6 +14,7 @@ pub fn bin() -> &'static str {
 
 /// Spawns `stead-fake-harness` with piped stdio and the standard M1 Claude `stream-json` flags
 /// plus `extra_args`.
+#[allow(dead_code)]
 pub fn spawn_claude_m1(session_id: &str, extra_args: &[&str]) -> Child {
     let mut cmd = Command::new(bin());
     cmd.args([
@@ -37,6 +38,7 @@ pub fn spawn_claude_m1(session_id: &str, extra_args: &[&str]) -> Child {
 }
 
 /// Spawns `stead-fake-harness` with piped stdio and only the given arguments.
+#[allow(dead_code)]
 pub fn spawn_piped(args: &[&str]) -> Child {
     Command::new(bin())
         .args(args)
@@ -74,6 +76,44 @@ impl TempDir {
     pub fn path(&self) -> &Path {
         &self.0
     }
+}
+
+/// Writes an executable POSIX shell script behaving as a minimal stdio MCP server.
+///
+/// Records every received JSON-RPC line to `log_path`, answers `initialize`, ignores
+/// `notifications/initialized`, and answers `tools/call` for `submit_output` with success or
+/// `isError: true` when the tool name is `"fail_tool"`.
+#[cfg(unix)]
+pub fn write_fake_mcp_server(dir: &Path, log_path: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script_path = dir.join("fake-mcp.sh");
+    let script = format!(
+        r#"#!/bin/sh
+LOG='{}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"method":"initialize"'*|*'"method": "initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-03-26","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fake-mcp","version":"0.1.0"}}}}}}'
+      ;;
+    *'"notifications/initialized"'*)
+      ;;
+    *'"fail_tool"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"content":[{{"type":"text","text":"refused by policy"}}],"isError":true}}}}'
+      ;;
+    *'"method":"tools/call"'*|*'"method": "tools/call"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"content":[{{"type":"text","text":"ok from mcp"}}],"isError":false}}}}'
+      ;;
+  esac
+done
+"#,
+        log_path.display()
+    );
+    std::fs::write(&script_path, script).expect("write fake mcp server");
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+    script_path
 }
 
 impl Drop for TempDir {

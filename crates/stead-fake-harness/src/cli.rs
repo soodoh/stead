@@ -62,6 +62,14 @@ pub struct CliOptions {
     pub include_partial_messages: bool,
     /// Whether `--replay-user-messages` was passed.
     pub replay_user_messages: bool,
+    /// Optional `--mode` flag passed for pi (currently `"rpc"`).
+    pub mode: Option<String>,
+    /// Optional `--fork <parent>` parent session id passed for pi.
+    pub fork_from: Option<String>,
+    /// Optional `--mcp-config <path-or-inline-json>` value.
+    pub mcp_config: Option<String>,
+    /// Whether `--sign-in` was passed to run the interactive sign-in screen.
+    pub sign_in: bool,
     /// Explicit scenario file path from `--scenario`.
     pub scenario_path: Option<PathBuf>,
     /// Inline scenario JSON from `--scenario-json`.
@@ -138,12 +146,30 @@ impl CliOptions {
                 opts.include_partial_messages = true;
             } else if arg == "--replay-user-messages" {
                 opts.replay_user_messages = true;
+            } else if arg == "--sign-in" {
+                opts.sign_in = true;
             } else if let Some(val) = take_opt(&args, &mut i, "--scenario")? {
                 opts.scenario_path = Some(PathBuf::from(val));
             } else if let Some(val) = take_opt(&args, &mut i, "--scenario-json")? {
                 opts.scenario_json = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--stdin-log")? {
                 opts.stdin_log = Some(PathBuf::from(val));
+            } else if let Some(val) = take_opt(&args, &mut i, "--mode")? {
+                if val != "rpc" {
+                    return Err(ConfigError::InvalidArgs(format!(
+                        "unsupported --mode {val:?} (expected \"rpc\")"
+                    )));
+                }
+                opts.mode = Some(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--fork")? {
+                if val.is_empty() {
+                    return Err(ConfigError::InvalidArgs(
+                        "--fork requires a non-empty value".to_owned(),
+                    ));
+                }
+                opts.fork_from = Some(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--mcp-config")? {
+                opts.mcp_config = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--session-id")? {
                 if val.is_empty() {
                     return Err(ConfigError::InvalidArgs(
@@ -155,6 +181,13 @@ impl CliOptions {
                 if val.is_empty() {
                     return Err(ConfigError::InvalidArgs(
                         "--resume requires a non-empty value".to_owned(),
+                    ));
+                }
+                resume_session_id = Some(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--session")? {
+                if val.is_empty() {
+                    return Err(ConfigError::InvalidArgs(
+                        "--session requires a non-empty value".to_owned(),
                     ));
                 }
                 resume_session_id = Some(val);
@@ -187,15 +220,20 @@ impl CliOptions {
             i += 1;
         }
 
-        opts.session_flag = match (new_session_id, resume_session_id) {
-            (Some(_), Some(_)) => {
+        opts.session_flag = match (new_session_id, resume_session_id, &opts.fork_from) {
+            (Some(_), Some(_), _) => {
                 return Err(ConfigError::InvalidArgs(
-                    "--session-id and --resume cannot be combined".to_owned(),
+                    "--session-id and --resume/--session cannot be combined".to_owned(),
                 ));
             }
-            (Some(session_id), None) => SessionFlag::New { session_id },
-            (None, Some(session_id)) => SessionFlag::Resume { session_id },
-            (None, None) => SessionFlag::Unspecified,
+            (_, Some(_), Some(_)) => {
+                return Err(ConfigError::InvalidArgs(
+                    "--fork and --resume/--session cannot be combined".to_owned(),
+                ));
+            }
+            (Some(session_id), None, _) => SessionFlag::New { session_id },
+            (None, Some(session_id), _) => SessionFlag::Resume { session_id },
+            (None, None, _) => SessionFlag::Unspecified,
         };
 
         Ok(opts)
@@ -319,6 +357,12 @@ fn is_known_claude_bool_flag(arg: &str) -> bool {
             | "--forward-subagent-text"
             | "--no-chrome"
             | "--no-optional-locks"
+            | "--no-session"
+            | "--no-tools"
+            | "--no-mcp"
+            | "--no-skills"
+            | "--no-prompt-templates"
+            | "--no-context-files"
             | "-c"
             | "--continue"
     )
@@ -335,11 +379,11 @@ fn is_known_claude_value_flag(arg: &str) -> bool {
             | "--fallback-model"
             | "--effort"
             | "--thinking"
+            | "--extension"
             | "--max-thinking-tokens"
             | "--thinking-display"
             | "--max-turns"
             | "--max-budget-usd"
-            | "--mcp-config"
             | "--setting-sources"
             | "--settings"
             | "--managed-settings"

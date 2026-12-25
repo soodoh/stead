@@ -1,6 +1,7 @@
 //! Declarative scenario script schema driving `stead-fake-harness`.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,18 @@ pub const DEFAULT_CLAUDE_VERSION: &str = "2.1.348";
 /// Default simulated Claude model identifier reported on wire frames.
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-4-6";
 
+/// Default simulated pi version reported by the Stead pi extension session report.
+pub const DEFAULT_PI_VERSION: &str = "1.10.0";
+
+/// Default simulated pi model identifier reported by `get_state` and assistant frames.
+pub const DEFAULT_PI_MODEL: &str = "small";
+
+/// Default simulated pi provider identifier reported by `get_state` and assistant frames.
+pub const DEFAULT_PI_PROVIDER: &str = "scripted";
+
+/// Default simulated ACP agent version reported by `initialize`.
+pub const DEFAULT_ACP_VERSION: &str = "1.0.0";
+
 /// Which Harness wire protocol a [`Scenario`] speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,6 +34,14 @@ pub enum WireProtocol {
     /// Claude Code `stream-json` plus bidirectional `control_request`/`control_response`.
     #[default]
     Claude,
+    /// pi `--mode rpc` NDJSON protocol plus Stead pi extension reports.
+    Pi,
+    /// Agent Client Protocol v1 over JSON-RPC 2.0 stdio (rejects v2 `initialize` offers).
+    AcpV1,
+    /// Agent Client Protocol v2 over JSON-RPC 2.0 stdio.
+    AcpV2,
+    /// Small interactive sign-in screen with no session that exits on input.
+    SignIn,
 }
 
 /// Scripted behavior for the Claude `initialize` control handshake.
@@ -162,6 +183,408 @@ impl BurstSpec {
     }
 }
 
+/// Scripted approval request (`can_use_tool` on Claude, `session/request_permission` on ACP).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalSpec {
+    /// Request id (deterministic default when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Tool call identifier associated with this approval request.
+    pub tool_use_id: String,
+    /// Tool name (such as `"Bash"` or `"Edit"`).
+    pub tool_name: String,
+    /// Optional human-readable approval title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional decision reason explaining why approval is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
+    /// Tool call input payload.
+    #[serde(default = "empty_json_object")]
+    pub input: Value,
+    /// Optional Claude `permission_suggestions` array.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_suggestions: Vec<Value>,
+    /// Claude `suppress_always_allow_rule` flag.
+    #[serde(default)]
+    pub suppress_always_allow_rule: bool,
+    /// Claude `auto_mode_unchecked` flag.
+    #[serde(default)]
+    pub auto_mode_unchecked: bool,
+    /// Optional ACP permission options array (`optionId`, `name`, `kind`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<Value>,
+    /// Maximum time in milliseconds to wait for a response (defaults to `30_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Scripted pi `extension_ui_request` dialog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum DialogSpec {
+    /// Blocking single-choice `select` dialog.
+    Select {
+        /// Optional dialog id (deterministic default when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Dialog title.
+        title: String,
+        /// Plain-string choices presented to the user.
+        options: Vec<String>,
+        /// Optional timeout in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Blocking yes/no `confirm` dialog.
+    Confirm {
+        /// Optional dialog id (deterministic default when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Dialog title.
+        title: String,
+        /// Optional confirmation detail text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Optional timeout in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Blocking single-line `input` dialog.
+    Input {
+        /// Optional dialog id (deterministic default when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Dialog title.
+        title: String,
+        /// Optional placeholder text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        /// Optional timeout in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Blocking multi-line `editor` dialog.
+    Editor {
+        /// Optional dialog id (deterministic default when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Dialog title.
+        title: String,
+        /// Optional prefill contents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefill: Option<String>,
+    },
+    /// Stead pi extension's `stead:questions` `input` dialog carrying structured questions.
+    Questions {
+        /// Optional dialog id (deterministic default when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Tool call id that asked the questions.
+        call_id: String,
+        /// Structured questions payload serialized into `placeholder`.
+        questions: Vec<Value>,
+    },
+}
+
+/// Scripted Claude Subagent (`task_started` -> scoped actions -> `task_notification`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubagentSpec {
+    /// Subagent task id (e.g. `"agent_task_1"`).
+    pub task_id: String,
+    /// Parent tool call id (e.g. `"toolu_agent_1"`).
+    pub tool_use_id: String,
+    /// Short task description shown for the Subagent.
+    #[serde(default)]
+    pub description: String,
+    /// Optional Subagent type label (e.g. `"general-purpose"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_type: Option<String>,
+    /// Optional prompt passed to the Subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Whether the Subagent starts backgrounded.
+    #[serde(default)]
+    pub is_backgrounded: bool,
+    /// Nested actions emitted with `parent_tool_use_id` and `agent_id` set.
+    #[serde(default)]
+    pub actions: Vec<Action>,
+    /// Terminal status in `task_notification` (`"completed"`, `"failed"`, or `"stopped"`).
+    #[serde(default = "default_completed_status")]
+    pub status: String,
+    /// Summary/report text in `task_notification`.
+    #[serde(default)]
+    pub summary: String,
+    /// Sets `summary_is_report: true` on `task_notification`.
+    #[serde(default)]
+    pub summary_is_report: bool,
+    /// Optional message uuids listed in `report_message_uuids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_message_uuids: Vec<String>,
+}
+
+/// Per-Turn token and cost usage override across Claude, pi, and ACP wires.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TurnUsageSpec {
+    /// Optional model name reported with this usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Non-cached input tokens.
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Prompt cache read tokens.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Prompt cache write/creation tokens.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// Output tokens.
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Reasoning/thought tokens (used on ACP).
+    #[serde(default)]
+    pub thought_tokens: u64,
+    /// Explicit total tokens override (computed from components when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    /// Cost in US dollars added by this Turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Optional context window size in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Optional context tokens used (defaults to token sum when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+}
+
+/// One entry in an ACP `plan` / `plan_update` notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntrySpec {
+    /// Human-readable plan item text.
+    pub content: String,
+    /// Priority label (e.g. `"high"`, `"medium"`, `"low"`).
+    #[serde(default = "default_plan_priority")]
+    pub priority: String,
+    /// Status label (e.g. `"pending"`, `"in_progress"`, `"completed"`).
+    #[serde(default = "default_plan_status")]
+    pub status: String,
+}
+
+/// Scripted call to a tool on an injected stdio MCP server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpCallSpec {
+    /// Server key in `--mcp-config`, ACP `mcpServers`, or `$PI_CODING_AGENT_DIR/mcp.json`.
+    pub server: String,
+    /// MCP tool name passed to `tools/call`.
+    pub tool: String,
+    /// JSON arguments object passed to `tools/call`.
+    #[serde(default = "empty_json_object")]
+    pub arguments: Value,
+    /// Optional tool call id emitted on the Harness wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// Optional explicit executable overriding injected MCP configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Optional explicit arguments used with `command`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional explicit environment variables used with `command`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Timeout in milliseconds for initialize and `tools/call` (defaults to `10_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Whether to emit wire tool-call and tool-result frames around the MCP call.
+    #[serde(default = "default_true")]
+    pub emit_tool_events: bool,
+}
+
+/// Configuration for the interactive sign-in screen (`WireProtocol::SignIn` / `--sign-in`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInSpec {
+    /// Banner printed when the screen opens.
+    #[serde(default = "default_sign_in_banner")]
+    pub banner: String,
+    /// Prompt printed before waiting for input.
+    #[serde(default = "default_sign_in_prompt")]
+    pub prompt: String,
+    /// Confirmation printed after input is received.
+    #[serde(default = "default_sign_in_success")]
+    pub success_message: String,
+    /// Exit code returned after input (or EOF).
+    #[serde(default)]
+    pub exit_code: i32,
+}
+
+impl Default for SignInSpec {
+    fn default() -> Self {
+        Self {
+            banner: default_sign_in_banner(),
+            prompt: default_sign_in_prompt(),
+            success_message: default_sign_in_success(),
+            exit_code: 0,
+        }
+    }
+}
+
+/// Protocol-specific defaults for [`WireProtocol::Pi`] scenarios.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PiConfigSpec {
+    /// pi version reported by the Stead pi extension session status report.
+    #[serde(default = "default_pi_version")]
+    pub version: String,
+    /// Provider name reported in `get_state` and assistant messages.
+    #[serde(default = "default_pi_provider")]
+    pub provider: String,
+    /// Model id reported in `get_state` and assistant messages.
+    #[serde(default = "default_pi_model")]
+    pub model: String,
+    /// Thinking level reported in `get_state`.
+    #[serde(default = "default_pi_thinking_level")]
+    pub thinking_level: String,
+    /// `steeringMode` reported in `get_state` (`"one-at-a-time"` or `"all"`).
+    #[serde(default = "default_pi_queue_mode")]
+    pub steering_mode: String,
+    /// `followUpMode` reported in `get_state`.
+    #[serde(default = "default_pi_queue_mode")]
+    pub follow_up_mode: String,
+    /// Optional `sessionFile` reported in `get_state` (`None` disables Resume/Fork in adapter).
+    #[serde(default = "default_pi_session_file")]
+    pub session_file: Option<String>,
+    /// Whether the model reports reasoning support in `get_state`.
+    #[serde(default = "default_true")]
+    pub reasoning: bool,
+    /// Input modalities reported in `get_state`.
+    #[serde(default = "default_pi_inputs")]
+    pub input_modalities: Vec<String>,
+    /// Model context window reported in `get_state`.
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
+    /// Pre-seeded session entries returned by `get_entries` and searchable by `/stead-rewind`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_entries: Vec<Value>,
+    /// When set, `/stead-rewind` emits `extension_error` with this message before `handled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_error: Option<String>,
+    /// Optional delay in milliseconds before answering `/stead-rewind`.
+    #[serde(default)]
+    pub rewind_delay_ms: u64,
+    /// Summary returned by manual `compact` commands.
+    #[serde(default = "default_compact_summary")]
+    pub compact_summary: String,
+    /// When set, `compact` fails with this error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_error: Option<String>,
+    /// Optional delay in milliseconds before acknowledging an incoming `prompt`.
+    #[serde(default)]
+    pub prompt_ack_delay_ms: u64,
+}
+
+impl Default for PiConfigSpec {
+    fn default() -> Self {
+        Self {
+            version: default_pi_version(),
+            provider: default_pi_provider(),
+            model: default_pi_model(),
+            thinking_level: default_pi_thinking_level(),
+            steering_mode: default_pi_queue_mode(),
+            follow_up_mode: default_pi_queue_mode(),
+            session_file: default_pi_session_file(),
+            reasoning: true,
+            input_modalities: default_pi_inputs(),
+            context_window: default_context_window(),
+            initial_entries: Vec::new(),
+            rewind_error: None,
+            rewind_delay_ms: 0,
+            compact_summary: default_compact_summary(),
+            compact_error: None,
+            prompt_ack_delay_ms: 0,
+        }
+    }
+}
+
+/// Protocol-specific defaults for [`WireProtocol::AcpV1`] and [`WireProtocol::AcpV2`] scenarios.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcpConfigSpec {
+    /// Agent implementation `name` reported in `initialize`.
+    #[serde(default = "default_acp_name")]
+    pub name: String,
+    /// Agent display `title` reported in `initialize`.
+    #[serde(default = "default_acp_title")]
+    pub title: String,
+    /// Agent `version` reported in `initialize`.
+    #[serde(default = "default_acp_version")]
+    pub version: String,
+    /// Advertise `resume` session capability.
+    #[serde(default = "default_true")]
+    pub supports_resume: bool,
+    /// Advertise v1 `loadSession` capability.
+    #[serde(default = "default_true")]
+    pub supports_load: bool,
+    /// Advertise `fork` session capability.
+    #[serde(default = "default_true")]
+    pub supports_fork: bool,
+    /// Advertise image prompt capability.
+    #[serde(default = "default_true")]
+    pub supports_image: bool,
+    /// Advertise audio prompt capability.
+    #[serde(default)]
+    pub supports_audio: bool,
+    /// Advertise embedded resource prompt capability.
+    #[serde(default)]
+    pub supports_embedded_context: bool,
+    /// Available mode identifiers/objects exposed via `configOptions`.
+    #[serde(default = "default_acp_modes")]
+    pub modes: Vec<Value>,
+    /// Current mode identifier.
+    #[serde(default = "default_acp_current_mode")]
+    pub current_mode: String,
+    /// Available model identifiers/objects exposed via `configOptions`.
+    #[serde(default = "default_acp_models")]
+    pub models: Vec<Value>,
+    /// Current model identifier.
+    #[serde(default = "default_acp_current_model")]
+    pub current_model: String,
+    /// Available commands emitted in `available_commands_update`.
+    #[serde(default)]
+    pub commands: Vec<Value>,
+    /// Reported context window size for `usage_update`.
+    #[serde(default = "default_context_window")]
+    pub context_size: u64,
+    /// Prior messages replayed during v1 `session/load` (`{role, text, messageId}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replay_messages: Vec<Value>,
+    /// Auth methods returned in v1 `initialize`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_methods: Vec<Value>,
+}
+
+impl Default for AcpConfigSpec {
+    fn default() -> Self {
+        Self {
+            name: default_acp_name(),
+            title: default_acp_title(),
+            version: default_acp_version(),
+            supports_resume: true,
+            supports_load: true,
+            supports_fork: true,
+            supports_image: true,
+            supports_audio: false,
+            supports_embedded_context: false,
+            modes: default_acp_modes(),
+            current_mode: default_acp_current_mode(),
+            models: default_acp_models(),
+            current_model: default_acp_current_model(),
+            commands: Vec::new(),
+            context_size: default_context_window(),
+            replay_messages: Vec::new(),
+            auth_methods: Vec::new(),
+        }
+    }
+}
+
 /// One scripted action executed during a Turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -263,6 +686,77 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stderr: Option<String>,
     },
+    /// Streams incremental tool output (`tool_execution_update` on pi, `tool_call_content_chunk` /
+    /// `tool_call_update` on ACP).
+    ToolOutput {
+        /// Tool call identifier matching an open tool call.
+        tool_use_id: String,
+        /// Incremental output text emitted for the tool call.
+        delta: String,
+    },
+    /// Sends an approval request (`can_use_tool` on Claude, `session/request_permission` on ACP)
+    /// and waits for the client's response (or interrupt/cancel).
+    Approval(ApprovalSpec),
+    /// Sends a structured user question (`AskUserQuestion` on Claude, `stead:questions` dialog on
+    /// pi) and waits for the client's response (or interrupt/abort).
+    Question {
+        /// Optional request/dialog id (deterministic default when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// Tool call id asking the questions.
+        tool_use_id: String,
+        /// Question definitions in the wire's schema.
+        questions: Vec<Value>,
+        /// Maximum time in milliseconds to wait for an answer (defaults to `30_000`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Sends a blocking pi `extension_ui_request` dialog and waits for `extension_ui_response`.
+    Dialog(DialogSpec),
+    /// Runs a scoped Claude Subagent (`task_started`, nested actions, `task_notification`).
+    Subagent(SubagentSpec),
+    /// Sets per-Turn token/cost usage reported for the current Turn.
+    TurnUsage(TurnUsageSpec),
+    /// Consumes queued mid-Turn steering messages at this point in the Turn.
+    ConsumeSteers,
+    /// Emits an ACP `plan` (v1) or `plan_update` (v2) notification.
+    Plan {
+        /// Ordered plan entries.
+        entries: Vec<PlanEntrySpec>,
+    },
+    /// Emits an ACP mode update (`current_mode_update` on v1, `config_option_update` on v2).
+    Mode {
+        /// New active mode identifier.
+        mode_id: String,
+    },
+    /// Emits a model change (`config_option_update` on ACP).
+    Model {
+        /// New active model identifier.
+        model_id: String,
+    },
+    /// Emits updated command listings (`system/commands_changed` on Claude,
+    /// `available_commands_update` on ACP).
+    Commands {
+        /// Command entries formatted for the active wire protocol.
+        commands: Vec<Value>,
+    },
+    /// Emits ACP `session/update` notifications scoped to a child session id.
+    ChildSession {
+        /// Child session id carried on emitted `session/update` notifications.
+        session_id: String,
+        /// Nested actions emitted under `session_id`.
+        actions: Vec<Action>,
+    },
+    /// Emits a notification (`extension_ui_request` `notify` on pi, `notice` on ACP v2).
+    Notify {
+        /// Notification message text.
+        message: String,
+        /// Optional severity level (`"info"`, `"warning"`, or `"error"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+    },
+    /// Spawns and invokes a tool on the injected stdio MCP server.
+    McpCall(McpCallSpec),
     /// Writes an arbitrary JSON object verbatim as one NDJSON line on stdout.
     RawJson {
         /// Exact JSON payload to emit.
@@ -483,6 +977,23 @@ pub struct Scenario {
     /// Ordered Turns executed as user messages arrive on stdin.
     #[serde(default)]
     pub turns: Vec<TurnSpec>,
+    /// Optional Turns executed instead of [`Scenario::turns`] when launched as a resume
+    /// (`--resume`, `--session`, or ACP `session/resume`/`session/load`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_turns: Vec<TurnSpec>,
+    /// Optional JSON file persisting Turn cursor, session entries/history, and settings across
+    /// crash-and-resume invocations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_file: Option<PathBuf>,
+    /// Protocol-specific configuration for [`WireProtocol::Pi`].
+    #[serde(default)]
+    pub pi: PiConfigSpec,
+    /// Protocol-specific configuration for [`WireProtocol::AcpV1`] and [`WireProtocol::AcpV2`].
+    #[serde(default)]
+    pub acp: AcpConfigSpec,
+    /// Configuration for [`WireProtocol::SignIn`] (or `--sign-in`).
+    #[serde(default)]
+    pub sign_in: SignInSpec,
     /// Optional path where received stdin lines are appended as NDJSON records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_log: Option<PathBuf>,
@@ -507,6 +1018,11 @@ impl Default for Scenario {
             replay_user_messages: None,
             on_start: Vec::new(),
             turns: Vec::new(),
+            resume_turns: Vec::new(),
+            state_file: None,
+            pi: PiConfigSpec::default(),
+            acp: AcpConfigSpec::default(),
+            sign_in: SignInSpec::default(),
             stdin_log: None,
             exit_after_turns: false,
             exit_code: 0,
@@ -518,6 +1034,38 @@ impl Scenario {
     /// Creates a new default Claude `stream-json` scenario.
     pub fn claude() -> Self {
         Self::default()
+    }
+
+    /// Creates a new default pi `--mode rpc` scenario.
+    pub fn pi() -> Self {
+        Self {
+            wire: WireProtocol::Pi,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a new default ACP v1-only JSON-RPC scenario.
+    pub fn acp_v1() -> Self {
+        Self {
+            wire: WireProtocol::AcpV1,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a new default ACP v2 JSON-RPC scenario.
+    pub fn acp_v2() -> Self {
+        Self {
+            wire: WireProtocol::AcpV2,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a new default interactive sign-in screen scenario.
+    pub fn sign_in() -> Self {
+        Self {
+            wire: WireProtocol::SignIn,
+            ..Self::default()
+        }
     }
 
     /// Appends a scripted [`TurnSpec`] to this scenario.
@@ -598,4 +1146,98 @@ fn default_models() -> Vec<Value> {
         "displayName": "Default",
         "description": "Default model"
     })]
+}
+
+fn default_completed_status() -> String {
+    "completed".to_owned()
+}
+
+fn default_plan_priority() -> String {
+    "medium".to_owned()
+}
+
+fn default_plan_status() -> String {
+    "pending".to_owned()
+}
+
+fn default_sign_in_banner() -> String {
+    "Fake Harness Sign-In".to_owned()
+}
+
+fn default_sign_in_prompt() -> String {
+    "Press Enter to complete sign-in: ".to_owned()
+}
+
+fn default_sign_in_success() -> String {
+    "Signed in.".to_owned()
+}
+
+fn default_pi_version() -> String {
+    DEFAULT_PI_VERSION.to_owned()
+}
+
+fn default_pi_provider() -> String {
+    DEFAULT_PI_PROVIDER.to_owned()
+}
+
+fn default_pi_model() -> String {
+    DEFAULT_PI_MODEL.to_owned()
+}
+
+fn default_pi_thinking_level() -> String {
+    "medium".to_owned()
+}
+
+fn default_pi_queue_mode() -> String {
+    "one-at-a-time".to_owned()
+}
+
+fn default_pi_session_file() -> Option<String> {
+    Some("/fake/pi/session.jsonl".to_owned())
+}
+
+fn default_pi_inputs() -> Vec<String> {
+    vec!["text".to_owned(), "image".to_owned()]
+}
+
+fn default_context_window() -> u64 {
+    200_000
+}
+
+fn default_compact_summary() -> String {
+    "Compacted context summary.".to_owned()
+}
+
+fn default_acp_name() -> String {
+    "fake-acp-agent".to_owned()
+}
+
+fn default_acp_title() -> String {
+    "Fake ACP Agent".to_owned()
+}
+
+fn default_acp_version() -> String {
+    DEFAULT_ACP_VERSION.to_owned()
+}
+
+fn default_acp_modes() -> Vec<Value> {
+    vec![
+        json!({ "value": "default", "name": "Default" }),
+        json!({ "value": "plan", "name": "Plan" }),
+    ]
+}
+
+fn default_acp_current_mode() -> String {
+    "default".to_owned()
+}
+
+fn default_acp_models() -> Vec<Value> {
+    vec![
+        json!({ "value": "fake-model-1", "name": "Fake Model 1" }),
+        json!({ "value": "fake-model-2", "name": "Fake Model 2" }),
+    ]
+}
+
+fn default_acp_current_model() -> String {
+    "fake-model-1".to_owned()
 }

@@ -1301,3 +1301,903 @@ fn on_start_actions_can_fail_startup_with_controlled_exit_code() {
         "boot failure\n"
     );
 }
+
+#[test]
+fn claude_approval_and_question_actions_wait_for_control_response_and_handle_interrupt() {
+    let dir = TempDir::new("claude-approvals");
+    let stdin_log = dir.path().join("stdin.jsonl");
+    let scenario_json = serde_json::to_string(&json!({
+        "stdin_log": stdin_log,
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "approval",
+                        "request_id": "req_perm_1",
+                        "tool_use_id": "toolu_perm_1",
+                        "tool_name": "Bash",
+                        "title": "Run touch",
+                        "decision_reason": "Needs confirmation",
+                        "input": { "command": "touch one.txt" },
+                        "permission_suggestions": [
+                            { "type": "setMode", "mode": "acceptEdits", "destination": "session" }
+                        ]
+                    },
+                    {
+                        "type": "question",
+                        "request_id": "req_ask_1",
+                        "tool_use_id": "toolu_ask_1",
+                        "questions": [
+                            {
+                                "question": "Which color?",
+                                "header": "Color",
+                                "multiSelect": false,
+                                "options": [
+                                    { "label": "Red", "description": "Warm" },
+                                    { "label": "Blue", "description": "Cool" }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "type": "text",
+                        "chunks": ["approved and answered"]
+                    }
+                ]
+            },
+            {
+                "actions": [
+                    {
+                        "type": "approval",
+                        "request_id": "req_perm_cancel",
+                        "tool_use_id": "toolu_perm_2",
+                        "tool_name": "Bash",
+                        "input": { "command": "rm -rf tmp" }
+                    }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let session_id = "77777777-7777-4777-8777-777777777777";
+    let mut child = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut read_until = |pred: &dyn Fn(&Value) -> bool| -> Value {
+        loop {
+            let mut line = String::new();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "unexpected EOF");
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if pred(&frame) {
+                return frame;
+            }
+        }
+    };
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "user",
+            "message": { "role": "user", "content": "Do guarded work" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let perm = read_until(&|f| {
+        f["type"] == "control_request" && f["request"]["subtype"] == "can_use_tool"
+    });
+    assert_eq!(perm["request_id"], "req_perm_1");
+    assert_eq!(perm["request"]["tool_name"], "Bash");
+    assert_eq!(perm["request"]["tool_use_id"], "toolu_perm_1");
+    assert_eq!(perm["request"]["title"], "Run touch");
+
+    // Allow with setMode updatedPermissions -> updates effective permission mode in next init.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "req_perm_1",
+                "response": {
+                    "behavior": "allow",
+                    "updatedPermissions": [
+                        { "type": "setMode", "mode": "acceptEdits", "destination": "session" }
+                    ]
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let ask = read_until(&|f| {
+        f["type"] == "control_request" && f["request"]["tool_name"] == "AskUserQuestion"
+    });
+    assert_eq!(ask["request_id"], "req_ask_1");
+    assert_eq!(ask["request"]["requires_user_interaction"], true);
+    assert_eq!(ask["request"]["input"]["questions"][0]["header"], "Color");
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "req_ask_1",
+                "response": {
+                    "behavior": "allow",
+                    "updatedInput": { "answers": { "Which color?": "Blue" } }
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let result1 = read_until(&|f| f["type"] == "result");
+    assert_eq!(result1["result"], "approved and answered");
+
+    // Turn 2: interrupt while approval is open -> emits control_cancel_request and interrupted result.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "user",
+            "message": { "role": "user", "content": "Second turn" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let init2 = read_until(&|f| f["type"] == "system" && f["subtype"] == "init");
+    assert_eq!(init2["permissionMode"], "acceptEdits");
+
+    let _perm2 = read_until(&|f| f["request_id"] == "req_perm_cancel");
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "control_request",
+            "request_id": "req_int_perm",
+            "request": { "subtype": "interrupt" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let cancel = read_until(&|f| f["type"] == "control_cancel_request");
+    assert_eq!(cancel["request_id"], "req_perm_cancel");
+    let result2 = read_until(&|f| f["type"] == "result");
+    assert_eq!(result2["terminal_reason"], "aborted_streaming");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let logged = read_stdin_log(&stdin_log).unwrap();
+    assert!(
+        logged
+            .iter()
+            .any(|e| e.request_id.as_deref() == Some("req_perm_1"))
+    );
+}
+
+#[test]
+fn claude_steering_emits_command_lifecycle_handles_cancel_async_message_and_consumes_steers() {
+    let dir = TempDir::new("claude-steering");
+    let release = dir.path().join("release");
+    let scenario_json = serde_json::to_string(&json!({
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "text_burst",
+                        "chunk_count": 2,
+                        "chunk_text": "part-",
+                        "indexed": true,
+                        "hold": { "before_chunk": 1, "until_exists": release }
+                    },
+                    { "type": "consume_steers" },
+                    { "type": "text", "chunks": ["done"] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let session_id = "88888888-8888-4888-8888-888888888888";
+    let mut child = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "user",
+            "uuid": "u-main",
+            "message": { "role": "user", "content": "Start" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // Wait until chunk-0 is streamed so we are mid-Turn inside the held burst.
+    let mut frames = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(stdout.read_line(&mut line).unwrap() > 0);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        let hit = text_delta(&frame) == Some("part-0");
+        frames.push(frame);
+        if hit {
+            break;
+        }
+    }
+
+    // Queue two steers, cancel the second via cancel_async_message, also test cancelling unknown.
+    for (uuid, text) in [("u-keep", "keep me"), ("u-drop", "drop me")] {
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "user",
+                "uuid": uuid,
+                "priority": "next",
+                "message": { "role": "user", "content": text }
+            })
+        )
+        .unwrap();
+    }
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "control_request",
+            "request_id": "req_cancel_drop",
+            "request": { "subtype": "cancel_async_message", "message_uuid": "u-drop" }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "control_request",
+            "request_id": "req_cancel_missing",
+            "request": { "subtype": "cancel_async_message", "message_uuid": "u-unknown" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    loop {
+        let mut line = String::new();
+        assert!(stdout.read_line(&mut line).unwrap() > 0);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        let done = frame["type"] == "control_response"
+            && frame["response"]["request_id"] == "req_cancel_missing";
+        frames.push(frame);
+        if done {
+            break;
+        }
+    }
+
+    // Release hold so consume_steers runs mid-Turn.
+    std::fs::write(&release, "").unwrap();
+    drop(stdin);
+    frames.extend(read_ndjson_frames(stdout));
+    assert!(child.wait().unwrap().success());
+
+    let lifecycle = |uuid: &str| -> Vec<&str> {
+        frames
+            .iter()
+            .filter(|f| f["type"] == "command_lifecycle" && f["command_uuid"] == uuid)
+            .map(|f| f["state"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(lifecycle("u-main"), ["started", "completed"]);
+    assert_eq!(lifecycle("u-keep"), ["queued", "started", "completed"]);
+    assert_eq!(lifecycle("u-drop"), ["queued", "cancelled"]);
+
+    let cancelled_pos = frames
+        .iter()
+        .position(|f| {
+            f["type"] == "command_lifecycle"
+                && f["command_uuid"] == "u-drop"
+                && f["state"] == "cancelled"
+        })
+        .expect("cancelled frame");
+    let cancel_resp_pos = frames
+        .iter()
+        .position(|f| {
+            f["type"] == "control_response" && f["response"]["request_id"] == "req_cancel_drop"
+        })
+        .expect("cancel response");
+    assert!(cancelled_pos < cancel_resp_pos);
+    assert_eq!(
+        frames[cancel_resp_pos]["response"]["response"],
+        json!({ "cancelled": true, "message_uuid": "u-drop" })
+    );
+    assert!(frames.iter().any(|f| {
+        f["type"] == "control_response"
+            && f["response"]["request_id"] == "req_cancel_missing"
+            && f["response"]["response"] == json!({ "cancelled": false })
+    }));
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["type"] == "user" && f["uuid"] == "u-keep" && f["isReplay"] == true)
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|f| f["type"] == "user" && f["uuid"] == "u-drop")
+    );
+}
+
+#[test]
+fn claude_subagent_and_turn_usage_actions_emit_scoped_frames_and_accumulate_cost() {
+    let scenario_json = serde_json::to_string(&json!({
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "tool_use",
+                        "tool_use_id": "toolu_agent_1",
+                        "name": "Agent",
+                        "input": { "description": "Count", "prompt": "Count items" }
+                    },
+                    {
+                        "type": "subagent",
+                        "task_id": "task_agent_1",
+                        "tool_use_id": "toolu_agent_1",
+                        "description": "Count",
+                        "subagent_type": "general-purpose",
+                        "prompt": "Count items",
+                        "is_backgrounded": false,
+                        "status": "completed",
+                        "summary": "49",
+                        "summary_is_report": true,
+                        "report_message_uuids": ["00000000-0000-4000-8000-000000009001"],
+                        "actions": [
+                            {
+                                "type": "text",
+                                "message_id": "msg_sub_1",
+                                "uuid": "00000000-0000-4000-8000-000000009001",
+                                "chunks": ["49"]
+                            }
+                        ]
+                    },
+                    {
+                        "type": "turn_usage",
+                        "model": "claude-sonnet-4-6",
+                        "input_tokens": 120,
+                        "cache_read_tokens": 300,
+                        "cache_write_tokens": 40,
+                        "output_tokens": 55,
+                        "cost_usd": 0.125,
+                        "context_window": 200000,
+                        "context_used": 460
+                    },
+                    { "type": "text", "chunks": ["Result is 49"] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let session_id = "99999999-9999-4999-8999-999999999999";
+    let mut child = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "user",
+            "message": { "role": "user", "content": "Delegate" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut frames = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(stdout.read_line(&mut line).unwrap() > 0);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        let is_result = frame["type"] == "result";
+        frames.push(frame);
+        if is_result {
+            break;
+        }
+    }
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "control_request",
+            "request_id": "req_usage",
+            "request": { "subtype": "get_usage" }
+        })
+    )
+    .unwrap();
+    drop(stdin);
+    frames.extend(read_ndjson_frames(stdout));
+    assert!(child.wait().unwrap().success());
+
+    assert!(frames.iter().any(|f| {
+        f["type"] == "system"
+            && f["subtype"] == "task_started"
+            && f["task_id"] == "task_agent_1"
+            && f["tool_use_id"] == "toolu_agent_1"
+            && f["task_type"] == "local_agent"
+    }));
+    assert!(frames.iter().any(|f| {
+        f["type"] == "assistant"
+            && f["parent_tool_use_id"] == "toolu_agent_1"
+            && f["agent_id"] == "task_agent_1"
+            && f["message"]["content"][0]["text"] == "49"
+    }));
+    assert!(frames.iter().any(|f| {
+        f["type"] == "system"
+            && f["subtype"] == "task_notification"
+            && f["task_id"] == "task_agent_1"
+            && f["status"] == "completed"
+            && f["summary"] == "49"
+            && f["summary_is_report"] == true
+    }));
+
+    let result = frames.iter().find(|f| f["type"] == "result").unwrap();
+    assert_eq!(result["usage"]["input_tokens"], 120);
+    assert_eq!(result["usage"]["cache_read_input_tokens"], 300);
+    assert_eq!(result["usage"]["cache_creation_input_tokens"], 40);
+    assert_eq!(result["usage"]["output_tokens"], 55);
+    assert_eq!(result["total_cost_usd"], 0.125);
+    assert_eq!(
+        result["modelUsage"]["claude-sonnet-4-6"]["contextWindow"],
+        200_000
+    );
+
+    let usage_resp = frames
+        .iter()
+        .find(|f| f["type"] == "control_response" && f["response"]["request_id"] == "req_usage")
+        .unwrap();
+    assert_eq!(
+        usage_resp["response"]["response"]["session"]["total_cost_usd"],
+        0.125
+    );
+}
+
+#[test]
+fn claude_subagent_supports_stop_task_and_background_tasks_control_requests() {
+    let dir = TempDir::new("claude-subagent-ctrl");
+    let release = dir.path().join("release");
+    let scenario_json = serde_json::to_string(&json!({
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "subagent",
+                        "task_id": "task_bg_1",
+                        "tool_use_id": "toolu_bg_1",
+                        "description": "Long agent",
+                        "is_backgrounded": false,
+                        "actions": [
+                            {
+                                "type": "text_burst",
+                                "chunk_count": 2,
+                                "chunk_text": "sub-",
+                                "indexed": true,
+                                "hold": { "before_chunk": 1, "until_exists": release }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let session_id = "12121212-1212-4121-8121-121212121212";
+    let mut child = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "type": "user", "message": { "role": "user", "content": "Go" } })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut frames = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(stdout.read_line(&mut line).unwrap() > 0);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        let hit = text_delta(&frame) == Some("sub-0");
+        frames.push(frame);
+        if hit {
+            break;
+        }
+    }
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "control_request",
+            "request_id": "req_bg",
+            "request": { "subtype": "background_tasks", "tool_use_id": "toolu_bg_1" }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "type": "control_request",
+            "request_id": "req_stop",
+            "request": { "subtype": "stop_task", "task_id": "task_bg_1" }
+        })
+    )
+    .unwrap();
+    drop(stdin);
+    frames.extend(read_ndjson_frames(stdout));
+    assert!(child.wait().unwrap().success());
+
+    assert!(frames.iter().any(|f| {
+        f["type"] == "control_response"
+            && f["response"]["request_id"] == "req_bg"
+            && f["response"]["response"]["backgrounded"] == true
+    }));
+    assert!(
+        frames.iter().any(|f| {
+            f["type"] == "control_response" && f["response"]["request_id"] == "req_stop"
+        })
+    );
+    assert!(frames.iter().any(|f| {
+        f["type"] == "system"
+            && f["subtype"] == "task_notification"
+            && f["task_id"] == "task_bg_1"
+            && f["status"] == "stopped"
+    }));
+}
+
+#[test]
+fn sign_in_screen_needs_no_session_and_exits_on_input() {
+    // 1. Via --sign-in with no scenario at all.
+    let mut child = spawn_piped(&["--sign-in"]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut buf = [0_u8; 256];
+    let n = std::io::Read::read(&mut stdout, &mut buf).unwrap();
+    let initial = String::from_utf8_lossy(&buf[..n]).into_owned();
+    assert!(initial.contains("Sign-In"), "got {initial:?}");
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(rest.contains("Signed in."));
+
+    // 2. Via WireProtocol::SignIn scenario with custom text and exit code.
+    let scenario_json = serde_json::to_string(&json!({
+        "wire": "sign_in",
+        "sign_in": {
+            "banner": "Log in to Demo",
+            "prompt": "Press any key: ",
+            "success_message": "All set!",
+            "exit_code": 3
+        }
+    }))
+    .unwrap();
+    let mut child2 = spawn_piped(&["--scenario-json", &scenario_json]);
+    let mut stdin2 = child2.stdin.take().unwrap();
+    stdin2.write_all(b"x").unwrap();
+    stdin2.flush().unwrap();
+    drop(stdin2);
+    let out = child2.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Log in to Demo"));
+    assert!(text.contains("Press any key: "));
+    assert!(text.contains("All set!"));
+}
+
+#[test]
+fn claude_crash_and_resume_advances_turn_cursor_and_preserves_cost_and_settings() {
+    let dir = TempDir::new("claude-crash-resume");
+    let state_file = dir.path().join("state.json");
+    let scenario_json = serde_json::to_string(&json!({
+        "state_file": state_file,
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "turn_usage",
+                        "model": "claude-sonnet-4-6",
+                        "input_tokens": 50,
+                        "output_tokens": 25,
+                        "cost_usd": 0.25
+                    },
+                    { "type": "text", "chunks": ["before crash"] },
+                    { "type": "exit", "code": 70 }
+                ]
+            },
+            {
+                "actions": [
+                    { "type": "text", "chunks": ["after resume"] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let session_id = "13131313-1313-4131-8131-131313131313";
+    // First invocation sets model/mode, starts Turn 0, records cost, and crashes with exit code 70.
+    let mut first = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    {
+        let mut stdin = first.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "control_request",
+                "request_id": "r_mode",
+                "request": { "subtype": "set_permission_mode", "mode": "plan" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "user",
+                "message": { "role": "user", "content": "First attempt" }
+            })
+        )
+        .unwrap();
+    }
+    let first_out = first.wait_with_output().unwrap();
+    assert_eq!(first_out.status.code(), Some(70));
+    let first_frames = read_ndjson_frames(Cursor::new(first_out.stdout));
+    assert!(!first_frames.iter().any(|f| f["type"] == "result"));
+
+    // Second invocation resumes with --resume and gets Turn 1 plus persisted mode/cost.
+    let mut second = Command::new(bin())
+        .args([
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json",
+            "--resume",
+            session_id,
+            "--scenario-json",
+            &scenario_json,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = second.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "control_request",
+                "request_id": "r_init",
+                "request": { "subtype": "initialize" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "control_request",
+                "request_id": "r_usage",
+                "request": { "subtype": "get_usage" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "user",
+                "message": { "role": "user", "content": "Continue" }
+            })
+        )
+        .unwrap();
+    }
+    let second_out = second.wait_with_output().unwrap();
+    assert!(second_out.status.success());
+    let second_frames = read_ndjson_frames(Cursor::new(second_out.stdout));
+    assert!(second_frames.iter().any(|f| {
+        f["type"] == "control_response"
+            && f["response"]["request_id"] == "r_init"
+            && f["response"]["response"]["current_permission_mode"] == "plan"
+            && f["response"]["response"]["resumed"] == true
+    }));
+    assert!(second_frames.iter().any(|f| {
+        f["type"] == "control_response"
+            && f["response"]["request_id"] == "r_usage"
+            && f["response"]["response"]["session"]["total_cost_usd"] == 0.25
+    }));
+    assert!(
+        second_frames
+            .iter()
+            .any(|f| f["type"] == "result" && f["result"] == "after resume")
+    );
+
+    // Also verify `resume_turns` works without a `state_file`.
+    let resume_only_json = serde_json::to_string(&json!({
+        "turns": [{ "actions": [{ "type": "exit", "code": 99 }] }],
+        "resume_turns": [{ "actions": [{ "type": "text", "chunks": ["from resume_turns"] }] }]
+    }))
+    .unwrap();
+    let mut third = Command::new(bin())
+        .args([
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json",
+            "--resume",
+            session_id,
+            "--scenario-json",
+            &resume_only_json,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = third.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "user", "message": { "role": "user", "content": "Resume" } })
+        )
+        .unwrap();
+    }
+    let third_frames = read_ndjson_frames(third.stdout.take().unwrap());
+    assert!(third.wait().unwrap().success());
+    assert!(
+        third_frames
+            .iter()
+            .any(|f| f["type"] == "result" && f["result"] == "from resume_turns")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_mcp_call_spawns_injected_stdio_server_and_emits_tool_frames_for_ok_and_error() {
+    let dir = TempDir::new("claude-mcp");
+    let mcp_log = dir.path().join("mcp.jsonl");
+    let server_bin = support::write_fake_mcp_server(dir.path(), &mcp_log);
+    let mcp_config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp_config_path,
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "stead": {
+                    "type": "stdio",
+                    "command": server_bin,
+                    "args": [],
+                    "env": { "FAKE_MCP_TAG": "from-config" }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let scenario_json = serde_json::to_string(&json!({
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "mcp_call",
+                        "server": "stead",
+                        "tool": "submit_output",
+                        "call_id": "toolu_mcp_ok",
+                        "arguments": { "value": { "outcome": "implemented" } }
+                    },
+                    {
+                        "type": "mcp_call",
+                        "server": "stead",
+                        "tool": "fail_tool",
+                        "call_id": "toolu_mcp_err",
+                        "arguments": {}
+                    },
+                    { "type": "text", "chunks": ["mcp finished"] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let session_id = "14141414-1414-4141-8141-141414141414";
+    let mut child = spawn_claude_m1(
+        session_id,
+        &[
+            "--mcp-config",
+            mcp_config_path.to_str().unwrap(),
+            "--scenario-json",
+            &scenario_json,
+        ],
+    );
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "user", "message": { "role": "user", "content": "Call MCP" } })
+        )
+        .unwrap();
+    }
+
+    let frames = read_ndjson_frames(child.stdout.take().unwrap());
+    assert!(child.wait().unwrap().success());
+
+    let ok_use = frames
+        .iter()
+        .find(|f| f["type"] == "assistant" && f["message"]["content"][0]["id"] == "toolu_mcp_ok")
+        .expect("mcp ok tool_use");
+    assert_eq!(
+        ok_use["message"]["content"][0]["name"],
+        "mcp__stead__submit_output"
+    );
+
+    let ok_res = frames
+        .iter()
+        .find(|f| {
+            f["type"] == "user" && f["message"]["content"][0]["tool_use_id"] == "toolu_mcp_ok"
+        })
+        .expect("mcp ok tool_result");
+    assert_eq!(ok_res["message"]["content"][0]["is_error"], false);
+    assert_eq!(
+        ok_res["message"]["content"][0]["content"][0]["text"],
+        "ok from mcp"
+    );
+
+    let err_res = frames
+        .iter()
+        .find(|f| {
+            f["type"] == "user" && f["message"]["content"][0]["tool_use_id"] == "toolu_mcp_err"
+        })
+        .expect("mcp error tool_result");
+    assert_eq!(err_res["message"]["content"][0]["is_error"], true);
+    assert_eq!(
+        err_res["message"]["content"][0]["content"][0]["text"],
+        "refused by policy"
+    );
+
+    let mcp_lines = read_ndjson_frames(std::fs::File::open(&mcp_log).unwrap());
+    assert!(mcp_lines.iter().any(|l| l["method"] == "initialize"));
+    assert!(
+        mcp_lines
+            .iter()
+            .any(|l| l["method"] == "notifications/initialized")
+    );
+    assert!(mcp_lines.iter().any(|l| {
+        l["method"] == "tools/call"
+            && l["params"]["name"] == "submit_output"
+            && l["params"]["arguments"]["value"]["outcome"] == "implemented"
+    }));
+}
