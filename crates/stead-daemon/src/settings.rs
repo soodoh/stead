@@ -36,6 +36,7 @@ pub(crate) mod status;
 mod values;
 pub mod watch;
 
+pub use edit::RootExclusion;
 pub use registry::{Builder, Registry, Section};
 use sections::Profile;
 
