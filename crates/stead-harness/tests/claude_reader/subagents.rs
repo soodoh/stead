@@ -633,6 +633,16 @@ fn a_notification_from_before_a_subagent_started_again_does_not_end_it() {
         queued_notification("n2", 9, &second),
     ]);
     assert_eq!(
+        told(&home.read(None)),
+        [
+            "spawned toolu_1 @a1",
+            "spawned toolu_2 @a2",
+            "ended toolu_1 completed @r3",
+            "spawned toolu_1 @r3",
+            "ended toolu_1 completed @n2",
+        ]
+    );
+    assert_eq!(
         told(&home.read(Some("a3"))),
         [
             "ended toolu_1 completed @r3",
@@ -696,6 +706,16 @@ fn an_early_resume_keeps_a_failed_first_run_and_defaults_without_a_notification(
         prompt("u2", 8, &quoted),
         queued_notification("n2", 9, &second),
     ]);
+    assert_eq!(
+        told(&home.read(None)),
+        [
+            "spawned toolu_1 @a1",
+            "spawned toolu_2 @a2",
+            "ended toolu_1 completed @r3",
+            "spawned toolu_1 @r3",
+            "ended toolu_1 completed @n2",
+        ]
+    );
     assert_eq!(
         told(&home.read(Some("a3"))),
         [

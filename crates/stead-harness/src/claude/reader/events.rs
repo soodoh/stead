@@ -705,14 +705,7 @@ impl Mapper {
         if let Some(known) = self.subagents.get(&scope).filter(|known| known.running) {
             let ended = known.call.as_ref().and_then(|call| self.endings.get(call));
             let (outcome, result) = match ended {
-                Some(ended) => (
-                    notification_outcome(
-                        ended.status.as_deref(),
-                        ended.summary.as_deref(),
-                        &known.description,
-                    ),
-                    ended.result.clone(),
-                ),
+                Some(ended) => (ended.outcome(&known.description), ended.result.clone()),
                 None => (SubagentOutcome::Completed, None),
             };
             self.finish_subagent(at, scope.clone(), outcome, result);
@@ -865,6 +858,10 @@ impl Ending {
             summary: notification.summary(),
             result: notification.result(),
         }
+    }
+
+    fn outcome(&self, description: &str) -> SubagentOutcome {
+        notification_outcome(self.status.as_deref(), self.summary.as_deref(), description)
     }
 }
 
