@@ -2787,17 +2787,7 @@ fn a_compaction_after_a_tool_call_that_was_written_or_asked_for_does_not_end_the
             send_part_in_1x(&home, &main, "compact", time + 10, &part);
             let ids = ("summary", "compact");
             summarize_in_1x(&home, &main, ids, time + 11, finish, error);
-            if layout == Layout::Imported && error.is_none() && finish.is_some() {
-                let compaction = json!({"time": {"created": time + 10}});
-                add_to_2x(
-                    &home,
-                    &main,
-                    "compact",
-                    "compaction",
-                    time + 10,
-                    &compaction,
-                );
-            }
+            maybe_add_compaction_to_2x(&home, &main, "compact", time + 10, finish, error, layout);
             let read = turns_after_compaction(&home, &main, time, true, layout);
             assert_eq!(
                 read, "first next: completed",
@@ -2807,16 +2797,36 @@ fn a_compaction_after_a_tool_call_that_was_written_or_asked_for_does_not_end_the
     }
 }
 
+/// Adds the 2.x `compaction` row that 2.x's import keeps when a compaction wrote its summary.
+fn maybe_add_compaction_to_2x(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    time: i64,
+    finish: Option<&str>,
+    error: Option<&str>,
+    layout: Layout,
+) {
+    if layout == Layout::Imported && error.is_none() && finish.is_some() {
+        let compaction = json!({"time": {"created": time}});
+        add_to_2x(home, session, id, "compaction", time, &compaction);
+    }
+}
+
+fn outcome_notation(outcome: &TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed => "completed",
+        other => in_turns_notation(other),
+    }
+}
+
 /// A `/compact` that the user asked for while a step that called a tool still ran ends that Turn
 /// in both layouts, as its summary step ended, though 2.x's import keeps no summary step.
 #[test]
 fn a_compaction_asked_for_during_a_tool_call_ends_its_turn_in_both_layouts() {
     let time = now() - 1000;
     for (finish, error, outcome) in summary_endings() {
-        let outcome = match outcome {
-            TurnOutcome::Completed => "completed",
-            other => in_turns_notation(&other),
-        };
+        let outcome = outcome_notation(&outcome);
         for answered in [false, true] {
             for layout in [Layout::V1, Layout::Imported] {
                 let case = format!("{finish:?}, {error:?}, answered: {answered}, {layout:?}");
@@ -2831,10 +2841,15 @@ fn a_compaction_asked_for_during_a_tool_call_ends_its_turn_in_both_layouts() {
                     finish,
                     error,
                 );
-                if layout == Layout::Imported && error.is_none() && finish.is_some() {
-                    let compaction = json!({"time": {"created": time + 2}});
-                    add_to_2x(&home, &main, "compact", "compaction", time + 2, &compaction);
-                }
+                maybe_add_compaction_to_2x(
+                    &home,
+                    &main,
+                    "compact",
+                    time + 2,
+                    finish,
+                    error,
+                    layout,
+                );
                 let read = turns_after_compaction(&home, &main, time, answered, layout);
                 let mut expected = format!("first: {outcome}");
                 if answered {
@@ -2843,6 +2858,29 @@ fn a_compaction_asked_for_during_a_tool_call_ends_its_turn_in_both_layouts() {
                 assert_eq!(read, expected, "{case}");
             }
         }
+    }
+}
+
+/// A summary step that finished with `"unknown"` and no error doesn't stop the run in 1.x, so an
+/// imported session keeps going too.
+#[test]
+fn an_asked_compaction_with_unknown_finish_does_not_stop_its_turn() {
+    let time = now() - 1000;
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+        ask_for_compaction_in_1x(&home, &main, "compact", time + 2);
+        let finish = Some("unknown");
+        summarize_in_1x(
+            &home,
+            &main,
+            ("summary", "compact"),
+            time + 11,
+            finish,
+            None,
+        );
+        maybe_add_compaction_to_2x(&home, &main, "compact", time + 2, finish, None, layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first next: completed", "{layout:?}");
     }
 }
 
@@ -2867,10 +2905,15 @@ fn a_revert_in_2x_takes_back_an_asked_compaction_during_a_tool_call() {
                 finish,
                 error,
             );
-            if error.is_none() && finish.is_some() {
-                let compaction = json!({"time": {"created": time + 5}});
-                add_to_2x(&home, &main, "compact", "compaction", time + 5, &compaction);
-            }
+            maybe_add_compaction_to_2x(
+                &home,
+                &main,
+                "compact",
+                time + 5,
+                finish,
+                error,
+                Layout::Imported,
+            );
 
             let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
             assert_eq!(
@@ -2917,10 +2960,15 @@ fn an_imported_prompt_around_an_asked_compaction_matches_1x() {
                 (summary_at, time + 14),
                 (Some("stop"), None),
             );
-            if layout == Layout::Imported {
-                let compaction = json!({"time": {"created": time + 5}});
-                add_to_2x(&home, &main, "compact", "compaction", time + 5, &compaction);
-            }
+            maybe_add_compaction_to_2x(
+                &home,
+                &main,
+                "compact",
+                time + 5,
+                Some("stop"),
+                None,
+                layout,
+            );
             if sent == 12 {
                 match layout {
                     Layout::V1 => answer_in_1x(&home, &main, "answer", time + 15),
@@ -2939,10 +2987,7 @@ fn an_imported_prompt_around_an_asked_compaction_matches_1x() {
 fn an_imported_compaction_asked_for_during_an_earlier_auto_compaction_ends_its_turn() {
     let time = now() - 1000;
     for (finish, error, outcome) in summary_endings() {
-        let outcome = match outcome {
-            TurnOutcome::Completed => "completed",
-            other => in_turns_notation(&other),
-        };
+        let outcome = outcome_notation(&outcome);
         for layout in [Layout::V1, Layout::Imported] {
             let case = format!("{finish:?}, {error:?}, {layout:?}");
             let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
@@ -2968,10 +3013,7 @@ fn an_imported_compaction_asked_for_during_an_earlier_auto_compaction_ends_its_t
             if layout == Layout::Imported {
                 let first = json!({"time": {"created": time + 10}});
                 add_to_2x(&home, &main, "earlier", "compaction", time + 10, &first);
-                if error.is_none() && finish.is_some() {
-                    let second = json!({"time": {"created": time + 15}});
-                    add_to_2x(&home, &main, "asked", "compaction", time + 15, &second);
-                }
+                maybe_add_compaction_to_2x(&home, &main, "asked", time + 15, finish, error, layout);
                 add_synthetic_to_2x(&home, &main, "continue", time + 20, "Continue");
             }
             let read = turns_after_compaction(&home, &main, time, true, layout);

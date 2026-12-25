@@ -232,7 +232,9 @@ impl AskedSummary {
             OpenTurn::Unanswered { completes } => (run_end_after_summary(&self.data), completes),
         };
         match ended_at {
-            Some(ended_at) if self.went_on_to_answer(ended_at, v1_messages) => {
+            Some(ended_at)
+                if went_on_to_answer(v1_messages, self.index, &self.parent, ended_at) =>
+            {
                 Body::SummaryInRun { ended_at }
             }
             Some(_) => Body::CompactionEnd { completes },
@@ -241,11 +243,6 @@ impl AskedSummary {
             None if matches!(turn, OpenTurn::Unanswered { .. }) => v1_body(self.data, self.parts),
             None => Body::Quiet,
         }
-    }
-
-    /// Whether its run went on to answer after it.
-    fn went_on_to_answer(&self, ended_at: i64, messages: &[V1Message]) -> bool {
-        went_on_to_answer(messages, self.index, &self.parent, ended_at)
     }
 }
 
@@ -388,7 +385,7 @@ struct V1Row {
     ended: Option<i64>,
     /// Whether it holds `step-start`, as a step of the model's does and a `!command` doesn't.
     by_the_model: bool,
-    /// What became of the compaction, if it is a step that 1.x started one after.
+    /// What became of the compaction, if it is a step that 1.x ran one after.
     compaction: Option<Compaction>,
 }
 
@@ -857,13 +854,31 @@ impl<'a> Database<'a> {
         if !self.has_v1 {
             return Ok(BTreeMap::new());
         }
+        struct V1PartRow {
+            message: String,
+            kind: String,
+            is_auto: bool,
+            is_asked: bool,
+            overflow: bool,
+            tail_start: Option<String>,
+            awaits_answer: bool,
+        }
+        struct V1MessageRow {
+            id: String,
+            created: i64,
+            ended: Option<i64>,
+            is_step: bool,
+            is_user: bool,
+            has_finish: bool,
+            summary: Option<Summary>,
+        }
         let mut by_the_model = BTreeSet::new();
-        let mut awaiting = BTreeSet::new();
+        let mut prompt_ids = BTreeSet::new();
         // Each compaction request in 1.x's rows, by message id.
         let mut requests: BTreeMap<String, CompactionRequest> = BTreeMap::new();
         // Whether each compaction that 1.x started itself was for an overflow, by its request.
         let mut auto_requests = BTreeMap::new();
-        for (message, kind, is_auto, is_asked, overflow, tail_start, awaits) in self.rows(
+        for part in self.rows(
             "SELECT message_id, data ->> '$.type', \
              json_type(data, '$.auto') IS 'true', \
              json_type(data, '$.auto') IS 'false', \
@@ -887,41 +902,40 @@ impl<'a> Database<'a> {
              ORDER BY message_id, id",
             params![session.id],
             |row| {
-                let tail_start = row.get_ref(5)?.as_str().ok().map(str::to_owned);
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, bool>(3)?,
-                    row.get::<_, bool>(4)?,
-                    tail_start,
-                    row.get::<_, bool>(6)?,
-                ))
+                Ok(V1PartRow {
+                    message: row.get(0)?,
+                    kind: row.get(1)?,
+                    is_auto: row.get(2)?,
+                    is_asked: row.get(3)?,
+                    overflow: row.get(4)?,
+                    tail_start: row.get_ref(5)?.as_str().ok().map(str::to_owned),
+                    awaits_answer: row.get(6)?,
+                })
             },
         )? {
-            match kind.as_str() {
+            match part.kind.as_str() {
                 "step-start" => {
-                    by_the_model.insert(message);
+                    by_the_model.insert(part.message);
                 }
                 "compaction" => {
                     // Match `V1Message::new`, which keeps the first compaction part.
                     if let std::collections::btree_map::Entry::Vacant(slot) =
-                        requests.entry(message.clone())
+                        requests.entry(part.message.clone())
                     {
                         slot.insert(CompactionRequest {
-                            is_asked,
-                            tail_start,
+                            is_asked: part.is_asked,
+                            tail_start: part.tail_start,
                         });
-                        if is_auto {
-                            auto_requests.insert(message, overflow);
+                        if part.is_auto {
+                            auto_requests.insert(part.message, part.overflow);
                         }
                     }
                 }
                 "file" | "subtask" => {
-                    awaiting.insert(message);
+                    prompt_ids.insert(part.message);
                 }
-                _ if awaits => {
-                    awaiting.insert(message);
+                _ if part.awaits_answer => {
+                    prompt_ids.insert(part.message);
                 }
                 _ => {}
             }
@@ -936,12 +950,8 @@ impl<'a> Database<'a> {
              FROM message WHERE session_id = ?1 AND json_valid(data) ORDER BY time_created, id",
             params![session.id],
             |row| {
-                let id: String = row.get(0)?;
-                let created: i64 = row.get(1)?;
                 // What isn't a time leaves 2.x's date to stand.
                 let ended = row.get_ref(2)?.as_i64().ok();
-                let is_step: bool = row.get(3)?;
-                let is_user: bool = row.get(4)?;
                 let parent = row.get_ref(5)?.as_str().ok().map(str::to_owned);
                 let finish = row.get_ref(6)?.as_str().ok().map(str::to_owned);
                 let error = row.get::<_, Option<String>>(7)?;
@@ -958,33 +968,44 @@ impl<'a> Database<'a> {
                             .map(Failure::from),
                     }
                 });
-                Ok((id, created, ended, is_step, is_user, has_finish, summary))
+                Ok(V1MessageRow {
+                    id: row.get(0)?,
+                    created: row.get(1)?,
+                    ended,
+                    is_step: row.get(3)?,
+                    is_user: row.get(4)?,
+                    has_finish,
+                    summary,
+                })
             },
         )?;
         // A revert, committed or staged, takes back every message from there on.
         let live_len = messages
             .iter()
-            .position(|(id, ..)| {
-                [reverted_from, session.revert.as_deref()].contains(&Some(id.as_str()))
+            .position(|message| {
+                [reverted_from, session.revert.as_deref()].contains(&Some(message.id.as_str()))
             })
             .unwrap_or(messages.len());
         let live = &messages[..live_len];
         let v1_messages: Vec<V1Message> = live
             .iter()
-            .map(|(id, created, _, _, is_user, has_finish, summary)| {
-                let kind = if *is_user {
+            .map(|message| {
+                let kind = if message.is_user {
                     V1Kind::User {
-                        request: requests.remove(id),
+                        request: requests.remove(&message.id),
                     }
                 } else {
                     V1Kind::Step {
-                        has_finish: *has_finish,
-                        summary_on: summary.as_ref().map(|summary| summary.parent.clone()),
+                        has_finish: message.has_finish,
+                        summary_on: message
+                            .summary
+                            .as_ref()
+                            .map(|summary| summary.parent.clone()),
                     }
                 };
                 V1Message {
-                    id: id.clone(),
-                    created: *created,
+                    id: message.id.clone(),
+                    created: message.created,
                     kind,
                 }
             })
@@ -995,33 +1016,40 @@ impl<'a> Database<'a> {
         // since it ended, because 2.x's import drops every summary step.
         let mut after_step = BTreeMap::new();
         let mut last_step: Option<(&str, Option<i64>)> = None;
-        let mut seen: Option<i64> = None;
-        let mut waiting: Option<i64> = None;
-        let mut saw_waiting_after_end = false;
-        for (index, (id, created, ended, is_step, is_user, _, summary)) in live.iter().enumerate() {
-            if *is_step {
-                let Some(summary) = summary else {
-                    last_step = Some((id.as_str(), *ended));
-                    seen = *ended;
-                    waiting = None;
-                    saw_waiting_after_end = false;
+        let mut run_seen_at: Option<i64> = None;
+        let mut last_prompt_at: Option<i64> = None;
+        let mut prompt_after_step_end = false;
+        let advance_seen =
+            |run_seen_at: &mut Option<i64>, prompt_after_step_end: bool, ended: Option<i64>| {
+                if let Some(at) = ended
+                    && !prompt_after_step_end
+                {
+                    *run_seen_at = run_seen_at.map(|current| current.max(at));
+                }
+            };
+        for (index, message) in live.iter().enumerate() {
+            if message.is_step {
+                let Some(summary) = &message.summary else {
+                    last_step = Some((message.id.as_str(), message.ended));
+                    run_seen_at = message.ended;
+                    last_prompt_at = None;
+                    prompt_after_step_end = false;
                     continue;
                 };
+                let wrote_summary = summary.finish.is_some() && !summary.has_error;
                 if let Some(asked) = asked_at(&v1_messages[..index], &summary.parent) {
                     let Some((step_id, _)) = last_step else {
                         continue;
                     };
-                    let Some(at_seen) = seen.filter(|&at_seen| asked < at_seen) else {
+                    let Some(seen) = run_seen_at.filter(|&seen| asked < seen) else {
                         continue;
                     };
-                    let completes = waiting.is_none_or(|sent| sent < at_seen);
+                    let completes = last_prompt_at.is_none_or(|sent| sent < seen);
                     let ended_at =
-                        summary_end(summary.finish.as_deref(), summary.has_error, *ended);
+                        summary_end(summary.finish.as_deref(), summary.has_error, message.ended);
                     match ended_at {
                         Some(at) if went_on_to_answer(&v1_messages, index, &summary.parent, at) => {
-                            if !saw_waiting_after_end {
-                                seen = Some(at_seen.max(at));
-                            }
+                            advance_seen(&mut run_seen_at, prompt_after_step_end, Some(at));
                         }
                         Some(at) if completes => {
                             after_step
@@ -1039,11 +1067,14 @@ impl<'a> Database<'a> {
                                 });
                             last_step = None;
                         }
-                        None => match *ended {
-                            Some(at)
-                                if summary.has_error
-                                    || summary.finish.as_deref() != Some("tool-calls") =>
-                            {
+                        // Match `AskedSummary::read` -> `v1_body`: a summary with `finish` and no
+                        // error (even `"unknown"` or `"tool-calls"`) doesn't stop the run; one
+                        // without `completed` is `Body::Quiet` and skipped by `look_back`.
+                        None if wrote_summary => {
+                            advance_seen(&mut run_seen_at, prompt_after_step_end, message.ended);
+                        }
+                        None => match message.ended {
+                            Some(at) => {
                                 after_step.entry(step_id.to_owned()).or_insert(
                                     Compaction::Stopped {
                                         overflow: false,
@@ -1053,11 +1084,6 @@ impl<'a> Database<'a> {
                                 );
                                 last_step = None;
                             }
-                            Some(at) => {
-                                if !saw_waiting_after_end {
-                                    seen = Some(at_seen.max(at));
-                                }
-                            }
                             None => last_step = None,
                         },
                     }
@@ -1065,58 +1091,49 @@ impl<'a> Database<'a> {
                     let Some((step_id, _)) = last_step else {
                         continue;
                     };
-                    let written = summary.finish.is_some() && !summary.has_error;
-                    match *ended {
-                        _ if written && overflow => {
+                    if wrote_summary {
+                        if overflow {
                             after_step
                                 .entry(step_id.to_owned())
                                 .or_insert(Compaction::SummarizedOverflow);
-                            if let Some(at) = *ended
-                                && !saw_waiting_after_end
-                            {
-                                seen = seen.map(|at_seen| at_seen.max(at));
+                        }
+                        advance_seen(&mut run_seen_at, prompt_after_step_end, message.ended);
+                    } else {
+                        match message.ended {
+                            Some(at) => {
+                                after_step.entry(step_id.to_owned()).or_insert(
+                                    Compaction::Stopped {
+                                        overflow,
+                                        at,
+                                        error: summary.error.clone(),
+                                    },
+                                );
+                                last_step = None;
                             }
+                            None => last_step = None,
                         }
-                        _ if written => {
-                            if let Some(at) = *ended
-                                && !saw_waiting_after_end
-                            {
-                                seen = seen.map(|at_seen| at_seen.max(at));
-                            }
-                        }
-                        Some(at) => {
-                            after_step
-                                .entry(step_id.to_owned())
-                                .or_insert(Compaction::Stopped {
-                                    overflow,
-                                    at,
-                                    error: summary.error.clone(),
-                                });
-                            last_step = None;
-                        }
-                        None => last_step = None,
                     }
                 }
-            } else if *is_user && awaiting.contains(id) {
-                waiting = waiting.max(Some(*created));
+            } else if message.is_user && prompt_ids.contains(&message.id) {
+                last_prompt_at = last_prompt_at.max(Some(message.created));
                 if last_step
                     .and_then(|(_, ended)| ended)
-                    .is_some_and(|end| *created >= end)
+                    .is_some_and(|end| message.created >= end)
                 {
-                    saw_waiting_after_end = true;
+                    prompt_after_step_end = true;
                 }
             }
         }
 
         Ok(messages
             .iter()
-            .map(|(id, _, ended, ..)| {
+            .map(|message| {
                 let row = V1Row {
-                    ended: *ended,
-                    by_the_model: by_the_model.contains(id),
-                    compaction: after_step.remove(id),
+                    ended: message.ended,
+                    by_the_model: by_the_model.contains(&message.id),
+                    compaction: after_step.remove(&message.id),
                 };
-                (id.clone(), row)
+                (message.id.clone(), row)
             })
             .collect())
     }
