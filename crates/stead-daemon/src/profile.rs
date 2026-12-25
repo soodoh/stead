@@ -99,6 +99,14 @@ impl Profiles {
         self.settings.get()
     }
 
+    /// What the settings say about Threads, with any overrides for the Project at `project_path`.
+    pub fn threads_for(&self, project_path: Option<&str>) -> &Threads {
+        match project_path {
+            Some(path) => self.settings.for_project(path),
+            None => self.settings.get(),
+        }
+    }
+
     /// The profile with this slug, whether or not it can run a Thread.
     pub fn find(&self, slug: &str) -> Result<HarnessProfile, ProfileError> {
         let settings = self.settings.profiles().get(slug).cloned();
@@ -286,12 +294,17 @@ impl Profiles {
 
     /// A path from the settings, where `~` is the user's home directory.
     fn expand(&self, path: &str) -> PathBuf {
-        let home = || PathBuf::from((self.variables)("HOME").unwrap_or_default());
-        match path.strip_prefix('~') {
-            Some("") => home(),
-            Some(rest) if rest.starts_with('/') => home().join(&rest[1..]),
-            _ => path.into(),
-        }
+        expand_home(path, &self.variables)
+    }
+}
+
+/// `path`, where `~` is the home directory that `variables` name.
+pub(crate) fn expand_home(path: &str, variables: &Variables) -> PathBuf {
+    let home = || PathBuf::from(variables("HOME").unwrap_or_default());
+    match path.strip_prefix('~') {
+        Some("") => home(),
+        Some(rest) if rest.starts_with('/') => home().join(&rest[1..]),
+        _ => path.into(),
     }
 }
 

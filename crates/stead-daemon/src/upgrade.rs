@@ -43,7 +43,8 @@ mod target;
 use target::BuildError;
 
 /// How long an upgrade waits for what holds it off. Starting a Harness takes far less, unless
-/// it hangs, which must not hang Steady too.
+/// it hangs, which must not hang Steady too. Cloning a repository can take longer, and then the
+/// upgrade fails rather than cut it short.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How often it looks whether it still has to wait.
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -66,7 +67,9 @@ enum UpgradeError {
 impl fmt::Display for UpgradeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Busy => f.write_str("a Harness has been starting for too long"),
+            Self::Busy => f.write_str(
+                "something that has to finish first, such as a `project_clone`, is taking too long",
+            ),
             Self::Target(error) => error.fmt(f),
             Self::OtherBuild(build) => write!(
                 f,
@@ -105,7 +108,8 @@ impl Upgrader {
     }
 
     /// Holds off an upgrade until the guard is dropped, after waiting for the one under way,
-    /// if there is one. Whatever accepts a connection or starts a process holds this.
+    /// if there is one. Whatever accepts a connection, starts a Harness, writes `steady.toml` or
+    /// clones a repository holds this.
     ///
     /// Until then, the caller may use the database, but must not call this again.
     pub fn hold_off(&self) -> RwLockReadGuard<'_, ()> {

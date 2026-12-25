@@ -42,6 +42,9 @@ struct Storage {
     thread_logs: HashMap<ThreadId, ThreadLogSetup>,
     environment_index: Option<EnvironmentIndex>,
     outcomes: VecDeque<Outcome>,
+    /// The slow requests it has begun, with their outcomes, which it gives once the session has
+    /// nothing else to send.
+    begun: VecDeque<(u64, Outcome)>,
     terminals: HashMap<TerminalId, Terminal>,
     /// What the Terminals have done that the session hasn't been told of, in order.
     terminal_events: VecDeque<(TerminalViewId, TerminalEvent)>,
@@ -332,6 +335,21 @@ impl DedupeStore for InMemorySteady {
 }
 
 impl RequestHandler for InMemorySteady {
+    fn begin_request(
+        &mut self,
+        id: u64,
+        body: RequestBody,
+        key: DedupeKey,
+        now: Timestamp,
+    ) -> Option<RequestBody> {
+        if !matches!(body, RequestBody::ProjectClone { .. }) {
+            return Some(body);
+        }
+        let outcome = self.handle_request(key.principal, body, Some(key), now);
+        self.storage.borrow_mut().begun.push_back((id, outcome));
+        None
+    }
+
     fn handle_request(
         &mut self,
         _principal: Principal,
@@ -576,6 +594,7 @@ pub fn run(script: &Script) -> Result<(), String> {
                 for terminal in storage.borrow_mut().terminals.values_mut() {
                     terminal.views.clear();
                 }
+                storage.borrow_mut().begun.clear();
                 session = connect();
                 continue;
             }
@@ -600,7 +619,13 @@ pub fn run(script: &Script) -> Result<(), String> {
                     | Action::ResizeTerminal { .. },
             } => continue,
         };
-        match session.poll_output().map(observe) {
+        let mut output = session.poll_output();
+        if output.is_none() && session.owes_answers() {
+            let (id, outcome) = storage.borrow_mut().begun.pop_front().expect("one is owed");
+            session.answer_later(id, outcome);
+            output = session.poll_output();
+        }
+        match output.map(observe) {
             Some(observed) if observed == expected => {}
             Some(observed) => {
                 return Err(format!(

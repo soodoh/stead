@@ -3,9 +3,10 @@
 
 use std::cell::Cell;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 
 use rusqlite::Connection;
 use stead_protocol::Timestamp;
@@ -24,6 +25,7 @@ use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
 use crate::profile::{ProfileSource, Profiles};
+use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
 use crate::threads;
@@ -34,14 +36,16 @@ pub trait Requests: Send + Sync {
     /// Why the mutating request `body` is refused whatever the database holds, if it is. It
     /// runs before the transaction, so that anything slow in it holds up only its own
     /// connection. Unless the request turns out to be a repeat, the refusal is recorded for
-    /// dedupe like any other outcome. `profiles` are the Harness profiles as of this request.
-    fn check(&self, _: &RequestBody, _: &Profiles) -> Option<RequestError> {
+    /// dedupe like any other outcome. `profiles` are the Harness profiles as of this request, and
+    /// `project_path` is the repository of the Project that a `thread_create`'s `cwd` is in.
+    fn check(&self, _: &RequestBody, _: &Profiles, _: Option<&str>) -> Option<RequestError> {
         None
     }
 
     /// Applies `body`, which passed [`check`](Self::check), for `principal` at `now` inside
     /// `tx`, and returns its outcome, which
-    /// is recorded for dedupe in the same transaction.
+    /// is recorded for dedupe in the same transaction. `repo` is the repository that a
+    /// `thread_create`'s `cwd` is in, whether or not it is a Project's.
     ///
     /// To refuse a request, return an [`Outcome::Error`] before changing anything: that
     /// outcome commits too. An `Err` means the database failed. It rolls everything back
@@ -52,6 +56,7 @@ pub trait Requests: Send + Sync {
         principal: Principal,
         body: RequestBody,
         profiles: &Profiles,
+        repo: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome>;
 
@@ -66,8 +71,13 @@ pub trait Requests: Send + Sync {
 pub struct SteadyRequests;
 
 impl Requests for SteadyRequests {
-    fn check(&self, body: &RequestBody, profiles: &Profiles) -> Option<RequestError> {
-        threads::check(body, profiles).or_else(|| upgrade::check(body))
+    fn check(
+        &self,
+        body: &RequestBody,
+        profiles: &Profiles,
+        project_path: Option<&str>,
+    ) -> Option<RequestError> {
+        threads::check(body, profiles, project_path).or_else(|| upgrade::check(body))
     }
 
     fn apply(
@@ -76,6 +86,7 @@ impl Requests for SteadyRequests {
         _: Principal,
         body: RequestBody,
         profiles: &Profiles,
+        repo: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         match body {
@@ -83,7 +94,15 @@ impl Requests for SteadyRequests {
                 cwd,
                 title,
                 options,
-            } => threads::create(tx, cwd, title, options.unwrap_or_default(), profiles, now),
+            } => threads::create(
+                tx,
+                cwd,
+                title,
+                options.unwrap_or_default(),
+                repo,
+                profiles,
+                now,
+            ),
             RequestBody::ThreadSetOptions { thread_id, options } => {
                 threads::set_options(tx, &thread_id, options, profiles, now)
             }
@@ -146,13 +165,71 @@ impl StorageFailure {
         self.0.get()
     }
 
-    fn check<T>(&self, result: rusqlite::Result<T>) -> Option<T> {
+    /// What the database answered, unless it failed, which this notes.
+    pub fn check<T>(&self, result: rusqlite::Result<T>) -> Option<T> {
         result
             .inspect_err(|error| {
                 tracing::error!(%error, "the database failed; dropping the connection");
                 self.0.set(true);
             })
             .ok()
+    }
+}
+
+/// The threads of the requests that sessions have begun. A request goes on when its connection is
+/// gone, so that the client finds the outcome when it asks again.
+#[derive(Clone, Default)]
+pub struct RequestThreads(Arc<Mutex<Vec<JoinHandle<()>>>>);
+
+impl RequestThreads {
+    /// Waits until every request is done. No session may begin one any more.
+    pub fn join(&self) {
+        for thread in self.lock().drain(..) {
+            let _ = thread.join();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Begins the requests that a session doesn't wait for, each on a thread of its own.
+pub struct BegunRequests {
+    answer: Arc<dyn Fn(u64, rusqlite::Result<Outcome>) + Send + Sync>,
+    threads: RequestThreads,
+}
+
+impl BegunRequests {
+    /// Passes the id and the outcome of each request to `answer`, and leaves its thread to
+    /// `threads`.
+    pub fn new(
+        threads: RequestThreads,
+        answer: impl Fn(u64, rusqlite::Result<Outcome>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            answer: Arc::new(answer),
+            threads,
+        }
+    }
+
+    fn begin(&self, id: u64, apply: impl FnOnce() -> rusqlite::Result<Outcome> + Send + 'static) {
+        let answer = Arc::clone(&self.answer);
+        let thread = thread::Builder::new()
+            .name("steady-request".to_owned())
+            .spawn(move || answer(id, apply()));
+        match thread {
+            Ok(thread) => {
+                let mut threads = self.threads.lock();
+                threads.retain(|thread| !thread.is_finished());
+                threads.push(thread);
+            }
+            // The connection then drops, and the client sends the request again.
+            Err(error) => (self.answer)(
+                id,
+                Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
+            ),
+        }
     }
 }
 
@@ -164,6 +241,10 @@ pub struct SteadyCore {
     pub requests: Arc<dyn Requests>,
     /// `steady.toml` and the secret store.
     pub settings: Arc<SettingsFiles>,
+    /// What the requests on Projects reach Steady through.
+    pub projects: ProjectContext,
+    /// The requests that the session doesn't wait for.
+    pub begun: BegunRequests,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// Set once the database has failed.
@@ -192,6 +273,23 @@ impl DedupeStore for SteadyCore {
 }
 
 impl RequestHandler for SteadyCore {
+    fn begin_request(
+        &mut self,
+        id: u64,
+        body: RequestBody,
+        key: DedupeKey,
+        now: Timestamp,
+    ) -> Option<RequestBody> {
+        // `handle_request` refuses it once the database has failed, as it may just have.
+        if self.failure.happened() || !projects::is_slow(&body) {
+            return Some(body);
+        }
+        let projects = self.projects.clone();
+        self.begun
+            .begin(id, move || projects::handle(&projects, key, body, now));
+        None
+    }
+
     fn handle_request(
         &mut self,
         principal: Principal,
@@ -203,6 +301,10 @@ impl RequestHandler for SteadyCore {
         let Some(key) = dedupe_key else {
             if let Some(outcome) = settings_requests::answer(&self.settings, &body) {
                 return outcome;
+            }
+            if projects::answers(&body) {
+                let outcome = projects::answer(&self.database, body, now);
+                return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
             }
             let outcome = self
                 .database
@@ -217,9 +319,26 @@ impl RequestHandler for SteadyCore {
             let outcome = self.change_settings(key, body, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
+        if projects::handles(&body) {
+            let outcome = projects::handle(&self.projects, key, body, now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
         let requests = Arc::clone(&self.requests);
         let profiles = self.profiles.current();
-        let refusal = requests.check(&body, &profiles);
+        // Outside the transaction, because running git is slow.
+        let repo = match &body {
+            RequestBody::ThreadCreate { cwd, .. } => {
+                let path = Path::new(cwd);
+                (path.is_absolute() && path.is_dir())
+                    .then(|| projects::git::resolve_repo(path).ok())
+                    .flatten()
+            }
+            _ => None,
+        };
+        let project_path = repo
+            .as_deref()
+            .filter(|repo| self.settings.has_project(repo));
+        let refusal = requests.check(&body, &profiles, project_path);
         // It needs the process rather than a transaction, so it isn't among the `requests`.
         if let (None, RequestBody::SteadyRestart { path }) = (&refusal, &body) {
             let target = PathBuf::from(path);
@@ -229,7 +348,7 @@ impl RequestHandler for SteadyCore {
         let outcome = self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| match refusal {
                 Some(error) => Ok(Outcome::Error(error)),
-                None => requests.apply(tx, principal, body, &profiles, now),
+                None => requests.apply(tx, principal, body, &profiles, repo.as_deref(), now),
             })
         });
         self.failure.check(outcome).unwrap_or_else(unsent_outcome)

@@ -31,6 +31,7 @@ pub(super) enum Incoming<P> {
     Request {
         id: acp::RequestId,
         method: String,
+        params: Value,
         raw: Value,
     },
     Notification {
@@ -61,6 +62,11 @@ impl<P> Connection<P> {
             method: method.into(),
             params: Some(params),
         })
+    }
+
+    /// Whether the agent has yet to answer a request that `is_it` is true for.
+    pub(super) fn is_waiting_for(&self, is_it: impl Fn(&P) -> bool) -> bool {
+        self.pending.values().any(is_it)
     }
 
     /// Takes bytes the agent wrote, and returns the messages they complete.
@@ -106,7 +112,12 @@ impl<P> Connection<P> {
                 params: raw.get("params").cloned().unwrap_or_default(),
                 raw,
             },
-            Some(Ok(id)) => Incoming::Request { id, method, raw },
+            Some(Ok(id)) => Incoming::Request {
+                id,
+                method,
+                params: raw.get("params").cloned().unwrap_or_default(),
+                raw,
+            },
             Some(Err(_)) => Incoming::Unrecognized(raw),
         })
     }
@@ -131,11 +142,14 @@ pub(super) fn notification(method: &str, params: &impl Serialize) -> Vec<u8> {
     })
 }
 
-/// The bytes of the answer to a request for something the client doesn't do.
-pub(super) fn method_not_found(id: acp::RequestId) -> Vec<u8> {
-    line(acp::Response::<Value>::Error {
-        id: Some(id),
-        error: acp::Error::method_not_found(),
+/// The bytes of the answer to a request of the agent's.
+pub(super) fn response(id: acp::RequestId, answer: Result<Value, acp::Error>) -> Vec<u8> {
+    line(match answer {
+        Ok(result) => acp::Response::Result { id, result },
+        Err(error) => acp::Response::Error {
+            id: Some(id),
+            error,
+        },
     })
 }
 

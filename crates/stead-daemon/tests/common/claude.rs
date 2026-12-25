@@ -196,7 +196,7 @@ impl Follower {
     /// Changes what the Thread runs on.
     pub fn set(&self, options: ThreadOptions) -> Thread {
         match self.try_set(options) {
-            Outcome::Result(ResponseBody::ThreadOptionsSet { thread }) => thread,
+            Outcome::Result(ResponseBody::ThreadOptionsSet { thread }) => *thread,
             other => panic!("the options weren't set: {other:?}"),
         }
     }

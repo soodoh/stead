@@ -11,6 +11,7 @@
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`settings`]: `steady.toml`, its schema, its hot reload and its edits, and the secret store;
 //! - [`threads`]: the requests on Threads;
+//! - [`projects`]: Projects, git repository resolution and remote URLs;
 //! - [`profile`]: the Harness profiles;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
 //! - [`handoff`]: starting a Harness session where another can't go on;
@@ -19,6 +20,7 @@
 //! - [`startup`]: the ordered recovery start;
 //! - [`upgrade`]: replacing this Steady with another in place;
 //! - [`mapper`]: Harness events mapped into Thread log entries;
+//! - [`prices`]: the bundled model price table;
 //! - [`t3_store`]: T3 Code's store, read for Migration's metadata overlay;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
@@ -35,7 +37,9 @@ pub mod lock;
 pub mod logging;
 pub mod mapper;
 pub mod paths;
+pub mod prices;
 pub mod profile;
+pub mod projects;
 pub mod random;
 pub mod serve;
 pub mod session;

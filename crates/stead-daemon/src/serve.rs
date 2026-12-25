@@ -20,13 +20,14 @@ use stead_protocol::keepalive;
 
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
-use crate::database::{self, Changes, Database};
+use crate::database::{self, Changes, Database, projects as db_projects};
 use crate::harnesses::{self, Harnesses, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
 use crate::paths::{Paths, effective_uid};
 use crate::profile::{self, ProfileSource, Variables};
+use crate::projects::{self, ProjectContext};
 use crate::session::{Requests, SteadyRequests};
 use crate::settings::files::SettingsFiles;
 use crate::settings::sections::Log;
@@ -218,8 +219,9 @@ impl Drop for RunningSteady {
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
-    // Fields drop in order, so the settings' watcher and the Harnesses stop before the database
-    // closes, and that before the lock is released.
+    // Fields drop in order, so the settings' watcher, the Projects monitor and the Harnesses stop
+    // before the database closes, and that before the lock is released.
+    projects: Option<projects::Monitor>,
     settings: Option<Watcher>,
     settings_files: Arc<SettingsFiles>,
     harnesses: Option<Harnesses>,
@@ -247,6 +249,7 @@ impl Steady {
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
+            projects: None,
             settings: None,
             settings_files: Arc::new(settings_files),
             harnesses: None,
@@ -278,18 +281,25 @@ impl Recovery for Steady {
     fn open_database(&mut self) -> io::Result<()> {
         let connections = self.connections.clone();
         let notifier = self.notifier.clone();
+        let settings_files = Arc::clone(&self.settings_files);
         let database = Database::open(
             &self.paths.database(),
             &self.paths.progress_note(),
             &self.options.migrations,
             (self.options.clock)(),
             move |changes: &Changes| {
+                if let Some(paths) = &changes.project_paths {
+                    settings_files.set_projects(paths.clone());
+                }
                 connections.logs_changed(&changes.logs);
                 if changes.index {
                     connections.index_changed();
                 }
                 for thread_id in &changes.outboxes {
                     notifier.command_accepted(thread_id);
+                }
+                for thread_id in &changes.deleted_threads {
+                    notifier.thread_deleted(thread_id);
                 }
             },
         )
@@ -301,9 +311,16 @@ impl Recovery for Steady {
     fn load_settings(&mut self) -> io::Result<()> {
         let database = Arc::clone(self.database.as_ref().expect("the database is open"));
         let clock = Arc::clone(&self.options.clock);
+        projects::reconcile(&database, clock()).map_err(io::Error::other)?;
+        let project_paths = database
+            .read(db_projects::paths)
+            .map_err(io::Error::other)?;
+        self.settings_files.set_projects(project_paths);
         let file = self.paths.settings();
+        let watcher_database = Arc::clone(&database);
+        let watcher_clock = Arc::clone(&clock);
         let watcher = Watcher::start(Arc::clone(&self.settings_files), move |error| {
-            status::publish(&database, &file, error, clock());
+            status::publish(&watcher_database, &file, error, watcher_clock());
         })?;
         if let Some(log_level) = self.log_level.take() {
             watcher
@@ -311,6 +328,7 @@ impl Recovery for Steady {
                 .subscribe(move |settings| log_level.set(settings.get::<Log>().level));
         }
         self.settings = Some(watcher);
+        self.projects = Some(projects::Monitor::start(database, clock)?);
         Ok(())
     }
 
@@ -342,6 +360,15 @@ impl Recovery for Steady {
 
     fn accept(&mut self) -> io::Result<()> {
         let database = self.database.as_ref().expect("the database is open");
+        let settings = self.settings.as_ref().expect("the settings are loaded");
+        let projects = ProjectContext {
+            database: Arc::clone(database),
+            settings: Arc::clone(&self.settings_files),
+            profiles: self.profiles(),
+            settings_reloader: settings.reloader(),
+            clones: Arc::default(),
+            upgrader: Arc::clone(&self.upgrader),
+        };
         let mut handler = Handler {
             sessions: Sessions::new(connections::Context {
                 build: self.options.build.clone(),
@@ -349,6 +376,7 @@ impl Recovery for Steady {
                 requests: Arc::clone(&self.options.requests),
                 database: Arc::clone(database),
                 settings: Arc::clone(&self.settings_files),
+                projects,
                 profiles: self.profiles(),
                 connections: self.connections.clone(),
                 upgrader: Arc::clone(&self.upgrader),

@@ -36,6 +36,7 @@ mod identity;
 mod json;
 mod migrations;
 pub mod outbox;
+pub mod projects;
 pub mod thread_log;
 pub mod threads;
 pub mod untested_notices;
@@ -110,6 +111,12 @@ pub struct Changes {
     pub index: bool,
     /// The Threads whose Harnesses were sent commands, or are to be replaced.
     pub outboxes: BTreeSet<ThreadId>,
+    /// The Threads that were permanently deleted, whose holders are still to be ended.
+    pub deleted_threads: BTreeSet<ThreadId>,
+    /// The complete set of known Project repository paths after a commit that added, moved, or
+    /// removed a Project. Applied in strict commit order inside `on_commit` so concurrent
+    /// Project mutations never lose an update.
+    pub project_paths: Option<BTreeSet<String>>,
 }
 
 impl Changes {
@@ -139,6 +146,17 @@ impl WriteTx<'_> {
     /// Has the runner of a Thread's Harness look at what there is to do, once this commits.
     pub fn wake_harness(&mut self, thread_id: &ThreadId) {
         self.changes.outboxes.insert(thread_id.clone());
+    }
+
+    /// Tells the Harness supervisor that a Thread was permanently deleted, once this commits.
+    pub fn thread_deleted(&mut self, thread_id: &ThreadId) {
+        self.changes.deleted_threads.insert(thread_id.clone());
+    }
+
+    /// Records the updated set of known Project repository paths to publish to `SettingsFiles`
+    /// once this transaction commits.
+    pub fn projects_changed(&mut self, paths: BTreeSet<String>) {
+        self.changes.project_paths = Some(paths);
     }
 }
 

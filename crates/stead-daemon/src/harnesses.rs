@@ -61,6 +61,8 @@ enum Event {
     CommandAccepted(ThreadId),
     /// The settings changed.
     SettingsChanged,
+    /// A Thread was permanently deleted, so its runner and its holders are to end.
+    ThreadDeleted(ThreadId),
     /// A Thread's runner is done.
     RunnerEnded(ThreadId),
     /// Steady is stopping.
@@ -81,6 +83,12 @@ impl Notifier {
     /// Says that the settings changed, and any Harness profile with them. It never blocks.
     pub fn settings_changed(&self) {
         let _ = self.0.send(Event::SettingsChanged);
+    }
+
+    /// Says that a Thread was permanently deleted, so its runner and its holders are to end. It
+    /// never blocks.
+    pub fn thread_deleted(&self, thread_id: &ThreadId) {
+        let _ = self.0.send(Event::ThreadDeleted(thread_id.clone()));
     }
 }
 
@@ -116,18 +124,30 @@ impl Harnesses {
             context: Arc::new(context),
             events: notifier.0.clone(),
             runners: BTreeMap::new(),
+            cleanups: Vec::new(),
         };
-        let open = supervisor
+        let (open, deleted) = supervisor
             .context
             .database
-            .read(holders::open)
+            .read(|connection| {
+                Ok((
+                    holders::open(connection)?,
+                    holders::deleted_threads(connection)?,
+                ))
+            })
             .map_err(io::Error::other)?;
         let (recovering, recovered) = mpsc::channel();
         for holder in open {
+            if deleted.contains(&holder.thread_id) {
+                continue;
+            }
             tracing::info!(holder_id = %holder.id, state = ?holder.state, "recovering a holder");
             supervisor.start_runner(holder.thread_id, Some(recovering.clone()));
         }
         drop(recovering);
+        for thread_id in deleted {
+            supervisor.end_deleted(thread_id);
+        }
         let supervisor = thread::Builder::new()
             .name("steady-harnesses".to_owned())
             .spawn(move || supervisor.run(&notifications.0))?;
@@ -164,6 +184,8 @@ struct Supervisor {
     context: Arc<Context>,
     events: Sender<Event>,
     runners: BTreeMap<ThreadId, RunnerHandle>,
+    /// What ends the runners and the holders of deleted Threads.
+    cleanups: Vec<JoinHandle<()>>,
 }
 
 struct RunnerHandle {
@@ -188,6 +210,7 @@ impl Supervisor {
                         runner.control.nudge();
                     }
                 }
+                Event::ThreadDeleted(thread_id) => self.end_deleted(thread_id),
                 Event::RunnerEnded(thread_id) => self.runner_ended(thread_id),
                 Event::Stop => break,
             }
@@ -198,11 +221,24 @@ impl Supervisor {
         for runner in std::mem::take(&mut self.runners).into_values() {
             let _ = runner.thread.join();
         }
+        for cleanup in std::mem::take(&mut self.cleanups) {
+            let _ = cleanup.join();
+        }
     }
 
     /// Ends the holders whose exit the last Steady committed and may not have acknowledged.
     fn end_exited(&self) -> rusqlite::Result<()> {
-        for holder in self.context.database.read(holders::exited)? {
+        let (exited, deleted) = self.context.database.read(|connection| {
+            Ok((
+                holders::exited(connection)?,
+                holders::deleted_threads(connection)?,
+            ))
+        })?;
+        for holder in exited {
+            // `end_deleted` ends these.
+            if deleted.contains(&holder.thread_id) {
+                continue;
+            }
             // A holder takes its socket along once its exit is acknowledged.
             if holder.paths.socket.exists()
                 && let Err(error) = runner::acknowledge_exit(&holder.paths.socket, holder.cursor)
@@ -234,6 +270,31 @@ impl Supervisor {
         }
     }
 
+    /// Ends a deleted Thread's runner, then its holders, on a thread of its own. A holder leaves the
+    /// registry only once it has ended, so what this can't finish, the next Steady does.
+    fn end_deleted(&mut self, thread_id: ThreadId) {
+        self.cleanups.retain(|cleanup| !cleanup.is_finished());
+        let runner = self.runners.remove(&thread_id);
+        if let Some(runner) = &runner {
+            runner.control.stop();
+        }
+        let context = Arc::clone(&self.context);
+        let cleanup = thread::Builder::new()
+            .name("steady-cleanup".to_owned())
+            .spawn(move || {
+                if let Some(runner) = runner {
+                    let _ = runner.thread.join();
+                }
+                if let Err(error) = end_holders(&context.database, &thread_id) {
+                    tracing::error!(%thread_id, %error, "cannot end a deleted Thread's holders");
+                }
+            });
+        match cleanup {
+            Ok(cleanup) => self.cleanups.push(cleanup),
+            Err(error) => tracing::error!(%error, "cannot end a deleted Thread's holders yet"),
+        }
+    }
+
     /// Starts the next runner for a Thread that was sent a command its last one didn't see.
     fn runner_ended(&mut self, thread_id: ThreadId) {
         let Some(runner) = self.runners.remove(&thread_id) else {
@@ -254,6 +315,18 @@ impl Supervisor {
             Err(error) => tracing::error!(%thread_id, %error, "cannot read a Thread's outbox"),
         }
     }
+}
+
+/// Ends every holder of a deleted Thread, whose runner has ended, and forgets it.
+fn end_holders(database: &Database, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    for holder in database.read(|connection| holders::of_thread(connection, thread_id))? {
+        if let Err(error) = runner::end_holder(&holder) {
+            tracing::warn!(holder_id = %holder.id, %error, "cannot stop a deleted Thread's holder");
+            continue;
+        }
+        database.write(move |tx| holders::delete(tx, &holder.id))?;
+    }
+    Ok(())
 }
 
 /// Says that a runner has ended when it is dropped, however the runner ended.

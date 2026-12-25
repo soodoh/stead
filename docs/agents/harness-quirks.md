@@ -295,6 +295,11 @@ agy speaks ACP v1 only.
 - **Interrupts:** in v2, `session/cancel` covers the prompts sent before it that weren't added yet, and refuses them with `-32800`. A v1 agent should answer `cancelled`, but ACP's docs warn that an aborted call can surface as an error. **[docs]**
 - **Sessions:** in v2, a user message that the agent keeps has the same id after a resume. Other messages only should. **[docs]**
 - **Tools:** the input of a `pending` tool call may still be streaming. **[docs]**
+- **Rewind and Fork:** nothing in `initialize` offers a rewind. An agent offers it on each cursor it announces, so only later. Schema 1.25 has cursors and `session/rewind` in v1 and v2, both only for a client that asks for them, but the newer [rewind RFD](https://agentclientprotocol.com/rfds/session-rewind) takes the rewind out of v1. Message ids are optional in v1 and can change on every load, while v2 keeps those of user messages. **[docs]**
+- **Rewind and Fork:** `claude-agent-acp` and `codex-acp` announce most cursors `before` a user message, not `after` the message to keep. A resume without a replay announces none for the earlier conversation. **[docs]** claude-agent-acp 0.117.0, codex-acp 2.13.0
+- **Modes:** mode ids aren't standard. `ask` means "ask for permission" in ACP's own example, but a mode without edits in some agents, such as Cursor. **[docs]** v1 for the first, **[inferred]** for Cursor.
+- **Approvals:** in v2, the agent withdraws the requests of the work it stops with `$/cancel_request`. In v1 the client must cancel those of the session it cancels by itself, but not those of its child sessions until each reports `cancelled`. **[docs]** schema 1.25
+- **Subagents:** announcing a child session doesn't say that it works, and what it started can still report something after it is idle. Its state tells. **[docs]** schema 1.25
 
 ### Particular agents
 

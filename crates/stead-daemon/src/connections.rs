@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use stead_protocol::Timestamp;
 use stead_protocol::codec::{Frame, ProtocolError, length_prefixed};
 use stead_protocol::handshake::{Build, Capabilities};
+use stead_protocol::request::Outcome;
 use stead_protocol::server::{
     DEFAULT_OUTBOUND_QUEUE_BYTES, DEFAULT_SNAPSHOT_CHUNK_BYTES, Listener, Output, ServerConfig,
     ServerSession,
@@ -26,8 +27,9 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::database::Database;
 use crate::profile::ProfileSource;
+use crate::projects::ProjectContext;
 use crate::random;
-use crate::session::{Requests, SteadyCore, StorageFailure};
+use crate::session::{BegunRequests, RequestThreads, Requests, SteadyCore, StorageFailure};
 use crate::settings::files::SettingsFiles;
 use crate::upgrade::Upgrader;
 
@@ -51,6 +53,8 @@ enum Input {
     Closed,
     /// The writer wrote what it was given last, or failed to.
     Written(io::Result<()>),
+    /// The outcome of the request with this id, which the session didn't wait for.
+    Answered(u64, rusqlite::Result<Outcome>),
 }
 
 /// The open connections, which hear of every change to a Thread's log and to the Environment
@@ -134,6 +138,8 @@ pub struct Context {
     pub database: Arc<Database>,
     /// `steady.toml` and the secret store.
     pub settings: Arc<SettingsFiles>,
+    /// What the requests on Projects reach Steady through.
+    pub projects: ProjectContext,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// The open connections, which hear of the database's commits.
@@ -148,6 +154,8 @@ pub struct Context {
 /// waits until their sessions have ended.
 pub struct Sessions {
     context: Context,
+    /// The requests that go on without their sessions.
+    begun: RequestThreads,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -156,6 +164,7 @@ impl Sessions {
     pub fn new(context: Context) -> Self {
         Self {
             context,
+            begun: RequestThreads::default(),
             threads: Vec::new(),
         }
     }
@@ -176,6 +185,8 @@ impl Sessions {
         let database = Arc::clone(&context.database);
         let requests = Arc::clone(&context.requests);
         let settings = Arc::clone(&context.settings);
+        let projects = context.projects.clone();
+        let begun = self.begun.clone();
         let profiles = context.profiles.clone();
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
@@ -183,6 +194,7 @@ impl Sessions {
         let (inputs, inbox) = mpsc::channel();
         // Registered before the session reads any log or the index, so it hears of every later
         // change.
+        let answers = inputs.clone();
         let registered = context
             .connections
             .register(inputs.clone(), Arc::clone(&stream));
@@ -216,6 +228,11 @@ impl Sessions {
                     database,
                     requests,
                     settings,
+                    projects,
+                    begun: BegunRequests::new(begun, move |id, outcome| {
+                        // It fails only when the session has ended.
+                        let _ = answers.send(Input::Answered(id, outcome));
+                    }),
                     profiles,
                     failure: failure.clone(),
                     build,
@@ -239,9 +256,12 @@ impl Sessions {
 impl Drop for Sessions {
     fn drop(&mut self) {
         self.context.connections.close_all();
+        // Only once no client can take the outcome of a clone that is cut short for its answer.
+        self.context.projects.clones.stop();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        self.begun.join();
     }
 }
 
@@ -324,7 +344,7 @@ fn run_session(
                 writing = true;
             } else if let Some(end) = end {
                 return end;
-            } else if reader == Reader::Done {
+            } else if reader == Reader::Done && !session.owes_answers() {
                 return Ok(());
             }
         }
@@ -372,6 +392,11 @@ fn run_session(
             Input::Written(written) => {
                 written?;
                 writing = false;
+            }
+            Input::Answered(id, outcome) => {
+                if let Some(outcome) = failure.check(outcome) {
+                    session.answer_later(id, outcome);
+                }
             }
         }
         if failure.happened() {

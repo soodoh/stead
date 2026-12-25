@@ -446,6 +446,8 @@ impl Event {
 #[non_exhaustive]
 pub enum EventKind {
     /// The Harness session initialized and reported its live capabilities.
+    ///
+    /// It comes again, for the same session, when an ACP agent changes what it offers.
     SessionStarted {
         /// The Harness's native session id.
         session_id: NativeSessionId,
