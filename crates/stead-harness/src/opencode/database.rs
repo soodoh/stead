@@ -420,9 +420,10 @@ struct OnlyInV1 {
     reverted_from: Option<MessageRow>,
 }
 
-/// What 1.x's rows supply for an imported session: per-message metadata, dropped
-/// asked-compaction summary steps restored at their original `(created, id)` position, and the
-/// 1.x message index used to read kept asked-compaction summaries.
+/// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
+/// (asked-compaction summaries and uncompleted automatic summaries after a `tool-calls` step)
+/// restored at their original `(created, id)` position, and the 1.x message index used to read
+/// kept asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -949,7 +950,7 @@ impl<'a> Database<'a> {
                     (i64::try_from(index).unwrap_or(i64::MAX), body)
                 }
                 // What the import dropped: subtask commands and their `task` steps from
-                // `only_in_v1`, or asked-compaction summary steps restored by `v1_rows`.
+                // `only_in_v1`, or summary steps restored by `v1_rows`.
                 None => {
                     let body = match v1_row.as_ref().and_then(|row| row.asked_outcome.as_ref()) {
                         Some(AskedSummaryOutcome::CompactionEnd { completes })
@@ -974,15 +975,21 @@ impl<'a> Database<'a> {
                             })
                         }
                         Some(_) => Body::Quiet,
-                        None => {
-                            let mut body = v1_body(data, parts);
-                            if let Body::Assistant(step) = &mut body
-                                && let Some(row) = &v1_row
-                            {
-                                step.stop_as_1x_did(row);
+                        None => match v1_row
+                            .as_ref()
+                            .and_then(|row| Some((row, row.summary.as_ref()?)))
+                        {
+                            Some((row, summary)) => imported_summary_body(row, summary),
+                            None => {
+                                let mut body = v1_body(data, parts);
+                                if let Body::Assistant(step) = &mut body
+                                    && let Some(row) = &v1_row
+                                {
+                                    step.stop_as_1x_did(row);
+                                }
+                                body
                             }
-                            body
-                        }
+                        },
                     };
                     (seq, body)
                 }
@@ -1273,7 +1280,8 @@ impl<'a> Database<'a> {
         // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls, and
         // for asked summaries after a summarized overflow compaction. 2.6.7 drops only the
         // first summary whose `parentID` is a compaction request; when such a dropped
-        // asked-compaction summary ends the run, restore it as a synthetic `MessageRow` at its
+        // asked-compaction summary ends the run, or an automatic compaction's summary after a
+        // `tool-calls` step has no `time.completed`, restore it as a synthetic `MessageRow` at its
         // original `(created, id)` position. Every other summary stays in `session_message`,
         // records its `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
@@ -1422,6 +1430,8 @@ impl<'a> Database<'a> {
                                     at,
                                     error: message.error.clone(),
                                 });
+                        } else if !overflow && last.is_tool_calls && !kept.contains(&message.id) {
+                            dropped_summaries.push(message.as_dropped_row());
                         }
                         tracker.end_run(None);
                     }

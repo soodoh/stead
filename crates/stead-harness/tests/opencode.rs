@@ -3544,6 +3544,105 @@ fn compaction_cases() -> impl Iterator<Item = (Filled, bool, Layout)> {
         })
 }
 
+fn unended_compaction_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    (request, summary): (&str, &str),
+    time: i64,
+    is_auto: bool,
+) {
+    let part = if is_auto {
+        json!({"type": "compaction", "auto": true, "overflow": false})
+    } else {
+        json!({"type": "compaction", "auto": false})
+    };
+    send_part_in_1x(home, session, request, time, &part);
+    let row = json!({
+        "role": "assistant", "parentID": format!("msg_{request}"), "summary": true,
+        "time": {"created": time + 1},
+    });
+    say_in_1x(home, session, summary, time + 1, &row);
+}
+
+/// When opencode died compacting after a `tool-calls` step, the import drops both the request and
+/// its uncompleted summary step, yet the Turn still ends as Interrupted before the next prompt,
+/// matching 1.x.
+#[test]
+fn an_imported_auto_compaction_whose_summary_never_ended_ends_its_turn() {
+    let time = now() - 1000;
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, true);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first: interrupted | next: completed", "{layout:?}");
+    }
+}
+
+/// An unended user-requested compaction (`auto: false`) after the `tool-calls` step ended, and an
+/// unended automatic compaction taken back by a staged or committed revert, still end no Turn.
+#[test]
+fn an_unended_asked_or_reverted_compaction_after_a_tool_call_ends_no_turn() {
+    let time = now() - 1000;
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, false);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first next: completed", "auto: false, {layout:?}");
+    }
+
+    for revert in [Revert::Staged, Revert::Committed] {
+        let (home, main) = stepped_home(LastStep::CalledTool, Layout::Imported, time);
+        say_in_both(&home, &main, "meanwhile", time + 2);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, true);
+        let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
+        assert_eq!(
+            read,
+            with_the_next_turn("first: interrupted", revert),
+            "{revert:?}"
+        );
+    }
+}
+
+/// A kept `/move`-parented asked summary after a dropped uncompleted automatic compaction does not
+/// see the preceding `tool-calls` step as still going on and falsely complete Turn 1.
+#[test]
+fn a_kept_asked_summary_after_an_unended_auto_compaction_leaves_the_turn_uncompleted() {
+    let time = now() - 1000;
+    for answered in [false, true] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+            end_in_1x(&home, "last", time + 10);
+            unended_compaction_in_1x(&home, &main, ("auto", "auto_summary"), time + 6, true);
+            ask_for_compaction_in_1x(&home, &main, "asked", time + 8);
+            add_synthetic_to_1x(&home, &main, "move", time + 9, "Moved");
+            summarize_until_in_1x(
+                &home,
+                &main,
+                ("asked_summary", "move"),
+                (time + 11, time + 12),
+                (Some("stop"), None),
+            );
+            if layout == Layout::Imported {
+                add_synthetic_to_2x(&home, &main, "move", time + 9, "Moved");
+                add_kept_summary_to_2x(
+                    &home,
+                    &main,
+                    "asked_summary",
+                    (time + 11, time + 40),
+                    (Some("stop"), None),
+                );
+            }
+            let expected = if answered {
+                "first: interrupted | next: completed"
+            } else {
+                "first: open"
+            };
+            let read = turns_after_compaction(&home, &main, time, answered, layout);
+            assert_eq!(read, expected, "answered: {answered}, {layout:?}");
+        }
+    }
+}
+
 /// Without a summary step that ended, nothing says when the compaction did, so the Turn ends where
 /// the step that overflowed did.
 #[test]
@@ -9410,9 +9509,9 @@ const COMPACTION_BOUNDARIES: &[(
         (CalledTool, Opencode, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, Opencode, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, Opencode, After, Died, After::Nothing, Right("first: open", Idle), Same),
-        (CalledTool, Opencode, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(610))),
-        (CalledTool, Opencode, After, Died, After::RedoneOnly, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(610))),
-        (CalledTool, Opencode, After, Died, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), ImportWrong(Issue(610))),
+        (CalledTool, Opencode, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), Same),
+        (CalledTool, Opencode, After, Died, After::RedoneOnly, Right("first: interrupted | next: open", Idle), Same),
+        (CalledTool, Opencode, After, Died, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
 
         // CalledTool + Opencode + BeforeNextStep: `second` joined Turn 1, then opencode compacts.
         (CalledTool, Opencode, BeforeNextStep, Written, After::Nothing, Right("first second: open", Listed::Written), Same),
@@ -9436,9 +9535,9 @@ const COMPACTION_BOUNDARIES: &[(
         (CalledTool, Opencode, BeforeNextStep, Running, After::Nothing, Right("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, Opencode, BeforeNextStep, Running, After::Unanswered, Right("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, Opencode, BeforeNextStep, Died, After::Nothing, Right("first second: open", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), ImportWrong(Issue(610))),
-        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next: open", Idle), ImportWrong(Issue(610))),
-        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first second: interrupted | next: completed", Idle), ImportWrong(Issue(610))),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next: open", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first second: interrupted | next: completed", Idle), Same),
 
         // Overflowed + Opencode + After: overflow compaction replays `first` once written (since an
         // earlier Turn exists in the session).
