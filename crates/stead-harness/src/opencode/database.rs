@@ -444,9 +444,9 @@ struct V1Row {
     /// and 2.x's import dropped its summary step.
     compaction: Option<Compaction>,
     /// Precomputed outcome for a 1.x `summary: true` step of an asked compaction after a
-    /// `tool-calls` step or a summarized overflow compaction (or a duplicate summary sharing a
-    /// dropped request), whether 2.x's import kept it in `session_message` or dropped it and
-    /// `v1_rows` restored it.
+    /// `tool-calls` step, a summarized overflow compaction, or a cut-off step whose `seen_at` was
+    /// advanced by an earlier written summary (or a duplicate summary sharing a dropped request),
+    /// whether 2.x's import kept it in `session_message` or dropped it and `v1_rows` restored it.
     asked_outcome: Option<AskedSummaryOutcome>,
     /// Metadata from any 1.x `summary: true` assistant step.
     summary: Option<V1Summary>,
@@ -464,8 +464,9 @@ struct V1Summary {
     asked: Option<AskedSummaryMeta>,
 }
 
-/// How a `summary: true` step reads when 1.x ran its asked compaction after a `tool-calls` step
-/// or a summarized overflow compaction (or duplicated a dropped summary for the same request).
+/// How a `summary: true` step reads when 1.x ran its asked compaction after a `tool-calls` step,
+/// a summarized overflow compaction, or a cut-off step whose `seen_at` was advanced by an earlier
+/// written summary (or duplicated a dropped summary for the same request).
 enum AskedSummaryOutcome {
     /// It wrote its summary and the run went on (to another user message, or because `finish` was
     /// `"unknown"` or `"tool-calls"`).
@@ -477,10 +478,9 @@ enum AskedSummaryOutcome {
     Quiet,
     /// A second summary sharing the same request as an earlier dropped summary that ended the run.
     DuplicateSummary,
-    /// A kept summary step that wrote no summary (stopped, failed, aborted, or still running).
+    /// A summary step that wrote no summary (stopped, failed, aborted, or still running), decoded
+    /// directly from 1.x's row via `imported_summary_body`.
     Unwritten,
-    /// A dropped summary step that ended without writing one (stopped, failed, or aborted).
-    Stopped { at: i64, error: Option<Failure> },
 }
 
 /// What became of an automatic compaction that 1.x ran after a step, whose summary step 2.x's
@@ -821,6 +821,13 @@ impl<'a> Database<'a> {
                 parts_of.insert(row.id.clone(), parts);
                 rows.insert(insertion_index(&rows, &row), row);
             }
+            let row_updated: BTreeMap<String, i64> = rows
+                .iter()
+                .map(|row| {
+                    let parts_updated = parts_of.get(&row.id).map_or(0, |&(updated, _)| updated);
+                    (row.id.clone(), row.updated.max(parts_updated))
+                })
+                .collect();
             let V1History {
                 rows: v1,
                 dropped_summaries,
@@ -828,6 +835,7 @@ impl<'a> Database<'a> {
             } = self.v1_rows(
                 session,
                 &kept,
+                &row_updated,
                 reverted_from.as_ref().map(|from| from.id.as_str()),
             )?;
             for row in dropped_summaries {
@@ -845,16 +853,40 @@ impl<'a> Database<'a> {
         // The same messages as `messages`, in a 1.x session.
         let mut v1_messages: Vec<V1Message> = Vec::new();
         let mut asked_summaries = Vec::new();
-        let read_summary = |row: &V1Row, summary: &V1Summary, before: &[Message]| -> Body {
-            match &summary.asked {
-                Some(asked) => {
-                    read_asked_summary(before, &imported_v1_messages, asked, row.ended, || {
-                        imported_summary_body(row, summary)
-                    })
+        let read_summary =
+            |row: &V1Row, summary: &V1Summary, is_kept: bool, before: &[Message]| -> Body {
+                if let Some(outcome) = row.asked_outcome.as_ref() {
+                    let applies = matches!(outcome, AskedSummaryOutcome::DuplicateSummary)
+                        || step_uses_asked_outcome(before);
+                    if applies {
+                        return match outcome {
+                            AskedSummaryOutcome::CompactionEnd { completes } => {
+                                Body::CompactionEnd {
+                                    completes: *completes,
+                                }
+                            }
+                            AskedSummaryOutcome::SummaryInRun { ended_at } => Body::SummaryInRun {
+                                ended_at: *ended_at,
+                            },
+                            AskedSummaryOutcome::Quiet | AskedSummaryOutcome::DuplicateSummary => {
+                                Body::Quiet
+                            }
+                            AskedSummaryOutcome::Unwritten => imported_summary_body(row, summary),
+                        };
+                    }
+                    if !is_kept {
+                        return Body::Quiet;
+                    }
                 }
-                None => imported_summary_body(row, summary),
-            }
-        };
+                match &summary.asked {
+                    Some(asked) => {
+                        read_asked_summary(before, &imported_v1_messages, asked, row.ended, || {
+                            imported_summary_body(row, summary)
+                        })
+                    }
+                    None => imported_summary_body(row, summary),
+                }
+            };
         for (index, row) in rows.into_iter().enumerate() {
             let MessageRow {
                 id,
@@ -899,32 +931,7 @@ impl<'a> Database<'a> {
                         && let Some(row) = v1_row.as_ref()
                         && let Some(summary) = row.summary.as_ref()
                     {
-                        match row.asked_outcome.as_ref() {
-                            Some(outcome)
-                                if matches!(outcome, AskedSummaryOutcome::DuplicateSummary)
-                                    || step_goes_on(&messages) =>
-                            {
-                                match outcome {
-                                    AskedSummaryOutcome::CompactionEnd { completes } => {
-                                        Body::CompactionEnd {
-                                            completes: *completes,
-                                        }
-                                    }
-                                    AskedSummaryOutcome::SummaryInRun { ended_at } => {
-                                        Body::SummaryInRun {
-                                            ended_at: *ended_at,
-                                        }
-                                    }
-                                    AskedSummaryOutcome::Quiet
-                                    | AskedSummaryOutcome::DuplicateSummary
-                                    | AskedSummaryOutcome::Stopped { .. } => Body::Quiet,
-                                    AskedSummaryOutcome::Unwritten => {
-                                        imported_summary_body(row, summary)
-                                    }
-                                }
-                            }
-                            _ => read_summary(row, summary, &messages),
-                        }
+                        read_summary(row, summary, true, &messages)
                     } else {
                         let parts = parts.into_iter().map(|part| part.data).collect();
                         v2_body(kind, data, parts, v1_row.as_ref())
@@ -956,44 +963,20 @@ impl<'a> Database<'a> {
                 // What the import dropped: subtask commands and their `task` steps from
                 // `only_in_v1`, or summary steps restored by `v1_rows`.
                 None => {
-                    let body = match v1_row.as_ref().and_then(|row| row.asked_outcome.as_ref()) {
-                        Some(AskedSummaryOutcome::CompactionEnd { completes })
-                            if step_goes_on(&messages) =>
-                        {
-                            Body::CompactionEnd {
-                                completes: *completes,
+                    let body = match v1_row
+                        .as_ref()
+                        .and_then(|row| Some((row, row.summary.as_ref()?)))
+                    {
+                        Some((row, summary)) => read_summary(row, summary, false, &messages),
+                        None => {
+                            let mut body = v1_body(data, parts);
+                            if let Body::Assistant(step) = &mut body
+                                && let Some(row) = &v1_row
+                            {
+                                step.stop_as_1x_did(row);
                             }
+                            body
                         }
-                        Some(AskedSummaryOutcome::Stopped { at, error })
-                            if step_goes_on(&messages) =>
-                        {
-                            Body::Assistant(Assistant {
-                                parts: Vec::new(),
-                                completed_at: Some(*at),
-                                finish: None,
-                                error: error.clone(),
-                                turned_down_at: None,
-                                imported_stop: Some(ImportedStop::ByStep),
-                                cut_off: error.is_none(),
-                                v1_end: Some(V1End::Recorded),
-                            })
-                        }
-                        Some(_) => Body::Quiet,
-                        None => match v1_row
-                            .as_ref()
-                            .and_then(|row| Some((row, row.summary.as_ref()?)))
-                        {
-                            Some((row, summary)) => read_summary(row, summary, &messages),
-                            None => {
-                                let mut body = v1_body(data, parts);
-                                if let Body::Assistant(step) = &mut body
-                                    && let Some(row) = &v1_row
-                                {
-                                    step.stop_as_1x_did(row);
-                                }
-                                body
-                            }
-                        },
                     };
                     (seq, body)
                 }
@@ -1027,6 +1010,7 @@ impl<'a> Database<'a> {
         &self,
         session: &Session,
         kept: &BTreeSet<String>,
+        row_updated: &BTreeMap<String, i64>,
         reverted_from: Option<&str>,
     ) -> Result<V1History, ReaderError> {
         if !self.has_v1 {
@@ -1044,21 +1028,32 @@ impl<'a> Database<'a> {
             is_cancelled_task: bool,
         }
         #[derive(Clone, Copy, PartialEq, Eq)]
+        enum UnendedKind {
+            /// Has an error, a cancelled `task` call with `finish: "tool-calls"`, or a turned-down
+            /// call (`open_turn_at_compaction` treats it as `ended_its_run`).
+            EndedRun,
+            /// `finish` is neither `None` nor `"tool-calls"` (and not `EndedRun`):
+            /// `open_turn_at_compaction` treats it as `OpenTurn::Answered` unless `parent`
+            /// started a run.
+            Answer,
+            /// `finish` is `None` or `"tool-calls"` (and not `EndedRun`):
+            /// `open_turn_at_compaction` falls back to `seen = updated`.
+            NonAnswer,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
         enum StepKind {
             /// `finish: "tool-calls"`, ended, no error, no turned-down call, and no cancelled
             /// `task` call.
             ToolCalls,
             /// Ended with another `finish`, no error, and no turned-down call.
             Answer,
-            /// Ended with a turned-down call and no error (nor a cancelled `task` call with
-            /// `finish: "tool-calls"`).
-            TurnedDown,
-            /// Ended with an error, or with `finish: "tool-calls"` and a cancelled `task` call.
-            Errored,
+            /// Ended with an error, a turned-down call, or `finish: "tool-calls"` with a
+            /// cancelled `task` call.
+            EndedRun,
             /// Ended with neither `finish` nor an error (cut off or overflowed).
             CutOff,
             /// Recorded no `time.completed` in 1.x.
-            Unended,
+            Unended(UnendedKind),
         }
         struct V1MessageRow {
             id: String,
@@ -1090,6 +1085,33 @@ impl<'a> Database<'a> {
             Prompt,
             Report,
         }
+        /// How `open_turn_at_compaction` classifies an asked compaction when the prior step is not
+        /// continuing (`ToolCalls` or summarized overflow).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum AskedLaterTurn {
+            /// `OpenTurn::Unanswered { completes: false }`.
+            Unanswered,
+            /// `OpenTurn::Answered`: ends the run only when `ended` is `Some` and
+            /// `!went_on_to_answer`.
+            Answered,
+            /// `CutOff` whose `seen_at` was advanced past `ended` by a written summary, so
+            /// `v1_rows` precomputes `AskedSummaryOutcome` directly.
+            CutOffAfterSummary { has_open_turn: bool },
+        }
+        /// Precomputed timing check for an asked compaction after a step that continues
+        /// (`ToolCalls` or summarized overflow).
+        #[derive(Clone, Copy)]
+        struct ContinuingAsked {
+            has_open_turn: bool,
+            completes: bool,
+            dropped_may_end_run: bool,
+        }
+        /// The step a non-later-run automatic compaction attaches to.
+        #[derive(Clone, Copy)]
+        struct AutoStepTarget<'a> {
+            id: &'a str,
+            is_tool_calls: bool,
+        }
         enum RunState<'a> {
             /// No non-summary step yet, or a compaction ended the previous run.
             NoStep {
@@ -1099,6 +1121,7 @@ impl<'a> Database<'a> {
             /// Inside or after a non-summary step.
             AfterStep {
                 id: &'a str,
+                step_index: usize,
                 kind: StepKind,
                 ended: Option<i64>,
                 seen_at: Option<i64>,
@@ -1123,18 +1146,36 @@ impl<'a> Database<'a> {
                     },
                 }
             }
-            fn record_step(&mut self, id: &'a str, kind: StepKind, ended: Option<i64>) {
+            fn record_step(
+                &mut self,
+                id: &'a str,
+                step_index: usize,
+                kind: StepKind,
+                ended: Option<i64>,
+                updated: i64,
+            ) {
+                let seen_at = match kind {
+                    StepKind::Unended(UnendedKind::NonAnswer) => Some(updated),
+                    _ => ended,
+                };
                 self.state = RunState::AfterStep {
                     id,
+                    step_index,
                     kind,
                     ended,
-                    seen_at: ended,
+                    seen_at,
                     last_waiting_at: None,
                     waiting_before_end: false,
                     waiting_after_end: false,
                     answer_run_ended: false,
                     summarized_overflow: false,
                 };
+            }
+            fn step_index(&self) -> Option<usize> {
+                match self.state {
+                    RunState::NoStep { .. } => None,
+                    RunState::AfterStep { step_index, .. } => Some(step_index),
+                }
             }
             fn mark_summarized_overflow(&mut self) {
                 if let RunState::AfterStep {
@@ -1177,16 +1218,14 @@ impl<'a> Database<'a> {
                     }
                 }
             }
-            /// Whether a compaction summary belongs to a run started by a message awaiting an
-            /// answer after the previous step ended (or with no prior step yet), rather than
-            /// continuing that step's run.
+            /// Whether an automatic compaction summary belongs to a run started by a message
+            /// awaiting an answer (or follows a summarized overflow whose `after_step` slot is
+            /// already occupied) rather than attaching to the prior step.
             fn in_later_run(&self) -> bool {
                 match self.state {
                     RunState::NoStep { waiting, .. } => waiting,
                     RunState::AfterStep {
                         kind,
-                        seen_at,
-                        last_waiting_at,
                         waiting_before_end,
                         waiting_after_end,
                         answer_run_ended,
@@ -1195,30 +1234,109 @@ impl<'a> Database<'a> {
                     } => match kind {
                         StepKind::ToolCalls => false,
                         StepKind::Answer => answer_run_ended,
-                        StepKind::TurnedDown | StepKind::Unended => waiting_after_end,
-                        StepKind::Errored => waiting_after_end || waiting_before_end,
+                        StepKind::EndedRun => waiting_after_end || waiting_before_end,
                         StepKind::CutOff => {
-                            !summarized_overflow
-                                && waiting_after_end
-                                && last_waiting_at
-                                    .zip(seen_at)
-                                    .is_some_and(|(sent, seen)| sent >= seen)
+                            waiting_after_end || waiting_before_end || summarized_overflow
                         }
+                        StepKind::Unended(_) => waiting_after_end,
                     },
                 }
             }
-            /// Whether an asked compaction summary belongs to a later run. After an errored step
-            /// with only an in-step waiting message, `open_turn_at_compaction` treats it as
-            /// starting a run only when `parent` is a waiting message.
-            fn asked_in_later_run(&self, parent_is_waiting: bool) -> bool {
+            /// Timing check for an asked compaction after a step that continues (`ToolCalls` or
+            /// summarized overflow).
+            fn continuing_asked(&self, asked_at: i64) -> Option<ContinuingAsked> {
+                let RunState::AfterStep {
+                    kind,
+                    seen_at,
+                    last_waiting_at,
+                    summarized_overflow,
+                    ..
+                } = self.state
+                else {
+                    return None;
+                };
+                if kind != StepKind::ToolCalls && !summarized_overflow {
+                    return None;
+                }
+                let seen = seen_at?;
+                let has_open_turn =
+                    asked_at < seen || last_waiting_at.is_some_and(|sent| sent >= seen);
+                let completes = asked_at < seen && last_waiting_at.is_none_or(|sent| sent < seen);
+                Some(ContinuingAsked {
+                    has_open_turn,
+                    completes,
+                    dropped_may_end_run: kind == StepKind::ToolCalls,
+                })
+            }
+            /// How `open_turn_at_compaction` classifies an asked compaction when the prior step
+            /// is not continuing (`ToolCalls` or summarized overflow).
+            fn asked_later_turn(
+                &self,
+                parent_is_waiting: bool,
+                asked_at: i64,
+            ) -> Option<AskedLaterTurn> {
                 match self.state {
+                    RunState::NoStep { waiting, .. } => {
+                        waiting.then_some(AskedLaterTurn::Unanswered)
+                    }
                     RunState::AfterStep {
-                        kind: StepKind::Errored,
-                        waiting_after_end: false,
-                        waiting_before_end: true,
+                        kind,
+                        ended,
+                        seen_at,
+                        last_waiting_at,
+                        waiting_before_end,
+                        waiting_after_end,
+                        summarized_overflow,
                         ..
-                    } => parent_is_waiting,
-                    _ => self.in_later_run(),
+                    } => match kind {
+                        StepKind::ToolCalls => None,
+                        StepKind::Answer => {
+                            if waiting_after_end {
+                                Some(AskedLaterTurn::Unanswered)
+                            } else if waiting_before_end {
+                                Some(AskedLaterTurn::Answered)
+                            } else {
+                                None
+                            }
+                        }
+                        StepKind::EndedRun => (waiting_after_end
+                            || (waiting_before_end && parent_is_waiting))
+                            .then_some(AskedLaterTurn::Unanswered),
+                        StepKind::CutOff if summarized_overflow => None,
+                        StepKind::CutOff => {
+                            if !(waiting_after_end || waiting_before_end) {
+                                return None;
+                            }
+                            let seen = seen_at?;
+                            let has_open_turn =
+                                last_waiting_at.is_some_and(|sent| sent >= seen) || asked_at < seen;
+                            if ended.is_some_and(|end| seen > end) {
+                                Some(AskedLaterTurn::CutOffAfterSummary { has_open_turn })
+                            } else {
+                                has_open_turn.then_some(AskedLaterTurn::Unanswered)
+                            }
+                        }
+                        StepKind::Unended(UnendedKind::EndedRun) => (waiting_after_end
+                            && parent_is_waiting)
+                            .then_some(AskedLaterTurn::Unanswered),
+                        StepKind::Unended(UnendedKind::Answer) => {
+                            if !waiting_after_end {
+                                None
+                            } else if parent_is_waiting {
+                                Some(AskedLaterTurn::Unanswered)
+                            } else {
+                                Some(AskedLaterTurn::Answered)
+                            }
+                        }
+                        StepKind::Unended(UnendedKind::NonAnswer) => {
+                            if !waiting_after_end {
+                                return None;
+                            }
+                            let seen = seen_at?;
+                            (last_waiting_at.is_some_and(|sent| sent >= seen) || asked_at < seen)
+                                .then_some(AskedLaterTurn::Unanswered)
+                        }
+                    },
                 }
             }
             fn is_duplicate_of_dropped(&self, parent: &str) -> bool {
@@ -1230,20 +1348,6 @@ impl<'a> Database<'a> {
                     } if dropped == parent
                 )
             }
-            /// Whether an answer step with an in-step waiting message may end at this asked
-            /// compaction; returns `Some(waiting_after_end)` when so.
-            fn answer_asked_guard(&self) -> Option<bool> {
-                match self.state {
-                    RunState::AfterStep {
-                        kind: StepKind::Answer,
-                        waiting_before_end: true,
-                        waiting_after_end,
-                        answer_run_ended: false,
-                        ..
-                    } => Some(waiting_after_end),
-                    _ => None,
-                }
-            }
             /// Whether an auto compaction with `overflow: true` explains the current cut-off step
             /// itself rather than belonging to a later run.
             fn is_overflow_for_step(&self, overflow: bool) -> bool {
@@ -1252,6 +1356,7 @@ impl<'a> Database<'a> {
                         self.state,
                         RunState::AfterStep {
                             kind: StepKind::CutOff,
+                            summarized_overflow: false,
                             ..
                         }
                     )
@@ -1268,39 +1373,25 @@ impl<'a> Database<'a> {
                     }
                 )
             }
-            fn after_step(&self) -> Option<(&'a str, StepKind, Option<i64>, Option<i64>)> {
+            fn auto_step_target(&self) -> Option<AutoStepTarget<'a>> {
                 match self.state {
                     RunState::NoStep { .. } => None,
-                    RunState::AfterStep {
+                    RunState::AfterStep { id, kind, .. } => Some(AutoStepTarget {
                         id,
-                        kind,
-                        seen_at,
-                        last_waiting_at,
-                        ..
-                    } => Some((id, kind, seen_at, last_waiting_at)),
+                        is_tool_calls: kind == StepKind::ToolCalls,
+                    }),
                 }
             }
-            fn can_continue_for_asked(&self) -> bool {
-                matches!(
-                    self.state,
-                    RunState::AfterStep {
-                        kind: StepKind::ToolCalls,
-                        ..
-                    } | RunState::AfterStep {
-                        summarized_overflow: true,
-                        ..
-                    }
-                )
-            }
-            fn advance_seen(&mut self, ended: Option<i64>) {
+            fn advance_seen(&mut self, summary_ended: Option<i64>) {
                 if let (
                     Some(at),
                     RunState::AfterStep {
+                        ended: Some(_),
                         seen_at,
                         waiting_after_end: false,
                         ..
                     },
-                ) = (ended, &mut self.state)
+                ) = (summary_ended, &mut self.state)
                 {
                     *seen_at = seen_at.map(|current| current.max(at));
                 }
@@ -1340,7 +1431,7 @@ impl<'a> Database<'a> {
              (data ->> '$.type' = 'tool' \
               AND data ->> '$.tool' = 'task' \
               AND data ->> '$.state.status' = 'error' \
-              AND data ->> '$.state.error' = 'Cancelled') IS 1 \
+              AND data ->> '$.state.error' = ?4) IS 1 \
              FROM part \
              WHERE session_id = ?1 AND json_valid(data) \
              AND (data ->> '$.type' IN ('step-start', 'compaction', 'file', 'subtask') \
@@ -1348,12 +1439,17 @@ impl<'a> Database<'a> {
                  AND data ->> '$.state.status' = 'error' \
                  AND (data ->> '$.state.error' IN (?2, ?3) \
                       OR (data ->> '$.tool' = 'task' \
-                          AND data ->> '$.state.error' = 'Cancelled'))) \
+                          AND data ->> '$.state.error' = ?4))) \
              OR (data ->> '$.type' = 'text' AND message_id IN ( \
                  SELECT id FROM message WHERE session_id = ?1 \
                  AND json_valid(data) AND data ->> '$.role' = 'user'))) \
              ORDER BY message_id, id",
-            params![session.id, TURNED_DOWN_ERRORS[0], TURNED_DOWN_ERRORS[1]],
+            params![
+                session.id,
+                TURNED_DOWN_ERRORS[0],
+                TURNED_DOWN_ERRORS[1],
+                CANCELLED_SUBTASK_ERROR,
+            ],
             |row| {
                 Ok(V1PartRow {
                     message: row.get(0)?,
@@ -1495,15 +1591,25 @@ impl<'a> Database<'a> {
         for (index, message) in live.iter().enumerate() {
             if message.is_step {
                 if !message.is_summary {
-                    let step_kind = if message.ended.is_none() {
-                        StepKind::Unended
-                    } else if message.has_error
+                    let ended_its_run = message.has_error
                         || (message.finish.as_deref() == Some("tool-calls")
                             && cancelled_subtasks.contains(&message.id))
-                    {
-                        StepKind::Errored
-                    } else if turned_down.contains(&message.id) {
-                        StepKind::TurnedDown
+                        || turned_down.contains(&message.id);
+                    let step_kind = if message.ended.is_none() {
+                        let unended = if ended_its_run {
+                            UnendedKind::EndedRun
+                        } else if message
+                            .finish
+                            .as_deref()
+                            .is_some_and(|finish| finish != "tool-calls")
+                        {
+                            UnendedKind::Answer
+                        } else {
+                            UnendedKind::NonAnswer
+                        };
+                        StepKind::Unended(unended)
+                    } else if ended_its_run {
+                        StepKind::EndedRun
                     } else {
                         match message.finish.as_deref() {
                             Some("tool-calls") => StepKind::ToolCalls,
@@ -1511,7 +1617,17 @@ impl<'a> Database<'a> {
                             None => StepKind::CutOff,
                         }
                     };
-                    tracker.record_step(message.id.as_str(), step_kind, message.ended);
+                    let updated = row_updated
+                        .get(&message.id)
+                        .copied()
+                        .unwrap_or(message.updated);
+                    tracker.record_step(
+                        message.id.as_str(),
+                        index,
+                        step_kind,
+                        message.ended,
+                        updated,
+                    );
                     continue;
                 }
                 let wrote_summary = message.finish.is_some() && !message.has_error;
@@ -1544,114 +1660,128 @@ impl<'a> Database<'a> {
                             || !wrote_summary
                     };
                     let dropped_parent = (!is_kept && message.ended.is_some()).then_some(parent);
-                    let parent_is_waiting = prompt_ids.contains(parent)
-                        || report_ids.contains(parent)
-                        || subtask_ids.contains(parent);
-                    if tracker.asked_in_later_run(parent_is_waiting) {
-                        if !is_kept {
-                            dropped_summaries.push(message.as_dropped_row());
-                        }
-                        if ends_unanswered() {
-                            tracker.end_run(dropped_parent);
-                        }
-                        continue;
-                    }
-                    let Some((_, last_kind, seen, last_waiting_at)) = tracker.after_step() else {
-                        if is_kept && tracker.is_duplicate_of_dropped(parent) {
-                            asked_summaries
-                                .insert(message.id.clone(), AskedSummaryOutcome::DuplicateSummary);
-                        }
-                        continue;
-                    };
-                    if !tracker.can_continue_for_asked() {
-                        // Mirror `read_asked_summary` for an answer with an in-step waiting
-                        // message: if this asked compaction ended or replaced Turn 1, restore it
-                        // and end the run so a later run's unwritten automatic compaction is not
-                        // restored onto Turn 1 (or merged into it when Turn 1 ended here).
-                        if let Some(waiting_after_end) = tracker.answer_asked_guard() {
-                            let ended_turn = if waiting_after_end {
-                                ends_unanswered()
-                            } else {
-                                message.ended.is_some_and(|at| {
-                                    !went_on_to_answer(&v1_messages, index, parent, at)
-                                })
-                            };
-                            if ended_turn {
+                    let parent_is_waiting = tracker.step_index().is_some_and(|step_index| {
+                        (prompt_ids.contains(parent)
+                            || report_ids.contains(parent)
+                            || subtask_ids.contains(parent))
+                            && v1_messages[step_index + 1..index]
+                                .iter()
+                                .any(|prior| prior.id == parent)
+                    });
+                    let continuing = tracker.continuing_asked(asked);
+                    let later_turn = continuing
+                        .is_none()
+                        .then(|| tracker.asked_later_turn(parent_is_waiting, asked))
+                        .flatten();
+                    let is_duplicate = continuing.is_none()
+                        && later_turn.is_none()
+                        && is_kept
+                        && tracker.is_duplicate_of_dropped(parent);
+                    let mut record_precomputed =
+                        |completes: bool, may_end_run: bool, restore_unended: bool| match stops_at {
+                            Some(at) if went_on_to_answer(&v1_messages, index, parent, at) => {
+                                tracker.advance_seen(Some(at));
+                                if is_kept {
+                                    asked_summaries.insert(
+                                        message.id.clone(),
+                                        AskedSummaryOutcome::SummaryInRun { ended_at: at },
+                                    );
+                                }
+                            }
+                            Some(_) if may_end_run => {
+                                asked_summaries.insert(
+                                    message.id.clone(),
+                                    AskedSummaryOutcome::CompactionEnd { completes },
+                                );
                                 if !is_kept {
                                     dropped_summaries.push(message.as_dropped_row());
                                 }
                                 tracker.end_run(dropped_parent);
                             }
-                        }
-                        continue;
-                    }
-                    // A dropped summary that ends a summarized overflow's run is left to #646, but
-                    // one that goes on still moves `seen` on, as in `open_turn_at_compaction`.
-                    let may_end_run = is_kept || last_kind == StepKind::ToolCalls;
-                    let Some(seen) = seen else {
-                        continue;
-                    };
-                    if !(asked < seen || last_waiting_at.is_some_and(|sent| sent >= seen)) {
-                        if is_kept {
-                            asked_summaries.insert(message.id.clone(), AskedSummaryOutcome::Quiet);
-                        }
-                        continue;
-                    }
-                    let completes = asked < seen && last_waiting_at.is_none_or(|sent| sent < seen);
-                    match stops_at {
-                        Some(at) if went_on_to_answer(&v1_messages, index, parent, at) => {
-                            tracker.advance_seen(Some(at));
-                            if is_kept {
-                                asked_summaries.insert(
-                                    message.id.clone(),
-                                    AskedSummaryOutcome::SummaryInRun { ended_at: at },
-                                );
+                            Some(_) => {}
+                            // Match `AskedSummary::read` -> `v1_body`: a summary with `finish` and
+                            // no error (even `"unknown"` or `"tool-calls"`) doesn't stop the run;
+                            // one without `completed` is `Body::Quiet` and skipped by `look_back`.
+                            None if wrote_summary => {
+                                tracker.advance_seen(message.ended);
+                                if is_kept {
+                                    let outcome = message
+                                        .ended
+                                        .map_or(AskedSummaryOutcome::Quiet, |ended_at| {
+                                            AskedSummaryOutcome::SummaryInRun { ended_at }
+                                        });
+                                    asked_summaries.insert(message.id.clone(), outcome);
+                                }
                             }
-                        }
-                        Some(_) if may_end_run => {
-                            asked_summaries.insert(
-                                message.id.clone(),
-                                AskedSummaryOutcome::CompactionEnd { completes },
-                            );
-                            if !is_kept {
-                                dropped_summaries.push(message.as_dropped_row());
+                            None => {
+                                if is_kept {
+                                    asked_summaries
+                                        .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
+                                    tracker.end_run(None);
+                                } else if may_end_run {
+                                    if message.ended.is_some() || restore_unended {
+                                        asked_summaries.insert(
+                                            message.id.clone(),
+                                            AskedSummaryOutcome::Unwritten,
+                                        );
+                                        dropped_summaries.push(message.as_dropped_row());
+                                    }
+                                    tracker.end_run(dropped_parent);
+                                }
                             }
-                            tracker.end_run((!is_kept).then_some(parent));
-                        }
-                        Some(_) => {}
-                        // Match `AskedSummary::read` -> `v1_body`: a summary with `finish` and
-                        // no error (even `"unknown"` or `"tool-calls"`) doesn't stop the run;
-                        // one without `completed` is `Body::Quiet` and skipped by `look_back`.
-                        None if wrote_summary => {
-                            tracker.advance_seen(message.ended);
-                            if is_kept {
-                                let outcome = message
-                                    .ended
-                                    .map_or(AskedSummaryOutcome::Quiet, |ended_at| {
-                                        AskedSummaryOutcome::SummaryInRun { ended_at }
-                                    });
-                                asked_summaries.insert(message.id.clone(), outcome);
-                            }
-                        }
-                        None => {
+                        };
+                    if let Some(continuing) = continuing {
+                        if !continuing.has_open_turn {
                             if is_kept {
                                 asked_summaries
-                                    .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
-                                tracker.end_run(None);
-                            } else if may_end_run {
-                                if let Some(at) = message.ended {
-                                    asked_summaries.insert(
-                                        message.id.clone(),
-                                        AskedSummaryOutcome::Stopped {
-                                            at,
-                                            error: message.error.clone(),
-                                        },
-                                    );
-                                    dropped_summaries.push(message.as_dropped_row());
+                                    .insert(message.id.clone(), AskedSummaryOutcome::Quiet);
+                            }
+                            continue;
+                        }
+                        // A dropped summary that ends a summarized overflow's run is left to #646,
+                        // and a dropped unended summary after `ToolCalls` is left to #661, but one
+                        // that goes on still moves `seen` on, as in `open_turn_at_compaction`.
+                        record_precomputed(
+                            continuing.completes,
+                            is_kept || continuing.dropped_may_end_run,
+                            false,
+                        );
+                    } else if let Some(turn) = later_turn {
+                        match turn {
+                            AskedLaterTurn::Unanswered => {
+                                if ends_unanswered() {
+                                    if !is_kept {
+                                        dropped_summaries.push(message.as_dropped_row());
+                                    }
+                                    tracker.end_run(dropped_parent);
+                                } else {
+                                    tracker.advance_seen(message.ended);
                                 }
-                                tracker.end_run(message.ended.and(Some(parent)));
+                            }
+                            AskedLaterTurn::Answered => {
+                                if message.ended.is_some_and(|at| {
+                                    !went_on_to_answer(&v1_messages, index, parent, at)
+                                }) {
+                                    if !is_kept {
+                                        dropped_summaries.push(message.as_dropped_row());
+                                    }
+                                    tracker.end_run(dropped_parent);
+                                }
+                            }
+                            AskedLaterTurn::CutOffAfterSummary { has_open_turn } => {
+                                if !has_open_turn {
+                                    if is_kept {
+                                        asked_summaries
+                                            .insert(message.id.clone(), AskedSummaryOutcome::Quiet);
+                                    }
+                                } else {
+                                    record_precomputed(false, true, true);
+                                }
                             }
                         }
+                    } else if is_duplicate {
+                        asked_summaries
+                            .insert(message.id.clone(), AskedSummaryOutcome::DuplicateSummary);
                     }
                 } else if let Some(&overflow) = message
                     .summary_parent
@@ -1659,7 +1789,9 @@ impl<'a> Database<'a> {
                     .and_then(|parent| auto_requests.get(parent))
                 {
                     if tracker.in_later_run() && !tracker.is_overflow_for_step(overflow) {
-                        if !wrote_summary {
+                        if wrote_summary {
+                            tracker.advance_seen(message.ended);
+                        } else {
                             if !kept.contains(&message.id) {
                                 dropped_summaries.push(message.as_dropped_row());
                             }
@@ -1667,13 +1799,13 @@ impl<'a> Database<'a> {
                         }
                         continue;
                     }
-                    let Some((last_id, last_kind, ..)) = tracker.after_step() else {
+                    let Some(target) = tracker.auto_step_target() else {
                         continue;
                     };
                     if wrote_summary {
                         if overflow {
                             after_step
-                                .entry(last_id.to_owned())
+                                .entry(target.id.to_owned())
                                 .or_insert(Compaction::SummarizedOverflow);
                             tracker.mark_summarized_overflow();
                         }
@@ -1685,16 +1817,13 @@ impl<'a> Database<'a> {
                             }
                         } else if let Some(at) = message.ended {
                             after_step
-                                .entry(last_id.to_owned())
+                                .entry(target.id.to_owned())
                                 .or_insert(Compaction::Stopped {
                                     overflow,
                                     at,
                                     error: message.error.clone(),
                                 });
-                        } else if !overflow
-                            && last_kind == StepKind::ToolCalls
-                            && !kept.contains(&message.id)
-                        {
+                        } else if !overflow && target.is_tool_calls && !kept.contains(&message.id) {
                             dropped_summaries.push(message.as_dropped_row());
                         }
                         tracker.end_run(None);
@@ -1960,9 +2089,10 @@ fn is_dropped(id: &str, data: &Value, parts: &[PartRow], commands: &BTreeSet<Str
     }
 }
 
-/// Whether the messages before a 1.x summary step end in a step whose run goes on after its tool
-/// calls, or after a context overflow whose compaction wrote its summary.
-fn step_goes_on(before: &[Message]) -> bool {
+/// Whether the messages before a 1.x summary step end in a step whose `asked_outcome` `v1_rows`
+/// precomputed because dropped summaries or overflow markers affect `seen`: a `tool-calls` step,
+/// a summarized overflow step, or a cut-off step.
+fn step_uses_asked_outcome(before: &[Message]) -> bool {
     before
         .iter()
         .rev()
@@ -1970,7 +2100,7 @@ fn step_goes_on(before: &[Message]) -> bool {
             Body::Assistant(step) => Some(
                 step.goes_on_after_its_calls()
                     || matches!(step.v1_end, Some(V1End::Recorded))
-                        && !step.cut_off
+                        && step.turned_down_at.is_none()
                         && step.ended_without_a_reason(),
             ),
             Body::Idle(_) | Body::CompactionEnd { .. } => Some(false),
@@ -2440,6 +2570,9 @@ const TURNED_DOWN_ERRORS: [&str; 2] = [
     "The user dismissed this question",
 ];
 
+/// Error message 1.x stores on a `task` tool call cancelled when the instance was disposed of.
+const CANCELLED_SUBTASK_ERROR: &str = "Cancelled";
+
 /// When the last call of a step ended that failed because the user rejected its permission
 /// request or dismissed its question, in the words of 1.x. A rejection with feedback has another
 /// error, and opencode goes on after it. A step that hasn't ended has none.
@@ -2470,12 +2603,12 @@ fn interrupted_subtask(finish: Option<&str>, parts: &[Part]) -> Option<Failure> 
         matches!(
             part,
             Part::Tool(Tool { name, state: ToolState::Failed(error), .. })
-                if name == "task" && error == "Cancelled"
+                if name == "task" && error == CANCELLED_SUBTASK_ERROR
         )
     });
     (finish == Some("tool-calls") && cancelled).then(|| Failure {
         aborted: true,
-        message: "Cancelled".to_owned(),
+        message: CANCELLED_SUBTASK_ERROR.to_owned(),
     })
 }
 
