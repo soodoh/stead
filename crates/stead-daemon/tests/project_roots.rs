@@ -315,18 +315,18 @@ fn next_project_change(client: &Client) -> IndexChange {
     }
 }
 
-/// Harness wrapping a [`Monitor`] backed by [`RecordingWatcher`] for deterministic event injection.
-struct RecordingMonitor {
+struct MonitorHarness {
     _monitor: Monitor,
     inject_tx: mpsc::Sender<notify::Result<Event>>,
     _settings_watcher: SettingsWatcher,
     database: Arc<Database>,
-    watched: Arc<Mutex<Vec<PathBuf>>>,
-    unwatched: Arc<Mutex<Vec<PathBuf>>>,
-    _home: Home,
+    home: Home,
 }
 
-fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
+fn start_monitor_with_watcher<W: Watcher + Send + 'static>(
+    settings_text: &str,
+    watcher: W,
+) -> MonitorHarness {
     let home = Home::new();
     let paths = home.paths();
     paths.prepare().unwrap();
@@ -354,11 +354,6 @@ fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
         variables: home.variables(),
     };
     let clock = home.options().clock;
-
-    let watched = Arc::new(Mutex::new(Vec::new()));
-    let unwatched = Arc::new(Mutex::new(Vec::new()));
-    let watched_ref = Arc::clone(&watched);
-    let unwatched_ref = Arc::clone(&unwatched);
     let (inject_tx, inject_rx) = mpsc::channel::<notify::Result<Event>>();
 
     let monitor = Monitor::start_with_watcher(
@@ -373,22 +368,50 @@ fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
                     handler(event);
                 }
             });
-            Ok(RecordingWatcher {
-                watched: watched_ref,
-                unwatched: unwatched_ref,
-            })
+            Ok(watcher)
         },
     )
     .unwrap();
 
-    RecordingMonitor {
+    MonitorHarness {
         _monitor: monitor,
         inject_tx,
         _settings_watcher: settings_watcher,
         database,
+        home,
+    }
+}
+
+/// Harness wrapping a [`Monitor`] backed by [`RecordingWatcher`] for deterministic event injection.
+struct RecordingMonitor {
+    _monitor: Monitor,
+    inject_tx: mpsc::Sender<notify::Result<Event>>,
+    _settings_watcher: SettingsWatcher,
+    database: Arc<Database>,
+    watched: Arc<Mutex<Vec<PathBuf>>>,
+    unwatched: Arc<Mutex<Vec<PathBuf>>>,
+    _home: Home,
+}
+
+fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
+    let watched = Arc::new(Mutex::new(Vec::new()));
+    let unwatched = Arc::new(Mutex::new(Vec::new()));
+    let harness = start_monitor_with_watcher(
+        settings_text,
+        RecordingWatcher {
+            watched: Arc::clone(&watched),
+            unwatched: Arc::clone(&unwatched),
+        },
+    );
+
+    RecordingMonitor {
+        _monitor: harness._monitor,
+        inject_tx: harness.inject_tx,
+        _settings_watcher: harness._settings_watcher,
+        database: harness.database,
         watched,
         unwatched,
-        _home: home,
+        _home: harness.home,
     }
 }
 
@@ -1388,76 +1411,30 @@ struct BudgetMonitor {
 }
 
 fn start_budget_monitor(settings_text: &str, initial_limit: usize) -> BudgetMonitor {
-    let home = Home::new();
-    let paths = home.paths();
-    paths.prepare().unwrap();
-    write_settings(&home, settings_text);
-
-    let database = Arc::new(
-        Database::open(
-            &paths.database(),
-            &paths.progress_note(),
-            MIGRATIONS,
-            Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
-            |_| (),
-        )
-        .unwrap(),
-    );
-    let settings_files = Arc::new(SettingsFiles::new(
-        paths.settings(),
-        paths.secrets(),
-        settings::registry(),
-    ));
-    let settings_watcher = SettingsWatcher::start(Arc::clone(&settings_files), |_| ()).unwrap();
-    let profiles = ProfileSource {
-        settings: settings_watcher.settings().clone(),
-        files: Arc::clone(&settings_files),
-        variables: home.variables(),
-    };
-    let clock = home.options().clock;
-
     let limit = Arc::new(AtomicUsize::new(initial_limit));
     let active = Arc::new(Mutex::new(BTreeSet::new()));
     let watch_calls = Arc::new(Mutex::new(Vec::new()));
     let update_count = Arc::new(AtomicUsize::new(0));
-    let (inject_tx, inject_rx) = mpsc::channel::<notify::Result<Event>>();
-
-    let watcher_limit = Arc::clone(&limit);
-    let watcher_active = Arc::clone(&active);
-    let watcher_calls = Arc::clone(&watch_calls);
-    let watcher_updates = Arc::clone(&update_count);
-    let monitor = Monitor::start_with_watcher(
-        Arc::clone(&database),
-        clock,
-        profiles,
-        settings_watcher.reloader(),
-        Arc::default(),
-        move |mut handler| {
-            thread::spawn(move || {
-                while let Ok(event) = inject_rx.recv() {
-                    handler(event);
-                }
-            });
-            Ok(BudgetWatcher {
-                limit: watcher_limit,
-                active: watcher_active,
-                watch_calls: watcher_calls,
-                update_count: watcher_updates,
-            })
+    let harness = start_monitor_with_watcher(
+        settings_text,
+        BudgetWatcher {
+            limit: Arc::clone(&limit),
+            active: Arc::clone(&active),
+            watch_calls: Arc::clone(&watch_calls),
+            update_count: Arc::clone(&update_count),
         },
-    )
-    .unwrap();
+    );
 
     BudgetMonitor {
-        _monitor: monitor,
-        inject_tx,
-        _settings_watcher: settings_watcher,
-        database,
+        _monitor: harness._monitor,
+        inject_tx: harness.inject_tx,
+        _settings_watcher: harness._settings_watcher,
+        database: harness.database,
         limit,
         active,
         watch_calls,
         update_count,
-        home,
+        home: harness.home,
     }
 }
 
@@ -1661,4 +1638,42 @@ fn saturated_watch_budget_retries_on_settings_change_rescan_watch_removal_and_ne
             && active.contains(&sub2))
         .then_some(())
     });
+}
+
+#[test]
+fn new_root_added_after_full_non_saturated_sync_displaces_subdir() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let sub0 = tree.mkdir("aaa/s00");
+    let sub1 = tree.mkdir("aaa/s01");
+    let root_z = tree.mkdir("zzz");
+
+    // Startup fills all 3 slots with ZERO errors (not saturated).
+    let harness = start_budget_monitor(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root_a),
+        3,
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), sub0.clone(), sub1.clone()])
+    );
+    assert_eq!(harness.update_count.load(Ordering::SeqCst), 1);
+
+    // Adding `zzz` via SettingsChanged must displace a subdir instead of leaving `zzz` starved.
+    write_settings(
+        &harness.home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 2\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            root_a, root_z
+        ),
+    );
+    wait_for("new root zzz to displace a subdir after full sync", || {
+        let active = harness.active.lock().unwrap();
+        (active.contains(&root_a) && active.contains(&root_z) && active.contains(&sub0))
+            .then_some(())
+    });
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a, root_z, sub0])
+    );
 }
