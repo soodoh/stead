@@ -773,3 +773,57 @@ fn external_events_that_produce_no_items_emit_no_catch_up_divider_but_advance_la
     assert_eq!(mapped.state.unrecognized_count(), 1);
     assert_eq!(mapped.last_anchor, Some(Anchor::pi_entry_id("e-done")));
 }
+
+#[test]
+fn overlapping_external_turn_started_closes_previous_turn_without_stamping_new_anchor() {
+    let fallback = Timestamp::from_unix_millis(5_000).unwrap();
+    let events = vec![
+        session_event(
+            Some(100),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            })
+            .with_anchor(Anchor::claude_uuid("u-1")),
+        ),
+        session_event(
+            Some(200),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            })
+            .with_anchor(Anchor::claude_uuid("u-2")),
+        ),
+        session_event(
+            Some(300),
+            Event::new(EventKind::TurnFinished {
+                outcome: HarnessOutcome::Completed,
+            })
+            .with_anchor(Anchor::claude_uuid("a-2")),
+        ),
+    ];
+
+    let mut new_id = sequential_ids();
+    let mapped = map_external_events(MappingState::new(0), &events, fallback, &mut new_id);
+    let items = fold_external(&mapped.entries);
+    let list = items.as_slice();
+    assert_eq!(list[0].kind, ItemKind::ExternalCatchUp);
+    assert_eq!(list[1].kind, ItemKind::TurnStarted);
+    assert_eq!(list[1].anchor, Some(HarnessAnchor::new("u-1")));
+    assert_eq!(
+        list[2].kind,
+        ItemKind::TurnFinished {
+            outcome: TurnOutcome::Failed,
+        }
+    );
+    assert_eq!(
+        list[2].anchor, None,
+        "synthetic close of the previous Turn must not take the next Turn's anchor"
+    );
+    assert_eq!(list[3].kind, ItemKind::TurnStarted);
+    assert_eq!(list[3].anchor, Some(HarnessAnchor::new("u-2")));
+    assert_eq!(
+        list[4].kind,
+        ItemKind::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        }
+    );
+}

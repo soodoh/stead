@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use stead_harness::{
     AdapterOutput, ApprovalOptionKind, ClockTick, Command, CommandBody, CommandId, EventKind,
-    ExitRequest,
+    ExitRequest, StateBlob,
 };
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -42,13 +42,14 @@ use stead_protocol::Timestamp;
 use stead_protocol::thread_log::ThreadId;
 
 use super::adapter::HarnessAdapter;
-use super::catch_up::{self, CatchUpOutcome};
+use super::catch_up;
 use super::ingest::{self, Batch, PendingRewindChange, ProcessEnd};
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, launch};
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
-use crate::database::{harness_sessions, holders, outbox, threads};
+use crate::database::{WriteTx, harness_sessions, holders, outbox, threads};
+use crate::profile::Profiles;
 use crate::random;
 
 /// How long a batch waits for more records after its first, so that streamed text doesn't
@@ -365,15 +366,16 @@ impl Runner {
                     .iter()
                     .any(|command| matches!(command.body, CommandBody::Prompt { .. }))
             {
-                let caught_up = catch_up::check_thread(
+                let _ = catch_up::check_thread(
                     &self.context.database,
                     &self.context.profiles,
                     &self.context.clock,
                     &self.thread_id,
                 )?;
-                if caught_up == CatchUpOutcome::CaughtUp {
-                    agenda = self.agenda()?;
-                }
+                // Always refresh the agenda after disk I/O: another caller (such as a View open
+                // or ThreadSend) may have committed catch-up first or changed replacement state
+                // while `check_thread` was reading storage.
+                agenda = self.agenda()?;
             }
             let Agenda {
                 replacement,
@@ -381,8 +383,17 @@ impl Runner {
             } = agenda;
             let is_due = process.is_due((self.context.clock)());
             if !arrived.records.is_empty() || !commands.is_empty() || is_due {
-                self.ingest(&mut process, arrived.records, commands, writer)?;
-                progress.retry = FIRST_RETRY;
+                match self.ingest(&mut process, arrived.records, commands, writer)? {
+                    IngestOutcome::Committed => progress.retry = FIRST_RETRY,
+                    IngestOutcome::Aborted => {
+                        if arrived.disconnected {
+                            return Ok(Attempt::Disconnected);
+                        }
+                        arrived = Arrivals::default();
+                        continue;
+                    }
+                    IngestOutcome::ProcessGone => return Ok(Attempt::Done),
+                }
             }
             if arrived.exited {
                 return Ok(Attempt::Done);
@@ -417,22 +428,39 @@ impl Runner {
 
     /// Feeds records and commands to the adapter, commits what came of them, and only then
     /// tells the holder and the subscribers.
+    ///
+    /// When `commands` includes a [`CommandBody::Prompt`], the write transaction re-verifies that
+    /// this holder still owns an eligible, non-stale process before committing or sending bytes,
+    /// closing the TOCTOU window against concurrent catch-up or session/profile changes.
     fn ingest(
         &self,
         process: &mut Process,
         records: Vec<SpooledRecord>,
         commands: Vec<Command>,
         writer: &HolderWriter,
-    ) -> Result<(), Error> {
+    ) -> Result<IngestOutcome, Error> {
         let database = &self.context.database;
         let now = (self.context.clock)();
         let read = !records.is_empty();
+        let delivering_prompt = commands
+            .iter()
+            .any(|command| matches!(command.body, CommandBody::Prompt { .. }));
+        let cursor_before = process.cursor;
+        let profiles = delivering_prompt.then(|| self.context.profiles.current());
         let batch = process.digest(records, commands, now)?;
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
-        let (batch, changes) = database.write_unpublished(move |tx| {
-            ingest::apply(tx, &thread_id, &holder_id, &batch, now)?;
-            Ok(batch)
+        let (outcome, changes) = database.write_unpublished(move |tx| {
+            apply_batch(tx, &thread_id, &holder_id, profiles.as_ref(), batch, now)
         })?;
+        let batch = match outcome {
+            IngestTx::Committed(batch) => batch,
+            IngestTx::Aborted(saved_adapter) => {
+                process.adapter = HarnessAdapter::restore(&saved_adapter)?;
+                process.cursor = cursor_before;
+                return Ok(IngestOutcome::Aborted);
+            }
+            IngestTx::ProcessGone => return Ok(IngestOutcome::ProcessGone),
+        };
         if read && writer.acknowledge(batch.cursor).is_err() && batch.end.is_some() {
             // Any other batch is acknowledged with the next one, but this is the last.
             let _ = acknowledge_exit(&process.socket, batch.cursor);
@@ -445,7 +473,7 @@ impl Runner {
             tracing::info!(thread_id = %self.thread_id, reason, force, "ending a Harness");
             process.end(writer, force, ProcessEnd::Exited);
         }
-        Ok(())
+        Ok(IngestOutcome::Committed)
     }
 
     /// Waits for something to arrive, for as long as `wait` if there is a limit, and takes what
@@ -493,6 +521,58 @@ impl Runner {
             next = self.inbox.recv_timeout(left);
         }
     }
+}
+
+/// Result of attempting to commit a batch in [`Runner::ingest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IngestOutcome {
+    /// The batch committed and any adapter inputs were sent to the holder.
+    Committed,
+    /// Prompt delivery was aborted because the process became ineligible (stale, leaving its
+    /// session, or outdated). The adapter was restored to its saved state.
+    Aborted,
+    /// The Thread or this holder's session process is no longer in the database.
+    ProcessGone,
+}
+
+/// Internal result of [`apply_batch`] inside `database.write_unpublished`.
+enum IngestTx {
+    Committed(Batch),
+    Aborted(StateBlob),
+    ProcessGone,
+}
+
+/// Commits `batch` in `tx`, or aborts when `profiles` is `Some` (meaning the batch delivers a
+/// prompt) and the current session process is no longer eligible to receive one.
+fn apply_batch(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+    profiles: Option<&Profiles>,
+    batch: Batch,
+    now: Timestamp,
+) -> rusqlite::Result<IngestTx> {
+    if let Some(profiles) = profiles {
+        if threads::get(tx, thread_id)?.is_none() {
+            return Ok(IngestTx::ProcessGone);
+        }
+        let Some(session) = harness_sessions::current_optional(tx, thread_id)? else {
+            return Ok(IngestTx::ProcessGone);
+        };
+        let Some(current_process) = session.process else {
+            return Ok(IngestTx::ProcessGone);
+        };
+        if current_process.holder_id != *holder_id {
+            return Ok(IngestTx::ProcessGone);
+        }
+        if current_process.stale
+            || replacement::agenda(tx, thread_id, profiles)?.replacement != Replacement::NotNeeded
+        {
+            return Ok(IngestTx::Aborted(current_process.adapter_state));
+        }
+    }
+    ingest::apply(tx, thread_id, holder_id, &batch, now)?;
+    Ok(IngestTx::Committed(batch))
 }
 
 /// What arrived from the holder.
@@ -884,5 +964,185 @@ mod tests {
         let questions = json!([{"question": "Which?", "options": [{"label": "A"}]}]);
         let dismissed = answer_to("AskUserQuestion", json!({"questions": questions}));
         assert_eq!(dismissed["updatedInput"]["answers"], json!({}));
+    }
+
+    #[test]
+    fn prompt_delivery_aborts_atomically_when_process_becomes_stale_or_leaves_session() {
+        use std::sync::Arc;
+
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::harness_sessions::{SessionProcess, SessionStart};
+        use crate::database::holders::{Holder, HolderKind};
+        use crate::database::{Database, MIGRATIONS};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!("stead-runner-{}", random::uuid().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = profile_source.current();
+        let thread_id = ThreadId::new("t-guard");
+        let holder_id = HolderId::new("01JFQ0000000000000000000AC").unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let adapter = HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(NativeSessionId::new(
+            "session-1",
+        ))));
+        let saved_adapter = adapter.save_state().unwrap();
+        let prompt = Command::prompt_text(CommandId::new("cmd-prompt"), "hello");
+        let claude_profile = profiles.find("claude").unwrap();
+        let thread = Thread {
+            id: thread_id.clone(),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: None,
+        };
+        let runs_with = replacement::RunsWith::of(&thread, &claude_profile);
+        let continuation_key = profiles.continuation_key(&claude_profile);
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let saved_adapter = saved_adapter.clone();
+            let prompt = prompt.clone();
+            let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
+            move |tx| {
+                threads::create(tx, &thread)?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        thread_id: thread_id.clone(),
+                        paths,
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    },
+                )?;
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("session-1")),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id,
+                        adapter_state: saved_adapter,
+                        runs_with: Some(runs_with),
+                        stale: false,
+                    },
+                )?;
+                outbox::push(tx, &thread_id, &prompt)?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let make_batch = |saved: &StateBlob| {
+            let mut process = Process::new(
+                holder_id.clone(),
+                PathBuf::new(),
+                HarnessAdapter::restore(saved).unwrap(),
+                0,
+            );
+            process
+                .digest(Vec::new(), vec![prompt.clone()], now)
+                .unwrap()
+        };
+
+        // 1. Concurrent external catch-up marks the process stale -> prompt delivery aborts
+        //    without marking the prompt given or recording input bytes.
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| harness_sessions::mark_process_stale(tx, &thread_id)
+        })
+        .unwrap();
+        let batch = make_batch(&saved_adapter);
+        let (outcome, _) = db
+            .write_unpublished({
+                let thread_id = thread_id.clone();
+                let holder_id = holder_id.clone();
+                let profiles = profile_source.current();
+                move |tx| apply_batch(tx, &thread_id, &holder_id, Some(&profiles), batch, now)
+            })
+            .unwrap();
+        assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
+        let accepted = db.read(|c| outbox::accepted(c, &thread_id)).unwrap();
+        assert_eq!(accepted.len(), 1, "prompt must remain ungiven in outbox");
+        let unwritten = db.read(|c| outbox::unwritten(c, &thread_id)).unwrap();
+        assert!(unwritten.is_empty(), "prompt bytes must not be recorded");
+
+        // 2. Concurrent `ThreadFreshSession` sets `next_session` -> prompt delivery also aborts.
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE harness_sessions SET process_stale = 0 WHERE thread_id = ?1",
+                    [thread_id.as_str()],
+                )?;
+                threads::set_next_session(tx, &thread_id, Some(SessionStart::Fresh))
+            }
+        })
+        .unwrap();
+        let batch = make_batch(&saved_adapter);
+        let (outcome, _) = db
+            .write_unpublished({
+                let thread_id = thread_id.clone();
+                let holder_id = holder_id.clone();
+                let profiles = profile_source.current();
+                move |tx| apply_batch(tx, &thread_id, &holder_id, Some(&profiles), batch, now)
+            })
+            .unwrap();
+        assert!(matches!(outcome, IngestTx::Aborted(_)));
+
+        // 3. When the process is clean and eligible, prompt delivery commits normally.
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| threads::set_next_session(tx, &thread_id, None)
+        })
+        .unwrap();
+        let batch = make_batch(&saved_adapter);
+        let (outcome, _) = db
+            .write_unpublished({
+                let thread_id = thread_id.clone();
+                let holder_id = holder_id.clone();
+                let profiles = profile_source.current();
+                move |tx| apply_batch(tx, &thread_id, &holder_id, Some(&profiles), batch, now)
+            })
+            .unwrap();
+        assert!(matches!(outcome, IngestTx::Committed(_)));
+        let accepted = db.read(|c| outbox::accepted(c, &thread_id)).unwrap();
+        assert!(accepted.is_empty(), "prompt should now be marked given");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

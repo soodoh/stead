@@ -68,7 +68,14 @@ pub fn check_thread(
         return Ok(CatchUpOutcome::NoChange);
     };
 
-    let events = read_growth(database, thread_id, &snapshot, &*reader)?;
+    let events = match read_growth(database, thread_id, &snapshot, &*reader)? {
+        GrowthRead::None => return Ok(CatchUpOutcome::NoChange),
+        GrowthRead::RepairAnchor(repaired) => {
+            repair_last_anchor(database, thread_id, &snapshot, &repaired)?;
+            return Ok(CatchUpOutcome::NoChange);
+        }
+        GrowthRead::Events(events) => events,
+    };
     if events.is_empty() {
         return Ok(CatchUpOutcome::NoChange);
     }
@@ -183,6 +190,57 @@ fn read_snapshot(
     }))
 }
 
+/// Outcome of reading a session for growth past `snapshot.last_anchor`.
+enum GrowthRead {
+    /// No new events and no anchor repair needed.
+    None,
+    /// `last_anchor` was truncated away with no new events after the remaining known records;
+    /// heal `last_anchor` to the last surviving known anchor so future checks don't re-scan.
+    RepairAnchor(Anchor),
+    /// New events to import.
+    Events(Vec<SessionEvent>),
+}
+
+/// Repairs `harness_sessions.last_anchor` after truncation removed the previous anchor without
+/// adding new events, leaving `pending_rewind`, running processes, and the Thread log untouched.
+fn repair_last_anchor(
+    database: &Database,
+    thread_id: &ThreadId,
+    snapshot: &Snapshot,
+    repaired: &Anchor,
+) -> rusqlite::Result<()> {
+    if repaired == &snapshot.last_anchor {
+        return Ok(());
+    }
+    let thread_id = thread_id.clone();
+    let expected_index = snapshot.session_index;
+    let expected_native_id = snapshot.native_id.clone();
+    let expected_anchor = snapshot.last_anchor.clone();
+    let repaired = repaired.clone();
+    database.write(move |tx| {
+        if threads::get(tx, &thread_id)?.is_none()
+            || threads::next_session(tx, &thread_id)?.is_some()
+        {
+            return Ok(());
+        }
+        let Some(session) = harness_sessions::current_optional(tx, &thread_id)? else {
+            return Ok(());
+        };
+        if session.index != expected_index
+            || session.native_id.as_ref() != Some(&expected_native_id)
+            || session.last_anchor.as_ref() != Some(&expected_anchor)
+        {
+            return Ok(());
+        }
+        let state = harness_sessions::mapping(tx, &thread_id)?;
+        let waiting = outbox::accepted(tx, &thread_id)?;
+        if !state.is_between_turns(&waiting) {
+            return Ok(());
+        }
+        harness_sessions::set_last_anchor(tx, &thread_id, &repaired)
+    })
+}
+
 /// Reads any events added to the session past `snapshot.last_anchor`, falling back to a full
 /// session read if the anchor was truncated away.
 fn read_growth(
@@ -190,20 +248,21 @@ fn read_growth(
     thread_id: &ThreadId,
     snapshot: &Snapshot,
     reader: &dyn GrowthCheck,
-) -> rusqlite::Result<Vec<SessionEvent>> {
+) -> rusqlite::Result<GrowthRead> {
     let read = match reader.has_grown(&snapshot.native_id, &snapshot.last_anchor) {
-        Ok(false) => return Ok(Vec::new()),
+        Ok(false) => return Ok(GrowthRead::None),
         Ok(true) => reader.read(&snapshot.native_id, Some(&snapshot.last_anchor)),
         Err(error) => Err(error),
     };
     match read {
-        Ok(events) => Ok(events),
+        Ok(events) if events.is_empty() => Ok(GrowthRead::None),
+        Ok(events) => Ok(GrowthRead::Events(events)),
         Err(ReaderError::AnchorNotFound(_)) => {
             read_after_truncation(database, thread_id, snapshot, reader)
         }
         Err(error) => {
             log_reader_error(thread_id, &snapshot.native_id, &error);
-            Ok(Vec::new())
+            Ok(GrowthRead::None)
         }
     }
 }
@@ -216,7 +275,7 @@ fn read_after_truncation(
     thread_id: &ThreadId,
     snapshot: &Snapshot,
     reader: &dyn GrowthCheck,
-) -> rusqlite::Result<Vec<SessionEvent>> {
+) -> rusqlite::Result<GrowthRead> {
     let native_id = &snapshot.native_id;
     tracing::warn!(
         %thread_id,
@@ -227,27 +286,33 @@ fn read_after_truncation(
         Ok(events) => events,
         Err(error) => {
             log_reader_error(thread_id, native_id, &error);
-            return Ok(Vec::new());
+            return Ok(GrowthRead::None);
         }
     };
     if all.is_empty() {
-        return Ok(Vec::new());
+        return Ok(GrowthRead::None);
     }
     let known = database.read(|connection| {
         thread_log::session_anchors(connection, thread_id, snapshot.session_index)
     })?;
-    let start = all
-        .iter()
-        .rposition(|se| {
-            se.event.scope.is_none()
-                && se
-                    .event
-                    .anchor
-                    .as_ref()
-                    .is_some_and(|anchor| known.contains(&anchor.value))
-        })
-        .map_or(0, |last_known| last_known + 1);
-    Ok(all.into_iter().skip(start).collect())
+    let last_known = all.iter().rposition(|se| {
+        se.event.scope.is_none()
+            && se
+                .event
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| known.contains(&anchor.value))
+    });
+    let remaining_anchor = last_known.and_then(|idx| all[idx].event.anchor.clone());
+    let start = last_known.map_or(0, |idx| idx + 1);
+    let new_events: Vec<SessionEvent> = all.into_iter().skip(start).collect();
+    if !new_events.is_empty() {
+        Ok(GrowthRead::Events(new_events))
+    } else if let Some(anchor) = remaining_anchor {
+        Ok(GrowthRead::RepairAnchor(anchor))
+    } else {
+        Ok(GrowthRead::None)
+    }
 }
 
 /// Whether events read from storage while Steady's own Harness process is alive represent Turn or

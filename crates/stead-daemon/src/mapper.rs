@@ -575,7 +575,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             EventKind::TurnStarted { .. } => {
                 if self.state.turn_id.is_some() {
                     self.close_open_items();
-                    self.finish_turn(log::TurnOutcome::Failed);
+                    self.finish_synthetic_turn(log::TurnOutcome::Failed);
                 }
                 self.start_turn();
             }
@@ -630,6 +630,25 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
 
     fn finish_turn(&mut self, outcome: log::TurnOutcome) {
         self.create(ItemKind::TurnFinished { outcome });
+        self.state.turn_id = None;
+    }
+
+    /// Closes an unclosed Turn with no scope or anchor so an incoming event's anchor isn't
+    /// stamped onto the previous Turn's synthetic end.
+    fn finish_synthetic_turn(&mut self, outcome: log::TurnOutcome) {
+        let item = Item {
+            id: ItemId::new(self.id()),
+            turn_id: None,
+            scope: None,
+            session_index: self.state.session_index,
+            anchor: None,
+            origin: self.origin,
+            rewound_by: None,
+            resolution: None,
+            kind: ItemKind::TurnFinished { outcome },
+        };
+        let (item, _) = cut_new_item(item);
+        self.push(EntryBody::Create { item });
         self.state.turn_id = None;
     }
 

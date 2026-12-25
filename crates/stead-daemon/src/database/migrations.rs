@@ -322,6 +322,7 @@ pub const MIGRATIONS: &[&str] = &[
                     CASE WHEN tl.entry ->> '$.body.type' = 'create'
                          AND tl.entry ->> '$.body.item.scope' IS NULL
                          AND tl.entry ->> '$.body.item.session_index' = harness_sessions.session_index
+                         AND tl.entry ->> '$.body.item.anchor' IS NOT NULL
                          AND NOT EXISTS (
                              SELECT 1 FROM thread_log AS moved
                              WHERE moved.thread_id = tl.thread_id

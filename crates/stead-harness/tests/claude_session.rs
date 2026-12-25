@@ -817,6 +817,145 @@ fn a_failed_call_leaves_the_todo_list_alone() {
     );
 }
 
+#[test]
+fn subagent_task_tools_emit_unscoped_todos_without_subagent_anchor() {
+    use stead_harness::event::Anchor;
+
+    let mut adapter = running_subagent();
+
+    // Main-session TaskCreate preserves its main transcript anchor.
+    let main_events = todo_call(
+        &mut adapter,
+        "toolu_main_create",
+        "TaskCreate",
+        json!({"subject": "main task", "description": "main task"}),
+        "Task #1 created successfully: main task",
+        None,
+    );
+    let main_todo = main_events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::TodoUpdated { .. }))
+        .expect("main TaskCreate emits TodoUpdated");
+    assert_eq!(main_todo.scope, None);
+    assert_eq!(
+        main_todo.anchor,
+        Some(Anchor::claude_uuid("00000000-0000-4000-8000-000000000020"))
+    );
+
+    // Subagent TaskCreate, TaskUpdate, and TaskList update the shared session list with
+    // `scope: None` and `anchor: None` so their Subagent transcript UUIDs never overwrite the
+    // main session's last anchor.
+    let sub_call = |call_id: &str, name: &str, input: Value, uuid: &str| {
+        from_subagent(
+            "task-a",
+            "toolu_a",
+            uuid,
+            json!({"type": "tool_use", "id": call_id, "name": name, "input": input}),
+        )
+    };
+    let sub_result = |call_id: &str, output: &str, uuid: &str, whole: Option<Value>| {
+        let mut line = tool_result(uuid, call_id, json!(output), false);
+        line["parent_tool_use_id"] = "toolu_a".into();
+        line["agent_id"] = "task-a".into();
+        if let Some(whole) = whole {
+            line["tool_use_result"] = whole;
+        }
+        line
+    };
+
+    let sub_create_events = after(
+        &mut adapter,
+        &[
+            sub_call(
+                "toolu_sub_create",
+                "TaskCreate",
+                json!({"subject": "sub task", "description": "sub task"}),
+                "00000000-0000-4000-8000-000000000091",
+            ),
+            sub_result(
+                "toolu_sub_create",
+                "Task #2 created successfully: sub task",
+                "00000000-0000-4000-8000-000000000092",
+                None,
+            ),
+        ],
+    );
+    let sub_todo = sub_create_events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::TodoUpdated { .. }))
+        .expect("subagent TaskCreate emits TodoUpdated");
+    assert_eq!(sub_todo.scope, None);
+    assert_eq!(sub_todo.anchor, None);
+    assert_eq!(
+        sub_todo.kind,
+        EventKind::TodoUpdated {
+            items: vec![
+                todo("main task", TodoStatus::Pending),
+                todo("sub task", TodoStatus::Pending),
+            ]
+        }
+    );
+    let sub_tool_finished = sub_create_events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::ToolCallFinished { .. }))
+        .expect("subagent TaskCreate emits ToolCallFinished");
+    assert_eq!(sub_tool_finished.scope, Some(SubagentScope::new("toolu_a")));
+    assert_eq!(
+        sub_tool_finished.anchor,
+        Some(Anchor::claude_uuid("00000000-0000-4000-8000-000000000092"))
+    );
+
+    let sub_update_events = after(
+        &mut adapter,
+        &[
+            sub_call(
+                "toolu_sub_update",
+                "TaskUpdate",
+                json!({"taskId": "2", "status": "completed"}),
+                "00000000-0000-4000-8000-000000000093",
+            ),
+            sub_result(
+                "toolu_sub_update",
+                "Updated task #2 status",
+                "00000000-0000-4000-8000-000000000094",
+                None,
+            ),
+        ],
+    );
+    let sub_update_todo = sub_update_events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::TodoUpdated { .. }))
+        .expect("subagent TaskUpdate emits TodoUpdated");
+    assert_eq!(sub_update_todo.scope, None);
+    assert_eq!(sub_update_todo.anchor, None);
+
+    let sub_list_events = after(
+        &mut adapter,
+        &[
+            sub_call(
+                "toolu_sub_list",
+                "TaskList",
+                json!({}),
+                "00000000-0000-4000-8000-000000000095",
+            ),
+            sub_result(
+                "toolu_sub_list",
+                "#1 [pending] main task",
+                "00000000-0000-4000-8000-000000000096",
+                Some(json!({"tasks": [
+                    {"id": "1", "subject": "main task", "status": "pending"}
+                ]})),
+            ),
+        ],
+    );
+    let sub_list_todo = sub_list_events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::TodoUpdated { .. }))
+        .expect("subagent TaskList emits TodoUpdated");
+    assert_eq!(sub_list_todo.scope, None);
+    assert_eq!(sub_list_todo.anchor, None);
+}
+
 // --- Usage and limits ----------------------------------------------------------------------
 
 /// What Claude writes when it sends a request to the model.

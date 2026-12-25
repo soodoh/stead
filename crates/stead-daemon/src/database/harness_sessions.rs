@@ -280,17 +280,6 @@ pub fn start_process(
     Ok(())
 }
 
-/// What the process of a Thread's current Harness session runs with, if one runs and that was
-/// kept.
-pub fn runs_with(
-    connection: &Connection,
-    thread_id: &ThreadId,
-) -> rusqlite::Result<Option<RunsWith>> {
-    connection
-        .prepare_cached(current!("SELECT runs_with FROM harness_sessions"))?
-        .query_row([thread_id.as_str()], |row| json::get_optional(row, 0))
-}
-
 /// Records what the process of a Thread's current Harness session runs with, once it has been
 /// told of a change.
 pub fn set_runs_with(

@@ -1334,6 +1334,34 @@ fn truncated_session_and_migrated_database_catch_up_cleanly() {
             Follower::follow(viewer2, thread.thread_id.clone()).wait_for_turns(3),
             viewed
         );
+
+        // Truncating away Turn 3 without adding new Turns repairs `last_anchor` to `a1` without
+        // emitting an `ExternalCatchUp` item.
+        write_jsonl(
+            &claude_transcript_path(&home, &session_id),
+            &[
+                claude_user(&session_id, &u1, None, 1, "First"),
+                claude_assistant(&session_id, &a1, &u1, 2, "msg_1", "One"),
+            ],
+        );
+        let (viewer3, _) = home.connect();
+        assert_eq!(
+            Follower::follow(viewer3, thread.thread_id.clone()).wait_for_turns(3),
+            viewed
+        );
+        let db = rusqlite::Connection::open(home.paths().database()).unwrap();
+        db.busy_timeout(PATIENCE).unwrap();
+        let repaired_anchor: String = db
+            .query_row(
+                "SELECT last_anchor ->> '$.value' FROM harness_sessions WHERE thread_id = ?1",
+                [thread.thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            repaired_anchor, a1,
+            "truncation with no new Turns must heal last_anchor to the last surviving known anchor"
+        );
     }
 
     // 2. Database migrated from schema version 8 backfills `last_anchor` from existing Thread log

@@ -158,6 +158,7 @@ pub fn session_anchors(
                AND created.entry ->> '$.body.type' = 'create'
                AND created.entry ->> '$.body.item.scope' IS NULL
                AND created.entry ->> '$.body.item.session_index' = ?2
+               AND created.entry ->> '$.body.item.anchor' IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1
                    FROM thread_log AS moved
