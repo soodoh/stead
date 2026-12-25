@@ -1093,3 +1093,241 @@ fn a_session_from_before_profiles_is_resumed_and_belongs_to_claude() {
     let items = thread.wait_until("the switch", |items| !items.is_empty());
     assert_eq!(shape(&items), ["profile: claude to work (Handoff)"]);
 }
+
+#[test]
+fn options_during_a_pending_switch_use_the_target_harness_and_do_not_widen_the_running_turn() {
+    let home = Home::new();
+    let scenario = with_effort(Scenario::claude().with_turn(works()));
+    let claude = FakeClaude::install(&home, &scenario);
+    let pi = Scripted::install(&home, "pi", PI);
+    let _steady = home.start(options(&home));
+    let supervised = ThreadOptions {
+        access_level: Some(AccessLevel::Supervised),
+        ..ThreadOptions::default()
+    };
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(supervised));
+    thread.send("Go");
+    thread.wait_for_text("Working");
+
+    // Switching to pi requires full access, which must wait for the next process instead of
+    // widening the running supervised Claude Turn.
+    let switched = thread.set(ThreadOptions {
+        profile: Some("pi".to_owned()),
+        access_level: Some(AccessLevel::FullAccess),
+        ..ThreadOptions::default()
+    });
+    assert_eq!(switched.profile, "pi");
+    assert_eq!(switched.access_level, AccessLevel::FullAccess);
+
+    // Further requests while the switch waits are checked against pi, not the running Claude.
+    for unsupported in [
+        ThreadOptions {
+            plan_mode: Some(true),
+            ..ThreadOptions::default()
+        },
+        ThreadOptions {
+            access_level: Some(AccessLevel::Supervised),
+            ..ThreadOptions::default()
+        },
+    ] {
+        assert_eq!(
+            refusal(thread.try_set(unsupported.clone())),
+            ErrorCode::UnsupportedOption,
+            "{unsupported:?}"
+        );
+    }
+    thread.interrupt();
+    thread.wait_for_turns(1);
+    assert!(
+        !claude
+            .received()
+            .iter()
+            .any(|line| line.starts_with("set_permission_mode")),
+        "{:?}",
+        claude.received()
+    );
+
+    // In reverse: while a switch from pi to Claude waits, Claude's options are accepted even
+    // though pi's live capabilities lack SetModel, and Claude launches with them.
+    thread.send("go");
+    let started = |items: &[Item]| {
+        items
+            .iter()
+            .filter(|it| it.kind == ItemKind::TurnStarted)
+            .count()
+    };
+    thread.wait_until("the pi Turn", |items| started(items) == 2);
+    thread.set(on_profile("claude"));
+    let updated = thread.set(ThreadOptions {
+        model: Some("opus".to_owned()),
+        ..ThreadOptions::default()
+    });
+    assert_eq!(updated.model.as_deref(), Some("opus"));
+    claude.script(&turns(&["On Claude"]));
+    thread.send("Next");
+    thread.interrupt();
+    let items = thread.wait_for_turns(3);
+    assert_eq!(shape(&items).last().unwrap(), "completed");
+    assert_eq!(pi.launches(), 1);
+    assert_eq!(
+        session_after(&claude.launches()[1].1, "--model").as_deref(),
+        Some("opus")
+    );
+}
+
+#[test]
+fn changing_a_profiles_harness_in_plan_mode_refuses_launch_instead_of_dropping_plan_mode() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(works()));
+    let pi = Scripted::install(&home, "pi", PI);
+    configure(&home, "[profiles.work]\nharness = \"claude\"");
+    let _steady = home.start(options(&home));
+    let plan = ThreadOptions {
+        profile: Some("work".to_owned()),
+        plan_mode: Some(true),
+        ..ThreadOptions::default()
+    };
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(plan));
+    thread.send("Go");
+    thread.wait_for_text("Working");
+
+    // Reload changes `work` from Claude to pi while the Claude Turn still runs in plan mode.
+    reconfigure(&home, "[profiles.work]\nharness = \"pi\"");
+    assert_eq!(
+        refusal(thread.try_set(ThreadOptions {
+            plan_mode: Some(true),
+            ..ThreadOptions::default()
+        })),
+        ErrorCode::UnsupportedOption
+    );
+    claude.script(&turns(&[]));
+    thread.send("After reload");
+    thread.interrupt();
+    let items = thread.wait_for_turns(2);
+    let said = shape(&items);
+    assert!(
+        said.iter()
+            .any(|item| item.starts_with("notice: ") && item.contains("plan mode")),
+        "{said:?}"
+    );
+    assert_eq!(said.last().unwrap(), "failed");
+    assert_eq!(pi.launches(), 0);
+}
+
+#[test]
+fn pi_starts_a_new_session_after_a_refused_first_prompt_or_handled_command() {
+    let refused_then_ok = r#"
+        *'"get_state"'*)
+            say '{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}"}'
+            say '{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1","sessionFile":"/s.jsonl"}}';;
+        *'--session p-1'*) ;;
+        *'"prompt"'*)
+            case "$*" in
+                *--model*)
+                    say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+                    say '{"type":"agent_start"}'
+                    say '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Hi"}],"timestamp":1}}'
+                    say '{"type":"message_start","message":{"role":"assistant","content":[],"provider":"p","model":"m","timestamp":2}}'
+                    say '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Fixed"}],"provider":"p","model":"m","stopReason":"stop","timestamp":3}}'
+                    say '{"type":"agent_settled","aborted":false}';;
+                *)
+                    case "$line" in
+                        *'/cmd'*) say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}';;
+                        *) say '{"id":'"$id"',"type":"response","command":"prompt","success":false,"error":"No API key"}';;
+                    esac;;
+            esac;;
+    "#;
+    // Both a refused first prompt and an extension-handled command leave no session file.
+    for first in ["Hi", "/cmd"] {
+        let home = Home::new();
+        let pi = Scripted::install(&home, "pi", refused_then_ok);
+        let _steady = home.start(options(&home));
+        let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+        thread.send(first);
+        let expected = if first == "/cmd" {
+            TurnOutcome::Completed
+        } else {
+            TurnOutcome::Failed
+        };
+        assert_eq!(outcomes(&thread.wait_for_turns(1)), [expected], "{first}");
+
+        thread.set(ThreadOptions {
+            model: Some("p/good".to_owned()),
+            ..ThreadOptions::default()
+        });
+        wait_for_no_process(&home);
+        thread.send("Hi");
+        let items = thread.wait_for_turns(2);
+        assert_eq!(shape(&items).last().unwrap(), "completed", "{first}");
+        let launches = pi.beside("launches");
+        assert_eq!(launches.len(), 2, "{first}: {launches:?}");
+        assert!(
+            !launches[1].contains("--session "),
+            "{first}: must not resume unsaved session: {}",
+            launches[1]
+        );
+        let first_id = session_after(&launches[0], "--session-id");
+        let second_id = session_after(&launches[1], "--session-id");
+        assert!(
+            second_id.is_some() && second_id != first_id,
+            "{first}: {launches:?}"
+        );
+    }
+}
+
+#[test]
+fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
+    let home = Home::new();
+    let agent = Scripted::install(&home, "gemini", &acp_agent(false));
+    configure(&home, "[profiles.gemini-two]\nharness = \"gemini\"");
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("gemini")));
+    thread.send("Hi");
+    thread.wait_for_turns(1);
+    thread.set(on_profile("gemini-two"));
+    wait_for_no_process(&home);
+    thread.send("Again");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(
+        shape(&items)[4..],
+        [
+            "profile: gemini to gemini-two (Handoff)",
+            "user: Again",
+            "started",
+            "assistant: Hello",
+            "completed"
+        ]
+    );
+    assert_eq!(sessions(&items)[4..], [1; 5]);
+    assert_eq!(agent.sent("session/new").len(), 2);
+
+    // Switching back during a Turn also stays a Handoff, never claiming Native.
+    let home = Home::new();
+    let agent = Scripted::install(
+        &home,
+        "gemini",
+        &acp_agent(false).replace(
+            r#"*'"session/prompt"'*) say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}'
+        "#,
+            r#"*'"session/prompt"'*) pid="$id"; say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working"}}}}'; read -r cancel; say '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"cancelled"}}';;
+        *'"never"'*) "#,
+        ),
+    );
+    configure(&home, "[profiles.gemini-two]\nharness = \"gemini\"");
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("gemini")));
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    thread.set(on_profile("gemini-two"));
+    thread.set(on_profile("gemini"));
+    thread.interrupt();
+    let items = thread.wait_for_turns(1);
+    assert_eq!(
+        shape(&items)[3..5],
+        [
+            "profile: gemini to gemini-two (Handoff)",
+            "profile: gemini-two to gemini (Handoff)"
+        ]
+    );
+    assert_eq!(agent.sent("session/new").len(), 1);
+}

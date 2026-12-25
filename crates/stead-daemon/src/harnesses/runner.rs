@@ -670,6 +670,7 @@ impl Process {
             written,
             given,
             held: self.adapter.held_commands(),
+            saves_session: self.adapter.has_saved_session(),
             events,
             inputs,
             adapter_state: self.adapter.save_state()?,

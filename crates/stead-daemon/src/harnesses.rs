@@ -29,6 +29,7 @@ use crate::upgrade::Upgrader;
 pub mod adapter;
 mod ingest;
 mod launch;
+pub use launch::can_resume;
 pub mod replacement;
 mod runner;
 

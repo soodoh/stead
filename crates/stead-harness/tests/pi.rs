@@ -3033,3 +3033,39 @@ fn the_end_of_the_output_settles_everything_open() {
         ]
     );
 }
+
+#[test]
+fn only_a_turn_that_pi_started_marks_the_session_saved() {
+    let mut adapter = started();
+    assert!(!adapter.has_saved_session());
+    send(&mut adapter, "cmd-1", prompt("/cmd"));
+    feed(&mut adapter, &[disposition("cmd-1", "handled")]);
+    assert!(!adapter.has_saved_session());
+
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("hi"));
+    feed(
+        &mut adapter,
+        &[
+            json!({"id": "cmd-1", "type": "response", "command": "prompt", "success": false, "error": "no key"}),
+        ],
+    );
+    assert!(!adapter.has_saved_session());
+    let _ = adapter.drain_outputs();
+
+    send(&mut adapter, "cmd-2", prompt("hi"));
+    feed(
+        &mut adapter,
+        &[disposition("cmd-2", "started"), agent_start()],
+    );
+    assert!(adapter.has_saved_session());
+    let _ = adapter.drain_outputs();
+    feed(&mut adapter, &[settled(false)]);
+    assert!(adapter.has_saved_session());
+    let _ = adapter.drain_outputs();
+
+    // Switching to a new session between Turns clears it again.
+    let switched = report(&json!({"type": "session", "id": "other", "version": "1.10.0"}));
+    feed(&mut adapter, &[switched]);
+    assert!(!adapter.has_saved_session());
+}

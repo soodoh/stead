@@ -140,6 +140,11 @@ impl HarnessAdapter {
         with!(self, adapter => adapter.held_commands())
     }
 
+    /// [`Adapter::has_saved_session`].
+    pub fn has_saved_session(&self) -> bool {
+        with!(self, adapter => adapter.has_saved_session())
+    }
+
     /// [`Adapter::tick`].
     pub fn tick(&mut self, now: ClockTick) {
         with!(self, adapter => adapter.tick(now));

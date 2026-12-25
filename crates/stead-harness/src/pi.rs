@@ -161,6 +161,10 @@ pub struct PiAdapter {
     /// after something started to wait.
     #[serde(default)]
     answer_deadline: Option<ClockTick>,
+    /// Whether pi has started a Turn of its own in the current session, so its session file exists
+    /// to resume. A Turn made up for an untaken message leaves this `false`.
+    #[serde(default)]
+    session_saved: bool,
 }
 
 /// How long an interrupt or a withdrawal waits for pi to acknowledge what it was sent. pi takes
@@ -468,6 +472,7 @@ impl PiAdapter {
             interrupted: Vec::new(),
             due_abort: None,
             answer_deadline: None,
+            session_saved: false,
         };
         adapter.request_own(Request::State, |id| json!({"id": id, "type": "get_state"}));
         adapter
@@ -551,7 +556,7 @@ impl PiAdapter {
             WireEvent::Response(response) => self.handle_response(response, raw),
             WireEvent::AgentStart => {
                 self.is_taking = true;
-                self.ensure_turn();
+                self.ensure_real_turn();
             }
             WireEvent::AgentSettled { aborted } => self.finish_turn(aborted),
             WireEvent::MessageStart { message } => {
@@ -561,7 +566,7 @@ impl PiAdapter {
                 }
                 if let wire::Message::Assistant(message) = message {
                     self.is_taking = false;
-                    self.ensure_turn();
+                    self.ensure_real_turn();
                     self.close_message();
                     self.message = Some(StreamingMessage {
                         timestamp: message.timestamp,
@@ -892,6 +897,7 @@ impl PiAdapter {
                     SwitchCause::Harness
                 };
                 self.calls_anchor = None;
+                self.session_saved = self.turn.is_some();
                 self.emit(None, EventKind::SessionSwitched { from, to, cause });
             }
             wire::Report::Entry {
@@ -1008,6 +1014,12 @@ impl PiAdapter {
     fn withdraw_dialog(&mut self, id: &str) {
         let request_id = RequestId::new(id);
         self.emit(None, EventKind::RequestWithdrawn { request_id });
+    }
+
+    /// Starts a Turn that pi itself began, so pi has something in its session file to resume.
+    fn ensure_real_turn(&mut self) {
+        self.session_saved = true;
+        self.ensure_turn();
     }
 
     /// Starts a Turn unless one is running.
@@ -1230,6 +1242,7 @@ impl PiAdapter {
     fn finish_message(&mut self, message: wire::Message) {
         match message {
             wire::Message::User(message) => {
+                self.session_saved = true;
                 let command_id = self.next_messages.pop_front().flatten();
                 let prompt = command_id.and_then(|command_id| self.take_prompt(&command_id));
                 let command_id = prompt.and_then(|prompt| prompt.sender());
@@ -1251,7 +1264,7 @@ impl PiAdapter {
     }
 
     fn finish_assistant_message(&mut self, message: wire::AssistantMessage) {
-        self.ensure_turn();
+        self.ensure_real_turn();
         self.usage.add(message.usage);
         self.usage.model = Some(format!("{}/{}", message.provider, message.model));
         self.turn = Some(match message.stop_reason {
@@ -1326,7 +1339,7 @@ impl PiAdapter {
     }
 
     fn start_call(&mut self, call_id: String, tool_name: String, input: Value) {
-        self.ensure_turn();
+        self.ensure_real_turn();
         let started = tools::started(&call_id, tool_name.clone(), input);
         let call = OpenCall {
             tool_name,
@@ -1812,6 +1825,10 @@ impl Adapter for PiAdapter {
             .chain(withdrawals.map(|withdrawal| &withdrawal.command_id))
             .cloned()
             .collect()
+    }
+
+    fn has_saved_session(&self) -> bool {
+        self.session_saved
     }
 
     /// Withdraws the dialogs that pi has stopped waiting for, and stops waiting for messages that

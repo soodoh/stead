@@ -499,6 +499,13 @@ pub trait Adapter: Sized {
         Vec::new()
     }
 
+    /// Whether the Harness has started a Turn of its own in the current session, so there is a
+    /// session to resume. An adapter that makes up a Turn for a message the Harness never took
+    /// (such as a refused prompt or a handled command) leaves this `false`.
+    fn has_saved_session(&self) -> bool {
+        true
+    }
+
     /// Advances the adapter's logical clock to `now`.
     fn tick(&mut self, now: ClockTick);
 

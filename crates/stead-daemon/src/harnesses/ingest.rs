@@ -29,6 +29,8 @@ pub struct Batch {
     pub given: Vec<CommandId>,
     /// The commands the adapter keeps for later, whenever it was given them.
     pub held: Vec<CommandId>,
+    /// Whether the Harness has started a Turn of its own in its current session.
+    pub saves_session: bool,
     /// What the Harness did.
     pub events: Vec<Event>,
     /// What the adapter wants written.
@@ -77,10 +79,29 @@ pub fn apply(
     outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
+    record_events(tx, thread_id, &batch.events, batch.saves_session, now)?;
+    if let Some(end) = batch.end {
+        settle(tx, thread_id, Some(holder_id), end, None, now)?;
+    }
+    Ok(())
+}
 
+/// Appends what a batch's `events` map to, and records what they change on the current Harness
+/// session. `saves_session` tells whether a `TurnStarted` means the Harness has a session to
+/// resume.
+pub fn record_events(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    events: &[Event],
+    saves_session: bool,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
     let mut state = harness_sessions::mapping(tx, thread_id)?;
     let mut ids = Ids::new(now);
-    for event in &batch.events {
+    for event in events {
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
         append(tx, thread_id, mapped.entries, now)?;
@@ -88,7 +109,9 @@ pub fn apply(
             harness_sessions::report(tx, thread_id, &update)?;
         }
         match &event.kind {
-            EventKind::TurnStarted => harness_sessions::set_resumable(tx, thread_id)?,
+            EventKind::TurnStarted if saves_session => {
+                harness_sessions::set_resumable(tx, thread_id)?;
+            }
             EventKind::SessionSwitched { to, cause, .. } if *cause != SwitchCause::Fork => {
                 harness_sessions::follow(tx, thread_id, to, state.is_in_turn())?;
             }
@@ -96,11 +119,7 @@ pub fn apply(
         }
     }
     ids.check()?;
-    save(tx, thread_id, &state)?;
-    if let Some(end) = batch.end {
-        settle(tx, thread_id, Some(holder_id), end, None, now)?;
-    }
-    Ok(())
+    save(tx, thread_id, &state)
 }
 
 /// Commits the end of a process that can't say so itself.

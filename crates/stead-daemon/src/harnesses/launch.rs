@@ -87,6 +87,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             for input in &opening.inputs {
                 outbox::record_input(tx, &thread_id, input)?;
             }
+            ingest::record_events(tx, &thread_id, &opening.events, opening.saves_session, now)?;
             Ok(())
         }
     })?;
@@ -161,6 +162,9 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
     let build = || -> Result<(HarnessAdapter, SpawnSpec), Error> {
         let cwd = PathBuf::from(&thread.cwd);
         let adapter = HarnessAdapter::new(protocol, &cwd, &session)?;
+        if thread.plan_mode && !adapter.static_capabilities().supports(Capability::PlanMode) {
+            return Err(LaunchError::Unsupported("plan mode".to_owned()).into());
+        }
         let request = HeadlessLaunchRequest {
             session: session.clone(),
             access_level: adapter::access_level(thread.access_level),
@@ -188,7 +192,7 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
 
 /// Whether a process launched with this Continuation key can go on with the session. It can't
 /// when the profile's home has changed, or when the agent said that it can't resume any.
-fn can_resume(session: &HarnessSession, key: &ContinuationKey, profiles: &Profiles) -> bool {
+pub fn can_resume(session: &HarnessSession, key: &ContinuationKey, profiles: &Profiles) -> bool {
     let capabilities = session.capabilities.as_ref();
     capabilities.is_none_or(|it| it.supports(Capability::Resume))
         && match &session.continuation_key {
