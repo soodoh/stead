@@ -1,7 +1,7 @@
 //! Projects: git repository lifecycle, cwd resolution via `git rev-parse --git-common-dir`,
 //! remote URL normalization, and missing/restored directory tracking.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use stead_protocol::Timestamp;
 use stead_protocol::project::{Project, ProjectId};
@@ -17,26 +17,41 @@ use stead_protocol::request::{
     ErrorCode, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
 };
 use stead_protocol::server::DedupeKey;
+use stead_protocol::settings::SettingsRevision;
 
 use crate::connections::Clock;
 use crate::database::projects::RemoteUpdate;
 use crate::database::{Database, WriteTx, dedupe, projects as db_projects, threads as db_threads};
 use crate::profile::{ProfileSource, expand_home};
-use crate::settings::files::SettingsFiles;
-use crate::settings::sections::ProjectClones;
+use crate::settings::files::{Changing, SettingsFiles};
+use crate::settings::sections::{ProjectClones, ProjectRoot, ProjectRoots};
 use crate::settings::watch::SettingsReloader;
 use crate::threads::{check_text, fresh_id, refuse};
 use crate::upgrade::Upgrader;
 
 pub mod git;
+pub mod roots;
 
 /// How often the background monitor checks whether any registered Project's directory vanished
 /// or returned.
 const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How many times `project_move` retries an internal `steady.toml` CAS rewrite after an external
+/// Trailing debounce window for Project-root filesystem events.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Maximum wait before flushing a continuous burst of filesystem events.
+const MAX_WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Maximum number of queued monitor events drained per loop iteration so continuous bursts cannot
+/// starve debounce flushing or reconciliation.
+const MAX_DRAIN_BATCH: usize = 1024;
+
+/// How long to wait before retrying a `.git` directory that was not yet a ready git repository.
+const UNREADY_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How many times Project mutations retry an internal `steady.toml` CAS rewrite after an external
 /// edit races with it.
-const MOVE_CAS_ATTEMPTS: usize = 3;
+const SETTINGS_CAS_ATTEMPTS: usize = 3;
 
 /// What the mutating Project requests reach Steady through.
 #[derive(Clone)]
@@ -56,10 +71,12 @@ pub struct ProjectContext {
 }
 
 /// The `project_clone` requests under way. A repeat of one, on another connection, waits for it
-/// and gets its outcome.
+/// and gets its outcome, and root discovery skips any active clone's destination until the clone
+/// finishes registering its Project.
 #[derive(Default)]
 pub struct Clones {
     under_way: Mutex<HashSet<DedupeKey>>,
+    targets: Mutex<HashMap<PathBuf, usize>>,
     ended: Condvar,
     stopping: AtomicBool,
 }
@@ -75,6 +92,23 @@ impl Clones {
         self.stopping.load(Ordering::SeqCst)
     }
 
+    /// Whether a `project_clone` is currently writing or registering a repository at `path`.
+    pub(crate) fn is_target(&self, path: &Path) -> bool {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(path)
+    }
+
+    fn reserve_target(&self, target: PathBuf) -> CloneTarget<'_> {
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        *targets.entry(target.clone()).or_insert(0) += 1;
+        CloneTarget {
+            clones: self,
+            target,
+        }
+    }
+
     fn begin(&self, key: DedupeKey) -> Cloning<'_> {
         let under_way = self
             .under_way
@@ -85,6 +119,29 @@ impl Clones {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key);
         Cloning { clones: self, key }
+    }
+}
+
+/// Keeps a canonical destination path hidden from Project-root discovery while `project_clone` is
+/// cloning into it and inserting the Project.
+struct CloneTarget<'a> {
+    clones: &'a Clones,
+    target: PathBuf,
+}
+
+impl Drop for CloneTarget<'_> {
+    fn drop(&mut self) {
+        let mut targets = self
+            .clones
+            .targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = targets.get_mut(&self.target) {
+            *count -= 1;
+            if *count == 0 {
+                targets.remove(&self.target);
+            }
+        }
     }
 }
 
@@ -234,16 +291,117 @@ fn refresh_remotes(database: &Database, now: Timestamp) -> rusqlite::Result<()> 
     Ok(())
 }
 
-/// Watches registered Projects' directories for vanishing and reappearing until dropped.
+/// What wakes the background Projects monitor thread.
+enum MonitorEvent {
+    /// `steady.toml` reloaded (roots, depths, or excludes may have changed).
+    SettingsChanged,
+    /// A non-access filesystem event arrived from `notify`, carrying any removed or renamed
+    /// paths whose watches may have been invalidated by the OS.
+    WatchEvent { stale_paths: Vec<PathBuf> },
+    /// `notify` signaled a rescan (`Flag::Rescan`) or emitted an error.
+    RescanRequired,
+    /// Stop the monitor thread.
+    Stop,
+}
+
+/// Watches configured `[[projects.roots]]` for new or vanished repositories and polls persisted
+/// Projects' directories for vanishing and reappearing until dropped.
 pub struct Monitor {
-    stop: Option<Sender<()>>,
+    stop: Option<Sender<MonitorEvent>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Monitor {
-    /// Starts the background monitor thread.
-    pub fn start(database: Arc<Database>, clock: Clock) -> io::Result<Self> {
-        let (stop, stopped) = mpsc::channel();
+    /// Starts the background monitor thread using the platform's recommended `notify` watcher:
+    /// scans configured `[[projects.roots]]` synchronously before returning, watches them down
+    /// to `depth` with debouncing and overflow rescan, reacts to settings reloads, and polls
+    /// persisted Projects for vanished/returned directories.
+    pub fn start(
+        database: Arc<Database>,
+        clock: Clock,
+        profiles: ProfileSource,
+        settings_reloader: SettingsReloader,
+        clones: Arc<Clones>,
+    ) -> io::Result<Self> {
+        Self::start_with_watcher(
+            database,
+            clock,
+            profiles,
+            settings_reloader,
+            clones,
+            notify::recommended_watcher,
+        )
+    }
+
+    /// Starts the background monitor thread with a caller-supplied `notify::Watcher` factory.
+    pub fn start_with_watcher<W, F>(
+        database: Arc<Database>,
+        clock: Clock,
+        profiles: ProfileSource,
+        settings_reloader: SettingsReloader,
+        clones: Arc<Clones>,
+        make_watcher: F,
+    ) -> io::Result<Self>
+    where
+        W: notify::Watcher + Send + 'static,
+        F: FnOnce(Box<dyn FnMut(notify::Result<notify::Event>) + Send>) -> notify::Result<W>,
+    {
+        let (tx, rx) = mpsc::channel::<MonitorEvent>();
+        let watch_tx = tx.clone();
+        let handler: Box<dyn FnMut(notify::Result<notify::Event>) + Send> =
+            Box::new(move |result| match result {
+                Ok(event) if event.need_rescan() => {
+                    tracing::warn!(
+                        "Project root watcher requested a rescan; scheduling full rescan"
+                    );
+                    let _ = watch_tx.send(MonitorEvent::RescanRequired);
+                }
+                Ok(event) => {
+                    if !matches!(event.kind, notify::EventKind::Access(_)) {
+                        let stale_paths = match event.kind {
+                            notify::EventKind::Remove(_)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
+                                event.paths
+                            }
+                            _ => Vec::new(),
+                        };
+                        let _ = watch_tx.send(MonitorEvent::WatchEvent { stale_paths });
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Project root watcher error; scheduling full rescan");
+                    let _ = watch_tx.send(MonitorEvent::RescanRequired);
+                }
+            });
+        let watcher = make_watcher(handler).map_err(io::Error::other)?;
+
+        let settings_tx = tx.clone();
+        let last_roots: Mutex<Option<Vec<ProjectRoot>>> = Mutex::new(None);
+        profiles.settings.subscribe(move |settings| {
+            let roots = &settings.get::<ProjectRoots>().roots;
+            let mut last = last_roots.lock().unwrap_or_else(PoisonError::into_inner);
+            match last.as_ref() {
+                None => *last = Some(roots.clone()),
+                Some(previous) if previous == roots => {}
+                Some(_) => {
+                    *last = Some(roots.clone());
+                    let _ = settings_tx.send(MonitorEvent::SettingsChanged);
+                }
+            }
+        });
+
+        let mut root_state = roots::WatchState::new(
+            watcher,
+            Arc::clone(&database),
+            Arc::clone(&clock),
+            profiles,
+            settings_reloader,
+            clones,
+        );
+        if let Err(error) = root_state.sync(false, &BTreeSet::new()) {
+            tracing::warn!(%error, "cannot scan Project roots at startup");
+        }
+
         let thread = thread::Builder::new()
             .name("steady-projects".to_owned())
             .spawn(move || {
@@ -253,26 +411,160 @@ impl Monitor {
                 if let Err(error) = caught_up {
                     tracing::warn!(%error, "cannot catch up with the Projects' repositories");
                 }
-                loop {
-                    match stopped.recv_timeout(MONITOR_INTERVAL) {
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                    if let Err(error) = reconcile(&database, clock()) {
-                        tracing::warn!(%error, "cannot reconcile Project directories");
-                    }
-                }
+                run_monitor_loop(rx, &database, &clock, &mut root_state);
             })?;
         Ok(Self {
-            stop: Some(stop),
+            stop: Some(tx),
             thread: Some(thread),
         })
     }
 }
 
+/// Timers and pending watch invalidations managed by [`run_monitor_loop`].
+struct LoopTimers {
+    next_reconcile: Instant,
+    debounce_until: Option<Instant>,
+    debounce_max: Option<Instant>,
+    next_unready_retry: Option<Instant>,
+    stale_paths: BTreeSet<PathBuf>,
+}
+
+impl LoopTimers {
+    fn new(has_unready: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            next_reconcile: now + MONITOR_INTERVAL,
+            debounce_until: None,
+            debounce_max: None,
+            next_unready_retry: has_unready.then_some(now + UNREADY_RETRY_INTERVAL),
+            stale_paths: BTreeSet::new(),
+        }
+    }
+
+    fn next_wait(&self) -> Duration {
+        let now = Instant::now();
+        let deadline = [
+            Some(self.next_reconcile),
+            self.debounce_until,
+            self.next_unready_retry,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(now + MONITOR_INTERVAL);
+        deadline.saturating_duration_since(now)
+    }
+
+    fn flush_sync<W: notify::Watcher>(
+        &mut self,
+        root_state: &mut roots::WatchState<W>,
+        database: &Database,
+        clock: &Clock,
+        rebuild: bool,
+    ) {
+        self.debounce_until = None;
+        self.debounce_max = None;
+        let stale = std::mem::take(&mut self.stale_paths);
+        if let Err(error) = root_state.sync(rebuild, &stale) {
+            tracing::warn!(%error, "cannot scan Project roots");
+        }
+        if let Err(error) = reconcile(database, clock()) {
+            tracing::warn!(%error, "cannot reconcile Project directories");
+        }
+        let after = Instant::now();
+        self.next_reconcile = after + MONITOR_INTERVAL;
+        self.next_unready_retry = root_state
+            .has_unready()
+            .then_some(after + UNREADY_RETRY_INTERVAL);
+    }
+}
+
+fn run_monitor_loop<W: notify::Watcher>(
+    rx: mpsc::Receiver<MonitorEvent>,
+    database: &Database,
+    clock: &Clock,
+    root_state: &mut roots::WatchState<W>,
+) {
+    let mut timers = LoopTimers::new(root_state.has_unready());
+
+    loop {
+        match rx.recv_timeout(timers.next_wait()) {
+            Ok(MonitorEvent::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(first) => {
+                let mut immediate_sync = false;
+                let mut rebuild_watches = false;
+                let mut saw_watch_event = false;
+                let mut classify = |event: MonitorEvent| {
+                    match event {
+                        MonitorEvent::Stop => return true,
+                        MonitorEvent::SettingsChanged => immediate_sync = true,
+                        MonitorEvent::RescanRequired => {
+                            immediate_sync = true;
+                            rebuild_watches = true;
+                        }
+                        MonitorEvent::WatchEvent { stale_paths } => {
+                            saw_watch_event = true;
+                            timers.stale_paths.extend(stale_paths);
+                        }
+                    }
+                    false
+                };
+                if classify(first) {
+                    return;
+                }
+                for _ in 0..MAX_DRAIN_BATCH {
+                    let Ok(extra) = rx.try_recv() else {
+                        break;
+                    };
+                    if classify(extra) {
+                        return;
+                    }
+                }
+                if immediate_sync {
+                    timers.flush_sync(root_state, database, clock, rebuild_watches);
+                } else if saw_watch_event {
+                    let event_at = Instant::now();
+                    let max_at = *timers
+                        .debounce_max
+                        .get_or_insert(event_at + MAX_WATCH_DEBOUNCE);
+                    if event_at >= max_at {
+                        timers.flush_sync(root_state, database, clock, false);
+                    } else {
+                        timers.debounce_until = Some((event_at + WATCH_DEBOUNCE).min(max_at));
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                if timers.debounce_until.is_some_and(|at| now >= at) {
+                    timers.flush_sync(root_state, database, clock, false);
+                } else if timers.next_unready_retry.is_some_and(|at| now >= at) {
+                    if let Err(error) = root_state.retry_unready() {
+                        tracing::warn!(%error, "cannot retry Project root candidates");
+                    }
+                    timers.next_unready_retry = root_state
+                        .has_unready()
+                        .then_some(Instant::now() + UNREADY_RETRY_INTERVAL);
+                } else if now >= timers.next_reconcile {
+                    if root_state.has_unwatched_existing_root() {
+                        timers.flush_sync(root_state, database, clock, false);
+                    } else {
+                        if let Err(error) = reconcile(database, clock()) {
+                            tracing::warn!(%error, "cannot reconcile Project directories");
+                        }
+                        timers.next_reconcile = Instant::now() + MONITOR_INTERVAL;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Monitor {
     fn drop(&mut self) {
-        drop(self.stop.take());
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(MonitorEvent::Stop);
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -360,7 +652,7 @@ fn insert_project(
 
 /// Links every Thread that is in no Project to the one its directory is in, if there is one. A
 /// Thread that is created from now on finds its Project itself.
-fn link_threads(database: &Database) -> rusqlite::Result<()> {
+pub(crate) fn link_threads(database: &Database) -> rusqlite::Result<()> {
     let (paths, unlinked) = database.read(|connection| {
         Ok((
             db_projects::paths(connection)?,
@@ -442,10 +734,14 @@ fn clone_project(
 
     let known = ctx.database.read(db_projects::paths)?;
     let attempt = fresh_id(now)?.to_string();
+    // Held across `git::clone`, `prepare_existing_repo`, and the database write so Project-root
+    // discovery cannot register the newly cloned repository before `clone_project` does.
+    let mut _clone_target = None;
     let cloned = check_optional_title(title.as_deref())
         .and_then(|()| clone_target(&ctx.profiles, &source, destination.as_deref()))
         .and_then(|(url, target)| {
-            check_vacant(&target, &known)?;
+            let canonical_target = check_vacant(&target, &known)?;
+            _clone_target = Some(ctx.clones.reserve_target(canonical_target));
             let home = (ctx.profiles.variables)("HOME");
             let request = key.client_request_id.to_string();
             let is_stopping = || ctx.clones.is_stopping();
@@ -527,8 +823,9 @@ fn clone_target(
 }
 
 /// Refuses to clone into `target` when something is there, or when one of the `known` Projects
-/// has its repository there, even if that is missing now. It makes the directory `target` goes in.
-fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<(), RequestError> {
+/// has its repository there, even if that is missing now. It makes the directory `target` goes in
+/// and returns the canonical path `target` will occupy.
+fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<PathBuf, RequestError> {
     let failed = |message: String| refusal(ErrorCode::CloneFailed, message);
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(failed(
@@ -557,7 +854,7 @@ fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<(), RequestEr
             target.display()
         )));
     }
-    Ok(())
+    Ok(path)
 }
 
 fn rename(
@@ -621,7 +918,7 @@ fn move_project(
     let mut rewrote_settings = None;
     if prepared.path != old_project.path {
         let mut last_error = None;
-        for _ in 0..MOVE_CAS_ATTEMPTS {
+        for _ in 0..SETTINGS_CAS_ATTEMPTS {
             let rewrite = ctx.settings.text().and_then(|(base, text)| {
                 if text.is_empty() {
                     Ok(None)
@@ -694,29 +991,33 @@ fn remove(
     force: bool,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let outcome = ctx.database.write(move |tx| {
-        dedupe::once(tx, &key, now, |tx| {
+    remove_or_delete(
+        ctx,
+        key,
+        project_id,
+        now,
+        |connection, project_id| {
+            let Some(project) = db_projects::get(connection, project_id)? else {
+                return Ok(Err(unknown_project()));
+            };
+            let thread_count = db_threads::count_by_project(connection, project_id)?;
+            if thread_count > 0 && !force {
+                return Ok(Err(project_has_threads(thread_count)));
+            }
+            Ok(Ok(project))
+        },
+        move |tx, project_id| {
             if db_projects::get(tx, &project_id)?.is_none() {
                 return Ok(unknown_project());
             }
             let thread_count = db_threads::count_by_project(tx, &project_id)?;
             if thread_count > 0 && !force {
-                return Ok(refuse(
-                    ErrorCode::ProjectHasThreads,
-                    &format!(
-                        "the Project still has {thread_count} Thread(s); pass `force: true` to \
-                         remove it anyway or use `project_delete` to delete them"
-                    ),
-                ));
+                return Ok(project_has_threads(thread_count));
             }
             db_projects::remove(tx, &project_id, now)?;
             Ok(Outcome::Result(ResponseBody::ProjectRemoved))
-        })
-    })?;
-    if matches!(outcome, Outcome::Result(ResponseBody::ProjectRemoved)) {
-        refresh_live_settings(ctx);
-    }
-    Ok(outcome)
+        },
+    )
 }
 
 fn delete(
@@ -726,31 +1027,154 @@ fn delete(
     confirm: bool,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let refusal = (!confirm).then(|| RequestError {
-        code: ErrorCode::ConfirmationRequired,
-        message: "deleting a Project permanently deletes its Threads; set `confirm` to true"
-            .to_owned(),
-    });
-    let outcome = ctx.database.write(move |tx| {
-        dedupe::once(tx, &key, now, |tx| {
-            if let Some(error) = refusal {
+    remove_or_delete(
+        ctx,
+        key,
+        project_id,
+        now,
+        |connection, project_id| {
+            if !confirm {
+                return Ok(Err(Outcome::Error(RequestError {
+                    code: ErrorCode::ConfirmationRequired,
+                    message:
+                        "deleting a Project permanently deletes its Threads; set `confirm` to true"
+                            .to_owned(),
+                })));
+            }
+            match db_projects::get(connection, project_id)? {
+                Some(project) => Ok(Ok(project)),
+                None => Ok(Err(unknown_project())),
+            }
+        },
+        move |tx, project_id| match db_projects::delete_with_threads(tx, &project_id, now)? {
+            Some(deleted_threads) => Ok(Outcome::Result(ResponseBody::ProjectDeleted {
+                deleted_threads,
+            })),
+            None => Ok(unknown_project()),
+        },
+    )
+}
+
+/// Shared CAS root-exclusion, database mutation, rollback, and live-settings refresh flow for
+/// `project_remove` and `project_delete`.
+fn remove_or_delete(
+    ctx: &ProjectContext,
+    key: DedupeKey,
+    project_id: ProjectId,
+    now: Timestamp,
+    preflight: impl FnOnce(
+        &rusqlite::Connection,
+        &ProjectId,
+    ) -> rusqlite::Result<Result<Project, Outcome>>,
+    apply: impl FnOnce(&mut WriteTx<'_>, ProjectId) -> rusqlite::Result<Outcome> + Send + 'static,
+) -> rusqlite::Result<Outcome> {
+    let _holding_off = ctx.upgrader.hold_off();
+    let files = ctx.settings.change();
+    if let Some(recorded) = ctx
+        .database
+        .write(move |tx| dedupe::current(tx, &key, now))?
+    {
+        return Ok(recorded);
+    }
+
+    let project = match ctx
+        .database
+        .read(|connection| preflight(connection, &project_id))?
+    {
+        Ok(project) => project,
+        Err(refusal) => return record_outcome(&ctx.database, key, now, refusal),
+    };
+
+    let rewrote_settings = if project.found_by_root {
+        match exclude_project_from_roots(ctx, &files, &project.path) {
+            Ok(rewrote) => rewrote,
+            Err(error) if error.code == ErrorCode::SettingsConflict => {
+                // Do not permanently poison dedupe on a transient external settings write conflict.
                 return Ok(Outcome::Error(error));
             }
-            match db_projects::delete_with_threads(tx, &project_id, now)? {
-                Some(deleted_threads) => Ok(Outcome::Result(ResponseBody::ProjectDeleted {
-                    deleted_threads,
-                })),
-                None => Ok(unknown_project()),
-            }
-        })
-    })?;
-    if matches!(
-        outcome,
-        Outcome::Result(ResponseBody::ProjectDeleted { .. })
-    ) {
+            Err(error) => return record_outcome(&ctx.database, key, now, Outcome::Error(error)),
+        }
+    } else {
+        None
+    };
+
+    if rewrote_settings.is_some() {
+        // Apply the new exclude in LiveSettings before deleting from the database so a concurrent
+        // root scan cannot race and rediscover the Project.
+        ctx.profiles.settings.catch_up_locked(&files);
+    }
+
+    let result = ctx
+        .database
+        .write(move |tx| dedupe::once(tx, &key, now, move |tx| apply(tx, project_id)));
+
+    if !matches!(result, Ok(Outcome::Result(_))) {
+        rollback_settings_exclude(ctx, &files, rewrote_settings);
+    }
+    drop(files);
+    let outcome = result?;
+
+    if matches!(outcome, Outcome::Result(_)) {
         refresh_live_settings(ctx);
     }
     Ok(outcome)
+}
+
+/// Appends a root-found Project's relative path to every matching `[[projects.roots]]` entry in
+/// `steady.toml` via CAS, retrying transient conflicts. Returns the new revision and the prior
+/// text (for rollback if the database write fails), or `None` when no edit was needed.
+fn exclude_project_from_roots(
+    ctx: &ProjectContext,
+    files: &Changing<'_>,
+    project_path: &str,
+) -> Result<Option<(SettingsRevision, String)>, RequestError> {
+    let mut last_error = None;
+    for _ in 0..SETTINGS_CAS_ATTEMPTS {
+        let (base, text) = ctx.settings.text()?;
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let exclusions = roots::exclusions_for_text(&text, project_path, &ctx.profiles.variables)?;
+        if exclusions.is_empty() {
+            return Ok(None);
+        }
+        match files.exclude_in_roots(&base, &exclusions) {
+            Ok(Some(revision)) => return Ok(Some((revision, text))),
+            Ok(None) => return Ok(None),
+            Err(error) if error.code == ErrorCode::SettingsConflict => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.expect("at least one CAS attempt ran"))
+}
+
+fn rollback_settings_exclude(
+    ctx: &ProjectContext,
+    files: &Changing<'_>,
+    rewrote: Option<(SettingsRevision, String)>,
+) {
+    if let Some((revision, old_text)) = rewrote {
+        if let Err(error) = files.replace(&revision, old_text) {
+            tracing::error!(
+                message = error.message,
+                "cannot put `steady.toml` back after removing a Project failed"
+            );
+        } else {
+            ctx.profiles.settings.catch_up_locked(files);
+        }
+    }
+}
+
+fn project_has_threads(thread_count: u64) -> Outcome {
+    refuse(
+        ErrorCode::ProjectHasThreads,
+        &format!(
+            "the Project still has {thread_count} Thread(s); pass `force: true` to \
+             remove it anyway or use `project_delete` to delete them"
+        ),
+    )
 }
 
 fn record_outcome(

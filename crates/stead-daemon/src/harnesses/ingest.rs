@@ -4,7 +4,7 @@
 
 use std::io;
 
-use stead_harness::{CommandId, Event, EventKind, ExitRequest, StateBlob, SwitchCause};
+use stead_harness::{Anchor, CommandId, Event, EventKind, ExitRequest, StateBlob, SwitchCause};
 use stead_holder::paths::HolderId;
 use stead_holder::spool::Seq;
 use stead_protocol::thread::ThreadState;
@@ -18,6 +18,17 @@ use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, threads};
 use crate::mapper::{self, MappedEntry, MappingState};
 use crate::{handoff, random};
+
+/// How a batch changed a session's pending Claude Rewind cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingRewindChange {
+    /// The adapter's pending Rewind cut did not change during this batch.
+    Unchanged,
+    /// The adapter staged or updated a pending Rewind cut.
+    Set(Anchor),
+    /// The adapter settled or cancelled its pending Rewind cut.
+    Cleared,
+}
 
 /// What spool records and commands led to, to be committed together.
 pub struct Batch {
@@ -37,6 +48,8 @@ pub struct Batch {
     pub inputs: Vec<Input>,
     /// The adapter's state after all of it.
     pub adapter_state: StateBlob,
+    /// Change to a Claude pending Rewind cut during this batch.
+    pub pending_rewind: PendingRewindChange,
     /// How the process ended, if it has.
     pub end: Option<ProcessEnd>,
     /// The adapter's request to end the process, which is carried out after the commit.
@@ -80,6 +93,15 @@ pub fn apply(
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
     record_events(tx, thread_id, &batch.events, batch.saves_session, now)?;
+    match &batch.pending_rewind {
+        PendingRewindChange::Unchanged => {}
+        PendingRewindChange::Set(cut) => {
+            harness_sessions::set_pending_rewind(tx, thread_id, Some(cut))?;
+        }
+        PendingRewindChange::Cleared => {
+            harness_sessions::set_pending_rewind(tx, thread_id, None)?;
+        }
+    }
     if let Some(end) = batch.end {
         settle(tx, thread_id, Some(holder_id), end, None, now)?;
     }
@@ -116,6 +138,11 @@ pub fn record_events(
                 harness_sessions::follow(tx, thread_id, to, state.is_in_turn())?;
             }
             _ => {}
+        }
+        if event.scope.is_none()
+            && let Some(anchor) = &event.anchor
+        {
+            harness_sessions::set_last_anchor(tx, thread_id, anchor)?;
         }
     }
     ids.check()?;
@@ -215,24 +242,24 @@ fn save(tx: &mut WriteTx<'_>, thread_id: &ThreadId, state: &MappingState) -> rus
 
 /// Fresh ids for the mapper, which can't take a failure to make one. The transaction checks
 /// for it afterwards, and rolls back.
-struct Ids {
+pub(super) struct Ids {
     now: Timestamp,
     failure: Option<io::Error>,
 }
 
 impl Ids {
-    fn new(now: Timestamp) -> Self {
+    pub(super) fn new(now: Timestamp) -> Self {
         Self { now, failure: None }
     }
 
-    fn next(&mut self) -> Ulid {
+    pub(super) fn next(&mut self) -> Ulid {
         random::ulid(self.now).unwrap_or_else(|error| {
             self.failure = Some(error);
             Ulid::from_u128(0)
         })
     }
 
-    fn check(self) -> rusqlite::Result<()> {
+    pub(super) fn check(self) -> rusqlite::Result<()> {
         match self.failure {
             Some(error) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
             None => Ok(()),

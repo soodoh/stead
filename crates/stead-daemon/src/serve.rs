@@ -222,6 +222,7 @@ struct Steady {
     // Fields drop in order, so the settings' watcher, the Projects monitor and the Harnesses stop
     // before the database closes, and that before the lock is released.
     projects: Option<projects::Monitor>,
+    clones: Arc<projects::Clones>,
     settings: Option<Watcher>,
     settings_files: Arc<SettingsFiles>,
     harnesses: Option<Harnesses>,
@@ -250,6 +251,7 @@ impl Steady {
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
             projects: None,
+            clones: Arc::default(),
             settings: None,
             settings_files: Arc::new(settings_files),
             harnesses: None,
@@ -327,8 +329,15 @@ impl Recovery for Steady {
                 .settings()
                 .subscribe(move |settings| log_level.set(settings.get::<Log>().level));
         }
+        let reloader = watcher.reloader();
         self.settings = Some(watcher);
-        self.projects = Some(projects::Monitor::start(database, clock)?);
+        self.projects = Some(projects::Monitor::start(
+            database,
+            clock,
+            self.profiles(),
+            reloader,
+            Arc::clone(&self.clones),
+        )?);
         Ok(())
     }
 
@@ -366,7 +375,7 @@ impl Recovery for Steady {
             settings: Arc::clone(&self.settings_files),
             profiles: self.profiles(),
             settings_reloader: settings.reloader(),
-            clones: Arc::default(),
+            clones: Arc::clone(&self.clones),
             upgrader: Arc::clone(&self.upgrader),
         };
         let mut handler = Handler {
