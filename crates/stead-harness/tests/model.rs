@@ -1517,6 +1517,12 @@ fn session_reader_records_roundtrip() {
             },
             json!({ "type": "undecodable", "detail": "not JSON" }),
         ),
+        (
+            FlagReason::Unsupported {
+                detail: "1.0 wrote it".to_owned(),
+            },
+            json!({ "type": "unsupported", "detail": "1.0 wrote it" }),
+        ),
     ] {
         assert_json_roundtrip(
             &DiscoveredSession {

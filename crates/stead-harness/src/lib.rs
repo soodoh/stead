@@ -17,7 +17,7 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`acp`]: The generic [`AcpAdapter`] for every Harness that speaks the Agent Client Protocol.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
-//!   protocol.
+//!   protocol, and the [`ClaudeReader`] of its Harness sessions.
 //! - [`copilot`]: The [`CopilotReader`] of Copilot CLI's session files, for Migration.
 //! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension, and
 //!   the [`PiReader`] over pi's session tree.
@@ -61,7 +61,7 @@ pub use capabilities::{
     AccessLevel, Capabilities, Capability, HarnessVersion, InvalidVersionRangeError,
     NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
 };
-pub use claude::ClaudeAdapter;
+pub use claude::{ClaudeAdapter, ClaudeReader};
 pub use codex::CodexReader;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 pub use copilot::CopilotReader;

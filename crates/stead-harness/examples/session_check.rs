@@ -5,12 +5,12 @@
 //! cargo run -p stead-harness --example session_check -- <harness> [home]
 //! ```
 //!
-//! `<harness>` is `agy`, `codex`, `copilot`, `opencode` or `pi`, and `home` is that Harness's
-//! own unless given. It reads every session that the reader lists and never writes to the home.
-//! What it prints holds no text, title, path or id of a session, so it can go into a PR. The one
-//! string it takes from a session is the wire type of an unrecognized record, and only when that
-//! looks like the name of a type. Add each
-//! quirk it turns up to the reader's tests as a made-up case, never as a copy of the real session.
+//! `<harness>` is `agy`, `claude`, `codex`, `copilot`, `opencode` or `pi`, and `home` is that
+//! Harness's own unless given. It reads every session that the reader lists and never writes to
+//! the home. What it prints holds no text, title, path or id of a session, so it can go into a PR.
+//! The one string it takes from a session is the wire type of an unrecognized record, and only
+//! when that looks like the name of a type. Add each quirk it turns up to the reader's tests as a
+//! made-up case, never as a copy of the real session.
 //!
 //! The entities and tags it counts are leads to look into, not failures: a Harness may store
 //! text escaped or wrapped, and a user may write such text too.
@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use stead_harness::agy::AgyReader;
+use stead_harness::claude::ClaudeReader;
 use stead_harness::codex::CodexReader;
 use stead_harness::copilot::CopilotReader;
 use stead_harness::opencode::OpencodeReader;
@@ -57,6 +58,13 @@ pub const HARNESSES: &[Harness] = &[
         name: "agy",
         default_home: || Some(env::home_dir()?.join(".gemini/antigravity-cli")),
         open: |home| Reader::growing(AgyReader::new(home)),
+    },
+    Harness {
+        name: "claude",
+        default_home: || {
+            env_path("CLAUDE_CONFIG_DIR").or_else(|| Some(env::home_dir()?.join(".claude")))
+        },
+        open: |home| Reader::growing(ClaudeReader::new(home)),
     },
     Harness {
         name: "codex",
@@ -492,6 +500,7 @@ fn flag_kind(reason: &FlagReason) -> &'static str {
     match reason {
         FlagReason::MissingTranscript => "no transcript",
         FlagReason::Undecodable { .. } => "can't be decoded",
+        FlagReason::Unsupported { .. } => "unsupported version",
         _ => "another reason",
     }
 }
