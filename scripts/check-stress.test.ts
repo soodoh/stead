@@ -251,6 +251,70 @@ test("a hub method or std:: path sharing a submodule name does not trigger fallb
 	).toEqual([serve]);
 });
 
+test("review edge cases: helper #[path], braced/aliased globs, super::*, #[macro_use], and cross-hub refs", () => {
+	// #[path] inside a non-root helper resolves relative to helper/
+	expect(
+		select(["crates/daemon/tests/helper/leaf.rs"], {
+			"crates/daemon/tests/hold.rs": "mod helper;\n",
+			"crates/daemon/tests/helper.rs": '#[path = "leaf.rs"]\nmod leaf;\n',
+			"crates/daemon/tests/helper/leaf.rs": "",
+		}),
+	).toEqual([hold]);
+
+	// Braced glob and aliased hub glob imports stay selected
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
+			"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+			"crates/daemon/tests/hold.rs": "mod common;\nuse common::{*, Scratch};\n",
+			"crates/daemon/tests/serve.rs":
+				"mod common;\nuse common as c;\nuse c::*;\n",
+		}),
+	).toEqual([hold, serve]);
+
+	// Sibling with `use super::*;` pulls in changed sibling module
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			"crates/daemon/tests/common/mod.rs": "pub mod claude;\npub mod other;\n",
+			"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+			"crates/daemon/tests/common/other.rs": "use super::*;\n",
+			"crates/daemon/tests/serve.rs": "mod common;\nuse common::other::x;\n",
+			"crates/daemon/tests/hold.rs": "mod common;\n",
+		}),
+	).toEqual([serve]);
+
+	// #[macro_use] on a hub submodule falls back to all hub importers
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], {
+			"crates/daemon/tests/common/mod.rs": "#[macro_use]\npub mod claude;\n",
+			"crates/daemon/tests/common/claude.rs": "macro_rules! m { () => {} }\n",
+			"crates/daemon/tests/serve.rs": "mod common;\n",
+			"crates/daemon/tests/hold.rs": "fn main() {}\n",
+		}),
+	).toEqual([serve]);
+
+	// Two narrowed hubs where hub B references hub A's changed submodule
+	expect(
+		select(
+			[
+				"crates/daemon/tests/common/claude.rs",
+				"crates/daemon/tests/support/wire.rs",
+			],
+			{
+				"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
+				"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+				"crates/daemon/tests/support/mod.rs":
+					"pub mod wire;\npub mod other;\nuse crate::common::claude::FakeClaude;\n",
+				"crates/daemon/tests/support/wire.rs": "pub struct Wire;\n",
+				"crates/daemon/tests/support/other.rs": "pub struct Other;\n",
+				"crates/daemon/tests/serve.rs":
+					"mod common;\nmod support;\nuse support::other::Other;\n",
+				"crates/daemon/tests/hold.rs": "mod common;\n",
+			},
+		),
+	).toEqual([serve]);
+});
+
 test("the filterset names each binary with its crate", () => {
 	expect(stressFilterset([serverFixtures, clientFixtures, hold])).toBe(
 		"(binary_id(protocol::protocol_fixtures) + binary_id(client::protocol_fixtures) + binary_id(daemon::hold))",

@@ -76,6 +76,12 @@ interface StrippedSource {
 	withoutStrings: string;
 }
 
+function blankRange(chars: string[], from: number, to: number): void {
+	for (let k = from; k < to; k++) {
+		if (chars[k] !== "\n") chars[k] = " ";
+	}
+}
+
 /**
  * Strips Rust line comments and nested block comments while keeping string literals intact in
  * `withStrings` and blanking their contents in `withoutStrings`. Both strings keep the original
@@ -85,17 +91,11 @@ function stripRustComments(source: string): StrippedSource {
 	const withStrings = source.split("");
 	const withoutStrings = source.split("");
 	const blankBoth = (from: number, to: number) => {
-		for (let k = from; k < to; k++) {
-			if (source[k] !== "\n") {
-				withStrings[k] = " ";
-				withoutStrings[k] = " ";
-			}
-		}
+		blankRange(withStrings, from, to);
+		blankRange(withoutStrings, from, to);
 	};
-	const blankNoStrings = (from: number, to: number) => {
-		for (let k = from; k < to; k++) {
-			if (source[k] !== "\n") withoutStrings[k] = " ";
-		}
+	const blankStringContents = (from: number, to: number) => {
+		blankRange(withoutStrings, from, to);
 	};
 
 	const len = source.length;
@@ -131,12 +131,11 @@ function stripRustComments(source: string): StrippedSource {
 			continue;
 		}
 		// Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+		const atIdentBoundary =
+			i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1] ?? "");
 		if (
-			(ch === "r" ||
-				((ch === "b" || ch === "c") &&
-					next === "r" &&
-					(i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1] ?? "")))) &&
-			(i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1] ?? ""))
+			atIdentBoundary &&
+			(ch === "r" || ((ch === "b" || ch === "c") && next === "r"))
 		) {
 			let j = ch === "r" ? i + 1 : i + 2;
 			let hashes = 0;
@@ -150,7 +149,7 @@ function stripRustComments(source: string): StrippedSource {
 				const close = `"${"#".repeat(hashes)}`;
 				const end = source.indexOf(close, j);
 				const bodyEnd = end === -1 ? len : end;
-				blankNoStrings(bodyStart, bodyEnd);
+				blankStringContents(bodyStart, bodyEnd);
 				i = end === -1 ? len : end + close.length;
 				continue;
 			}
@@ -167,7 +166,7 @@ function stripRustComments(source: string): StrippedSource {
 				if (source[i] === '"') break;
 				i++;
 			}
-			blankNoStrings(bodyStart, i);
+			blankStringContents(bodyStart, i);
 			if (i < len) i++;
 			continue;
 		}
@@ -184,12 +183,12 @@ function stripRustComments(source: string): StrippedSource {
 					j++;
 				}
 				if (source[j] === "'") {
-					blankNoStrings(i + 1, j);
+					blankStringContents(i + 1, j);
 					i = j + 1;
 					continue;
 				}
 			} else if (next !== undefined && next !== "\n" && source[i + 2] === "'") {
-				blankNoStrings(i + 1, i + 2);
+				blankStringContents(i + 1, i + 2);
 				i += 3;
 				continue;
 			}
@@ -218,9 +217,8 @@ function resolveModTarget(
 	isRootOrDirModule: boolean,
 	knownFiles: Set<string>,
 ): string | null {
-	const dir = dirname(file);
-	if (pathAttr !== undefined) return join(dir, pathAttr);
-	const searchDir = isRootOrDirModule ? dir : file.slice(0, -3);
+	const searchDir = isRootOrDirModule ? dirname(file) : file.slice(0, -3);
+	if (pathAttr !== undefined) return join(searchDir, pathAttr);
 	const fileMod = join(searchDir, `${modName}.rs`);
 	if (knownFiles.has(fileMod)) return fileMod;
 	const dirMod = join(searchDir, modName, "mod.rs");
@@ -289,31 +287,86 @@ function hasIdentifier(code: string, identifiers: Set<string>): boolean {
 	return false;
 }
 
+function mergeNarrowedNames(
+	target: NarrowedNames,
+	source: NarrowedNames,
+): boolean {
+	const beforeMods = target.modExports.size;
+	const beforeValues = target.valueExports.size;
+	const beforeGlobs = target.globMods.size;
+	for (const id of source.modExports) target.modExports.add(id);
+	for (const id of source.valueExports) target.valueExports.add(id);
+	for (const name of source.globMods) target.globMods.add(name);
+	return (
+		target.modExports.size !== beforeMods ||
+		target.valueExports.size !== beforeValues ||
+		target.globMods.size !== beforeGlobs
+	);
+}
+
+function hasGlobImport(uses: ParsedUse[], modNames: Set<string>): boolean {
+	const targets = new Set(modNames);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const stmt of uses) {
+			for (const item of stmt.items) {
+				if (item.isGlob || !item.exported) continue;
+				const root = item.segments[0] ?? "";
+				if (EXTERNAL_USE_ROOTS.has(root)) continue;
+				const last = item.segments[item.segments.length - 1] ?? "";
+				const target =
+					last === "self"
+						? (item.segments[item.segments.length - 2] ?? "")
+						: last;
+				if (targets.has(target) && !targets.has(item.exported)) {
+					targets.add(item.exported);
+					grew = true;
+				}
+			}
+		}
+	}
+	for (const stmt of uses) {
+		for (const item of stmt.items) {
+			if (!item.isGlob) continue;
+			const root = item.segments[0] ?? "";
+			if (EXTERNAL_USE_ROOTS.has(root)) continue;
+			if (item.segments.slice(0, -1).some((seg) => targets.has(seg))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 /**
  * Whether `code` references any affected module name (via a `use` path or a `mod::` qualified
  * path, ignoring `std::`/`core::`/`alloc::` paths, method calls, and local variables of the same
- * name) or any re-exported non-module identifier.
+ * name), any re-exported non-module identifier, or a glob import of `globTargets`.
  */
-function referencesEffect(
+function matchesEffect(
 	code: string,
-	modExports: Set<string>,
-	valueExports: Set<string>,
+	names: NarrowedNames,
 	pathRoots: Iterable<string>,
+	globTargets?: Set<string>,
 ): boolean {
-	if (hasIdentifier(code, valueExports)) return true;
-	if (modExports.size === 0) return false;
+	if (hasIdentifier(code, names.valueExports)) return true;
+	if (names.modExports.size === 0 && !globTargets?.size) return false;
 
 	const uses = parseUseStatements(code);
+	if (globTargets && hasGlobImport(uses, globTargets)) return true;
+	if (names.modExports.size === 0) return false;
+
 	for (const stmt of uses) {
 		for (const item of stmt.items) {
 			const root = item.segments[0] ?? "";
 			if (EXTERNAL_USE_ROOTS.has(root)) continue;
-			if (item.segments.some((seg) => modExports.has(seg))) return true;
+			if (item.segments.some((seg) => names.modExports.has(seg))) return true;
 		}
 	}
 
 	const roots = [...pathRoots].map(escapeRegExp).join("|");
-	for (const modName of modExports) {
+	for (const modName of names.modExports) {
 		const escaped = escapeRegExp(modName);
 		// Bare module-qualified path (`claude::FakeClaude`, `fake_steady::a_thread(...)`).
 		if (new RegExp(`(?:^|[^.\\w:])${escaped}\\s*::`).test(code)) return true;
@@ -330,17 +383,11 @@ function referencesEffect(
 	return false;
 }
 
-function hasGlobImport(code: string, modNames: Set<string>): boolean {
-	for (const name of modNames) {
-		if (
-			new RegExp(
-				`\\buse\\s+(?:(?:crate|self|super)::)?(?:[A-Za-z_]\\w*::)*${escapeRegExp(name)}::\\*\\s*;`,
-			).test(code)
-		) {
-			return true;
-		}
-	}
-	return false;
+function splitPathSegments(path: string): string[] {
+	return path
+		.split("::")
+		.map((s) => s.trim())
+		.filter(Boolean);
 }
 
 interface UseItem {
@@ -364,24 +411,13 @@ function parseUseItems(rawTree: string, prefix: string[] = []): UseItem[] {
 				.slice(0, open)
 				.replace(/::\s*$/, "")
 				.trim();
-			const headSegments = head
-				? head
-						.split("::")
-						.map((s) => s.trim())
-						.filter(Boolean)
-				: [];
+			const headSegments = head ? splitPathSegments(head) : [];
 			const inner = trimmed.slice(open + 1, close);
 			items.push(...parseUseItems(inner, [...prefix, ...headSegments]));
 			return;
 		}
 		const [leftRaw = "", aliasRaw] = trimmed.split(/\s+as\s+/);
-		const leftSegments = [
-			...prefix,
-			...leftRaw
-				.split("::")
-				.map((s) => s.trim())
-				.filter(Boolean),
-		];
+		const leftSegments = [...prefix, ...splitPathSegments(leftRaw)];
 		const leaf = leftSegments[leftSegments.length - 1] ?? "";
 		if (leaf === "*") {
 			items.push({ segments: leftSegments, exported: "*", isGlob: true });
@@ -433,12 +469,6 @@ function parseUseStatements(code: string): ParsedUse[] {
 	return uses;
 }
 
-function blankRange(chars: string[], start: number, end: number): void {
-	for (let i = start; i < end; i++) {
-		if (chars[i] !== "\n") chars[i] = " ";
-	}
-}
-
 function blankModDecl(chars: string[], modName: string): void {
 	const re = new RegExp(
 		`(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${escapeRegExp(modName)}\\s*;`,
@@ -452,11 +482,18 @@ function blankModDecl(chars: string[], modName: string): void {
 	}
 }
 
+function hasMacroUseAttr(code: string, modName: string): boolean {
+	return new RegExp(
+		`#\\[macro_use\\]\\s*(?:#\\[(?:[^\\]"]|"[^"]*")*\\]\\s*)*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${escapeRegExp(modName)}\\s*;`,
+	).test(code);
+}
+
 /**
  * Checks whether a hub `mod.rs` only declares and/or `pub use`-re-exports its affected child
  * modules, and expands across sibling submodules that reference those affected modules or their
  * re-exported identifiers. Returns `null` when the hub itself depends on them (or uses a glob
- * re-export / private import), so callers fall back to selecting every binary that imports the hub.
+ * re-export, private import, or `#[macro_use]`), so callers fall back to selecting every binary
+ * that imports the hub.
  */
 function analyzeHub(
 	hubFile: string,
@@ -476,17 +513,17 @@ function analyzeHub(
 		...state.directMods,
 		...state.narrowedMods.keys(),
 	]);
-	const modExports = new Set<string>();
-	const valueExports = new Set<string>();
-	const globMods = new Set<string>();
-	for (const modName of state.directMods) modExports.add(modName);
+	const names: NarrowedNames = {
+		modExports: new Set(state.directMods),
+		valueExports: new Set(),
+		globMods: new Set(),
+	};
 	for (const [modName, narrowed] of state.narrowedMods) {
-		globMods.add(modName);
-		for (const id of narrowed.modExports) modExports.add(id);
-		for (const id of narrowed.valueExports) valueExports.add(id);
-		for (const sub of narrowed.globMods) globMods.add(sub);
+		names.globMods.add(modName);
+		mergeNarrowedNames(names, narrowed);
 	}
 
+	const hubPathRoots = ["self", "super", "crate"];
 	const processed = new Set<string>();
 	let grew = true;
 	while (grew) {
@@ -494,6 +531,7 @@ function analyzeHub(
 		for (const modName of affectedMods) {
 			if (processed.has(modName)) continue;
 			processed.add(modName);
+			if (hasMacroUseAttr(code, modName)) return null;
 			const isDirect =
 				state.directMods.has(modName) || !state.narrowedMods.has(modName);
 			const narrowed = isDirect ? undefined : state.narrowedMods.get(modName);
@@ -501,12 +539,12 @@ function analyzeHub(
 				item.segments[0] === "self" ? item.segments.slice(1) : item.segments;
 
 			// Guard against top-level grouped `use {mod::A, other::B};` mentioning modName.
-			const barePath = uses.filter(
+			const groupedUses = uses.filter(
 				(u) =>
 					u.rawPath.replace(/^self::/, "").startsWith("{") &&
 					new RegExp(`\\b${escapeRegExp(modName)}\\b`).test(u.rawPath),
 			);
-			if (barePath.length > 0) return null;
+			if (groupedUses.length > 0) return null;
 
 			if (isDirect) blankModDecl(bodyChars, modName);
 
@@ -547,10 +585,10 @@ function analyzeHub(
 				for (const item of matching) {
 					if (!item.exported) continue;
 					const leaf = item.segments[item.segments.length - 1] ?? "";
-					if (leaf === "self" || modExports.has(leaf)) {
-						modExports.add(item.exported);
+					if (leaf === "self" || names.modExports.has(leaf)) {
+						names.modExports.add(item.exported);
 					} else {
-						valueExports.add(item.exported);
+						names.valueExports.add(item.exported);
 					}
 				}
 				blankRange(bodyChars, stmt.start, stmt.end);
@@ -559,18 +597,11 @@ function analyzeHub(
 
 		// If the hub itself still references any affected module or re-exported identifier, fall
 		// back to all importers.
-		if (
-			referencesEffect(bodyChars.join(""), modExports, valueExports, [
-				"self",
-				"super",
-				"crate",
-			])
-		) {
-			return null;
-		}
+		if (matchesEffect(bodyChars.join(""), names, hubPathRoots)) return null;
 
 		// Propagate to sibling submodules inside this hub that reference affected modules,
-		// re-exported identifiers, or glob-import a narrowed child module.
+		// re-exported identifiers, or glob-import `super` or a narrowed child module.
+		const siblingGlobTargets = new Set(["super", ...names.globMods]);
 		for (const decl of childDecls) {
 			if (!decl.target || affectedMods.has(decl.name)) continue;
 			const subtree = collectSubtree(decl.target, hubFile);
@@ -579,12 +610,12 @@ function analyzeHub(
 				const stripped = getStripped(file);
 				if (!stripped) continue;
 				if (
-					referencesEffect(stripped.withoutStrings, modExports, valueExports, [
-						"self",
-						"super",
-						"crate",
-					]) ||
-					hasGlobImport(stripped.withoutStrings, globMods)
+					matchesEffect(
+						stripped.withoutStrings,
+						names,
+						hubPathRoots,
+						siblingGlobTargets,
+					)
 				) {
 					touched = true;
 					break;
@@ -592,13 +623,13 @@ function analyzeHub(
 			}
 			if (touched) {
 				affectedMods.add(decl.name);
-				modExports.add(decl.name);
+				names.modExports.add(decl.name);
 				grew = true;
 			}
 		}
 	}
 
-	return { modExports, valueExports, globMods };
+	return names;
 }
 
 function setsEqual(a: Set<string>, b: Set<string>): boolean {
@@ -607,6 +638,14 @@ function setsEqual(a: Set<string>, b: Set<string>): boolean {
 		if (!b.has(value)) return false;
 	}
 	return true;
+}
+
+function narrowedNamesEqual(a: NarrowedNames, b: NarrowedNames): boolean {
+	return (
+		setsEqual(a.modExports, b.modExports) &&
+		setsEqual(a.valueExports, b.valueExports) &&
+		setsEqual(a.globMods, b.globMods)
+	);
 }
 
 /**
@@ -747,20 +786,8 @@ export function selectTestBinaries(
 					valueExports: new Set<string>(),
 					globMods: new Set<string>(),
 				};
-				const beforeMods = existing.modExports.size;
-				const beforeValues = existing.valueExports.size;
-				const beforeGlobs = existing.globMods.size;
-				for (const id of childEffect.modExports) existing.modExports.add(id);
-				for (const id of childEffect.valueExports) {
-					existing.valueExports.add(id);
-				}
-				for (const name of childEffect.globMods) existing.globMods.add(name);
-				if (
-					!state.narrowedMods.has(modName) ||
-					existing.modExports.size !== beforeMods ||
-					existing.valueExports.size !== beforeValues ||
-					existing.globMods.size !== beforeGlobs
-				) {
+				const merged = mergeNarrowedNames(existing, childEffect);
+				if (!state.narrowedMods.has(modName) || merged) {
 					state.narrowedMods.set(modName, existing);
 					stateChanged = true;
 				}
@@ -779,11 +806,7 @@ export function selectTestBinaries(
 				enqueue(parent);
 				continue;
 			}
-			const grew =
-				prev === undefined ||
-				!setsEqual(prev.modExports, analyzed.modExports) ||
-				!setsEqual(prev.valueExports, analyzed.valueExports) ||
-				!setsEqual(prev.globMods, analyzed.globMods);
+			const grew = prev === undefined || !narrowedNamesEqual(prev, analyzed);
 			state.modExports = analyzed.modExports;
 			state.valueExports = analyzed.valueExports;
 			state.globMods = analyzed.globMods;
@@ -822,18 +845,12 @@ export function selectTestBinaries(
 			if (!effect || effect.all) return true;
 			const globTargets = new Set([...aliases, ...effect.globMods]);
 			const pathRoots = new Set(["self", "super", "crate", ...aliases]);
-			for (const file of visited) {
-				if (hitHubs.has(file)) continue;
+			for (const file of [...visited, ...hitHubs.keys()]) {
+				if (file === hub) continue;
 				const stripped = getStripped(file);
 				if (!stripped) continue;
 				if (
-					referencesEffect(
-						stripped.withoutStrings,
-						effect.modExports,
-						effect.valueExports,
-						pathRoots,
-					) ||
-					hasGlobImport(stripped.withoutStrings, globTargets)
+					matchesEffect(stripped.withoutStrings, effect, pathRoots, globTargets)
 				) {
 					return true;
 				}
@@ -859,10 +876,9 @@ const matchesBinary = (a: BinaryName, b: BinaryName): boolean =>
 export function stressFilterset(
 	binaries: TestBinary[],
 	pureTests: PureTest[] = PURE_TESTS,
-	pureBinaries: BinaryName[] = PURE_BINARIES,
 ): string | null {
 	const stressed = binaries.filter(
-		(b) => !pureBinaries.some((pure) => matchesBinary(b, pure)),
+		(b) => !PURE_BINARIES.some((pure) => matchesBinary(b, pure)),
 	);
 	if (stressed.length === 0) return null;
 	const selected = stressed.map(binaryId);
