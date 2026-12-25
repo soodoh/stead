@@ -19,16 +19,28 @@
 //!
 //! # Access
 //!
-//! ACP has no launch setting for access, so the agent asks as its own settings say. Its requests
-//! for permission are refused, because the adapter can't pass them on yet.
+//! ACP has no launch setting for access. The adapter sets the level it was
+//! [created with](AcpAdapter::with_access_level) once the session is open, if the agent has a
+//! mode for it, and otherwise the agent asks as its own settings say.
+//!
+//! # Capabilities
+//!
+//! Some of what an agent offers is only known later, such as the points to rewind to. So the
+//! session is reported as started again whenever that changes what it can do.
 //!
 //! # Tool calls
 //!
 //! ACP changes a tool call as it goes along, but a Harness event can't be amended. So a call is
-//! reported once it runs, because the agent may still be writing the input of a pending one,
+//! reported once it runs or needs an answer, because the agent may still be writing the input
+//! of one that is pending,
 //! and its output as what each change adds.
 
+mod cursors;
+mod modes;
+mod plans;
+mod requests;
 mod rpc;
+mod subagents;
 mod transcript;
 mod usage;
 mod v1;
@@ -38,32 +50,52 @@ mod wire;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 
-use agent_client_protocol::v2::schema::{CLIENT_METHOD_NAMES, Error, ErrorCode};
+use agent_client_protocol::v2::schema::{
+    CLIENT_METHOD_NAMES, CancelRequestNotification, Error, ErrorCode, PROTOCOL_LEVEL_METHOD_NAMES,
+    RequestId as RpcId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
-use crate::capabilities::{Capabilities, Capability, TestedVersionRange};
+use crate::capabilities::{AccessLevel, Capabilities, Capability, TestedVersionRange};
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
-    Anchor, Event, EventKind, NativeSessionId, NoticeLevel, TurnCause, TurnOutcome,
+    Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
+    Event, EventKind, HarnessCommand, NativeSessionId, NoticeLevel, SubagentScope, SwitchCause,
+    ToolCallId, ToolKind, TurnCause, TurnOutcome,
 };
 use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
+use crate::request::{AnswerError, OptionId, QuestionAnswer, RequestId};
 
+use cursors::{Cursors, Entity};
+use modes::{Action, ConfigChange, SessionConfig, Setting};
+use plans::Plans;
+use requests::{Pending, PendingKind};
 use rpc::{Connection, Incoming};
-use transcript::Transcript;
+use subagents::{Activity, SubagentPatch, Subagents};
+use transcript::{CallSummary, Transcript};
 use usage::{Meter, TokenUsage};
-use wire::{Agent, Background, Change, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Update};
+use wire::{
+    Agent, Background, Change, Opened, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Subject,
+    Update, Work,
+};
 
 /// Drives one process of a Harness that speaks ACP over stdio.
 ///
-/// Create a new adapter for every process, including one that resumes a session. It opens
-/// with the `initialize` request, ready to be written.
+/// Create a new adapter for every process, including one that resumes or forks a session. It
+/// opens with the `initialize` request, ready to be written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpAdapter {
     cwd: PathBuf,
+    /// The access level to start with, until it is set.
+    #[serde(default)]
+    first_access: Option<AccessLevel>,
     /// The session, once it is known. A new one gets its id from the agent.
     session_id: Option<NativeSessionId>,
+    /// What the session is a Fork of, if it is one.
+    #[serde(default)]
+    fork: Option<Fork>,
     phase: Phase,
     connection: Connection<Request>,
     agent: Agent,
@@ -92,7 +124,42 @@ pub struct AcpAdapter {
     meter: Meter,
     context_used: Option<u64>,
     context_size: Option<u64>,
+    /// What the agent asked the user and still waits for, oldest first.
+    #[serde(default)]
+    requests: Vec<Pending>,
+    /// How many requests for the user there were, which numbers the next one.
+    #[serde(default)]
+    requests_opened: u64,
+    /// What tells this process apart from others of the same session.
+    #[serde(default)]
+    process_id: Option<String>,
+    #[serde(default)]
+    config: SessionConfig,
+    #[serde(default)]
+    cursors: Cursors,
+    #[serde(default)]
+    plans: Plans,
+    #[serde(default)]
+    subagents: Subagents,
+    /// What goes on beside the agent's own work, or `None` when it doesn't say.
+    #[serde(default)]
+    background: Option<Background>,
+    #[serde(default)]
+    commands: Vec<HarnessCommand>,
+    #[serde(default)]
+    title: Option<String>,
+    /// What the session was last reported to support.
+    #[serde(default)]
+    capabilities: Capabilities,
     outputs: VecDeque<AdapterOutput>,
+}
+
+/// The session that another one starts from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Fork {
+    parent: NativeSessionId,
+    /// The last message to keep, or `None` for all of them.
+    at: Option<Anchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +167,8 @@ pub struct AcpAdapter {
 enum Phase {
     /// The agent hasn't said which version it speaks.
     Negotiating,
+    /// The agent is replaying the session to fork, to say where it can be forked.
+    FindingForkPoint,
     /// The agent is opening the session, and may be replaying it.
     Opening {
         replays: bool,
@@ -116,8 +185,12 @@ enum Phase {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request {
     Initialize,
+    ReplayParent,
     OpenSession,
     Prompt { command_id: CommandId },
+    Configure { change: ConfigChange },
+    Rename,
+    Rewind,
 }
 
 /// A user message on its way to the agent.
@@ -144,15 +217,25 @@ struct Ending {
     background: Option<Background>,
 }
 
+/// A session, as the Harness events tell it apart: a Subagent's scope, or `None` for the
+/// session that the process is for.
+type Scope = Option<SubagentScope>;
+
 impl Ending {
-    /// The end of a Turn that leaves nothing behind.
-    fn complete(outcome: TurnOutcome, usage: Option<TokenUsage>) -> Self {
+    /// The end of a Turn whose agent doesn't say what goes on after it.
+    fn unspecified(outcome: TurnOutcome, usage: Option<TokenUsage>) -> Self {
         Self {
+            background: background_after(&outcome),
             outcome,
             usage,
-            background: Some(Background::default()),
         }
     }
+}
+
+/// What goes on after work that ended, where v1 never says. After work that was completed there
+/// is no telling, and output can still come. Work that was cut short leaves nothing behind.
+fn background_after(outcome: &TurnOutcome) -> Option<Background> {
+    (*outcome != TurnOutcome::Completed).then(Background::default)
 }
 
 impl AcpAdapter {
@@ -167,24 +250,38 @@ impl AcpAdapter {
                 "ACP needs an absolute UTF-8 working directory, but got {cwd:?}"
             )));
         }
-        let session_id = match session {
-            HeadlessSession::New { session_id: None } => None,
+        let (session_id, fork) = match session {
+            HeadlessSession::New { session_id: None } => (None, None),
             HeadlessSession::New {
                 session_id: Some(id),
+            }
+            | HeadlessSession::Fork {
+                session_id: Some(id),
+                ..
             } => {
                 return Err(LaunchError::InvalidRequest(format!(
                     "an ACP Harness chooses the id of a new session, so it can't be {id}"
                 )));
             }
-            HeadlessSession::Resume { session_id } => Some(session_id),
-            HeadlessSession::Fork { .. } => {
-                return Err(LaunchError::Unsupported("native Fork".to_owned()));
+            HeadlessSession::Resume { session_id } => (Some(session_id), None),
+            HeadlessSession::Fork {
+                parent_session_id: parent,
+                at,
+                session_id: None,
+            } => {
+                if let Some(anchor) = at.as_ref().filter(|at| at.kind != AnchorKind::AcpMessageId) {
+                    let problem = format!("a Fork of an ACP session at a {:?}", anchor.kind);
+                    return Err(LaunchError::Unsupported(problem));
+                }
+                (None, Some(Fork { parent, at }))
             }
         };
         let mut adapter = Self {
             cwd,
-            meter: Meter::new(session_id.is_none()),
+            first_access: None,
+            meter: Meter::new(session_id.is_none() && fork.is_none()),
             session_id,
+            fork,
             phase: Phase::Negotiating,
             connection: Connection::new(),
             agent: Agent::default(),
@@ -201,10 +298,42 @@ impl AcpAdapter {
             transcript: Transcript::default(),
             context_used: None,
             context_size: None,
+            requests: Vec::new(),
+            requests_opened: 0,
+            process_id: None,
+            config: SessionConfig::default(),
+            cursors: Cursors::default(),
+            plans: Plans::default(),
+            subagents: Subagents::default(),
+            background: None,
+            commands: Vec::new(),
+            title: None,
+            capabilities: Capabilities::empty(),
             outputs: VecDeque::new(),
         };
         adapter.request(Protocol::V2.initialize(), Request::Initialize);
         Ok(adapter)
+    }
+
+    /// Sets the access level that the session starts with. Without one, the agent starts in the
+    /// mode it chooses itself.
+    #[must_use]
+    pub fn with_access_level(mut self, level: AccessLevel) -> Self {
+        self.first_access = Some(level);
+        self
+    }
+
+    /// Names the process, with an id that no other process of the session has. It keeps the ids of
+    /// requests for the user apart. Without one, the first command stands in for it.
+    #[must_use]
+    pub fn with_process_id(mut self, process_id: impl Into<String>) -> Self {
+        self.process_id = Some(process_id.into());
+        self
+    }
+
+    /// The agent's name, to start a sentence with.
+    fn name(&self) -> &str {
+        self.agent.name.as_deref().unwrap_or("The Harness")
     }
 
     /// Sends a request of the adapter's own accord.
@@ -212,6 +341,21 @@ impl AcpAdapter {
         let bytes = self
             .connection
             .request(message.method, &message.params, request);
+        self.outputs.push_back(AdapterOutput::write_protocol(bytes));
+    }
+
+    /// Sends a request that a command asks for.
+    fn request_for(&mut self, command_id: CommandId, message: Outgoing, request: Request) {
+        let bytes = self
+            .connection
+            .request(message.method, &message.params, request);
+        self.outputs
+            .push_back(AdapterOutput::write_for_command(command_id, bytes));
+    }
+
+    /// Answers a request of the agent's without asking the user.
+    fn answer(&mut self, id: RpcId, answer: Result<Value, Error>) {
+        let bytes = rpc::response(id, answer);
         self.outputs.push_back(AdapterOutput::write_protocol(bytes));
     }
 
@@ -227,12 +371,66 @@ impl AcpAdapter {
         self.emit(Event::new(EventKind::Unrecognized { wire_type, raw }));
     }
 
-    /// Lets the transcript report something.
+    fn emit_in(&mut self, scope: &Scope, kind: EventKind) {
+        self.emit(Event {
+            scope: scope.clone(),
+            anchor: None,
+            kind,
+        });
+    }
+
+    /// Lets the session's transcript report something.
     fn transcribe(&mut self, report: impl FnOnce(&mut Transcript, &mut Vec<Event>)) {
+        self.transcribe_in(&None, report);
+    }
+
+    /// Lets the transcript of the session or a Subagent report something.
+    fn transcribe_in(
+        &mut self,
+        scope: &Scope,
+        report: impl FnOnce(&mut Transcript, &mut Vec<Event>),
+    ) {
+        let transcript = match scope {
+            None => Some(&mut self.transcript),
+            Some(subagent) => self.subagents.transcript(subagent),
+        };
         let mut events = Vec::new();
-        report(&mut self.transcript, &mut events);
+        if let Some(transcript) = transcript {
+            report(transcript, &mut events);
+        }
+        for event in events {
+            self.emit(Event {
+                scope: scope.clone(),
+                ..event
+            });
+        }
+    }
+
+    /// Lets the Subagents report something.
+    fn with_subagents<T>(
+        &mut self,
+        report: impl FnOnce(&mut Subagents, &mut Vec<Event>) -> T,
+    ) -> T {
+        let mut events = Vec::new();
+        let result = report(&mut self.subagents, &mut events);
         self.outputs
             .extend(events.into_iter().map(AdapterOutput::event));
+        result
+    }
+
+    /// The scope of a session, or `None` for one that the agent never announced.
+    fn scope_of(&self, session_id: &NativeSessionId) -> Option<Scope> {
+        if self.session_id.as_ref() == Some(session_id) {
+            return Some(None);
+        }
+        let subagent = SubagentScope::new(session_id.as_str());
+        self.subagents.contains(&subagent).then_some(Some(subagent))
+    }
+
+    /// Whether a session has nothing to do with this one. Until this one has an id, there is no
+    /// telling.
+    fn is_foreign(&self, session_id: &NativeSessionId) -> bool {
+        self.session_id.is_some() && self.scope_of(session_id).is_none()
     }
 
     fn handle_message(&mut self, message: Incoming<Request>) {
@@ -242,13 +440,22 @@ impl AcpAdapter {
                 result,
                 raw,
             } => self.handle_response(request, result, raw),
-            Incoming::Request { id, method, raw } => {
-                // Stead offers agents nothing to ask for yet. One that asks anyway would wait
-                // for an answer forever.
-                let refusal = rpc::method_not_found(id);
-                self.outputs
-                    .push_back(AdapterOutput::write_protocol(refusal));
-                self.unrecognized(Some(method), raw);
+            Incoming::Request {
+                id,
+                method,
+                params,
+                raw,
+            } => {
+                if method == CLIENT_METHOD_NAMES.session_request_permission {
+                    self.ask_permission(id, &params, raw);
+                } else if method == CLIENT_METHOD_NAMES.elicitation_create {
+                    self.ask_questions(id, &params);
+                } else {
+                    // An agent that asks for something Stead doesn't offer would wait for an
+                    // answer forever.
+                    self.answer(id, Err(Error::method_not_found()));
+                    self.unrecognized(Some(method), raw);
+                }
             }
             Incoming::Notification {
                 method,
@@ -257,9 +464,14 @@ impl AcpAdapter {
             } => {
                 if method == CLIENT_METHOD_NAMES.session_update {
                     self.handle_session_update(params);
+                } else if method == PROTOCOL_LEVEL_METHOD_NAMES.cancel_request {
+                    match CancelRequestNotification::deserialize(params) {
+                        Ok(cancelled) => {
+                            self.withdraw(|_, request| request.rpc_id == cancelled.request_id);
+                        }
+                        Err(_) => self.unrecognized(Some(method), raw),
+                    }
                 } else if ![
-                    // Every request of the agent's is answered at once.
-                    "$/cancel_request",
                     CLIENT_METHOD_NAMES.auth_status_update,
                     CLIENT_METHOD_NAMES.elicitation_complete,
                 ]
@@ -269,6 +481,281 @@ impl AcpAdapter {
                 }
             }
             Incoming::Unrecognized(raw) => self.unrecognized(None, raw),
+        }
+    }
+
+    fn ask_permission(&mut self, id: RpcId, params: &Value, raw: Value) {
+        let cancelled = || Ok(requests::permission_answer(None));
+        let Ok(permission) = self.protocol.permission(params) else {
+            self.answer(id, cancelled());
+            let method = CLIENT_METHOD_NAMES.session_request_permission;
+            return self.unrecognized(Some(method.to_owned()), raw);
+        };
+        if self.is_foreign(&permission.session_id) {
+            return self.answer(id, Err(Error::invalid_params()));
+        }
+        if self.phase != Phase::Ready {
+            self.answer(id, cancelled());
+            let text = format!(
+                "{} asked for permission before its session was open, so it was refused.",
+                self.name()
+            );
+            return self.notice(NoticeLevel::Warning, text);
+        }
+        let Some(scope) = self.scope_of(&permission.session_id) else {
+            return self.answer(id, Err(Error::invalid_params()));
+        };
+        self.begin_work(&scope);
+        let mut call_title = None;
+        let (call_id, terminal_id, input) = match permission.subject {
+            Subject::Call(patch) => {
+                let call_id = patch.id.clone();
+                let told = (patch.title.clone(), patch.input.clone());
+                self.transcribe_in(&scope, |transcript, events| {
+                    transcript.tool_call(patch, events);
+                    transcript.start_waiting(&call_id, events);
+                });
+                // One that is over isn't known any more.
+                let known = self.describe_call(&scope, &call_id);
+                let (title, input) =
+                    known.map_or(told, |call| (Some(call.title), Some(call.input)));
+                call_title = title;
+                (Some(call_id), None, input.unwrap_or_default())
+            }
+            Subject::Command {
+                call_id,
+                terminal_id,
+                input,
+            } => {
+                self.start_waiting(&scope, call_id.as_ref());
+                (call_id, terminal_id, input)
+            }
+            Subject::Other(input) => (None, None, input),
+        };
+        let title = permission.title.or(call_title);
+        let request_id = self.next_request_id();
+        let asked = EventKind::ApprovalRequested {
+            request_id: request_id.clone(),
+            call_id,
+            title: title.unwrap_or_else(|| "Go on?".to_owned()),
+            reason: permission.reason,
+            input,
+            options: permission.options,
+        };
+        self.open_request(
+            request_id,
+            id,
+            scope,
+            asked,
+            PendingKind::Permission { terminal_id },
+        );
+    }
+
+    fn ask_questions(&mut self, id: RpcId, params: &Value) {
+        // It isn't this Thread's to decline.
+        let session_id = params["sessionId"].as_str().map(NativeSessionId::new);
+        if session_id.as_ref().is_some_and(|id| self.is_foreign(id)) {
+            return self.answer(id, Err(Error::invalid_params()));
+        }
+        let form = if self.phase == Phase::Ready {
+            requests::form(params).map_err(|problem| format!("a form with {problem}"))
+        } else {
+            Err("a form before its session was open".to_owned())
+        };
+        let form = match form {
+            Ok(form) => form,
+            Err(form) => {
+                self.answer(id, Ok(requests::form_declined()));
+                // One from before the session has an id belongs to this Thread as a whole.
+                let scope = session_id.and_then(|id| self.scope_of(&id));
+                let scope = scope.unwrap_or_default();
+                let text = format!("{} sent {form}, so Stead declined it.", self.name());
+                let level = NoticeLevel::Warning;
+                return self.emit_in(&scope, EventKind::Notice { level, text });
+            }
+        };
+        let scope = match &form.session_id {
+            None => None,
+            Some(session_id) => match self.scope_of(session_id) {
+                Some(scope) => scope,
+                None => return self.answer(id, Err(Error::invalid_params())),
+            },
+        };
+        self.begin_work(&scope);
+        self.start_waiting(&scope, form.call_id.as_ref());
+        let request_id = self.next_request_id();
+        let asked = EventKind::QuestionAsked {
+            request_id: request_id.clone(),
+            call_id: form.call_id,
+            questions: form.questions,
+            blocking: true,
+        };
+        let fields = form.fields;
+        self.open_request(request_id, id, scope, asked, PendingKind::Form { fields });
+    }
+
+    /// The id of a new request for the user. The agent numbers its own again in each process.
+    fn next_request_id(&mut self) -> RequestId {
+        self.requests_opened += 1;
+        let process = self.process_id.as_deref().unwrap_or("acp");
+        RequestId::new(format!("{process}-{}", self.requests_opened))
+    }
+
+    fn open_request(
+        &mut self,
+        id: RequestId,
+        rpc_id: RpcId,
+        scope: Scope,
+        asked: EventKind,
+        kind: PendingKind,
+    ) {
+        let asked = Event {
+            scope,
+            anchor: None,
+            kind: asked,
+        };
+        self.requests.push(Pending {
+            id,
+            rpc_id,
+            asked: asked.clone(),
+            kind,
+        });
+        self.emit(asked);
+    }
+
+    /// Reports a call that waits for the user's answer, so that the request can refer to it.
+    fn start_waiting(&mut self, scope: &Scope, call_id: Option<&ToolCallId>) {
+        if let Some(call_id) = call_id {
+            self.transcribe_in(scope, |transcript, events| {
+                transcript.start_waiting(call_id, events);
+            });
+        }
+    }
+
+    fn describe_call(&mut self, scope: &Scope, call_id: &ToolCallId) -> Option<CallSummary> {
+        let transcript = match scope {
+            None => &self.transcript,
+            Some(subagent) => self.subagents.transcript(subagent)?,
+        };
+        transcript.describe_call(call_id)
+    }
+
+    /// Cancels the open requests that `is_over` is true for.
+    fn withdraw(&mut self, is_over: impl Fn(&Self, &Pending) -> bool) {
+        for request in std::mem::take(&mut self.requests) {
+            if is_over(self, &request) {
+                self.answer(request.rpc_id, Ok(request.kind.cancelled()));
+                let request_id = request.id;
+                self.emit_in(
+                    &request.asked.scope,
+                    EventKind::RequestWithdrawn { request_id },
+                );
+            } else {
+                self.requests.push(request);
+            }
+        }
+    }
+
+    /// Whether a request is about work that goes on beside that of the session that asks, which
+    /// stopping the session leaves alone.
+    fn is_for_background(&self, request: &Pending) -> bool {
+        let (EventKind::ApprovalRequested { call_id, .. }
+        | EventKind::QuestionAsked { call_id, .. }) = &request.asked.kind
+        else {
+            return false;
+        };
+        let call_id = call_id.as_ref();
+        let terminal_id = match &request.kind {
+            PendingKind::Permission { terminal_id } => terminal_id.as_deref(),
+            PendingKind::Form { .. } => None,
+        };
+        match &request.asked.scope {
+            None => {
+                let background = self.background.as_ref();
+                self.transcript
+                    .is_in_background(call_id, terminal_id, background)
+            }
+            Some(subagent) => self
+                .subagents
+                .is_in_background(subagent, call_id, terminal_id),
+        }
+    }
+
+    /// Cancels what a session that was stopped has asked the user.
+    fn withdraw_from(&mut self, scope: &Scope) {
+        self.withdraw(|adapter, request| {
+            request.asked.scope == *scope && !adapter.is_for_background(request)
+        });
+    }
+
+    /// Takes the open request that a command answers, if `is_expected` is true for it.
+    fn take_request(
+        &mut self,
+        request_id: &RequestId,
+        is_expected: impl Fn(&Pending) -> bool,
+    ) -> Option<Pending> {
+        let index = self
+            .requests
+            .iter()
+            .position(|request| request.id == *request_id && is_expected(request));
+        if index.is_none() {
+            let text = format!("{} no longer waits for that answer.", self.name());
+            self.notice(NoticeLevel::Info, text);
+        }
+        index.map(|index| self.requests.remove(index))
+    }
+
+    fn write_answer(&mut self, command_id: CommandId, id: RpcId, answer: Value) {
+        let bytes = rpc::response(id, Ok(answer));
+        self.outputs
+            .push_back(AdapterOutput::write_for_command(command_id, bytes));
+    }
+
+    fn answer_approval(
+        &mut self,
+        command_id: CommandId,
+        request_id: &RequestId,
+        option_id: &OptionId,
+    ) {
+        let mut requests = self.requests.iter();
+        let request = requests.find(|request| request.id == *request_id);
+        if let Some(EventKind::ApprovalRequested { options, .. }) = request.map(|it| &it.asked.kind)
+            && !options.iter().any(|option| option.id == *option_id)
+        {
+            let text = format!(
+                "{} doesn't offer the answer \"{option_id}\" and still waits for one.",
+                self.name()
+            );
+            return self.notice(NoticeLevel::Warning, text);
+        }
+        let is_permission =
+            |request: &Pending| matches!(request.kind, PendingKind::Permission { .. });
+        if let Some(request) = self.take_request(request_id, is_permission) {
+            let answer = requests::permission_answer(Some(option_id));
+            self.write_answer(command_id, request.rpc_id, answer);
+        }
+    }
+
+    fn answer_questions(
+        &mut self,
+        command_id: CommandId,
+        request_id: &RequestId,
+        answers: &[QuestionAnswer],
+    ) {
+        match self.check_answers(request_id, answers) {
+            Ok(()) | Err(AnswerError::NotOpen) => {}
+            Err(error) => {
+                let text = format!("{} still waits for an answer: {error}.", self.name());
+                return self.notice(NoticeLevel::Warning, text);
+            }
+        }
+        let Some(request) = self.take_request(request_id, is_form) else {
+            return;
+        };
+        if let PendingKind::Form { fields } = &request.kind {
+            let contents = requests::contents(fields, answers).unwrap_or_default();
+            let answer = requests::form_accepted(contents);
+            self.write_answer(command_id, request.rpc_id, answer);
         }
     }
 
@@ -292,6 +779,15 @@ impl AcpAdapter {
                     Err(error) => self.fail(format!("can't be driven: {error}")),
                 }
             }
+            Request::ReplayParent => match result {
+                Ok(_) => self.fork_at_cursor(),
+                Err(error) => {
+                    self.fail(format!(
+                        "can't read the session to fork: {}",
+                        wire::error_text(&error)
+                    ));
+                }
+            },
             Request::OpenSession => match result {
                 Ok(answer) => self.start_session(&answer, raw),
                 Err(error) => {
@@ -302,10 +798,151 @@ impl AcpAdapter {
                 }
             },
             Request::Prompt { command_id } => self.handle_prompt_answer(&command_id, result, raw),
+            Request::Configure { change } => self.handle_config_answer(change, result, raw),
+            Request::Rename => match result.map(|answer| wire::renamed(&answer)) {
+                Ok(Ok(title)) => self.report_title(Some(title)),
+                Ok(Err(_)) => self.unrecognized(None, raw),
+                Err(error) => self.refused("rename the session", &error),
+            },
+            Request::Rewind => {
+                if let Err(error) = result {
+                    self.refused("rewind the session", &error);
+                }
+            }
+        }
+    }
+
+    /// Reports that the agent refused to do something for a command.
+    fn refused(&mut self, what: &str, error: &Error) {
+        let error = wire::error_text(error);
+        let text = format!("{} didn't {what}: {error}", self.name());
+        self.notice(NoticeLevel::Error, text);
+    }
+
+    fn handle_config_answer(
+        &mut self,
+        change: ConfigChange,
+        result: Result<Value, Error>,
+        raw: Value,
+    ) {
+        let is_option = change.option_id.is_some();
+        let setting = change.setting;
+        self.config.answered(change, result.is_ok());
+        match result {
+            Ok(answer) if is_option => match self.protocol.options(&answer) {
+                Ok(options) => self.config.take_options(options),
+                Err(_) => self.unrecognized(None, raw),
+            },
+            Ok(_) => {}
+            Err(error) => self.refused(&format!("change its {}", setting.name()), &error),
+        }
+        self.report_config();
+    }
+
+    /// Reports what is set now, if that changed. If plan mode is over, this also sets the access
+    /// level that was chosen meanwhile.
+    fn report_config(&mut self) {
+        let overdue = self.config.overdue_access();
+        for change in self.config.changes() {
+            self.emit(Event::new(change));
+        }
+        if let Some(model) = self.config.model() {
+            self.meter.model = Some(model.to_owned());
+        }
+        if let Some((change, session_id)) = overdue.zip(self.session_id.clone()) {
+            let message = self.protocol.configure(&session_id, &change);
+            self.request(message, Request::Configure { change });
+        }
+        self.report_capabilities();
+    }
+
+    fn report_title(&mut self, title: Option<String>) {
+        if self.title != title {
+            self.title.clone_from(&title);
+            if let Some(title) = title.filter(|title| !title.is_empty()) {
+                self.emit(Event::new(EventKind::TitleChanged { title }));
+            }
+        }
+    }
+
+    fn report_commands(&mut self, commands: Vec<HarnessCommand>) {
+        if self.commands != commands {
+            self.commands.clone_from(&commands);
+            self.emit(Event::new(EventKind::CommandsChanged { commands }));
+        }
+    }
+
+    /// Reports what goes on beside the agent's own work, if that changed.
+    fn report_background(&mut self, background: Option<Background>) {
+        if self.background == background {
+            return;
+        }
+        self.background = background;
+        let report = match &self.background {
+            None => BackgroundWorkReport::NotReported,
+            Some(Background(work)) => BackgroundWorkReport::Reported {
+                entries: (0..work.len())
+                    .map(|index| self.describe_work(work, index))
+                    .collect(),
+            },
+        };
+        self.emit(Event::new(EventKind::BackgroundWorkChanged { report }));
+    }
+
+    fn describe_work(&self, all: &[Work], index: usize) -> BackgroundWork {
+        let (id, kind, description) = match &all[index] {
+            Work::Call { id } => {
+                let call = self.transcript.describe_call(id);
+                let kind = match &call {
+                    Some(call) if call.kind == ToolKind::Command => BackgroundWorkKind::Command,
+                    _ => BackgroundWorkKind::Other,
+                };
+                let title = call.map_or_else(|| "Tool call".to_owned(), |call| call.title);
+                (id.to_string(), kind, title)
+            }
+            Work::Terminal { id } => {
+                let title = self.transcript.describe_terminal(id);
+                let title = title.unwrap_or_else(|| "Terminal".to_owned());
+                (id.clone(), BackgroundWorkKind::Command, title)
+            }
+            Work::Subagent { id } => {
+                let description = self.subagents.describe(id);
+                (id.to_string(), BackgroundWorkKind::Subagent, description)
+            }
+            // Nothing says what identifies it, so it is counted among its like.
+            Work::Other { wire_type } => {
+                let like = all[..index].iter().filter(|work| **work == all[index]);
+                let id = format!("{wire_type}-{}", like.count() + 1);
+                (id, BackgroundWorkKind::Other, wire_type.clone())
+            }
+        };
+        BackgroundWork {
+            id: BackgroundWorkId::new(id),
+            kind,
+            description,
+            started_at: None,
         }
     }
 
     fn open_session(&mut self) {
+        if let Some(fork) = &self.fork {
+            if !self.agent.forks {
+                return self.fail("can't fork a session".to_owned());
+            }
+            if fork.at.is_none() {
+                return self.open_fork(None);
+            }
+            // In v1 the ids of messages change whenever a session is loaded.
+            if self.protocol == Protocol::V1 {
+                return self.fail("can only fork a session as a whole".to_owned());
+            }
+            let replay = self
+                .protocol
+                .open(&self.cwd, &Setup::Replayed(&fork.parent));
+            self.phase = Phase::FindingForkPoint;
+            self.cursors = Cursors::of_a_replay();
+            return self.request(replay, Request::ReplayParent);
+        }
         let setup = match (&self.session_id, self.agent.reopens) {
             (None, _) => Setup::New,
             (Some(id), Some(reopen)) => Setup::Existing(id, reopen),
@@ -317,6 +954,26 @@ impl AcpAdapter {
         self.request(open, Request::OpenSession);
     }
 
+    fn fork_at_cursor(&mut self) {
+        let at = self.fork.as_ref().and_then(|fork| fork.at.as_ref());
+        let cursor = at.and_then(|at| self.cursors.fork_after(&at.value));
+        match cursor.map(str::to_owned) {
+            Some(cursor) => self.open_fork(Some(&cursor)),
+            None => self.fail("can't fork the session after that message".to_owned()),
+        }
+    }
+
+    fn open_fork(&mut self, cursor: Option<&str>) {
+        if let Some(fork) = &self.fork {
+            let setup = Setup::Fork(&fork.parent, cursor);
+            let open = self.protocol.open(&self.cwd, &setup);
+            // The new session has cursors of its own.
+            self.cursors = Cursors::default();
+            self.phase = Phase::Opening { replays: false };
+            self.request(open, Request::OpenSession);
+        }
+    }
+
     fn start_session(&mut self, answer: &Value, raw: Value) {
         let opened = match self.protocol.opened(answer) {
             Ok(opened) => opened,
@@ -325,43 +982,133 @@ impl AcpAdapter {
                 return self.fail(format!("can't open the session: {error}"));
             }
         };
-        let new_id = opened.session_id.map(NativeSessionId::new);
+        let new_id = opened.session_id.as_deref().map(NativeSessionId::new);
         let Some(session_id) = self.session_id.clone().or(new_id) else {
             self.unrecognized(None, raw);
             return self.fail("didn't name the session it opened".to_owned());
         };
         self.session_id = Some(session_id.clone());
-        self.meter.model = opened.model;
+        for params in std::mem::take(&mut self.early) {
+            self.take_early(params, &opened);
+        }
+        if !opened.options.is_empty() {
+            self.config.take_options(opened.options);
+        }
+        if let Some((mode, modes)) = opened.modes {
+            self.config.take_modes(mode, modes);
+        }
+        if let Some(model) = opened.model {
+            self.config.take_model(model);
+        }
         self.phase = Phase::Ready;
-        self.emit(Event::new(EventKind::SessionStarted {
-            session_id,
-            harness_version: self.agent.version.clone(),
-            capabilities: self.live_capabilities(),
-        }));
+        self.report_capabilities();
+        if let Some(fork) = &self.fork {
+            let from = fork.parent.clone();
+            // It holds the parent's Turns already.
+            self.session_saved = true;
+            self.emit(Event::new(EventKind::SessionSwitched {
+                from,
+                to: session_id,
+                cause: SwitchCause::Fork,
+            }));
+        }
+        self.report_config();
+        self.report_commands(opened.commands);
         for params in std::mem::take(&mut self.early) {
             self.handle_session_update(params);
+        }
+        if let Some(level) = self.first_access.take() {
+            self.start_with_access(level);
         }
         for command in std::mem::take(&mut self.waiting) {
             self.handle_command(command);
         }
     }
 
+    /// Takes an update from before the answer that opened the session. What the answer says is
+    /// newer, so such an update only counts for what the answer leaves out. Any that isn't about
+    /// how the session is set up is kept for when that is done.
+    fn take_early(&mut self, params: Value, opened: &Opened) {
+        let update = self.protocol.session_update(&params).ok();
+        let own = update.filter(|update| self.session_id.as_ref() == Some(&update.session_id));
+        match own.map(|own| own.update) {
+            Some(Update::Options(options)) => self.config.take_options(options),
+            Some(Update::Mode(_)) => {}
+            Some(Update::Commands(_)) if !opened.commands.is_empty() => {}
+            _ => self.early.push(params),
+        }
+    }
+
+    /// Sets the access level the session is to start with. An agent without a mode for full
+    /// access just asks more than it has to, but one that can't be held to a stricter level may
+    /// do more than the user allowed.
+    fn start_with_access(&mut self, level: AccessLevel) {
+        match self.config.start_with(level) {
+            Action::Send(change) => {
+                if let Some(session_id) = &self.session_id {
+                    let message = self.protocol.configure(session_id, &change);
+                    self.request(message, Request::Configure { change });
+                }
+            }
+            Action::Unsupported if level != AccessLevel::FullAccess => {
+                let text = format!(
+                    "{} has no mode for this Thread's access level, so it asks for approvals \
+                     as its own settings say.",
+                    self.name()
+                );
+                self.notice(NoticeLevel::Warning, text);
+            }
+            Action::Done | Action::Unsupported => {}
+        }
+    }
+
+    /// Reports the session with what it supports, unless nothing changed since the last time.
+    fn report_capabilities(&mut self) {
+        let capabilities = self.live_capabilities();
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        if self.phase == Phase::Ready && self.capabilities != capabilities {
+            self.capabilities = capabilities.clone();
+            self.emit(Event::new(EventKind::SessionStarted {
+                session_id,
+                harness_version: self.agent.version.clone(),
+                capabilities,
+            }));
+        }
+    }
+
     fn live_capabilities(&self) -> Capabilities {
         let mut live = self.static_capabilities();
-        if self.agent.reopens.is_none() {
-            live.remove(Capability::Resume);
-        }
         let takes = self.agent.takes;
-        if !(takes.image || takes.audio || takes.embedded_context) {
-            live.remove(Capability::NativeAttachments);
+        let config = &self.config;
+        let optional = [
+            (Capability::Resume, self.agent.reopens.is_some()),
+            (
+                Capability::NativeAttachments,
+                takes.image || takes.audio || takes.embedded_context,
+            ),
+            (Capability::Fork, self.agent.forks),
+            (Capability::Rename, self.agent.renames),
+            (Capability::SystemPrompt, self.agent.takes_instructions),
+            (Capability::Rewind, self.cursors.can_rewind()),
+            (Capability::StopSubagent, self.subagents.can_cancel_any()),
+            (Capability::PlanMode, config.has_plan_mode()),
+            (Capability::SetModel, config.has_model()),
+            (Capability::SetEffort, config.has_effort()),
+        ];
+        let access = AccessLevel::ALL.map(|level| (level.capability(), config.has_access(level)));
+        for (capability, is_offered) in optional.into_iter().chain(access) {
+            if !is_offered {
+                live.remove(capability);
+            }
         }
         live
     }
 
     /// Gives the process up, because `error` keeps it from having a session.
     fn fail(&mut self, error: String) {
-        let name = self.agent.name.as_deref().unwrap_or("The Harness");
-        let error = format!("{name} {error}");
+        let error = format!("{} {error}", self.name());
         self.notice(NoticeLevel::Error, error.clone());
         self.phase = Phase::Failed {
             error: error.clone(),
@@ -371,6 +1118,37 @@ impl AcpAdapter {
         }
         self.outputs
             .push_back(AdapterOutput::request_exit(error, false));
+    }
+
+    /// Stops the work of the session or of a Subagent's.
+    fn cancel(&mut self, command_id: CommandId, session_id: &NativeSessionId) {
+        let cancel = self.protocol.cancel(session_id);
+        let bytes = rpc::notification(cancel.method, &cancel.params);
+        self.outputs
+            .push_back(AdapterOutput::write_for_command(command_id, bytes));
+    }
+
+    /// Carries out a command that changes a setting, which the agent may not have.
+    fn configure(
+        &mut self,
+        command_id: CommandId,
+        session_id: &NativeSessionId,
+        action: Action,
+        setting: &str,
+    ) {
+        match action {
+            Action::Send(change) => {
+                let message = self.protocol.configure(session_id, &change);
+                self.request_for(command_id, message, Request::Configure { change });
+            }
+            Action::Done => self.report_config(),
+            Action::Unsupported => self.unsupported(setting),
+        }
+    }
+
+    fn unsupported(&mut self, what: &str) {
+        let text = format!("{} doesn't offer {what}.", self.name());
+        self.notice(NoticeLevel::Warning, text);
     }
 
     /// Sends a user message.
@@ -393,11 +1171,7 @@ impl AcpAdapter {
                 let request = Request::Prompt {
                     command_id: command_id.clone(),
                 };
-                let bytes = self
-                    .connection
-                    .request(message.method, &message.params, request);
-                self.outputs
-                    .push_back(AdapterOutput::write_for_command(command_id, bytes));
+                self.request_for(command_id, message, request);
             }
             Err(error) => {
                 let error = format!("The message wasn't sent: {error}");
@@ -468,6 +1242,9 @@ impl AcpAdapter {
         match (answer, self.protocol) {
             (PromptAnswer::Accepted { message_id }, _) => {
                 self.unmatched.retain(|message| message.id != message_id);
+                self.cursors
+                    .name_prompt(command_id.as_str(), Some(message_id.clone()));
+                self.report_capabilities();
                 if let Some(prompt) = unreported {
                     self.report_prompt(prompt, Some(&message_id));
                 }
@@ -476,12 +1253,15 @@ impl AcpAdapter {
             (PromptAnswer::TurnFinished { outcome, usage }, _) => {
                 self.finish_prompt(unreported, outcome, usage);
             }
-            (PromptAnswer::Refused(outcome), protocol) => match unreported {
-                // The agent did nothing about it, so a running Turn is another prompt's.
-                Some(prompt) => self.settle_untaken(prompt, outcome),
-                None if protocol == Protocol::V1 => self.finish_prompt(None, outcome, None),
-                None => {}
-            },
+            (PromptAnswer::Refused(outcome), protocol) => {
+                self.cursors.name_prompt(command_id.as_str(), None);
+                match unreported {
+                    // The agent did nothing about it, so a running Turn is another prompt's.
+                    Some(prompt) => self.settle_untaken(prompt, outcome),
+                    None if protocol == Protocol::V1 => self.finish_prompt(None, outcome, None),
+                    None => {}
+                }
+            }
         }
         self.report_unmatched();
         if self.unmatched.is_empty()
@@ -504,7 +1284,7 @@ impl AcpAdapter {
         if let Some(prompt) = unreported {
             self.report_prompt(prompt, None);
         }
-        self.finish_turn(Ending::complete(outcome, usage));
+        self.finish_turn(Ending::unspecified(outcome, usage));
     }
 
     /// How a prompt ended that the agent answered with an error.
@@ -553,13 +1333,12 @@ impl AcpAdapter {
     }
 
     fn handle_session_update(&mut self, params: Value) {
-        match self.phase {
-            // Steady has the conversation already.
-            Phase::Opening { replays: true } | Phase::Failed { .. } => return,
-            Phase::Negotiating | Phase::Opening { replays: false } => {
-                return self.early.push(params);
-            }
-            Phase::Ready => {}
+        if matches!(self.phase, Phase::Failed { .. }) {
+            return;
+        }
+        // Until the agent answers `initialize`, there is no telling how to read them.
+        if self.phase == Phase::Negotiating || self.phase == (Phase::Opening { replays: false }) {
+            return self.early.push(params);
         }
         let update = match self.protocol.session_update(&params) {
             Ok(update) => update,
@@ -568,22 +1347,202 @@ impl AcpAdapter {
                 return self.unrecognized(Some(wire_type), params);
             }
         };
-        // Child sessions aren't supported yet, and must not be taken for the parent.
-        if self.session_id.as_ref() != Some(&update.session_id) {
-            return;
+        match self.phase {
+            Phase::Ready => {
+                if let Some(scope) = self.scope_of(&update.session_id) {
+                    self.handle_update(&scope, update.update, params);
+                }
+            }
+            Phase::FindingForkPoint => {
+                let parent = self.fork.as_ref().map(|fork| &fork.parent);
+                if parent == Some(&update.session_id) {
+                    self.place(&update.update);
+                    if let Update::Cursor(cursor) = update.update {
+                        self.cursors.update(cursor);
+                    }
+                }
+            }
+            _ => self.handle_replayed(&update.session_id, update.update, params),
         }
-        self.handle_update(update.update, params);
     }
 
-    /// `params` are those of the notification, to report what isn't recognized.
-    fn handle_update(&mut self, update: Update, params: Value) {
-        // A user message can still grow while the agent reports something about the session, but
-        // it is whole once the agent works on it.
-        if let Update::Text { .. } | Update::ToolCall(_) | Update::Working | Update::Idle { .. } =
-            update
-        {
-            self.report_unmatched();
+    /// Takes an update from the replay of a session that v1 loads. Steady has the conversation
+    /// already, but not how the session is set up now.
+    fn handle_replayed(&mut self, session_id: &NativeSessionId, update: Update, params: Value) {
+        match update {
+            Update::Options(_) | Update::Commands(_) | Update::Title(_) => {
+                self.early.push(params);
+            }
+            // The agent may give it work again, and then says again whether it can be stopped.
+            Update::Subagent(mut patch) => {
+                patch.can_cancel = None;
+                if let Some(parent) = self.scope_of(session_id) {
+                    self.subagents.update(parent.as_ref(), patch);
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// Takes note of the place that an update's subject has in the conversation.
+    fn place(&mut self, update: &Update) {
+        if self.protocol == Protocol::V2
+            && let Some(entity) = update.entity()
+            && self.cursors.saw(entity)
+        {
+            // A cursor can be announced before what it is next to, and be forgotten with it.
+            self.report_capabilities();
+        }
+    }
+
+    /// Reports that the agent works on something that the session or a Subagent is to do.
+    fn begin_work(&mut self, scope: &Scope) {
+        match scope {
+            None => self.start_prompted_turn(),
+            Some(subagent) if self.subagents.infers_start(subagent) => {
+                // Nothing but the prompt could have made it start.
+                self.start_prompted_turn();
+                self.with_subagents(|subagents, events| subagents.start(subagent, events));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Takes an update about what a session does. `params` are those of the notification, to
+    /// report what isn't recognized.
+    fn handle_update(&mut self, scope: &Scope, update: Update, params: Value) {
+        if scope.is_none() {
+            // A user message can still grow while the agent reports something about the session,
+            // but it is whole once the agent works on it.
+            if let Update::Text { .. }
+            | Update::ToolCall(_)
+            | Update::Working { .. }
+            | Update::Idle { .. } = update
+            {
+                self.report_unmatched();
+            }
+            self.place(&update);
+        }
+        match update {
+            Update::Text {
+                kind,
+                message_id,
+                change,
+                rest,
+            } => {
+                self.begin_work(scope);
+                let is_anchor = self.protocol == Protocol::V2;
+                // Nothing else would finish a whole message that comes between Turns.
+                let is_done =
+                    matches!(change, Change::Replace(_)) && scope.is_none() && !self.turn_active;
+                self.transcribe_in(scope, |transcript, events| {
+                    transcript.text(kind, message_id, change, is_anchor, events);
+                    if is_done {
+                        transcript.close_text(events);
+                    }
+                });
+                for raw in rest {
+                    let update = wire::update_name(&params);
+                    let block_type = raw["type"].as_str().unwrap_or_default();
+                    let wire_type = Some(update_type(&format!("{update}/{block_type}")));
+                    self.emit_in(scope, EventKind::Unrecognized { wire_type, raw });
+                }
+            }
+            Update::ToolCall(patch) => {
+                self.begin_work(scope);
+                self.transcribe_in(scope, |transcript, events| {
+                    transcript.tool_call(patch, events);
+                });
+            }
+            Update::Terminal { id, output } => {
+                self.transcribe_in(scope, |transcript, events| {
+                    transcript.terminal(&id, output, events);
+                });
+            }
+            Update::Plan { id, plan } => {
+                self.begin_work(scope);
+                if let Some(plans) = self.plans_of(scope) {
+                    let changed = plans.update(id, plan);
+                    self.emit_in(scope, changed);
+                }
+            }
+            Update::PlanRemoved { id } => {
+                let changed = self.plans_of(scope).and_then(|plans| plans.remove(&id));
+                if let Some(changed) = changed {
+                    self.emit_in(scope, changed);
+                }
+            }
+            Update::Subagent(patch) => self.handle_subagent(scope, patch),
+            Update::Notice { level, text } => {
+                self.emit_in(scope, EventKind::Notice { level, text });
+            }
+            Update::Unknown(wire_type) => {
+                let wire_type = Some(update_type(&wire_type));
+                let raw = params;
+                self.emit_in(scope, EventKind::Unrecognized { wire_type, raw });
+            }
+            update => match scope {
+                None => self.handle_own_update(update),
+                Some(subagent) => {
+                    let activity = match update {
+                        Update::Working { background } => Activity {
+                            outcome: None,
+                            background,
+                        },
+                        Update::Idle {
+                            outcome,
+                            background,
+                            ..
+                        } => Activity {
+                            outcome: Some(outcome),
+                            background,
+                        },
+                        // How a Subagent is set up and what it uses has no Harness event.
+                        _ => return,
+                    };
+                    self.handle_activity(subagent, activity);
+                }
+            },
+        }
+    }
+
+    fn plans_of(&mut self, scope: &Scope) -> Option<&mut Plans> {
+        match scope {
+            None => Some(&mut self.plans),
+            Some(subagent) => self.subagents.plans(subagent),
+        }
+    }
+
+    fn handle_subagent(&mut self, parent: &Scope, mut patch: SubagentPatch) {
+        let subagent = patch.subagent.clone();
+        let activity = patch.activity.take();
+        self.subagents.update(parent.as_ref(), patch);
+        if let Some(activity) = activity {
+            if activity.outcome.is_none() && !self.subagents.is_running(&subagent) {
+                self.begin_work(parent);
+            }
+            self.handle_activity(&subagent, activity);
+        }
+        self.report_capabilities();
+    }
+
+    fn handle_activity(&mut self, subagent: &SubagentScope, mut activity: Activity) {
+        if self.protocol == Protocol::V1 {
+            activity.background = activity.outcome.as_ref().and_then(background_after);
+        }
+        if activity.outcome.is_none() && !self.subagents.is_running(subagent) {
+            self.start_prompted_turn();
+        }
+        let is_stopped = self.with_subagents(|subagents, events| {
+            subagents.take_activity(subagent, activity, events)
+        });
+        if is_stopped {
+            self.withdraw_from(&Some(subagent.clone()));
+        }
+    }
+
+    /// Takes an update that only matters for the session itself.
+    fn handle_own_update(&mut self, update: Update) {
         match update {
             Update::UserMessage { message_id, change } => {
                 // A v1 agent that repeats the prompt adds nothing: the prompt is reported with
@@ -594,50 +1553,29 @@ impl AcpAdapter {
                     self.take_user_message(id, change);
                 }
             }
-            Update::Text {
-                kind,
-                message_id,
-                change,
-                rest,
-            } => {
-                self.start_prompted_turn();
-                let is_anchor = self.protocol == Protocol::V2;
-                // Nothing else would finish a whole message that comes between Turns.
-                let is_done = matches!(change, Change::Replace(_)) && !self.turn_active;
-                self.transcribe(|transcript, events| {
-                    transcript.text(kind, message_id, change, is_anchor, events);
-                    if is_done {
-                        transcript.close_text(events);
-                    }
-                });
-                for block in rest {
-                    let update = wire::update_name(&params);
-                    let block_type = block["type"].as_str().unwrap_or_default();
-                    let wire_type = update_type(&format!("{update}/{block_type}"));
-                    self.unrecognized(Some(wire_type), block);
-                }
-            }
-            Update::ToolCall(patch) => {
-                self.start_prompted_turn();
-                self.transcribe(|transcript, events| transcript.tool_call(patch, events));
-            }
-            Update::Terminal { id, output } => {
-                self.transcribe(|transcript, events| transcript.terminal(&id, output, events));
-            }
-            Update::Working => {
+            Update::Working { background } => {
                 if let Some(ending) = self.ending.take() {
                     self.finish_turn(ending);
                 }
+                self.report_background(background);
                 if !self.turn_active {
                     self.start_turn();
+                    // Any later one waits for a Turn of its own, or is added to this one.
+                    if let Some(prompt) = self.in_flight.iter().find(|prompt| prompt.starts_turn) {
+                        let command_id = prompt.command_id.to_string();
+                        self.cursors.saw(Entity::Prompt(command_id));
+                    }
                 }
             }
+            Update::OutOfSight { background } => self.report_background(background),
             Update::Idle {
                 outcome,
                 usage,
                 background,
             } => {
                 self.transcribe(Transcript::close_text);
+                self.abandon_calls(background.as_ref());
+                self.report_background(background.clone());
                 let ending = Ending {
                     outcome,
                     usage,
@@ -646,7 +1584,7 @@ impl AcpAdapter {
                 if !self.turn_active || self.ending.is_some() {
                     // The agent repeats its state when it is resumed, or when what goes on in
                     // the background changes.
-                    return self.abandon_calls(ending.background.as_ref());
+                    return;
                 }
                 // The answer to a prompt can come after the Turn that the prompt started.
                 if self.unmatched.is_empty()
@@ -675,10 +1613,36 @@ impl AcpAdapter {
                 self.start_prompted_turn();
                 self.meter.report(usage);
             }
-            Update::Model(model) => self.meter.model = Some(model),
-            Update::Notice { level, text } => self.notice(level, text),
-            Update::Unknown(wire_type) => self.unrecognized(Some(update_type(&wire_type)), params),
-            Update::Ignored => {}
+            Update::Options(options) => {
+                self.config.take_options(options);
+                self.report_config();
+            }
+            Update::Mode(mode) => {
+                self.config.take_mode(mode);
+                self.report_config();
+            }
+            Update::Commands(commands) => self.report_commands(commands),
+            Update::Title(title) => self.report_title(title),
+            Update::Cursor(cursor) => {
+                self.cursors.update(cursor);
+                self.report_capabilities();
+            }
+            Update::Rewound { cursor_id } => {
+                self.transcribe(Transcript::close_text);
+                self.cursors.rewound_to(&cursor_id);
+                let is_ours = |request: &Request| matches!(request, Request::Rewind);
+                if !self.connection.is_waiting_for(is_ours) {
+                    let text = format!(
+                        "{} went back to an earlier point of the conversation by itself. What \
+                         came after it is still shown here.",
+                        self.name()
+                    );
+                    self.notice(NoticeLevel::Warning, text);
+                }
+                self.report_capabilities();
+            }
+            // The others are the same for every session.
+            _ => {}
         }
     }
 
@@ -732,6 +1696,10 @@ impl AcpAdapter {
     }
 }
 
+fn is_form(request: &Pending) -> bool {
+    matches!(request.kind, PendingKind::Form { .. })
+}
+
 /// The `wire_type` of a session update.
 fn update_type(update: &str) -> String {
     format!("{}/{update}", CLIENT_METHOD_NAMES.session_update)
@@ -749,7 +1717,20 @@ impl Adapter for AcpAdapter {
             Capability::Resume,
             Capability::PathAttachments,
             Capability::NativeAttachments,
+            Capability::Approvals,
+            Capability::Questions,
+            Capability::SupervisedAccess,
+            Capability::AutoAcceptEditsAccess,
+            Capability::AutoAccess,
             Capability::FullAccess,
+            Capability::PlanMode,
+            Capability::SetModel,
+            Capability::SetEffort,
+            Capability::Rename,
+            Capability::StopSubagent,
+            Capability::Rewind,
+            Capability::Fork,
+            Capability::SystemPrompt,
         ])
     }
 
@@ -758,14 +1739,20 @@ impl Adapter for AcpAdapter {
     }
 
     /// Launches what the profile says. The request must be for the session and directory this
-    /// adapter was created for.
+    /// adapter was created for. Nothing in it sets the access level, which the adapter does
+    /// [by itself](AcpAdapter::with_access_level).
     fn headless_launch_spec(
         &self,
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
-        let session = match &self.session_id {
-            None => HeadlessSession::New { session_id: None },
-            Some(session_id) => HeadlessSession::Resume {
+        let session = match (&self.fork, &self.session_id) {
+            (Some(fork), _) => HeadlessSession::Fork {
+                parent_session_id: fork.parent.clone(),
+                at: fork.at.clone(),
+                session_id: None,
+            },
+            (None, None) => HeadlessSession::New { session_id: None },
+            (None, Some(session_id)) => HeadlessSession::Resume {
                 session_id: session_id.clone(),
             },
         };
@@ -797,9 +1784,23 @@ impl Adapter for AcpAdapter {
         wire::native_attachment(media_type, contents, self.agent.takes)
     }
 
-    /// Always empty: the agent's requests are refused at once.
     fn open_requests(&self) -> Vec<Event> {
-        Vec::new()
+        let requests = self.requests.iter();
+        requests.map(|request| request.asked.clone()).collect()
+    }
+
+    /// Checks the rules that a form has for its fields, such as the range of a number.
+    fn check_own_rules(
+        &self,
+        request_id: &RequestId,
+        answers: &[QuestionAnswer],
+    ) -> Result<(), AnswerError> {
+        let mut requests = self.requests.iter();
+        let request = requests.find(|request| request.id == *request_id);
+        match request.map(|request| &request.kind) {
+            Some(PendingKind::Form { fields }) => requests::contents(fields, answers).map(|_| ()),
+            _ => Ok(()),
+        }
     }
 
     /// Feeds stdout, the wire. An agent's stderr holds only diagnostics and is ignored.
@@ -813,13 +1814,13 @@ impl Adapter for AcpAdapter {
 
     /// Takes a command. One that comes before the session is open waits for it.
     fn handle_command(&mut self, command: Command) {
-        match command.body {
-            CommandBody::Prompt { content } => match &self.phase {
-                Phase::Negotiating | Phase::Opening { .. } => {
-                    self.waiting.push_back(Command::prompt(command.id, content));
-                }
-                Phase::Ready => self.prompt(command.id, content),
-                Phase::Failed { error } => {
+        self.process_id
+            .get_or_insert_with(|| command.id.to_string());
+        let session_id = match (&self.phase, self.session_id.clone()) {
+            (Phase::Ready, Some(session_id)) => session_id,
+            (Phase::Failed { error }, _) => {
+                // The user knows already that there is no session.
+                if let CommandBody::Prompt { content } = command.body {
                     let error = error.clone();
                     let prompt = Prompt {
                         command_id: command.id,
@@ -828,37 +1829,80 @@ impl Adapter for AcpAdapter {
                     };
                     self.settle_untaken(prompt, TurnOutcome::Failed { error });
                 }
-            },
-            CommandBody::Interrupt => match (&self.phase, &self.session_id) {
-                (Phase::Ready, Some(session_id)) => {
-                    let cancel = self.protocol.cancel(session_id);
-                    let bytes = rpc::notification(cancel.method, &cancel.params);
-                    self.interrupted = self.turn_active || !self.in_flight.is_empty();
-                    self.outputs
-                        .push_back(AdapterOutput::write_for_command(command.id, bytes));
+                return;
+            }
+            _ => return self.waiting.push_back(command),
+        };
+        let command_id = command.id;
+        match command.body {
+            CommandBody::Prompt { content } => self.prompt(command_id, content),
+            CommandBody::Interrupt => {
+                self.interrupted = self.turn_active || !self.in_flight.is_empty();
+                self.cancel(command_id, &session_id);
+                self.withdraw_from(&None);
+            }
+            CommandBody::AnswerApproval {
+                request_id,
+                option_id,
+                ..
+            } => self.answer_approval(command_id, &request_id, &option_id),
+            CommandBody::AnswerQuestion {
+                request_id,
+                answers,
+            } => self.answer_questions(command_id, &request_id, &answers),
+            CommandBody::DismissQuestion { request_id } => {
+                if let Some(request) = self.take_request(&request_id, is_form) {
+                    self.write_answer(command_id, request.rpc_id, requests::form_declined());
                 }
-                (Phase::Failed { .. }, _) => {}
-                _ => self.waiting.push_back(command),
-            },
+            }
+            CommandBody::SetAccessLevel { level } => {
+                let action = self.config.set_access(level);
+                self.configure(command_id, &session_id, action, "that access level");
+            }
+            CommandBody::SetPlanMode { enabled } => {
+                let action = self.config.set_plan_mode(enabled);
+                self.configure(command_id, &session_id, action, "a plan mode");
+            }
+            CommandBody::SetModel { model } => {
+                let action = self.config.set(Setting::Model, model);
+                self.configure(command_id, &session_id, action, "a choice of models");
+            }
+            CommandBody::SetEffort { effort } => {
+                let action = self.config.set(Setting::Effort, effort);
+                self.configure(command_id, &session_id, action, "a choice of effort");
+            }
+            CommandBody::Rename { title } if self.agent.renames => {
+                let message = wire::rename(&session_id, &title);
+                self.request_for(command_id, message, Request::Rename);
+            }
+            CommandBody::RewindTo { anchor } => {
+                let is_ours = anchor.kind == AnchorKind::AcpMessageId;
+                let cursor = self.cursors.rewind_after(&anchor.value).filter(|_| is_ours);
+                match cursor.map(|cursor| wire::rewind(&session_id, cursor)) {
+                    Some(message) => self.request_for(command_id, message, Request::Rewind),
+                    None => self.unsupported("a way to rewind to that point"),
+                }
+            }
+            CommandBody::StopSubagent { subagent } => {
+                if !self.subagents.is_running(&subagent) {
+                    let text = "That Subagent isn't running.".to_owned();
+                    self.notice(NoticeLevel::Info, text);
+                } else if self.subagents.can_cancel(&subagent) {
+                    self.cancel(command_id, &NativeSessionId::new(subagent.as_str()));
+                    self.withdraw_from(&Some(subagent));
+                } else {
+                    self.unsupported("a way to stop that Subagent");
+                }
+            }
+            CommandBody::Rename { .. } => self.unsupported("a way to rename a session"),
             CommandBody::Steer { .. }
             | CommandBody::WithdrawSteer { .. }
-            | CommandBody::AnswerApproval { .. }
-            | CommandBody::AnswerQuestion { .. }
-            | CommandBody::DismissQuestion { .. }
-            | CommandBody::SetAccessLevel { .. }
-            | CommandBody::SetPlanMode { .. }
-            | CommandBody::SetModel { .. }
-            | CommandBody::SetEffort { .. }
             | CommandBody::Compact { .. }
-            | CommandBody::Rename { .. }
             | CommandBody::FreshSession
-            | CommandBody::StopSubagent { .. }
             | CommandBody::BackgroundSubagent { .. }
             | CommandBody::StopBackgroundWork { .. }
-            | CommandBody::SteerSubagent { .. }
-            | CommandBody::RewindTo { .. } => {
-                let name = self.agent.name.as_deref().unwrap_or("this Harness");
-                let text = format!("Stead can't do that with {name} yet.");
+            | CommandBody::SteerSubagent { .. } => {
+                let text = format!("Stead can't do that with {} yet.", self.name());
                 self.notice(NoticeLevel::Warning, text);
             }
         }
@@ -887,10 +1931,18 @@ impl Adapter for AcpAdapter {
         }
         // With prompts in flight, Steady knows better what became of them.
         self.report_unmatched();
+        for request in std::mem::take(&mut self.requests) {
+            let request_id = request.id;
+            self.emit_in(
+                &request.asked.scope,
+                EventKind::RequestWithdrawn { request_id },
+            );
+        }
+        self.with_subagents(Subagents::finish_all);
         if self.turn_active {
             let ending = self.ending.take().unwrap_or_else(|| {
                 let error = "The Harness's output ended before the Turn finished".to_owned();
-                Ending::complete(TurnOutcome::Failed { error }, None)
+                Ending::unspecified(TurnOutcome::Failed { error }, None)
             });
             self.finish_turn(ending);
         }

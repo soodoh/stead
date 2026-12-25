@@ -1,42 +1,74 @@
 {"launch":{"cwd":"/work"}}
-{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{}}}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
 {"command":{"id":"cmd-1","type":"prompt","content":[{"type":"text","text":"Run the tests"},{"type":"attachment","attachment":{"type":"path","path":"/work/notes.md","media_type":"text/markdown"}}]}}
 {"stdout":{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"Invalid params"}}}
-{"stdin":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"auth":{"terminal":false}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
-{"stdout":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
+{"stdin":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"subagents":{},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
+{"stdout":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"fork":{},"title":{},"systemPrompt":{}}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
 {"stdin":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"init","description":"Set up"}]}}}}
-{"stdout":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-v1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"big-1","options":[{"value":"big-1","name":"Big"}]}]}}}
+{"stdout":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-v1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Ask"},{"id":"plan","name":"Plan"},{"id":"yolo","name":"YOLO"}]},"models":{"currentModelId":"big-1","availableModels":[{"modelId":"big-1","name":"Big"},{"modelId":"small-1","name":"Small"}]}}}}
 {"stdin":{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-v1","prompt":[{"type":"text","text":"Run the tests"},{"type":"resource_link","mimeType":"text/markdown","name":"notes.md","uri":"file:///work/notes.md"}]}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"plan","entries":[{"content":"Run cargo test","priority":"high","status":"in_progress"}]}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"The tests"}}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":" are in cargo."}}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I'll run"}}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" them. ✓"}}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Terminal","kind":"execute","status":"pending","rawInput":{}}}}}
-{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"cargo test","rawInput":{"command":"cargo test"}}}}}
+{"stdout":{"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"sess-v1","toolCall":{"toolCallId":"call-1","title":"cargo test","kind":"execute","rawInput":{"command":"cargo test"}},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}}
+{"command":{"id":"cmd-perm","type":"answer_approval","request_id":"cmd-1-1","option_id":"allow"}}
+{"stdin":{"jsonrpc":"2.0","id":10,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"one\n"}}]}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","content":[{"type":"content","content":{"type":"text","text":"one\ntwo\n"}}]}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"exitCode":0}}}}}
+{"stdout":{"jsonrpc":"2.0","id":11,"method":"elicitation/create","params":{"sessionId":"sess-v1","mode":"form","message":"Confirm deploy","requestedSchema":{"type":"object","properties":{"env":{"type":"string","enum":["staging","prod"]},"confirm":{"type":"boolean","default":true},"retries":{"type":"integer","minimum":1,"maximum":5}},"required":["env","confirm"]}}}}
+{"command":{"id":"cmd-q","type":"answer_question","request_id":"cmd-1-2","answers":[{"question_id":"env","selected":["1"]},{"question_id":"confirm","selected":["yes"]},{"question_id":"retries","text":"3"}]}}
+{"stdin":{"jsonrpc":"2.0","id":11,"result":{"action":"accept","content":{"env":"staging","confirm":true,"retries":3}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"subagent_update","sessionId":"child-v1","title":"Helper","description":"Check logs","capabilities":{"cancel":{}},"state":{"state":"running"}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checking"}}}}}
+{"command":{"id":"cmd-stop-sub","type":"stop_subagent","subagent":"child-v1"}}
+{"stdin":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"child-v1"}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"subagent_update","sessionId":"child-v1","state":{"state":"idle","stopReason":"cancelled"}}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"usage_update","used":1000,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"They pass."}}}}}
 {"stdout":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"totalTokens":1075,"inputTokens":20,"outputTokens":55,"cachedReadTokens":900,"cachedWriteTokens":100}}}}
+{"command":{"id":"cmd-mode","type":"set_access_level","level":"full_access"}}
+{"stdin":{"jsonrpc":"2.0","id":4,"method":"session/set_mode","params":{"sessionId":"sess-v1","modeId":"yolo"}}}
+{"stdout":{"jsonrpc":"2.0","id":4,"result":{}}}
+{"command":{"id":"cmd-model","type":"set_model","model":"small-1"}}
+{"stdin":{"jsonrpc":"2.0","id":5,"method":"session/set_model","params":{"sessionId":"sess-v1","modelId":"small-1"}}}
+{"stdout":{"jsonrpc":"2.0","id":5,"result":{}}}
+{"command":{"id":"cmd-rename","type":"rename","title":"Test run"}}
+{"stdin":{"jsonrpc":"2.0","id":6,"method":"session/set_title","params":{"sessionId":"sess-v1","title":"Test run"}}}
+{"stdout":{"jsonrpc":"2.0","id":6,"result":{"title":"Test run"}}}
 {"command":{"id":"cmd-2","type":"prompt","content":[{"type":"text","text":"Look at this"},{"type":"attachment","attachment":{"type":"native","block":{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}}}]}}
-{"stdin":{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess-v1","prompt":[{"type":"text","text":"Look at this"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}]}}}
+{"stdin":{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"sess-v1","prompt":[{"type":"text","text":"Look at this"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}]}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"A pict"}}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call","toolCallId":"call-2","title":"Zoom","kind":"other","status":"in_progress"}}}}
+{"stdout":{"jsonrpc":"2.0","id":12,"method":"session/request_permission","params":{"sessionId":"sess-v1","toolCall":{"toolCallId":"call-2","title":"Zoom","kind":"other"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}}
 {"command":{"id":"cmd-3","type":"interrupt"}}
 {"stdin":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"sess-v1"}}}
+{"stdin":{"jsonrpc":"2.0","id":12,"result":{"outcome":{"outcome":"cancelled"}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"ure"}}}}}
-{"stdout":{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"aborted"}}}
+{"stdout":{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"aborted"}}}
 {"eof":true}
 {"launch":{"cwd":"/work","session_id":"sess-v1"}}
-{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{}}}}
-{"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
+{"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"fork":{}}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
 {"stdin":{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"mcpServers":[],"cwd":"/work","sessionId":"sess-v1"}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run the tests"}}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I'll run them."}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"session_info_update","title":"Test run"}}}}
 {"stdout":{"jsonrpc":"2.0","id":1,"result":{}}}
 {"command":{"id":"cmd-4","type":"prompt","content":[{"type":"text","text":"And now?"}]}}
 {"stdin":{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"sess-v1","prompt":[{"type":"text","text":"And now?"}]}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Now I"}}}}}
+{"eof":true}
+{"launch":{"cwd":"/work","fork_from":"sess-v1"}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
+{"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
+{"stdin":{"jsonrpc":"2.0","id":1,"method":"session/fork","params":{"sessionId":"sess-v1","cwd":"/work"}}}
+{"stdout":{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-v1-fork"}}}
+{"command":{"id":"cmd-5","type":"prompt","content":[{"type":"text","text":"Fork branch"}]}}
+{"stdin":{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"sess-v1-fork","prompt":[{"type":"text","text":"Fork branch"}]}}}
+{"stdout":{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}}
 {"eof":true}

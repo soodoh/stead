@@ -221,7 +221,7 @@ fn the_settings_choose_for_a_new_thread_that_does_not() {
 fn a_thread_only_gets_what_its_harness_has() {
     let home = Home::new();
     FakeClaude::install(&home, &turns(&[]));
-    write_script(&home.claude().with_file_name("gemini"), "exit 1");
+    write_script(&home.claude().with_file_name("pi"), "exit 1");
     configure(
         &home,
         "[profiles.off]\nharness = \"claude\"\nenabled = false",
@@ -232,27 +232,19 @@ fn a_thread_only_gets_what_its_harness_has() {
         ("nobody", ErrorCode::UnknownProfile),
         ("off", ErrorCode::ProfileUnavailable),
         // Its binary isn't there.
-        ("pi", ErrorCode::ProfileUnavailable),
+        ("opencode", ErrorCode::ProfileUnavailable),
     ] {
         assert_eq!(refused_new(&client, on_profile(slug)), code, "{slug}");
     }
-    let gemini = on_profile("gemini");
+    let pi = on_profile("pi");
     for unsupported in [
         ThreadOptions {
             access_level: Some(AccessLevel::Supervised),
-            ..gemini.clone()
-        },
-        ThreadOptions {
-            model: Some("pro".to_owned()),
-            ..gemini.clone()
-        },
-        ThreadOptions {
-            effort: Some("high".to_owned()),
-            ..gemini.clone()
+            ..pi.clone()
         },
         ThreadOptions {
             plan_mode: Some(true),
-            ..gemini.clone()
+            ..pi.clone()
         },
         ThreadOptions {
             model: Some(" ".to_owned()),
@@ -272,15 +264,15 @@ fn a_thread_only_gets_what_its_harness_has() {
     let thread = Follower::of_a_new_thread_with(client, Some(supervised));
     let before = thread.thread();
     assert_eq!(
-        refusal(thread.try_set(gemini.clone())),
+        refusal(thread.try_set(pi.clone())),
         ErrorCode::UnsupportedOption
     );
     assert_eq!(thread.thread(), before);
     let switched = thread.set(ThreadOptions {
         access_level: Some(AccessLevel::FullAccess),
-        ..gemini
+        ..pi
     });
-    assert_eq!(switched.profile, "gemini");
+    assert_eq!(switched.profile, "pi");
     assert_eq!(switched.model, None, "the model was one of Claude's");
     let nowhere = ThreadId::new("01HF7YAT00NOSUCHTHREAD0000");
     let nowhere = Follower::follow(home.connect().0, nowhere);
@@ -893,6 +885,83 @@ fn a_message_that_an_agent_never_got_goes_to_its_next_process() {
     let loaded = agent.sent("session/load");
     assert_eq!(loaded.len(), 1);
     assert!(loaded[0].contains(r#""sessionId":"s-1""#));
+}
+
+#[test]
+fn a_running_acp_agent_only_takes_what_it_offers() {
+    let home = Home::new();
+    Scripted::install(&home, "gemini", &acp_agent(true));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("gemini")));
+    thread.send("Hi");
+    thread.wait_for_turns(1);
+    for unsupported in [
+        ThreadOptions {
+            access_level: Some(AccessLevel::Supervised),
+            ..ThreadOptions::default()
+        },
+        ThreadOptions {
+            model: Some("pro".to_owned()),
+            ..ThreadOptions::default()
+        },
+        ThreadOptions {
+            effort: Some("high".to_owned()),
+            ..ThreadOptions::default()
+        },
+        ThreadOptions {
+            plan_mode: Some(true),
+            ..ThreadOptions::default()
+        },
+    ] {
+        assert_eq!(
+            refusal(thread.try_set(unsupported.clone())),
+            ErrorCode::UnsupportedOption,
+            "{unsupported:?}"
+        );
+    }
+}
+
+#[test]
+fn an_acp_agent_gets_what_the_thread_was_created_with() {
+    let home = Home::new();
+    let v2_with_options = r#"
+        *'"initialize"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":2,"info":{"name":"g","version":"1.0.0"},"capabilities":{"session":{}}}}';;
+        *'"session/new"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s-1","configOptions":[{"configId":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Ask"},{"value":"yolo","name":"Yolo"},{"value":"plan","name":"Plan"}]},{"configId":"model","name":"Model","category":"model","type":"select","currentValue":"fast","options":[{"value":"fast","name":"Fast"},{"value":"pro","name":"Pro"}]},{"configId":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]}}';;
+        *'"session/set_config_option"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"configOptions":[{"configId":"mode","name":"Mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"default","name":"Ask"},{"value":"yolo","name":"Yolo"},{"value":"plan","name":"Plan"}]},{"configId":"model","name":"Model","category":"model","type":"select","currentValue":"pro","options":[{"value":"fast","name":"Fast"},{"value":"pro","name":"Pro"}]},{"configId":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]}}';;
+        *'"session/prompt"'*)
+            say '{"jsonrpc":"2.0","id":'"$id"',"result":{"messageId":"u-1"}}'
+            say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"state_update","state":"running"}}}'
+            say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message","messageId":"a-1","content":[{"type":"text","text":"Ready"}]}}}'
+            say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}';;
+    "#;
+    let agent = Scripted::install(&home, "gemini", v2_with_options);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("gemini".to_owned()),
+            model: Some("pro".to_owned()),
+            effort: Some("high".to_owned()),
+            plan_mode: Some(true),
+            ..ThreadOptions::default()
+        }),
+    );
+    thread.send("Hi");
+    let items = thread.wait_for_turns(1);
+    assert_eq!(shape(&items).last().unwrap(), "completed");
+    let set = agent.sent("session/set_config_option");
+    assert_eq!(set.len(), 4, "{set:?}");
+    // Full access is what a Thread has by default. Plan mode comes after it, not the reverse.
+    assert!(set[0].contains(r#""value":"yolo""#), "{set:?}");
+    assert!(set[3].contains(r#""value":"plan""#), "{set:?}");
+    assert!(
+        set.iter()
+            .any(|l| l.contains(r#""configId":"model""#) && l.contains(r#""value":"pro""#))
+    );
+    assert!(
+        set.iter()
+            .any(|l| l.contains(r#""configId":"effort""#) && l.contains(r#""value":"high""#))
+    );
 }
 
 #[test]

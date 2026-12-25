@@ -822,7 +822,7 @@ fn acp_v2_approval_commands_failed_turn_error_and_mcp_call() {
         "call-perm-v2"
     );
     assert!(perm_req["params"].get("toolCall").is_none());
-    // Simulate client refusing permission with -32601 (as AcpAdapter currently does).
+    // Simulate a client that refuses permission with -32601, as one without approvals does.
     writeln!(
         stdin,
         "{}",

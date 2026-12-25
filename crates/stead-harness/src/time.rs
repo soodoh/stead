@@ -64,6 +64,30 @@ impl Timestamp {
     }
 }
 
+/// Whether a text is a day that exists, as `YYYY-MM-DD`.
+pub(crate) fn is_date(text: &str) -> bool {
+    let midnight = format!("{text}T00:00:00Z");
+    if text.len() != 10 || Timestamp::from_rfc3339(&midnight).is_none() {
+        return false;
+    }
+    let number = |digits: &str| digits.parse::<u32>().unwrap_or(0);
+    let year = number(&text[..4]);
+    let is_leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let last = match &text[5..7] {
+        "02" => 28 + u32::from(is_leap),
+        "04" | "06" | "09" | "11" => 30,
+        _ => 31,
+    };
+    (1..=last).contains(&number(&text[8..]))
+}
+
+/// Whether a text is an RFC 3339 instant on a day that exists.
+pub(crate) fn is_date_time(text: &str) -> bool {
+    Timestamp::from_rfc3339(text).is_some()
+        && text.get(..10).is_some_and(is_date)
+        && text.as_bytes().get(10) != Some(&b' ')
+}
+
 /// Days from 1970-01-01 to a Gregorian date, or `None` when the month or day is out of range.
 fn days_since_epoch(year: i64, month: i64, day: i64) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
@@ -83,7 +107,28 @@ fn days_since_epoch(year: i64, month: i64, day: i64) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::Timestamp;
+    use super::{Timestamp, is_date, is_date_time};
+
+    #[test]
+    fn only_days_that_exist_are_dates() {
+        for date in ["2024-02-29", "2000-02-29", "2026-12-31", "2026-04-30"] {
+            assert!(is_date(date), "{date}");
+            assert!(is_date_time(&format!("{date}T10:00:00+01:00")), "{date}");
+        }
+        for other in [
+            "2026-02-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2026-13-01",
+            "26-1-1",
+            "",
+        ] {
+            assert!(!is_date(other), "{other}");
+            assert!(!is_date_time(&format!("{other}T10:00:00Z")), "{other}");
+        }
+        assert!(!is_date_time("2026-12-31"));
+        assert!(!is_date_time("2026-12-31 10:00:00Z"));
+    }
 
     #[test]
     fn rfc3339_instants_become_unix_milliseconds() {
