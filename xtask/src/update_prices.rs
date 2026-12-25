@@ -55,11 +55,6 @@ struct Entry {
 }
 
 /// Renders `table.rs` deterministically from a parsed LiteLLM price list.
-#[cfg(test)]
-fn render(list: &Value) -> Result<String, String> {
-    render_with_count(list).map(|(source, _)| source)
-}
-
 fn render_with_count(list: &Value) -> Result<(String, usize), String> {
     let models = list
         .as_object()
@@ -162,10 +157,8 @@ fn fetch_price_list() -> Result<Vec<u8>, String> {
         match result {
             Ok(body) => return Ok(body),
             Err(err) => {
-                let retryable = match &err {
-                    ureq::Error::StatusCode(code) => (500..600).contains(code),
-                    _ => true,
-                };
+                let retryable =
+                    matches!(err, ureq::Error::StatusCode(code) if (500..600).contains(&code));
                 last_error = format!("fetch {SOURCE_URL}: {err}");
                 if !retryable || attempt == FETCH_ATTEMPTS {
                     return Err(last_error);
@@ -179,8 +172,12 @@ fn fetch_price_list() -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::render;
-    use serde_json::json;
+    use super::render_with_count;
+    use serde_json::{Value, json};
+
+    fn render(list: &Value) -> Result<String, String> {
+        render_with_count(list).map(|(source, _)| source)
+    }
 
     #[test]
     fn renders_generated_header_mit_attribution_and_sorted_entries() {

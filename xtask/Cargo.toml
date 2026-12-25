@@ -15,7 +15,7 @@ serde = "1.0.230"
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 # `cargo xtask record-harness` drives each real Harness, through its adapter where it has one.
 stead-harness = { path = "../crates/stead-harness" }
-# `cargo xtask gen-ts` generates the TypeScript types from the wire types.
+# The wire types, with their `ts_rs::TS` derives for `cargo xtask gen-ts`.
 stead-protocol = { path = "../crates/stead-protocol", features = ["ts"] }
 ts-rs = { version = "12.0.1", default-features = false }
 # `cargo xtask update-prices` fetches LiteLLM's model price list over HTTPS.

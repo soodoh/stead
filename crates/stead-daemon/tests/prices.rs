@@ -71,7 +71,16 @@ fn strips_date_suffixes_and_prefers_provider_match_over_bare_fallback() {
         lookup("openrouter/openai/gpt-4o-2026-01-15"),
         lookup("gpt-4o")
     );
-    // Preserving the provider prefix when stripping a date suffix beats dropping both.
+    // Preserving the provider prefix when stripping a date suffix beats dropping both,
+    // even when a dated bare entry exists.
+    assert_eq!(
+        lookup("aihubmix/claude-haiku-4-5-20251001"),
+        lookup("aihubmix/claude-haiku-4-5")
+    );
+    assert_ne!(
+        lookup("aihubmix/claude-haiku-4-5-20251001"),
+        lookup("claude-haiku-4-5-20251001")
+    );
     assert_eq!(
         lookup("aihubmix/command-a-plus-05-2026-20260115"),
         lookup("aihubmix/command-a-plus-05-2026")
