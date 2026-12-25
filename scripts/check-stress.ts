@@ -217,7 +217,7 @@ function resolveModTarget(
 	modName: string,
 	pathAttr: string | undefined,
 	isDirOwning: boolean,
-	knownFiles: Set<string>,
+	hasFile: (path: string) => boolean,
 ): string | null {
 	const dir = dirname(file);
 	// Per the Rust Reference, non-inline `#[path = "..."] mod name;` always resolves from
@@ -225,17 +225,45 @@ function resolveModTarget(
 	if (pathAttr !== undefined) return join(dir, pathAttr);
 	const searchDir = isDirOwning ? dir : file.slice(0, -3);
 	const fileMod = join(searchDir, `${modName}.rs`);
-	if (knownFiles.has(fileMod)) return fileMod;
+	if (hasFile(fileMod)) return fileMod;
 	const dirMod = join(searchDir, modName, "mod.rs");
-	if (knownFiles.has(dirMod)) return dirMod;
+	if (hasFile(dirMod)) return dirMod;
 	return null;
+}
+
+function extractPathAttr(
+	match: RegExpMatchArray,
+	withStrings: string,
+): string | undefined {
+	const attrsWithoutStrings = match[1] ?? "";
+	if (
+		!/#\[path\s*=\s*"[^"]*"\]/.test(attrsWithoutStrings) ||
+		match.index === undefined
+	) {
+		return undefined;
+	}
+	const attrsWithStrings = withStrings.slice(
+		match.index,
+		match.index + attrsWithoutStrings.length,
+	);
+	return /#\[path\s*=\s*"([^"]*)"\]/.exec(attrsWithStrings)?.[1];
+}
+
+function parsePathTargets(file: string, stripped: StrippedSource): string[] {
+	const dir = dirname(file);
+	const targets: string[] = [];
+	for (const match of stripped.withoutStrings.matchAll(MOD_DECL)) {
+		const pathAttr = extractPathAttr(match, stripped.withStrings);
+		if (pathAttr !== undefined) targets.push(join(dir, pathAttr));
+	}
+	return targets;
 }
 
 function parseModDecls(
 	file: string,
 	stripped: StrippedSource,
 	isDirOwning: boolean,
-	knownFiles: Set<string>,
+	hasFile: (path: string) => boolean,
 ): ModDecl[] {
 	const decls: ModDecl[] = [];
 	const { withStrings, withoutStrings } = stripped;
@@ -244,24 +272,13 @@ function parseModDecls(
 		const modName = match[2];
 		if (!modName) continue;
 		const hasMacroUse = /#\[macro_use\]/.test(attrsWithoutStrings);
-		let pathAttr: string | undefined;
-		if (
-			/#\[path\s*=\s*"[^"]*"\]/.test(attrsWithoutStrings) &&
-			match.index !== undefined
-		) {
-			const attrsWithStrings = withStrings.slice(
-				match.index,
-				match.index + attrsWithoutStrings.length,
-			);
-			const pathMatch = /#\[path\s*=\s*"([^"]*)"\]/.exec(attrsWithStrings);
-			pathAttr = pathMatch?.[1];
-		}
+		const pathAttr = extractPathAttr(match, withStrings);
 		const target = resolveModTarget(
 			file,
 			modName,
 			pathAttr,
 			isDirOwning,
-			knownFiles,
+			hasFile,
 		);
 		decls.push({
 			name: modName,
@@ -288,6 +305,7 @@ interface NarrowedEffect extends NarrowedNames {
 type FileEffect = { all: true; exportsMacro: boolean } | NarrowedEffect;
 
 const USE_STMT = /\b(?:(pub(?:\([^)]*\))?)\s+)?use\s+([^;]+);/g;
+const INNER_MACRO_USE = /#!\[macro_use\]/;
 const MACRO_EXPORT_OR_INNER_USE = /#\[macro_export\]|#!\[macro_use\]/;
 const PATH_CHAIN = /(?:::)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)+/g;
 const EXTERNAL_USE_ROOTS = new Set(["std", "core", "alloc"]);
@@ -676,10 +694,12 @@ export function selectTestBinaries(
 	for (const file of sources.keys()) {
 		const stripped = getStripped(file);
 		if (!stripped) continue;
-		for (const decl of parseModDecls(file, stripped, true, new Set())) {
-			if (decl.hasPathAttr && decl.target) pathTargets.add(decl.target);
+		for (const target of parsePathTargets(file, stripped)) {
+			pathTargets.add(target);
 		}
 	}
+
+	const hasKnownFile = (file: string) => knownFiles.has(file);
 
 	const getMods = (file: string): ModDecl[] => {
 		const cached = modsCache.get(file);
@@ -691,7 +711,7 @@ export function selectTestBinaries(
 			file.endsWith("/main.rs") ||
 			file.endsWith("/mod.rs") ||
 			pathTargets.has(file);
-		const decls = parseModDecls(file, stripped, isDirOwning, knownFiles);
+		const decls = parseModDecls(file, stripped, isDirOwning, hasKnownFile);
 		modsCache.set(file, decls);
 		return decls;
 	};
@@ -720,6 +740,11 @@ export function selectTestBinaries(
 			parents.set(decl.target, list);
 		}
 	}
+
+	const hasInnerMacroUse = (file: string): boolean => {
+		const stripped = getStripped(file);
+		return stripped !== null && INNER_MACRO_USE.test(stripped.withoutStrings);
+	};
 
 	const effects = new Map<string, FileEffect>();
 	const worklist: string[] = [];
@@ -766,7 +791,9 @@ export function selectTestBinaries(
 				effects.set(parent, {
 					all: true,
 					exportsMacro:
-						Boolean(prev?.all && prev.exportsMacro) || childExportsMacro,
+						Boolean(prev?.all && prev.exportsMacro) ||
+						childExportsMacro ||
+						hasInnerMacroUse(parent),
 				});
 				enqueue(parent);
 				continue;
@@ -811,7 +838,10 @@ export function selectTestBinaries(
 				collectSubtree,
 			);
 			if (!analyzed) {
-				effects.set(parent, { all: true, exportsMacro: false });
+				effects.set(parent, {
+					all: true,
+					exportsMacro: hasInnerMacroUse(parent),
+				});
 				enqueue(parent);
 				continue;
 			}
@@ -846,6 +876,31 @@ export function selectTestBinaries(
 					continue;
 				}
 				stack.push(decl.target);
+			}
+		}
+
+		// Narrowed hubs mounted beneath non-`/mod.rs` children of another narrowed hub did not
+		// fold into the outer hub, and the DFS above stopped at the outer hub. Expand `hitHubs`
+		// to a fixpoint so every such nested/cross-mounted narrowed hub is checked too.
+		const hubQueue = [...hitHubs.keys()];
+		const expandedHubs = new Set<string>(hubQueue);
+		while (hubQueue.length > 0) {
+			const hub = hubQueue.shift();
+			if (!hub) continue;
+			for (const sub of collectSubtree(hub, "")) {
+				if (sub.endsWith("/mod.rs")) continue;
+				for (const decl of getMods(sub)) {
+					if (!decl.target) continue;
+					const targetEffect = effects.get(decl.target);
+					if (!targetEffect || targetEffect.all) continue;
+					const aliases = hitHubs.get(decl.target) ?? new Set<string>();
+					aliases.add(decl.name);
+					hitHubs.set(decl.target, aliases);
+					if (!expandedHubs.has(decl.target)) {
+						expandedHubs.add(decl.target);
+						hubQueue.push(decl.target);
+					}
+				}
 			}
 		}
 
@@ -971,7 +1026,8 @@ function testBinaries(): TestBinary[] {
 
 /**
  * Reads all existing `initialFiles` and transitively loads any `.rs` files named by `#[path]`
- * (such as `crates/stead-harness/examples/session_check.rs`, included by `tests/session_check.rs`).
+ * (such as `crates/stead-harness/examples/session_check.rs`, included by `tests/session_check.rs`),
+ * as well as bare `mod` children of files loaded outside `initialFiles`.
  */
 export function loadTestSources(
 	initialFiles: string[],
@@ -979,24 +1035,46 @@ export function loadTestSources(
 	fileExists: (file: string) => boolean = existsSync,
 ): Map<string, string> {
 	const sources = new Map<string, string>();
+	const initialSet = new Set(initialFiles);
+	const pathTargets = new Set<string>();
 	const queue: string[] = [];
 	for (const file of initialFiles) {
 		if (!fileExists(file) || sources.has(file)) continue;
 		sources.set(file, readText(file));
 		queue.push(file);
 	}
+	const enqueueTarget = (target: string, viaPathAttr: boolean) => {
+		if (!target.endsWith(".rs") || !fileExists(target)) return;
+		if (viaPathAttr) {
+			const newlyPathTarget = !pathTargets.has(target);
+			pathTargets.add(target);
+			if (newlyPathTarget && sources.has(target) && !initialSet.has(target)) {
+				queue.push(target);
+				return;
+			}
+		}
+		if (sources.has(target)) return;
+		sources.set(target, readText(target));
+		queue.push(target);
+	};
 	while (queue.length > 0) {
 		const file = queue.pop();
 		if (!file) continue;
 		const text = sources.get(file);
 		if (text === undefined) continue;
 		const stripped = stripRustComments(text);
-		for (const decl of parseModDecls(file, stripped, true, new Set())) {
-			const target = decl.target;
-			if (!target?.endsWith(".rs") || sources.has(target)) continue;
-			if (!fileExists(target)) continue;
-			sources.set(target, readText(target));
-			queue.push(target);
+		if (initialSet.has(file)) {
+			for (const target of parsePathTargets(file, stripped)) {
+				enqueueTarget(target, true);
+			}
+			continue;
+		}
+		const isDirOwning =
+			file.endsWith("/main.rs") ||
+			file.endsWith("/mod.rs") ||
+			pathTargets.has(file);
+		for (const decl of parseModDecls(file, stripped, isDirOwning, fileExists)) {
+			if (decl.target) enqueueTarget(decl.target, decl.hasPathAttr);
 		}
 	}
 	return sources;

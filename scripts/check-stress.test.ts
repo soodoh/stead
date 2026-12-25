@@ -270,14 +270,16 @@ test("#[path] inside a non-root helper resolves relative to dirname(file) and gr
 	).toEqual([hold]);
 });
 
-test("loadTestSources follows #[path] targets outside tests/ such as examples/session_check.rs", () => {
+test("loadTestSources follows #[path] targets outside tests/ and their bare mod children", () => {
 	const sessionCheck = binary("stead-harness", "session_check");
 	const other = binary("stead-harness", "other");
 	const files: Record<string, string> = {
 		"crates/stead-harness/tests/session_check.rs":
 			'#[path = "../examples/session_check.rs"]\nmod example;\n',
 		"crates/stead-harness/examples/session_check.rs":
-			'#[path = "../tests/session_checks/mod.rs"]\nmod session_checks;\n',
+			'mod helper;\n#[path = "../tests/session_checks/mod.rs"]\nmod session_checks;\n',
+		"crates/stead-harness/examples/helper.rs": "mod leaf;\n",
+		"crates/stead-harness/examples/helper/leaf.rs": "pub fn leaf() {}\n",
 		"crates/stead-harness/tests/session_checks/mod.rs": "pub fn check() {}\n",
 		"crates/stead-harness/tests/other.rs": "fn main() {}\n",
 	};
@@ -293,9 +295,18 @@ test("loadTestSources follows #[path] targets outside tests/ such as examples/se
 	expect(sources.has("crates/stead-harness/examples/session_check.rs")).toBe(
 		true,
 	);
+	expect(sources.has("crates/stead-harness/examples/helper.rs")).toBe(true);
+	expect(sources.has("crates/stead-harness/examples/helper/leaf.rs")).toBe(
+		true,
+	);
 	expect(
 		selectTestBinaries([sessionCheck, other], sources, [
 			"crates/stead-harness/tests/session_checks/mod.rs",
+		]),
+	).toEqual([sessionCheck]);
+	expect(
+		selectTestBinaries([sessionCheck, other], sources, [
+			"crates/stead-harness/examples/helper/leaf.rs",
 		]),
 	).toEqual([sessionCheck]);
 });
@@ -385,6 +396,127 @@ test("#[macro_use] on a hub submodule and inner #![macro_use] fall back to all h
 			"crates/daemon/tests/serve.rs": "mod common;\n",
 			"crates/daemon/tests/hold.rs": "fn main() {}\n",
 		}),
+	).toEqual([serve]);
+	// Unchanged intermediate non-hub file with inner `#![macro_use]`.
+	expect(
+		select(["crates/daemon/tests/common/claude/inner.rs"], {
+			"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
+			"crates/daemon/tests/common/claude.rs":
+				"#![macro_use]\n#[macro_use]\nmod inner;\n",
+			"crates/daemon/tests/common/claude/inner.rs":
+				"macro_rules! m { () => {} }\n",
+			"crates/daemon/tests/serve.rs": "mod common;\n",
+			"crates/daemon/tests/hold.rs": "fn main() {}\n",
+		}),
+	).toEqual([serve]);
+	// Unchanged intermediate sub-hub `mod.rs` with inner `#![macro_use]`.
+	expect(
+		select(["crates/daemon/tests/common/sub/inner.rs"], {
+			"crates/daemon/tests/common/mod.rs": "pub mod sub;\n",
+			"crates/daemon/tests/common/sub/mod.rs":
+				"#![macro_use]\n#[macro_use]\npub mod inner;\n",
+			"crates/daemon/tests/common/sub/inner.rs":
+				"macro_rules! m { () => {} }\n",
+			"crates/daemon/tests/serve.rs": "mod common;\n",
+			"crates/daemon/tests/hold.rs": "fn main() {}\n",
+		}),
+	).toEqual([serve]);
+});
+
+test("a narrowed hub mounted under a non-mod.rs child of another narrowed hub stays selected", () => {
+	// Nested sub-hub via bare `mod`.
+	const nestedSubHub = {
+		"crates/daemon/tests/support/mod.rs": "pub mod wire;\npub mod other;\n",
+		"crates/daemon/tests/support/wire.rs": "pub struct Wire;\n",
+		"crates/daemon/tests/support/other.rs":
+			"pub mod sub;\npub fn run() { sub::leaf::go(); }\n",
+		"crates/daemon/tests/support/other/sub/mod.rs": "pub mod leaf;\n",
+		"crates/daemon/tests/support/other/sub/leaf.rs": "pub fn go() {}\n",
+		"crates/daemon/tests/serve.rs":
+			"mod support;\nfn t() { support::other::run(); }\n",
+		"crates/daemon/tests/hold.rs": "fn main() {}\n",
+	};
+	expect(
+		select(["crates/daemon/tests/support/other/sub/leaf.rs"], nestedSubHub),
+	).toEqual([serve]);
+	expect(
+		select(
+			[
+				"crates/daemon/tests/support/wire.rs",
+				"crates/daemon/tests/support/other/sub/leaf.rs",
+			],
+			nestedSubHub,
+		),
+	).toEqual([serve]);
+
+	// Cross-hub via `#[path]` mounted only inside a non-`/mod.rs` child of the outer hub.
+	const crossHubViaPath = {
+		"crates/daemon/tests/support/mod.rs": "pub mod wire;\npub mod other;\n",
+		"crates/daemon/tests/support/wire.rs": "pub struct Wire;\n",
+		"crates/daemon/tests/support/other.rs":
+			'#[path = "../common/mod.rs"]\nmod common;\npub fn run() { common::claude::FakeClaude::new(); }\n',
+		"crates/daemon/tests/common/mod.rs": "pub mod claude;\n",
+		"crates/daemon/tests/common/claude.rs": "pub struct FakeClaude;\n",
+		"crates/daemon/tests/serve.rs":
+			"mod support;\nfn t() { support::other::run(); }\n",
+		"crates/daemon/tests/hold.rs": "fn main() {}\n",
+	};
+	expect(
+		select(["crates/daemon/tests/common/claude.rs"], crossHubViaPath),
+	).toEqual([serve]);
+	expect(
+		select(
+			[
+				"crates/daemon/tests/support/wire.rs",
+				"crates/daemon/tests/common/claude.rs",
+			],
+			crossHubViaPath,
+		),
+	).toEqual([serve]);
+
+	// Deeper nesting with a non-`/mod.rs` bridge under an intermediate `mod.rs`.
+	const deepBridge = {
+		"crates/daemon/tests/support/mod.rs": "pub mod wire;\npub mod mid;\n",
+		"crates/daemon/tests/support/wire.rs": "pub struct Wire;\n",
+		"crates/daemon/tests/support/mid/mod.rs": "pub mod other;\n",
+		"crates/daemon/tests/support/mid/other.rs":
+			"pub mod sub;\npub fn run() { sub::leaf::go(); }\n",
+		"crates/daemon/tests/support/mid/other/sub/mod.rs": "pub mod leaf;\n",
+		"crates/daemon/tests/support/mid/other/sub/leaf.rs": "pub fn go() {}\n",
+		"crates/daemon/tests/serve.rs":
+			"mod support;\nfn t() { support::mid::other::run(); }\n",
+		"crates/daemon/tests/hold.rs": "fn main() {}\n",
+	};
+	expect(
+		select(
+			[
+				"crates/daemon/tests/support/wire.rs",
+				"crates/daemon/tests/support/mid/other/sub/leaf.rs",
+			],
+			deepBridge,
+		),
+	).toEqual([serve]);
+
+	// When the non-`/mod.rs` bridge only re-declares `pub mod sub;`, an unrelated `mod support;`
+	// binary still stays excluded while a caller of `support::other::sub::leaf` stays selected.
+	const passthroughBridge = {
+		"crates/daemon/tests/support/mod.rs": "pub mod wire;\npub mod other;\n",
+		"crates/daemon/tests/support/wire.rs": "pub struct Wire;\n",
+		"crates/daemon/tests/support/other.rs": "pub mod sub;\n",
+		"crates/daemon/tests/support/other/sub/mod.rs": "pub mod leaf;\n",
+		"crates/daemon/tests/support/other/sub/leaf.rs": "pub fn go() {}\n",
+		"crates/daemon/tests/serve.rs":
+			"mod support;\nfn t() { support::other::sub::leaf::go(); }\n",
+		"crates/daemon/tests/hold.rs": "mod support;\n",
+	};
+	expect(
+		select(
+			[
+				"crates/daemon/tests/support/wire.rs",
+				"crates/daemon/tests/support/other/sub/leaf.rs",
+			],
+			passthroughBridge,
+		),
 	).toEqual([serve]);
 });
 
