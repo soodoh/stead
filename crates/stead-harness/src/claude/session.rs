@@ -27,9 +27,6 @@ struct PendingRewind {
     /// launches at `anchor`. `false` once this process was itself launched at `anchor`.
     #[serde(default)]
     needs_restart: bool,
-    /// Whether [`AdapterOutput::RequestExit`] has already been emitted for this cut.
-    #[serde(default)]
-    exit_requested: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -48,6 +45,8 @@ pub(super) struct Identity {
     /// Set if a session switch cancelled a staged Rewind while commands were already held, so the
     /// process still exits once idle and Steady hands those commands to the next process.
     restart_for_held: bool,
+    /// Whether [`AdapterOutput::RequestExit`] has already been emitted for this process.
+    exit_requested: bool,
 }
 
 impl Identity {
@@ -67,7 +66,6 @@ impl Identity {
         self.pending_rewind = Some(PendingRewind {
             anchor,
             needs_restart: false,
-            exit_requested: false,
         });
     }
 
@@ -75,11 +73,14 @@ impl Identity {
         self.pending_rewind.as_ref().map(|cut| &cut.anchor)
     }
 
-    pub(super) fn needs_rewind_restart(&self) -> bool {
+    fn has_staged_rewind(&self) -> bool {
         self.pending_rewind
             .as_ref()
             .is_some_and(|cut| cut.needs_restart)
-            || self.restart_for_held
+    }
+
+    pub(super) fn needs_rewind_restart(&self) -> bool {
+        self.has_staged_rewind() || self.restart_for_held || self.exit_requested
     }
 
     /// Clears a pending Rewind once a resumed process launched at the cut has persisted a Turn.
@@ -139,7 +140,7 @@ impl ClaudeAdapter {
         }
         if let Some(cause) = self.identity.switching.take() {
             let from = std::mem::replace(&mut self.session_id, to.clone());
-            let staged_rewind = self.identity.needs_rewind_restart();
+            let staged_rewind = self.identity.has_staged_rewind();
             if staged_rewind {
                 self.identity.pending_rewind = None;
                 self.emit_notice(
@@ -172,6 +173,7 @@ impl ClaudeAdapter {
         }
         let idle = !self.turn_active && self.pending_prompts.is_empty();
         if idle
+            && !self.identity.needs_rewind_restart()
             && self
                 .identity
                 .pending_rewind
@@ -180,15 +182,10 @@ impl ClaudeAdapter {
         {
             return Ok(());
         }
-        let exit_requested = self
-            .identity
-            .pending_rewind
-            .as_ref()
-            .is_some_and(|cut| cut.exit_requested);
+        self.identity.restart_for_held = false;
         self.identity.pending_rewind = Some(PendingRewind {
             anchor,
             needs_restart: true,
-            exit_requested,
         });
         self.maybe_request_rewind_exit();
         Ok(())
@@ -197,23 +194,23 @@ impl ClaudeAdapter {
     /// Emits [`AdapterOutput::RequestExit`] once the process is idle and a Rewind restart (or
     /// held-command flush after a cancelled Rewind) is still waiting to be requested.
     pub(super) fn maybe_request_rewind_exit(&mut self) {
-        if self.turn_active || !self.pending_prompts.is_empty() {
+        if self.identity.exit_requested || self.turn_active || !self.pending_prompts.is_empty() {
             return;
         }
-        if let Some(cut) = self.identity.pending_rewind.as_mut()
-            && cut.needs_restart
-            && !cut.exit_requested
+        let reason = if let Some(cut) = self
+            .identity
+            .pending_rewind
+            .as_ref()
+            .filter(|cut| cut.needs_restart)
         {
-            cut.exit_requested = true;
-            let reason = format!("rewinding Claude session to {}", cut.anchor.value);
-            self.outputs
-                .push_back(AdapterOutput::request_exit(reason, false));
+            format!("rewinding Claude session to {}", cut.anchor.value)
+        } else if self.identity.restart_for_held {
+            "restarting Claude to deliver commands held during a cancelled Rewind".to_owned()
+        } else {
             return;
-        }
-        if std::mem::take(&mut self.identity.restart_for_held) {
-            let reason = "restarting Claude to deliver commands held during a cancelled Rewind";
-            self.outputs
-                .push_back(AdapterOutput::request_exit(reason, false));
-        }
+        };
+        self.identity.exit_requested = true;
+        self.outputs
+            .push_back(AdapterOutput::request_exit(reason, false));
     }
 }

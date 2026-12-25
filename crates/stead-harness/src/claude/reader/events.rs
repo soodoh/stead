@@ -18,7 +18,7 @@ use crate::tool_output::output_text;
 
 use super::notification::{self, Note, Notification, Stopped};
 use super::store::Agent;
-use super::transcript::{self, ASIDES, NO_CONTENT, Record};
+use super::transcript::{self, Record};
 
 /// How Claude Code's own records that make Claude go on begin. The reply or the command's output
 /// before one didn't end the Turn.
@@ -383,7 +383,7 @@ impl Mapper {
         // Whatever it looks like, what came over the SDK is what the user sent.
         let over_sdk = transcript::is_sent_over_sdk(value);
         let text = text_of(content);
-        if !over_sdk && (text == NO_CONTENT || ASIDES.iter().any(|start| text.starts_with(start))) {
+        if !over_sdk && transcript::is_user_aside_or_empty(&text) {
             return;
         }
         let interrupted = !over_sdk && text.starts_with("[Request interrupted by user");
@@ -441,7 +441,7 @@ impl Mapper {
         if transcript::is_notification(value) {
             return self.notes(at, prompt);
         }
-        if !transcript::is_queued_prompt(value) {
+        if !transcript::is_queued_item(value) {
             if transcript::is_queued_harness_trigger(value) {
                 self.notified = false;
             }

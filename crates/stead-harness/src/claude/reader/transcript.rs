@@ -312,10 +312,22 @@ pub(super) fn endings(path: &Path, ids: &BTreeSet<&str>) -> io::Result<Vec<Recor
 
 /// How the lines begin that the user typed for something other than the conversation, and what
 /// they printed: a `!` line, and a `#` line for Claude's memory.
-pub(super) const ASIDES: &[&str] = &["<bash-input>", "<bash-std", "<user-memory-input>"];
+const ASIDES: &[&str] = &["<bash-input>", "<bash-std", "<user-memory-input>"];
 
 /// What Claude Code writes when there is nothing to say.
-pub(super) const NO_CONTENT: &str = "(no content)";
+const NO_CONTENT: &str = "(no content)";
+
+/// Whether user text is an aside (`!` bash line or `#` memory line) or Claude's `(no content)`
+/// placeholder, which emits no conversation item unless sent over the SDK.
+pub(super) fn is_user_aside_or_empty(text: &str) -> bool {
+    text == NO_CONTENT || ASIDES.iter().any(|start| text.starts_with(start))
+}
+
+/// Whether a `queued_command` attachment emits a conversation item (a queued user prompt or a
+/// task notification, rather than a queued `!` bash aside or non-user trigger).
+pub(super) fn is_queued_item(value: &Value) -> bool {
+    is_queued_prompt(value) || is_notification(value)
+}
 
 /// Whether `value` is a conversation item that `ClaudeReader` can emit an anchored event for
 /// (tighter than [`holds_items`], which is a fast prefilter for the growth check).
@@ -331,14 +343,11 @@ fn is_conversation_item(value: &Value) -> bool {
             if has_other_origin(value) {
                 return false;
             }
-            if is_sent_over_sdk(value) {
-                return true;
-            }
-            let text = output_text(&value["message"]["content"]);
-            text != NO_CONTENT && !ASIDES.iter().any(|start| text.starts_with(start))
+            is_sent_over_sdk(value)
+                || !is_user_aside_or_empty(&output_text(&value["message"]["content"]))
         }
         Some("attachment") if value["attachment"]["type"] == "queued_command" => {
-            is_queued_prompt(value) || is_notification(value)
+            is_queued_item(value)
         }
         _ => true,
     }
@@ -465,7 +474,7 @@ pub(super) fn fork_point(path: &Path) -> io::Result<Option<String>> {
                 value["type"].as_str(),
                 Some("user" | "assistant" | "attachment" | "system")
             )
-            && holds_items(value)
+            && is_conversation_item(value)
     });
     Ok(last.and_then(|record| {
         let copied = if is_queued_prompt(&record.value) {

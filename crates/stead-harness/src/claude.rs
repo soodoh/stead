@@ -131,6 +131,10 @@ pub struct ClaudeAdapter {
     /// process once this one exits.
     #[serde(default)]
     held_commands: Vec<CommandId>,
+    /// Subset of `held_commands` that sent a user message (`Prompt` or `Steer`), so
+    /// `WithdrawSteer` can cancel them before exit without removing other held commands.
+    #[serde(default)]
+    held_messages: BTreeSet<CommandId>,
     /// Whether Claude has started a real Turn in this process (and therefore saved the session
     /// file on disk). Defaults to `true` for blobs saved before this field existed.
     #[serde(default = "saved_by_default")]
@@ -249,6 +253,7 @@ impl ClaudeAdapter {
             sent_messages: BTreeMap::new(),
             background: Background::default(),
             held_commands: Vec::new(),
+            held_messages: BTreeSet::new(),
             session_saved: false,
         };
         let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
@@ -813,6 +818,11 @@ impl ClaudeAdapter {
 
     /// The bytes that ask Claude to drop a message, unless it has read it.
     fn withdraw(&mut self, steer: CommandId) -> Option<Vec<u8>> {
+        if self.held_messages.remove(&steer) {
+            self.held_commands.retain(|id| id != &steer);
+            self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
+            return None;
+        }
         let uuid = wire::prompt_uuid(&steer);
         if self.pending_prompts.contains_key(&uuid) {
             let message = self.sent_messages.entry(uuid.clone()).or_default();
@@ -889,6 +899,9 @@ impl ClaudeAdapter {
         body: CommandBody,
     ) -> Result<Option<Vec<u8>>, String> {
         if self.holds_for_rewind(&body) {
+            if matches!(body, CommandBody::Prompt { .. } | CommandBody::Steer { .. }) {
+                self.held_messages.insert(command_id.clone());
+            }
             self.held_commands.push(command_id.clone());
             return Ok(None);
         }

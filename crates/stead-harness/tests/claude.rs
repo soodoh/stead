@@ -19,7 +19,7 @@ use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
-    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
+    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
 
@@ -1674,10 +1674,13 @@ fn a_saved_state_from_before_rewind_and_fork_still_restores() {
     let mut blob = adapter.save_state().unwrap();
     let object = blob.payload.as_object_mut().unwrap();
     object.remove("held_commands");
+    object.remove("held_messages");
     object.remove("session_saved");
     if let Some(identity) = object.get_mut("identity").and_then(Value::as_object_mut) {
         identity.remove("pending_rewind");
         identity.remove("fork_origin");
+        identity.remove("restart_for_held");
+        identity.remove("exit_requested");
     }
     let restored = ClaudeAdapter::restore_state(&blob).unwrap();
     assert_eq!(restored.pending_rewind(), None);
@@ -1769,5 +1772,344 @@ fn a_session_switch_clears_a_pending_rewind_and_withdrawn_prompts_release_a_defe
     assert!(
         matches!(outputs.last(), Some(AdapterOutput::RequestExit(exit)) if !exit.force),
         "{outputs:?}"
+    );
+}
+
+#[test]
+fn cancelled_rewind_with_held_commands_keeps_holding_until_eof_and_emits_single_exit() {
+    let cut = Anchor::claude_uuid(CUT_ANCHOR);
+    let second_cut = Anchor::claude_uuid("00000000-0000-4000-8000-000000000055");
+    let third_cut = Anchor::claude_uuid("00000000-0000-4000-8000-000000000066");
+    let new_session = "55555555-5555-4555-8555-555555555555";
+    let third_session = "66666666-6666-4666-8666-666666666666";
+
+    // (1) After RequestExit fires for a cancelled rewind with held commands, further commands
+    // arriving before EOF must still be held rather than written ahead of held_commands, and
+    // a subsequent RewindTo must not emit a second RequestExit.
+    let mut clearing = ready();
+    clearing.handle_command(Command::new(
+        CommandId::new("cmd-fresh"),
+        CommandBody::FreshSession,
+    ));
+    let (_, clear_line) = written(&mut clearing);
+    let clear_uuid = clear_line["uuid"].as_str().unwrap().to_owned();
+    clearing.handle_command(Command::new(
+        CommandId::new("cmd-rewind"),
+        CommandBody::RewindTo {
+            anchor: cut.clone(),
+        },
+    ));
+    clearing.handle_command(Command::prompt_text(CommandId::new("cmd-held-1"), "First"));
+    assert_eq!(clearing.drain_outputs(), []);
+
+    let mut clear_init = init();
+    clear_init["session_id"] = json!(new_session);
+    feed(
+        &mut clearing,
+        &[
+            json!({"type": "conversation_reset", "user_message_uuid": clear_uuid}),
+            clear_init,
+            replay(&clear_uuid, json!([{"type": "text", "text": "/clear"}])),
+            success(),
+        ],
+    );
+    let outputs = clearing.drain_outputs();
+    let exits: Vec<_> = outputs
+        .iter()
+        .filter(|output| matches!(output, AdapterOutput::RequestExit(_)))
+        .collect();
+    assert_eq!(exits.len(), 1, "{outputs:?}");
+
+    // Post-RequestExit commands before EOF are still held (including across StateBlob restore).
+    clearing.handle_command(Command::prompt_text(CommandId::new("cmd-held-2"), "Second"));
+    clearing.handle_command(Command::new(
+        CommandId::new("cmd-held-3"),
+        CommandBody::Steer {
+            content: vec![ContentBlock::text("Steer")],
+        },
+    ));
+    clearing.handle_command(Command::new(
+        CommandId::new("cmd-held-4"),
+        CommandBody::Rename {
+            title: "Later".to_owned(),
+        },
+    ));
+    assert_eq!(clearing.drain_outputs(), []);
+
+    let mut restored = restart(&clearing);
+    restored.handle_command(Command::new(
+        CommandId::new("cmd-held-5"),
+        CommandBody::SetModel {
+            model: "claude-opus-4-6".to_owned(),
+        },
+    ));
+    assert_eq!(restored.drain_outputs(), []);
+    assert_eq!(
+        restored.held_commands(),
+        [
+            CommandId::new("cmd-held-1"),
+            CommandId::new("cmd-held-2"),
+            CommandId::new("cmd-held-3"),
+            CommandId::new("cmd-held-4"),
+            CommandId::new("cmd-held-5"),
+        ]
+    );
+
+    // A later RewindTo before EOF updates the pending cut without requesting exit twice.
+    restored.handle_command(Command::new(
+        CommandId::new("cmd-rewind-2"),
+        CommandBody::RewindTo {
+            anchor: second_cut.clone(),
+        },
+    ));
+    assert_eq!(restored.drain_outputs(), []);
+    assert_eq!(restored.pending_rewind(), Some(&second_cut));
+
+    // (2) While restart_for_held is waiting for the in-flight Turn to end:
+    // - another session switch emits no spurious "Skipped the pending Rewind" warning;
+    // - a superseding RewindTo emits a single RequestExit with the new rewind reason, never a
+    //   second exit with the stale cancelled-rewind reason.
+    let mut busy = ready();
+    busy.handle_command(Command::new(
+        CommandId::new("cmd-fresh"),
+        CommandBody::FreshSession,
+    ));
+    let (_, clear_line) = written(&mut busy);
+    let clear_uuid = clear_line["uuid"].as_str().unwrap().to_owned();
+    busy.handle_command(Command::new(
+        CommandId::new("cmd-rewind"),
+        CommandBody::RewindTo { anchor: cut },
+    ));
+    busy.handle_command(Command::prompt_text(CommandId::new("cmd-held"), "Queued"));
+    assert_eq!(busy.drain_outputs(), []);
+
+    let mut init_two = init();
+    init_two["session_id"] = json!(new_session);
+    feed(
+        &mut busy,
+        &[
+            json!({"type": "conversation_reset", "user_message_uuid": clear_uuid}),
+            init_two,
+        ],
+    );
+    let first_switch = busy.drain_outputs();
+    assert!(
+        first_switch.iter().any(|output| matches!(
+            output,
+            AdapterOutput::Event { event }
+                if matches!(event.kind, EventKind::Notice { level: NoticeLevel::Warning, .. })
+        )),
+        "{first_switch:?}"
+    );
+    assert!(
+        !first_switch
+            .iter()
+            .any(|output| matches!(output, AdapterOutput::RequestExit(_))),
+        "{first_switch:?}"
+    );
+
+    // Second session switch while restart_for_held is set must NOT warn about a pending Rewind.
+    let mut init_three = init();
+    init_three["session_id"] = json!(third_session);
+    feed(
+        &mut busy,
+        &[
+            json!({"type": "conversation_reset", "user_message_uuid": null}),
+            init_three,
+        ],
+    );
+    let second_switch = busy.drain_outputs();
+    assert!(
+        !second_switch.iter().any(|output| matches!(
+            output,
+            AdapterOutput::Event { event }
+                if matches!(event.kind, EventKind::Notice { .. })
+        )),
+        "{second_switch:?}"
+    );
+
+    // Supersede restart_for_held with a new RewindTo before the Turn finishes.
+    busy.handle_command(Command::new(
+        CommandId::new("cmd-rewind-new"),
+        CommandBody::RewindTo {
+            anchor: second_cut.clone(),
+        },
+    ));
+    assert_eq!(busy.drain_outputs(), []);
+    let mut busy = restart(&busy);
+    feed(
+        &mut busy,
+        &[
+            replay(&clear_uuid, json!([{"type": "text", "text": "/clear"}])),
+            success(),
+        ],
+    );
+    let finish_outputs = busy.drain_outputs();
+    let exits: Vec<_> = finish_outputs
+        .iter()
+        .filter_map(|output| match output {
+            AdapterOutput::RequestExit(exit) => Some(exit),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exits.len(), 1, "{finish_outputs:?}");
+    assert!(exits[0].reason.contains(&second_cut.value), "{exits:?}");
+
+    // Another RewindTo after exit was requested still emits no duplicate RequestExit.
+    busy.handle_command(Command::new(
+        CommandId::new("cmd-rewind-third"),
+        CommandBody::RewindTo {
+            anchor: third_cut.clone(),
+        },
+    ));
+    assert_eq!(busy.drain_outputs(), []);
+    assert_eq!(busy.pending_rewind(), Some(&third_cut));
+}
+
+#[test]
+fn withdraw_steer_removes_held_prompts_and_steers_without_touching_other_held_commands() {
+    let mut adapter = prompted();
+    feed(
+        &mut adapter,
+        &[
+            init(),
+            replay(PROMPT_1, json!([{"type": "text", "text": "Hi"}])),
+        ],
+    );
+    adapter.drain_outputs();
+
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-rewind"),
+        CommandBody::RewindTo {
+            anchor: Anchor::claude_uuid(CUT_ANCHOR),
+        },
+    ));
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-steer"),
+        CommandBody::Steer {
+            content: vec![ContentBlock::text("Wait")],
+        },
+    ));
+    adapter.handle_command(Command::prompt_text(
+        CommandId::new("cmd-prompt"),
+        "Follow up",
+    ));
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-rename"),
+        CommandBody::Rename {
+            title: "Keep me".to_owned(),
+        },
+    ));
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-model"),
+        CommandBody::SetModel {
+            model: "claude-opus-4-6".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    assert_eq!(
+        adapter.held_commands(),
+        [
+            CommandId::new("cmd-steer"),
+            CommandId::new("cmd-prompt"),
+            CommandId::new("cmd-rename"),
+            CommandId::new("cmd-model"),
+        ]
+    );
+
+    // Held message tracking survives StateBlob serialization.
+    let mut restored = restart(&adapter);
+
+    // Withdrawing a held Steer emits Withdrawn, writes nothing, and drops it from held_commands().
+    restored.handle_command(Command::new(
+        CommandId::new("cmd-withdraw-steer"),
+        CommandBody::WithdrawSteer {
+            steer: CommandId::new("cmd-steer"),
+        },
+    ));
+    assert_eq!(
+        restored.drain_outputs(),
+        [AdapterOutput::Event {
+            event: Event::new(EventKind::SteerWithdrawalFinished {
+                steer: CommandId::new("cmd-steer"),
+                outcome: WithdrawalOutcome::Withdrawn,
+            }),
+        }]
+    );
+    assert_eq!(
+        restored.held_commands(),
+        [
+            CommandId::new("cmd-prompt"),
+            CommandId::new("cmd-rename"),
+            CommandId::new("cmd-model"),
+        ]
+    );
+
+    // A second withdrawal of the same message reports AlreadyRead.
+    restored.handle_command(Command::new(
+        CommandId::new("cmd-withdraw-steer-again"),
+        CommandBody::WithdrawSteer {
+            steer: CommandId::new("cmd-steer"),
+        },
+    ));
+    assert_eq!(
+        restored.drain_outputs(),
+        [AdapterOutput::Event {
+            event: Event::new(EventKind::SteerWithdrawalFinished {
+                steer: CommandId::new("cmd-steer"),
+                outcome: WithdrawalOutcome::AlreadyRead,
+            }),
+        }]
+    );
+
+    // Withdrawing a held Prompt works the same way.
+    restored.handle_command(Command::new(
+        CommandId::new("cmd-withdraw-prompt"),
+        CommandBody::WithdrawSteer {
+            steer: CommandId::new("cmd-prompt"),
+        },
+    ));
+    assert_eq!(
+        restored.drain_outputs(),
+        [AdapterOutput::Event {
+            event: Event::new(EventKind::SteerWithdrawalFinished {
+                steer: CommandId::new("cmd-prompt"),
+                outcome: WithdrawalOutcome::Withdrawn,
+            }),
+        }]
+    );
+    assert_eq!(
+        restored.held_commands(),
+        [CommandId::new("cmd-rename"), CommandId::new("cmd-model")]
+    );
+
+    // WithdrawSteer cannot remove non-message held commands (Rename, SetModel).
+    for non_message in ["cmd-rename", "cmd-model"] {
+        restored.handle_command(Command::new(
+            CommandId::new(format!("withdraw-{non_message}")),
+            CommandBody::WithdrawSteer {
+                steer: CommandId::new(non_message),
+            },
+        ));
+        assert_eq!(
+            restored.drain_outputs(),
+            [AdapterOutput::Event {
+                event: Event::new(EventKind::SteerWithdrawalFinished {
+                    steer: CommandId::new(non_message),
+                    outcome: WithdrawalOutcome::AlreadyRead,
+                }),
+            }]
+        );
+    }
+    assert_eq!(
+        restored.held_commands(),
+        [CommandId::new("cmd-rename"), CommandId::new("cmd-model")]
+    );
+
+    // The removal persists across another StateBlob round-trip.
+    let after_withdraw = restart(&restored);
+    assert_eq!(
+        after_withdraw.held_commands(),
+        [CommandId::new("cmd-rename"), CommandId::new("cmd-model")]
     );
 }
