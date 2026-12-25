@@ -8,7 +8,7 @@ use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
 use stead_harness::{
     AcpAdapter, Adapter, AdapterOutput, Capabilities, ClaudeAdapter, ClockTick, Command, CommandId,
     LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream, PiAdapter, StateBlob,
-    StateError,
+    StateError, TestedVersionRange,
 };
 use stead_protocol::thread::AccessLevel;
 
@@ -125,6 +125,11 @@ impl HarnessAdapter {
     /// [`Adapter::launch_settings`].
     pub fn launch_settings(&self) -> LaunchSettings {
         with!(self, adapter => adapter.launch_settings())
+    }
+
+    /// [`Adapter::tested_versions`].
+    pub fn tested_versions(&self) -> TestedVersionRange {
+        with!(self, adapter => adapter.tested_versions())
     }
 
     /// [`Adapter::headless_launch_spec`].
