@@ -105,6 +105,20 @@ fn a_launch_starts_at_the_requested_access_level() {
 }
 
 #[test]
+fn a_launch_names_the_model_and_the_effort_after_the_profiles_own() {
+    let mut request = HeadlessLaunchRequest::new_session("/work");
+    request.profile.extra_args = vec!["--model".to_owned(), "haiku".to_owned()];
+    request.model = Some("opus".to_owned());
+    request.effort = Some("high".to_owned());
+    let args = adapter().headless_launch_spec(&request).unwrap().args;
+    let last = |flag: &str| {
+        let at = args.iter().rposition(|arg| arg == flag).unwrap();
+        args[at + 1].as_str()
+    };
+    assert_eq!((last("--model"), last("--effort")), ("opus", "high"));
+}
+
+#[test]
 fn launch_applies_the_profile_without_letting_it_override_the_wire_flags() {
     let mut request = HeadlessLaunchRequest::new_session("/work")
         .with_binary("/opt/claude")

@@ -80,6 +80,10 @@ pub struct AcpAdapter {
     /// whether they are ours.
     unmatched: Vec<UserMessage>,
     turn_active: bool,
+    /// Whether the agent has started a Turn of its own in this session. A Turn made up for an
+    /// untaken message leaves this `false`.
+    #[serde(default)]
+    session_saved: bool,
     /// Whether the user interrupted what the agent is doing.
     interrupted: bool,
     /// The end of the Turn, held back until the agent has said which message started it.
@@ -191,6 +195,7 @@ impl AcpAdapter {
             reported: BTreeSet::new(),
             unmatched: Vec::new(),
             turn_active: false,
+            session_saved: false,
             interrupted: false,
             ending: None,
             transcript: Transcript::default(),
@@ -520,6 +525,7 @@ impl AcpAdapter {
         self.transcribe(Transcript::close_text);
         self.meter.start_turn();
         self.turn_active = true;
+        self.session_saved = true;
         self.emit(Event::new(EventKind::TurnStarted {
             cause: TurnCause::Message,
         }));
@@ -770,6 +776,7 @@ impl Adapter for AcpAdapter {
             )));
         }
         request.check_access_level(&self.static_capabilities())?;
+        request.check_settings(self.launch_settings())?;
         let profile = &request.profile;
         if profile.home_dir.is_some() {
             return Err(LaunchError::Unsupported(
@@ -855,6 +862,16 @@ impl Adapter for AcpAdapter {
                 self.notice(NoticeLevel::Warning, text);
             }
         }
+    }
+
+    /// The commands that came before the session was open.
+    fn held_commands(&self) -> Vec<CommandId> {
+        let waiting = self.waiting.iter();
+        waiting.map(|command| command.id.clone()).collect()
+    }
+
+    fn has_saved_session(&self) -> bool {
+        self.session_saved
     }
 
     fn tick(&mut self, _now: ClockTick) {}

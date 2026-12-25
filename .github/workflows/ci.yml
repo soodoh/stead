@@ -61,6 +61,7 @@ jobs:
             crates/stead-client/tests/keepalive.rs
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database/identity.rs
+            crates/stead-daemon/src/harnesses/runner.rs
             crates/stead-daemon/src/hold.rs
             crates/stead-daemon/src/listener.rs
             crates/stead-daemon/src/lock.rs
@@ -74,7 +75,9 @@ jobs:
             crates/stead-daemon/src/upgrade.rs
             crates/stead-daemon/tests/common/process.rs
             crates/stead-daemon/tests/durability.rs
+            crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
+            crates/stead-daemon/tests/profiles.rs
             crates/stead-daemon/tests/pty_hold.rs
             crates/stead-daemon/tests/serve.rs
             crates/stead-daemon/tests/settings_edit.rs
@@ -152,7 +155,10 @@ jobs:
         # x86_64 Linux, and arm64 macOS when the scope job asks for it.
         os: ${{ fromJSON(needs.scope.outputs.test-os) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # A change to tests/common/ stress-runs every integration test binary in that crate (20
+    # iterations). On macOS, building, testing and stress-running them runs past 30 minutes (~10m to
+    # build and test, ~25m to stress-run at ~76s per iteration).
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 30 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

@@ -23,73 +23,935 @@ type BinaryName = Pick<TestBinary, "package" | "name">;
 /** A test that the stress run leaves out, named with the binary it is in. */
 export type PureTest = BinaryName & { test: string };
 
-// Tests that are pure computation, so that running one again can't end differently: no threads,
-// processes, sockets, files that change, or clock. Each still runs once in check:test and once in
-// check:test-musl. These replay transcripts through an in-memory adapter, cutting at every record,
-// and grow slower with each fixture.
-const PURE_TESTS: PureTest[] = ["acp_replay", "claude_replay", "pi_replay"].map(
-	(name) => ({
-		package: "stead-harness",
-		name,
-		test: "every_record_boundary_resumes_to_the_same_output",
-	}),
-);
+// Binaries that are pure single-threaded computation, so that running one again can't end
+// differently: no threads, async tasks, processes, sockets, mutating files, HashMap iteration
+// order, randomness, or wall clock. Each still runs once in check:test and once in check:test-musl.
+const PURE_BINARIES: BinaryName[] = [
+	// stead-protocol: frame serde, codec, golden files (read-only unless UPDATE_SCHEMA is set),
+	// truncation, wire conventions, and the in-memory ClientSession state machine.
+	// Left stressed: layout_ops and thread_log_fold (proptest), protocol_fixtures,
+	// server_backpressure, and server_terminals (HashMap-backed ServerSession harnesses).
+	...[
+		"client_session",
+		"codec",
+		"environment_index_frames",
+		"handshake_frames",
+		"layout_golden",
+		"request_frames",
+		"restart_frames",
+		"stream_frames",
+		"terminal_frames",
+		"thread_frames",
+		"thread_log_golden",
+		"thread_log_limit",
+		"wire_conventions",
+	].map((name) => ({ package: "stead-protocol", name })),
+	// stead-harness: in-memory adapter state machines, wire parsers, static replay transcripts
+	// (sorted; read-only unless UPDATE_HARNESS_EVENTS is set), model serde, and version notices.
+	// Left stressed: driver (tokio::test + tokio::spawn), adapters (scans src/ on disk), and the
+	// reader/session_check suites (filesystem, temp dirs, clocks, processes, threads).
+	...[
+		"acp",
+		"acp_replay",
+		"adapter",
+		"claude",
+		"claude_controls",
+		"claude_replay",
+		"claude_session",
+		"claude_steers",
+		"model",
+		"pi",
+		"pi_replay",
+		"version_notices",
+	].map((name) => ({ package: "stead-harness", name })),
+];
 
-const PATH_ATTRIBUTE = /#\[path\s*=\s*"([^"]+)"\]/g;
+// Individual pure tests inside binaries that are otherwise still stress-run.
+const PURE_TESTS: PureTest[] = [];
+
+interface StrippedSource {
+	/** Comments replaced with spaces; string literal contents preserved for `#[path = "..."]`. */
+	withStrings: string;
+	/** Comments and string literal contents replaced with spaces. */
+	withoutStrings: string;
+}
+
+function blankRange(chars: string[], from: number, to: number): void {
+	for (let k = from; k < to; k++) {
+		if (chars[k] !== "\n") chars[k] = " ";
+	}
+}
 
 /**
- * The binaries built from `file`. A file directly in `tests/` is its own binary's root, a file
- * beside a `main.rs` belongs to that binary, and any other file (`common/`, `support/`) is
- * shared by all of the crate's binaries.
+ * Strips Rust line comments and nested block comments while keeping string literals intact in
+ * `withStrings` and blanking their contents in `withoutStrings`. Both strings keep the original
+ * length and newline positions, so match indices align between them.
  */
-function binariesBuiltFrom(binaries: TestBinary[], file: string): TestBinary[] {
-	const match = /^(.*?(?:^|\/)tests\/)(.+\.rs)$/.exec(file);
-	if (!match) return [];
-	const [, testsDir = "", path = ""] = match;
-	if (!path.includes("/")) return binaries.filter((b) => b.root === file);
-	const owners = binaries.filter(
-		(b) =>
-			b.root.endsWith("/main.rs") && file.startsWith(`${dirname(b.root)}/`),
+function stripRustComments(source: string): StrippedSource {
+	const withStrings = source.split("");
+	const withoutStrings = source.split("");
+	const blankBoth = (from: number, to: number) => {
+		blankRange(withStrings, from, to);
+		blankRange(withoutStrings, from, to);
+	};
+	const blankStringContents = (from: number, to: number) => {
+		blankRange(withoutStrings, from, to);
+	};
+
+	const len = source.length;
+	let i = 0;
+	while (i < len) {
+		const ch = source[i];
+		const next = source[i + 1];
+		// Line comment
+		if (ch === "/" && next === "/") {
+			const start = i;
+			i += 2;
+			while (i < len && source[i] !== "\n") i++;
+			blankBoth(start, i);
+			continue;
+		}
+		// Block comment (Rust allows nesting)
+		if (ch === "/" && next === "*") {
+			const start = i;
+			i += 2;
+			let depth = 1;
+			while (i < len && depth > 0) {
+				if (source[i] === "/" && source[i + 1] === "*") {
+					depth++;
+					i += 2;
+				} else if (source[i] === "*" && source[i + 1] === "/") {
+					depth--;
+					i += 2;
+				} else {
+					i++;
+				}
+			}
+			blankBoth(start, i);
+			continue;
+		}
+		// Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+		const atIdentBoundary =
+			i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1] ?? "");
+		if (
+			atIdentBoundary &&
+			(ch === "r" || ((ch === "b" || ch === "c") && next === "r"))
+		) {
+			let j = ch === "r" ? i + 1 : i + 2;
+			let hashes = 0;
+			while (j < len && source[j] === "#") {
+				hashes++;
+				j++;
+			}
+			if (source[j] === '"') {
+				const bodyStart = j + 1;
+				j = bodyStart;
+				const close = `"${"#".repeat(hashes)}`;
+				const end = source.indexOf(close, j);
+				const bodyEnd = end === -1 ? len : end;
+				blankStringContents(bodyStart, bodyEnd);
+				i = end === -1 ? len : end + close.length;
+				continue;
+			}
+		}
+		// Regular string literal
+		if (ch === '"') {
+			const bodyStart = i + 1;
+			i = bodyStart;
+			while (i < len) {
+				if (source[i] === "\\") {
+					i += 2;
+					continue;
+				}
+				if (source[i] === '"') break;
+				i++;
+			}
+			blankStringContents(bodyStart, i);
+			if (i < len) i++;
+			continue;
+		}
+		// Char or byte literal, without confusing lifetime ticks like `'a`.
+		if (ch === "'") {
+			if (next === "\\" && i + 2 < len) {
+				let j = i + 3;
+				while (
+					j < len &&
+					j < i + 12 &&
+					source[j] !== "'" &&
+					source[j] !== "\n"
+				) {
+					j++;
+				}
+				if (source[j] === "'") {
+					blankStringContents(i + 1, j);
+					i = j + 1;
+					continue;
+				}
+			} else if (next !== undefined && next !== "\n" && source[i + 2] === "'") {
+				blankStringContents(i + 1, i + 2);
+				i += 3;
+				continue;
+			}
+		}
+		i++;
+	}
+
+	return {
+		withStrings: withStrings.join(""),
+		withoutStrings: withoutStrings.join(""),
+	};
+}
+
+interface ModDecl {
+	name: string;
+	target: string | null;
+	hasPathAttr: boolean;
+	hasMacroUse: boolean;
+}
+
+const MOD_DECL =
+	/((?:#\[(?:[^\]"]|"[^"]*")*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;/g;
+
+function resolveModTarget(
+	file: string,
+	modName: string,
+	pathAttr: string | undefined,
+	isDirOwning: boolean,
+	hasFile: (path: string) => boolean,
+): string | null {
+	const dir = dirname(file);
+	// Per the Rust Reference, non-inline `#[path = "..."] mod name;` always resolves from
+	// `dirname(file)`, even inside a non-`mod.rs` helper module.
+	if (pathAttr !== undefined) return join(dir, pathAttr);
+	const searchDir = isDirOwning ? dir : file.slice(0, -3);
+	const fileMod = join(searchDir, `${modName}.rs`);
+	if (hasFile(fileMod)) return fileMod;
+	const dirMod = join(searchDir, modName, "mod.rs");
+	if (hasFile(dirMod)) return dirMod;
+	return null;
+}
+
+function extractPathAttr(
+	match: RegExpMatchArray,
+	withStrings: string,
+): string | undefined {
+	const attrsWithoutStrings = match[1] ?? "";
+	if (
+		!/#\[path\s*=\s*"[^"]*"\]/.test(attrsWithoutStrings) ||
+		match.index === undefined
+	) {
+		return undefined;
+	}
+	const attrsWithStrings = withStrings.slice(
+		match.index,
+		match.index + attrsWithoutStrings.length,
 	);
-	if (owners.length > 0) return owners;
-	return binaries.filter((b) => b.root.startsWith(testsDir));
+	return /#\[path\s*=\s*"([^"]*)"\]/.exec(attrsWithStrings)?.[1];
+}
+
+function parsePathTargets(file: string, stripped: StrippedSource): string[] {
+	const dir = dirname(file);
+	const targets: string[] = [];
+	for (const match of stripped.withoutStrings.matchAll(MOD_DECL)) {
+		const pathAttr = extractPathAttr(match, stripped.withStrings);
+		if (pathAttr !== undefined) targets.push(join(dir, pathAttr));
+	}
+	return targets;
+}
+
+function parseModDecls(
+	file: string,
+	stripped: StrippedSource,
+	isDirOwning: boolean,
+	hasFile: (path: string) => boolean,
+): ModDecl[] {
+	const decls: ModDecl[] = [];
+	const { withStrings, withoutStrings } = stripped;
+	for (const match of withoutStrings.matchAll(MOD_DECL)) {
+		const attrsWithoutStrings = match[1] ?? "";
+		const modName = match[2];
+		if (!modName) continue;
+		const hasMacroUse = /#\[macro_use\]/.test(attrsWithoutStrings);
+		const pathAttr = extractPathAttr(match, withStrings);
+		const target = resolveModTarget(
+			file,
+			modName,
+			pathAttr,
+			isDirOwning,
+			hasFile,
+		);
+		decls.push({
+			name: modName,
+			target,
+			hasPathAttr: pathAttr !== undefined,
+			hasMacroUse,
+		});
+	}
+	return decls;
+}
+
+interface NarrowedNames {
+	modExports: Set<string>;
+	valueExports: Set<string>;
+	globMods: Set<string>;
+}
+
+interface NarrowedEffect extends NarrowedNames {
+	all: false;
+	directMods: Set<string>;
+	narrowedMods: Map<string, NarrowedNames>;
+}
+
+type FileEffect = { all: true; exportsMacro: boolean } | NarrowedEffect;
+
+const USE_STMT = /\b(?:(pub(?:\([^)]*\))?)\s+)?use\s+([^;]+);/g;
+const INNER_MACRO_USE = /#!\[macro_use\]/;
+const MACRO_EXPORT_OR_INNER_USE = /#\[macro_export\]|#!\[macro_use\]/;
+const PATH_CHAIN = /(?:::)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)+/g;
+const EXTERNAL_USE_ROOTS = new Set(["std", "core", "alloc"]);
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasIdentifier(code: string, identifiers: Set<string>): boolean {
+	for (const id of identifiers) {
+		if (new RegExp(`\\b${escapeRegExp(id)}\\b`).test(code)) return true;
+	}
+	return false;
+}
+
+function mergeNarrowedNames(
+	target: NarrowedNames,
+	source: NarrowedNames,
+): boolean {
+	const beforeMods = target.modExports.size;
+	const beforeValues = target.valueExports.size;
+	const beforeGlobs = target.globMods.size;
+	for (const id of source.modExports) target.modExports.add(id);
+	for (const id of source.valueExports) target.valueExports.add(id);
+	for (const name of source.globMods) target.globMods.add(name);
+	return (
+		target.modExports.size !== beforeMods ||
+		target.valueExports.size !== beforeValues ||
+		target.globMods.size !== beforeGlobs
+	);
+}
+
+function hasGlobImport(uses: ParsedUse[], modNames: Set<string>): boolean {
+	const targets = new Set(modNames);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const stmt of uses) {
+			for (const item of stmt.items) {
+				if (item.isGlob || !item.exported) continue;
+				const root = item.segments[0] ?? "";
+				if (EXTERNAL_USE_ROOTS.has(root)) continue;
+				const last = item.segments[item.segments.length - 1] ?? "";
+				const target =
+					last === "self"
+						? (item.segments[item.segments.length - 2] ?? "")
+						: last;
+				if (targets.has(target) && !targets.has(item.exported)) {
+					targets.add(item.exported);
+					grew = true;
+				}
+			}
+		}
+	}
+	for (const stmt of uses) {
+		for (const item of stmt.items) {
+			if (!item.isGlob) continue;
+			const root = item.segments[0] ?? "";
+			if (EXTERNAL_USE_ROOTS.has(root)) continue;
+			if (item.segments.slice(0, -1).some((seg) => targets.has(seg))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Whether `code` references any affected module name (via a `use` path or a `::`-qualified
+ * path chain whose leading segment isn't `std`/`core`/`alloc`, ignoring method calls and final
+ * segments like `common::claude()`), any re-exported non-module identifier, or a glob import of
+ * `globTargets`.
+ */
+function matchesEffect(
+	code: string,
+	names: NarrowedNames,
+	globTargets?: Set<string>,
+): boolean {
+	if (hasIdentifier(code, names.valueExports)) return true;
+	if (names.modExports.size === 0 && !globTargets?.size) return false;
+
+	const uses = parseUseStatements(code);
+	if (globTargets && hasGlobImport(uses, globTargets)) return true;
+	if (names.modExports.size === 0) return false;
+
+	for (const stmt of uses) {
+		for (const item of stmt.items) {
+			const root = item.segments[0] ?? "";
+			if (EXTERNAL_USE_ROOTS.has(root)) continue;
+			if (item.segments.some((seg) => names.modExports.has(seg))) return true;
+		}
+	}
+
+	for (const match of code.matchAll(PATH_CHAIN)) {
+		const segments = splitPathSegments(match[0].replace(/^::/, ""));
+		if (segments.length < 2) continue;
+		if (EXTERNAL_USE_ROOTS.has(segments[0] ?? "")) continue;
+		if (segments.slice(0, -1).some((seg) => names.modExports.has(seg))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function splitPathSegments(path: string): string[] {
+	return path
+		.split("::")
+		.map((s) => s.trim())
+		.filter(Boolean);
+}
+
+interface UseItem {
+	segments: string[];
+	exported: string;
+	isGlob: boolean;
+}
+
+function parseUseItems(rawTree: string, prefix: string[] = []): UseItem[] {
+	const items: UseItem[] = [];
+	let depth = 0;
+	let start = 0;
+	const pushPart = (part: string) => {
+		const trimmed = part.trim();
+		if (!trimmed) return;
+		const open = trimmed.indexOf("{");
+		if (open !== -1) {
+			const close = trimmed.lastIndexOf("}");
+			if (close === -1) return;
+			const head = trimmed
+				.slice(0, open)
+				.replace(/::\s*$/, "")
+				.trim();
+			const headSegments = head ? splitPathSegments(head) : [];
+			const inner = trimmed.slice(open + 1, close);
+			items.push(...parseUseItems(inner, [...prefix, ...headSegments]));
+			return;
+		}
+		const [leftRaw = "", aliasRaw] = trimmed.split(/\s+as\s+/);
+		const leftSegments = [...prefix, ...splitPathSegments(leftRaw)];
+		const leaf = leftSegments[leftSegments.length - 1] ?? "";
+		if (leaf === "*") {
+			items.push({ segments: leftSegments, exported: "*", isGlob: true });
+			return;
+		}
+		const exported = aliasRaw
+			? aliasRaw.trim()
+			: leaf === "self"
+				? (leftSegments[leftSegments.length - 2] ?? "")
+				: leaf;
+		items.push({ segments: leftSegments, exported, isGlob: false });
+	};
+
+	for (let i = 0; i < rawTree.length; i++) {
+		const ch = rawTree[i];
+		if (ch === "{") depth++;
+		else if (ch === "}") depth--;
+		else if (ch === "," && depth === 0) {
+			pushPart(rawTree.slice(start, i));
+			start = i + 1;
+		}
+	}
+	pushPart(rawTree.slice(start));
+	return items;
+}
+
+interface ParsedUse {
+	start: number;
+	end: number;
+	isPub: boolean;
+	rawPath: string;
+	items: UseItem[];
+}
+
+function parseUseStatements(code: string): ParsedUse[] {
+	const uses: ParsedUse[] = [];
+	for (const match of code.matchAll(USE_STMT)) {
+		if (match.index === undefined) continue;
+		const isPub = match[1] !== undefined;
+		const rawPath = (match[2] ?? "").trim();
+		uses.push({
+			start: match.index,
+			end: match.index + match[0].length,
+			isPub,
+			rawPath,
+			items: parseUseItems(rawPath),
+		});
+	}
+	return uses;
+}
+
+function blankModDecl(chars: string[], modName: string): void {
+	const re = new RegExp(
+		`(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${escapeRegExp(modName)}\\s*;`,
+		"g",
+	);
+	const text = chars.join("");
+	for (const match of text.matchAll(re)) {
+		if (match.index !== undefined) {
+			blankRange(chars, match.index, match.index + match[0].length);
+		}
+	}
+}
+
+/**
+ * Checks whether a hub `mod.rs` only declares and/or `pub use`-re-exports its affected child
+ * modules, and expands across sibling submodules that reference those affected modules or their
+ * re-exported identifiers. Returns `null` when the hub itself depends on them (or uses a glob
+ * re-export, private import, or `#[macro_use]`), so callers fall back to selecting every binary
+ * that imports the hub.
+ */
+function analyzeHub(
+	hubFile: string,
+	state: NarrowedEffect,
+	getStripped: (file: string) => StrippedSource | null,
+	getMods: (file: string) => ModDecl[],
+	collectSubtree: (root: string, skip: string) => Set<string>,
+): NarrowedNames | null {
+	const hubStripped = getStripped(hubFile);
+	if (!hubStripped) return null;
+	const code = hubStripped.withoutStrings;
+	const bodyChars = code.split("");
+	const uses = parseUseStatements(code);
+	const childDecls = getMods(hubFile);
+
+	const affectedMods = new Set<string>([
+		...state.directMods,
+		...state.narrowedMods.keys(),
+	]);
+	const names: NarrowedNames = {
+		modExports: new Set(state.directMods),
+		valueExports: new Set(),
+		globMods: new Set(),
+	};
+	for (const [modName, narrowed] of state.narrowedMods) {
+		names.globMods.add(modName);
+		mergeNarrowedNames(names, narrowed);
+	}
+
+	const processed = new Set<string>();
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const modName of affectedMods) {
+			if (processed.has(modName)) continue;
+			processed.add(modName);
+			if (childDecls.some((d) => d.name === modName && d.hasMacroUse)) {
+				return null;
+			}
+			const isDirect =
+				state.directMods.has(modName) || !state.narrowedMods.has(modName);
+			const narrowed = isDirect ? undefined : state.narrowedMods.get(modName);
+			const normalizedPrefix = (item: UseItem) =>
+				item.segments[0] === "self" ? item.segments.slice(1) : item.segments;
+			const isModuleAlias = (item: UseItem) => {
+				const segs = normalizedPrefix(item);
+				return (
+					(segs.length === 1 || (segs.length === 2 && segs[1] === "self")) &&
+					item.exported !== modName
+				);
+			};
+
+			// Guard against top-level grouped `use {mod::A, other::B};` mentioning modName.
+			const groupedUses = uses.filter(
+				(u) =>
+					u.rawPath.replace(/^self::/, "").startsWith("{") &&
+					new RegExp(`\\b${escapeRegExp(modName)}\\b`).test(u.rawPath),
+			);
+			if (groupedUses.length > 0) return null;
+
+			if (isDirect) blankModDecl(bodyChars, modName);
+
+			for (const stmt of uses) {
+				const relevant = stmt.items.filter(
+					(item) => normalizedPrefix(item)[0] === modName,
+				);
+				if (relevant.length === 0) continue;
+
+				const matching = isDirect
+					? relevant
+					: relevant.filter((item) => {
+							if (item.isGlob) return true;
+							// Aliasing a narrowed module itself (`pub use sub as s;` or `sub::{self as s}`)
+							// can hide calls.
+							if (isModuleAlias(item)) return true;
+							return normalizedPrefix(item)
+								.slice(1)
+								.some(
+									(seg) =>
+										narrowed?.modExports.has(seg) ||
+										narrowed?.valueExports.has(seg) ||
+										narrowed?.globMods.has(seg),
+								);
+						});
+				if (matching.length === 0) continue;
+				if (!stmt.isPub) return null;
+				if (matching.some((item) => item.isGlob)) return null;
+				if (!isDirect && matching.some(isModuleAlias)) return null;
+				for (const item of matching) {
+					if (!item.exported) continue;
+					const leaf = item.segments[item.segments.length - 1] ?? "";
+					if (leaf === "self" || names.modExports.has(leaf)) {
+						names.modExports.add(item.exported);
+					} else {
+						names.valueExports.add(item.exported);
+					}
+				}
+				blankRange(bodyChars, stmt.start, stmt.end);
+			}
+		}
+
+		// If the hub itself still references any affected module, re-exported identifier, or
+		// glob-imports a narrowed child module, fall back to all importers.
+		if (matchesEffect(bodyChars.join(""), names, names.globMods)) return null;
+
+		// Propagate to sibling submodules inside this hub that reference affected modules,
+		// re-exported identifiers, or glob-import `super` or a narrowed child module.
+		const siblingGlobTargets = new Set(["super", ...names.globMods]);
+		for (const decl of childDecls) {
+			if (!decl.target || affectedMods.has(decl.name)) continue;
+			const subtree = collectSubtree(decl.target, hubFile);
+			let touched = false;
+			for (const file of subtree) {
+				const stripped = getStripped(file);
+				if (!stripped) continue;
+				if (matchesEffect(stripped.withoutStrings, names, siblingGlobTargets)) {
+					touched = true;
+					break;
+				}
+			}
+			if (touched) {
+				affectedMods.add(decl.name);
+				names.modExports.add(decl.name);
+				grew = true;
+			}
+		}
+	}
+
+	return names;
+}
+
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+	if (a.size !== b.size) return false;
+	for (const value of a) {
+		if (!b.has(value)) return false;
+	}
+	return true;
+}
+
+function narrowedNamesEqual(a: NarrowedNames, b: NarrowedNames): boolean {
+	return (
+		setsEqual(a.modExports, b.modExports) &&
+		setsEqual(a.valueExports, b.valueExports) &&
+		setsEqual(a.globMods, b.globMods)
+	);
 }
 
 /**
  * The binaries to stress-run for the `changed` files. `sources` holds the text of the test
- * sources, to follow `#[path]` includes across crates.
+ * sources, to trace `mod` and `#[path]` declarations transitively across crates and narrow
+ * shared hub submodule edits to binaries that reference them.
  */
 export function selectTestBinaries(
 	binaries: TestBinary[],
 	sources: Map<string, string>,
 	changed: string[],
 ): TestBinary[] {
-	const affected = new Set(changed);
-	for (const [file, text] of sources) {
-		for (const [, included = ""] of text.matchAll(PATH_ATTRIBUTE)) {
-			if (affected.has(join(dirname(file), included))) affected.add(file);
+	const changedSet = new Set(changed);
+	const binaryRoots = new Set(binaries.map((b) => b.root));
+	const knownFiles = new Set([...sources.keys(), ...changedSet]);
+	const pathTargets = new Set<string>();
+	const strippedCache = new Map<string, StrippedSource>();
+	const modsCache = new Map<string, ModDecl[]>();
+
+	const getStripped = (file: string): StrippedSource | null => {
+		const cached = strippedCache.get(file);
+		if (cached) return cached;
+		const text = sources.get(file);
+		if (text === undefined) return null;
+		const stripped = stripRustComments(text);
+		strippedCache.set(file, stripped);
+		return stripped;
+	};
+
+	// Discover every file reached via `#[path = "..."]` first, because rustc gives those files
+	// directory ownership (bare `mod child;` inside them resolves from `dirname(file)`).
+	for (const file of sources.keys()) {
+		const stripped = getStripped(file);
+		if (!stripped) continue;
+		for (const target of parsePathTargets(file, stripped)) {
+			pathTargets.add(target);
 		}
 	}
-	const selected = new Set(
-		[...affected].flatMap((file) => binariesBuiltFrom(binaries, file)),
-	);
-	return binaries.filter((b) => selected.has(b));
+
+	const hasKnownFile = (file: string) => knownFiles.has(file);
+
+	const getMods = (file: string): ModDecl[] => {
+		const cached = modsCache.get(file);
+		if (cached) return cached;
+		const stripped = getStripped(file);
+		if (!stripped) return [];
+		const isDirOwning =
+			binaryRoots.has(file) ||
+			file.endsWith("/main.rs") ||
+			file.endsWith("/mod.rs") ||
+			pathTargets.has(file);
+		const decls = parseModDecls(file, stripped, isDirOwning, hasKnownFile);
+		modsCache.set(file, decls);
+		return decls;
+	};
+
+	const collectSubtree = (root: string, skip: string): Set<string> => {
+		const visited = new Set<string>();
+		const stack = [root];
+		while (stack.length > 0) {
+			const file = stack.pop();
+			if (!file || file === skip || visited.has(file)) continue;
+			visited.add(file);
+			for (const decl of getMods(file)) {
+				if (decl.target) stack.push(decl.target);
+			}
+		}
+		return visited;
+	};
+
+	// Reverse module graph: child file -> every parent file/module name declaring it.
+	const parents = new Map<string, { file: string; modName: string }[]>();
+	for (const file of sources.keys()) {
+		for (const decl of getMods(file)) {
+			if (!decl.target) continue;
+			const list = parents.get(decl.target) ?? [];
+			list.push({ file, modName: decl.name });
+			parents.set(decl.target, list);
+		}
+	}
+
+	const hasInnerMacroUse = (file: string): boolean => {
+		const stripped = getStripped(file);
+		return stripped !== null && INNER_MACRO_USE.test(stripped.withoutStrings);
+	};
+
+	const effects = new Map<string, FileEffect>();
+	const worklist: string[] = [];
+	const enqueue = (file: string) => {
+		if (!worklist.includes(file)) worklist.push(file);
+	};
+
+	for (const file of changedSet) {
+		const stripped = getStripped(file);
+		const exportsMacro =
+			stripped !== null &&
+			MACRO_EXPORT_OR_INNER_USE.test(stripped.withoutStrings);
+		effects.set(file, { all: true, exportsMacro });
+		enqueue(file);
+	}
+
+	while (worklist.length > 0) {
+		const child = worklist.shift();
+		if (!child) continue;
+		const childEffect = effects.get(child);
+		if (!childEffect) continue;
+		const childExportsMacro = childEffect.all && childEffect.exportsMacro;
+
+		for (const { file: parent, modName } of parents.get(child) ?? []) {
+			const prev = effects.get(parent);
+			if (prev?.all && (prev.exportsMacro || !childExportsMacro)) continue;
+
+			// Narrowed hub effects only fold into enclosing hub `mod.rs` files. Non-hub parents
+			// (such as binary roots and their helpers) are checked in `isAffected` against the
+			// narrowed hub's exports across all of the binary's files outside the hub.
+			if (
+				!childEffect.all &&
+				(!parent.endsWith("/mod.rs") || !sources.has(parent))
+			) {
+				continue;
+			}
+
+			const canNarrow =
+				parent.endsWith("/mod.rs") &&
+				!changedSet.has(parent) &&
+				sources.has(parent) &&
+				!childExportsMacro;
+			if (!canNarrow) {
+				effects.set(parent, {
+					all: true,
+					exportsMacro:
+						Boolean(prev?.all && prev.exportsMacro) ||
+						childExportsMacro ||
+						hasInnerMacroUse(parent),
+				});
+				enqueue(parent);
+				continue;
+			}
+
+			if (prev?.all) continue;
+			const state: NarrowedEffect = prev ?? {
+				all: false,
+				directMods: new Set(),
+				narrowedMods: new Map(),
+				modExports: new Set(),
+				valueExports: new Set(),
+				globMods: new Set(),
+			};
+			let stateChanged = prev === undefined;
+
+			if (childEffect.all) {
+				if (!state.directMods.has(modName)) {
+					state.directMods.add(modName);
+					state.narrowedMods.delete(modName);
+					stateChanged = true;
+				}
+			} else if (!state.directMods.has(modName)) {
+				const existing = state.narrowedMods.get(modName) ?? {
+					modExports: new Set<string>(),
+					valueExports: new Set<string>(),
+					globMods: new Set<string>(),
+				};
+				const merged = mergeNarrowedNames(existing, childEffect);
+				if (!state.narrowedMods.has(modName) || merged) {
+					state.narrowedMods.set(modName, existing);
+					stateChanged = true;
+				}
+			}
+
+			if (!stateChanged) continue;
+			const analyzed = analyzeHub(
+				parent,
+				state,
+				getStripped,
+				getMods,
+				collectSubtree,
+			);
+			if (!analyzed) {
+				effects.set(parent, {
+					all: true,
+					exportsMacro: hasInnerMacroUse(parent),
+				});
+				enqueue(parent);
+				continue;
+			}
+			const grew = prev === undefined || !narrowedNamesEqual(prev, analyzed);
+			state.modExports = analyzed.modExports;
+			state.valueExports = analyzed.valueExports;
+			state.globMods = analyzed.globMods;
+			effects.set(parent, state);
+			if (grew) enqueue(parent);
+		}
+	}
+
+	const isAffected = (root: string): boolean => {
+		const visited = new Set<string>();
+		const hitHubs = new Map<string, Set<string>>();
+		const stack = [root];
+		while (stack.length > 0) {
+			const file = stack.pop();
+			if (!file || visited.has(file)) continue;
+			visited.add(file);
+			const effect = effects.get(file);
+			if (effect?.all) return true;
+			if (effect) continue;
+			for (const decl of getMods(file)) {
+				if (!decl.target) continue;
+				const targetEffect = effects.get(decl.target);
+				if (targetEffect?.all) return true;
+				if (targetEffect) {
+					const aliases = hitHubs.get(decl.target) ?? new Set<string>();
+					aliases.add(decl.name);
+					hitHubs.set(decl.target, aliases);
+					continue;
+				}
+				stack.push(decl.target);
+			}
+		}
+
+		// Narrowed hubs mounted beneath non-`/mod.rs` children of another narrowed hub did not
+		// fold into the outer hub, and the DFS above stopped at the outer hub. Expand `hitHubs`
+		// to a fixpoint so every such nested/cross-mounted narrowed hub is checked too.
+		const hubQueue = [...hitHubs.keys()];
+		const expandedHubs = new Set<string>(hubQueue);
+		while (hubQueue.length > 0) {
+			const hub = hubQueue.shift();
+			if (!hub) continue;
+			for (const sub of collectSubtree(hub, "")) {
+				if (sub.endsWith("/mod.rs")) continue;
+				for (const decl of getMods(sub)) {
+					if (!decl.target) continue;
+					const targetEffect = effects.get(decl.target);
+					if (!targetEffect || targetEffect.all) continue;
+					const aliases = hitHubs.get(decl.target) ?? new Set<string>();
+					aliases.add(decl.name);
+					hitHubs.set(decl.target, aliases);
+					if (!expandedHubs.has(decl.target)) {
+						expandedHubs.add(decl.target);
+						hubQueue.push(decl.target);
+					}
+				}
+			}
+		}
+
+		for (const [hub, aliases] of hitHubs) {
+			const effect = effects.get(hub);
+			if (!effect || effect.all) return true;
+			const globTargets = new Set([...aliases, ...effect.globMods]);
+			const filesToScan = new Set(visited);
+			for (const otherHub of hitHubs.keys()) {
+				if (otherHub === hub) continue;
+				for (const sub of collectSubtree(otherHub, hub)) {
+					filesToScan.add(sub);
+				}
+			}
+			for (const file of filesToScan) {
+				if (file === hub) continue;
+				const stripped = getStripped(file);
+				if (!stripped) continue;
+				if (matchesEffect(stripped.withoutStrings, effect, globTargets)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+
+	return binaries.filter((b) => isAffected(b.root));
 }
 
 // Binary names repeat across crates, so each is named with its package.
 const binaryId = (binary: BinaryName): string =>
 	`binary_id(${binary.package}::${binary.name})`;
 
-/** The nextest filterset matching the tests of `binaries` that are worth repeating. */
+const matchesBinary = (a: BinaryName, b: BinaryName): boolean =>
+	a.package === b.package && a.name === b.name;
+
+/**
+ * The nextest filterset matching the tests of `binaries` that are worth repeating, or `null`
+ * when every selected binary is excluded as pure single-threaded computation.
+ */
 export function stressFilterset(
 	binaries: TestBinary[],
 	pureTests: PureTest[] = PURE_TESTS,
-): string {
-	const selected = binaries.map(binaryId);
+): string | null {
+	const stressed = binaries.filter(
+		(b) => !PURE_BINARIES.some((pure) => matchesBinary(b, pure)),
+	);
+	if (stressed.length === 0) return null;
+	const selected = stressed.map(binaryId);
 	const leftOut = pureTests
-		.filter((pure) =>
-			binaries.some((b) => b.package === pure.package && b.name === pure.name),
-		)
+		.filter((pure) => stressed.some((b) => matchesBinary(b, pure)))
 		.map((pure) => ` - (${binaryId(pure)} & test(=${pure.test}))`);
 	return `(${selected.join(" + ")})${leftOut.join("")}`;
 }
@@ -162,11 +1024,67 @@ function testBinaries(): TestBinary[] {
 	);
 }
 
+/**
+ * Reads all existing `initialFiles` and transitively loads any `.rs` files named by `#[path]`
+ * (such as `crates/stead-harness/examples/session_check.rs`, included by `tests/session_check.rs`),
+ * as well as bare `mod` children of files loaded outside `initialFiles`.
+ */
+export function loadTestSources(
+	initialFiles: string[],
+	readText: (file: string) => string = (file) => readFileSync(file, "utf8"),
+	fileExists: (file: string) => boolean = existsSync,
+): Map<string, string> {
+	const sources = new Map<string, string>();
+	const initialSet = new Set(initialFiles);
+	const pathTargets = new Set<string>();
+	const queue: string[] = [];
+	for (const file of initialFiles) {
+		if (!fileExists(file) || sources.has(file)) continue;
+		sources.set(file, readText(file));
+		queue.push(file);
+	}
+	const enqueueTarget = (target: string, viaPathAttr: boolean) => {
+		if (!target.endsWith(".rs") || !fileExists(target)) return;
+		if (viaPathAttr) {
+			const newlyPathTarget = !pathTargets.has(target);
+			pathTargets.add(target);
+			if (newlyPathTarget && sources.has(target) && !initialSet.has(target)) {
+				queue.push(target);
+				return;
+			}
+		}
+		if (sources.has(target)) return;
+		sources.set(target, readText(target));
+		queue.push(target);
+	};
+	while (queue.length > 0) {
+		const file = queue.pop();
+		if (!file) continue;
+		const text = sources.get(file);
+		if (text === undefined) continue;
+		const stripped = stripRustComments(text);
+		if (initialSet.has(file)) {
+			for (const target of parsePathTargets(file, stripped)) {
+				enqueueTarget(target, true);
+			}
+			continue;
+		}
+		const isDirOwning =
+			file.endsWith("/main.rs") ||
+			file.endsWith("/mod.rs") ||
+			pathTargets.has(file);
+		for (const decl of parseModDecls(file, stripped, isDirOwning, fileExists)) {
+			if (decl.target) enqueueTarget(decl.target, decl.hasPathAttr);
+		}
+	}
+	return sources;
+}
+
 /** The binaries the changes since the base call for. */
 function changedTestBinaries(): TestBinary[] {
 	const changed = changedTestSources();
 	if (changed.length === 0) return [];
-	const sources = new Map(
+	const sources = loadTestSources(
 		captureLines(
 			"git",
 			"ls-files",
@@ -175,10 +1093,7 @@ function changedTestBinaries(): TestBinary[] {
 			"--exclude-standard",
 			"--",
 			TEST_SOURCES,
-		)
-			// A file deleted but not staged is still listed.
-			.filter((file) => existsSync(file))
-			.map((file) => [file, readFileSync(file, "utf8")]),
+		),
 	);
 	return selectTestBinaries(testBinaries(), sources, changed);
 }
@@ -189,6 +1104,13 @@ function main(): void {
 	if (selected.length === 0) {
 		console.log(
 			"No integration test sources changed; skipping the stress run.",
+		);
+		return;
+	}
+	const filterset = stressFilterset(selected);
+	if (filterset === null) {
+		console.log(
+			"Only pure integration test binaries changed; skipping the stress run.",
 		);
 		return;
 	}
@@ -203,7 +1125,7 @@ function main(): void {
 		"--workspace",
 		"--locked",
 		"--filterset",
-		stressFilterset(selected),
+		filterset,
 		`--stress-count=${ITERATIONS}`,
 		// One failure already proves a race. The cap in .config/nextest.toml starts over in each
 		// iteration, so without this a test that keeps failing runs all of them.

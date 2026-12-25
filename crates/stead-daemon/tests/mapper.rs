@@ -13,13 +13,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stead_daemon::mapper::{MappingState, map_event, process_ended};
 use stead_harness::{
-    CommandId, Event, EventKind, MessageId, ReasoningId, ToolCallId, ToolCallStatus, ToolKind,
+    Command, CommandId, Event, EventKind, MessageId, ReasoningId, ToolCallId, ToolCallStatus,
+    ToolKind, TurnCause, TurnOutcome as HarnessOutcome,
 };
 use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::thread_log::limit::CUT_MARKER;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, HarnessAnchor, Item, ItemId, ItemKind, ItemStatus, Items, Patch, TurnOutcome,
-    fold,
+    Entry, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus, Items,
+    Patch, TurnOutcome, fold,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -48,6 +49,9 @@ enum Input {
     ProcessEnded {
         outcome: TurnOutcome,
         kept: BTreeSet<CommandId>,
+        /// Why there was no process at all.
+        #[serde(default)]
+        problem: Option<String>,
     },
 }
 
@@ -108,8 +112,12 @@ fn golden_in_session(session_index: u32, name: &str) -> MappingState {
                 state.user_interrupted();
                 (Vec::new(), None)
             }
-            Input::ProcessEnded { outcome, kept } => {
-                let mapped = process_ended(state, outcome, &kept, &mut new_id);
+            Input::ProcessEnded {
+                outcome,
+                kept,
+                problem,
+            } => {
+                let mapped = process_ended(state, outcome, &kept, problem.as_deref(), &mut new_id);
                 state = mapped.state;
                 assert_eq!(mapped.session, None);
                 (
@@ -150,6 +158,12 @@ fn unrecognized_events_are_counted_and_stay_out_of_the_log() {
 }
 
 #[test]
+fn notices_and_what_kept_a_process_from_starting_are_logged_in_the_session_they_are_of() {
+    let state = golden("notices_and_sessions");
+    assert_eq!(state.session_index(), 1);
+}
+
+#[test]
 fn a_process_that_ends_leaves_nothing_open_but_what_the_next_one_will_be_sent() {
     let state = golden("process_ended");
     assert!(!state.is_working());
@@ -176,8 +190,50 @@ fn a_thread_works_while_a_message_echoed_between_turns_has_no_turn() {
     let state = map_event(state, &echo, &mut new_id).state;
     assert!(state.is_working());
 
-    let state = process_ended(state, TurnOutcome::Failed, &BTreeSet::new(), &mut new_id).state;
+    let state = process_ended(
+        state,
+        TurnOutcome::Failed,
+        &BTreeSet::new(),
+        None,
+        &mut new_id,
+    )
+    .state;
     assert!(!state.is_working());
+}
+
+#[test]
+fn the_messages_that_wait_go_along_to_the_next_session() {
+    let mut state = golden("notices_and_sessions");
+    let message = Command::prompt_text(CommandId::new("command-2"), "Hi");
+    state.user_message_accepted(message.id.clone(), ItemId::new("message-2"));
+    state.user_interrupted();
+    assert!(state.is_between_turns(std::slice::from_ref(&message)));
+    assert!(!state.is_between_turns(&[]), "the Harness has it");
+
+    let state = state.into_next_session();
+    assert_eq!(state.session_index(), 2);
+    assert!(state.is_working());
+    let mut new_id = sequential_ids();
+    let started = map_event(
+        state,
+        &Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
+        &mut new_id,
+    )
+    .state;
+    assert!(!started.is_between_turns(std::slice::from_ref(&message)));
+    let interrupted = Event::new(EventKind::TurnFinished {
+        outcome: HarnessOutcome::Interrupted,
+    });
+    let mapped = map_event(started, &interrupted, &mut new_id);
+    let EntryBody::Create { item } = &mapped.entries[0].body else {
+        panic!("not an item: {:?}", mapped.entries);
+    };
+    let by_user = TurnOutcome::Interrupted {
+        reason: InterruptReason::User,
+    };
+    assert_eq!(item.kind, ItemKind::TurnFinished { outcome: by_user });
 }
 
 /// Maps the events of one tool call and folds what comes out into its item. The state goes

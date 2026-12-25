@@ -82,6 +82,7 @@ struct Entry<'a, A> {
 fn check_adapter<A: Adapter>(entry: Entry<'_, A>) -> String {
     let name = name_of::<A>();
     check_access_levels(&name, &entry.adapter, &entry.launch);
+    check_launch_settings(&name, &entry.adapter, &entry.launch);
     check_open_requests(&name, entry.adapter, entry.opening);
     name
 }
@@ -101,6 +102,35 @@ fn check_access_levels<A: Adapter>(name: &str, adapter: &A, launch: &HeadlessLau
                 "{name} lacks {level:?} access, so it must refuse the launch with \
                  HeadlessLaunchRequest::check_access_level: {spec:?}"
             );
+        }
+    }
+}
+
+/// A Harness launched without the model or effort it was asked for would use another, so the
+/// adapter passes each on or refuses it.
+fn check_launch_settings<A: Adapter>(name: &str, adapter: &A, launch: &HeadlessLaunchRequest) {
+    let settings = adapter.launch_settings();
+    let model = HeadlessLaunchRequest {
+        model: Some("some-model".to_owned()),
+        ..launch.clone()
+    };
+    let effort = HeadlessLaunchRequest {
+        effort: Some("some-effort".to_owned()),
+        ..launch.clone()
+    };
+    for (request, value, takes) in [
+        (model, "some-model", settings.model),
+        (effort, "some-effort", settings.effort),
+    ] {
+        match adapter.headless_launch_spec(&request).map(|spec| spec.args) {
+            Ok(args) => assert!(
+                takes && args.iter().any(|arg| arg == value),
+                "{name} launches without {value}: {args:?}"
+            ),
+            Err(error) => assert!(
+                !takes && matches!(error, LaunchError::Unsupported(_)),
+                "{name} with {value}: {error}"
+            ),
         }
     }
 }

@@ -1,13 +1,15 @@
 //! Golden JSON for the Thread requests: `thread_create`, `thread_list`, `thread_send`,
-//! `thread_interrupt`, `thread_mark_read` and the Subagent controls, with their responses and
-//! errors.
+//! `thread_interrupt`, `thread_set_options`, `thread_fresh_session`, `thread_mark_read` and the
+//! Subagent controls, with their responses and errors.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fmt::Debug;
 use stead_protocol::request::{ErrorCode, RequestBody, ResponseBody};
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::{
+    AccessLevel, RunId, Thread, ThreadOptions, ThreadParent, ThreadState,
+};
 use stead_protocol::thread_log::{ItemId, SubagentId, ThreadId};
 
 const THREAD_ID: &str = "01KCRT0000THREAD0000000001";
@@ -26,6 +28,7 @@ fn thread_create_names_a_cwd_and_an_optional_title() {
         RequestBody::ThreadCreate {
             cwd: "/home/dev/stead".to_owned(),
             title: Some("Fix the build".to_owned()),
+            options: None,
         },
         json!({ "type": "thread_create", "cwd": "/home/dev/stead", "title": "Fix the build" }),
     );
@@ -33,9 +36,90 @@ fn thread_create_names_a_cwd_and_an_optional_title() {
         RequestBody::ThreadCreate {
             cwd: "/home/dev/stead".to_owned(),
             title: None,
+            options: None,
         },
         json!({ "type": "thread_create", "cwd": "/home/dev/stead" }),
     );
+}
+
+#[test]
+fn thread_options_leave_out_what_they_do_not_choose() {
+    let options = ThreadOptions {
+        profile: Some("work".to_owned()),
+        model: Some("opus".to_owned()),
+        effort: Some("high".to_owned()),
+        access_level: Some(AccessLevel::AutoAcceptEdits),
+        plan_mode: Some(true),
+    };
+    let golden = json!({
+        "profile": "work", "model": "opus", "effort": "high",
+        "access_level": "auto_accept_edits", "plan_mode": true,
+    });
+    assert_golden(
+        RequestBody::ThreadCreate {
+            cwd: "/".to_owned(),
+            title: None,
+            options: Some(options.clone()),
+        },
+        json!({ "type": "thread_create", "cwd": "/", "options": golden }),
+    );
+    assert_golden(
+        RequestBody::ThreadSetOptions {
+            thread_id: ThreadId::new(THREAD_ID),
+            options,
+        },
+        json!({ "type": "thread_set_options", "thread_id": THREAD_ID, "options": golden }),
+    );
+    assert_golden(
+        RequestBody::ThreadSetOptions {
+            thread_id: ThreadId::new(THREAD_ID),
+            options: ThreadOptions {
+                access_level: Some(AccessLevel::Supervised),
+                ..ThreadOptions::default()
+            },
+        },
+        json!({
+            "type": "thread_set_options", "thread_id": THREAD_ID,
+            "options": { "access_level": "supervised" },
+        }),
+    );
+    assert_golden(
+        RequestBody::ThreadFreshSession {
+            thread_id: ThreadId::new(THREAD_ID),
+        },
+        json!({ "type": "thread_fresh_session", "thread_id": THREAD_ID }),
+    );
+    assert_golden(
+        ResponseBody::ThreadFreshSessionStarted,
+        json!({ "type": "thread_fresh_session_started" }),
+    );
+}
+
+#[test]
+fn a_thread_names_what_it_was_started_from() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    for (parent, golden) in [
+        (
+            ThreadParent::Fork {
+                thread_id: thread_id.clone(),
+                item_id: ItemId::new(ITEM_ID),
+            },
+            json!({ "type": "fork", "thread_id": THREAD_ID, "item_id": ITEM_ID }),
+        ),
+        (
+            ThreadParent::Delegated { thread_id },
+            json!({ "type": "delegated", "thread_id": THREAD_ID }),
+        ),
+        (
+            ThreadParent::Step {
+                run_id: RunId::new("01KCRT00000000RVN000000001"),
+                step: "review".to_owned(),
+            },
+            json!({ "type": "step", "run_id": "01KCRT00000000RVN000000001", "step": "review" }),
+        ),
+    ] {
+        assert_golden(parent, golden);
+    }
 }
 
 #[test]
@@ -121,12 +205,20 @@ fn only_thread_list_is_a_plain_request() {
         RequestBody::ThreadCreate {
             cwd: "/".to_owned(),
             title: None,
+            options: None,
         },
         RequestBody::ThreadSend {
             thread_id: thread_id.clone(),
             text: "Hello".to_owned(),
         },
         RequestBody::ThreadInterrupt {
+            thread_id: thread_id.clone(),
+        },
+        RequestBody::ThreadSetOptions {
+            thread_id: thread_id.clone(),
+            options: ThreadOptions::default(),
+        },
+        RequestBody::ThreadFreshSession {
             thread_id: thread_id.clone(),
         },
         RequestBody::ThreadMarkRead {
@@ -159,6 +251,13 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
         title: Some("Fix the build".to_owned()),
         state: ThreadState::Working,
         profile: "claude".to_owned(),
+        model: Some("opus".to_owned()),
+        effort: Some("high".to_owned()),
+        access_level: AccessLevel::Supervised,
+        plan_mode: true,
+        parent: Some(Box::new(ThreadParent::Delegated {
+            thread_id: ThreadId::new("parent"),
+        })),
     };
     let titled_golden = json!({
         "id": THREAD_ID,
@@ -166,10 +265,20 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
         "title": "Fix the build",
         "state": "working",
         "profile": "claude",
+        "model": "opus",
+        "effort": "high",
+        "access_level": "supervised",
+        "plan_mode": true,
+        "parent": { "type": "delegated", "thread_id": "parent" },
     });
     let untitled = Thread {
         title: None,
         state: ThreadState::Idle,
+        model: None,
+        effort: None,
+        access_level: AccessLevel::FullAccess,
+        plan_mode: false,
+        parent: None,
         ..titled.clone()
     };
     let untitled_golden = json!({
@@ -177,12 +286,20 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
         "cwd": "/home/dev/stead",
         "state": "idle",
         "profile": "claude",
+        "access_level": "full_access",
+        "plan_mode": false,
     });
     assert_golden(
         ResponseBody::ThreadCreated {
             thread: untitled.clone(),
         },
         json!({ "type": "thread_created", "thread": untitled_golden }),
+    );
+    assert_golden(
+        ResponseBody::ThreadOptionsSet {
+            thread: titled.clone(),
+        },
+        json!({ "type": "thread_options_set", "thread": titled_golden }),
     );
     assert_golden(
         ResponseBody::ThreadList {
@@ -210,6 +327,9 @@ fn a_refused_thread_request_says_why() {
         (ErrorCode::InvalidTitle, "invalid_title"),
         (ErrorCode::InvalidMessage, "invalid_message"),
         (ErrorCode::ThreadNotWorking, "thread_not_working"),
+        (ErrorCode::ThreadWorking, "thread_working"),
+        (ErrorCode::ProfileUnavailable, "profile_unavailable"),
+        (ErrorCode::UnsupportedOption, "unsupported_option"),
     ] {
         assert_golden(code, json!(name));
     }

@@ -1,41 +1,668 @@
-//! The implicit Harness profile, the only one until profiles can be configured.
+//! The Harness profiles: the ones in `[profiles.<slug>]`, and one for every Harness that Stead
+//! knows, whose slug is the Harness's id.
+//!
+//! A profile in `steady.toml` with a Harness's id as its slug takes the place of that Harness's
+//! own. The others are offered for Threads while their binary is on PATH.
+//!
+//! [`Profiles`] is all of them at one moment. The settings can change at any time, so ask
+//! [`ProfileSource`] again for later ones. A profile's secrets are looked up when a Harness is
+//! launched, so a new value of one applies from the next launch on. It doesn't replace a process
+//! that runs, because the settings that refer to it stay the same.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use stead_harness::AccessLevel;
-use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use stead_harness::catalogue::{self, Harness, Protocol};
+use stead_harness::launch::LaunchProfile;
+use stead_protocol::request::{ErrorCode, RequestError};
 
-/// The slug of the implicit Claude profile, which every Thread runs under.
+use crate::settings::Settings;
+use crate::settings::files::SettingsFiles;
+use crate::settings::secrets::UnresolvedSecret;
+use crate::settings::sections::{Profile, Threads};
+use crate::settings::watch::LiveSettings;
+
+/// The slug of the profile that a Thread runs under when neither the user nor the settings name
+/// one.
 pub const IMPLICIT_CLAUDE: &str = "claude";
 
-/// How the implicit Claude profile launches a Harness session in `cwd`: with `claude` from
-/// PATH, Claude's own home and nothing added, at full access.
-pub fn implicit_claude(cwd: PathBuf, session: HeadlessSession) -> HeadlessLaunchRequest {
-    HeadlessLaunchRequest {
-        session,
-        access_level: AccessLevel::FullAccess,
-        ..HeadlessLaunchRequest::new_session(cwd)
+/// Looks up a variable of Steady's environment. Tests have an environment of their own.
+pub type Variables = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
+
+/// The variables of the environment that this process runs in.
+pub fn process_variables() -> Variables {
+    Arc::new(|name| env::var_os(name))
+}
+
+/// Where the profiles come from.
+#[derive(Clone)]
+pub struct ProfileSource {
+    /// The settings that apply.
+    pub settings: LiveSettings,
+    /// Their files, for the secret store.
+    pub files: Arc<SettingsFiles>,
+    /// Steady's environment.
+    pub variables: Variables,
+}
+
+impl ProfileSource {
+    /// The profiles now.
+    pub fn current(&self) -> Profiles {
+        Profiles {
+            settings: self.settings.current(),
+            files: Arc::clone(&self.files),
+            variables: Arc::clone(&self.variables),
+        }
+    }
+}
+
+/// The Harness profiles at one moment.
+pub struct Profiles {
+    settings: Arc<Settings>,
+    files: Arc<SettingsFiles>,
+    variables: Variables,
+}
+
+/// A Harness profile, with the Harness it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarnessProfile {
+    /// Its slug.
+    pub slug: String,
+    /// The Harness.
+    pub harness: &'static Harness,
+    /// What the settings say about it.
+    pub settings: Profile,
+}
+
+/// What two profiles must share for a Thread to switch between them and keep its Harness
+/// session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinuationKey {
+    /// The Harness's id.
+    pub harness: String,
+    /// The directory that the Harness keeps its sessions in.
+    pub home_dir: PathBuf,
+}
+
+impl Profiles {
+    /// What the settings say about Threads.
+    pub fn threads(&self) -> &Threads {
+        self.settings.get()
+    }
+
+    /// The profile with this slug, whether or not it can run a Thread.
+    pub fn find(&self, slug: &str) -> Result<HarnessProfile, ProfileError> {
+        let settings = self.settings.profiles().get(slug).cloned();
+        let id = match &settings {
+            Some(settings) => settings.harness.as_deref().unwrap_or(slug),
+            None => slug,
+        };
+        let Some(harness) = catalogue::harness(id) else {
+            return Err(match settings {
+                Some(_) => ProfileError::UnknownHarness {
+                    slug: slug.to_owned(),
+                    harness: id.to_owned(),
+                },
+                None => ProfileError::Unknown(slug.to_owned()),
+            });
+        };
+        Ok(HarnessProfile {
+            slug: slug.to_owned(),
+            harness,
+            settings: settings.unwrap_or_default(),
+        })
+    }
+
+    /// The profile with this slug, if a Thread can run under it.
+    pub fn offered(&self, slug: &str) -> Result<HarnessProfile, ProfileError> {
+        let profile = self.find(slug)?;
+        if !profile.settings.enabled {
+            return Err(ProfileError::TurnedOff(slug.to_owned()));
+        }
+        self.check_home(&profile)?;
+        self.binary(&profile)?;
+        Ok(profile)
+    }
+
+    /// Every profile that a Thread can run under: the ones in the settings by their slugs, then
+    /// the Harnesses' own.
+    pub fn all_offered(&self) -> Vec<HarnessProfile> {
+        let configured = self.settings.profiles();
+        let own = catalogue::HARNESSES.iter().map(|harness| harness.id);
+        let own = own.filter(|id| !configured.contains_key(*id));
+        configured
+            .keys()
+            .map(String::as_str)
+            .chain(own)
+            .filter_map(|slug| self.offered(slug).ok())
+            .collect()
+    }
+
+    /// The Continuation key of a profile.
+    pub fn continuation_key(&self, profile: &HarnessProfile) -> ContinuationKey {
+        ContinuationKey {
+            harness: profile.harness.id.to_owned(),
+            home_dir: self.home_dir(profile),
+        }
+    }
+
+    /// The Continuation key of the only sessions that Steady started before it kept the keys:
+    /// Claude's, in Claude's own home.
+    pub fn first_continuation_key(&self) -> ContinuationKey {
+        let harness = catalogue::harness(IMPLICIT_CLAUDE).expect("Stead knows Claude");
+        self.continuation_key(&HarnessProfile {
+            slug: harness.id.to_owned(),
+            harness,
+            settings: Profile::default(),
+        })
+    }
+
+    /// Whose usage a profile counts as.
+    pub fn billing_account(&self, profile: &HarnessProfile) -> String {
+        match &profile.settings.usage.account {
+            Some(account) => account.clone(),
+            None => {
+                let key = self.continuation_key(profile);
+                format!("{}:{}", key.harness, key.home_dir.display())
+            }
+        }
+    }
+
+    /// What a profile sets for everything it launches, with its secrets looked up.
+    pub fn resolve(&self, profile: &HarnessProfile) -> Result<LaunchProfile, ProfileError> {
+        let HarnessProfile {
+            slug,
+            harness,
+            settings,
+        } = profile;
+        let secret = |setting: String, value| {
+            let secrets = self.files.secrets();
+            secrets
+                .resolve(value)
+                .map_err(|error| ProfileError::Secret {
+                    setting: format!("profiles.{slug}.{setting}"),
+                    error,
+                })
+        };
+        let mut env: BTreeMap<String, String> = harness
+            .env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        for (name, value) in &settings.env {
+            env.insert(name.clone(), secret(format!("env.{name}"), value)?);
+        }
+        let api_key = settings.api_key.as_ref();
+        let api_key = api_key.map(|key| secret("api_key".to_owned(), key));
+        self.check_home(profile)?;
+        let mut home_dir = settings.home.as_ref().map(|_| self.home_dir(profile));
+        if harness.protocol == Protocol::Acp
+            && let Some(home) = &harness.home
+            && let Some(dir) = home_dir.take()
+        {
+            // ACP has no way of its own to tell an agent its home, so its adapter takes none.
+            let dir = dir.into_os_string().into_string();
+            let dir = dir.map_err(|_| ProfileError::RelativeHome(slug.clone()))?;
+            env.insert(home.variable.to_owned(), dir);
+        }
+        let own_args = harness.args.iter().map(|arg| (*arg).to_owned());
+        Ok(LaunchProfile {
+            binary: Some(self.binary(profile)?),
+            extra_args: own_args.chain(settings.args.iter().cloned()).collect(),
+            env,
+            home_dir,
+            api_key: api_key.transpose()?,
+        })
+    }
+
+    /// Refuses a home that a profile's Harness can't have.
+    fn check_home(&self, profile: &HarnessProfile) -> Result<(), ProfileError> {
+        if profile.settings.home.is_none() {
+            return Ok(());
+        }
+        if profile.harness.home.is_none() {
+            return Err(ProfileError::UnsupportedHome(profile.slug.clone()));
+        }
+        if !self.home_dir(profile).is_absolute() {
+            return Err(ProfileError::RelativeHome(profile.slug.clone()));
+        }
+        Ok(())
+    }
+
+    /// The directory that a profile's Harness keeps its sessions in. Where Stead doesn't know it,
+    /// this is the user's home directory, which is what the Harness finds its own by.
+    fn home_dir(&self, profile: &HarnessProfile) -> PathBuf {
+        if let Some(home) = &profile.settings.home {
+            return self.expand(home);
+        }
+        let user_home = PathBuf::from(self.variable(profile, "HOME").unwrap_or_default());
+        match &profile.harness.home {
+            Some(home) => match self.variable(profile, home.variable) {
+                Some(dir) if !dir.is_empty() => dir.into(),
+                _ => user_home.join(home.default),
+            },
+            None => user_home,
+        }
+    }
+
+    /// A variable of the environment that a profile's Harness gets. One whose secret can't be
+    /// found counts as Steady's own: nothing is launched without the secret.
+    fn variable(&self, profile: &HarnessProfile, name: &str) -> Option<OsString> {
+        let own = profile.settings.env.get(name);
+        own.and_then(|value| self.files.secrets().resolve(value).ok())
+            .map(OsString::from)
+            .or_else(|| (self.variables)(name))
+    }
+
+    /// The binary a profile runs.
+    fn binary(&self, profile: &HarnessProfile) -> Result<PathBuf, ProfileError> {
+        let binary = match (&profile.settings.binary_path, profile.harness.binary) {
+            (Some(path), _) => self.expand(path),
+            (None, Some(name)) => name.into(),
+            (None, None) => return Err(ProfileError::NoBinary(profile.slug.clone())),
+        };
+        let found = if binary.components().count() > 1 {
+            Some(binary.clone()).filter(|path| path.is_absolute() && is_executable(path))
+        } else {
+            let path = self.variable(profile, "PATH").unwrap_or_default();
+            env::split_paths(&path)
+                .map(|dir| dir.join(&binary))
+                .find(|path| path.is_absolute() && is_executable(path))
+        };
+        found.ok_or_else(|| ProfileError::MissingBinary {
+            slug: profile.slug.clone(),
+            binary,
+        })
+    }
+
+    /// A path from the settings, where `~` is the user's home directory.
+    fn expand(&self, path: &str) -> PathBuf {
+        let home = || PathBuf::from((self.variables)("HOME").unwrap_or_default());
+        match path.strip_prefix('~') {
+            Some("") => home(),
+            Some(rest) if rest.starts_with('/') => home().join(&rest[1..]),
+            _ => path.into(),
+        }
+    }
+}
+
+impl HarnessProfile {
+    /// A fingerprint of the settings that a running process has to be replaced for when they
+    /// change: all of them, but not the name and the color, which only the user sees.
+    ///
+    /// It covers whatever settings a profile has. One that has its default leaves no trace, so a
+    /// Steady that knows more settings gives the same fingerprint.
+    pub fn fingerprint(&self) -> String {
+        let shown = ["name", "color"];
+        let default = fields(&Profile::default());
+        let mut changed = fields(&self.settings);
+        changed.retain(|name, value| {
+            !shown.contains(&name.as_str()) && default.get(name) != Some(value)
+        });
+        // Without it, the slug names the Harness.
+        changed.insert("harness".to_owned(), self.harness.id.into());
+        let text = serde_json::to_vec(&changed).expect("settings are JSON");
+        let hash = Sha256::digest(&text);
+        hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+fn fields(profile: &Profile) -> BTreeMap<String, Value> {
+    let Ok(Value::Object(fields)) = serde_json::to_value(profile) else {
+        unreachable!("a profile is a table");
+    };
+    fields.into_iter().collect()
+}
+
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Why a profile can't run a Thread. What it displays as never has a secret in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileError {
+    /// There is none with this slug.
+    Unknown(String),
+    /// Stead doesn't know its Harness.
+    UnknownHarness {
+        /// Its slug.
+        slug: String,
+        /// What the settings call the Harness.
+        harness: String,
+    },
+    /// The settings turn it off.
+    TurnedOff(String),
+    /// It has no `binary_path`, and its Harness has no binary of its own.
+    NoBinary(String),
+    /// Its binary isn't there.
+    MissingBinary {
+        /// Its slug.
+        slug: String,
+        /// The binary: a name to find on PATH, or a path.
+        binary: PathBuf,
+    },
+    /// It has a `home`, and Stead doesn't know how to give its Harness one.
+    UnsupportedHome(String),
+    /// Its `home` isn't an absolute path.
+    RelativeHome(String),
+    /// One of its secrets can't be looked up.
+    Secret {
+        /// The setting that refers to it.
+        setting: String,
+        /// Why not.
+        error: UnresolvedSecret,
+    },
+}
+
+impl fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(slug) => write!(f, "there is no Harness profile `{slug}`"),
+            Self::UnknownHarness { slug, harness } => write!(
+                f,
+                "the Harness profile `{slug}` is for `{harness}`, which Stead doesn't know"
+            ),
+            Self::TurnedOff(slug) => write!(f, "the Harness profile `{slug}` is turned off"),
+            Self::NoBinary(slug) => {
+                write!(f, "the Harness profile `{slug}` needs a `binary_path`")
+            }
+            Self::MissingBinary { slug, binary } => {
+                let binary_name = binary.display();
+                write!(f, "the Harness profile `{slug}` runs `{binary_name}`, ")?;
+                if binary.components().count() > 1 {
+                    f.write_str("which isn't the absolute path of a program")
+                } else {
+                    f.write_str("which isn't on Steady's PATH")
+                }
+            }
+            Self::UnsupportedHome(slug) => write!(
+                f,
+                "Stead can't give the Harness of the profile `{slug}` a `home`; set the variable \
+                 it goes by in `profiles.{slug}.env`"
+            ),
+            Self::RelativeHome(slug) => {
+                write!(f, "`profiles.{slug}.home` has to be an absolute path")
+            }
+            Self::Secret { setting, error } => write!(f, "`{setting}` has no value: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+impl From<ProfileError> for RequestError {
+    fn from(error: ProfileError) -> Self {
+        let code = match error {
+            ProfileError::Unknown(_) => ErrorCode::UnknownProfile,
+            _ => ErrorCode::ProfileUnavailable,
+        };
+        Self {
+            code,
+            message: error.to_string(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use stead_harness::{Adapter, ClaudeAdapter, NativeSessionId};
-
     use super::*;
+    use crate::random;
+    use crate::settings::registry;
+
+    /// A scratch directory with a `bin` that is all of PATH.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let root = env::temp_dir().join(format!("stead-profiles-{}", random::uuid().unwrap()));
+            fs::create_dir_all(root.join("bin")).unwrap();
+            Self(root)
+        }
+
+        fn install(&self, name: &str) -> PathBuf {
+            let path = self.0.join("bin").join(name);
+            fs::write(&path, "").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        /// The profiles with `text` as the `steady.toml`.
+        fn profiles(&self, text: &str) -> Profiles {
+            let file = |name| self.0.join(name);
+            let files = SettingsFiles::new(file("steady.toml"), file("secrets.json"), registry());
+            let bin = file("bin");
+            Profiles {
+                settings: Arc::new(registry().load(text, &Default::default()).unwrap()),
+                files: Arc::new(files),
+                variables: Arc::new(move |name| match name {
+                    "PATH" => Some(bin.clone().into()),
+                    "HOME" => Some("/home/dev".into()),
+                    _ => None,
+                }),
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn slugs(profiles: &Profiles) -> Vec<String> {
+        let offered = profiles.all_offered().into_iter();
+        offered.map(|profile| profile.slug).collect()
+    }
 
     #[test]
-    fn it_runs_claude_from_path_in_the_threads_cwd_with_claudes_own_home_at_full_access() {
-        let session_id = NativeSessionId::new("7b7e4b5c-5a53-4c0e-9d5a-0d8f6f0a1b2c");
-        let session = HeadlessSession::New {
-            session_id: Some(session_id.clone()),
-        };
-        let spec = ClaudeAdapter::new(session_id)
-            .headless_launch_spec(&implicit_claude("/repo".into(), session))
+    fn a_harness_has_a_profile_of_its_own_while_its_binary_is_on_path() {
+        let scratch = Scratch::new();
+        assert_eq!(slugs(&scratch.profiles("")), Vec::<String>::new());
+        let muse = scratch.install("muse");
+        scratch.install("claude");
+        // Not a program.
+        fs::write(scratch.0.join("bin/pi"), "").unwrap();
+        fs::create_dir(scratch.0.join("bin/kimi")).unwrap();
+        let profiles = scratch.profiles("");
+        assert_eq!(slugs(&profiles), ["claude", "muse"]);
+
+        let muse_profile = profiles.offered("muse").unwrap();
+        let launch = profiles.resolve(&muse_profile).unwrap();
+        assert_eq!(launch.binary, Some(muse));
+        assert_eq!(launch.extra_args, ["acp"]);
+        assert_eq!(launch.env["MUSE_EXPERIMENTAL_ACP"], "on");
+        assert_eq!(
+            profiles.offered("nobody"),
+            Err(ProfileError::Unknown("nobody".to_owned()))
+        );
+        assert_eq!(
+            profiles.offered("pi").unwrap_err().to_string(),
+            "the Harness profile `pi` runs `pi`, which isn't on Steady's PATH"
+        );
+    }
+
+    #[test]
+    fn a_configured_profile_sets_how_its_harness_is_launched() {
+        let scratch = Scratch::new();
+        scratch.install("claude");
+        let own = scratch.install("own-claude");
+        let profiles = scratch.profiles(&format!(
+            r#"
+            [profiles.work]
+            harness = "claude"
+            binary_path = "{}"
+            args = ["--verbose"]
+            home = "~/.claude-work"
+            api_key = {{ secret = "key" }}
+            env = {{ TOKEN = {{ secret = "token" }}, PLAIN = "text" }}
+
+            [profiles.claude]
+            enabled = false
+
+            [profiles.agent]
+            harness = "acp"
+
+            [profiles.odd]
+            harness = "nobody"
+            "#,
+            own.display()
+        ));
+        assert_eq!(slugs(&profiles), ["work"]);
+        let work = profiles.offered("work").unwrap();
+        assert_eq!(
+            profiles.resolve(&work).unwrap_err().to_string(),
+            "`profiles.work.env.TOKEN` has no value: the secret store has no secret `token`"
+        );
+        for (name, value) in [("token", "t0k3n"), ("key", "k3y")] {
+            profiles.files.secrets().set(name, value).unwrap();
+        }
+        assert_eq!(
+            profiles.resolve(&work).unwrap(),
+            LaunchProfile {
+                binary: Some(own),
+                extra_args: vec!["--verbose".to_owned()],
+                env: [("PLAIN", "text"), ("TOKEN", "t0k3n")]
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .into(),
+                home_dir: Some("/home/dev/.claude-work".into()),
+                api_key: Some("k3y".to_owned()),
+            }
+        );
+        for (slug, problem) in [
+            ("claude", "the Harness profile `claude` is turned off"),
+            ("agent", "the Harness profile `agent` needs a `binary_path`"),
+            (
+                "odd",
+                "the Harness profile `odd` is for `nobody`, which Stead doesn't know",
+            ),
+        ] {
+            assert_eq!(profiles.offered(slug).unwrap_err().to_string(), problem);
+        }
+    }
+
+    #[test]
+    fn profiles_share_a_continuation_key_with_the_same_harness_and_home() {
+        let scratch = Scratch::new();
+        let profiles = scratch.profiles(
+            r#"
+            [profiles.same]
+            harness = "claude"
+            home = "~/.claude/"
+            args = ["--verbose"]
+
+            [profiles.variable]
+            harness = "claude"
+            env.CLAUDE_CONFIG_DIR = "/home/dev/.claude"
+
+            [profiles.work]
+            harness = "claude"
+            home = "/home/dev/.claude-work"
+            usage.account = "work"
+
+            [profiles.elsewhere]
+            harness = "claude"
+            env.HOME = "/home/other"
+
+            [profiles.codex-work]
+            harness = "codex"
+            env.CODEX_HOME = "/home/dev/.codex-work"
+            "#,
+        );
+        let key = |slug| profiles.continuation_key(&profiles.find(slug).unwrap());
+        assert_eq!(key("claude"), profiles.first_continuation_key());
+        for (slug, home) in [
+            ("claude", "/home/dev/.claude"),
+            ("same", "/home/dev/.claude"),
+            ("variable", "/home/dev/.claude"),
+            ("work", "/home/dev/.claude-work"),
+            ("elsewhere", "/home/other/.claude"),
+            ("pi", "/home/dev/.pi/agent"),
+            ("codex", "/home/dev/.codex"),
+            ("codex-work", "/home/dev/.codex-work"),
+        ] {
+            assert_eq!(key(slug).home_dir, Path::new(home), "{slug}");
+        }
+        assert_ne!(key("gemini"), key("opencode"));
+
+        let account = |slug| profiles.billing_account(&profiles.find(slug).unwrap());
+        assert_eq!(account("claude"), "claude:/home/dev/.claude");
+        assert_eq!(account("work"), "work");
+    }
+
+    #[test]
+    fn a_home_is_set_the_way_its_harness_takes_it() {
+        let scratch = Scratch::new();
+        for name in ["codex-acp", "gemini"] {
+            scratch.install(name);
+        }
+        let profiles = scratch.profiles(
+            r#"
+            [profiles.work]
+            harness = "codex"
+            home = "~/.codex-work"
+
+            [profiles.relative]
+            harness = "codex"
+            home = "here"
+
+            [profiles.gemini]
+            home = "~/.gemini-work"
+            "#,
+        );
+        let launch = profiles
+            .resolve(&profiles.offered("work").unwrap())
             .unwrap();
-        assert_eq!(spec.binary, PathBuf::from("claude"));
-        assert_eq!(spec.cwd, PathBuf::from("/repo"));
-        assert!(!spec.env.contains_key("CLAUDE_CONFIG_DIR"));
-        assert!(spec.args.iter().any(|arg| arg == "bypassPermissions"));
+        assert_eq!(launch.env["CODEX_HOME"], "/home/dev/.codex-work");
+        assert_eq!(launch.home_dir, None);
+        for (slug, problem) in [
+            (
+                "relative",
+                ProfileError::RelativeHome("relative".to_owned()),
+            ),
+            ("gemini", ProfileError::UnsupportedHome("gemini".to_owned())),
+        ] {
+            assert_eq!(profiles.offered(slug), Err(problem));
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_changes_with_every_setting_but_the_name_and_the_color() {
+        let scratch = Scratch::new();
+        let fingerprint = |settings: &str| {
+            let profiles = scratch.profiles(&format!("[profiles.claude]\n{settings}"));
+            profiles.find("claude").unwrap().fingerprint()
+        };
+        let plain = scratch.profiles("").find("claude").unwrap().fingerprint();
+        for same in [
+            "",
+            "name = \"Mine\"\ncolor = \"blue\"",
+            "enabled = true\nharness = \"claude\"\nargs = []",
+        ] {
+            assert_eq!(fingerprint(same), plain, "{same}");
+        }
+        let mut others = vec![plain];
+        for other in [
+            "args = [\"--verbose\"]",
+            "home = \"/elsewhere\"",
+            "env.TOKEN = \"a\"",
+            "env.TOKEN = { secret = \"a\" }",
+            "favorite_models = [\"opus\"]",
+            "usage.account = \"work\"",
+            "harness = \"pi\"",
+        ] {
+            let other = fingerprint(other);
+            assert!(!others.contains(&other));
+            others.push(other);
+        }
     }
 }

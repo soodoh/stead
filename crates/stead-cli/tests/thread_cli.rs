@@ -78,7 +78,7 @@ fn json_of(output: &Output) -> Value {
 fn new_creates_a_thread_in_the_current_directory_and_prints_it() {
     let world = World::new("thread-new");
     world.steady.respond_with(|body, _| match body {
-        RequestBody::ThreadCreate { cwd, title } => {
+        RequestBody::ThreadCreate { cwd, title, .. } => {
             Some(Outcome::Result(ResponseBody::ThreadCreated {
                 thread: a_thread(THREAD, cwd, title.as_deref(), ThreadState::Idle),
             }))
@@ -104,6 +104,8 @@ fn new_creates_a_thread_in_the_current_directory_and_prints_it() {
             "title": "Fix it",
             "state": "idle",
             "profile": "claude",
+            "access_level": "full_access",
+            "plan_mode": false,
         })
     );
 
@@ -115,6 +117,7 @@ fn new_creates_a_thread_in_the_current_directory_and_prints_it() {
         &RequestBody::ThreadCreate {
             cwd: "/tmp".to_owned(),
             title: None,
+            options: None,
         }
     );
 }

@@ -695,6 +695,8 @@ fn commands_wait_for_the_session_and_go_out_in_order() {
     let initialize = written(&mut adapter);
     adapter.handle_command(Command::prompt_text(CommandId::new("cmd-1"), "hello"));
     adapter.handle_command(Command::interrupt(CommandId::new("cmd-2")));
+    let held = ["cmd-1", "cmd-2"].map(CommandId::new);
+    assert_eq!(adapter.held_commands(), held);
     feed(&mut adapter, &[result(&initialize, &v2_agent())]);
     let new = written(&mut adapter);
 
@@ -715,6 +717,7 @@ fn commands_wait_for_the_session_and_go_out_in_order() {
             ("cmd-2", Some("session/cancel")),
         ]
     );
+    assert_eq!(adapter.held_commands(), []);
 }
 
 #[test]
@@ -739,6 +742,7 @@ fn a_message_for_a_session_that_never_opened_fails_with_the_reason() {
     let drained = drain(&mut adapter);
     assert_eq!(drained.events[1..], failed_turn("cmd-1"));
     assert_eq!(drained.exits, [error]);
+    assert_eq!(adapter.held_commands(), []);
 
     adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "hello"));
     assert_eq!(events(&mut adapter), failed_turn("cmd-2"));

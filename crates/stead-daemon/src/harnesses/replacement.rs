@@ -1,0 +1,192 @@
+//! Replacing a Harness's process, because the Thread runs on something else now.
+//!
+//! A process runs with what it was launched with, and with what its Harness could change since.
+//! When the Thread is to run on something else, its process is replaced: it ends, and the next
+//! message launches another. That is so after a switch to another Harness profile, after a
+//! change to the profile's settings, or to an option that the running Harness can't change, and
+//! when the Thread is to get another Harness session.
+//!
+//! [`decide`] is the one place that says whether and when. A process isn't replaced while a Turn
+//! runs, and the messages that come meanwhile wait for the next one. It doesn't know yet of
+//! Background work, which ends with the process (#468).
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use stead_harness::{Command, CommandBody};
+use stead_protocol::thread::{AccessLevel, Thread};
+use stead_protocol::thread_log::ThreadId;
+
+use crate::database::{harness_sessions, outbox, threads};
+use crate::mapper::MappingState;
+use crate::profile::{HarnessProfile, Profiles};
+
+/// What a Harness's process runs with, as far as another process may have to take its place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunsWith {
+    /// The slug of the Harness profile.
+    pub profile: String,
+    /// The [fingerprint](HarnessProfile::fingerprint) of the profile's settings.
+    pub settings: String,
+    /// The Harness's name for the model, if the Thread names one.
+    pub model: Option<String>,
+    /// The Harness's name for the effort, if the Thread names one.
+    pub effort: Option<String>,
+    /// What the agent may do without asking.
+    pub access_level: AccessLevel,
+    /// Whether it is in plan mode.
+    pub plan_mode: bool,
+}
+
+impl RunsWith {
+    /// What `thread` is to run with under `profile`, which is its profile.
+    pub fn of(thread: &Thread, profile: &HarnessProfile) -> Self {
+        Self {
+            profile: profile.slug.clone(),
+            settings: profile.fingerprint(),
+            model: thread.model.clone(),
+            effort: thread.effort.clone(),
+            access_level: thread.access_level,
+            plan_mode: thread.plan_mode,
+        }
+    }
+}
+
+/// Everything that decides whether a Thread's process is replaced.
+pub struct Situation<'a> {
+    /// What the process runs with, if that was kept.
+    pub runs_with: Option<&'a RunsWith>,
+    /// What the Thread is to run with, or `None` when its profile is gone. The process then goes
+    /// on, since no other could take its place.
+    pub wanted: Option<&'a RunsWith>,
+    /// Whether the Thread is to get another Harness session.
+    pub is_leaving_session: bool,
+    /// What came of what the Harness was given.
+    pub mapping: &'a MappingState,
+    /// The commands that it is still to be given.
+    pub waiting: &'a [Command],
+}
+
+/// Whether and when a process is replaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Replacement {
+    /// It isn't.
+    #[default]
+    NotNeeded,
+    /// Once its Turn has ended. It gets no more messages.
+    AfterTurn,
+    /// Now.
+    Now,
+}
+
+/// Decides whether a Thread's process is replaced, and when.
+pub fn decide(situation: &Situation<'_>) -> Replacement {
+    let is_outdated = situation.wanted.is_some() && situation.runs_with != situation.wanted;
+    if !is_outdated && !situation.is_leaving_session {
+        Replacement::NotNeeded
+    } else if situation.mapping.is_between_turns(situation.waiting) {
+        Replacement::Now
+    } else {
+        Replacement::AfterTurn
+    }
+}
+
+/// What a Thread's runner does next with the process that runs. By default, that is nothing.
+#[derive(Default)]
+pub struct Agenda {
+    /// Whether it replaces the process.
+    pub replacement: Replacement,
+    /// The commands to give the process, in order. The others wait for the next one.
+    pub commands: Vec<Command>,
+}
+
+/// What a Thread's runner does next with the process of its current Harness session.
+pub fn agenda(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+) -> rusqlite::Result<Agenda> {
+    let thread = threads::get(connection, thread_id)?;
+    let thread = thread.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let runs_with = harness_sessions::runs_with(connection, thread_id)?;
+    let wanted = profiles.find(&thread.profile).ok();
+    let wanted = wanted.map(|profile| RunsWith::of(&thread, &profile));
+    let mut commands = outbox::accepted(connection, thread_id)?;
+    let replacement = decide(&Situation {
+        runs_with: runs_with.as_ref(),
+        wanted: wanted.as_ref(),
+        is_leaving_session: threads::next_session(connection, thread_id)?.is_some(),
+        mapping: &harness_sessions::mapping(connection, thread_id)?,
+        waiting: &commands,
+    });
+    match replacement {
+        Replacement::NotNeeded => {}
+        // What is about the running Turn still has to reach it.
+        Replacement::AfterTurn => {
+            commands.retain(|command| !matches!(command.body, CommandBody::Prompt { .. }));
+        }
+        Replacement::Now => commands.clear(),
+    }
+    Ok(Agenda {
+        replacement,
+        commands,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use stead_harness::CommandId;
+    use stead_protocol::thread_log::ItemId;
+
+    use super::*;
+
+    #[test]
+    fn a_process_is_replaced_between_turns_once_it_runs_with_something_else() {
+        let runs_with = RunsWith {
+            profile: "claude".to_owned(),
+            settings: "f1".to_owned(),
+            model: None,
+            effort: None,
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+        };
+        let change = |change: fn(&mut RunsWith)| {
+            let mut changed = runs_with.clone();
+            change(&mut changed);
+            changed
+        };
+        let message = Command::prompt_text(CommandId::new("c1"), "Hi");
+        let idle = MappingState::new(0);
+        let mut working = MappingState::new(0);
+        working.user_message_accepted(message.id.clone(), ItemId::new("i1"));
+
+        let decide = |wanted: Option<&RunsWith>, is_leaving_session, mapping, waiting| {
+            super::decide(&Situation {
+                runs_with: Some(&runs_with),
+                wanted,
+                is_leaving_session,
+                mapping,
+                waiting,
+            })
+        };
+        let (same, waiting) = (Some(&runs_with), std::slice::from_ref(&message));
+        assert_eq!(decide(same, false, &idle, &[]), Replacement::NotNeeded);
+        // Its profile is gone.
+        assert_eq!(decide(None, false, &idle, &[]), Replacement::NotNeeded);
+        for wanted in [
+            change(|it| it.profile = "work".to_owned()),
+            change(|it| it.settings = "f2".to_owned()),
+            change(|it| it.model = Some("opus".to_owned())),
+            change(|it| it.effort = Some("high".to_owned())),
+            change(|it| it.access_level = AccessLevel::Supervised),
+            change(|it| it.plan_mode = true),
+        ] {
+            let wanted = Some(&wanted);
+            assert_eq!(decide(wanted, false, &idle, &[]), Replacement::Now);
+            // The Harness has the message, or doesn't yet.
+            assert_eq!(decide(wanted, false, &working, &[]), Replacement::AfterTurn);
+            assert_eq!(decide(wanted, false, &working, waiting), Replacement::Now);
+        }
+        assert_eq!(decide(same, true, &idle, &[]), Replacement::Now);
+        assert_eq!(decide(None, true, &working, &[]), Replacement::AfterTurn);
+    }
+}

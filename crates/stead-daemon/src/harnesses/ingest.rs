@@ -4,7 +4,7 @@
 
 use std::io;
 
-use stead_harness::{CommandId, Event, EventKind, ExitRequest, StateBlob};
+use stead_harness::{CommandId, Event, EventKind, ExitRequest, StateBlob, SwitchCause};
 use stead_holder::paths::HolderId;
 use stead_holder::spool::Seq;
 use stead_protocol::thread::ThreadState;
@@ -17,7 +17,7 @@ use crate::database::outbox::{self, Input, Keep};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, threads};
 use crate::mapper::{self, MappedEntry, MappingState};
-use crate::random;
+use crate::{handoff, random};
 
 /// What spool records and commands led to, to be committed together.
 pub struct Batch {
@@ -25,16 +25,20 @@ pub struct Batch {
     pub cursor: Seq,
     /// The commands the holder recorded writing.
     pub written: Vec<CommandId>,
-    /// The commands the adapter had nothing to write for.
-    pub ignored: Vec<CommandId>,
+    /// The commands the adapter was given.
+    pub given: Vec<CommandId>,
+    /// The commands the adapter keeps for later, whenever it was given them.
+    pub held: Vec<CommandId>,
+    /// Whether the Harness has started a Turn of its own in its current session.
+    pub saves_session: bool,
     /// What the Harness did.
     pub events: Vec<Event>,
     /// What the adapter wants written.
     pub inputs: Vec<Input>,
     /// The adapter's state after all of it.
     pub adapter_state: StateBlob,
-    /// Whether the process has exited.
-    pub exited: bool,
+    /// How the process ended, if it has.
+    pub end: Option<ProcessEnd>,
     /// The adapter's request to end the process, which is carried out after the commit.
     pub exit_request: Option<ExitRequest>,
 }
@@ -44,6 +48,10 @@ pub struct Batch {
 pub enum ProcessEnd {
     /// It exited, and its holder said so.
     Exited,
+    /// Steady ended it between two Turns, for another process to take its place. It was given
+    /// nothing that it didn't finish, so its Thread's messages go to the next one as if it had
+    /// never been.
+    Replaced,
     /// Its holder went away first, or Steady could no longer go on with it.
     HolderLost,
     /// It couldn't be started.
@@ -61,34 +69,57 @@ pub fn apply(
     batch: &Batch,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    for command_id in batch.written.iter().chain(&batch.ignored) {
+    for command_id in &batch.written {
         outbox::remove(tx, command_id)?;
     }
+    outbox::give(tx, &batch.given)?;
     for input in &batch.inputs {
         outbox::record_input(tx, thread_id, input)?;
     }
+    outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
+    record_events(tx, thread_id, &batch.events, batch.saves_session, now)?;
+    if let Some(end) = batch.end {
+        settle(tx, thread_id, Some(holder_id), end, None, now)?;
+    }
+    Ok(())
+}
 
+/// Appends what a batch's `events` map to, and records what they change on the current Harness
+/// session. `saves_session` tells whether a `TurnStarted` means the Harness has a session to
+/// resume.
+pub fn record_events(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    events: &[Event],
+    saves_session: bool,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
     let mut state = harness_sessions::mapping(tx, thread_id)?;
     let mut ids = Ids::new(now);
-    for event in &batch.events {
+    for event in events {
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
         append(tx, thread_id, mapped.entries, now)?;
         if let Some(update) = mapped.session {
             harness_sessions::report(tx, thread_id, &update)?;
         }
-        if matches!(event.kind, EventKind::TurnStarted { .. }) {
-            harness_sessions::set_resumable(tx, thread_id)?;
+        match &event.kind {
+            EventKind::TurnStarted { .. } if saves_session => {
+                harness_sessions::set_resumable(tx, thread_id)?;
+            }
+            EventKind::SessionSwitched { to, cause, .. } if *cause != SwitchCause::Fork => {
+                harness_sessions::follow(tx, thread_id, to, state.is_in_turn())?;
+            }
+            _ => {}
         }
     }
     ids.check()?;
-    save(tx, thread_id, &state)?;
-    if batch.exited {
-        settle(tx, thread_id, holder_id, ProcessEnd::Exited, now)?;
-    }
-    Ok(())
+    save(tx, thread_id, &state)
 }
 
 /// Commits the end of a process that can't say so itself.
@@ -102,15 +133,32 @@ pub fn end_process(
     let thread_id = thread_id.clone();
     context
         .database
-        .write(move |tx| settle(tx, &thread_id, &holder_id, end, now))
+        .write(move |tx| settle(tx, &thread_id, Some(&holder_id), end, None, now))
+}
+
+/// Commits that a process couldn't be started, and tells the user what the `problem` is.
+/// `holder_id` is the holder it was to have, if it got that far.
+pub fn fail_launch(
+    context: &Context,
+    thread_id: &ThreadId,
+    holder_id: Option<HolderId>,
+    problem: String,
+) -> rusqlite::Result<()> {
+    let now = (context.clock)();
+    let thread_id = thread_id.clone();
+    context.database.write(move |tx| {
+        let (holder_id, end) = (holder_id.as_ref(), ProcessEnd::NeverStarted);
+        settle(tx, &thread_id, holder_id, end, Some(&problem), now)
+    })
 }
 
 /// Settles everything that waited for a process that has ended.
 fn settle(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    holder_id: &HolderId,
+    holder_id: Option<&HolderId>,
     end: ProcessEnd,
+    problem: Option<&str>,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     let lost = TurnOutcome::Interrupted {
@@ -118,19 +166,23 @@ fn settle(
     };
     let (holder_state, keep, outcome) = match end {
         ProcessEnd::Exited => (HolderState::Exited, Keep::Unwritten, TurnOutcome::Failed),
+        ProcessEnd::Replaced => (HolderState::Exited, Keep::Everything, TurnOutcome::Failed),
         ProcessEnd::HolderLost => (HolderState::Lost, Keep::Unsent, lost),
         ProcessEnd::NeverCameUp => (HolderState::Lost, Keep::Everything, lost),
         ProcessEnd::NeverStarted => (HolderState::Lost, Keep::Nothing, TurnOutcome::Failed),
     };
-    holders::ended(tx, holder_id, holder_state)?;
+    if let Some(holder_id) = holder_id {
+        holders::ended(tx, holder_id, holder_state)?;
+    }
     harness_sessions::end_process(tx, thread_id)?;
     let kept = outbox::settle(tx, thread_id, keep)?;
     let state = harness_sessions::mapping(tx, thread_id)?;
     let mut ids = Ids::new(now);
-    let mapped = mapper::process_ended(state, outcome, &kept, || ids.next());
+    let mapped = mapper::process_ended(state, outcome, &kept, problem, || ids.next());
     ids.check()?;
     append(tx, thread_id, mapped.entries, now)?;
-    save(tx, thread_id, &mapped.state)
+    save(tx, thread_id, &mapped.state)?;
+    handoff::start_next_session(tx, thread_id, now)
 }
 
 fn append(
