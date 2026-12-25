@@ -1,0 +1,101 @@
+name: macOS
+
+# Tests main on macOS every night. PRs skip macOS unless they touch OS-dependent code, and CI's gate
+# passes when no macOS runner is available, so a macOS-only failure can reach main.
+on:
+  schedule:
+    # GitHub often has no macOS runner, so there are three tries. Later ones skip a tested commit.
+    - cron: "23 7 * * *"
+    - cron: "23 9 * * *"
+    - cron: "23 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  scope:
+    name: Find untested commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      needed: ${{ steps.scope.outputs.needed }}
+    steps:
+      - name: Look for an earlier macOS test that finished on this commit
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS_API: repos/${{ github.repository }}/actions/workflows/macos.yml/runs?head_sha=${{ github.sha }}&per_page=100
+        run: |
+          needed=true
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            # The macOS job decides, not its run: a run's conclusion doesn't say whether macOS was
+            # tested. A run that skipped the job concludes success.
+            runs=$(gh api "$RUNS_API" --jq '.workflow_runs[].id')
+            for run in $runs; do
+              tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=all&per_page=100" \
+                --jq '[.jobs[] | select(.name == "Test (macos-latest)" and (.conclusion == "success" or .conclusion == "failure"))] | length')
+              if [[ $tested != 0 ]]; then
+                needed=false
+                break
+              fi
+            done
+          fi
+          echo "Test needed: $needed"
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test (macos-latest)
+    needs: scope
+    if: ${{ needs.scope.outputs.needed == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      # cargo nextest, doc tests, bun test and the web UI build. See mise.toml.
+      - name: Run tests
+        run: mise run check:test
+
+  report:
+    name: Report failure
+    needs: test
+    # needs.test.result is `cancelled` when the job timed out on its runner, and `abandoned` when no
+    # runner took it. cancelled() is true only when the run itself is cancelled.
+    if: ${{ !cancelled() && (needs.test.result == 'failure' || needs.test.result == 'cancelled') && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue unless one is open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="macOS tests fail on main"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [[ -n $open ]]; then
+            echo "#$open is already open."
+            exit 0
+          fi
+          body=$(printf '%s\n\n%s\n' \
+            "\`mise run check:test\` failed or timed out on macOS at $GITHUB_SHA. See the [run]($RUN_URL)." \
+            "PRs that touch no path in \`os_paths\`, or that found no macOS runner, merge without a macOS test, so any PR since the last passing macOS run can be the cause.")
+          gh issue create --title "$title" --body "$body"
