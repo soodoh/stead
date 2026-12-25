@@ -101,6 +101,10 @@ pub(crate) enum Flavor {
 pub struct AcpAdapter {
     #[serde(default)]
     flavor: Flavor,
+    /// Whether this adapter started as `Flavor::Agy` and fell back to generic ACP, so live
+    /// capabilities never widen past `AgyAdapter::static_capabilities()`.
+    #[serde(default)]
+    fell_back_from_agy: bool,
     cwd: PathBuf,
     /// The access level to start with, until it is set.
     #[serde(default)]
@@ -124,8 +128,8 @@ pub struct AcpAdapter {
     /// early `end_turn` on the first prompt does not close the Turn while a steer is still open).
     #[serde(default)]
     open_prompts: Vec<CommandId>,
-    /// Outcome from an earlier agy prompt whose `end_turn` arrived while a steer prompt was still
-    /// open; used to close the Turn if that steer is subsequently refused.
+    /// How agy's Turn ended while a prompt was still open, by an earlier prompt's `end_turn` or a
+    /// Harness Turn's `usage_update`; used to close the Turn if the open prompt is refused.
     #[serde(default)]
     deferred_turn_outcome: Option<TurnOutcome>,
     /// Whether the active Turn was started by agy activity with no prompt open, so it ends at
@@ -331,6 +335,7 @@ impl AcpAdapter {
         };
         let mut adapter = Self {
             flavor,
+            fell_back_from_agy: false,
             cwd,
             first_access: None,
             meter: Meter::new(session_id.is_none() && fork.is_none()),
@@ -873,6 +878,7 @@ impl AcpAdapter {
                         self.agent = agent;
                         if self.flavor == Flavor::Agy && protocol != Protocol::V1 {
                             self.flavor = Flavor::Generic;
+                            self.fell_back_from_agy = true;
                             let text = format!(
                                 "{} negotiated ACP {protocol:?} instead of v1; falling back to \
                                  generic ACP behavior.",
@@ -1191,6 +1197,9 @@ impl AcpAdapter {
 
     fn live_capabilities(&self) -> Capabilities {
         let mut live = self.flavor_capabilities();
+        if self.fell_back_from_agy {
+            live = Self::agy_static_capabilities().narrow(&live);
+        }
         let takes = self.agent.takes;
         let config = &self.config;
         let takes_instructions = match self.flavor {
@@ -1284,7 +1293,6 @@ impl AcpAdapter {
             Ok(message) => {
                 self.in_flight.push(prompt);
                 self.open_prompts.push(command_id.clone());
-                self.harness_turn_active = false;
                 let request = Request::Prompt {
                     command_id: command_id.clone(),
                 };
@@ -1795,8 +1803,6 @@ impl AcpAdapter {
                 }
                 if self.flavor == Flavor::Agy
                     && self.harness_turn_active
-                    && self.open_prompts.is_empty()
-                    && self.in_flight.is_empty()
                     && self.requests.is_empty()
                 {
                     let outcome = if self.interrupted {
@@ -1804,7 +1810,13 @@ impl AcpAdapter {
                     } else {
                         TurnOutcome::Completed
                     };
-                    self.finish_turn(Ending::unspecified(outcome, None));
+                    if self.open_prompts.is_empty() && self.in_flight.is_empty() {
+                        self.finish_turn(Ending::unspecified(outcome, None));
+                    } else {
+                        // The answer to the open prompt ends the Turn. If agy refuses that
+                        // prompt, no other `usage_update` may come.
+                        self.deferred_turn_outcome.get_or_insert(outcome);
+                    }
                 }
             }
             Update::TokenUsage(usage) => {

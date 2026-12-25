@@ -261,7 +261,8 @@ pub fn items_at(
 }
 
 /// The highest `agy_step_index` anchor recorded in `session_index` for each conversation:
-/// the unscoped parent session and each scoped child Subagent mapped via `scopes`.
+/// the unscoped parent session and each scoped child Subagent mapped via `scopes`. An item
+/// counts for the session it was last created in, with the anchors that later patches gave it.
 pub fn agy_step_cursors(
     connection: &Connection,
     thread_id: &ThreadId,
@@ -274,51 +275,76 @@ pub fn agy_step_cursors(
     Option<stead_harness::Anchor>,
     std::collections::BTreeMap<stead_harness::NativeSessionId, stead_harness::Anchor>,
 )> {
-    let mut parent: Option<(u64, stead_harness::Anchor)> = None;
-    let mut children: std::collections::BTreeMap<
-        stead_harness::NativeSessionId,
-        (u64, stead_harness::Anchor),
-    > = std::collections::BTreeMap::new();
-    let mut statement = connection
-        .prepare_cached("SELECT entry FROM thread_log WHERE thread_id = ?1 ORDER BY seq")?;
-    for entry in statement.query_map([thread_id.as_str()], decode_entry)? {
-        let entry = entry?;
-        let EntryBody::Create { item } = entry.body else {
-            continue;
-        };
+    struct Anchored {
+        session_index: u32,
+        scope: Option<String>,
+        step: Option<u64>,
+    }
+    // One pass that leaves streamed text in SQLite. Looking up each item's other entries there
+    // would read the whole log once per item, because no index covers item ids.
+    let mut statement = connection.prepare_cached(
+        "SELECT coalesce(entry ->> '$.body.item.id', entry ->> '$.body.item_id'),
+                entry ->> '$.body.item.session_index',
+                entry ->> '$.body.item.scope',
+                coalesce(entry ->> '$.body.item.anchor', entry ->> '$.body.patch.anchor')
+         FROM thread_log
+         WHERE thread_id = ?1
+           AND (entry ->> '$.body.type' = 'create'
+                OR entry ->> '$.body.patch.type' = 'set_anchor')
+         ORDER BY seq",
+    )?;
+    let mut items: std::collections::BTreeMap<String, Anchored> = std::collections::BTreeMap::new();
+    let mut rows = statement.query([thread_id.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let created_in: Option<u32> = row.get(1)?;
+        let anchor: Option<String> = row.get(3)?;
+        let step = anchor.and_then(|anchor| anchor.parse::<u64>().ok());
+        match (created_in, items.get_mut(&id)) {
+            (Some(created_in), Some(item)) if item.session_index != created_in => {
+                item.session_index = created_in;
+                item.step = step;
+            }
+            (_, Some(item)) => item.step = item.step.max(step),
+            (Some(session_index), None) => {
+                let scope = row.get(2)?;
+                let item = Anchored {
+                    session_index,
+                    scope,
+                    step,
+                };
+                items.insert(id, item);
+            }
+            // A patch of an item that was never created.
+            (None, None) => {}
+        }
+    }
+    let mut parent = None;
+    let mut children = std::collections::BTreeMap::new();
+    for item in items.into_values() {
         if item.session_index != session_index {
             continue;
         }
-        let Some(anchor) = item.anchor else {
+        let Some(step) = item.step else {
             continue;
         };
-        let Ok(step) = anchor.as_str().parse::<u64>() else {
-            continue;
-        };
-        let harness_anchor = stead_harness::Anchor::agy_step_index(step.to_string());
         match item.scope {
-            None => {
-                if parent.as_ref().is_none_or(|(best, _)| step > *best) {
-                    parent = Some((step, harness_anchor));
-                }
-            }
-            Some(scope_id) => {
-                if let Some(native_id) = scopes.get(&scope_id) {
-                    let entry = children
-                        .entry(native_id.clone())
-                        .or_insert_with(|| (step, harness_anchor.clone()));
-                    if step > entry.0 {
-                        *entry = (step, harness_anchor);
-                    }
+            None => parent = parent.max(Some(step)),
+            Some(scope) => {
+                let scope = stead_protocol::thread_log::SubagentId::new(scope);
+                if let Some(native_id) = scopes.get(&scope) {
+                    let highest = children.entry(native_id.clone()).or_insert(step);
+                    *highest = step.max(*highest);
                 }
             }
         }
     }
+    let anchor = |step: u64| stead_harness::Anchor::agy_step_index(step.to_string());
     Ok((
-        parent.map(|(_, anchor)| anchor),
+        parent.map(anchor),
         children
             .into_iter()
-            .map(|(id, (_, anchor))| (id, anchor))
+            .map(|(id, step)| (id, anchor(step)))
             .collect(),
     ))
 }
@@ -622,11 +648,64 @@ mod tests {
             append(tx, &thread_id, make("p-10", 1, None, "10"))?;
             append(tx, &thread_id, make("p-old", 0, None, "99"))?;
             append(tx, &thread_id, make("p-non-numeric", 1, None, "step-500"))?;
+            // Streamed AppendText patches are skipped in SQL.
+            append(
+                tx,
+                &thread_id,
+                NewEntry {
+                    timestamp: Timestamp::from_unix_millis(0).unwrap(),
+                    turn_id: None,
+                    body: EntryBody::Patch {
+                        item_id: ItemId::new("p-10"),
+                        patch: stead_protocol::thread_log::Patch::AppendText {
+                            text: " streamed".to_owned(),
+                        },
+                    },
+                },
+            )?;
+            // `set_anchor` patches on both unscoped parent and scoped child items are included.
+            append(
+                tx,
+                &thread_id,
+                NewEntry {
+                    timestamp: Timestamp::from_unix_millis(0).unwrap(),
+                    turn_id: None,
+                    body: EntryBody::Patch {
+                        item_id: ItemId::new("p-10"),
+                        patch: stead_protocol::thread_log::Patch::SetAnchor {
+                            anchor: HarnessAnchor::new("14"),
+                        },
+                    },
+                },
+            )?;
+            // An item created in session 1 and moved to session 0 must not count for session 1.
+            append(tx, &thread_id, make("p-moved-out", 1, None, "50"))?;
+            move_to_session(
+                tx,
+                &thread_id,
+                &ItemId::new("p-moved-out"),
+                0,
+                Timestamp::from_unix_millis(1).unwrap(),
+            )?;
             append(tx, &thread_id, make("c-2", 1, Some(sub_a.clone()), "2"))?;
             append(tx, &thread_id, make("c-12", 1, Some(sub_a), "12"))?;
+            append(
+                tx,
+                &thread_id,
+                NewEntry {
+                    timestamp: Timestamp::from_unix_millis(0).unwrap(),
+                    turn_id: None,
+                    body: EntryBody::Patch {
+                        item_id: ItemId::new("c-12"),
+                        patch: stead_protocol::thread_log::Patch::SetAnchor {
+                            anchor: HarnessAnchor::new("15"),
+                        },
+                    },
+                },
+            )?;
             let (parent, children) = agy_step_cursors(tx, &thread_id, 1, &scopes)?;
-            assert_eq!(parent, Some(Anchor::agy_step_index("10")));
-            assert_eq!(children.get(&native_a), Some(&Anchor::agy_step_index("12")));
+            assert_eq!(parent, Some(Anchor::agy_step_index("14")));
+            assert_eq!(children.get(&native_a), Some(&Anchor::agy_step_index("15")));
             Ok(())
         })
         .unwrap();

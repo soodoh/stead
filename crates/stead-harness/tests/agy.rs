@@ -362,7 +362,8 @@ fn tested_version_range_and_out_of_range_or_fallback_notices() {
     restored.feed_output(OutputStream::Stdout, b"");
     assert!(drain_events(&mut restored).is_empty());
 
-    // Flavor fallback notice if agy ever negotiates ACP v2 instead of v1.
+    // Flavor fallback notice if agy ever negotiates ACP v2 instead of v1, without widening
+    // live capabilities (such as `Rewind`) past `AgyAdapter::static_capabilities()`.
     let mut fallback = AgyAdapter::new(
         Path::new("/work"),
         HeadlessSession::New { session_id: None },
@@ -381,14 +382,82 @@ fn tested_version_range_and_out_of_range_or_fallback_notices() {
             }
         }),
     );
-    let events = drain_events(&mut fallback);
-    assert!(events.iter().any(|e| matches!(
+    let mut fallback_events = Vec::new();
+    let mut open_fallback = Vec::new();
+    while let Some(output) = fallback.poll_output() {
+        match output {
+            AdapterOutput::Event { event } => fallback_events.push(event),
+            AdapterOutput::WriteBytes(write) => {
+                for line in String::from_utf8_lossy(&write.bytes).lines() {
+                    open_fallback.push(serde_json::from_str::<Value>(line).unwrap());
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(open_fallback[0]["method"], "session/new");
+    feed_json(
+        &mut fallback,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": open_fallback[0]["id"],
+            "result": { "sessionId": "s-fallback" }
+        }),
+    );
+    feed_json(
+        &mut fallback,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-fallback",
+                "update": {
+                    "sessionUpdate": "agent_message",
+                    "messageId": "agent-1",
+                    "content": [{ "type": "text", "text": "Hi" }]
+                }
+            }
+        }),
+    );
+    feed_json(
+        &mut fallback,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-fallback",
+                "update": {
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": "cur-1",
+                    "anchor": { "position": "after", "type": "agent_message", "messageId": "agent-1" },
+                    "capabilities": { "fork": {}, "rewind": {} }
+                }
+            }
+        }),
+    );
+    fallback_events.extend(drain_events(&mut fallback));
+    assert!(fallback_events.iter().any(|e| matches!(
         &e.kind,
         EventKind::Notice {
             level: NoticeLevel::Warning,
             text,
         } if text.contains("falling back to generic ACP")
     )));
+    let fallback_caps: Vec<_> = fallback_events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::SessionStarted { capabilities, .. } => Some(capabilities),
+            _ => None,
+        })
+        .collect();
+    assert!(!fallback_caps.is_empty());
+    for caps in fallback_caps {
+        assert!(
+            !caps.supports(Capability::Rewind),
+            "ACP v2 fallback must not widen live capabilities with Rewind"
+        );
+        assert!(caps.is_subset_of(&fallback.static_capabilities()));
+    }
 }
 
 #[test]
@@ -808,6 +877,77 @@ fn promptless_activity_opens_harness_turn_and_ends_at_next_usage_update() {
             outcome: TurnOutcome::Interrupted
         }
     )));
+
+    // Refusing a Steer or Prompt sent during a promptless wake Turn must not wedge the Turn
+    // open, whether the wake's `usage_update` comes after the refusal or before it.
+    let steer = CommandBody::Steer {
+        content: vec![ContentBlock::text("Steer wake")],
+    };
+    let prompt = CommandBody::Prompt {
+        content: vec![ContentBlock::text("Prompt during wake")],
+    };
+    for (index, (body, usage_first)) in [
+        (steer.clone(), false),
+        (prompt.clone(), false),
+        (steer, true),
+        (prompt, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let update = |update: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "s1", "update": update }
+            })
+        };
+        let finished = |events: &[Event]| -> Vec<TurnOutcome> {
+            let outcomes = events.iter().filter_map(|event| match &event.kind {
+                EventKind::TurnFinished { outcome } => Some(outcome.clone()),
+                _ => None,
+            });
+            outcomes.collect()
+        };
+        feed_json(
+            &mut adapter,
+            &update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Waking" },
+                "messageId": "step-7"
+            })),
+        );
+        assert!(drain_events(&mut adapter).iter().any(|e| matches!(
+            e.kind,
+            EventKind::TurnStarted {
+                cause: TurnCause::Harness
+            }
+        )));
+        let command_id = CommandId::new(format!("wake-refused-{index}"));
+        adapter.handle_command(Command::new(command_id, body));
+        let sent = drain_writes(&mut adapter);
+        assert_eq!(sent[0]["method"], "session/prompt");
+
+        let usage = update(json!({ "sessionUpdate": "usage_update", "used": 90, "size": 100000 }));
+        let refusal = json!({
+            "jsonrpc": "2.0",
+            "id": sent[0]["id"],
+            "error": { "code": -32000, "message": "busy" }
+        });
+        let (first, last) = if usage_first {
+            (usage, refusal)
+        } else {
+            (refusal, usage)
+        };
+        feed_json(&mut adapter, &first);
+        assert_eq!(finished(&drain_events(&mut adapter)), [], "case {index}");
+        feed_json(&mut adapter, &last);
+        assert_eq!(
+            finished(&drain_events(&mut adapter)),
+            [TurnOutcome::Completed],
+            "case {index}"
+        );
+    }
 }
 
 #[test]
@@ -1494,4 +1634,689 @@ fn child_work_polls_subagents_with_per_child_anchors_and_survives_restore() {
         })
         .collect();
     assert_eq!(stopped_ids, ["child-live", "child-live-2"]);
+}
+
+#[test]
+fn poll_child_work_orders_child_events_before_parent_finished_and_guards_parent_anchor() {
+    use std::fs;
+
+    let temp = home::Home::empty();
+    let parent = "00000000-0000-4000-8000-000000000010";
+    let child = "00000000-0000-4000-8000-000000000011";
+    let grandchild = "00000000-0000-4000-8000-000000000012";
+
+    let write_transcript = |conv: &str, lines: &[Value]| {
+        let path = temp.transcript(conv);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        fs::write(&path, body).unwrap();
+    };
+
+    // Parent transcript: invokes child (steps 0-1), child finishes at step 5, parent replies at step 6.
+    write_transcript(
+        parent,
+        &[
+            json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:00Z",
+                "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "Worker", "TypeName": "research", "Prompt": "Go" } }]
+            }),
+            json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:01Z",
+                "content": format!("Started {{\"conversationId\":\"{child}\"}} successfully.")
+            }),
+            json!({
+                "step_index": 5,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:05Z",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={child} content=Child summary</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:06Z",
+                "content": "Parent reply"
+            }),
+        ],
+    );
+    // Child transcript: invokes grandchild (steps 1-2), grandchild finishes (step 3), replies (step 4).
+    write_transcript(
+        child,
+        &[
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:01Z",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={parent} content=Go</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:02Z",
+                "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "Sub", "TypeName": "research", "Prompt": "Deep" } }]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:02Z",
+                "content": format!("Started {{\"conversationId\":\"{grandchild}\"}} successfully.")
+            }),
+            json!({
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:03Z",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={grandchild} content=Deep done</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:04Z",
+                "content": "Child real answer"
+            }),
+        ],
+    );
+    // Grandchild transcript.
+    write_transcript(
+        grandchild,
+        &[
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:02Z",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={child} content=Deep</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:03Z",
+                "content": "Grandchild real answer"
+            }),
+        ],
+    );
+
+    let db = rusqlite::Connection::open(temp.path().join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            parent_conversation_id TEXT NOT NULL,
+            last_modified_time TEXT NOT NULL,
+            status TEXT NOT NULL,
+            not_fully_idle INTEGER NOT NULL
+        );",
+    )
+    .unwrap();
+    for (id, par) in [(child, parent), (grandchild, child)] {
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'T', '[]', ?2, '2026-12-20T18:00:05Z', 'CASCADE_RUN_STATUS_IDLE', 0)",
+            [id, par],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let (mut adapter, _) = open_session("1.6.4", None, parent);
+    // Live ACP already streamed parent's step-6 reply before the 250ms poll runs.
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": parent,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Parent reply" },
+                    "messageId": "step-6"
+                }
+            }
+        }),
+    );
+    let _ = drain_events(&mut adapter);
+
+    let reader = temp.reader();
+    let polled = adapter.poll_child_work(&reader).unwrap();
+
+    // Child and grandchild AssistantMessage events must precede their SubagentFinished events.
+    let grandchild_msg_pos = polled
+        .iter()
+        .position(|e| {
+            e.scope == Some(SubagentScope::new(grandchild))
+                && matches!(e.kind, EventKind::AssistantMessageStarted { .. })
+        })
+        .expect("grandchild assistant message");
+    let grandchild_fin_pos = polled
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                EventKind::SubagentFinished { subagent, .. } if subagent.as_str() == grandchild
+            )
+        })
+        .expect("grandchild finished");
+    let child_msg_pos = polled
+        .iter()
+        .position(|e| {
+            e.scope == Some(SubagentScope::new(child))
+                && matches!(e.kind, EventKind::AssistantMessageStarted { .. })
+        })
+        .expect("child assistant message");
+    let child_fin_pos = polled
+        .iter()
+        .position(|e| {
+            e.scope.is_none()
+                && matches!(
+                    &e.kind,
+                    EventKind::SubagentFinished { subagent, .. } if subagent.as_str() == child
+                )
+        })
+        .expect("parent SubagentFinished for child");
+    assert!(grandchild_msg_pos < grandchild_fin_pos);
+    assert!(child_msg_pos < child_fin_pos);
+    assert!(grandchild_fin_pos < child_fin_pos);
+
+    // Step 5 <= live highest parent step 6, so parent SubagentFinished must clear its anchor
+    // rather than regressing `harness_sessions.last_anchor` backwards from 6 to 5.
+    assert_eq!(polled[child_fin_pos].anchor, None);
+
+    // A later SubagentFinished at step 8 (> highest 6) keeps its advancing anchor.
+    let mut parent_text = fs::read_to_string(temp.transcript(parent)).unwrap();
+    parent_text.push_str(&format!(
+        "{}\n",
+        json!({
+            "step_index": 8,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:08Z",
+            "content": format!("<SYSTEM_MESSAGE>[Message] sender={child} content=Round 2</SYSTEM_MESSAGE>")
+        })
+    ));
+    fs::write(temp.transcript(parent), parent_text).unwrap();
+    let polled_2 = adapter.poll_child_work(&reader).unwrap();
+    let second_fin = polled_2
+        .iter()
+        .find(|e| {
+            e.scope.is_none()
+                && matches!(
+                    &e.kind,
+                    EventKind::SubagentFinished { subagent, .. } if subagent.as_str() == child
+                )
+        })
+        .expect("second parent SubagentFinished");
+    assert_eq!(second_fin.anchor, Some(Anchor::agy_step_index("8")));
+}
+
+#[test]
+fn running_subagents_stay_in_sync_across_kill_finish_send_message_and_interrupt() {
+    use std::fs;
+
+    use stead_harness::event::SubagentOutcome;
+
+    let temp = home::Home::empty();
+    let parent = "00000000-0000-4000-8000-000000000020";
+    let child = "00000000-0000-4000-8000-000000000021";
+    let parent_path = temp.transcript(parent);
+    fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
+    let append_parent = |lines: &[Value]| {
+        let mut text = fs::read_to_string(&parent_path).unwrap_or_default();
+        for line in lines {
+            text.push_str(&format!("{line}\n"));
+        }
+        fs::write(&parent_path, text).unwrap();
+    };
+    let live_tool = |adapter: &mut AgyAdapter, id: &str, name: &str, input: Value, output: &str| {
+        feed_json(
+            adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": id,
+                        "name": name,
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": name,
+                        "rawInput": input
+                    }
+                }
+            }),
+        );
+        feed_json(
+            adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": id,
+                        "status": "completed",
+                        "rawOutput": { "output": output }
+                    }
+                }
+            }),
+        );
+    };
+
+    let reader = temp.reader();
+
+    // Case 1: Kill -> send_message -> poll within 250ms must not emit a duplicate Stopped or
+    // drop the resumed subagent from `running_subagents`.
+    let (mut adapter, _) = open_session("1.6.4", None, parent);
+    live_tool(
+        &mut adapter,
+        "c-inv",
+        "invoke_subagent",
+        json!({ "Role": "Worker", "TypeName": "research", "Prompt": "Go" }),
+        &format!("Started {{\"conversationId\":\"{child}\"}} successfully."),
+    );
+    let _ = drain_events(&mut adapter);
+    live_tool(
+        &mut adapter,
+        "c-kill-1",
+        "manage_subagents",
+        json!({ "Action": "kill", "ConversationIds": [child] }),
+        "Killed.",
+    );
+    assert!(drain_events(&mut adapter).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Stopped, .. }
+            if subagent.as_str() == child
+    )));
+    live_tool(
+        &mut adapter,
+        "c-send-1",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Resume" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_parent(&[
+        json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:00Z",
+            "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "Worker", "TypeName": "research", "Prompt": "Go" } }]
+        }),
+        json!({
+            "step_index": 1,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:01Z",
+            "content": format!("Started {{\"conversationId\":\"{child}\"}} successfully.")
+        }),
+        json!({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:02Z",
+            "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill", "ConversationIds": [child] } }]
+        }),
+        json!({
+            "step_index": 3,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:03Z",
+            "content": "Killed."
+        }),
+        json!({
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:04Z",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Resume" } }]
+        }),
+        json!({
+            "step_index": 5,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:05Z",
+            "content": "Sent."
+        }),
+    ]);
+    let polled_kill_resume = adapter.poll_child_work(&reader).unwrap();
+    assert!(
+        !polled_kill_resume
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SubagentFinished { .. })),
+        "parent transcript Stopped must not duplicate live kill or stop resumed child"
+    );
+    // Child is still tracked as running, so a subsequent live kill emits Stopped.
+    live_tool(
+        &mut adapter,
+        "c-kill-2",
+        "manage_subagents",
+        json!({ "Action": "kill", "ConversationIds": [child] }),
+        "Killed.",
+    );
+    assert!(drain_events(&mut adapter).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Stopped, .. }
+            if subagent.as_str() == child
+    )));
+
+    // Case 2: Finish -> send_message -> poll within 250ms keeps child in `running_subagents`
+    // while `send_message` is ahead of disk cursor, and clears it once run 2 finishes.
+    live_tool(
+        &mut adapter,
+        "c-send-2",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Work 1" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    // Write previous kill + send_message (work 1) + completion of work 1 on disk.
+    append_parent(&[
+        json!({
+            "step_index": 6,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:06Z",
+            "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill", "ConversationIds": [child] } }]
+        }),
+        json!({
+            "step_index": 7,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:07Z",
+            "content": "Killed."
+        }),
+        json!({
+            "step_index": 8,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:08Z",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Work 1" } }]
+        }),
+        json!({
+            "step_index": 9,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:09Z",
+            "content": "Sent."
+        }),
+        json!({
+            "step_index": 10,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:10Z",
+            "content": format!("<SYSTEM_MESSAGE>[Message] sender={child} content=Work 1 done</SYSTEM_MESSAGE>")
+        }),
+    ]);
+    // Before polling step 10, parent sends another live `send_message` (Work 2).
+    live_tool(
+        &mut adapter,
+        "c-send-3",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Work 2" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    // Also split Work 2's PlannerResponse (step 11) and Generic result (step 12) across two polls.
+    append_parent(&[json!({
+        "step_index": 11,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-20T18:00:11Z",
+        "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Work 2" } }]
+    })]);
+    let polled_work1 = adapter.poll_child_work(&reader).unwrap();
+    assert!(polled_work1.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Completed, .. }
+            if subagent.as_str() == child
+    )));
+    // Now step 12 (send_message Work 2 result) arrives in a later poll.
+    append_parent(&[json!({
+        "step_index": 12,
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-20T18:00:12Z",
+        "content": "Sent."
+    })]);
+    assert!(adapter.poll_child_work(&reader).unwrap().is_empty());
+
+    // Case 3: Interrupting the Turn while `child` is still running (Work 2) drains
+    // `running_subagents` and emits `SubagentFinished(Stopped)` before `TurnFinished(Interrupted)`.
+    adapter.handle_command(Command::prompt_text(CommandId::new("p-int"), "Wait"));
+    let p_write = drain_writes(&mut adapter);
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-int"),
+        CommandBody::Interrupt,
+    ));
+    let _ = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": p_write[0]["id"],
+            "result": { "stopReason": "cancelled" }
+        }),
+    );
+    let int_events = drain_events(&mut adapter);
+    let stopped_pos = int_events
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                EventKind::SubagentFinished {
+                    subagent,
+                    outcome: SubagentOutcome::Stopped,
+                    result: None,
+                } if subagent.as_str() == child
+            )
+        })
+        .expect("interrupted Turn must emit Stopped for running subagent");
+    let turn_fin_pos = int_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e.kind,
+                EventKind::TurnFinished {
+                    outcome: TurnOutcome::Interrupted
+                }
+            )
+        })
+        .expect("TurnFinished(Interrupted)");
+    assert!(stopped_pos < turn_fin_pos);
+
+    // Next prompt writes agy's delayed "All your subagents..." notice to disk; polling must not
+    // emit a duplicate Stopped.
+    append_parent(&[
+        json!({
+            "step_index": 13,
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:13Z",
+            "content": "<USER_REQUEST>Next</USER_REQUEST>"
+        }),
+        json!({
+            "step_index": 14,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:14Z",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=system content=All your subagents were stopped.</SYSTEM_MESSAGE>"
+        }),
+    ]);
+    assert!(adapter.poll_child_work(&reader).unwrap().is_empty());
+
+    // Case 4: Finish -> send_message -> kill -> poll within 250ms must not emit stale earlier
+    // Completed over the live Stopped.
+    live_tool(
+        &mut adapter,
+        "c-send-4",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Work 3" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_parent(&[
+        json!({
+            "step_index": 15,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:15Z",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Work 3" } }]
+        }),
+        json!({
+            "step_index": 16,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:16Z",
+            "content": "Sent."
+        }),
+        json!({
+            "step_index": 17,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:17Z",
+            "content": format!("<SYSTEM_MESSAGE>[Message] sender={child} content=Work 3 done</SYSTEM_MESSAGE>")
+        }),
+    ]);
+    // Before step 17 is polled, parent resumes child (Work 4) and then immediately kills it live.
+    live_tool(
+        &mut adapter,
+        "c-send-5",
+        "send_message",
+        json!({ "Recipient": child, "Message": "Work 4" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    live_tool(
+        &mut adapter,
+        "c-kill-3",
+        "manage_subagents",
+        json!({ "Action": "kill", "ConversationIds": [child] }),
+        "Killed.",
+    );
+    assert!(drain_events(&mut adapter).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Stopped, .. }
+            if subagent.as_str() == child
+    )));
+    append_parent(&[
+        json!({
+            "step_index": 18,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:18Z",
+            "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Work 4" } }]
+        }),
+        json!({
+            "step_index": 19,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T18:00:19Z",
+            "content": "Sent."
+        }),
+    ]);
+    assert!(
+        adapter.poll_child_work(&reader).unwrap().is_empty(),
+        "stale pre-resume Completed must not overwrite live Stopped"
+    );
+}
+
+#[test]
+fn interrupting_stops_nested_subagents_too() {
+    use std::fs;
+
+    use stead_harness::event::SubagentOutcome;
+
+    let temp = home::Home::empty();
+    let parent = "00000000-0000-4000-8000-000000000040";
+    let child = "00000000-0000-4000-8000-000000000041";
+    let done = "00000000-0000-4000-8000-000000000042";
+    let running = "00000000-0000-4000-8000-000000000043";
+    let write_transcript = |conversation: &str, lines: &[Value]| {
+        let path = temp.transcript(conversation);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+    };
+    let invoke = |step: u64| {
+        json!({
+            "step_index": step,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "R", "Prompt": "Go" } }]
+        })
+    };
+    let started = |step: u64, id: &str| {
+        json!({
+            "step_index": step,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!("Started {{\"conversationId\":\"{id}\"}} successfully.")
+        })
+    };
+    let message = |step: u64, sender: &str| {
+        json!({
+            "step_index": step,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("<SYSTEM_MESSAGE>[Message] sender={sender} content=Text</SYSTEM_MESSAGE>")
+        })
+    };
+    write_transcript(parent, &[invoke(0), started(1, child)]);
+    write_transcript(
+        child,
+        &[
+            message(0, parent),
+            invoke(1),
+            started(2, done),
+            invoke(3),
+            started(4, running),
+            message(5, done),
+        ],
+    );
+
+    let (mut adapter, _) = open_session("1.6.4", None, parent);
+    adapter.poll_child_work(&temp.reader()).unwrap();
+    adapter.handle_command(Command::prompt_text(CommandId::new("p"), "Wait"));
+    let prompt = drain_writes(&mut adapter);
+    adapter.handle_command(Command::new(CommandId::new("stop"), CommandBody::Interrupt));
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": prompt[0]["id"],
+            "result": { "stopReason": "cancelled" }
+        }),
+    );
+    let events = drain_events(&mut adapter);
+    let stopped: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::SubagentFinished {
+                subagent,
+                outcome: SubagentOutcome::Stopped,
+                ..
+            } => Some(subagent.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped, [running]);
 }

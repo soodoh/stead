@@ -333,7 +333,7 @@ impl Runner {
         } else {
             None
         };
-        let mut next_agy_poll = Instant::now();
+        let mut agy_poll = AgyPollSchedule::new(Instant::now());
         let mut arrived = Arrivals::default();
         loop {
             if self.is_stopping() {
@@ -400,31 +400,26 @@ impl Runner {
                 commands,
             } = agenda;
             let is_due = process.is_due((self.context.clock)());
-            let agy_interval = if process.adapter.has_tracked_agy_subagents() {
-                Some(AGY_CHILD_POLL_INTERVAL)
-            } else if process.adapter.agy_session_id().is_some() {
-                Some(AGY_DISCOVER_POLL_INTERVAL)
-            } else {
-                None
-            };
-            let agy_poll_due = agy_reader.is_some()
-                && process.ending.is_none()
-                && agy_interval.is_some()
-                && Instant::now() >= next_agy_poll;
-            if let Some(interval) = agy_interval
-                && agy_poll_due
-            {
-                next_agy_poll = Instant::now() + interval;
-            }
-            if !arrived.records.is_empty() || !commands.is_empty() || is_due || agy_poll_due {
+            let agy_interval = agy_poll_interval(&process.adapter);
+            let agy_poll_due = agy_poll.take_due(
+                agy_reader.is_some(),
+                process.ending.is_some(),
+                agy_interval,
+                Instant::now(),
+            );
+            // What agy's children did last counts before the exit settles what is still open. An
+            // exit without records was committed before.
+            let is_last_batch = arrived.exited && !arrived.records.is_empty();
+            let poll_agy = agy_reader.is_some() && (agy_poll_due || is_last_batch);
+            if !arrived.records.is_empty() || !commands.is_empty() || is_due || poll_agy {
                 let only_if_changed =
-                    arrived.records.is_empty() && commands.is_empty() && !is_due && agy_poll_due;
+                    arrived.records.is_empty() && commands.is_empty() && !is_due && poll_agy;
                 match self.ingest(
                     &mut process,
                     arrived.records,
                     commands,
                     writer,
-                    agy_reader.as_ref().filter(|_| agy_poll_due),
+                    agy_reader.as_ref().filter(|_| poll_agy),
                     only_if_changed,
                 )? {
                     IngestOutcome::Committed => progress.retry = FIRST_RETRY,
@@ -458,8 +453,13 @@ impl Runner {
             }
             process.end_overdue(writer);
             let mut wait = process.next_wake((self.context.clock)());
-            if agy_reader.is_some() && process.ending.is_none() && agy_interval.is_some() {
-                let poll_wait = next_agy_poll.saturating_duration_since(Instant::now());
+            let agy_interval = agy_poll_interval(&process.adapter);
+            if let Some(poll_wait) = agy_poll.wait_duration(
+                agy_reader.is_some(),
+                process.ending.is_some(),
+                agy_interval,
+                Instant::now(),
+            ) {
                 wait = Some(wait.map_or(poll_wait, |current| current.min(poll_wait)));
             }
             arrived = self.arrivals(process.cursor, wait);
@@ -675,6 +675,64 @@ fn apply_batch(
     }
     ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
     Ok(IngestTx::Committed(batch))
+}
+
+/// Polling interval for `AgyReader` child work: 250ms while Subagents are tracked, 2s for an
+/// open session with no tracked Subagents yet, and `None` before the session opens or for non-agy
+/// adapters.
+fn agy_poll_interval(adapter: &HarnessAdapter) -> Option<Duration> {
+    if adapter.has_tracked_agy_subagents() {
+        Some(AGY_CHILD_POLL_INTERVAL)
+    } else if adapter.agy_session_id().is_some() {
+        Some(AGY_DISCOVER_POLL_INTERVAL)
+    } else {
+        None
+    }
+}
+
+/// Tracks the next `AgyReader` child-work poll deadline and clamps it immediately when
+/// transitioning from slower discovery polling (2s) to active-subagent polling (250ms).
+struct AgyPollSchedule {
+    next_poll: Instant,
+}
+
+impl AgyPollSchedule {
+    fn new(now: Instant) -> Self {
+        Self { next_poll: now }
+    }
+
+    fn take_due(
+        &mut self,
+        has_reader: bool,
+        ending: bool,
+        interval: Option<Duration>,
+        now: Instant,
+    ) -> bool {
+        let Some(interval) = interval else {
+            return false;
+        };
+        if has_reader && !ending && now >= self.next_poll {
+            self.next_poll = now + interval;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait_duration(
+        &mut self,
+        has_reader: bool,
+        ending: bool,
+        interval: Option<Duration>,
+        now: Instant,
+    ) -> Option<Duration> {
+        let interval = interval.filter(|_| has_reader && !ending)?;
+        let max_next = now + interval;
+        if self.next_poll > max_next {
+            self.next_poll = max_next;
+        }
+        Some(self.next_poll.saturating_duration_since(now))
+    }
 }
 
 /// What arrived from the holder.
@@ -1244,5 +1302,410 @@ mod tests {
         assert!(second.events.is_empty());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn agy_exit_batch_drains_final_child_work_before_settle_and_keeps_last_anchor() {
+        use std::sync::Arc;
+
+        use stead_harness::agy::AgyAdapter;
+        use stead_harness::launch::HeadlessSession;
+        use stead_harness::{Adapter, Anchor};
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+        use stead_protocol::thread_log::{ItemKind, ItemStatus};
+
+        use crate::database::harness_sessions::SessionProcess;
+        use crate::database::holders::{Holder, HolderKind};
+        use crate::database::{Database, MIGRATIONS, thread_log};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!("stead-agy-exit-{}", random::uuid().unwrap()));
+        let data_dir = dir.join("antigravity-cli");
+        fs::create_dir_all(&data_dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = profile_source.current();
+        let agy_profile = profiles.find("agy").unwrap();
+        let continuation_key = profiles.continuation_key(&agy_profile);
+
+        let parent_id = "00000000-0000-4000-8000-000000000031";
+        let child_id = "00000000-0000-4000-8000-000000000032";
+        let thread_id = ThreadId::new("t-agy-exit");
+        let holder_id = HolderId::new("01JFQ0000000000000000000AE").unwrap();
+        let now = Timestamp::from_unix_millis(100).unwrap();
+
+        let mut adapter = AgyAdapter::new(
+            Path::new("/work"),
+            HeadlessSession::New { session_id: None },
+        )
+        .unwrap();
+        while adapter.poll_output().is_some() {}
+        for line in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "sessionCapabilities": { "resume": {} } },
+                    "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                    "authMethods": []
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "sessionId": parent_id }
+            }),
+        ] {
+            adapter.feed_output(
+                stead_harness::OutputStream::Stdout,
+                format!("{line}\n").as_bytes(),
+            );
+            while adapter.poll_output().is_some() {}
+        }
+
+        let mut process = Process::new(
+            holder_id.clone(),
+            PathBuf::new(),
+            HarnessAdapter::Agy(Box::new(adapter)),
+            0,
+        );
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let saved = process.adapter.save_state().unwrap();
+            let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/work".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "agy".to_owned(),
+                        model: None,
+                        effort: None,
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        thread_id: thread_id.clone(),
+                        paths,
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    },
+                )?;
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new(parent_id)),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id,
+                        adapter_state: saved,
+                        runs_with: None,
+                        stale: false,
+                    },
+                )
+            }
+        })
+        .unwrap();
+
+        // Batch 1: live invoke_subagent starts `child_id` and parent streams reply at step-6.
+        let live_lines = [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-sub",
+                        "name": "invoke_subagent",
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": "Invoke subagent",
+                        "rawInput": { "Role": "Helper", "TypeName": "research", "Prompt": "Check" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call-sub",
+                        "status": "completed",
+                        "rawOutput": { "output": format!("Started {{\"conversationId\":\"{child_id}\"}} successfully.") }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "All done." },
+                        "messageId": "step-6"
+                    }
+                }
+            }),
+        ];
+        let live_bytes: Vec<u8> = live_lines
+            .iter()
+            .flat_map(|v| format!("{v}\n").into_bytes())
+            .collect();
+        let batch1 = process
+            .digest(
+                vec![SpooledRecord {
+                    seq: 1,
+                    record: Record::Output {
+                        stream: OutputStream::Stdout,
+                        bytes: live_bytes,
+                    },
+                }],
+                Vec::new(),
+                now,
+                None,
+            )
+            .unwrap();
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let profiles = profile_source.current();
+            move |tx| {
+                apply_batch(tx, &thread_id, &holder_id, &profiles, false, batch1, now)?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        // Disk receives child's transcript + parent's SubagentFinished at step 5 right before exit.
+        let parent_transcript = data_dir
+            .join("brain")
+            .join(parent_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(parent_transcript.parent().unwrap()).unwrap();
+        let parent_lines = [
+            serde_json::json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:00Z",
+                "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "Helper", "TypeName": "research", "Prompt": "Check" } }]
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:01Z",
+                "content": format!("Started {{\"conversationId\":\"{child_id}\"}} successfully.")
+            }),
+            serde_json::json!({
+                "step_index": 5,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:05Z",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={child_id} content=Child summary</SYSTEM_MESSAGE>")
+            }),
+            serde_json::json!({
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:06Z",
+                "content": "All done."
+            }),
+        ];
+        fs::write(
+            &parent_transcript,
+            parent_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let child_transcript = data_dir
+            .join("brain")
+            .join(child_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(child_transcript.parent().unwrap()).unwrap();
+        let child_lines = [
+            serde_json::json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:01Z",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={parent_id} content=Check</SYSTEM_MESSAGE>")
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:04Z",
+                "content": "Real child answer."
+            }),
+        ];
+        fs::write(
+            &child_transcript,
+            child_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        // Batch 2: process exits (`Record::Exit`) with final agy child-work poll enabled.
+        let reader = AgyReader::new(&data_dir);
+        let exit_batch = process
+            .digest(
+                vec![SpooledRecord {
+                    seq: 2,
+                    record: Record::Exit {
+                        status: stead_holder::spool::ExitStatus::Code(0),
+                    },
+                }],
+                Vec::new(),
+                now,
+                Some(&reader),
+            )
+            .unwrap();
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let profiles = profile_source.current();
+            move |tx| {
+                apply_batch(
+                    tx, &thread_id, &holder_id, &profiles, false, exit_batch, now,
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let (_, items) = db
+            .read(|c| thread_log::snapshot(c, &thread_id))
+            .unwrap()
+            .unwrap();
+        let subagent_item = items
+            .as_slice()
+            .iter()
+            .find_map(|item| match &item.kind {
+                ItemKind::SubagentStarted {
+                    subagent_id,
+                    status,
+                    ..
+                } => Some((subagent_id.clone(), *status)),
+                _ => None,
+            })
+            .expect("SubagentStarted item");
+        assert_eq!(
+            subagent_item.1,
+            ItemStatus::Completed,
+            "final exit poll must mark completed subagent Completed, not Failed"
+        );
+        let child_assistant_texts: Vec<&str> = items
+            .as_slice()
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::AssistantMessage { text }
+                    if item.scope.as_ref() == Some(&subagent_item.0) =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            child_assistant_texts,
+            ["Real child answer."],
+            "child real AssistantMessage must arrive before SubagentFinished so no fallback duplicate is synthesized"
+        );
+
+        let session = db
+            .read(|c| harness_sessions::current(c, &thread_id))
+            .unwrap();
+        assert_eq!(
+            session.last_anchor,
+            Some(Anchor::agy_step_index("6")),
+            "parent-polled SubagentFinished at step 5 must not regress last_anchor backwards from 6"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_poll_schedule_clamps_when_switching_from_discovery_to_active_subagent() {
+        let t0 = Instant::now();
+        let mut schedule = AgyPollSchedule::new(t0);
+
+        // Discovery poll fires immediately at t0 and schedules next poll at t0 + 2s.
+        assert!(schedule.take_due(true, false, Some(AGY_DISCOVER_POLL_INTERVAL), t0));
+        assert!(!schedule.take_due(
+            true,
+            false,
+            Some(AGY_DISCOVER_POLL_INTERVAL),
+            t0 + Duration::from_millis(100)
+        ));
+
+        // After `ingest` starts tracking a subagent, wait clamps to 250ms instead of staying at ~2s.
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(
+            schedule.wait_duration(true, false, Some(AGY_CHILD_POLL_INTERVAL), t1),
+            Some(AGY_CHILD_POLL_INTERVAL)
+        );
+        assert!(schedule.take_due(
+            true,
+            false,
+            Some(AGY_CHILD_POLL_INTERVAL),
+            t1 + AGY_CHILD_POLL_INTERVAL
+        ));
+        // Ending suppresses periodic polling (final exit poll is gated on `arrived.exited`).
+        assert!(!schedule.take_due(
+            true,
+            true,
+            Some(AGY_CHILD_POLL_INTERVAL),
+            t1 + Duration::from_secs(10)
+        ));
+        assert_eq!(
+            schedule.wait_duration(true, true, Some(AGY_CHILD_POLL_INTERVAL), t1),
+            None
+        );
     }
 }
