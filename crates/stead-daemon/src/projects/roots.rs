@@ -516,8 +516,8 @@ struct WatchLimitSaturation {
     /// does not loop 1s rescans.
     unwatched_roots: BTreeSet<PathBuf>,
     /// Unwatched desired paths (paired with the `DirIdentity` seen when saturation was recorded)
-    /// already considered while saturated, so a shallow path failing for a non-limit error (for
-    /// example, permission denied) cannot re-trigger a rebuild and WARN on every event.
+    /// deferred by `ErrorKind::MaxFilesWatch`; non-limit failures are tracked separately in
+    /// `WatchState::failed_watches`.
     attempted_unwatched: BTreeMap<PathBuf, DirIdentity>,
 }
 
@@ -697,22 +697,19 @@ impl<W: Watcher> WatchState<W> {
         &mut self,
         desired_ids: &BTreeMap<PathBuf, DirIdentity>,
         watch_depths: &BTreeMap<PathBuf, u8>,
+        excluded_paths: &HashSet<PathBuf>,
     ) {
-        let unwatched_roots = desired_ids
+        let attempted_unwatched: BTreeMap<PathBuf, DirIdentity> = desired_ids
             .iter()
             .filter(|(path, id)| {
-                watch_depths.get(*path) == Some(&ROOT_DEPTH)
-                    && self.active_watches.get(*path) != Some(*id)
-                    && !self.is_unchanged_failed(path, **id)
-            })
-            .map(|(path, _)| path.clone())
-            .collect();
-        let attempted_unwatched = desired_ids
-            .iter()
-            .filter(|(path, id)| {
-                self.active_watches.get(*path) != Some(*id) && !self.is_unchanged_failed(path, **id)
+                self.active_watches.get(*path) != Some(*id) && !excluded_paths.contains(*path)
             })
             .map(|(path, id)| (path.clone(), *id))
+            .collect();
+        let unwatched_roots = attempted_unwatched
+            .keys()
+            .filter(|path| watch_depths.get(*path) == Some(&ROOT_DEPTH))
+            .cloned()
             .collect();
         self.watch_limit_saturation = Some(WatchLimitSaturation {
             unwatched_roots,
@@ -731,12 +728,17 @@ impl<W: Watcher> WatchState<W> {
         let retry_failed = rebuild;
         if retry_failed {
             self.failed_watches.clear();
-        } else {
-            self.failed_watches
-                .retain(|path, _| desired_ids.contains_key(path));
         }
 
         loop {
+            if !retry_failed {
+                self.failed_watches.retain(|path, recorded| {
+                    desired_ids.get(path) == Some(&recorded.identity)
+                        && !is_stale_path(path, stale_paths)
+                        && dir_signature(path).as_ref() == Some(recorded)
+                });
+            }
+
             let to_remove: Vec<PathBuf> = self
                 .active_watches
                 .iter()
@@ -748,15 +750,21 @@ impl<W: Watcher> WatchState<W> {
                 .map(|(path, _)| path.clone())
                 .collect();
 
+            let mut skipped_failed = HashSet::new();
             let mut to_add: Vec<(PathBuf, DirIdentity)> = desired_ids
                 .iter()
                 .filter(|(path, desired_id)| {
                     let stale = is_stale_path(path, stale_paths);
                     let needs_watch =
                         rebuild || self.active_watches.get(*path) != Some(*desired_id) || stale;
-                    let skip_failed =
-                        !retry_failed && !stale && self.is_unchanged_failed(path, **desired_id);
-                    needs_watch && !skip_failed
+                    if !needs_watch {
+                        return false;
+                    }
+                    if !retry_failed && !stale && self.failed_watches.contains_key(*path) {
+                        skipped_failed.insert((*path).clone());
+                        return false;
+                    }
+                    true
                 })
                 .map(|(path, id)| (path.clone(), *id))
                 .collect();
@@ -799,9 +807,11 @@ impl<W: Watcher> WatchState<W> {
                 self.failed_watches.remove(&path);
                 self.active_watches.insert(path, id);
             }
-            for (path, _id) in update.failed_adds {
-                if let Some(sig) = pre_add_sigs.get(&path) {
-                    self.failed_watches.insert(path, *sig);
+            for path in &update.failed_adds {
+                if let Some(sig) = pre_add_sigs.get(path)
+                    && dir_signature(path).as_ref() == Some(sig)
+                {
+                    self.failed_watches.insert(path.clone(), *sig);
                 }
             }
 
@@ -821,7 +831,9 @@ impl<W: Watcher> WatchState<W> {
                 continue;
             }
 
-            self.record_saturation(desired_ids, &found.watch_depths);
+            let mut failed_or_skipped = skipped_failed;
+            failed_or_skipped.extend(update.failed_adds);
+            self.record_saturation(desired_ids, &found.watch_depths, &failed_or_skipped);
             return changed;
         }
     }
@@ -972,7 +984,7 @@ fn collect_desired_ids(watch_dirs: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, DirI
 struct WatchUpdateResult {
     removed: Vec<PathBuf>,
     added: Vec<(PathBuf, DirIdentity)>,
-    failed_adds: Vec<(PathBuf, DirIdentity)>,
+    failed_adds: Vec<PathBuf>,
     hit_watch_limit: bool,
     origin_unknown: bool,
 }
@@ -1063,8 +1075,8 @@ fn apply_watch_updates<W: Watcher>(
                         hit_watch_limit = true;
                         break;
                     }
-                    if let Some(entry) = to_add.get(failed_idx - to_remove.len()) {
-                        failed_adds.push(entry.clone());
+                    if let Some((path, _)) = to_add.get(failed_idx - to_remove.len()) {
+                        failed_adds.push(path.clone());
                     }
                 }
                 cursor = failed_idx + 1;
@@ -1308,7 +1320,7 @@ mod tests {
 
         assert_eq!(update.removed, vec![gone, ok_rm, shared.clone()]);
         assert_eq!(update.added, vec![(shared, id(10)), (ok_add, id(30))]);
-        assert_eq!(update.failed_adds, vec![(vanished, id(20))]);
+        assert_eq!(update.failed_adds, vec![vanished]);
         assert!(!update.hit_watch_limit);
         assert_eq!(watcher.batches.len(), 3);
     }
@@ -1917,12 +1929,316 @@ mod tests {
 
         state.sync(false, &BTreeSet::new()).unwrap();
         assert!(!state.active_watches.contains_key(&root));
-        assert_eq!(state.failed_watches.get(&root).unwrap().mode & 0o777, 0o700);
+        assert!(!state.failed_watches.contains_key(&root));
         assert!(state.has_unwatched_existing_root());
 
         state.sync(false, &BTreeSet::new()).unwrap();
         assert!(state.active_watches.contains_key(&root));
         assert!(state.failed_watches.is_empty());
+    }
+
+    #[test]
+    fn chmod_during_rebuild_hitting_watch_limit_does_not_trap_root_in_saturation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ChmodAndLimitWatcher {
+            chmod_target: Option<PathBuf>,
+            limit_path: PathBuf,
+            fail_first_root: Option<PathBuf>,
+        }
+
+        impl Watcher for ChmodAndLimitWatcher {
+            fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+                unreachable!()
+            }
+            fn watch(&mut self, _: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+                unreachable!()
+            }
+            fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+                unreachable!()
+            }
+            fn update_paths(
+                &mut self,
+                ops: Vec<PathOp>,
+            ) -> std::result::Result<(), notify::UpdatePathsError> {
+                let mut iter = ops.into_iter();
+                while let Some(op) = iter.next() {
+                    if let PathOp::Watch(path, _) = &op {
+                        if self.fail_first_root.as_ref() == Some(path) {
+                            self.fail_first_root = None;
+                            if let Some(target) = self.chmod_target.take() {
+                                fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+                                    .unwrap();
+                            }
+                            return Err(notify::UpdatePathsError::new(
+                                notify::Error::io(std::io::Error::from(
+                                    std::io::ErrorKind::PermissionDenied,
+                                )),
+                                Some(op),
+                                iter.collect(),
+                            ));
+                        }
+                        if *path == self.limit_path {
+                            if let Some(target) = self.chmod_target.take() {
+                                fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+                                    .unwrap();
+                            }
+                            return Err(notify::UpdatePathsError::new(
+                                notify::Error::new(ErrorKind::MaxFilesWatch),
+                                Some(op),
+                                iter.collect(),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn kind() -> notify::WatcherKind {
+                notify::WatcherKind::NullWatcher
+            }
+        }
+
+        // Case (a): internal priority rebuild (`rebuild = true, retry_failed = false`) skips
+        // `root_b` while `root_b` is `chmod 0755`'d before `root_a/s00/y` hits `MaxFilesWatch`.
+        let scratch = Scratch::new();
+        let root_a = scratch.mkdir("aaa");
+        let s00 = scratch.mkdir("aaa/s00");
+        let s00_x = scratch.mkdir("aaa/s00/x");
+        let s00_y = scratch.mkdir("aaa/s00/y");
+        let root_b = scratch.mkdir("bbb");
+        fs::set_permissions(&root_b, fs::Permissions::from_mode(0o700)).unwrap();
+        let settings_toml = format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 2\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            root_a, root_b
+        );
+        let (mut state, _settings_watcher) = test_watch_state(
+            &scratch,
+            &settings_toml,
+            ChmodAndLimitWatcher {
+                chmod_target: Some(root_b.clone()),
+                limit_path: s00_y.clone(),
+                fail_first_root: None,
+            },
+        );
+        let root_b_sig = dir_signature(&root_b).unwrap();
+        state
+            .active_watches
+            .insert(root_a.clone(), dir_identity(&root_a).unwrap());
+        state
+            .active_watches
+            .insert(s00.clone(), dir_identity(&s00).unwrap());
+        state
+            .active_watches
+            .insert(s00_x.clone(), dir_identity(&s00_x).unwrap());
+        state.failed_watches.insert(root_b.clone(), root_b_sig);
+        let _new_shallow = scratch.mkdir("aaa/new");
+        let found = scan_roots_with_depths(
+            &state
+                .profiles
+                .settings
+                .current()
+                .get::<ProjectRoots>()
+                .roots,
+            &state.profiles.variables,
+        );
+        let desired_ids = collect_desired_ids(&found.scan.watch_dirs);
+        state.watch_limit_saturation = Some(WatchLimitSaturation {
+            unwatched_roots: BTreeSet::new(),
+            attempted_unwatched: BTreeMap::from([(s00_y.clone(), dir_identity(&s00_y).unwrap())]),
+        });
+        state.sync_watches(&found, &desired_ids, false, &BTreeSet::new());
+        let sat = state.watch_limit_saturation.as_ref().unwrap();
+        assert!(!sat.unwatched_roots.contains(&root_b));
+        assert!(!sat.attempted_unwatched.contains_key(&root_b));
+        assert!(state.has_unwatched_existing_root());
+        assert!(state.has_untried_shallower_watch(&desired_ids, &found.watch_depths));
+
+        // Case (b): external rebuild (`retry_failed = true`) fails `PermissionDenied` on `root_b`,
+        // `chmod 0755 root_b` occurs before `s00_y` hits `MaxFilesWatch`.
+        fs::set_permissions(&root_b, fs::Permissions::from_mode(0o700)).unwrap();
+        state.watcher.chmod_target = Some(root_b.clone());
+        state.watcher.fail_first_root = Some(root_b.clone());
+        state.sync_watches(&found, &desired_ids, true, &BTreeSet::new());
+        assert!(!state.failed_watches.contains_key(&root_b));
+        let sat = state.watch_limit_saturation.as_ref().unwrap();
+        assert!(!sat.unwatched_roots.contains(&root_b));
+        assert!(!sat.attempted_unwatched.contains_key(&root_b));
+        assert!(state.has_unwatched_existing_root());
+        assert!(state.has_untried_shallower_watch(&desired_ids, &found.watch_depths));
+    }
+
+    #[test]
+    fn changed_failed_root_is_pruned_before_non_add_retry_and_survives_revert() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new();
+        let locked = scratch.mkdir("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let settings_toml = format!("[[projects.roots]]\npath = {:?}\ndepth = 1\n", locked);
+        let (mut state, _settings_watcher) = test_watch_state(
+            &scratch,
+            &settings_toml,
+            ScriptedWatcher::new([
+                notify::UpdatePathsError::new(
+                    notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                    Some(PathOp::watch_non_recursive(&locked)),
+                    Vec::new(),
+                ),
+                notify::UpdatePathsError::new(
+                    notify::Error::new(ErrorKind::WatchStartFailed),
+                    None,
+                    Vec::new(),
+                ),
+            ]),
+        );
+
+        // Initial non-limit failure caches `0o700`.
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(state.failed_watches.contains_key(&locked));
+
+        // Retry after `chmod 0o755` hits `origin: None`: stale `0o700` entry must be pruned so
+        // reverting to `0o700` does not permanently suppress `locked`.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(!state.failed_watches.contains_key(&locked));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(state.has_unwatched_existing_root());
+
+        // Re-cache `0o700`, then retry after `chmod 0o755` hitting `MaxFilesWatch`: stale `0o700`
+        // entry must be pruned so reverting to `0o700` and clearing saturation retries `locked`.
+        state
+            .watcher
+            .errors
+            .push_back(notify::UpdatePathsError::new(
+                notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                Some(PathOp::watch_non_recursive(&locked)),
+                Vec::new(),
+            ));
+        state
+            .watcher
+            .errors
+            .push_back(notify::UpdatePathsError::new(
+                notify::Error::new(ErrorKind::MaxFilesWatch),
+                Some(PathOp::watch_non_recursive(&locked)),
+                Vec::new(),
+            ));
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(state.failed_watches.contains_key(&locked));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(!state.failed_watches.contains_key(&locked));
+        assert!(
+            state
+                .watch_limit_saturation
+                .as_ref()
+                .unwrap()
+                .unwatched_roots
+                .contains(&locked)
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        state.clear_watch_limit_saturation();
+        assert!(state.has_unwatched_existing_root());
+
+        // Re-cache `0o700`, then retry due to `stale_paths` hitting `origin: None`: stale entry
+        // must be pruned before `apply_watch_updates`.
+        state
+            .watcher
+            .errors
+            .push_back(notify::UpdatePathsError::new(
+                notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                Some(PathOp::watch_non_recursive(&locked)),
+                Vec::new(),
+            ));
+        state
+            .watcher
+            .errors
+            .push_back(notify::UpdatePathsError::new(
+                notify::Error::new(ErrorKind::WatchStartFailed),
+                None,
+                Vec::new(),
+            ));
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(state.failed_watches.contains_key(&locked));
+        state
+            .sync(false, &BTreeSet::from([locked.clone()]))
+            .unwrap();
+        assert!(!state.failed_watches.contains_key(&locked));
+    }
+
+    #[test]
+    fn vanished_root_failing_path_not_found_is_not_cached_in_failed_watches() {
+        struct RemoveOnWatchWatcher {
+            remove_target: Option<PathBuf>,
+            always_path_not_found: bool,
+        }
+
+        impl Watcher for RemoveOnWatchWatcher {
+            fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+                unreachable!()
+            }
+            fn watch(&mut self, _: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+                unreachable!()
+            }
+            fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+                unreachable!()
+            }
+            fn update_paths(
+                &mut self,
+                ops: Vec<PathOp>,
+            ) -> std::result::Result<(), notify::UpdatePathsError> {
+                if let Some(target) = self.remove_target.take() {
+                    fs::remove_dir(&target).unwrap();
+                    return Err(notify::UpdatePathsError::new(
+                        notify::Error::path_not_found(),
+                        ops.into_iter().next(),
+                        Vec::new(),
+                    ));
+                }
+                if self.always_path_not_found {
+                    return Err(notify::UpdatePathsError::new(
+                        notify::Error::path_not_found(),
+                        ops.into_iter().next(),
+                        Vec::new(),
+                    ));
+                }
+                Ok(())
+            }
+            fn kind() -> notify::WatcherKind {
+                notify::WatcherKind::NullWatcher
+            }
+        }
+
+        let scratch = Scratch::new();
+        let root = scratch.mkdir("ephemeral");
+        let settings_toml = format!("[[projects.roots]]\npath = {:?}\ndepth = 1\n", root);
+        let (mut state, _settings_watcher) = test_watch_state(
+            &scratch,
+            &settings_toml,
+            RemoveOnWatchWatcher {
+                remove_target: Some(root.clone()),
+                always_path_not_found: false,
+            },
+        );
+
+        // Directory disappears during `update_paths` and returns `PathNotFound`: must not cache
+        // the vanished directory's `pre_add_sigs` entry.
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(!state.active_watches.contains_key(&root));
+        assert!(!state.failed_watches.contains_key(&root));
+
+        // Recreating the directory and syncing watches it cleanly.
+        fs::create_dir(&root).unwrap();
+        assert!(state.has_unwatched_existing_root());
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(state.active_watches.contains_key(&root));
+
+        // By contrast, an unchanged existing directory returning `PathNotFound` (e.g. FSEvents
+        // `path_to_cfstring_ref`) is still cached and suppressed.
+        state.active_watches.remove(&root);
+        state.watcher.always_path_not_found = true;
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(state.failed_watches.contains_key(&root));
+        assert!(!state.has_unwatched_existing_root());
     }
 
     #[test]
