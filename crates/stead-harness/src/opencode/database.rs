@@ -243,21 +243,31 @@ impl AskedSummary {
         }
     }
 
-    /// Whether its run went on to answer after it. opencode ends one only after a step whose
-    /// parent is the last user message of any kind, so it answers if it got another before the
-    /// step ended. Not if the last of them requests a compaction and was made after the step: the
-    /// run does that one next, and ends with it.
+    /// Whether its run went on to answer after it.
     fn went_on_to_answer(&self, ended_at: i64, messages: &[V1Message]) -> bool {
-        messages
-            .iter()
-            .enumerate()
-            .skip_while(|(_, message)| message.id != self.parent)
-            .skip(1)
-            .filter(|(_, message)| message.is_user())
-            .take_while(|(_, user)| user.created < ended_at)
-            .last()
-            .is_some_and(|(index, last)| last.request().is_none() || index < self.index)
+        went_on_to_answer(messages, self.index, &self.parent, ended_at)
     }
+}
+
+/// Whether a 1.x summary step's run went on to answer after it. opencode ends one only after a
+/// step whose parent is the last user message of any kind, so it answers if it got another before
+/// the step ended. Not if the last of them requests a compaction and was made after the step: the
+/// run does that one next, and ends with it.
+fn went_on_to_answer(
+    messages: &[V1Message],
+    summary_index: usize,
+    parent: &str,
+    ended_at: i64,
+) -> bool {
+    messages
+        .iter()
+        .enumerate()
+        .skip_while(|(_, message)| message.id != parent)
+        .skip(1)
+        .filter(|(_, message)| message.is_user())
+        .take_while(|(_, user)| user.created < ended_at)
+        .last()
+        .is_some_and(|(index, last)| last.request().is_none() || index < summary_index)
 }
 
 /// The parts of one message: when the last of them changed, and each one's data.
@@ -382,14 +392,18 @@ struct V1Row {
     compaction: Option<Compaction>,
 }
 
-/// What became of a compaction that 1.x started itself after a step.
+/// What became of a compaction that 1.x ran after a step.
 enum Compaction {
     /// It wrote its summary after the step overflowed the context, which explains why the step
     /// records neither a `finish` nor an error. One written after another step says nothing of
     /// that step.
     SummarizedOverflow,
-    /// Its summary step ended without writing one, which ended the run. `overflow` says whether
-    /// the step overflowed the context, rather than recorded a `finish`.
+    /// One that the user asked for while a step that called a tool still ran wrote its summary,
+    /// with no prompt or report left unanswered after the run was last seen going.
+    Completed { at: i64 },
+    /// Its summary step ended without writing one, or wrote one after a prompt or report arrived
+    /// once the step ended, which ended the run. `overflow` says whether the step overflowed the
+    /// context, rather than recorded a `finish`.
     Stopped {
         overflow: bool,
         at: i64,
@@ -402,7 +416,8 @@ struct Summary {
     /// The message its run took it on, which is the compaction's request unless 1.x does the
     /// compaction again.
     parent: String,
-    written: bool,
+    finish: Option<String>,
+    has_error: bool,
     error: Option<Failure>,
 }
 
@@ -422,20 +437,27 @@ impl Assistant {
         // The run went on to the compaction, and ended with its summary step, which the import
         // leaves out. So the step ends when and as that one did. A later run can start one too,
         // after a step that stopped opencode, which says nothing of that step.
-        if let Some(Compaction::Stopped {
-            overflow,
-            at,
-            error,
-        }) = &row.compaction
-            && if *overflow {
+        match &row.compaction {
+            Some(Compaction::Completed { at }) if self.goes_on_after_its_calls() => {
+                self.completed_at = Some(*at);
+                self.finish = Some("stop".to_owned());
+                self.error = None;
+            }
+            Some(Compaction::Stopped {
+                overflow,
+                at,
+                error,
+            }) if if *overflow {
                 self.ended_without_a_reason()
             } else {
                 self.goes_on_after_its_calls()
+            } =>
+            {
+                self.completed_at = Some(*at);
+                self.finish = None;
+                self.error = error.clone();
             }
-        {
-            self.completed_at = Some(*at);
-            self.finish = None;
-            self.error = error.clone();
+            _ => {}
         }
         let went_on = matches!(row.compaction, Some(Compaction::SummarizedOverflow));
         self.cut_off = !went_on && self.ended_without_a_reason();
@@ -836,101 +858,259 @@ impl<'a> Database<'a> {
             return Ok(BTreeMap::new());
         }
         let mut by_the_model = BTreeSet::new();
+        let mut awaiting = BTreeSet::new();
+        // Each compaction request in 1.x's rows, by message id.
+        let mut requests: BTreeMap<String, CompactionRequest> = BTreeMap::new();
         // Whether each compaction that 1.x started itself was for an overflow, by its request.
         let mut auto_requests = BTreeMap::new();
-        for (message, kind, overflow) in self.rows(
-            "SELECT message_id, data ->> '$.type', data ->> '$.overflow' IS 1 FROM part \
-             WHERE session_id = ?1 \
-             AND CASE WHEN json_valid(data) THEN data ->> '$.type' = 'step-start' \
-             OR (data ->> '$.type' = 'compaction' AND data ->> '$.auto') END",
+        for (message, kind, is_auto, is_asked, overflow, tail_start, awaits) in self.rows(
+            "SELECT message_id, data ->> '$.type', \
+             json_type(data, '$.auto') IS 'true', \
+             json_type(data, '$.auto') IS 'false', \
+             data ->> '$.overflow' IS 1, \
+             data ->> '$.tail_start_id', \
+             CASE WHEN data ->> '$.type' = 'text' THEN \
+                 (json_type(data, '$.synthetic') IS NOT 'true' \
+                  AND json_type(data, '$.ignored') IS NOT 'true' \
+                  AND json_type(data, '$.text') = 'text' \
+                  AND data ->> '$.text' != '') \
+                 OR (json_type(data, '$.synthetic') = 'true' \
+                     AND json_type(data, '$.text') = 'text' \
+                     AND data ->> '$.text' GLOB '<task id=*') \
+             END IS 1 \
+             FROM part \
+             WHERE session_id = ?1 AND json_valid(data) \
+             AND (data ->> '$.type' IN ('step-start', 'compaction', 'file', 'subtask') \
+             OR (data ->> '$.type' = 'text' AND message_id IN ( \
+                 SELECT id FROM message WHERE session_id = ?1 \
+                 AND json_valid(data) AND data ->> '$.role' = 'user'))) \
+             ORDER BY message_id, id",
             params![session.id],
             |row| {
+                let tail_start = row.get_ref(5)?.as_str().ok().map(str::to_owned);
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
+                    tail_start,
+                    row.get::<_, bool>(6)?,
                 ))
             },
         )? {
-            if kind == "step-start" {
-                by_the_model.insert(message);
-            } else {
-                auto_requests.insert(message, overflow);
+            match kind.as_str() {
+                "step-start" => {
+                    by_the_model.insert(message);
+                }
+                "compaction" => {
+                    // Match `V1Message::new`, which keeps the first compaction part.
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        requests.entry(message.clone())
+                    {
+                        slot.insert(CompactionRequest {
+                            is_asked,
+                            tail_start,
+                        });
+                        if is_auto {
+                            auto_requests.insert(message, overflow);
+                        }
+                    }
+                }
+                "file" | "subtask" => {
+                    awaiting.insert(message);
+                }
+                _ if awaits => {
+                    awaiting.insert(message);
+                }
+                _ => {}
             }
         }
 
         // In the order opencode runs them, so that the step a request follows comes before it.
         let messages = self.rows(
-            "SELECT id, data ->> '$.time.completed', data ->> '$.role' IS 'assistant', \
+            "SELECT id, time_created, data ->> '$.time.completed', \
+             data ->> '$.role' IS 'assistant', data ->> '$.role' IS 'user', \
              CASE WHEN data ->> '$.summary' = 1 THEN data ->> '$.parentID' END, \
-             data ->> '$.finish' IS NOT NULL, data -> '$.error' \
+             data ->> '$.finish', data -> '$.error' \
              FROM message WHERE session_id = ?1 AND json_valid(data) ORDER BY time_created, id",
             params![session.id],
             |row| {
+                let id: String = row.get(0)?;
+                let created: i64 = row.get(1)?;
                 // What isn't a time leaves 2.x's date to stand.
-                let ended = row.get_ref(1)?.as_i64().ok();
-                let parent = row.get_ref(3)?.as_str().ok().map(str::to_owned);
-                let finished: bool = row.get(4)?;
-                let error = row.get::<_, Option<String>>(5)?;
+                let ended = row.get_ref(2)?.as_i64().ok();
+                let is_step: bool = row.get(3)?;
+                let is_user: bool = row.get(4)?;
+                let parent = row.get_ref(5)?.as_str().ok().map(str::to_owned);
+                let finish = row.get_ref(6)?.as_str().ok().map(str::to_owned);
+                let error = row.get::<_, Option<String>>(7)?;
+                let has_finish = finish.is_some();
                 let summary = parent.map(|parent| {
                     // An error of JSON's `null` is none.
                     let error = error.filter(|error| error != "null");
                     Summary {
                         parent,
-                        written: finished && error.is_none(),
+                        finish,
+                        has_error: error.is_some(),
                         error: error
                             .and_then(|error| serde_json::from_str::<V1Error>(&error).ok())
                             .map(Failure::from),
                     }
                 });
-                Ok((
-                    row.get::<_, String>(0)?,
-                    ended,
-                    row.get::<_, bool>(2)?,
-                    summary,
-                ))
+                Ok((id, created, ended, is_step, is_user, has_finish, summary))
             },
         )?;
-        // What became of each such compaction, by its request.
-        let mut compactions = BTreeMap::new();
-        for (_, ended, _, summary) in &messages {
-            let Some(summary) = summary else { continue };
-            let Some(&overflow) = auto_requests.get(&summary.parent) else {
-                continue;
-            };
-            let compaction = match *ended {
-                _ if summary.written && overflow => Compaction::SummarizedOverflow,
-                Some(at) if !summary.written => {
-                    let error = summary.error.clone();
-                    Compaction::Stopped {
-                        overflow,
-                        at,
-                        error,
+        // A revert, committed or staged, takes back every message from there on.
+        let live_len = messages
+            .iter()
+            .position(|(id, ..)| {
+                [reverted_from, session.revert.as_deref()].contains(&Some(id.as_str()))
+            })
+            .unwrap_or(messages.len());
+        let live = &messages[..live_len];
+        let v1_messages: Vec<V1Message> = live
+            .iter()
+            .map(|(id, created, _, _, is_user, has_finish, summary)| {
+                let kind = if *is_user {
+                    V1Kind::User {
+                        request: requests.remove(id),
+                    }
+                } else {
+                    V1Kind::Step {
+                        has_finish: *has_finish,
+                        summary_on: summary.as_ref().map(|summary| summary.parent.clone()),
+                    }
+                };
+                V1Message {
+                    id: id.clone(),
+                    created: *created,
+                    kind,
+                }
+            })
+            .collect();
+
+        // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls:
+        // keep track of when the run was last seen going and whether a prompt or report arrived
+        // since it ended, because 2.x's import drops every summary step.
+        let mut after_step = BTreeMap::new();
+        let mut last_step: Option<(&str, Option<i64>)> = None;
+        let mut seen: Option<i64> = None;
+        let mut waiting: Option<i64> = None;
+        let mut saw_waiting_after_end = false;
+        for (index, (id, created, ended, is_step, is_user, _, summary)) in live.iter().enumerate() {
+            if *is_step {
+                let Some(summary) = summary else {
+                    last_step = Some((id.as_str(), *ended));
+                    seen = *ended;
+                    waiting = None;
+                    saw_waiting_after_end = false;
+                    continue;
+                };
+                if let Some(asked) = asked_at(&v1_messages[..index], &summary.parent) {
+                    let Some((step_id, _)) = last_step else {
+                        continue;
+                    };
+                    let Some(at_seen) = seen.filter(|&at_seen| asked < at_seen) else {
+                        continue;
+                    };
+                    let completes = waiting.is_none_or(|sent| sent < at_seen);
+                    let ended_at =
+                        summary_end(summary.finish.as_deref(), summary.has_error, *ended);
+                    match ended_at {
+                        Some(at) if went_on_to_answer(&v1_messages, index, &summary.parent, at) => {
+                            if !saw_waiting_after_end {
+                                seen = Some(at_seen.max(at));
+                            }
+                        }
+                        Some(at) if completes => {
+                            after_step
+                                .entry(step_id.to_owned())
+                                .or_insert(Compaction::Completed { at });
+                            last_step = None;
+                        }
+                        Some(at) => {
+                            after_step
+                                .entry(step_id.to_owned())
+                                .or_insert(Compaction::Stopped {
+                                    overflow: false,
+                                    at,
+                                    error: None,
+                                });
+                            last_step = None;
+                        }
+                        None => match *ended {
+                            Some(at)
+                                if summary.has_error
+                                    || summary.finish.as_deref() != Some("tool-calls") =>
+                            {
+                                after_step.entry(step_id.to_owned()).or_insert(
+                                    Compaction::Stopped {
+                                        overflow: false,
+                                        at,
+                                        error: summary.error.clone(),
+                                    },
+                                );
+                                last_step = None;
+                            }
+                            Some(at) => {
+                                if !saw_waiting_after_end {
+                                    seen = Some(at_seen.max(at));
+                                }
+                            }
+                            None => last_step = None,
+                        },
+                    }
+                } else if let Some(&overflow) = auto_requests.get(&summary.parent) {
+                    let Some((step_id, _)) = last_step else {
+                        continue;
+                    };
+                    let written = summary.finish.is_some() && !summary.has_error;
+                    match *ended {
+                        _ if written && overflow => {
+                            after_step
+                                .entry(step_id.to_owned())
+                                .or_insert(Compaction::SummarizedOverflow);
+                            if let Some(at) = *ended
+                                && !saw_waiting_after_end
+                            {
+                                seen = seen.map(|at_seen| at_seen.max(at));
+                            }
+                        }
+                        _ if written => {
+                            if let Some(at) = *ended
+                                && !saw_waiting_after_end
+                            {
+                                seen = seen.map(|at_seen| at_seen.max(at));
+                            }
+                        }
+                        Some(at) => {
+                            after_step
+                                .entry(step_id.to_owned())
+                                .or_insert(Compaction::Stopped {
+                                    overflow,
+                                    at,
+                                    error: summary.error.clone(),
+                                });
+                            last_step = None;
+                        }
+                        None => last_step = None,
                     }
                 }
-                _ => continue,
-            };
-            compactions.insert(&summary.parent, compaction);
-        }
-        let mut after_step = BTreeMap::new();
-        let mut last_step = None;
-        for (id, _, is_step, _) in &messages {
-            // A revert, committed or staged, takes back every compaction asked for from there on.
-            if [reverted_from, session.revert.as_deref()].contains(&Some(id.as_str())) {
-                break;
-            }
-            if *is_step {
-                last_step = Some(id);
-            } else if let Some(compaction) = compactions.remove(id)
-                && let Some(step) = last_step
-            {
-                after_step.insert(step.clone(), compaction);
+            } else if *is_user && awaiting.contains(id) {
+                waiting = waiting.max(Some(*created));
+                if last_step
+                    .and_then(|(_, ended)| ended)
+                    .is_some_and(|end| *created >= end)
+                {
+                    saw_waiting_after_end = true;
+                }
             }
         }
 
         Ok(messages
             .iter()
-            .map(|(id, ended, ..)| {
+            .map(|(id, _, ended, ..)| {
                 let row = V1Row {
                     ended: *ended,
                     by_the_model: by_the_model.contains(id),
@@ -1167,9 +1347,17 @@ fn is_dropped(id: &str, data: &Value, parts: &[String], commands: &BTreeSet<Stri
 /// When a 1.x summary step ended, if it wrote its summary. Not if it finished to call a tool or
 /// for an unknown reason, as opencode then goes on.
 fn run_end_after_summary(data: &Value) -> Option<i64> {
-    let finish = data["finish"].as_str()?;
-    let stops = data["error"].is_null() && !["tool-calls", "unknown"].contains(&finish);
-    completed_at(data).filter(|_| stops)
+    summary_end(
+        data["finish"].as_str(),
+        !data["error"].is_null(),
+        completed_at(data),
+    )
+}
+
+fn summary_end(finish: Option<&str>, has_error: bool, completed_at: Option<i64>) -> Option<i64> {
+    let finish = finish?;
+    let stops = !has_error && !["tool-calls", "unknown"].contains(&finish);
+    completed_at.filter(|_| stops)
 }
 
 /// Marks the steps of a 1.x session that were cut off. A step that overflowed the context is
