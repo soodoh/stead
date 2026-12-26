@@ -585,6 +585,7 @@ fn blanked(
         // The account's usage limits.
         "rate_limit_info" if kind == "rate_limit_event" => "{}",
         "signature" if kind == "thinking" || kind == "signature_delta" => "\"signature\"",
+        "thoughtSignature" if value.starts_with('"') => "\"signature\"",
         "data" if kind == "redacted_thinking" => "\"redacted\"",
         // What opencode keeps of a provider's encrypted reasoning.
         "reasoningDetails" => "[]",
@@ -1091,6 +1092,47 @@ mod tests {
     }
 
     #[test]
+    fn session_files_share_placeholders_and_keep_their_clocks() {
+        let parent = "e5d18f9b-c993-4e60-91b3-803f7b0531cd";
+        let child = "d66eb57c-fc2b-49cc-bff7-ec9406965fe1";
+        let files = [
+            (
+                "chats/session-1.jsonl".to_owned(),
+                format!(
+                    r#"{{"sessionId":"{parent}","agentId":"{child}","timestamp":"2026-12-22T06:05:21.486Z"}}"#
+                ) + "\n",
+            ),
+            (
+                format!("chats/{parent}/{child}.jsonl"),
+                format!(r#"{{"sessionId":"{child}","thoughtSignature":"EqMBCkYICxgC"}}"#) + "\n",
+            ),
+            (".project_root".to_owned(), "/tmp/rec-1/work".to_owned()),
+        ];
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let first = "00000000-0000-4000-8000-000000000001";
+        let second = "00000000-0000-4000-8000-000000000002";
+
+        let scrubbed = super::session_files(&files, &literals).unwrap();
+
+        assert_eq!(
+            scrubbed,
+            [
+                (".project_root".to_owned(), "/work".to_owned()),
+                (
+                    format!("chats/{first}/{second}.jsonl"),
+                    format!(r#"{{"sessionId":"{second}","thoughtSignature":"signature"}}"#) + "\n",
+                ),
+                (
+                    "chats/session-1.jsonl".to_owned(),
+                    format!(
+                        r#"{{"sessionId":"{first}","agentId":"{second}","timestamp":"2026-12-22T06:05:21.486Z"}}"#
+                    ) + "\n",
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn copilot_files_share_placeholders_and_lose_prompts_but_keep_clocks() {
         let session = "e5d18f9b-c993-4e60-91b3-803f7b0531cd";
         let file = |name: &str, text: String| (name.to_owned(), text);
@@ -1187,6 +1229,24 @@ mod tests {
         }
         assert!(checked >= 3, "found only {checked} session files");
         checked = 0;
+        // Gemini CLI's fixtures are sets of session files too, one for each scenario.
+        let gemini = root.join("gemini");
+        for version in std::fs::read_dir(&gemini).unwrap() {
+            for scenario in std::fs::read_dir(version.unwrap().path()).unwrap() {
+                let scenario = scenario.unwrap().path();
+                if !scenario.is_dir() {
+                    continue;
+                }
+                let files = files_under(&scenario, &scenario);
+                assert_eq!(
+                    super::session_files(&files, &[]).unwrap(),
+                    files,
+                    "{}",
+                    scenario.display()
+                );
+                checked += files.len();
+            }
+        }
         // Copilot's session files share their placeholders, so each home is scrubbed as one.
         let copilot = root.join("copilot");
         for version in std::fs::read_dir(&copilot).unwrap() {
@@ -1210,11 +1270,13 @@ mod tests {
             );
             checked += files.len();
         }
+        assert!(checked >= 5, "found only {checked} session files");
+        checked = 0;
         let mut dirs = vec![root];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                if path == copilot {
+                if path == copilot || path == gemini {
                     continue;
                 }
                 if path.is_dir() {
