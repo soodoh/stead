@@ -165,6 +165,18 @@ pub fn take_back(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Resu
     Ok(removed > 0)
 }
 
+/// Whether the Thread's adapter can still be given every one of these commands.
+pub fn has_all(connection: &Connection, command_ids: &[CommandId]) -> rusqlite::Result<bool> {
+    let mut find =
+        connection.prepare_cached("SELECT EXISTS (SELECT 1 FROM outbox WHERE command_id = ?1)")?;
+    for command_id in command_ids {
+        if !find.query_row([command_id.as_str()], |row| row.get(0))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Takes out everything that the Thread's Harness is still to be sent.
 pub fn clear(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM outbox WHERE thread_id = ?1")?

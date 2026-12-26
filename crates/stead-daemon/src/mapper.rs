@@ -915,8 +915,7 @@ pub fn map_external_events(
 /// of them, or one echoed since the last Turn, gets no Turn from the Harness any more. So all
 /// of these get one here, which names each of them and ends at once with the same outcome. A
 /// message that is kept gets no entry, and one that the Harness was asked to give back counts as
-/// withdrawn. `problem` says why there was no process at all, and the
-/// Thread log tells the user.
+/// withdrawn. `problem` says why there was no process at all, and the Thread log tells the user.
 pub fn process_ended(
     state: MappingState,
     outcome: log::TurnOutcome,

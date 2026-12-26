@@ -354,17 +354,15 @@ impl Runner {
             };
             // Commit anything our live process just wrote before checking disk for external
             // writes or starting a new Turn, so a Turn the Harness started itself is recorded as
-            // live first.
+            // live first. A message also never shares a batch with records because its delivery can
+            // be aborted, which would lose them.
             if !arrived.records.is_empty()
-                && agenda.replacement == Replacement::NotNeeded
-                && let Some(first_prompt) = agenda
-                    .commands
-                    .iter()
-                    .position(|command| matches!(command.body, CommandBody::Prompt { .. }))
+                && agenda.replacement != Replacement::Stopped
+                && let Some(first_message) = agenda.commands.iter().position(is_message)
             {
-                let before_prompt = agenda.commands.drain(..first_prompt).collect();
+                let before_message = agenda.commands.drain(..first_message).collect();
                 let records = std::mem::take(&mut arrived.records);
-                self.ingest(&mut process, records, before_prompt, writer, None, false)?;
+                self.ingest(&mut process, records, before_message, writer, None, false)?;
                 progress.retry = FIRST_RETRY;
                 if arrived.disconnected {
                     return Ok(Attempt::Disconnected);
@@ -517,7 +515,8 @@ impl Runner {
     ///
     /// When `commands` includes a [`CommandBody::Prompt`], the write transaction re-verifies that
     /// this holder still owns an eligible, non-stale process before committing or sending bytes,
-    /// closing the TOCTOU window against concurrent catch-up or session/profile changes.
+    /// closing the TOCTOU window against concurrent catch-up or session/profile changes. It also
+    /// re-verifies that the user hasn't taken back any of the messages meanwhile.
     fn ingest(
         &self,
         process: &mut Process,
@@ -533,6 +532,11 @@ impl Runner {
         let delivering_prompt = commands
             .iter()
             .any(|command| matches!(command.body, CommandBody::Prompt { .. }));
+        let messages: Vec<CommandId> = commands
+            .iter()
+            .filter(|command| is_message(command))
+            .map(|command| command.id.clone())
+            .collect();
         let cursor_before = process.cursor;
         let state_before = only_if_changed
             .then(|| process.adapter.save_state())
@@ -556,6 +560,7 @@ impl Runner {
                 &holder_id,
                 &current_profiles,
                 delivering_prompt,
+                &messages,
                 batch,
                 now,
             )
@@ -636,8 +641,9 @@ impl Runner {
 enum IngestOutcome {
     /// The batch committed and any adapter inputs were sent to the holder.
     Committed,
-    /// Prompt delivery was aborted because the process became ineligible (stale, leaving its
-    /// session, or outdated). The adapter was restored to its saved state.
+    /// The delivery of a message was aborted because the user took it back, or, for a prompt,
+    /// because the process became ineligible (stale, leaving its session, or outdated). The adapter
+    /// was restored to its saved state.
     Aborted,
     /// The Thread or this holder's session process is no longer in the database.
     ProcessGone,
@@ -650,17 +656,40 @@ enum IngestTx {
     ProcessGone,
 }
 
+/// Whether the command sends a message to the agent.
+fn is_message(command: &Command) -> bool {
+    matches!(
+        command.body,
+        CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+    )
+}
+
 /// Commits `batch` in `tx`, or aborts when `delivering_prompt` is true and the current session
-/// process is no longer eligible to receive a prompt.
+/// process is no longer eligible to receive a prompt, or when one of the `messages` it gives the
+/// adapter was taken back.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "it is one step of `ingest`, split off to run without a holder in tests"
+)]
 fn apply_batch(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     holder_id: &HolderId,
     profiles: &Profiles,
     delivering_prompt: bool,
+    messages: &[CommandId],
     batch: Batch,
     now: Timestamp,
 ) -> rusqlite::Result<IngestTx> {
+    if !outbox::has_all(tx, messages)? {
+        let session = harness_sessions::current_optional(tx, thread_id)?;
+        return Ok(match session.and_then(|session| session.process) {
+            Some(process) if process.holder_id == *holder_id => {
+                IngestTx::Aborted(process.adapter_state)
+            }
+            _ => IngestTx::ProcessGone,
+        });
+    }
     if delivering_prompt {
         if threads::get(tx, thread_id)?.is_none() {
             return Ok(IngestTx::ProcessGone);
@@ -1067,7 +1096,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_delivery_aborts_atomically_when_process_becomes_stale_or_leaves_session() {
+    fn prompt_delivery_aborts_atomically_when_the_process_or_the_message_is_no_longer_for_it() {
         use std::sync::Arc;
 
         use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
@@ -1192,7 +1221,12 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, true, batch, now)
+                let messages = [prompt.id.clone()];
+                move |tx| {
+                    apply_batch(
+                        tx, &thread_id, &holder_id, &profiles, true, &messages, batch, now,
+                    )
+                }
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
@@ -1219,15 +1253,24 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, true, batch, now)
+                let messages = [prompt.id.clone()];
+                move |tx| {
+                    apply_batch(
+                        tx, &thread_id, &holder_id, &profiles, true, &messages, batch, now,
+                    )
+                }
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(_)));
 
-        // 3. When the process is clean and eligible, prompt delivery commits normally.
+        // 3. The user takes the message back once the adapter has it -> it is not sent.
         db.write({
-            let thread_id = thread_id.clone();
-            move |tx| threads::set_next_session(tx, &thread_id, None)
+            let (thread_id, prompt) = (thread_id.clone(), prompt.clone());
+            move |tx| {
+                threads::set_next_session(tx, &thread_id, None)?;
+                assert!(outbox::take_back(tx, &prompt.id)?);
+                Ok(())
+            }
         })
         .unwrap();
         let batch = make_batch(&saved_adapter);
@@ -1236,7 +1279,36 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, true, batch, now)
+                let messages = [prompt.id.clone()];
+                move |tx| {
+                    apply_batch(
+                        tx, &thread_id, &holder_id, &profiles, true, &messages, batch, now,
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
+        let unwritten = db.read(|c| outbox::unwritten(c, &thread_id)).unwrap();
+        assert!(unwritten.is_empty(), "the message must not come back");
+        db.write({
+            let (thread_id, prompt) = (thread_id.clone(), prompt.clone());
+            move |tx| outbox::push(tx, &thread_id, &prompt)
+        })
+        .unwrap();
+
+        // 4. When the process is clean and eligible, prompt delivery commits normally.
+        let batch = make_batch(&saved_adapter);
+        let (outcome, _) = db
+            .write_unpublished({
+                let thread_id = thread_id.clone();
+                let holder_id = holder_id.clone();
+                let profiles = profile_source.current();
+                let messages = [prompt.id.clone()];
+                move |tx| {
+                    apply_batch(
+                        tx, &thread_id, &holder_id, &profiles, true, &messages, batch, now,
+                    )
+                }
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Committed(_)));
@@ -1535,7 +1607,16 @@ mod tests {
             let holder_id = holder_id.clone();
             let profiles = profile_source.current();
             move |tx| {
-                apply_batch(tx, &thread_id, &holder_id, &profiles, false, batch1, now)?;
+                apply_batch(
+                    tx,
+                    &thread_id,
+                    &holder_id,
+                    &profiles,
+                    false,
+                    &[],
+                    batch1,
+                    now,
+                )?;
                 Ok(())
             }
         })
@@ -1637,7 +1718,14 @@ mod tests {
             let profiles = profile_source.current();
             move |tx| {
                 apply_batch(
-                    tx, &thread_id, &holder_id, &profiles, false, exit_batch, now,
+                    tx,
+                    &thread_id,
+                    &holder_id,
+                    &profiles,
+                    false,
+                    &[],
+                    exit_batch,
+                    now,
                 )?;
                 Ok(())
             }

@@ -614,7 +614,7 @@ fn withdraw(
 ) -> rusqlite::Result<Outcome> {
     loop {
         let settled_before = withdrawals.count();
-        let (key, thread_id, item_id) = (key.clone(), thread_id.clone(), item_id.clone());
+        let (thread_id, item_id) = (thread_id.clone(), item_id.clone());
         let profiles = profiles.current();
         let settled = database.write(move |tx| {
             if let Some(outcome) = dedupe::current(tx, &key, now)? {

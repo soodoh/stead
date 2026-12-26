@@ -293,7 +293,12 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open";
+
+/**
+ * What becomes of a message that is sent while a Thread works.
+ */
+export type FollowUp = "steer" | "queue";
 
 /**
  * The program currently in a Terminal's PTY foreground process group.
@@ -505,7 +510,11 @@ text: string,
 /**
  * Files sent with the message.
  */
-attachments: Array<Attachment>, } | { "type": "assistant_message", 
+attachments: Array<Attachment>, 
+/**
+ * Whether it was taken back before the agent read it, so the agent never will.
+ */
+withdrawn?: boolean | null, } | { "type": "assistant_message", 
 /**
  * The text so far.
  */
@@ -841,7 +850,7 @@ anchor: HarnessAnchor, } | { "type": "set_turn",
 /**
  * The Turn.
  */
-turn_id: TurnId, } | { "type": "resolve", 
+turn_id: TurnId, } | { "type": "withdraw" } | { "type": "resolve", 
 /**
  * The answer and who gave it.
  */
@@ -1038,6 +1047,19 @@ min_choices?: number | null,
 max_choices?: number | null, };
 
 /**
+ * One message in a [`ThreadQueue`].
+ */
+export type QueuedMessage = { 
+/**
+ * Its id, which its `user_message` item gets once it is sent.
+ */
+id: ItemId, 
+/**
+ * The message text.
+ */
+text: string, };
+
+/**
  * Why the server refused a [`Hello`].
  */
 export type RejectReason = { "type": "major_mismatch" } | { "type": "build_mismatch", 
@@ -1159,11 +1181,76 @@ thread_id: ThreadId,
 /**
  * The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
  */
-text: string, } | { "type": "thread_interrupt", 
+text: string, 
+/**
+ * What becomes of it while the Thread works. Without this, `threads.follow_up` in
+ * Steady's settings says so.
+ */
+follow_up?: FollowUp | null, } | { "type": "thread_interrupt", 
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "thread_set_options", 
+thread_id: ThreadId, } | { "type": "thread_interrupt_and_send", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
+ */
+text: string, } | { "type": "thread_stop", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_message_withdraw", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The message's `user_message` item.
+ */
+item_id: ItemId, } | { "type": "thread_queue_edit", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The queued message.
+ */
+item_id: ItemId, 
+/**
+ * Its new text: not blank, and at most [`MAX_MESSAGE_LEN`] long.
+ */
+text: string, } | { "type": "thread_queue_cancel", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The queued message.
+ */
+item_id: ItemId, } | { "type": "thread_queue_move", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The queued message.
+ */
+item_id: ItemId, 
+/**
+ * The queued message that it comes right before, or `None` for the end of the queue.
+ */
+before?: ItemId | null, } | { "type": "thread_queue_send_now", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The queued message.
+ */
+item_id: ItemId, } | { "type": "thread_set_options", 
 /**
  * The Thread.
  */
@@ -1459,9 +1546,18 @@ thread: Thread, } | { "type": "thread_list",
  */
 threads: Array<Thread>, } | { "type": "thread_sent", 
 /**
- * The `user_message` item the message became.
+ * The message's `user_message` item. One that is `queued` is in the Thread's
+ * [queue](crate::thread::ThreadQueue) under this id, and gets the item once it is sent.
  */
-item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "thread_options_set", 
+item_id: ItemId, 
+/**
+ * Whether Steady holds the message in the Thread's queue.
+ */
+queued?: boolean | null, } | { "type": "thread_interrupt_requested" } | { "type": "thread_stop_requested" } | { "type": "thread_message_withdrawn", 
+/**
+ * Whether that was in time.
+ */
+outcome: WithdrawalOutcome, } | { "type": "thread_queue_edited" } | { "type": "thread_queue_cancelled" } | { "type": "thread_queue_moved" } | { "type": "thread_options_set", 
 /**
  * The Thread as it is now.
  */
@@ -2195,6 +2291,30 @@ run_id: RunId,
 step: string, };
 
 /**
+ * The messages to a Thread that Steady holds, because they were sent while it worked and don't
+ * steer its Turn. They go out in order, one whenever a Turn ends, and survive a restart.
+ *
+ * So a Pending message is in one of these states:
+ *
+ * - **queued:** it is in here;
+ * - **sent, but unread:** it is a [`UserMessage`](crate::thread_log::ItemKind::UserMessage) item
+ *   without a Turn;
+ * - **read:** that item has its Turn.
+ */
+export type ThreadQueue = { 
+/**
+ * The messages, in the order they go out in.
+ */
+messages: Array<QueuedMessage>, 
+/**
+ * Whether they wait although nothing runs, because the Thread was
+ * [stopped](crate::request::RequestBody::ThreadStop), its Harness couldn't be started, or it
+ * reached a usage limit. The next message that is sent sets them going again, once its Turn
+ * has ended.
+ */
+held?: boolean | null, };
+
+/**
  * What a linked Thread is to the Thread that links it.
  */
 export type ThreadRelation = "delegated";
@@ -2311,3 +2431,8 @@ project_id: ProjectId, } | { "type": "unsupported" };
  * above zero.
  */
 export type Weight = number;
+
+/**
+ * Whether a message was taken back in time, in a [`ResponseBody::ThreadMessageWithdrawn`].
+ */
+export type WithdrawalOutcome = "withdrawn" | "already_read";

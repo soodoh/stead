@@ -16,6 +16,8 @@ use stead_daemon::profile::Profiles;
 use stead_daemon::serve::Options;
 use stead_daemon::session::{Requests, SteadyRequests};
 use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
+use stead_holder::client::HolderClient;
+use stead_holder::protocol::Signal;
 use stead_protocol::Timestamp;
 use stead_protocol::request::{
     ErrorCode, FollowUp, MAX_MESSAGE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
@@ -524,6 +526,114 @@ fn a_queued_message_sent_now_steers() {
         item(&items, &urgent).turn_id,
         Some(turns(&items)[0].clone())
     );
+}
+
+#[test]
+fn a_withdrawal_goes_on_with_the_next_steady() {
+    let home = Home::new();
+    // Claude takes what it is sent, and says nothing about the withdrawal.
+    let stdin = home.paths().state.join("silent-stdin");
+    fs::create_dir_all(home.paths().state).unwrap();
+    home.install(&format!(
+        r#"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{stdin}"
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"claude_code_version":"2.1.348","commands":[],"models":[]}}}}}}\n' "$id";;
+        *Start*)
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s","message":{{"role":"user","content":[]}}}}\n' "$uuid";;
+    esac
+done
+"#,
+        stdin = stdin.display(),
+    ));
+    let was_sent = |text: &str| {
+        let sent = fs::read_to_string(&stdin).unwrap_or_default();
+        sent.contains(text).then_some(())
+    };
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Start");
+    thread.wait_until("the Turn", |items| turns(items).len() == 1);
+    let (steer, queued) = send(&thread, "Take this back", None);
+    assert!(!queued);
+    wait_for("the steer", || was_sent("Take this back"));
+    let request = thread.client.request(RequestBody::ThreadMessageWithdraw {
+        thread_id: thread.thread_id.clone(),
+        item_id: steer.clone(),
+    });
+    wait_for("the withdrawal", || was_sent("cancel_async_message"));
+
+    // The client asks the next Steady by itself, which finds the withdrawal still open.
+    drop(steady);
+    let _steady = home.start(options(&home));
+    end_holders(&home);
+    let withdrawn = ResponseBody::ThreadMessageWithdrawn {
+        outcome: WithdrawalOutcome::Withdrawn,
+    };
+    let answer = outcome(&thread.client, request);
+    assert_eq!(answer, Outcome::Result(withdrawn));
+    let items = thread.wait_for_turns(1);
+    assert_eq!(item(&items, &steer).turn_id, None);
+    let sent = fs::read_to_string(&stdin).unwrap();
+    assert_eq!(sent.matches("Take this back").count(), 1);
+    assert_eq!(sent.matches("cancel_async_message").count(), 1);
+}
+
+#[test]
+fn a_harness_that_cannot_start_does_not_use_up_the_queue() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
+        .with_turn(says("Never said"));
+    let claude = FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Start");
+    wait_for("the prompt", || claude.was_sent("Start").then_some(()));
+    // The change has the next message launch another process, which there is no program for.
+    let options = ThreadOptions {
+        model: Some("opus".to_owned()),
+        ..ThreadOptions::default()
+    };
+    enqueue(&thread, "First");
+    enqueue(&thread, "Second");
+    enqueue(&thread, "Third");
+    thread.set(options);
+    fs::remove_file(home.claude()).unwrap();
+    end_holders(&home);
+
+    // The first message meets the missing program, and the others wait for the user.
+    let items = thread.wait_for_turns(2);
+    let failed = TurnOutcome::Failed;
+    assert_eq!(outcomes(&items)[1], failed);
+    assert_eq!(messages(&items), ["Start", "First"]);
+    let held = queue(&home, &thread.thread_id).unwrap();
+    assert!(held.held);
+    assert_eq!(queued_texts(&home, &thread.thread_id), ["Second", "Third"]);
+
+    FakeClaude::install(
+        &home,
+        &Scenario::claude()
+            .with_turn(says("One"))
+            .with_turn(says("Two"))
+            .with_turn(says("Three")),
+    );
+    thread.send("Try again");
+    let items = thread.wait_for_turns(5);
+    let sent = ["Start", "First", "Try again", "Second", "Third"];
+    assert_eq!(messages(&items), sent);
+}
+
+/// Kills every Harness.
+fn end_holders(home: &Home) {
+    for socket in home.holder_sockets() {
+        let holder = HolderClient::connect(&socket).unwrap();
+        holder.signal(Signal::Kill).unwrap();
+    }
 }
 
 /// An ACP v1 agent, which can't be steered.

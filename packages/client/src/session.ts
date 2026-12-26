@@ -387,6 +387,13 @@ export function isMutatingRequest(body: RequestBody): boolean {
 			return false;
 		case "thread_create":
 		case "thread_send":
+		case "thread_interrupt_and_send":
+		case "thread_message_withdraw":
+		case "thread_queue_cancel":
+		case "thread_queue_edit":
+		case "thread_queue_move":
+		case "thread_queue_send_now":
+		case "thread_stop":
 		case "thread_interrupt":
 		case "thread_set_options":
 		case "thread_fresh_session":
