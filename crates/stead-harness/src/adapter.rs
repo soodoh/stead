@@ -354,6 +354,9 @@ pub trait Adapter: Sized {
     /// fails when a restored state saves an old value another way, such as under the new name of a
     /// renamed field, until its entry's `migrate` says that this is meant. Delete the frozen
     /// states of a version only when `restore_state` is meant to stop reading it.
+    ///
+    /// The check covers only what a frozen state holds. So a new persisted field or variant comes
+    /// with another frozen state, `v<version>-<what it is>.json`, that has it set.
     const STATE_VERSION: u32;
 
     /// Capabilities statically implemented by this adapter.
