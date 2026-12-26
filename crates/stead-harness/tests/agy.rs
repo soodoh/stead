@@ -2074,6 +2074,7 @@ fn running_subagents_stay_in_sync_across_kill_finish_send_message_and_interrupt(
     );
     let _ = drain_events(&mut adapter);
     // Also split Work 2's PlannerResponse (step 11) and Generic result (step 12) across two polls.
+    // The first one waits for the result.
     append_parent(&[json!({
         "step_index": 11,
         "type": "PLANNER_RESPONSE",
@@ -2081,12 +2082,7 @@ fn running_subagents_stay_in_sync_across_kill_finish_send_message_and_interrupt(
         "created_at": "2026-12-20T18:00:11Z",
         "tool_calls": [{ "name": "send_message", "args": { "Recipient": child, "Message": "Work 2" } }]
     })]);
-    let polled_work1 = adapter.poll_child_work(&reader).unwrap();
-    assert!(polled_work1.iter().any(|e| matches!(
-        &e.kind,
-        EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Completed, .. }
-            if subagent.as_str() == child
-    )));
+    assert!(adapter.poll_child_work(&reader).unwrap().is_empty());
     // Now step 12 (send_message Work 2 result) arrives in a later poll.
     append_parent(&[json!({
         "step_index": 12,
@@ -2095,7 +2091,10 @@ fn running_subagents_stay_in_sync_across_kill_finish_send_message_and_interrupt(
         "created_at": "2026-12-20T18:00:12Z",
         "content": "Sent."
     })]);
-    assert!(adapter.poll_child_work(&reader).unwrap().is_empty());
+    assert_eq!(
+        finished(&adapter.poll_child_work(&reader).unwrap()),
+        [(child.to_owned(), SubagentOutcome::Completed)]
+    );
 
     // Case 3: Interrupting the Turn while `child` is still running (Work 2) drains
     // `running_subagents` and emits `SubagentFinished(Stopped)` before `TurnFinished(Interrupted)`.
@@ -5080,29 +5079,441 @@ fn a_call_that_live_output_never_reports_waits_for_a_later_step_or_the_end() {
     let mut ended = adapter.clone();
     assert_eq!(
         lifecycle(&ended.finish_child_work(&reader).unwrap()),
-        ["child completed"]
+        ["child started", "child completed"]
     );
 
+    feed_live_text(&mut adapter, "parent", 3);
+    let events = adapter.poll_child_work(&reader).unwrap();
+    assert_eq!(lifecycle(&events), ["child started", "child completed"]);
+    // No live call has the id that the transcript gives this one.
+    assert!(matches!(
+        &events[0].kind,
+        EventKind::SubagentStarted { call_id: None, .. }
+    ));
+}
+
+/// Feeds live text of the parent's step `number`.
+fn feed_live_text(adapter: &mut AgyAdapter, session: &str, number: u64) {
     feed_json(
-        &mut adapter,
+        adapter,
         &json!({
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
-                "sessionId": "parent",
+                "sessionId": session,
                 "update": {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": { "type": "text", "text": "Done." },
-                    "messageId": "step-3"
+                    "content": { "type": "text", "text": "Text." },
+                    "messageId": format!("step-{number}")
                 }
             }
         }),
     );
+    let _ = drain_events(adapter);
+}
+
+/// Lists `child` in agy's index of conversations.
+fn index_child(home: &home::Home, child: &str, parent: &str) {
+    let database = home::open(&home.path().join("conversation_summaries.db"));
+    database
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace_uris TEXT NOT NULL,
+                parent_conversation_id TEXT NOT NULL,
+                last_modified_time TEXT NOT NULL,
+                status TEXT NOT NULL,
+                not_fully_idle INTEGER NOT NULL
+            )",
+        )
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'T', '[]', ?2, '2026-12-20T18:00:05Z', 'CASCADE_RUN_STATUS_RUNNING', 1)",
+            [child, parent],
+        )
+        .unwrap();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LiveStop {
+    Kill,
+    KillAll,
+    Interrupt,
+}
+
+impl LiveStop {
+    const ALL: [Self; 3] = [Self::Kill, Self::KillAll, Self::Interrupt];
+
+    fn args(self) -> Value {
+        match self {
+            Self::Kill => json!({ "Action": "kill", "ConversationIds": ["child"] }),
+            Self::KillAll | Self::Interrupt => json!({ "Action": "kill_all" }),
+        }
+    }
+
+    /// Stops everything in the session `parent` live, and returns what came of it.
+    fn feed(self, adapter: &mut AgyAdapter, id: &str) -> Vec<String> {
+        if self == Self::Interrupt {
+            return lifecycle(&interrupt_live(adapter, id));
+        }
+        feed_live_tool(
+            adapter,
+            "parent",
+            id,
+            "manage_subagents",
+            &self.args(),
+            "Killed.",
+        );
+        lifecycle(&drain_events(adapter))
+    }
+
+    /// What the transcript of `parent` says about it, for an interrupt after the next prompt.
+    fn steps(self) -> [Value; 2] {
+        if self == Self::Interrupt {
+            prompt_after_stop_steps()
+        } else {
+            tool_steps("manage_subagents", &self.args(), "Killed.")
+        }
+    }
+}
+
+/// Live output doesn't name `child`, so that it can't say what the stop ended. The transcript says
+/// that `child` had already answered.
+#[test]
+fn a_stop_after_an_unnamed_subagent_finished_keeps_its_result() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "child", "Message": "More" });
+    let send_steps = tool_steps("send_message", &more, "Sent.");
+    for stop in LiveStop::ALL {
+        for resumes in [false, true] {
+            // How many of the steps after the answer the first poll finds.
+            for written in 0..=2 {
+                let case = format!("{stop:?}, resumes {resumes}, written {written}");
+                let temp = home::Home::empty();
+                let reader = temp.reader();
+                let (mut adapter, _) = open_session("1.6.4", None, "parent");
+                feed_live_tool(
+                    &mut adapter,
+                    "parent",
+                    "call",
+                    "invoke_subagent",
+                    &start,
+                    "",
+                );
+                let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+                append_steps(&temp, "parent", &start_steps);
+                append_steps(&temp, "parent", &[message_step("child", "Answer")]);
+                if resumes {
+                    feed_live_tool(
+                        &mut adapter,
+                        "parent",
+                        "send",
+                        "send_message",
+                        &more,
+                        "Sent.",
+                    );
+                }
+                let _ = drain_events(&mut adapter);
+                assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+
+                let mut later = Vec::new();
+                if resumes {
+                    later.push(send_steps.clone());
+                }
+                later.push(stop.steps());
+                let (first, second) = later.split_at(written.min(later.len()));
+                append_steps(&temp, "parent", &first.concat());
+                let events = adapter.poll_child_work(&reader).unwrap();
+                let expected: &[&str] = if resumes {
+                    &["child started", "child completed", "child stopped"]
+                } else {
+                    &["child started", "child completed"]
+                };
+                assert_eq!(lifecycle(&events), expected, "{case}");
+                assert!(
+                    events.iter().any(|event| matches!(
+                        &event.kind,
+                        EventKind::SubagentFinished { result: Some(text), .. } if text == "Answer"
+                    )),
+                    "{case}"
+                );
+
+                // Nothing is left to report or to stop.
+                append_steps(&temp, "parent", &second.concat());
+                let events = adapter.poll_child_work(&reader).unwrap();
+                assert_eq!(lifecycle(&events), [""; 0], "{case}");
+                assert_eq!(stop.feed(&mut adapter, "again"), [""; 0], "{case}");
+            }
+        }
+    }
+}
+
+/// A canceled planner response holds its calls together with their failure, and live text of that
+/// response comes before the live end of the calls.
+#[test]
+fn a_canceled_response_waits_for_the_live_end_of_its_own_calls() {
+    let kill_all = json!({ "Action": "kill_all" });
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    for text_first in [false, true] {
+        let temp = home::Home::empty();
+        let reader = temp.reader();
+        let (mut adapter, _) = open_session("1.6.4", None, "parent");
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "call",
+            "invoke_subagent",
+            &start,
+            "",
+        );
+        let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+        append_steps(&temp, "parent", &start_steps);
+        let _ = drain_events(&mut adapter);
+        assert_eq!(
+            lifecycle(&adapter.poll_child_work(&reader).unwrap()),
+            ["child started"]
+        );
+
+        append_steps(
+            &temp,
+            "parent",
+            &[json!({
+                "type": "PLANNER_RESPONSE",
+                "status": "CANCELED",
+                "tool_calls": [{ "name": "manage_subagents", "args": kill_all }]
+            })],
+        );
+        if text_first {
+            feed_live_text(&mut adapter, "parent", 2);
+        }
+        assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+        for update in [
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "canceled",
+                "name": "manage_subagents",
+                "kind": "other",
+                "status": "in_progress",
+                "title": "manage_subagents",
+                "rawInput": kill_all
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "canceled",
+                "status": "failed"
+            }),
+        ] {
+            feed_json(
+                &mut adapter,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "sessionId": "parent", "update": update }
+                }),
+            );
+        }
+        let _ = drain_events(&mut adapter);
+        assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+
+        // The same call in the next Turn must not pair with the failed one.
+        append_steps(
+            &temp,
+            "parent",
+            &tool_steps("manage_subagents", &kill_all, "Killed."),
+        );
+        assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "kill"),
+            ["child stopped"]
+        );
+        assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+    }
+}
+
+/// A call that live output only failed isn't the one that succeeded in the transcript.
+#[test]
+fn a_failed_live_call_never_pairs_with_one_that_succeeded() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    for update in [
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "failed",
+            "name": "invoke_subagent",
+            "kind": "other",
+            "status": "in_progress",
+            "title": "invoke_subagent",
+            "rawInput": start
+        }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "failed", "status": "failed" }),
+    ] {
+        feed_json(
+            &mut adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "parent", "update": update }
+            }),
+        );
+    }
     let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    let events = adapter.poll_child_work(&reader).unwrap();
+    assert_eq!(lifecycle(&events), ["child started"]);
+    assert!(matches!(
+        &events[0].kind,
+        EventKind::SubagentStarted { call_id: Some(id), .. } if id.as_str() == "call"
+    ));
+}
+
+/// The transcript holds a call before its result, and the Subagent can act on it in between.
+#[test]
+fn children_are_not_read_while_a_call_of_the_parent_has_no_result_yet() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "child", "Message": "More" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+
+    // The index already lists the child, in every state before the result is written.
+    index_child(&temp, "child", "parent");
+    append_steps(&temp, "child", &[message_step("parent", "Go")]);
+    let [call, result] = tool_steps("invoke_subagent", &start, &started_output("child"));
+    let mut call_not_written = adapter.clone();
+    feed_live_tool(
+        &mut call_not_written,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut call_not_written);
+    assert_eq!(call_not_written.poll_child_work(&reader).unwrap(), []);
+    append_steps(&temp, "parent", &[call]);
+    assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+    append_steps(&temp, "parent", &[result]);
+    for mut adapter in [adapter.clone(), call_not_written] {
+        let events = adapter.poll_child_work(&reader).unwrap();
+        assert_eq!(lifecycle(&events), ["child started"]);
+        assert!(matches!(events[0].kind, EventKind::SubagentStarted { .. }));
+        assert!(events.len() > 1, "the child's task follows: {events:?}");
+    }
+    let _ = adapter.poll_child_work(&reader).unwrap();
+
+    // An interrupted child that a message wakes up starts another one before the result.
+    assert_eq!(
+        LiveStop::Interrupt.feed(&mut adapter, "stop"),
+        ["child stopped"]
+    );
+    append_steps(&temp, "parent", &prompt_after_stop_steps());
     assert_eq!(
         lifecycle(&adapter.poll_child_work(&reader).unwrap()),
-        ["child completed"]
+        [""; 0]
     );
+    let [call, result] = tool_steps("send_message", &more, "Sent.");
+    append_steps(&temp, "parent", &[call]);
+    append_steps(&temp, "child", &[message_step("parent", "More")]);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("invoke_subagent", &start, &started_output("nested")),
+    );
+    assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "send",
+        "send_message",
+        &more,
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &[result]);
+    assert_eq!(
+        lifecycle(&adapter.poll_child_work(&reader).unwrap()),
+        ["nested started"]
+    );
+    append_steps(&temp, "child", &[message_step("nested", "Done")]);
+    assert_eq!(
+        lifecycle(&adapter.poll_child_work(&reader).unwrap()),
+        ["nested completed"]
+    );
+}
+
+/// Without a live report, only the transcript says that a Subagent runs. A live stop still ends
+/// it, whether it comes before or after the poll that finds the run.
+#[test]
+fn a_live_stop_ends_a_run_that_live_output_never_reported() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "child", "Message": "More" });
+    for stop in LiveStop::ALL {
+        for resumes in [false, true] {
+            for polls_first in [false, true] {
+                let case = format!("{stop:?}, resumes {resumes}, polls first {polls_first}");
+                let temp = home::Home::empty();
+                let reader = temp.reader();
+                let (mut adapter, _) = open_session("1.6.4", None, "parent");
+                let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+                append_steps(&temp, "parent", &start_steps);
+                feed_live_text(&mut adapter, "parent", 2);
+                let mut expected = vec!["child started"];
+                if resumes {
+                    append_steps(&temp, "parent", &[message_step("child", "Done")]);
+                    let events = adapter.poll_child_work(&reader).unwrap();
+                    assert_eq!(
+                        lifecycle(&events),
+                        ["child started", "child completed"],
+                        "{case}"
+                    );
+                    append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
+                    feed_live_text(&mut adapter, "parent", 5);
+                    expected.clear();
+                }
+                if polls_first {
+                    let events = adapter.poll_child_work(&reader).unwrap();
+                    assert_eq!(lifecycle(&events), expected, "{case}");
+                    assert_eq!(stop.feed(&mut adapter, "stop"), ["child stopped"], "{case}");
+                    expected.clear();
+                } else {
+                    assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+                    expected.push("child stopped");
+                }
+                append_steps(&temp, "parent", &stop.steps());
+                let events = adapter.poll_child_work(&reader).unwrap();
+                assert_eq!(lifecycle(&events), expected, "{case}");
+                assert_eq!(stop.feed(&mut adapter, "again"), [""; 0], "{case}");
+            }
+        }
+    }
 }
 
 /// Everything that lets a poll wait for live output: agy reports each Subagent call live, in the

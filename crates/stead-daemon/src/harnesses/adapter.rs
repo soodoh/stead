@@ -138,8 +138,9 @@ impl HarnessAdapter {
         }
     }
 
-    /// Whether this adapter is an Antigravity adapter with tracked Subagents to poll.
-    pub fn has_tracked_agy_subagents(&self) -> bool {
+    /// Whether this adapter is an Antigravity adapter with Subagents to poll, or with one that live
+    /// output started and the transcript has yet to name.
+    pub fn has_agy_child_work(&self) -> bool {
         match self {
             Self::Agy(adapter) => adapter.has_child_work(),
             _ => false,

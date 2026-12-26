@@ -677,14 +677,14 @@ fn apply_batch(
     Ok(IngestTx::Committed(batch))
 }
 
-/// Polling interval for `AgyReader` child work: 250ms while Subagents are tracked, 2s for an
-/// open session with no tracked Subagents yet, and `None` when there is no reader, the process is
+/// Polling interval for `AgyReader` child work: 250ms while Subagents are tracked or a started one
+/// isn't named yet, 2s for an open session with neither, and `None` when there is no reader, the process is
 /// ending, the session is not open yet, or the adapter is not `agy`.
 fn agy_poll_interval(has_reader: bool, ending: bool, adapter: &HarnessAdapter) -> Option<Duration> {
     if !has_reader || ending {
         return None;
     }
-    if adapter.has_tracked_agy_subagents() {
+    if adapter.has_agy_child_work() {
         Some(AGY_CHILD_POLL_INTERVAL)
     } else if adapter.agy_session_id().is_some() {
         Some(AGY_DISCOVER_POLL_INTERVAL)
@@ -1311,7 +1311,7 @@ mod tests {
         );
 
         let restored = HarnessAdapter::restore(&first.adapter_state).unwrap();
-        assert!(restored.has_tracked_agy_subagents());
+        assert!(restored.has_agy_child_work());
         let mut process2 = Process::new(holder_id, PathBuf::new(), restored, 0);
         let second = process2
             .digest(Vec::new(), Vec::new(), now, Some(&reader))
