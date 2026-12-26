@@ -261,12 +261,18 @@ impl Character {
         let upper = single(typed.to_uppercase()).unwrap_or(typed);
         let is_shifted = has_shift || typed != lower;
         let is_upper = is_shifted != mods.contains(Mods::CAPS_LOCK);
+        let text = match typed {
+            // Neither: the `Lj` that is one character, which also has an `LJ` and an `lj`.
+            title if title != lower && title != upper => title,
+            _ if is_upper => upper,
+            _ => lower,
+        };
         let at = u32::from(lower).checked_sub(u32::from('a'));
         let letter = at.and_then(|at| LETTERS.get(usize::try_from(at).ok()?));
         Self {
             key: letter.copied().unwrap_or(Key::Unidentified),
             unshifted: lower,
-            text: if is_upper { upper } else { lower },
+            text,
             shift: shift(is_shifted && (lower != upper || typed.is_uppercase())),
         }
     }

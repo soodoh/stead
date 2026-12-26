@@ -69,6 +69,7 @@ fn a_program_without_modes_gets_the_legacy_encoding() {
             (typed('漢', SHIFT), "漢"),
             (typed('İ', SHIFT), "İ"),
             (typed('ℝ', SHIFT), "ℝ"),
+            (typed('ǈ', NONE), "ǈ"),
             (typed('f', ALT), "\x1bf"),
             (typed('F', ALT | SHIFT), "\x1bF"),
             (typed('!', ALT), "\x1b!"),
@@ -97,6 +98,31 @@ fn a_program_without_modes_gets_the_legacy_encoding() {
             (KeyCode::Menu.into(), "\x1b[29~"),
         ],
     );
+}
+
+#[test]
+fn a_character_with_other_cases_arrives_as_it_was_typed() {
+    let has_cases =
+        |typed: &char| !typed.to_lowercase().eq([*typed]) || !typed.to_uppercase().eq([*typed]);
+    let characters: Vec<char> = ('\0'..=char::MAX).filter(has_cases).collect();
+    // In title case, which is neither the small letter nor the capital.
+    for title in ['ǅ', 'ǈ', 'ǋ', 'ǲ'] {
+        assert!(characters.contains(&title));
+    }
+    for modes in ["", DISAMBIGUATE] {
+        let mut mirror = mirror(modes);
+        for character in &characters {
+            // As crossterm reports it.
+            let modifiers = if character.is_uppercase() {
+                SHIFT
+            } else {
+                NONE
+            };
+            let bytes = terminal_input::key(&mut mirror, typed(*character, modifiers)).unwrap();
+            let arrived = String::from_utf8(bytes).unwrap();
+            assert_eq!(arrived, character.to_string(), "after {modes:?}");
+        }
+    }
 }
 
 #[test]
@@ -141,6 +167,8 @@ fn a_program_with_the_kitty_flags_can_tell_keys_apart() {
             // crossterm adds Shift to these, though they have no small letter of one character.
             (typed('İ', SHIFT), "İ"),
             (typed('ℝ', SHIFT), "ℝ"),
+            // It takes Shift to type this, but crossterm doesn't add it.
+            (typed('ǈ', NONE), "ǈ"),
             (KeyCode::Enter.into(), "\r"),
             (KeyCode::Esc.into(), "\x1b[27u"),
             (typed('i', CTRL), "\x1b[105;5u"),
