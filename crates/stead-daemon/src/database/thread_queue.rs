@@ -1,6 +1,6 @@
 //! The queue of each Thread: the messages that Steady holds until a Turn ends. Clients follow it
 //! as a [`ThreadQueue`] record in the Environment index, which every change here has to
-//! [publish](publish).
+//! [publish].
 
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
