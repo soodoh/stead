@@ -71,16 +71,19 @@ pub(super) enum OpenTurn {
     /// An answer, which the run goes on from to the compaction, as a prompt joined it.
     Answered,
     /// No answer yet. `completes` says that a compaction which writes its summary completes the
-    /// Turn: the run took the request while it was still going, and no prompt came after.
+    /// Turn: the run had not stopped, and no prompt or report came once its step (or an earlier
+    /// summary) ended.
     Unanswered { completes: bool },
 }
 
 /// The Turn that the run of a compaction asked for at `asked_at` had going, if it had one, going
 /// by the `messages` before its summary step, which the run took on the message `parent`. It did if
-/// it took the request while it was still going, or if a prompt or report was left unanswered. Not
-/// one left by a run that was over when the compaction was asked for, nor one sent during a step
-/// that failed or whose call the user turned down, as that ended its run, unless that prompt or
-/// report is the `parent`: it then started this run.
+/// the run had not stopped (a step that called a tool with none turned down, or an overflowed step
+/// whose compaction wrote its summary, even when the compaction was asked for after that step or
+/// summary ended), if the run took the request while it was still going, or if a prompt or report
+/// was left unanswered. Not one left by a run that was over when the compaction was asked for, nor
+/// one sent during a step that failed or whose call the user turned down, as that ended its run,
+/// unless that prompt or report is the `parent`: it then started this run.
 pub(super) fn open_turn_at_compaction(
     messages: &[Message],
     asked_at: i64,
@@ -115,10 +118,7 @@ pub(super) fn open_turn_at_compaction(
     // When the run was last seen going: at the end of its step, or of a later summary step.
     let seen = step_end.map(|end| summarized.unwrap_or(end).max(end));
     let goes_on = step.goes_on_after_its_calls() || overflowed && step.ended_without_a_reason();
-    if goes_on
-        && let Some(seen) = seen
-        && asked_at < seen
-    {
+    if goes_on && let Some(seen) = seen {
         let completes = waiting.is_none_or(|sent| sent < seen);
         return Some(OpenTurn::Unanswered { completes });
     }
