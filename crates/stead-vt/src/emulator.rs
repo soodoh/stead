@@ -18,6 +18,8 @@ use crate::events::Effects;
 use crate::input::Encoders;
 use crate::modes::{MOUSE_FORMAT_MODES, MOUSE_TRACKING_MODES, mouse_format, mouse_tracking};
 use crate::screen::{CursorShape, Screen as ScreenRead, grapheme};
+use crate::scrollback::Position;
+use crate::semantic::Pen;
 
 const MAX_SCROLLBACK_LINES: usize = 10_000;
 
@@ -151,7 +153,7 @@ impl Emulator {
     /// - the character that `REP` would repeat;
     /// - the pointer shape (`OSC 22`) and whether the program wants Shift with the mouse
     ///   (`XTSHIFTESCAPE`);
-    /// - `OSC 133` prompt marks;
+    /// - what `OSC 133;A` said about clicks and about redrawing the prompt after a resize;
     /// - which characters `DECSCA` protects from erasing;
     /// - that the program sent its output to the status line (`DECSASD`), which hides it.
     ///
@@ -159,9 +161,15 @@ impl Emulator {
     /// emoji may change width in a row where the program turned grapheme clustering on or off
     /// midway.
     ///
+    /// `OSC 133` marks and the content of each cell are replayed, except where a program moved the
+    /// cursor about to draw a prompt. A row that holds prompt text without a mark can come back
+    /// marked as a continuation, as can the cursor's row while the program is still writing a
+    /// prompt. Inside an unfinished sequence over 1 MiB, the text that follows counts as output.
+    ///
     /// Reading the scrollback decompresses it, so call [`Self::compress_step`] again once idle.
     pub fn snapshot(&mut self) -> Result<Vec<u8>, Error> {
-        let mut snapshot = self.format_screen()?;
+        let marks = self.effects().sent_prompt_marks;
+        let mut snapshot = self.format_screen(marks)?;
         self.push_colours(&mut snapshot)?;
         self.push_title(&mut snapshot)?;
         self.push_cursor_shape(&mut snapshot)?;
@@ -189,7 +197,7 @@ impl Emulator {
     }
 
     /// The scrollback, the screen, and the state libghostty-vt's formatter knows how to restore.
-    fn format_screen(&mut self) -> Result<Vec<u8>, Error> {
+    fn format_screen(&mut self, marks: bool) -> Result<Vec<u8>, Error> {
         // The formatter restores modes before text, so some would change how the text replays.
         let mut overrides = vec![
             // With autowrap off, every soft-wrapped line would be cut at the right margin.
@@ -213,7 +221,7 @@ impl Emulator {
                 overridden.push(mode);
             }
         }
-        let formatted = self.format_rows();
+        let formatted = self.format_rows(marks);
         for &mode in &overridden {
             let value = self.terminal.mode(mode)?;
             self.terminal.set_mode(mode, !value)?;
@@ -229,54 +237,104 @@ impl Emulator {
     }
 
     /// Formats every row, with all the state around them. Grapheme clustering is off afterwards.
-    fn format_rows(&self) -> Result<Vec<u8>, Error> {
+    /// With `marks`, the `OSC 133` sequences for the rows, cells and cursor go in between.
+    fn format_rows(&self, marks: bool) -> Result<Vec<u8>, Error> {
         let total = self.line_count()?;
-        let mut start = 0;
-        let mut before = Vec::new();
+        let last_column = self.terminal.cols()? - 1;
+        let mut rows = Rows {
+            emulator: self,
+            replay: Vec::new(),
+            start: Position::default(),
+        };
+        let mut pen = marks.then(Pen::new);
+        // What goes between the last of the text and the state after it.
+        let mut after_text = Vec::new();
         let mut clustering = false;
+        // Whether the row before goes on into this one, and its mark.
+        let mut continued = false;
+        let mut previous = None;
         for row in 0..total {
             let clustered = self.is_clustered(row)?;
             if clustered != clustering {
-                if start < row {
-                    before.extend_from_slice(&self.format(start..=row - 1, Extras::NONE)?);
-                    if !self.cell(0, row - 1)?.row()?.is_wrapped()? {
-                        before.extend_from_slice(b"\r\n");
-                    }
-                    start = row;
-                }
-                before.extend_from_slice(clustering_sequence(clustered));
+                rows.write_rows_before(row, continued)?;
+                rows.replay
+                    .extend_from_slice(clustering_sequence(clustered));
                 clustering = clustered;
             }
-            if row + 1 < total && self.must_cut_after(row)? {
-                before.extend_from_slice(&self.format(start..=row, Extras::NONE)?);
-                before.extend_from_slice(b"\r\n");
-                start = row + 1;
+            let is_last = row + 1 == total;
+            let cut = !is_last && self.must_cut_after(row)?;
+            let continues = !is_last && !cut && self.cell(0, row)?.row()?.is_wrapped()?;
+            let mark = self.row_mark(row)?;
+            let mut fix_mark = false;
+            if let Some(pen) = &mut pen {
+                pen.write_row(&mut rows, row, previous, continued)?;
+                fix_mark = pen.must_fix_mark(mark, continues);
             }
+            let ends_content = !continues && pen.as_ref().is_some_and(|pen| !pen.is_output());
+            if is_last {
+                if let Some(pen) = &mut pen
+                    && fix_mark
+                {
+                    pen.fix_mark(&mut after_text, mark);
+                }
+            } else if cut || fix_mark || ends_content {
+                rows.write_through(row, last_column)?;
+                if let Some(pen) = &mut pen {
+                    if fix_mark {
+                        pen.fix_mark(&mut rows.replay, mark);
+                    }
+                    if !continues {
+                        pen.end_line(&mut rows.replay);
+                    }
+                }
+                if !continues {
+                    rows.replay.extend_from_slice(b"\r\n");
+                }
+            }
+            continued = continues;
+            previous = mark;
         }
-        let rest = start..=total.saturating_sub(1);
+        let Rows {
+            replay: before,
+            start,
+            ..
+        } = rows;
+        let rest = start..=Position {
+            line: total.saturating_sub(1),
+            column: last_column,
+        };
+
+        let screen_top = total - u32::from(self.terminal.rows()?);
+        let cursor_row = screen_top + u32::from(self.terminal.cursor_y()?);
+        let cursor = match &mut pen {
+            Some(pen) => Some(pen.prepare_cursor(self, &mut after_text, cursor_row)?),
+            None => None,
+        };
 
         // The formatter would write all 256 palette entries, not only those the program set.
         let extras = Extras::ALL.difference(Extras::PALETTE);
         let mut formatted = self.format(rest.clone(), extras)?;
-        if before.is_empty() {
-            return Ok(formatted);
+        if !before.is_empty() || !after_text.is_empty() {
+            // `formatted` is the modes and tab stops, then the text of `rest`, then all other state.
+            let text = self.format(rest.clone(), Extras::NONE)?.len();
+            let text_end = self.format(rest, Extras::MODES | Extras::TABSTOPS)?.len();
+            // Restoring a cursor that is about to wrap prints the character under it again.
+            let clustered = self.is_clustered(cursor_row)?;
+            if clustered != clustering {
+                after_text.extend_from_slice(clustering_sequence(clustered));
+            }
+            if clustered {
+                formatted.extend_from_slice(clustering_sequence(false));
+            }
+            formatted.splice(text_end..text_end, after_text);
+            let text_start = text_end - text;
+            formatted.splice(text_start..text_start, before);
         }
-        // `formatted` is the modes and tab stops, then the text of `rest`, then all other state.
-        let text = self.format(rest.clone(), Extras::NONE)?.len();
-        let text_end = self.format(rest, Extras::MODES | Extras::TABSTOPS)?.len();
-        // Restoring a cursor that is about to wrap prints the character under it again.
-        let screen_top = total - u32::from(self.terminal.rows()?);
-        let cursor_row = screen_top + u32::from(self.terminal.cursor_y()?);
-        let clustered = self.is_clustered(cursor_row)?;
-        if clustered != clustering {
-            let mode = clustering_sequence(clustered);
-            formatted.splice(text_end..text_end, mode.iter().copied());
+        if let Some(pen) = &mut pen
+            && let Some(cursor) = cursor
+        {
+            pen.restore_cursor(&mut formatted, &cursor);
         }
-        if clustered {
-            formatted.extend_from_slice(clustering_sequence(false));
-        }
-        let text_start = text_end - text;
-        formatted.splice(text_start..text_start, before);
         Ok(formatted)
     }
 
@@ -346,15 +404,20 @@ impl Emulator {
         Ok(false)
     }
 
-    fn format(&self, rows: RangeInclusive<u32>, extras: Extras) -> Result<Vec<u8>, Error> {
+    /// Formats the cells from the start of `range` to its end.
+    fn format(&self, range: RangeInclusive<Position>, extras: Extras) -> Result<Vec<u8>, Error> {
         let terminal = &self.terminal;
-        let start = self.cell(0, *rows.start())?;
-        let last_column = terminal.cols()? - 1;
-        let mut end = self.cell(last_column, *rows.end())?;
-        if last_column > 0 && end.cell()?.wide()? == CellWide::SpacerHead {
+        let (from, mut to) = range.into_inner();
+        if to.column > 0 && self.cell(to.column, to.line)?.cell()?.wide()? == CellWide::SpacerHead {
             // Ending there would include the wide character that wrapped onto the next row.
-            end = self.cell(last_column - 1, *rows.end())?;
+            to.column -= 1;
         }
+        if from > to {
+            // Only that spacer is left.
+            return Ok(Vec::new());
+        }
+        let start = self.cell(from.column, from.line)?;
+        let end = self.cell(to.column, to.line)?;
         let mut formatter = Formatter::new(terminal)?;
         formatter
             .set_format(Format::Vt)?
@@ -368,7 +431,7 @@ impl Emulator {
     }
 
     /// The cell at `x` in the row `y`, counted from the oldest row of the scrollback.
-    fn cell(&self, x: u16, y: u32) -> Result<GridRef<'_>, Error> {
+    pub(crate) fn cell(&self, x: u16, y: u32) -> Result<GridRef<'_>, Error> {
         Ok(self.terminal.grid_ref(Point::Screen(Coordinate { x, y }))?)
     }
 
@@ -473,6 +536,50 @@ impl Emulator {
             }
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+/// The text of a snapshot, as far as it has been written.
+pub(crate) struct Rows<'a> {
+    pub(crate) emulator: &'a Emulator,
+    /// What replays the cells before `start`.
+    pub(crate) replay: Vec<u8>,
+    start: Position,
+}
+
+impl Rows<'_> {
+    /// Writes the cells that are left up to `column` of `row`.
+    pub(crate) fn write_through(&mut self, row: u32, column: u16) -> Result<(), Error> {
+        let end = Position { line: row, column };
+        if self.start > end {
+            return Ok(());
+        }
+        let text = self.emulator.format(self.start..=end, Extras::NONE)?;
+        self.replay.extend_from_slice(&text);
+        self.start = if column + 1 == self.emulator.terminal.cols()? {
+            Position {
+                line: row + 1,
+                column: 0,
+            }
+        } else {
+            Position {
+                line: row,
+                column: column + 1,
+            }
+        };
+        Ok(())
+    }
+
+    /// Writes the rows that are left before `row`. `continued` says whether the last of them wraps
+    /// onto it, and otherwise a newline follows.
+    pub(crate) fn write_rows_before(&mut self, row: u32, continued: bool) -> Result<(), Error> {
+        if self.start.line < row {
+            self.write_through(row - 1, self.emulator.terminal.cols()? - 1)?;
+            if !continued {
+                self.replay.extend_from_slice(b"\r\n");
+            }
+        }
+        Ok(())
     }
 }
 
