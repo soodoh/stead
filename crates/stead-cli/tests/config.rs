@@ -93,6 +93,9 @@ panel = "bottom"
 edge = "tab"
 osc52 = "write"
 
+[tabs]
+icons = {}
+
 [harness]
 claude = { icon = "\uEC82", color = "#D97757" }
 pi = { icon = "π", color = "#7AA2F7" }
@@ -357,6 +360,7 @@ fn the_schema_has_every_section_and_its_defaults() {
     assert_eq!(default("diff")["collapse"], json!(["*.lock"]));
     assert_eq!(default("sidebar")["show_palette"], true);
     assert_eq!(default("usage"), &json!({ "show": "left" }));
+    assert_eq!(default("tabs"), &json!({ "icons": {} }));
     assert_eq!(default("harness")["claude"]["color"], "#d97757");
     assert_eq!(
         default("statusline")["lines"][1],

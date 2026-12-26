@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/terminal_tabs.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+"$ echo trm_tab                                              "
+"trm_tab                                                     "
+"$                                                           "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+" stead  ● local  1/1  ‹ 8 service-8  9 service-9 ›  F1 keys "

@@ -183,7 +183,8 @@ pub(crate) fn run(
     let config = RefCell::new(ConfigFile::open(files.config));
     let client_state = ClientStateFile::new(files.client_state);
     // What can't be read is as good as forgotten. If it can't be written either, the app says so.
-    let mut app = App::new(cwd, client_state.load().unwrap_or_default());
+    let home = std::env::var("HOME").ok();
+    let mut app = App::new(cwd, client_state.load().unwrap_or_default()).with_home(home);
 
     let opener = Opener::default();
     let outside = Outside {

@@ -17,6 +17,7 @@ use super::{App, Effect, Focus, Memory, Popup, ViewState};
 use crate::config::ThreadPanes;
 use crate::geometry::{Direction, Neighbour, Pane};
 use crate::render;
+use crate::tab_title::{self, Shown};
 
 /// What there is to say of a Tab of a kind that this `stead` doesn't know.
 pub(crate) const NEEDS_NEWER: &str = "This Tab needs a newer stead";
@@ -126,14 +127,26 @@ impl<'a> ViewState<'a> {
         tab.is_some_and(|tab| matches!(tab.kind, TabKind::Unknown { .. }))
     }
 
-    /// What a Tab is called: its name, or else the program in the Pane that has the focus there.
-    pub(crate) fn tab_title(&self, tab: &Tab) -> String {
-        let TabKind::Terminal { name, .. } = &tab.kind else {
-            return "Tab".to_owned();
+    /// What the bottom bar calls a Tab of the open Thread, or without one the conversation's, which
+    /// is the first. `number` counts from 1.
+    pub(crate) fn tab_title(&self, number: usize, tab: Option<&Tab>) -> String {
+        let shown = match tab {
+            None => {
+                let thread = self.open_thread().and_then(|id| self.index.thread(id));
+                let cwd = thread.map_or("", |thread| thread.cwd.as_str());
+                Shown::Conversation { cwd }
+            }
+            Some(tab) => self.shown_in(tab),
         };
-        if let Some(name) = name {
-            return name.clone();
-        }
+        tab_title::title(&self.loaded.config.tabs, number, shown, self.home)
+    }
+
+    /// What there is to say of a Tab: its name, and of the Terminal in the Pane that has the focus
+    /// there, the program and the directory.
+    fn shown_in(&self, tab: &'a Tab) -> Shown<'a> {
+        let TabKind::Terminal { name, .. } = &tab.kind else {
+            return Shown::Unknown;
+        };
         let of = if self.tab_id() == Some(&tab.id) {
             self.tab.clone()
         } else {
@@ -144,7 +157,11 @@ impl<'a> ViewState<'a> {
             .and_then(|layout| focused_in(layout, &of, self.thread_panes()));
         let record = focused.and_then(|id| self.index.terminal(id));
         let program = record.and_then(|record| record.foreground_program.as_ref());
-        program.map_or_else(|| "shell".to_owned(), |program| program.name.clone())
+        Shown::Terminal {
+            name: name.as_deref(),
+            program: program.map(|program| program.name.as_str()),
+            cwd: record.map_or("", |record| record.cwd.as_str()),
+        }
     }
 }
 

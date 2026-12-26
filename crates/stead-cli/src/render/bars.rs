@@ -23,14 +23,8 @@ const ROOM_FOR_ERROR: usize = 24;
 /// The button that shows or hides the sidebar, at the header's left.
 const SIDEBAR_BUTTON: &str = " ≡ ";
 
-/// The most that the bottom bar shows of a Tab's title.
-const TAB_TITLE_WIDTH: usize = 16;
-
-/// nf-md-message_text_outline: the conversation Tab.
-const CONVERSATION_TAB: &str = "\u{f036a}";
-
 /// nf-md-bell: a Terminal of the Tab has rung the bell.
-const BELL: &str = "\u{f009a}";
+const BELL_MARK: &str = "\u{f009a} ";
 
 /// The header's toggles, with what each says and where it is.
 pub(super) fn toggles(view: &ViewState<'_>, shell: &Shell) -> Vec<(Toggle, &'static str, Rect)> {
@@ -214,13 +208,19 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
         project = Segment::chip(spans, Hit::ProjectPill);
     }
     let mut segments = vec![project, Segment::new(environment(view))];
+    // Where the Tabs go, and whether there are more than the conversation's.
+    let mut tabs_at = None;
+    let mut tabs = Tabs::default();
     let mut has_tabs = false;
     if let Some(id) = view.open_thread() {
         let position = view.sidebar().position(id);
         let position =
             position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]);
         segments.push(Segment::new(position));
-        segments.push(Segment::new(tabs(view)));
+        tabs = Tabs::new(view);
+        tabs_at = Some(segments.len());
+        // Until the messages have their place, only the open one is sure of its own.
+        segments.push(Segment::new(tabs.around_open(tabs.open_width())));
         // There can be many, so they give way to any message that doesn't fit beside them.
         has_tabs = view.layout().is_some_and(|layout| !layout.tabs.is_empty());
     }
@@ -248,6 +248,13 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     let wanted: usize = messages.iter().map(|it| 2 + it.width()).sum();
     if has_tabs && room(&segments) < wanted {
         segments.pop();
+    }
+    // The Tabs get what the messages leave.
+    if let Some(at) = tabs_at.filter(|at| *at < segments.len()) {
+        segments[at].spans.clear();
+        let free = room(&segments);
+        let open = tabs.open_width().min(free);
+        segments[at].spans = tabs.around_open(free.saturating_sub(wanted).max(open));
     }
     // Each message gets what the ones before it leave.
     let mut room = room(&segments);
@@ -307,25 +314,104 @@ fn environment(view: &ViewState<'_>) -> Vec<Span<'static>> {
     }
 }
 
-/// The open Thread's Tabs, each by its number and title, with the open one marked.
-fn tabs(view: &ViewState<'_>) -> Vec<Span<'static>> {
-    let others = view.layout().into_iter().flat_map(|layout| &layout.tabs);
-    let others = others.map(|tab| (Some(&tab.id), one_line(&view.tab_title(tab))));
-    let tabs = std::iter::once((None, CONVERSATION_TAB.to_owned())).chain(others);
-    let mut spans = vec!["  ".into()];
-    spans.extend(tabs.enumerate().map(|(at, (id, title))| {
-        let mark = match view.tab_mark(id) {
-            Some(Mark::Bell) => format!("{BELL} "),
-            Some(Mark::Activity) => "• ".to_owned(),
-            None => String::new(),
-        };
-        let title = truncate(&title, TAB_TITLE_WIDTH);
-        let tab = format!(" {} {title} {mark}", at + 1);
-        if id == view.tab_id() {
-            tab.fg(ACCENT).reversed()
-        } else {
-            tab.dim()
+/// The open Thread's Tabs, as the bottom bar has them: each by its title and mark.
+#[derive(Default)]
+struct Tabs {
+    chips: Vec<Chip>,
+    /// Where the open one is.
+    open: usize,
+}
+
+/// A Tab in the bottom bar.
+struct Chip {
+    title: String,
+    mark: &'static str,
+}
+
+impl Chip {
+    /// The columns around its title: a space at each end, and its mark.
+    fn around(&self) -> usize {
+        2 + Span::raw(self.mark).width()
+    }
+
+    fn width(&self) -> usize {
+        Span::raw(self.title.as_str()).width() + self.around()
+    }
+}
+
+/// What sets the Tabs apart from what is before them.
+const TABS_GAP: &str = "  ";
+
+impl Tabs {
+    fn new(view: &ViewState<'_>) -> Self {
+        let others = view.layout().into_iter().flat_map(|layout| &layout.tabs);
+        let tabs = std::iter::once(None).chain(others.map(Some));
+        let mut open = 0;
+        let chips = tabs.enumerate().map(|(at, tab)| {
+            let id = tab.map(|tab| &tab.id);
+            if id == view.tab_id() {
+                open = at;
+            }
+            let mark = match view.tab_mark(id) {
+                Some(Mark::Bell) => BELL_MARK,
+                Some(Mark::Activity) => "• ",
+                None => "",
+            };
+            let title = view.tab_title(at + 1, tab);
+            Chip { title, mark }
+        });
+        let chips = chips.collect();
+        Self { chips, open }
+    }
+
+    /// The columns that the Tabs from `from` to `to` take, with a sign at each end that others are
+    /// beyond.
+    fn taken(&self, from: usize, to: usize) -> usize {
+        let chips = self.chips.get(from..=to).unwrap_or_default();
+        let signs = usize::from(from > 0) + usize::from(to + 1 < self.chips.len());
+        TABS_GAP.len() + chips.iter().map(Chip::width).sum::<usize>() + signs
+    }
+
+    /// The columns that the open one takes when no other shows.
+    fn open_width(&self) -> usize {
+        self.taken(self.open, self.open)
+    }
+
+    /// As many Tabs around the open one as `room` columns have place for. The open one always
+    /// shows, its title cut if it has to be.
+    fn around_open(&self, room: usize) -> Vec<Span<'static>> {
+        let (mut from, mut to) = (self.open, self.open);
+        loop {
+            let before = (from, to);
+            if to + 1 < self.chips.len() && self.taken(from, to + 1) <= room {
+                to += 1;
+            }
+            if from > 0 && self.taken(from - 1, to) <= room {
+                from -= 1;
+            }
+            if (from, to) == before {
+                break;
+            }
         }
-    }));
-    spans
+        // Only the open one can be too wide by now.
+        let excess = self.taken(from, to).saturating_sub(room);
+        let mut spans = vec![TABS_GAP.into()];
+        if from > 0 {
+            spans.push("‹".dim());
+        }
+        let shown = self.chips.iter().enumerate().take(to + 1).skip(from);
+        spans.extend(shown.map(|(at, chip)| {
+            let width = (chip.width() - chip.around()).saturating_sub(excess);
+            let text = format!(" {} {}", truncate(&chip.title, width), chip.mark);
+            if at == self.open {
+                text.fg(ACCENT).reversed()
+            } else {
+                text.dim()
+            }
+        }));
+        if to + 1 < self.chips.len() {
+            spans.push("›".dim());
+        }
+        spans
+    }
 }

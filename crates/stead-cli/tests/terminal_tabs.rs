@@ -1103,3 +1103,134 @@ fn a_page_has_no_tabs() {
     assert_eq!(asked(&steady), []);
     assert_eq!(remembered(&driver), Default::default());
 }
+
+/// A terminal Tab with one Pane, which has a name of its own if `name` says one.
+fn a_tab_of(id: &str, name: Option<&str>, terminal: &str) -> Value {
+    json!({ "id": id, "kind": "terminal", "name": name, "root": { "pane": terminal } })
+}
+
+/// Has the Terminal ring its bell, or write something.
+fn does_something(steady: &FakeSteady, driver: &mut Driver, id: &str, rings: bool) {
+    let mut record = record(id);
+    record.foreground_program = Some(ForegroundProgram {
+        name: "cargo".to_owned(),
+        is_shell: false,
+    });
+    record.bell_count = u64::from(rings);
+    record.output_count = 1;
+    put(steady, &record);
+    driver.wait_for(is_change);
+}
+
+/// The bottom bar.
+fn bar(driver: &Driver) -> String {
+    let screen = driver.screen();
+    screen.lines().last().unwrap().to_owned()
+}
+
+#[test]
+fn the_bar_marks_the_open_tab_and_those_with_a_bell_or_new_output() {
+    let tabs = [
+        one_pane(),
+        a_tab_of("tab_tests", None, TOP),
+        a_tab_of(LOGS_TAB, Some("logs"), LOGS),
+    ];
+    let steady = steady_with(with_tabs(1, &tabs));
+    run(&steady, IN_TAB, "nvim", false);
+    let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), "");
+    attach(&mut driver, 1);
+    // Any key takes away what `stead` said when it started.
+    assert_eq!(typed_into(&steady, &mut driver), IN_TAB);
+    does_something(&steady, &mut driver, TOP, true);
+    does_something(&steady, &mut driver, LOGS, false);
+    assert_at_each_size(&steady, &mut driver, "tabs_marks", &[(IN_TAB, WHOLE)]);
+    driver.resize(SIZES[0]);
+    assert_shows(&driver, " 2 nvim  3 cargo \u{f009a}  4 logs • ");
+
+    // Each mark goes once its Tab is the open one.
+    prefix(&mut driver, 'n');
+    assert!(
+        bar(&driver).contains(" 3 cargo  4 logs • "),
+        "{}",
+        bar(&driver)
+    );
+    prefix(&mut driver, 'n');
+    assert!(
+        bar(&driver).contains(" 3 cargo  4 logs "),
+        "{}",
+        bar(&driver)
+    );
+    assert!(!bar(&driver).contains('•'), "{}", bar(&driver));
+}
+
+#[test]
+fn a_bar_without_room_for_every_tab_scrolls_around_the_open_one() {
+    let names: Vec<String> = (2..=13).map(|number| format!("service-{number}")).collect();
+    let tabs: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let terminal = match name.as_str() {
+                "service-8" => IN_TAB.to_owned(),
+                _ => format!("trm_{name}"),
+            };
+            a_tab_of(&format!("tab_{name}"), Some(name), &terminal)
+        })
+        .collect();
+    let steady = steady_with(with_tabs(1, &tabs));
+    let mut driver = open_at(&steady, "tab_service-8", terminal_pane(IN_TAB), "");
+    attach(&mut driver, 1);
+    assert_eq!(typed_into(&steady, &mut driver), IN_TAB);
+    assert_at_each_size(&steady, &mut driver, "tabs_overflow", &[(IN_TAB, WHOLE)]);
+
+    driver.resize(SIZES[1]);
+    let has = |driver: &Driver, text: &str| bar(driver).contains(text);
+    assert!(has(&driver, "‹") && has(&driver, "›"), "{}", bar(&driver));
+    // Back to the conversation, which is the first: the ones beyond are all at its right.
+    for _ in 1..8 {
+        prefix(&mut driver, 'p');
+    }
+    assert!(
+        has(&driver, " 1 \u{f036a}  2 service-2 "),
+        "{}",
+        bar(&driver)
+    );
+    assert!(has(&driver, "›") && !has(&driver, "‹"), "{}", bar(&driver));
+    // And to the last one, around the start.
+    prefix(&mut driver, 'p');
+    assert!(has(&driver, " 13 service-13 "), "{}", bar(&driver));
+    assert!(has(&driver, "‹") && !has(&driver, "›"), "{}", bar(&driver));
+}
+
+#[test]
+fn a_message_takes_room_from_the_other_tabs_and_not_from_the_open_one() {
+    let tabs: Vec<Value> = (0..9)
+        .map(|at| a_tab_of(&format!("tab_{at}"), Some("build"), &format!("trm_{at}")))
+        .collect();
+    let steady = steady_with(with_tabs(1, &tabs));
+    let mut driver = open_on(&steady, ClientState::default(), "");
+    driver.resize(SIZES[1]);
+    driver.key(alt('i'));
+    let bar = bar(&driver);
+    assert!(bar.contains(" 1 \u{f036a} "), "{bar}");
+    assert!(
+        bar.contains("The conversation is always the first Tab"),
+        "{bar}"
+    );
+}
+
+#[test]
+fn the_tabs_table_of_config_toml_says_what_the_bar_calls_them() {
+    let steady = steady_with(with_tabs(1, &[one_pane()]));
+    run(&steady, IN_TAB, "nvim", false);
+    let tui = SteadTui::on_device(CWD, ClientState::default()).with_home("/work");
+    let mut driver = AppDriver::new(tui, steady.client());
+    driver.save_config("[tabs]\npreset = 'full'\n");
+    driver.tick();
+    driver.wait_for(is_thread_log);
+    let full = " 1 \u{f036a} ~/stead  2 \u{f36f} nvim ~/stead/trm_tab ";
+    assert!(bar(&driver).contains(full), "{}", bar(&driver));
+
+    // A change to the file shows at once.
+    driver.save_config("[tabs]\nformat = '{process}:{icon}'\nicons = { nvim = 'V' }\n");
+    assert!(bar(&driver).contains(" nvim:V "), "{}", bar(&driver));
+}

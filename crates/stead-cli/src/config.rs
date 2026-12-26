@@ -37,8 +37,8 @@ pub use look::{
 };
 pub use settings::{
     CommandOutput, Config, Conversation, Diff, DiffLayout, FinishedTurns, Messages, Motion, Osc52,
-    Sidebar, SidebarGroup, Subagents, Terminal, TerminalEdge, TerminalPanel, Thinking, ToolCalls,
-    Usage, UsageFigure,
+    Sidebar, SidebarGroup, Subagents, TabPreset, Tabs, Terminal, TerminalEdge, TerminalPanel,
+    Thinking, ToolCalls, Usage, UsageFigure,
 };
 /// A TOML value, for [`Edit::set`].
 pub use toml_edit::Value;
