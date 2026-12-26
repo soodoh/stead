@@ -919,3 +919,19 @@ fn redact_credentials(text: &str) -> String {
     result.push_str(rest);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_whose_child_keeps_the_pipes_open_still_ends_at_its_deadline() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5 & echo done"]);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(200);
+        let ran = run_cancellable(command, "sh", Some(deadline), true, None, &|| false);
+        assert_eq!(ran, Err("`sh` timed out".to_owned()));
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+}
