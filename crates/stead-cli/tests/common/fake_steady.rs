@@ -32,7 +32,9 @@ use stead_protocol::server::{
     ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
-use stead_protocol::terminal::{TerminalId, TerminalSize};
+use stead_protocol::terminal::{
+    TerminalEndReason, TerminalId, TerminalSize, TerminalState as RecordState,
+};
 use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
 use stead_protocol::{ControlFrame, Nonce, Timestamp};
@@ -662,18 +664,14 @@ impl FakeSteady {
         terminal.state = state;
     }
 
-    /// Marks a seeded Terminal as ended with `reason` and optional `exit_status`.
+    /// Marks a seeded Terminal as ended for `reason`.
     ///
     /// The Terminal keeps its last snapshot so late attaches still see its final screen, drops
-    /// further [`terminal_output`](Self::terminal_output), and publishes `state: "ended"`,
-    /// `end_reason`, and `exit_status` on its `"terminal"` Environment index record.
-    pub fn end_terminal(
-        &self,
-        terminal_id: &TerminalId,
-        reason: impl Into<String>,
-        exit_status: Option<i32>,
-    ) {
-        let reason = reason.into();
+    /// further [`terminal_output`](Self::terminal_output), and sets the `state` of its
+    /// `"terminal"` Environment index record to Steady's ended state, which carries the reason.
+    pub fn end_terminal(&self, terminal_id: &TerminalId, reason: TerminalEndReason) {
+        let state =
+            serde_json::to_value(RecordState::Ended { reason }).expect("a Terminal state is JSON");
         {
             let mut storage = self.shared.lock();
             let terminal = storage
@@ -690,12 +688,7 @@ impl FakeSteady {
                 Some(Value::Object(map)) => map.clone(),
                 _ => serde_json::Map::new(),
             };
-            fields.insert("state".to_owned(), Value::String("ended".to_owned()));
-            fields.insert("end_reason".to_owned(), Value::String(reason));
-            fields.insert(
-                "exit_status".to_owned(),
-                exit_status.map_or(Value::Null, Value::from),
-            );
+            fields.insert("state".to_owned(), state);
             record_index_change(
                 &mut storage,
                 IndexChange::Upsert {

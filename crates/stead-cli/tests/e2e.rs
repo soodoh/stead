@@ -7,14 +7,21 @@ use std::io::{BufRead, BufReader, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::thread;
+use std::time::Duration;
 
 use common::app_driver::AppDriver;
 use common::e2e::{E2e, HolderEvent, HolderExit, PtyHolder, kill};
 use common::probe_app::ProbeApp;
 use common::{PATIENCE, Scratch, wait_for, write_script};
 use serde_json::{Value, json};
-use stead_client::ClientEvent;
+use stead_cli::connect::{Connections, EnvironmentName};
+use stead_client::{Client, ClientEvent, RequestId};
 use stead_fake_harness::{Scenario, SignInSpec, WireProtocol};
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::stream::SubscriptionId;
+use stead_protocol::terminal::{
+    TerminalColourScheme, TerminalId, TerminalOpen, TerminalPalette, TerminalRgb, TerminalSize,
+};
 
 fn process_exists(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
@@ -326,4 +333,266 @@ fn a_sign_in_screen_runs_inside_a_real_pty_holder_and_exits_on_keypress() {
     assert!(custom_parser.screen().contents().contains("Signed in!"));
     custom_holder.acknowledge(seq);
     assert_eq!(custom_holder.next_event(PATIENCE), None);
+}
+
+/// An Environment whose Terminals run `/bin/sh`, whatever the shell of the user running the tests.
+fn e2e_with_sh(name: &str) -> E2e {
+    let e2e = E2e::new(name);
+    e2e.steady_settings("[terminal]\nshell = \"/bin/sh\"\n");
+    e2e
+}
+
+/// A client of the real Steady, once it is connected.
+fn connected(e2e: &E2e) -> Connections {
+    let connections = e2e.connect();
+    connections
+        .wait_connected(&EnvironmentName::Local, PATIENCE)
+        .unwrap();
+    connections
+}
+
+fn terminal_size(columns: u16, rows: u16) -> TerminalSize {
+    TerminalSize::new(columns, rows).unwrap()
+}
+
+/// How long a wait for a client's next event lasts before it looks again.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Opens an ephemeral Terminal, in no Thread, that runs `command` in `cwd`.
+fn open_terminal(client: &Client, cwd: &Path, command: &str) -> TerminalId {
+    let request = client.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+        cwd: Some(cwd.to_str().unwrap().to_owned()),
+        command: Some(command.to_owned()),
+        ephemeral: true,
+        ..TerminalOpen::default()
+    })));
+    match response(client, request) {
+        Outcome::Result(ResponseBody::TerminalOpened { terminal_id }) => terminal_id,
+        other => panic!("terminal_open failed: {other:?}"),
+    }
+}
+
+/// Waits for the answer to `request`, dropping the events before it.
+fn response(client: &Client, request: RequestId) -> Outcome {
+    let answer = wait_for(|| match client.events().recv_timeout(POLL) {
+        Ok(ClientEvent::Response {
+            request_id,
+            outcome,
+        }) if request_id == request => Some(outcome),
+        _ => None,
+    });
+    answer.expect("Steady answers the request")
+}
+
+/// What one View of a Terminal shows, from the frames of its Terminal stream.
+struct View<'a> {
+    client: &'a Client,
+    subscription: SubscriptionId,
+    size: TerminalSize,
+    screen: vt100::Parser,
+    /// The size each `terminal_resync` carried, oldest first.
+    resyncs: Vec<TerminalSize>,
+}
+
+impl<'a> View<'a> {
+    fn attach(client: &'a Client, terminal_id: &TerminalId, size: TerminalSize) -> Self {
+        let subscription = client.attach_terminal(terminal_id.clone(), size);
+        let attached = wait_for(|| match client.events().recv_timeout(POLL) {
+            Ok(ClientEvent::TerminalAttached {
+                subscription_id,
+                size,
+                snapshot,
+            }) if subscription_id == subscription => Some((size, snapshot)),
+            _ => None,
+        });
+        let (size, snapshot) = attached.expect("the Terminal attaches");
+        let mut screen = new_parser(size.rows.get(), size.columns.get());
+        screen.process(&snapshot);
+        Self {
+            client,
+            subscription,
+            size,
+            screen,
+            resyncs: Vec::new(),
+        }
+    }
+
+    fn text(&self) -> String {
+        self.screen.screen().contents()
+    }
+
+    fn type_in(&self, bytes: &[u8]) {
+        self.client.terminal_input(self.subscription, bytes);
+    }
+
+    /// Takes in the frames of this View's stream until `done`.
+    #[track_caller]
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let shown = wait_for(|| {
+            while let Ok(event) = self.client.events().try_recv() {
+                self.take(event);
+            }
+            done(self).then_some(())
+        });
+        assert!(
+            shown.is_some(),
+            "never {what}: size {:?}, resyncs {:?}, screen:\n{}",
+            self.size,
+            self.resyncs,
+            self.text()
+        );
+    }
+
+    fn take(&mut self, event: ClientEvent) {
+        match event {
+            ClientEvent::TerminalOutput {
+                subscription_id,
+                bytes,
+            } if subscription_id == self.subscription => self.screen.process(&bytes),
+            ClientEvent::TerminalResync {
+                subscription_id,
+                size,
+                snapshot,
+            } if subscription_id == self.subscription => {
+                self.size = size;
+                self.resyncs.push(size);
+                self.screen = new_parser(size.rows.get(), size.columns.get());
+                self.screen.process(&snapshot);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn two_views_of_different_sizes_follow_the_one_with_the_latest_input() {
+    let e2e = e2e_with_sh("e2e-sizing");
+    let mac_connection = connected(&e2e);
+    let phone_connection = connected(&e2e);
+    let mac = mac_connection.local().unwrap();
+    let phone = phone_connection.local().unwrap();
+    // It prints its size when it starts and on every change, and echoes each line it reads.
+    // dash's `read` gives up on a SIGWINCH, so only a failed read without one is the end.
+    let script = r#"stty size; got_winch=0; trap 'got_winch=1; stty size' WINCH; echo ready
+        while :; do
+            got_winch=0
+            if IFS= read -r line; then echo "in:$line"; elif [ "$got_winch" -eq 0 ]; then break; fi
+        done"#;
+    let terminal = open_terminal(mac, &e2e.home(), script);
+
+    let mut on_mac = View::attach(mac, &terminal, terminal_size(80, 24));
+    on_mac.until("started at 80x24", |view| {
+        view.text().contains("24 80") && view.text().contains("ready")
+    });
+
+    // An attach is activity, so the phone's View sizes the Terminal, and the Mac's gets a resync.
+    let mut on_phone = View::attach(phone, &terminal, terminal_size(50, 20));
+    assert_eq!(on_phone.size, terminal_size(50, 20));
+    on_mac.until("resynced to the phone's size", |view| {
+        view.resyncs.last() == Some(&terminal_size(50, 20)) && view.text().contains("20 50")
+    });
+
+    // Typing on the Mac makes its View the latest again: both Views get a resync to its size.
+    let phone_resyncs = on_phone.resyncs.len();
+    on_mac.type_in(b"from the mac\n");
+    on_phone.until("resynced to the Mac's size", |view| {
+        view.resyncs.len() > phone_resyncs
+            && view.size == terminal_size(80, 24)
+            && view.text().contains("24 80")
+    });
+    on_mac.until("its own input echoed at its own size", |view| {
+        view.size == terminal_size(80, 24) && view.text().contains("in:from the mac")
+    });
+
+    // And typing on the phone takes the size back.
+    let mac_resyncs = on_mac.resyncs.len();
+    on_phone.type_in(b"from the phone\n");
+    on_mac.until("resynced to the phone's size again", |view| {
+        view.resyncs.len() > mac_resyncs
+            && view.size == terminal_size(50, 20)
+            && view.text().contains("in:from the phone")
+    });
+}
+
+/// Has a script clear the screen and ask the terminal `queries`, read the answers up to each of
+/// `last_bytes` in turn, then go on reading until nothing more comes for a second, and write all
+/// it read to the file at `answers`.
+fn ask_once_script(queries: &str, last_bytes: &[char], answers: &Path) -> String {
+    let part = format!("{}.part", answers.display());
+    let read_up_to = last_bytes
+        .iter()
+        .map(|last| {
+            format!(
+                "while c=$(dd bs=1 count=1 2>/dev/null); do
+                    printf '%s' \"$c\" >> '{part}'
+                    [ \"$c\" = '{last}' ] && break
+                done"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "stty raw -echo
+        printf '\\033[H\\033[2J{queries}'
+        {read_up_to}
+        stty min 0 time 10
+        while c=$(dd bs=1 count=1 2>/dev/null); [ -n \"$c\" ]; do printf '%s' \"$c\" >> '{part}'; done
+        mv '{part}' '{}'
+        sleep 60",
+        answers.display()
+    )
+}
+
+#[test]
+fn a_program_asking_for_the_cursor_and_background_gets_exactly_one_answer_with_no_view_attached() {
+    let e2e = e2e_with_sh("e2e-queries");
+    let connections = connected(&e2e);
+    let client = connections.local().unwrap();
+    let work = e2e.home().join("work");
+    fs::create_dir(&work).unwrap();
+    // The cursor's position, after two characters, and the background colour.
+    let queries = r"ab\033[6n\033]11;?\033\\";
+    let ends = ['R', '\\'];
+
+    let before_any_palette = work.join("dark");
+    open_terminal(
+        client,
+        &work,
+        &ask_once_script(queries, &ends, &before_any_palette),
+    );
+    let answers = wait_for(|| fs::read_to_string(&before_any_palette).ok()).unwrap();
+    // The background of the dark palette that holders use until a client sends one.
+    assert_eq!(answers, "\x1b[1;3R\x1b]11;rgb:2828/2c2c/3434\x1b\\");
+
+    // With the palette of a client's outer terminal, which no View of the Terminal sent.
+    let mut ansi = vec![TerminalRgb { r: 0, g: 0, b: 0 }; 16];
+    ansi[1] = TerminalRgb {
+        r: 0xaa,
+        g: 0,
+        b: 0,
+    };
+    let palette = TerminalPalette {
+        foreground: TerminalRgb { r: 0, g: 0, b: 0 },
+        background: TerminalRgb {
+            r: 0xfa,
+            g: 0xfb,
+            b: 0xfc,
+        },
+        cursor: None,
+        ansi,
+        scheme: TerminalColourScheme::Light,
+    };
+    let request = client.request(RequestBody::TerminalPalette { palette });
+    assert_eq!(
+        response(client, request),
+        Outcome::Result(ResponseBody::TerminalPaletteSet)
+    );
+    let with_palette = work.join("light");
+    open_terminal(
+        client,
+        &work,
+        &ask_once_script(queries, &ends, &with_palette),
+    );
+    let answers = wait_for(|| fs::read_to_string(&with_palette).ok()).unwrap();
+    assert_eq!(answers, "\x1b[1;3R\x1b]11;rgb:fafa/fbfb/fcfc\x1b\\");
 }

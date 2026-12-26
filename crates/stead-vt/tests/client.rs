@@ -1134,6 +1134,42 @@ fn colours_the_program_set_win_over_the_palette_until_it_resets_them() {
 }
 
 #[test]
+fn a_program_that_asked_is_told_when_the_colour_scheme_changes() {
+    let mut emulator = emulator(20, 5, "\x1b[?2031h");
+    emulator.set_query_replies(true);
+    let replies = |emulator: &mut Emulator, palette: &Palette| {
+        emulator.set_palette(palette).unwrap();
+        String::from_utf8(emulator.take_replies()).unwrap()
+    };
+
+    assert_eq!(replies(&mut emulator, &light_palette()), "\x1b[?997;2n");
+    let other_light = Palette {
+        foreground: Rgb { r: 9, g: 9, b: 9 },
+        ..light_palette()
+    };
+    assert_eq!(replies(&mut emulator, &other_light), "", "the same scheme");
+    assert_eq!(replies(&mut emulator, &Palette::default()), "\x1b[?997;1n");
+}
+
+#[test]
+fn nobody_is_told_of_a_new_colour_scheme_who_did_not_ask() {
+    let mut never_asked = Emulator::new(20, 5).unwrap();
+    let mut stopped_asking = emulator(20, 5, "\x1b[?2031h\x1b[?2031l");
+    for emulator in [&mut never_asked, &mut stopped_asking] {
+        emulator.set_query_replies(true);
+        emulator.set_palette(&light_palette()).unwrap();
+        assert_eq!(emulator.take_replies(), b"");
+    }
+}
+
+#[test]
+fn a_mirror_never_tells_the_program_of_a_new_colour_scheme() {
+    let mut mirror = emulator(20, 5, "\x1b[?2031h");
+    mirror.set_palette(&light_palette()).unwrap();
+    assert_eq!(mirror.take_replies(), b"");
+}
+
+#[test]
 fn a_snapshot_holds_the_colours_the_program_set_but_not_the_palette() {
     let mut holder = Emulator::new(20, 5).unwrap();
     holder.set_palette(&light_palette()).unwrap();
