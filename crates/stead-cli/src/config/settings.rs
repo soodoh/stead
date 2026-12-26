@@ -24,6 +24,10 @@ pub struct Config {
     pub sidebar: Sidebar,
     /// Usage figures.
     pub usage: Usage,
+    /// Terminals.
+    pub terminal: Terminal,
+    /// What the bottom bar calls the Tabs.
+    pub tabs: Tabs,
     /// How each Harness looks, by its name.
     #[serde(deserialize_with = "look::harnesses")]
     pub harness: BTreeMap<String, HarnessLook>,
@@ -45,6 +49,8 @@ impl Default for Config {
             diff: Diff::default(),
             sidebar: Sidebar::default(),
             usage: Usage::default(),
+            terminal: Terminal::default(),
+            tabs: Tabs::default(),
             harness: look::default_harnesses(),
             statusline: Statusline::default(),
             mode_indicator: ModeIndicator::default(),
@@ -198,6 +204,32 @@ choices! {
         /// How much is used.
         Used,
     }
+
+    /// What happens when a program in a Terminal copies with OSC 52.
+    Osc52 {
+        /// The text goes to your clipboard.
+        Write,
+        /// Nothing.
+        Off,
+    }
+
+    /// Where the conversation's terminal Pane shows.
+    TerminalPanel {
+        /// Below the conversation, which keeps 60% of the height.
+        Bottom,
+        /// At the right of the conversation, which keeps 55% of the width.
+        Right,
+        /// Over the conversation.
+        Full,
+    }
+
+    /// Where moving left or right goes from a Pane at the edge of its Tab.
+    TerminalEdge {
+        /// To the previous or next Tab.
+        Tab,
+        /// To the other side of the same Tab.
+        Wrap,
+    }
 }
 
 /// `[diff]`: the diff View.
@@ -269,4 +301,47 @@ pub enum SidebarGroup {
 pub struct Usage {
     /// Which figure shows, in the statusline and on the Usage page.
     pub show: UsageFigure,
+}
+
+/// `[terminal]`: Terminals.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Terminal {
+    /// Where the conversation's terminal Pane shows. In a window under 80 columns wide it is always
+    /// over the conversation.
+    pub panel: TerminalPanel,
+    /// Where moving left or right goes from a Pane at the edge of its Tab.
+    pub edge: TerminalEdge,
+    /// Whether a program can write to your clipboard with OSC 52. It can never read it, and what
+    /// you copy in Stead itself always gets there.
+    pub osc52: Osc52,
+}
+
+/// `[tabs]`: what the bottom bar calls the Tabs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Tabs {
+    /// A Tab's title, with `{index}`, `{icon}`, `{process}` and `{cwd}`. It overrides the preset.
+    /// Without either it is `{index} {process}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// A format that comes with `stead`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<TabPreset>,
+    /// The icon of a program by its name, over the built-in ones. `conversation` is the
+    /// conversation's Tab.
+    pub icons: BTreeMap<String, String>,
+}
+
+/// A format for the titles of the Tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TabPreset {
+    /// `{icon}`
+    Compact,
+    /// `{icon} {process}`
+    #[serde(rename = "icon + name")]
+    IconAndName,
+    /// `{index} {icon} {process} {cwd}`
+    Full,
 }

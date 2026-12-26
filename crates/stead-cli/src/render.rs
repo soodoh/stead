@@ -2,14 +2,16 @@
 //! of the [`ViewState`] and the size.
 //!
 //! The focus shows where it is, in the line at the edge of the region that has it: the sidebar's
-//! border, the conversation's or the page's gutter, the composer's top border or the right
-//! panel's edge. That line is heavy and coloured, so it also shows without colours.
+//! border, the conversation's or the page's gutter, the composer's top border, a terminal Pane's
+//! borders or the right panel's edge. That line is heavy and coloured, so it also shows without colours.
 
 mod bars;
 mod cards;
 pub(crate) mod conversation;
+mod copy_mode;
 mod filter_bar;
 pub(crate) mod folding;
+mod full_screen;
 mod highlight;
 mod hyperlink;
 pub(crate) mod item_text;
@@ -17,26 +19,35 @@ mod markdown;
 pub(crate) mod motion;
 pub mod outline;
 mod output_box;
+mod pane;
 mod popup;
 mod rows;
 mod sidebar;
 mod streaming;
 mod subagents;
+pub mod terminal;
+mod terminal_popup;
 mod tool_calls;
 
 use ratatui::Frame;
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect, Size};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::Timestamp;
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{CancelStep, ConnectionState, Find, Focus, Hit, ThreadStatus, ViewState};
+use crate::app::{
+    CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, NEEDS_NEWER,
+    ThreadStatus, ViewState,
+};
 use crate::composer::Composer;
 use crate::config::View;
+use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
 use crate::keymap::{Action, Context};
-use crate::text::truncate;
+use crate::text::{truncate, truncate_start};
 
 /// The column that marks what a block of text is, and the space after it.
 const GUTTER: u16 = 2;
@@ -74,8 +85,12 @@ struct MainColumn {
     /// The line under the header.
     rule: Rect,
     details: Rect,
-    /// The View, unless the panel is over it.
+    /// The open Tab or the page, unless the panel is over it.
+    tab: Option<Rect>,
+    /// The page or the conversation, unless a terminal Pane or another Tab is over it.
     body: Option<Rect>,
+    /// The other Panes of the open Tab that show.
+    panes: Vec<PlacedPane>,
 }
 
 impl Shell {
@@ -93,7 +108,7 @@ impl Shell {
                 sidebar: sidebar_has_focus.then_some(area),
                 main: main.then(|| {
                     let (column, body) = MainColumn::new(view, area);
-                    column.with_body(Some(body))
+                    column.with_body(view, body, true)
                 }),
                 panel: panel_has_focus.then_some(area),
                 sheet: has_sheet.then_some(area),
@@ -118,7 +133,10 @@ impl Shell {
         };
         Self {
             sidebar: shows_sidebar.then_some(sidebar),
-            main: Some(main.with_body(body)),
+            main: Some(match body {
+                Some(body) => main.with_body(view, body, false),
+                None => main,
+            }),
             panel,
             sheet: None,
             bar,
@@ -145,14 +163,48 @@ impl MainColumn {
             header,
             rule,
             details,
+            tab: None,
             body: None,
+            panes: Vec::new(),
         };
         (column, below)
     }
 
-    fn with_body(self, body: Option<Rect>) -> Self {
-        Self { body, ..self }
+    /// The column with the View in `area`: a page, or the Panes of the open Tab.
+    fn with_body(self, view: &ViewState<'_>, area: Rect, is_narrow: bool) -> Self {
+        let tab = Some(area);
+        let focused = view.focused_pane();
+        let zoomed = view.shows_one_pane(is_narrow).then_some(&focused);
+        let Some(geometry) = geometry(view, area, zoomed) else {
+            let body = tab;
+            return Self { tab, body, ..self };
+        };
+        let (conversation, panes): (Vec<_>, Vec<_>) = geometry
+            .panes(view.tab_id())
+            .into_iter()
+            .partition(|placed| placed.pane == Pane::Conversation);
+        Self {
+            tab,
+            body: conversation.first().map(|placed| placed.area),
+            panes,
+            ..self
+        }
     }
+}
+
+/// How the open Thread's Panes go in `area`, if its layout is known.
+fn geometry<'a>(
+    view: &ViewState<'a>,
+    area: Rect,
+    zoomed: Option<&'a Pane>,
+) -> Option<Geometry<'a>> {
+    Some(Geometry {
+        layout: view.layout()?,
+        area,
+        side: view.conversation_side(),
+        zoomed,
+        edge: view.loaded.config.terminal.edge,
+    })
 }
 
 /// Where the parts of a Thread's View go.
@@ -220,6 +272,7 @@ pub(crate) fn conversation_size(view: &ViewState<'_>, size: Size) -> Size {
     let body = |view: &ViewState<'_>| Shell::new(view, whole(size)).main.and_then(|it| it.body);
     let body = body(view).or_else(|| {
         let mut view = *view;
+        view.tab = &CONVERSATION;
         view.focus = Focus::Composer;
         body(&view)
     });
@@ -231,11 +284,94 @@ pub(crate) fn conversation_size(view: &ViewState<'_>, size: Size) -> Size {
 pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
     let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
     let conversation = body.map(|body| ThreadAreas::new(view, body).conversation);
-    view.popup.is_none()
+    !view.is_overlaid()
+        && view.full_screen.is_none()
         && view.open_thread().is_some()
         && view.open_subagent().is_none()
+        && view.copying_on(&CopySource::Conversation).is_none()
         && view.scroll == 0
         && conversation.is_some_and(|area| !area.is_empty())
+}
+
+/// The terminal Panes that show on a screen of this size.
+fn terminal_panes(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, PlacedPane)> {
+    let main = Shell::new(view, whole(size)).main;
+    let panes = main.into_iter().flat_map(|main| main.panes);
+    let panes = panes.filter_map(|placed| match &placed.pane {
+        Pane::Terminal(id) => Some((id.clone(), placed)),
+        Pane::Conversation | Pane::Placeholder => None,
+    });
+    panes.collect()
+}
+
+/// The Pane that a move from the focused one goes to, on a screen of this size.
+pub(crate) fn neighbour(view: &ViewState<'_>, size: Size, towards: Direction) -> Option<Neighbour> {
+    let area = Shell::new(view, whole(size)).main?.tab?;
+    geometry(view, area, None)?.neighbour(view.tab_id(), &view.focused_pane(), towards)
+}
+
+/// Whether the conversation's terminal Pane shows on a screen of this size.
+pub(crate) fn shows_terminal_pane(view: &ViewState<'_>, size: Size) -> bool {
+    view.tab_id().is_none() && !terminal_panes(view, size).is_empty()
+}
+
+/// The Terminals that show on a screen of this size, each with the size of its View.
+pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, TerminalSize)> {
+    // It covers every other one.
+    if let Some(full) = view.full_screen {
+        let shown = full_screen::view_size(size).map(|size| (full.terminal.clone(), size));
+        return shown.into_iter().collect();
+    }
+    let popup = view.terminal_popup.and_then(|popup| popup.terminal());
+    let popup = popup
+        .zip(terminal_popup::view_size(size))
+        .map(|(id, size)| (id.clone(), size));
+    // On a narrow screen, it covers every other one.
+    if view.terminal_popup.is_some() && is_narrow(size) {
+        return popup.into_iter().collect();
+    }
+    let panes = terminal_panes(view, size).into_iter();
+    let shown = panes.filter_map(|(id, placed)| Some((id, pane::view_size(&placed)?)));
+    shown.chain(popup).collect()
+}
+
+/// How much room copy mode has on a screen of this size.
+pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) -> Size {
+    match on {
+        CopySource::Conversation => conversation_size(view, size),
+        CopySource::Terminal(_) if view.full_screen.is_some() => {
+            full_screen::screen_area(size).as_size()
+        }
+        CopySource::Terminal(on)
+            if view.terminal_popup.and_then(|popup| popup.terminal()) == Some(on) =>
+        {
+            terminal_popup::screen_area(view, on, size).as_size()
+        }
+        CopySource::Terminal(on) => {
+            let mut panes = terminal_panes(view, size).into_iter();
+            let pane = panes.find(|(id, _)| id == on);
+            let area = pane.map(|(id, placed)| pane::screen_area(view, &id, placed.inner));
+            area.unwrap_or_default().as_size()
+        }
+    }
+}
+
+/// The shape of the cursor on a screen of this size: copy mode's, a focused Terminal's own, or else
+/// the user's.
+pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
+    if view.is_copying() && view.popup.is_none() {
+        // It is on the character that a selection ends with, not before it.
+        return SetCursorStyle::SteadyBlock;
+    }
+    let cursor = match view.full_screen {
+        Some(full) => full_screen::cursor(view, full, size),
+        None if view.terminal_popup.is_some() => terminal_popup::cursor(view, size),
+        None => {
+            let mut panes = terminal_panes(view, size).into_iter();
+            panes.find_map(|(id, placed)| pane::cursor(view, &id, &placed))
+        }
+    };
+    cursor.map_or(SetCursorStyle::DefaultUserShape, |(_, style)| style)
 }
 
 /// Whether the right panel shows on a screen of this size.
@@ -249,11 +385,18 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     if let Some(open) = view.popup {
         return Some(popup::hit(view, open, over_shell(whole(size)), at));
     }
+    // A click outside it would kill its program if it closed it, and what it covers waits.
+    if view.terminal_popup.is_some() && view.full_screen.is_none() {
+        return None;
+    }
     if view
         .tip
         .is_some_and(|tip| popup::tip_area(tip, size).contains(at))
     {
         return Some(Hit::Tip);
+    }
+    if view.full_screen.is_some() {
+        return None;
     }
     if shell.bar.contains(at) {
         return bars::hit_bottom(view, shell.bar, at);
@@ -269,13 +412,18 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     if main.header.contains(at) {
         return bars::hit_header(view, &shell, main.header, at);
     }
+    if let Some(placed) = main.panes.iter().find(|placed| placed.area.contains(at)) {
+        return Some(Hit::Pane(placed.pane.clone()));
+    }
     let body = main.body.filter(|body| body.contains(at))?;
     match view.view {
         None | Some(View::Thread { .. }) => {
             let areas = ThreadAreas::new(view, body);
             if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
-            } else if areas.conversation.contains(at) {
+            } else if areas.conversation.contains(at)
+                && view.copying_on(&CopySource::Conversation).is_none()
+            {
                 let rows = conversation::window(view, areas.conversation.as_size());
                 let shown = rows.into_iter().nth((at.y - areas.conversation.y).into());
                 let column = usize::from(at.x - areas.conversation.x);
@@ -284,7 +432,7 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                     None => shown.block.map_or(Hit::Conversation, Hit::Block),
                 });
                 Some(hit.unwrap_or(Hit::Conversation))
-            } else if areas.edge.contains(at) {
+            } else if areas.edge.contains(at) || areas.conversation.contains(at) {
                 Some(Hit::Conversation)
             } else {
                 None
@@ -323,6 +471,24 @@ fn over_shell(area: Rect) -> Rect {
 
 /// Draws the whole screen.
 pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
+    match view.full_screen {
+        Some(full) => full_screen::draw(frame, view, full),
+        None => draw_shell(frame, view),
+    }
+    if let Some(tip) = view.tip {
+        popup::draw_tip(frame, tip);
+    }
+    if let Some(open) = view.terminal_popup
+        && view.full_screen.is_none()
+    {
+        terminal_popup::draw(frame, view, open);
+    }
+    if let Some(open) = view.popup {
+        popup::draw(frame, view, open, over_shell(frame.area()));
+    }
+}
+
+fn draw_shell(frame: &mut Frame<'_>, view: &ViewState<'_>) {
     let shell = Shell::new(view, frame.area());
     if let Some(area) = shell.sidebar {
         sidebar::draw(frame, view, area);
@@ -337,6 +503,14 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
                 Some(_) => draw_page(frame, view, body),
             }
         }
+        for placed in &main.panes {
+            match &placed.pane {
+                Pane::Terminal(id) => pane::draw(frame, view, id, placed),
+                Pane::Placeholder => draw_placeholder(frame, view, placed.area),
+                // It is the body.
+                Pane::Conversation => {}
+            }
+        }
     }
     if let Some(area) = shell.panel {
         draw_panel(frame, view, area);
@@ -347,12 +521,6 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
         outline::draw_sheet(frame, &sheet, inner);
     }
     bars::draw_bottom(frame, view, shell.bar);
-    if let Some(tip) = view.tip {
-        popup::draw_tip(frame, tip);
-    }
-    if let Some(open) = view.popup {
-        popup::draw(frame, view, open, over_shell(frame.area()));
-    }
 }
 
 fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
@@ -378,7 +546,7 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         );
     }
     // Under a popup, the cursor is the popup's.
-    let has_cursor = has_focus && view.popup.is_none();
+    let has_cursor = has_focus && !view.is_overlaid();
     draw_composer(frame, view.composer, has_cursor, areas.composer);
     draw_status(frame, view, areas.status);
 }
@@ -386,6 +554,10 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
 /// Draws the conversation, and the cursor as a thicker part of the line at its left.
 fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, areas: &ThreadAreas) {
     let area = areas.conversation;
+    if let Some(copying) = view.copying_on(&CopySource::Conversation) {
+        draw_edge(frame, areas.edge, true);
+        return copy_mode::draw(frame, copying, area, view.popup.is_none());
+    }
     let shown = conversation::window(view, area.as_size());
     if view.focus == Focus::Conversation {
         draw_edge(frame, areas.edge, true);
@@ -454,12 +626,19 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         None => status,
     };
     let mut spans = vec![connection.clone(), " · ".dim(), status.into()];
-    if let Some(find) = view.find {
-        spans = find_status(view, find, area.width);
-        // That Steady can't be reached matters more than what is looked for.
-        if view.connection != ConnectionState::Connected {
-            spans.splice(..0, [connection, " · ".dim()]);
-        }
+    // That Steady can't be reached matters more than what is looked for, so it goes in front.
+    let unreached = match view.connection {
+        ConnectionState::Connected => Vec::new(),
+        _ => vec![connection, " · ".dim()],
+    };
+    let room = usize::from(area.width).saturating_sub(width_of(&unreached));
+    let copying = view.copying_on(&CopySource::Conversation);
+    let copying = copying.map(|copying| copy_mode::status(copying, room, 0));
+    let has_own_keys = copying.is_some() || view.find.is_some();
+    let find = || Some(find_status(view, view.find?, area.width, room));
+    if let Some(status) = copying.or_else(find) {
+        spans = unreached;
+        spans.extend(status);
     }
     if view.loading_older {
         spans.extend([" · ".dim(), "loading earlier items".dim()]);
@@ -467,7 +646,7 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     if view.sending > 0 && view.connection != ConnectionState::Connected {
         spans.extend([" · ".dim(), format!("{} sending", view.sending).yellow()]);
     }
-    let hint = if view.find.is_some() {
+    let hint = if has_own_keys {
         None
     } else if let Some(subagent) = subagent.filter(|_| view.focus == Focus::Conversation) {
         // At least two spaces go between the two sides.
@@ -487,33 +666,48 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     frame.render_widget(spread(spans, hint, area.width), area);
 }
 
-/// What is being looked for, and how far along its matches that is.
-fn find_status(view: &ViewState<'_>, find: &Find, width: u16) -> Vec<Span<'static>> {
+/// How a match looks that a search has found, and the one that it is at.
+fn match_style(is_current: bool) -> Style {
+    let style = Style::new().fg(Color::Yellow).reversed();
+    if is_current {
+        style.bold().underlined()
+    } else {
+        style
+    }
+}
+
+/// How many matches a search has found, or which of them it is at, counted from 0. There may be
+/// `more`.
+fn matches_told(count: usize, at: Option<usize>, more: bool) -> String {
+    let and_more = if more { "+" } else { "" };
+    match (count, at) {
+        (_, Some(at)) => format!("{} of {count}{and_more}", at + 1),
+        (0, None) if !more => "no matches".to_owned(),
+        (1, None) if !more => "1 match".to_owned(),
+        (_, None) => format!("{count}{and_more} matches"),
+    }
+}
+
+/// What is being looked for, and how far along its matches that is, in a conversation `width` wide.
+/// The query is cut so that it, the caret and the count go in at most `room` columns.
+fn find_status(view: &ViewState<'_>, find: &Find, width: u16, room: usize) -> Vec<Span<'static>> {
     // The status line is as wide as the conversation.
     let matches = conversation::matches(view, width, &find.query);
-    let cursor = if find.typing { "█" } else { "" };
-    let mut spans = vec![format!("/{}{cursor}", find.query).into()];
-    if find.query.is_empty() {
-        return spans;
-    }
-    // There may be more in what isn't loaded.
-    let more = if view.has_older { "+" } else { "" };
-    let count = matches.len();
-    // Counted from the newest.
-    let at = find.place_in(&matches);
-    let at = at.map(|at| count - 1 - at);
-    let ending = if count == 1 && more.is_empty() {
-        ""
+    let caret = if find.typing { "█" } else { "" };
+    let told = if find.query.is_empty() {
+        String::new()
     } else {
-        "es"
+        // Counted from the newest.
+        let count = matches.len();
+        let at = find.place_in(&matches).map(|at| count - 1 - at);
+        // There may be more in what isn't loaded.
+        format!("  {}", matches_told(count, at, view.has_older))
     };
-    let told = match at {
-        Some(at) => format!("{} of {count}{more}", at + 1),
-        None if count == 0 && more.is_empty() => "no matches".to_owned(),
-        None => format!("{count}{more} match{ending}"),
-    };
-    spans.extend(["  ".into(), told.dim()]);
-    if !find.typing {
+    let query_room = room.saturating_sub("/".width() + caret.width() + told.width());
+    // The end of a long query is what is being typed.
+    let query = truncate_start(&find.query, query_room);
+    let mut spans = vec![format!("/{query}{caret}").into(), told.dim()];
+    if !find.typing && !find.query.is_empty() {
         let key_for = |action| view.loaded.keymap.key_for(Context::Conversation, action);
         let step = key_for(Action::FindNext).zip(key_for(Action::FindPrevious));
         if let Some((next, previous)) = step {
@@ -567,6 +761,13 @@ fn draw_page(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     if let Some(page) = view.outline(is_narrow(frame.area().as_size())) {
         outline::draw(frame, &page, view.page_state.selection.as_ref(), inner);
     }
+}
+
+/// What stands in for a Tab of a kind that this `stead` doesn't know.
+fn draw_placeholder(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+    let (edge, inner) = page_areas(area);
+    draw_edge(frame, edge, view.focus == Focus::Placeholder);
+    frame.render_widget(Line::from(NEEDS_NEWER).dim(), inner);
 }
 
 /// The right panel, which is the diff's place.

@@ -4,19 +4,25 @@
 mod common;
 
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 use common::e2e::{E2e, kill};
 use common::pty::Pty;
-use common::wait_for;
+use common::{PATIENCE, wait_for};
+use stead_cli::connect::EnvironmentName;
 use stead_cli::terminal_io::TerminalIo;
+use stead_client::ClientEvent;
 use stead_fake_harness::{Action, HoldSpec, Scenario, TurnSpec};
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use vt100::MouseProtocolMode;
 
 const CTRL_D: &str = "\u{4}";
 const CTRL_C: &str = "\u{3}";
 /// `A-B`, which hides or shows the sidebar.
 const TOGGLE_SIDEBAR: &str = "\u{1b}B";
+/// `A-t`, which opens a terminal Tab.
+const NEW_TAB: &str = "\u{1b}t";
 
 /// The sequences that turn on focus reporting and the keyboard enhancement flags, each with
 /// the one that turns it off. The emulator doesn't keep track of these.
@@ -141,6 +147,102 @@ fn quit(pty: &mut Pty) {
     pty.wait_until_shown("Press C-d again to quit");
     pty.send(CTRL_D);
     assert_eq!(pty.wait().code(), Some(0));
+}
+
+/// Creates a git repository on the Environment, and adds it as a Project.
+fn add_project(e2e: &E2e) -> PathBuf {
+    let repository = e2e.home().join("work");
+    let init = e2e.command("git").arg("init").arg(&repository).output();
+    let init = init.unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let connections = e2e.connect();
+    connections
+        .wait_connected(&EnvironmentName::Local, PATIENCE)
+        .unwrap();
+    let client = connections.local().unwrap();
+    let request = client.request(RequestBody::ProjectAdd {
+        path: repository.to_str().unwrap().to_owned(),
+        title: None,
+    });
+    let outcome = wait_for(|| match client.events().try_recv() {
+        Ok(ClientEvent::Response {
+            request_id,
+            outcome,
+        }) if request_id == request => Some(outcome),
+        _ => None,
+    });
+    let is_added = matches!(
+        outcome,
+        Some(Outcome::Result(ResponseBody::ProjectAdded { .. }))
+    );
+    assert!(is_added, "{outcome:?}");
+    repository
+}
+
+/// The rows of the Pane that covers the whole Tab, up to the last one with something on it.
+fn pane_rows(pty: &Pty) -> Vec<String> {
+    let screen = pty.screen();
+    let (rows, columns) = screen.size();
+    // The header, the line under it, the Pane's border, and the bottom bar.
+    let inner = usize::from(rows.get()) - 4;
+    let rows = screen.rows(0, columns.get()).skip(3).take(inner);
+    let mut rows: Vec<String> = rows.map(|row| row.trim_end().to_owned()).collect();
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    rows
+}
+
+#[test]
+fn a_shell_in_a_tab_goes_on_with_the_same_screen_though_steady_is_killed() {
+    let e2e = E2e::new("tui-tab");
+    // Whatever the shell of the user running the tests.
+    e2e.steady_settings("[terminal]\nshell = \"/bin/sh\"\n");
+    let repository = add_project(&e2e);
+    let mut command = e2e.stead();
+    command.current_dir(&repository);
+    let mut pty = Pty::spawn(command, true);
+    pty.wait_until_shown("connected · idle");
+    pty.wait_until_shown("Command Palette");
+    pty.send(TOGGLE_SIDEBAR);
+    pty.wait_until_hidden("Command Palette");
+
+    pty.send(NEW_TAB);
+    // The composer's status line goes, and the shell's prompt comes.
+    pty.wait_until_hidden("connected · idle");
+    pty.wait_until_hidden("Attaching");
+    // It has a variable that only this shell knows, and something to say later.
+    pty.send("kept=here; (until [ -e go ]; do sleep 0.1; done; echo said\"-later\") &\r");
+    pty.send("echo \"shell-$$ in\" \"$PWD\"\r");
+    let shell = wait_for(|| {
+        let rows = pane_rows(&pty);
+        let mut words = rows.iter().flat_map(|row| row.split_whitespace());
+        let pid = words.find_map(|word| word.strip_prefix("shell-")?.parse::<i32>().ok())?;
+        // The prompt comes after what the command says.
+        let has_prompt = rows.iter().any(|row| row.ends_with("/work"));
+        has_prompt.then_some(pid)
+    });
+    let shell = shell.unwrap_or_else(|| panic!("{}", pty.screen().contents()));
+    let before = pane_rows(&pty);
+
+    let killed = e2e.steady_pid();
+    kill(killed);
+    let next = wait_for(|| (e2e.steady_pid() != killed).then_some(()));
+    assert!(next.is_some(), "stead starts Steady again");
+    // Only a View that is attached again shows this. The command itself has quotes in it.
+    fs::write(repository.join("go"), "").unwrap();
+    pty.wait_until_shown("said-later");
+    let after = pane_rows(&pty);
+    let same = before
+        .iter()
+        .zip(&after)
+        // That was said where the cursor was, after the prompt.
+        .take(before.len() - 1)
+        .all(|(before, after)| before == after);
+    assert!(same, "{before:#?}\n{after:#?}");
+
+    pty.send("echo \"still-$$-$kept\"\r");
+    pty.wait_until_shown(&format!("still-{shell}-here"));
 }
 
 #[test]

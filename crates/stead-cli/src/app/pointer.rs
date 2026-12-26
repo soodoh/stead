@@ -9,6 +9,7 @@ use super::popup::{Choice, PickerKind};
 use super::sidebar::Entry;
 use super::{App, Effect, Focus, Toggle};
 use crate::config::View;
+use crate::geometry::Pane;
 use crate::render;
 use crate::render::folding::BlockId;
 
@@ -44,6 +45,8 @@ pub(crate) enum Hit {
     /// A link in the conversation to this Thread.
     Thread(ThreadId),
     Composer,
+    /// A Pane of the open Tab, other than the conversation.
+    Pane(Pane),
     /// A part of the outline page.
     Page(super::outline::Part),
     /// The line that closes a page's sheet.
@@ -80,14 +83,21 @@ impl App {
     }
 
     fn wheel(&mut self, up: bool) {
+        let lines = WHEEL_LINES as isize;
+        let lines = if up { -lines } else { lines };
         if self.popup.is_some() {
             self.move_in_popup(if up { -1 } else { 1 });
+        } else if self.copying.is_some() {
+            self.scroll_copy_mode(lines);
+        } else if self.is_covered() {
+            // What it covers doesn't move.
         } else if self.shows_sheet() {
-            let lines = WHEEL_LINES as isize;
-            self.scroll_sheet(if up { -lines } else { lines });
+            self.scroll_sheet(lines);
         } else if self.focus == Focus::Page {
             let to = if up { Move::Previous } else { Move::Next };
             self.move_on_page(to);
+        } else if self.tab_id().is_some() {
+            // The conversation doesn't show.
         } else if up {
             self.scroll_up(WHEEL_LINES);
         } else {
@@ -100,7 +110,7 @@ impl App {
             Hit::SidebarButton => return self.toggle_sidebar(),
             Hit::ProjectPill => self.open_picker(PickerKind::Projects),
             Hit::Sidebar(entry) => return self.open_entry(entry),
-            Hit::Toggle(toggle) => self.toggle(toggle),
+            Hit::Toggle(toggle) => return self.toggle(toggle),
             Hit::NeedsYou => return self.show(View::NeedsYou),
             Hit::Help => self.toggle_help(),
             Hit::Tip => self.tip = None,
@@ -117,6 +127,7 @@ impl App {
             }
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
+            Hit::Pane(pane) => self.focus_pane_here(pane),
             Hit::Page(part) => return self.click_page(part),
             Hit::CloseSheet => self.page_state.sheet = None,
             Hit::Choice(choice) => return self.choose(choice),

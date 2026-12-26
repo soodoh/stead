@@ -1,0 +1,30 @@
+---
+source: crates/stead-cli/tests/terminal_render.rs
+---
+ 0│dev@stead $ echo hi
+ 1│hi
+ 2│dev@stead $ false
+ 3│exit 1
+ 4│if true; then
+ 5│> echo ok
+ 6│ok
+ 7│
+ 8│
+ 9│
+10│
+11│
+12│
+13│
+14│
+15│
+16│
+17│
+18│
+19│
+20│
+21│
+22│
+23│
+
+
+cursor: Some((Position { x: 0, y: 7 }, SteadyBlock))

@@ -1,6 +1,7 @@
 //! The colours that queries are answered with.
 
 use libghostty_vt::color;
+use libghostty_vt::mode::Mode;
 
 use crate::{Emulator, Error, Rgb};
 
@@ -57,13 +58,17 @@ impl Emulator {
     /// The colours a program set itself win over these until it resets them. Cells don't change,
     /// because they hold what the program asked for. A snapshot holds only the colours the program
     /// set to something else than these.
+    ///
+    /// When the scheme changes and the program asked to be told (mode 2031), it is, if this
+    /// emulator [answers queries](Self::set_query_replies): take the replies after this too.
     pub fn set_palette(&mut self, palette: &Palette) -> Result<(), Error> {
         self.terminal
             .set_default_fg_color(Some(palette.foreground))?
             .set_default_bg_color(Some(palette.background))?
             .set_default_cursor_color(palette.cursor)?
             .set_default_color_palette(Some(color::Palette(palette.colours)))?;
-        self.effects().scheme = palette.scheme;
+        let asked = self.terminal.mode(Mode::COLOR_SCHEME_REPORT)?;
+        self.effects().set_scheme(palette.scheme, asked);
         Ok(())
     }
 }

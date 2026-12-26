@@ -8,17 +8,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::clipboard::CopyToClipboard;
+use ratatui::crossterm::clipboard::{ClipboardSelection, ClipboardType, CopyToClipboard};
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{self, Event};
 use ratatui::crossterm::execute;
+use ratatui::crossterm::style::Print;
 use stead_client::{Client, ClientEvent};
 use stead_protocol::{Timestamp, Ulid};
+use stead_vt::ClipboardTarget;
 
 use crate::app::{App, AppInput, Effect, Exit, TAIL, Topic};
 use crate::config::{ClientFiles, ClientStateFile, ConfigError, ConfigFile, Edit, EditError};
 use crate::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use crate::opener::Opener;
+use crate::outer_palette::OuterPalette;
 use crate::render;
+use crate::render::terminal::ClipboardWrite;
+use crate::terminal_input;
 use crate::terminal_io::TerminalIo;
 
 /// How long to wait for terminal input before looking for client state events. The two come
@@ -41,6 +47,8 @@ pub struct Outside<'a> {
     pub open_url: &'a dyn Fn(&str) -> io::Result<()>,
     /// Puts text on the user's clipboard.
     pub copy: &'a dyn Fn(&str) -> io::Result<()>,
+    /// Puts what a program in a Terminal copied on this clipboard of the user's.
+    pub copy_for_program: &'a dyn Fn(&ClipboardWrite) -> io::Result<()>,
 }
 
 /// Feeds `app` one input, and carries out what it asks. Returns why the app is done, once it is.
@@ -57,6 +65,7 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
         config,
         open_url,
         copy,
+        copy_for_program,
     } = outside;
     for effect in effects {
         match effect {
@@ -70,10 +79,15 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
                     Topic::ThreadLog(thread_id) => {
                         client.subscribe_thread_log_tail(thread_id.clone(), TAIL)
                     }
+                    Topic::Terminal(terminal_id, size) => {
+                        client.attach_terminal(terminal_id.clone(), *size)
+                    }
                 };
                 app.subscribed(&topic, id);
             }
             Effect::Unsubscribe(id) => client.unsubscribe(id),
+            Effect::ResizeTerminal(id, size) => client.resize_terminal(id, size),
+            Effect::TerminalInput(id, bytes) => client.terminal_input(id, &bytes),
             Effect::LoadOlder(id) => client.load_older(id, TAIL),
             Effect::Remember(memory) => {
                 if let Err(error) = client_state.update(|state| memory.apply(state)) {
@@ -93,6 +107,11 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
             }
             Effect::Copy(text) => {
                 if let Err(error) = copy(&text) {
+                    app.not_copied(&error.to_string());
+                }
+            }
+            Effect::CopyForProgram(write) => {
+                if let Err(error) = copy_for_program(&write) {
                     app.not_copied(&error.to_string());
                 }
             }
@@ -127,6 +146,19 @@ pub fn config_input(config: &ConfigFile) -> AppInput {
     }
 }
 
+/// What has the terminal do the same as the program did.
+fn copy_for_program(write: &ClipboardWrite) -> CopyToClipboard<&[u8]> {
+    let destination = match write.target {
+        ClipboardTarget::Primary => ClipboardType::Primary,
+        ClipboardTarget::Selection => ClipboardType::Other('s'),
+        _ => ClipboardType::Clipboard,
+    };
+    CopyToClipboard {
+        content: &write.text,
+        destination: ClipboardSelection(vec![destination]),
+    }
+}
+
 fn tick() -> AppInput {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -151,7 +183,8 @@ pub(crate) fn run(
     let config = RefCell::new(ConfigFile::open(files.config));
     let client_state = ClientStateFile::new(files.client_state);
     // What can't be read is as good as forgotten. If it can't be written either, the app says so.
-    let mut app = App::new(cwd, client_state.load().unwrap_or_default());
+    let home = std::env::var("HOME").ok();
+    let mut app = App::new(cwd, client_state.load().unwrap_or_default()).with_home(home);
 
     let opener = Opener::default();
     let outside = Outside {
@@ -161,9 +194,16 @@ pub(crate) fn run(
         open_url: &|url| opener.open(url),
         // With OSC 52, which reaches the clipboard of the terminal's machine, also over SSH.
         copy: &|text| execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text)),
+        copy_for_program: &|write| execute!(io::stdout(), copy_for_program(write)),
     };
 
-    let _terminal_io = TerminalIo::enter()?;
+    let terminal_io = TerminalIo::enter()?;
+    let mut outer_palette = OuterPalette::default();
+    let ask = |outer_palette: &mut OuterPalette| {
+        execute!(io::stdout(), Print(outer_palette.ask(Instant::now())))
+    };
+    ask(&mut outer_palette)?;
+    let mut cursor_style = SetCursorStyle::DefaultUserShape;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let size = terminal.size()?;
     let connected = AppInput::Environment(EnvironmentEvent {
@@ -187,6 +227,11 @@ pub(crate) fn run(
     loop {
         terminal.draw(|frame| render::draw(frame, &app.view()))?;
         app.drawn();
+        let style = render::cursor_style(&app.view(), terminal.get_frame().area().as_size());
+        if style != cursor_style {
+            terminal_io.set_cursor_style(style)?;
+            cursor_style = style;
+        }
         let mut due = app.tick_after();
 
         while !app.needs_draw() {
@@ -194,11 +239,34 @@ pub(crate) fn run(
             while event::poll(wait)? {
                 wait = Duration::ZERO;
                 is_fed = true;
-                if let Some(exit) = feed(&mut app, AppInput::Tty(event::read()?), outside) {
+                let mut event = event::read()?;
+                if let Event::Key(key) = &mut event {
+                    *key = terminal_input::pressed(*key, terminal_io.has_enhanced_keys());
+                    // How long the next key is waited for counts from now.
+                    if last_tick.elapsed() >= POLL {
+                        feed(&mut app, tick(), outside);
+                    }
+                }
+                if let Some(exit) = feed(&mut app, AppInput::Tty(event), outside) {
                     return Ok(exit);
                 }
             }
             wait = POLL;
+            loop {
+                match terminal_io.reports().try_recv() {
+                    Ok(report) if outer_palette.report(report, Instant::now()) => {
+                        ask(&mut outer_palette)?
+                    }
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(io::Error::other("the terminal is gone"));
+                    }
+                }
+            }
+            if let Some(palette) = outer_palette.poll(Instant::now()) {
+                feed(&mut app, AppInput::Palette(palette), outside);
+            }
             for taken in 1..=BATCH {
                 let event = match events.try_recv() {
                     Ok(event) => event,

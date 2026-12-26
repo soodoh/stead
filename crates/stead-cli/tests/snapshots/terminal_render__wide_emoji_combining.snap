@@ -1,0 +1,30 @@
+---
+source: crates/stead-cli/tests/terminal_render.rs
+---
+ 0│Wide, emoji, and combining characters
+ 1│CJK: a漢字b 日本語
+ 2│Combining: é ñ à̧
+ 3│Emoji: 🧑‍🚀 👩‍💻 👍🏽 end
+ 4│
+ 5│漢wrap
+ 6│
+ 7│
+ 8│
+ 9│
+10│
+11│
+12│
+13│
+14│
+15│
+16│
+17│
+18│
+19│
+20│
+21│
+22│
+23│
+
+
+cursor: Some((Position { x: 6, y: 5 }, SteadyBlock))

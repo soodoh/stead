@@ -38,7 +38,7 @@ impl HeadlessApp for ProbeApp {
     fn handle(&mut self, input: AppInput, client: &Client) {
         match input {
             AppInput::Tick(_) => self.ticks += 1,
-            AppInput::Config { .. } => {}
+            AppInput::Config { .. } | AppInput::Palette(_) => {}
             AppInput::Tty(Event::Key(key)) => match key.code {
                 KeyCode::Enter => {
                     client.request(RequestBody::TestIncrement);

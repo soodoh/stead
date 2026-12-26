@@ -555,9 +555,9 @@ fn the_pages_keys_can_be_remapped_and_are_listed() {
     driver.key(KeyCode::F(1));
     assert_shows(&driver, "│ page.pull_requests ");
     for line in [
-        "s                 Search the page",
-        "C-f               Filter the page",
-        "b                 Open the link in the browser",
+        "s                         Search the page",
+        "C-f                       Filter the page",
+        "b                         Open the link in the browser",
     ] {
         assert_shows(&driver, line);
     }

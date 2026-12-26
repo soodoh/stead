@@ -4,8 +4,9 @@ use libghostty_vt::Terminal;
 use libghostty_vt::effect::{
     ClipboardWrite, ClipboardWriteError, ConformanceLevel, DeviceAttributeFeature,
     DeviceAttributes, DeviceType, OnBell, OnClipboardWrite, OnColorScheme, OnDeviceAttributes,
-    OnPtyWrite, OnPwdChanged, OnReset, OnSize, OnTitleChanged, PrimaryDeviceAttributes, Replied,
-    SecondaryDeviceAttributes, TertiaryDeviceAttributes,
+    OnPtyWrite, OnPwdChanged, OnReset, OnSemanticPrompt, OnSize, OnTitleChanged,
+    PrimaryDeviceAttributes, Replied, SecondaryDeviceAttributes, SemanticPrompt,
+    TertiaryDeviceAttributes,
 };
 use libghostty_vt::report::{ColorScheme, SizeReportSize};
 
@@ -61,9 +62,10 @@ impl Emulator {
     /// Takes the answers since the last call, to be written to the PTY as input for the program.
     ///
     /// They are kept until they are taken, so take them after each [`Self::feed`]. Take them after
-    /// [`Self::resize`] too, because a program can ask to be told about that (mode 2048). It is
-    /// also told the size as soon as it asks. Both reports give the size in pixels as 0, because
-    /// Stead doesn't know it.
+    /// [`Self::resize`] too, because a program can ask to be told about that (mode 2048), and after
+    /// [`Self::set_palette`], because it can ask to be told when the scheme changes (mode 2031).
+    /// It is also told the size as soon as it asks. Both size reports give the size in pixels as 0,
+    /// because Stead doesn't know it.
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.effects().replies)
     }
@@ -81,7 +83,10 @@ pub(crate) struct Effects {
     events: Vec<Event>,
     replying: bool,
     replies: Vec<u8>,
-    pub(crate) scheme: ColourScheme,
+    scheme: ColourScheme,
+    /// Whether the program ever sent an `OSC 133` mark. A snapshot of one that didn't has none to
+    /// write.
+    pub(crate) sent_prompt_marks: bool,
 }
 
 impl Effects {
@@ -97,8 +102,23 @@ impl Effects {
             .with_on_pty_write()?
             .with_on_device_attributes()?
             .with_on_color_scheme()?
-            .with_on_size()?;
+            .with_on_size()?
+            .with_on_semantic_prompt()?;
         Ok(())
+    }
+
+    /// Answers `CSI ? 996 n` with `scheme` from now on, and tells a program that `asked` (mode
+    /// 2031) when that is a change.
+    pub(crate) fn set_scheme(&mut self, scheme: ColourScheme, asked: bool) {
+        let changed = self.scheme != scheme;
+        self.scheme = scheme;
+        if changed && asked && self.replying {
+            let mut report = [0; 16];
+            // The report is 9 bytes long.
+            if let Ok(len) = ghostty_scheme(scheme).encode(&mut report) {
+                self.replies.extend_from_slice(&report[..len]);
+            }
+        }
     }
 }
 
@@ -126,6 +146,12 @@ impl OnReset for Effects {
         // A reset clears these two without reporting that they changed.
         self.events.push(Event::Title(String::new()));
         self.events.push(Event::WorkingDirectory(String::new()));
+    }
+}
+
+impl OnSemanticPrompt for Effects {
+    fn on_semantic_prompt<'t>(&mut self, _terminal: &'t Terminal<'_>, _event: SemanticPrompt<'t>) {
+        self.sent_prompt_marks = true;
     }
 }
 
@@ -208,9 +234,13 @@ impl OnSize for Effects {
 
 impl OnColorScheme for Effects {
     fn on_color_scheme(&mut self, _terminal: &Terminal<'_>) -> Option<ColorScheme> {
-        Some(match self.scheme {
-            ColourScheme::Dark => ColorScheme::Dark,
-            ColourScheme::Light => ColorScheme::Light,
-        })
+        Some(ghostty_scheme(self.scheme))
+    }
+}
+
+fn ghostty_scheme(scheme: ColourScheme) -> ColorScheme {
+    match scheme {
+        ColourScheme::Dark => ColorScheme::Dark,
+        ColourScheme::Light => ColorScheme::Light,
     }
 }

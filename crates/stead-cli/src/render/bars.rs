@@ -2,12 +2,12 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
-use ratatui::style::Stylize;
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{ACCENT, Shell, width_of};
-use crate::app::{ConnectionState, Hit, NoticeKind, Toggle, ViewState};
+use crate::app::{ConnectionState, Hit, Mark, Notice, NoticeKind, Toggle, ViewState};
 use crate::keymap::Action;
 use crate::text::{one_line, truncate};
 
@@ -20,11 +20,14 @@ const ROOM_FOR_NAMES: u16 = 64;
 /// How much of the bottom bar an error gets at least.
 const ROOM_FOR_ERROR: usize = 24;
 
+/// The columns of its title that the open Tab keeps beside a message that would take more.
+const OPEN_TITLE_LEAST: usize = 16;
+
 /// The button that shows or hides the sidebar, at the header's left.
 const SIDEBAR_BUTTON: &str = " ≡ ";
 
-/// nf-md-message_text_outline: the conversation Tab.
-const CONVERSATION_TAB: &str = "\u{f036a}";
+/// nf-md-bell: a Terminal of the Tab has rung the bell.
+const BELL_MARK: &str = "\u{f009a} ";
 
 /// The header's toggles, with what each says and where it is.
 pub(super) fn toggles(view: &ViewState<'_>, shell: &Shell) -> Vec<(Toggle, &'static str, Rect)> {
@@ -113,8 +116,10 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
     for (toggle, label, area) in toggles {
         let is_on = match toggle {
             Toggle::Details => view.details,
-            // It comes with Terminals (#261).
-            Toggle::Terminal => false,
+            Toggle::Terminal => {
+                let panes = shell.main.as_ref().map(|main| !main.panes.is_empty());
+                view.tab_id().is_none() && panes == Some(true)
+            }
             Toggle::Diff => shell.panel.is_some(),
         };
         let label = if is_on {
@@ -148,6 +153,26 @@ pub(super) fn draw_details(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Re
     frame.render_widget(Paragraph::new(lines.to_vec()), area);
 }
 
+/// Says that the prefix key was pressed, and the space after that.
+pub(super) fn prefix_badge() -> [Span<'static>; 2] {
+    [" PREFIX ".black().on_yellow().bold(), " ".into()]
+}
+
+/// How a message of this kind looks.
+pub(super) fn notice_style(kind: NoticeKind) -> Style {
+    match kind {
+        NoticeKind::Error => Style::new().red(),
+        NoticeKind::Prompt => Style::new().yellow().bold(),
+        NoticeKind::Info => Style::new(),
+    }
+}
+
+/// A notice as it goes after what else a header says, where the bottom bar is covered.
+pub(super) fn notice_in_header(notice: &Notice) -> Span<'static> {
+    let text = format!("  {}", one_line(&notice.text));
+    Span::styled(text, notice_style(notice.kind))
+}
+
 /// A part of the bottom bar, and what a click on it does.
 struct Segment {
     spans: Vec<Span<'static>>,
@@ -172,10 +197,7 @@ impl Segment {
 fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     let mut right = Vec::new();
     if view.after_prefix {
-        right.push(Segment::new(vec![
-            " PREFIX ".black().on_yellow().bold(),
-            " ".into(),
-        ]));
+        right.push(Segment::new(prefix_badge().into()));
     }
     let needs_you = view.index.needs_you().len();
     if needs_you > 0 {
@@ -195,29 +217,30 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
         project = Segment::chip(spans, Hit::ProjectPill);
     }
     let mut segments = vec![project, Segment::new(environment(view))];
+    // The Tabs, and which of the segments is theirs.
+    let mut tabs = None;
     if let Some(id) = view.open_thread() {
         let position = view.sidebar().position(id);
         let position =
             position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]);
         segments.push(Segment::new(position));
-        segments.push(Segment::new(tabs()));
+        let strip = TabStrip::new(view);
+        // Until the messages have their place, only the open one is sure of its own.
+        let least = strip.spans_within(strip.least_width());
+        tabs = Some((segments.len(), strip));
+        segments.push(Segment::new(least));
     }
 
     let notice = |kind| view.notice.filter(|notice| notice.kind == kind);
     let mut messages = Vec::new();
-    if let Some(notice) = notice(NoticeKind::Error) {
-        messages.push(one_line(&notice.text).red());
-    }
-    if let Some(notice) = notice(NoticeKind::Prompt) {
-        messages.push(one_line(&notice.text).yellow().bold());
-    }
+    let said = |kind| notice(kind).map(|it| Span::styled(one_line(&it.text), notice_style(kind)));
+    messages.extend(said(NoticeKind::Error));
+    messages.extend(said(NoticeKind::Prompt));
     if let Some(error) = view.config_error {
         messages.push(format!("config.toml: {}", one_line(error)).red());
     }
     let has_to_be_read = !messages.is_empty();
-    if let Some(notice) = notice(NoticeKind::Info) {
-        messages.push(one_line(&notice.text).into());
-    }
+    messages.extend(said(NoticeKind::Info));
 
     let used =
         |segments: &[Segment]| -> usize { segments.iter().map(|it| width_of(&it.spans)).sum() };
@@ -226,6 +249,19 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     // Where it is tight, the segments give way to what has to be read, the last first.
     while has_to_be_read && segments.len() > 1 && room(&segments) < ROOM_FOR_ERROR {
         segments.pop();
+    }
+    let wanted: usize = messages.iter().map(|it| 2 + it.width()).sum();
+    if let Some((at, strip)) = tabs.filter(|(at, _)| *at < segments.len()) {
+        // There can be many, so they give way to any message that doesn't fit beside them.
+        if strip.chips.len() > 1 && room(&segments) < wanted {
+            segments.pop();
+        } else {
+            // They get what the messages leave.
+            segments[at].spans.clear();
+            let free = room(&segments);
+            let least = strip.least_width().min(free);
+            segments[at].spans = strip.spans_within(free.saturating_sub(wanted).max(least));
+        }
     }
     // Each message gets what the ones before it leave.
     let mut room = room(&segments);
@@ -285,10 +321,108 @@ fn environment(view: &ViewState<'_>) -> Vec<Span<'static>> {
     }
 }
 
-/// The open Thread's Tabs. The conversation is the only one until there are Terminals (#130).
-fn tabs() -> Vec<Span<'static>> {
-    vec![
-        "  ".into(),
-        format!(" 1 {CONVERSATION_TAB} ").fg(ACCENT).reversed(),
-    ]
+/// The open Thread's Tabs, as the bottom bar has them: each by its title and mark.
+struct TabStrip {
+    chips: Vec<TabChip>,
+    /// Where the open one is.
+    open: usize,
+}
+
+/// A Tab in the bottom bar.
+struct TabChip {
+    title: String,
+    mark: &'static str,
+}
+
+impl TabChip {
+    fn title_width(&self) -> usize {
+        Span::raw(self.title.as_str()).width()
+    }
+
+    /// The columns around its title: a space at each end, and its mark.
+    fn padding_width(&self) -> usize {
+        2 + Span::raw(self.mark).width()
+    }
+}
+
+/// What sets the Tabs apart from what is before them.
+const TABS_GAP: &str = "  ";
+
+impl TabStrip {
+    fn new(view: &ViewState<'_>) -> Self {
+        let others = view.layout().into_iter().flat_map(|layout| &layout.tabs);
+        let tabs = std::iter::once(None).chain(others.map(Some));
+        let mut open = 0;
+        let chips = tabs.enumerate().map(|(at, tab)| {
+            let id = tab.map(|tab| &tab.id);
+            if id == view.tab_id() {
+                open = at;
+            }
+            let mark = match view.tab_mark(id) {
+                Some(Mark::Bell) => BELL_MARK,
+                Some(Mark::Activity) => "• ",
+                None => "",
+            };
+            let title = view.tab_title(at + 1, tab);
+            TabChip { title, mark }
+        });
+        let chips = chips.collect();
+        Self { chips, open }
+    }
+
+    /// The columns that the Tabs from `from` to `to` take, with a sign at each end that others are
+    /// beyond.
+    fn width_of_range(&self, from: usize, to: usize) -> usize {
+        let chips = self.chips.get(from..=to).unwrap_or_default();
+        let chips = chips
+            .iter()
+            .map(|chip| chip.title_width() + chip.padding_width());
+        let signs = usize::from(from > 0) + usize::from(to + 1 < self.chips.len());
+        TABS_GAP.len() + chips.sum::<usize>() + signs
+    }
+
+    /// The columns that the open one needs when no other shows, with a long title cut.
+    fn least_width(&self) -> usize {
+        let title = self.chips.get(self.open).map_or(0, TabChip::title_width);
+        let cut = title.saturating_sub(OPEN_TITLE_LEAST);
+        self.width_of_range(self.open, self.open) - cut
+    }
+
+    /// As many Tabs around the open one as `room` columns have place for. The open one always
+    /// shows, its title cut if it has to be.
+    fn spans_within(&self, room: usize) -> Vec<Span<'static>> {
+        let (mut from, mut to) = (self.open, self.open);
+        loop {
+            let before = (from, to);
+            if to + 1 < self.chips.len() && self.width_of_range(from, to + 1) <= room {
+                to += 1;
+            }
+            if from > 0 && self.width_of_range(from - 1, to) <= room {
+                from -= 1;
+            }
+            if (from, to) == before {
+                break;
+            }
+        }
+        // Only the open one can be too wide by now.
+        let excess = self.width_of_range(from, to).saturating_sub(room);
+        let mut spans = vec![TABS_GAP.into()];
+        if from > 0 {
+            spans.push("‹".dim());
+        }
+        let shown = self.chips.iter().enumerate().take(to + 1).skip(from);
+        spans.extend(shown.map(|(at, chip)| {
+            let width = chip.title_width().saturating_sub(excess);
+            let text = format!(" {} {}", truncate(&chip.title, width), chip.mark);
+            if at == self.open {
+                text.fg(ACCENT).reversed()
+            } else {
+                text.dim()
+            }
+        }));
+        if to + 1 < self.chips.len() {
+            spans.push("›".dim());
+        }
+        spans
+    }
 }

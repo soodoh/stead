@@ -1,0 +1,43 @@
+---
+source: crates/stead-cli/tests/terminal_render.rs
+---
+ 0│Text attributes
+ 1│bold faint italic blink inverse strike
+ 2│single double curly dotted dashed
+ 3│red-curly-diagnostic
+ 4│combined-styles plain
+ 5│
+ 6│
+ 7│
+ 8│
+ 9│
+10│
+11│
+12│
+13│
+14│
+15│
+16│
+17│
+18│
+19│
+20│
+21│
+22│
+23│
+
+1:0..4 BOLD
+1:5..10 DIM
+1:11..17 ITALIC
+1:18..23 SLOW_BLINK
+1:24..31 REVERSED
+1:32..38 CROSSED_OUT
+2:0..6 UNDERLINED
+2:7..13 UNDERLINED \u{1b}[4:2m…\u{1b}[4m
+2:14..19 UNDERLINED \u{1b}[4:3m…\u{1b}[4m
+2:20..26 UNDERLINED \u{1b}[4:4m…\u{1b}[4m
+2:27..33 UNDERLINED \u{1b}[4:5m…\u{1b}[4m
+3:0..20 UNDERLINED \u{1b}[58:2::255:85:85m\u{1b}[4:3m…\u{1b}[4m\u{1b}[59m
+4:0..15 fg=#82AAFF BOLD | ITALIC | UNDERLINED | CROSSED_OUT
+
+cursor: Some((Position { x: 21, y: 4 }, SteadyBlock))

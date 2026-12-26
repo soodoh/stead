@@ -5,13 +5,18 @@
 //! - [`cli`]: the clap command tree, global flags, the `thread` commands, output formats and
 //!   the frozen exit-code contract;
 //! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
+//! - [`copy_mode`]: moving through lines of text, searching them and copying from them;
 //! - [`keymap`]: which key does what: contexts, presets, remaps and the help listing;
 //! - [`config`]: `config.toml`, loaded, watched and edited, and the client state file;
+//! - [`geometry`]: where the Panes of a Tab go;
 //! - [`editor`]: reusable local `$EDITOR` compare-and-swap edit flow;
 //! - [`render`]: draws the TUI;
+//! - [`tab_title`]: what a Tab is called, from `[tabs]`;
 //! - [`tui`]: runs the TUI in a terminal;
 //! - [`opener`]: opens web addresses in the user's browser;
 //! - [`terminal_io`]: sets the terminal up for the TUI and puts it back;
+//! - [`outer_palette`]: asks that terminal for its colours, which Steady answers programs with;
+//! - [`terminal_input`]: what a Terminal's program gets for the user's keys, pastes and mouse;
 //! - [`connect`]: local Environment socket resolution, auto-start and restart of Steady,
 //!   build-mismatch diagnostics, and per-Environment client state event streams.
 #![deny(missing_docs)]
@@ -22,10 +27,15 @@ pub mod cli;
 mod composer;
 pub mod config;
 pub mod connect;
+pub mod copy_mode;
 pub mod editor;
+pub mod geometry;
 pub mod keymap;
 pub mod opener;
+pub mod outer_palette;
 pub mod render;
+pub mod tab_title;
+pub mod terminal_input;
 pub mod terminal_io;
 mod text;
 pub mod tui;

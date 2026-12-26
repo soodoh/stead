@@ -2897,6 +2897,7 @@ dependencies = [
  "stead-client",
  "stead-fake-harness",
  "stead-protocol",
+ "stead-vt",
  "syntect",
  "toml_edit",
  "unicode-segmentation",

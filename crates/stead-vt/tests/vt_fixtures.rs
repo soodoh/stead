@@ -34,24 +34,7 @@ fn screen_text(screen: &Screen) -> Vec<String> {
     screen.rows.iter().map(row_text).collect()
 }
 
-fn strip_osc133(screen: &mut Screen) {
-    for row in &mut screen.rows {
-        row.mark = None;
-        for cell in &mut row.cells {
-            cell.content = CellContent::Output;
-        }
-    }
-}
-
 fn assert_snapshot_round_trip(bytes: &[u8]) -> (Emulator, Emulator) {
-    assert_round_trip(bytes, true)
-}
-
-fn assert_snapshot_round_trip_without_osc133(bytes: &[u8]) -> (Emulator, Emulator) {
-    assert_round_trip(bytes, false)
-}
-
-fn assert_round_trip(bytes: &[u8], preserves_osc133: bool) -> (Emulator, Emulator) {
     let mut original = feed_fixture(bytes);
     let mut original_screen = original.read_screen().unwrap().clone();
     let original_modes = original.modes().unwrap();
@@ -65,10 +48,6 @@ fn assert_round_trip(bytes: &[u8], preserves_osc133: bool) -> (Emulator, Emulato
     // `changed` tracks each emulator's own prior read, not terminal state.
     original_screen.changed.clear();
     replayed_screen.changed.clear();
-    if !preserves_osc133 {
-        strip_osc133(&mut original_screen);
-        strip_osc133(&mut replayed_screen);
-    }
 
     assert_eq!(replayed_screen, original_screen);
     assert_eq!(replayed_modes, original_modes);
@@ -273,8 +252,7 @@ fn osc8_hyperlinks_fixture() {
 #[test]
 fn osc133_marks_fixture() {
     let bytes = include_bytes!("../../../fixtures/vt/osc133_marks.vt");
-    // `Emulator::snapshot` explicitly does not carry OSC 133 marks.
-    let (mut emulator, _) = assert_snapshot_round_trip_without_osc133(bytes);
+    let (mut emulator, _) = assert_snapshot_round_trip(bytes);
     let screen = emulator.read_screen().unwrap();
 
     assert_eq!(screen.rows[0].mark, Some(LineMark::Prompt));

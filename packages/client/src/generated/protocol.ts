@@ -300,7 +300,8 @@ export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unkno
  */
 export type ForegroundProgram = { 
 /**
- * The foreground process's name.
+ * The program's name as it was started: the basename of its `argv[0]`, such as `nvim`. For a
+ * program that put a title there, such as `npm run dev`, it is the name the title begins with.
  */
 name: string, 
 /**

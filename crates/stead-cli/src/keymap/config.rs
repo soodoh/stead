@@ -43,6 +43,8 @@ pub struct KeysConfig {
     pub popup: Bindings,
     /// Keys for a focused Terminal. Its program gets every other key.
     pub terminal: Bindings,
+    /// Keys for a focused Terminal whose program has ended.
+    pub ended_terminal: Bindings,
     /// The user's own commands.
     pub command: Vec<KeyCommand>,
 }
@@ -217,7 +219,7 @@ impl JsonSchema for Remap {
 impl KeysConfig {
     /// Every context's table. The one of every page comes before each page's own, which goes over
     /// it.
-    pub(super) fn tables(&self) -> [(Context, &Bindings); 13] {
+    pub(super) fn tables(&self) -> [(Context, &Bindings); 14] {
         let (composer, page) = (&self.composer, &self.page);
         [
             (Context::Global, &self.global),
@@ -233,6 +235,7 @@ impl KeysConfig {
             (Context::OnPage(Page::Usage), &page.usage),
             (Context::Popup, &self.popup),
             (Context::Terminal, &self.terminal),
+            (Context::EndedTerminal, &self.ended_terminal),
         ]
     }
 }

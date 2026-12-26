@@ -13,7 +13,7 @@ use libghostty_vt::screen::{CellContentTag, Screen};
 use libghostty_vt::style::StyleColor;
 use libghostty_vt::terminal::CursorStyle;
 use libghostty_vt::{RenderState, Terminal};
-use stead_vt::Emulator;
+use stead_vt::{CellContent, Emulator, Line, LineMark};
 
 /// A bare terminal of the given size, fed `bytes`.
 fn terminal(cols: u16, rows: u16, bytes: &[u8]) -> Terminal<'static> {
@@ -85,6 +85,135 @@ fn assert_replays(cols: u16, rows: u16, bytes: &[u8]) -> Terminal<'static> {
     );
     assert_eq!(cursor_shape(&replayed), cursor_shape(&original));
     replayed
+}
+
+/// Every line, scrollback first, with its `OSC 133` mark and what each of its cells is.
+fn lines(emulator: &Emulator) -> Vec<Line> {
+    (0..emulator.line_count().unwrap())
+        .map(|index| emulator.line(index).unwrap().unwrap())
+        .collect()
+}
+
+/// Checks that a snapshot of `bytes` replays into an emulator with the same lines, and that both
+/// still have the same lines after `more` output, and returns the replayed one.
+fn assert_marks_replay(cols: u16, rows: u16, bytes: &str, more: &str) -> Emulator {
+    let mut original = emulator(cols, rows, bytes.as_bytes());
+    let mut replayed = Emulator::new(cols, rows).unwrap();
+    replayed.feed(&original.snapshot().unwrap());
+    assert_eq!(lines(&replayed), lines(&original), "after {bytes:?}");
+
+    original.feed(more.as_bytes());
+    replayed.feed(more.as_bytes());
+    assert_eq!(
+        lines(&replayed),
+        lines(&original),
+        "after {bytes:?} and then {more:?}"
+    );
+    replayed
+}
+
+/// A prompt starts.
+const PROMPT: &str = "\x1b]133;A\x07";
+/// The command typed at the prompt starts.
+const INPUT: &str = "\x1b]133;B\x07";
+/// The command's output starts.
+const OUTPUT: &str = "\x1b]133;C\x07";
+
+/// A command at a shell prompt that sends `OSC 133` marks, with its output.
+fn command(command: &str, output: &str) -> String {
+    format!("{PROMPT}$ {INPUT}{command}\r\n{OUTPUT}{output}\r\n")
+}
+
+#[test]
+fn prompt_marks_in_the_scrollback_survive() {
+    let commands = command("ls", "Cargo.toml") + &command("pwd", "/tmp");
+
+    let replayed = assert_marks_replay(20, 2, &commands, &command("id", "dev"));
+
+    let first = replayed.line(0).unwrap().unwrap();
+    assert_eq!(first.mark, Some(LineMark::Prompt));
+    assert_eq!(first.cells[0].content, CellContent::Prompt);
+    assert_eq!(first.cells[2].content, CellContent::Input);
+    assert_eq!(replayed.line(1).unwrap().unwrap().mark, None);
+}
+
+#[test]
+fn prompt_marks_on_soft_wrapped_lines_survive() {
+    for bytes in [
+        // A prompt and a command that each wrap, then output that does.
+        command("echo a long command line", "a long line of output"),
+        // Input that ends at the end of the line it started on, which the shell's newline leaves.
+        format!("{PROMPT}> \x1b]133;I\x07a long command line\r\noutput"),
+        // A prompt that fills its row exactly, and input that starts on the next one.
+        format!("{PROMPT}12345678{INPUT}ls\r\n{OUTPUT}src"),
+        // A wide character that didn't fit in the last column.
+        format!("{PROMPT}$ {INPUT}12345\u{6f22}\r\n{OUTPUT}src"),
+        // Output that wraps into a prompt.
+        format!("123456789{PROMPT}$ {INPUT}ls"),
+        // Unmarked output that wraps onto a row where a prompt starts without moving, over a
+        // narrow character and over a wide one.
+        "abc%       \r \r\x1b]133;P;k=i\x07$ ".to_owned(),
+        "abc%       \r \r\x1b]133;P;k=i\x07\u{6f22} ".to_owned(),
+        "abcdefg\x1b]133;P;k=i\x07\u{6f22}$ ".to_owned(),
+        "abc%       \r \r\x1b]133;P;k=i\x07$ \x1b[4h".to_owned(),
+    ] {
+        assert_marks_replay(8, 4, &bytes, "\r\nmore");
+    }
+}
+
+#[test]
+fn a_mark_that_changes_partway_through_a_row_survives() {
+    for bytes in [
+        format!("{PROMPT}$ {INPUT}true{OUTPUT}done"),
+        // A prompt redrawn after output that didn't end its line.
+        format!("half\x1b]133;P;k=i\x07$ {INPUT}ls"),
+        // Blank cells and a background colour between the parts.
+        format!("{PROMPT}$\x1b[3C{INPUT}ls\x1b[44m\x1b[K\x1b[m\r\n{OUTPUT}\x1b[2Csrc"),
+        // Marked rows without text, and input without a prompt.
+        format!("{PROMPT}\r\n\r\n$ {INPUT}ls\r\n\r\n{OUTPUT}\r\n{INPUT}typed"),
+        // Fish takes the mark off a line that it leaves at once.
+        format!("{PROMPT}$ {INPUT}cat\r\n{OUTPUT}{PROMPT}\r{OUTPUT}text"),
+        // A prompt that moves the cursor to draw its right side and its next row.
+        format!("{PROMPT}$ \x1b[1;14Hright\x1b[2;1H> {INPUT}ls"),
+        // Emoji joined by grapheme clustering, in a prompt.
+        format!("\x1b[?2027h{PROMPT}\u{1f469}\u{200d}\u{1f680} {INPUT}ls\r\n{OUTPUT}ok"),
+    ] {
+        assert_marks_replay(20, 4, &bytes, "\r\nmore");
+    }
+}
+
+#[test]
+fn output_after_a_replay_is_marked_as_it_would_have_been() {
+    let scrolled = command("ls", "one\r\ntwo\r\nthree");
+    for before in [
+        // At each step of a command.
+        String::new(),
+        PROMPT.to_owned(),
+        format!("{PROMPT}$ "),
+        format!("{PROMPT}$ {INPUT}"),
+        format!("{PROMPT}$ {INPUT}ec"),
+        format!("{PROMPT}$ \x1b]133;I\x07ec"),
+        format!("{PROMPT}$ {INPUT}ls\r\n{OUTPUT}"),
+        format!("{PROMPT}$ {INPUT}ls\r\n{OUTPUT}src"),
+        // With the next character about to wrap.
+        format!("{PROMPT}$ {INPUT}123456"),
+        format!("{PROMPT}12345678"),
+        // With the cursor moved back over the prompt.
+        format!("{PROMPT}$ {INPUT}ls\x1b[1G"),
+        // On a full screen, with the cursor above its last row.
+        format!("\r\n\r\n\r\n\r\n\x1b[2;1H{PROMPT}$ {INPUT}"),
+        // With half a sequence still to come.
+        format!("{PROMPT}$ {INPUT}ec\x1b]133;C"),
+        format!("{PROMPT}$ {INPUT}ec\x1b]2;title"),
+        // With a long sequence still to come.
+        format!("{PROMPT}$ {INPUT}ec\x1b]52;c;{}", "A".repeat(900 * 1024)),
+        // On the alternate screen.
+        format!("\x1b[?1049h{PROMPT}$ {INPUT}"),
+    ] {
+        for more in ["ho hi\r\nmore", "\x07\r\nmore", "a long line that wraps"] {
+            assert_marks_replay(8, 4, &format!("{scrolled}{before}"), more);
+        }
+    }
 }
 
 #[test]

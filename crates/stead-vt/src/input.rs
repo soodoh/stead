@@ -1,7 +1,10 @@
-//! Encoding keys and mouse events the way the program asked for.
+//! Encoding keys, mouse events, pastes and the focus the way the program asked for.
 
+use libghostty_vt::focus;
 use libghostty_vt::key::{self, OptionAsAlt};
+use libghostty_vt::mode::Mode;
 use libghostty_vt::mouse::{self, EncoderSize, Position};
+use libghostty_vt::paste;
 
 use crate::modes::{mouse_format, mouse_tracking};
 use crate::{Emulator, Error, Key, KeyAction, Mods, MouseAction, MouseButton, MouseFormat};
@@ -137,6 +140,39 @@ impl Emulator {
                 ..EncoderSize::default()
             })?
             .encode_to_vec(mouse_event, &mut encoded)?;
+        Ok(encoded)
+    }
+
+    /// The bytes that paste `text`, marked as a paste if the program asked for that. Otherwise each
+    /// line feed becomes the carriage return that Enter types.
+    ///
+    /// Control characters that would press a key or end the paste early become spaces.
+    pub fn encode_paste(&self, text: &str) -> Result<Vec<u8>, Error> {
+        /// What marks the start and the end.
+        const MARKS: usize = "\x1b[200~\x1b[201~".len();
+
+        let mut text = text.as_bytes().to_vec();
+        let mut encoded = vec![0; text.len() + MARKS];
+        let is_marked = self.terminal.mode(Mode::BRACKETED_PASTE)?;
+        let length = paste::encode(&mut text, is_marked, &mut encoded)?;
+        encoded.truncate(length);
+        Ok(encoded)
+    }
+
+    /// The bytes that tell the program that it has gained the focus, or lost it. Empty when it
+    /// didn't ask for that.
+    pub fn encode_focus(&self, gained: bool) -> Result<Vec<u8>, Error> {
+        if !self.terminal.mode(Mode::FOCUS_EVENT)? {
+            return Ok(Vec::new());
+        }
+        let event = if gained {
+            focus::Event::Gained
+        } else {
+            focus::Event::Lost
+        };
+        let mut encoded = vec![0; "\x1b[I".len()];
+        let length = event.encode(&mut encoded)?;
+        encoded.truncate(length);
         Ok(encoded)
     }
 }

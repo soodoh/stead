@@ -179,7 +179,7 @@ impl App {
 
 /// The item after the one at `at`, or with `back` before it, around the ends. From nowhere it is
 /// the first, or the last.
-fn step<T: Clone>(items: &[T], at: Option<usize>, back: bool) -> Option<T> {
+pub(super) fn step<T: Clone>(items: &[T], at: Option<usize>, back: bool) -> Option<T> {
     let count = items.len();
     if count == 0 {
         return None;

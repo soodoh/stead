@@ -3,7 +3,7 @@
 //! A [`Keymap`] is built from a [`Preset`] and `[keys]` in the user's `config.toml` ([`KeysConfig`]).
 //! [`Keymap::resolve`] looks a key up in the global layer, then in the focused region's context,
 //! and passes it through if neither has it. [`Keymap::help`] lists what is bound. Nothing here
-//! touches a terminal or a file.
+//! touches a terminal, a file or a clock.
 
 mod action;
 mod config;
@@ -12,6 +12,7 @@ mod option;
 mod preset;
 
 use std::fmt;
+use std::time::Duration;
 
 use ratatui::crossterm::event::KeyEvent;
 use stead_protocol::request::Page;
@@ -22,6 +23,15 @@ pub use config::{
     Remap, RunIn,
 };
 use key::Key;
+pub(crate) use key::control_character;
+
+/// `event` in the one form that every way terminals report it comes down to.
+pub(crate) fn canonical(event: KeyEvent) -> KeyEvent {
+    Key::from(event).event()
+}
+
+/// How long the program of a Terminal waits for a key that may start a sequence, such as `C-\`.
+pub const SEQUENCE_TIME: Duration = Duration::from_millis(500);
 
 /// Where a binding acts. It shows as the name of its table under `[keys]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +54,8 @@ pub enum Context {
     Popup,
     /// A Terminal, whose program gets every key that isn't bound.
     Terminal,
+    /// A Terminal whose program has ended.
+    EndedTerminal,
 }
 
 /// The composer's mode.
@@ -99,6 +111,7 @@ impl fmt::Display for Context {
             Self::OnPage(Page::Usage) => "page.usage",
             Self::Popup => "popup",
             Self::Terminal => "terminal",
+            Self::EndedTerminal => "ended_terminal",
         })
     }
 }
@@ -109,6 +122,8 @@ impl fmt::Display for Context {
 pub struct Pending {
     keys: Vec<KeyEvent>,
     after_prefix: bool,
+    /// How long ago the last of them was pressed, as far as [`wait`](Self::wait) was told.
+    waited: Duration,
 }
 
 impl Pending {
@@ -120,6 +135,35 @@ impl Pending {
     /// Gives the sequence up, and returns the keys it held.
     pub fn take(&mut self) -> Vec<KeyEvent> {
         std::mem::take(self).keys
+    }
+
+    /// Gives the sequence up in a Terminal, and returns the keys for its program. One that began
+    /// with the prefix key is Stead's own, and stays.
+    pub fn give_up(&mut self) -> Vec<KeyEvent> {
+        if self.after_prefix {
+            Vec::new()
+        } else {
+            self.take()
+        }
+    }
+
+    /// Lets time pass in a Terminal, and [gives the sequence up](Self::give_up) once its program
+    /// has waited [`SEQUENCE_TIME`] for the keys.
+    pub fn wait(&mut self, passed: Duration) -> Vec<KeyEvent> {
+        if self.keys.is_empty() {
+            return Vec::new();
+        }
+        self.waited = self.waited.saturating_add(passed);
+        match self.time_left() {
+            Some(Duration::ZERO) => self.give_up(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// How much longer the program would have to wait, if it does.
+    pub fn time_left(&self) -> Option<Duration> {
+        let is_waiting = !self.keys.is_empty() && !self.after_prefix;
+        is_waiting.then(|| SEQUENCE_TIME.saturating_sub(self.waited))
     }
 }
 
@@ -356,6 +400,14 @@ impl Keymap {
         Some(shown(&binding.keys))
     }
 
+    /// Every key sequence that does `action` in `context` itself, in the order they were bound.
+    pub fn keys_for(&self, context: Context, action: Action) -> Vec<String> {
+        let own = self.bindings.iter().filter(|it| it.context == context);
+        own.filter(|it| it.target == Target::Action(action))
+            .map(|it| shown(&it.keys))
+            .collect()
+    }
+
     /// Takes a key press while `focus` has the focus. `pending` holds what came before it.
     pub fn resolve(&self, pending: &mut Pending, focus: Context, event: KeyEvent) -> Resolution {
         let mut events = pending.take();
@@ -376,6 +428,7 @@ impl Keymap {
                 *pending = Pending {
                     keys: events,
                     after_prefix,
+                    waited: Duration::ZERO,
                 };
                 return Resolution::Pending;
             }

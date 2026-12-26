@@ -32,6 +32,31 @@ expression: read(file.path())
     }
   },
   "sidebar_hidden": true,
+  "thread_panes": {
+    "thread-1": {
+      "active_tab": "tab_1",
+      "conversation": {
+        "focused": {
+          "terminal": "trm_1"
+        },
+        "last": "conversation"
+      },
+      "tabs": {
+        "tab_1": {
+          "focused": {
+            "terminal": "trm_3"
+          },
+          "last": {
+            "terminal": "trm_2"
+          }
+        }
+      },
+      "zoomed": {
+        "terminal": "trm_3"
+      },
+      "conversation_side": "beside"
+    }
+  },
   "hints_shown": [
     "option_as_alt"
   ],

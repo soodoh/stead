@@ -356,6 +356,39 @@ fn a_program_that_asks_is_told_about_a_resize() {
 }
 
 #[test]
+fn a_program_that_asks_is_told_when_the_colour_scheme_changes() {
+    let holder = Holder::run(&format!(
+        "stty raw -echo; printf '\\033[?2031hready'; {}; {}; sleep 60",
+        ask("", 'n', "light"),
+        ask("", 'n', "dark"),
+    ));
+    let mut client = holder.connect();
+    client.attach();
+    client.until_shown("ready");
+    let light = Palette {
+        scheme: ColourScheme::Light,
+        ..Palette::default()
+    };
+
+    // The program writes nothing more, so nothing else makes the holder look for an answer.
+    client.holder.set_palette(&light).unwrap();
+    assert_eq!(holder.file("light"), "\x1b[?997;2n");
+    // New colours in the same scheme are no news: a report of them would be what the program
+    // reads next, instead of the one for the change back to dark.
+    let other_light = Palette {
+        background: Rgb {
+            r: 0xfa,
+            g: 0xfb,
+            b: 0xfc,
+        },
+        ..light
+    };
+    client.holder.set_palette(&other_light).unwrap();
+    client.holder.set_palette(&Palette::default()).unwrap();
+    assert_eq!(holder.file("dark"), "\x1b[?997;1n");
+}
+
+#[test]
 fn the_title_working_directory_and_bell_are_reported() {
     let holder = Holder::run(&format!(
         "mkdir sub; cd sub
@@ -418,6 +451,20 @@ fn the_foreground_program_is_reported() {
     client.type_in("\x04");
     client.until("the shell again", |client| {
         foreground(client).is_some_and(|(_, is_shell)| is_shell)
+    });
+}
+
+#[test]
+fn a_foreground_program_is_named_as_it_was_started() {
+    // Linux cuts the name it keeps of a process itself to 15 bytes.
+    let holder = Holder::run(
+        "ln -s /bin/sh a-shell-with-a-long-name
+        set -m; ./a-shell-with-a-long-name -c 'while :; do echo again; sleep 0.05; done'",
+    );
+    let mut client = holder.connect();
+    client.until_reported(TerminalReport::ForegroundProgram {
+        name: "a-shell-with-a-long-name".to_owned(),
+        is_shell: false,
     });
 }
 

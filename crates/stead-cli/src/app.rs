@@ -10,9 +10,12 @@
 //! directory stands in for its Project.
 
 mod conversation;
+mod copy_mode;
 pub mod filter_bar;
 mod find;
 mod index;
+mod launch;
+mod layout;
 mod navigation;
 mod needs_you;
 mod open_thread;
@@ -25,16 +28,28 @@ mod quit;
 mod sidebar;
 mod startup;
 mod subagent_view;
+mod tabs;
+mod terminal;
+mod terminal_popup;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
+use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::handshake::RejectReason;
+use stead_protocol::layout::{MoveDirection, SplitDirection, TabId};
+use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
+use stead_protocol::terminal::{
+    TERMINAL_RECORD_KIND, TerminalId, TerminalOpenPlacement, TerminalPalette, TerminalSize,
+};
+use stead_protocol::thread::THREAD_RECORD_KIND;
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId,
 };
@@ -43,14 +58,19 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::composer::Composer;
 use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
+use crate::geometry::{Direction, Pane};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
 use crate::render;
 use crate::render::conversation::Moving;
 use crate::render::folding::{Folds, has_ended};
 use crate::render::motion::Pulse;
+use crate::render::terminal::ClipboardWrite;
 use crate::text::one_line;
+pub(crate) use copy_mode::{CopySource, Copying};
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
+pub use launch::Launch;
+use layout::Layouts;
 pub(crate) use open_thread::TAIL;
 use open_thread::{OpenThread, is_text};
 use outline::{Group, Move};
@@ -62,6 +82,13 @@ pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 use subagent_view::ComposerKey;
+use tabs::AwaitedPane;
+pub(crate) use tabs::{CONVERSATION, NEEDS_NEWER, OpenTab};
+pub use terminal::Mark;
+use terminal::Terminals;
+pub(crate) use terminal::{FullScreen, PaneState};
+pub use terminal_popup::PopupPlace;
+pub(crate) use terminal_popup::TerminalPopup;
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -97,6 +124,8 @@ pub enum AppInput {
         /// What is wrong with the version on disk, on one line.
         error: Option<String>,
     },
+    /// The terminal `stead` itself runs in has these colours, now or since the start.
+    Palette(TerminalPalette),
     /// Time passed, and it is now this late.
     Tick(Timestamp),
 }
@@ -107,12 +136,17 @@ pub enum Effect {
     /// Send this request, then tell the app its id with [`App::requested`].
     Request(RequestBody),
     /// Subscribe to this, then tell the app the id with [`App::subscribed`]. A Thread log starts
-    /// at a tail window of its latest items.
+    /// at a tail window of its latest items. For a Terminal, that attaches a View.
     Subscribe(Topic),
     /// Load a page of the items before the ones that this subscription holds.
     LoadOlder(SubscriptionId),
-    /// End this subscription.
+    /// End this subscription. For a Terminal's, that detaches the View.
     Unsubscribe(SubscriptionId),
+    /// Tell Steady that the View attached to a Terminal under this subscription has this size now.
+    ResizeTerminal(SubscriptionId, TerminalSize),
+    /// Send these bytes to the program in the Terminal that a View is attached to under this
+    /// subscription.
+    TerminalInput(SubscriptionId, Vec<u8>),
     /// Make this change to the client state on disk.
     Remember(Memory),
     /// Make this change to `config.toml`.
@@ -121,6 +155,8 @@ pub enum Effect {
     OpenUrl(String),
     /// Put this on the user's clipboard.
     Copy(String),
+    /// Put what a program in a Terminal copied on the user's clipboard.
+    CopyForProgram(ClipboardWrite),
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -132,6 +168,8 @@ pub enum Topic {
     EnvironmentIndex,
     /// This Thread's log.
     ThreadLog(ThreadId),
+    /// A View of this Terminal, with its size.
+    Terminal(TerminalId, TerminalSize),
 }
 
 /// A change to what `stead` remembers on this Device.
@@ -164,6 +202,31 @@ pub enum Memory {
     SidebarHidden(bool),
     /// The one-time hint with this name was shown.
     HintShown(String),
+    /// This Pane of a Thread's got the focus.
+    PaneFocused {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Tab that the Pane is in, or the conversation.
+        tab: Option<TabId>,
+        /// The Pane.
+        pane: Pane,
+    },
+    /// This Pane of a Thread's covers its Tab from here on, or none does.
+    Zoomed {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Pane.
+        pane: Option<Pane>,
+    },
+    /// The terminal Pane of this Thread's conversation was put on this side.
+    ConversationSide {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// Where the Pane goes from the conversation.
+        side: SplitDirection,
+    },
+    /// This Thread was deleted.
+    ThreadGone(ThreadId),
 }
 
 impl Memory {
@@ -191,6 +254,25 @@ impl Memory {
             Self::SidebarHidden(hidden) => state.sidebar_hidden = *hidden,
             Self::HintShown(name) => {
                 state.hints_shown.insert(name.clone());
+            }
+            Self::PaneFocused {
+                thread_id,
+                tab,
+                pane,
+            } => {
+                let panes = state.thread_panes.entry(thread_id.clone()).or_default();
+                panes.focus(tab.clone(), pane.clone());
+            }
+            Self::Zoomed { thread_id, pane } => {
+                let panes = state.thread_panes.entry(thread_id.clone()).or_default();
+                panes.zoomed.clone_from(pane);
+            }
+            Self::ConversationSide { thread_id, side } => {
+                let panes = state.thread_panes.entry(thread_id.clone()).or_default();
+                panes.conversation_side = Some(*side);
+            }
+            Self::ThreadGone(thread_id) => {
+                state.thread_panes.remove(thread_id);
             }
         }
     }
@@ -233,6 +315,10 @@ pub(crate) enum Focus {
     Sidebar,
     Conversation,
     Composer,
+    /// A terminal Pane of the open Tab.
+    Terminal,
+    /// What stands in for the open Tab, whose kind this `stead` doesn't know.
+    Placeholder,
     /// A page, such as Needs you.
     Page,
     /// The right panel.
@@ -276,6 +362,8 @@ struct Tip {
 /// Everything there is to draw, which [`render::draw`] takes.
 #[derive(Clone, Copy, Debug)]
 pub struct ViewState<'a> {
+    /// The user's home directory, if it is known.
+    home: Option<&'a str>,
     pub(crate) connection: ConnectionState,
     pub(crate) environment: &'a EnvironmentName,
     pub(crate) environment_id: Option<Ulid>,
@@ -283,11 +371,20 @@ pub struct ViewState<'a> {
     /// What is wrong with the `config.toml` on disk.
     pub(crate) config_error: Option<&'a str>,
     pub(crate) index: &'a Index,
+    layouts: &'a Layouts,
+    /// The Terminals that show.
+    terminals: &'a Terminals,
     /// The open Project, once there is one.
     pub(crate) project: Option<&'a ProjectKey>,
     /// The open View, once there is one.
     pub(crate) view: Option<&'a View>,
+    /// The Tab of the open Thread that shows.
+    pub(crate) tab: &'a OpenTab,
     pub(crate) focus: Focus,
+    /// The Terminal that covers everything else, if one does.
+    pub(crate) full_screen: Option<&'a FullScreen>,
+    /// The popup, if one is open.
+    pub(crate) terminal_popup: Option<&'a TerminalPopup>,
     /// Where the focused region's keys are looked up.
     pub(crate) context: Context,
     /// What was selected in the sidebar, if anything was.
@@ -320,6 +417,8 @@ pub struct ViewState<'a> {
     pub(crate) has_older: bool,
     /// What is being looked for in the conversation, if something is.
     pub(crate) find: Option<&'a Find>,
+    /// Copy mode, if it is on.
+    copying: Option<&'a Copying>,
     /// The item that started the Subagent whose View shows, if one does.
     subagent: Option<&'a ItemId>,
     /// The composer that shows, which in a Subagent View is that View's.
@@ -458,6 +557,7 @@ impl ViewState<'_> {
 #[derive(Debug)]
 pub struct App {
     cwd: String,
+    home: Option<String>,
     size: Size,
     environment: EnvironmentName,
     environment_id: Option<Ulid>,
@@ -470,6 +570,15 @@ pub struct App {
     index_subscription: Option<SubscriptionId>,
     /// Whether Steady refused to stream its Environment index.
     index_refused: bool,
+    layouts: Layouts,
+    awaited_pane: Option<AwaitedPane>,
+    terminals: Terminals,
+    full_screen: Option<FullScreen>,
+    terminal_popup: Option<TerminalPopup>,
+    /// Copy mode, while it is on. What it is on has the focus.
+    copying: Option<Copying>,
+    /// The colours of the terminal that `stead` runs in, once it has told them.
+    palette: Option<TerminalPalette>,
     /// The requests Steady hasn't answered.
     unanswered: BTreeMap<RequestId, RequestBody>,
     /// The open Project, which is chosen once the Threads are known.
@@ -483,7 +592,14 @@ pub struct App {
     left_for_new_thread: Option<View>,
     /// The open Thread, if the View is one.
     thread: Option<OpenThread>,
+    /// The open Thread's Tab that shows. Only the conversation's has the composer and the
+    /// conversation, so one of those has the focus only there.
+    tab: OpenTab,
+    /// The Tabs that the open Thread had after the last input, without the conversation's.
+    tabs: Vec<TabId>,
     focus: Focus,
+    /// Whether the terminal that `stead` runs in has the focus, as far as it tells.
+    has_outer_focus: bool,
     selection: Option<Entry>,
     /// The keys of a sequence that isn't complete.
     pending: Pending,
@@ -535,6 +651,7 @@ impl App {
     pub fn new(cwd: String, state: ClientState) -> Self {
         Self {
             cwd,
+            home: None,
             size: Size::default(),
             environment: EnvironmentName::Local,
             environment_id: None,
@@ -545,13 +662,23 @@ impl App {
             index: Index::default(),
             index_subscription: None,
             index_refused: false,
+            layouts: Layouts::default(),
+            awaited_pane: None,
+            terminals: Terminals::default(),
+            full_screen: None,
+            terminal_popup: None,
+            copying: None,
+            palette: None,
             unanswered: BTreeMap::new(),
             project: None,
             view: None,
             awaited: None,
             left_for_new_thread: None,
             thread: None,
+            tab: OpenTab::default(),
+            tabs: Vec::new(),
             focus: Focus::Composer,
+            has_outer_focus: true,
             selection: None,
             pending: Pending::default(),
             popup: None,
@@ -580,19 +707,31 @@ impl App {
         }
     }
 
+    /// Has `home`, the user's home directory, show as `~`.
+    pub fn with_home(mut self, home: Option<String>) -> Self {
+        self.home = home;
+        self
+    }
+
     /// What to draw now.
     pub fn view(&self) -> ViewState<'_> {
         let thread = self.thread.as_ref();
         ViewState {
+            home: self.home.as_deref(),
             connection: self.connection,
             environment: &self.environment,
             environment_id: self.environment_id,
             loaded: &self.loaded,
             config_error: self.config_error.as_deref(),
             index: &self.index,
+            layouts: &self.layouts,
+            terminals: &self.terminals,
             project: self.project.as_ref(),
             view: self.view.as_ref(),
+            tab: &self.tab,
             focus: self.focus,
+            full_screen: self.full_screen.as_ref(),
+            terminal_popup: self.terminal_popup.as_ref(),
             context: self.context(),
             selection: self.selection.as_ref(),
             sidebar_hidden: self.state.sidebar_hidden,
@@ -613,6 +752,7 @@ impl App {
             has_older: thread
                 .is_some_and(|thread| thread.older.possible && thread.subagents.is_empty()),
             find: thread.and_then(|thread| thread.reading().find.as_ref()),
+            copying: self.copying.as_ref(),
             subagent: thread
                 .and_then(|thread| thread.subagents.last())
                 .map(|it| &it.item),
@@ -638,12 +778,15 @@ impl App {
 
     /// How long after a tick the next one is due.
     pub fn tick_after(&self) -> Duration {
-        match (self.moving(), self.motion()) {
+        let after = match (self.moving(), self.motion()) {
             (None, _) => IDLE_TICK,
             (Some(Moving::Text), Motion::Full) => TEXT_TICK,
             (_, Motion::Full) | (Some(Moving::Text), Motion::Reduced) => SHIMMER_TICK,
             (_, Motion::Reduced | Motion::Off) => SLOW_TICK,
-        }
+        };
+        let is_typing = self.context() == Context::Terminal;
+        let held = self.pending.time_left().filter(|_| is_typing);
+        held.map_or(after, |left| after.min(left))
     }
 
     fn motion(&self) -> Motion {
@@ -693,6 +836,7 @@ impl App {
             AppInput::Config { loaded, error } => {
                 // The keys pressed so far may mean something else now, and so may the one that
                 // was asked for.
+                let held = self.type_held_keys();
                 self.pending = Pending::default();
                 self.withdraw_quit_question();
                 self.in_place(|app| {
@@ -704,14 +848,30 @@ impl App {
                     }
                 });
                 self.config_error = error;
-                Vec::new()
+                held.into_iter().collect()
             }
-            AppInput::Tick(now) => self.tick(now).into_iter().collect(),
+            AppInput::Palette(palette) => self.palette(palette).into_iter().collect(),
+            AppInput::Tick(now) => self.tick(now),
         };
         self.check_quit_question();
+        effects.extend(self.sync_terminals());
+        effects.extend(self.remember_focused_pane());
+        self.fit_copy_mode();
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
         effects
+    }
+
+    /// What a public call does besides what it asked for, as after an input.
+    fn after_call(&mut self, mut effects: Vec<Effect>) -> Vec<Effect> {
+        self.changed = true;
+        effects.extend(self.sync_terminals());
+        effects
+    }
+
+    /// Whether a Terminal lies over the View, which takes every key but `stead`'s own.
+    fn is_covered(&self) -> bool {
+        self.full_screen.is_some() || self.terminal_popup.is_some()
     }
 
     /// Whether what shows may be different after this input.
@@ -721,10 +881,7 @@ impl App {
                 ClientEvent::Response { request_id, .. } => {
                     // Their answers say nothing.
                     let body = self.unanswered.get(request_id);
-                    !matches!(
-                        body,
-                        Some(RequestBody::ViewActivity { .. } | RequestBody::ThreadMarkRead { .. })
-                    )
+                    !body.is_some_and(is_quiet)
                 }
                 // What it does to the screen is known once it is there.
                 ClientEvent::ThreadLogEntry { entry, .. } => {
@@ -735,6 +892,7 @@ impl App {
                 _ => true,
             },
             AppInput::Tick(now) => self.moving().is_some() || self.ages_change(*now),
+            AppInput::Palette(_) => false,
             AppInput::Tty(_) | AppInput::Config { .. } => true,
         }
     }
@@ -747,13 +905,14 @@ impl App {
     }
 
     /// Lets time pass until `now`.
-    fn tick(&mut self, now: Timestamp) -> Option<Effect> {
+    fn tick(&mut self, now: Timestamp) -> Vec<Effect> {
         let before = self.now.replace(now).unwrap_or(now);
         // A clock may have been set back.
         let passed = now.unix_millis() - before.unix_millis();
         let passed = Duration::from_millis(u64::try_from(passed).unwrap_or_default());
         // Behind a popup it can't be read, so its time waits.
-        if let Some(tip) = self.tip.as_mut().filter(|_| self.popup.is_none()) {
+        let is_unread = self.popup.is_some() || self.terminal_popup.is_some();
+        if let Some(tip) = self.tip.as_mut().filter(|_| !is_unread) {
             tip.time_left = tip.time_left.saturating_sub(passed);
             if tip.time_left.is_zero() {
                 self.tip = None;
@@ -769,7 +928,8 @@ impl App {
                 }
             });
         }
-        self.mark_read(passed)
+        let typed = self.hold_keys(passed);
+        typed.into_iter().chain(self.mark_read(passed)).collect()
     }
 
     /// Marks the open Thread as read, once the head of its log has been on the screen for a
@@ -805,6 +965,7 @@ impl App {
                     thread.subscription = Some(id);
                 }
             }
+            Topic::Terminal(terminal, size) => self.attached(terminal, *size, id),
         }
     }
 
@@ -835,6 +996,8 @@ impl App {
                 self.connection = ConnectionState::Connected;
                 self.environment_id = Some(environment_id);
                 let mut effects: Vec<_> = self.view_activity().into_iter().collect();
+                effects.extend(self.send_palette());
+                self.forget_refusals();
                 // The Steady that answers now may be a newer one, which has an index.
                 if first || std::mem::take(&mut self.index_refused) {
                     effects.push(Effect::Subscribe(Topic::EnvironmentIndex));
@@ -852,18 +1015,48 @@ impl App {
                 }
             }
             ClientEvent::EnvironmentIndexSnapshot { records, .. } => {
-                self.index.replace(&records);
+                self.in_place(|app| {
+                    app.index.replace(&records);
+                    app.layouts_changed(true);
+                });
+                self.terminals_changed(None);
                 if !self.index.is_live() {
                     return vec![Effect::Request(RequestBody::ThreadList)];
                 }
                 return self.index_changed();
             }
             ClientEvent::EnvironmentIndexChange { change, .. } => {
-                self.index.apply(&change);
+                let (IndexChange::Upsert {
+                    record: IndexRecord { kind, .. },
+                }
+                | IndexChange::Delete { kind, .. }) = &change;
+                if kind == OPEN_ITEMS_RECORD_KIND {
+                    self.in_place(|app| {
+                        app.index.apply(&change);
+                        app.layouts_changed(false);
+                    });
+                } else {
+                    self.index.apply(&change);
+                }
+                self.terminals_changed(match &change {
+                    IndexChange::Upsert { record } if record.kind == TERMINAL_RECORD_KIND => {
+                        Some(TerminalId::new(&record.key))
+                    }
+                    _ => None,
+                });
+                let mut effects = Vec::new();
+                if let IndexChange::Delete { kind, key } = &change
+                    && kind == THREAD_RECORD_KIND
+                    && let id = ThreadId::new(key)
+                    && self.state.thread_panes.contains_key(&id)
+                {
+                    effects.push(self.remember(Memory::ThreadGone(id)));
+                }
                 // Until the first `thread_list` is answered, there is nothing to choose from.
                 if self.project.is_some() {
-                    return self.index_changed();
+                    effects.extend(self.index_changed());
                 }
+                return effects;
             }
             ClientEvent::ThreadLogSnapshot {
                 subscription_id,
@@ -930,10 +1123,27 @@ impl App {
                     }
                 }
             }
+            ClientEvent::TerminalAttached {
+                subscription_id,
+                size,
+                snapshot,
+            }
+            | ClientEvent::TerminalResync {
+                subscription_id,
+                size,
+                snapshot,
+            } => self.mirror(subscription_id, size, &snapshot),
+            ClientEvent::TerminalOutput {
+                subscription_id,
+                bytes,
+            } => return self.terminal_output(subscription_id, &bytes),
             ClientEvent::SubscribeFailed {
                 subscription_id,
                 error,
             } => {
+                if self.attach_refused(subscription_id, &error) {
+                    return Vec::new();
+                }
                 if self.index_subscription == Some(subscription_id) {
                     self.index_subscription = None;
                     self.index_refused = true;
@@ -1011,9 +1221,25 @@ impl App {
                 self.index.sent(&thread_id);
                 Vec::new()
             }
-            // What Steady makes of these is nothing to tell the user.
-            (RequestBody::ViewActivity { .. } | RequestBody::ThreadMarkRead { .. }, _)
-            | (_, Outcome::Result(_)) => Vec::new(),
+            (RequestBody::OpenItemsLayoutEdit { thread_id, .. }, outcome) => {
+                self.layout_answered(&thread_id, outcome)
+            }
+            (RequestBody::TerminalOpen(open), outcome) if open.ephemeral => {
+                self.popup_answered(open, outcome).into_iter().collect()
+            }
+            // One with a command of its own is no stand-in for another Device's shell.
+            (RequestBody::TerminalOpen(open), Outcome::Error(error))
+                if let Some(id) = open.thread_id.clone()
+                    && open.command.is_none()
+                    && open.placement == Some(TerminalOpenPlacement::ConversationPane) =>
+            {
+                self.pane_refused(&id, error)
+            }
+            (RequestBody::TerminalOpen(open), outcome) => {
+                self.terminal_opened(open, outcome).into_iter().collect()
+            }
+            (body, _) if is_quiet(&body) => Vec::new(),
+            (_, Outcome::Result(_)) => Vec::new(),
             (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
@@ -1025,6 +1251,14 @@ impl App {
                 RequestBody::ThreadInterrupt { .. },
                 Outcome::Error(RequestError {
                     code: ErrorCode::ThreadNotWorking,
+                    ..
+                }),
+            ) => Vec::new(),
+            // So has a Terminal that the user wanted closed.
+            (
+                RequestBody::TerminalClose { .. },
+                Outcome::Error(RequestError {
+                    code: ErrorCode::UnknownTerminal,
                     ..
                 }),
             ) => Vec::new(),
@@ -1202,7 +1436,14 @@ impl App {
         }
         self.left_for_new_thread = None;
         self.selection = None;
-        self.set_focus(self.main_region());
+        if is_new {
+            self.tab = self.remembered_tab();
+        }
+        self.set_focus(if is_new {
+            self.last_region()
+        } else {
+            self.main_region()
+        });
         if is_new {
             effects.extend(self.view_activity());
         }
@@ -1212,6 +1453,9 @@ impl App {
     /// Closes the open Thread's View, and puts the text in its composer aside.
     fn leave_thread(&mut self) -> Option<Effect> {
         let thread = self.thread.take()?;
+        self.awaited_pane = None;
+        self.tab = OpenTab::default();
+        self.tabs.clear();
         let composer = std::mem::take(&mut self.composer);
         if !composer.text().is_empty() {
             self.composers.insert(thread.id, composer);
@@ -1240,42 +1484,79 @@ impl App {
                     self.write_find(|query| query.push_str(one_line(&text).trim()));
                 } else if self.page_state.is_searching {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
+                } else if self.copying.is_some() {
+                    self.paste_in_copy_mode(&text);
+                } else if self.focused_terminal().is_some() || self.terminal_popup.is_some() {
+                    return self.paste_in_terminal(&text);
                 } else if self.focus == Focus::Composer {
                     self.composer_mut().insert(&text);
                 }
             }
-            Event::Mouse(mouse) => return self.mouse(mouse),
+            Event::FocusGained => self.has_outer_focus = true,
+            Event::FocusLost => {
+                self.has_outer_focus = false;
+                return self.type_held_keys().into_iter().collect();
+            }
+            Event::Mouse(mouse) => {
+                // A click may take the focus elsewhere.
+                let is_click = matches!(mouse.kind, MouseEventKind::Down(_));
+                let held = is_click.then(|| self.type_held_keys());
+                let mut effects: Vec<_> = held.flatten().into_iter().collect();
+                effects.extend(self.mouse(mouse));
+                return effects;
+            }
             Event::Resize(width, height) => self.size = Size::new(width, height),
             _ => {}
         }
         Vec::new()
     }
 
-    fn toggle(&mut self, toggle: Toggle) {
+    fn toggle(&mut self, toggle: Toggle) -> Vec<Effect> {
         match toggle {
             Toggle::Details => self.details = !self.details,
-            Toggle::Terminal => self.not_yet("The terminal Pane"),
+            Toggle::Terminal => return self.toggle_terminal_pane(),
             Toggle::Diff => {
                 // An open panel may be hidden behind the conversation. Then this brings it back.
                 self.panel = !render::shows_panel(&self.view(), self.size);
                 self.set_focus(if self.panel {
                     Focus::Panel
                 } else {
-                    self.main_region()
+                    self.region_of_tab()
                 });
             }
         }
+        Vec::new()
     }
 
+    /// Gives a region the focus. The conversation and the composer are in the conversation's Tab,
+    /// which that opens.
     fn set_focus(&mut self, focus: Focus) {
-        if self.focus != focus {
+        let tab = match focus {
+            Focus::Composer | Focus::Conversation | Focus::Page => OpenTab::default(),
+            Focus::Terminal | Focus::Placeholder | Focus::Sidebar | Focus::Panel => {
+                self.tab.clone()
+            }
+        };
+        self.focus_in(focus, tab);
+    }
+
+    /// Opens a Tab, and gives a region the focus.
+    fn focus_in(&mut self, focus: Focus, tab: OpenTab) {
+        if self.focus != focus || self.tab != tab {
             // Find belongs to the conversation, and takes the status line while it is open.
             if self.focus == Focus::Conversation {
                 self.close_find();
             }
             self.focus = focus;
+            self.tab = tab;
+            self.awaited_pane = None;
             self.page_state.is_searching = false;
-            self.pending = Pending::default();
+            // Under a Terminal that covers the View, copy mode and the keys pressed so far are
+            // its own.
+            if !self.is_covered() {
+                self.copying = None;
+                self.pending = Pending::default();
+            }
         }
     }
 
@@ -1289,16 +1570,25 @@ impl App {
     }
 
     /// Moves the focus on. In vim's INSERT the key is text, so what comes after the conversation,
-    /// which Esc leads to, has to be the sidebar rather than the composer.
+    /// which Esc leads to, has to be the other regions rather than the composer. In a Terminal the
+    /// key is the program's, so its Pane comes last, after every region that would be cut off.
     fn next_region(&mut self) {
-        let is_thread = self.view().is_thread();
+        let view = self.view();
+        let is_thread = view.is_thread();
+        let in_conversation = is_thread && view.tab_id().is_none();
+        let has_pane = match view.tab_id() {
+            None => view.conversation_pane().is_some(),
+            Some(_) => !view.is_on_unknown_tab(),
+        };
         let has_sidebar = !self.state.sidebar_hidden || render::is_narrow(self.size);
         let regions = [
-            (Focus::Composer, is_thread),
-            (Focus::Conversation, is_thread),
+            (Focus::Composer, in_conversation),
+            (Focus::Conversation, in_conversation),
             (Focus::Page, !is_thread),
             (Focus::Panel, is_thread && self.panel),
             (Focus::Sidebar, has_sidebar),
+            (Focus::Terminal, has_pane),
+            (Focus::Placeholder, view.is_on_unknown_tab()),
         ];
         let at = regions.iter().position(|(it, _)| *it == self.focus);
         let after = regions.iter().cycle().skip(at.unwrap_or(0) + 1);
@@ -1314,7 +1604,7 @@ impl App {
         let has_focus = self.focus == Focus::Sidebar;
         if render::is_narrow(self.size) {
             self.set_focus(if has_focus {
-                self.main_region()
+                self.last_region()
             } else {
                 Focus::Sidebar
             });
@@ -1322,7 +1612,7 @@ impl App {
         }
         let hidden = !self.state.sidebar_hidden || has_focus;
         if has_focus {
-            self.set_focus(self.main_region());
+            self.set_focus(self.last_region());
         }
         vec![self.remember(Memory::SidebarHidden(hidden))]
     }
@@ -1333,6 +1623,20 @@ impl App {
         if self.popup.is_some() || self.page_state.is_searching || self.is_typing_find() {
             return Context::Popup;
         }
+        // Its other keys are its own.
+        if self.copying.is_some() {
+            return Context::Global;
+        }
+        if self.full_screen.is_some() {
+            return Context::Terminal;
+        }
+        if self.terminal_popup.is_some() {
+            return if self.is_on_ended_terminal() {
+                Context::EndedTerminal
+            } else {
+                Context::Terminal
+            };
+        }
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
@@ -1340,6 +1644,10 @@ impl App {
                 Preset::Vim => ComposerMode::Insert,
                 Preset::Emacs => ComposerMode::Emacs,
             }),
+            Focus::Terminal if self.is_on_ended_terminal() => Context::EndedTerminal,
+            Focus::Terminal => Context::Terminal,
+            // It has no keys of its own.
+            Focus::Placeholder => Context::Global,
             Focus::Page => pages::context(self.view.as_ref()),
             Focus::Panel => Context::Page,
         }
@@ -1365,6 +1673,14 @@ impl App {
             self.write_find(|query| query.push(typed));
             return Vec::new();
         }
+        if self.popup.is_none()
+            && self.is_typing_in_copy_mode()
+            && self.pending == Pending::default()
+            && let (KeyCode::Char(_), KeyModifiers::NONE | KeyModifiers::SHIFT) =
+                (key.code, key.modifiers)
+        {
+            return self.copy_mode_key(key);
+        }
         let context = self.context();
         let keymap = &self.loaded.keymap;
         let resolution = keymap.resolve(&mut self.pending, context, key);
@@ -1380,24 +1696,28 @@ impl App {
             }
             Resolution::Action(action) if self.is_typing_find() => self.find_action(action),
             Resolution::Action(action) => self.act(action, asked),
-            Resolution::Command(command) => {
-                self.close_popup();
-                self.page_state.is_searching = false;
-                self.not_yet(&format!("Running `{}`", command.command));
-                Vec::new()
-            }
+            Resolution::Command(command) => self.run_command(command),
             Resolution::Pending | Resolution::Unbound => Vec::new(),
             Resolution::PassThrough { keys, option_hint } => {
                 let mut effects = Vec::new();
-                for key in keys {
-                    if self.popup.is_some() {
-                        effects.extend(self.popup_key(key));
-                    } else if self.page_state.is_searching {
-                        self.search_key(key);
-                    } else if self.is_typing_find() {
-                        self.find_key(key);
-                    } else {
-                        self.plain_key(key);
+                // Whatever a popup doesn't take is its program's, running or not.
+                let is_of_popup =
+                    context == Context::EndedTerminal && self.terminal_popup.is_some();
+                if context == Context::Terminal || is_of_popup {
+                    effects.extend(self.type_keys(&keys));
+                } else {
+                    for key in keys {
+                        if self.popup.is_some() {
+                            effects.extend(self.popup_key(key));
+                        } else if self.page_state.is_searching {
+                            self.search_key(key);
+                        } else if self.is_typing_find() {
+                            self.find_key(key);
+                        } else if self.copying.is_some() {
+                            effects.extend(self.copy_mode_key(key));
+                        } else {
+                            self.plain_key(key);
+                        }
                     }
                 }
                 let hint = option_hint.and_then(|hint| self.hint_at_option(&hint));
@@ -1434,6 +1754,12 @@ impl App {
     /// Carries out an action, where `asked` is the key that asked to be pressed again just
     /// before.
     fn act(&mut self, action: Action, asked: Option<Action>) -> Vec<Effect> {
+        if self.full_screen.is_some() {
+            return self.full_screen_action(action);
+        }
+        if self.terminal_popup.is_some() {
+            return self.terminal_popup_action(action);
+        }
         match action {
             Action::ToggleSidebar => return self.toggle_sidebar(),
             Action::NextRegion => self.next_region(),
@@ -1489,6 +1815,38 @@ impl App {
             Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
                 return self.control_subagent(action).into_iter().collect();
             }
+            Action::ToggleTerminalPane => return self.toggle_terminal_pane(),
+            Action::SplitBeside => return self.split(SplitDirection::Beside),
+            Action::SplitBelow => return self.split(SplitDirection::Below),
+            Action::NewTab => return self.new_tab().into_iter().collect(),
+            Action::NextTab => self.step_tab(false),
+            Action::PreviousTab => self.step_tab(true),
+            Action::MoveTabLeft => {
+                return self.move_tab(MoveDirection::Left).into_iter().collect();
+            }
+            Action::MoveTabRight => {
+                return self.move_tab(MoveDirection::Right).into_iter().collect();
+            }
+            Action::FocusPaneLeft => self.move_focus(Direction::Left),
+            Action::FocusPaneDown => self.move_focus(Direction::Down),
+            Action::FocusPaneUp => self.move_focus(Direction::Up),
+            Action::FocusPaneRight => self.move_focus(Direction::Right),
+            Action::ZoomPane => return self.toggle_zoom().into_iter().collect(),
+            Action::ClosePane => return self.close_pane().into_iter().collect(),
+            Action::RenameTab | Action::CloseTab if self.view().is_on_unknown_tab() => {
+                self.inform(NEEDS_NEWER.to_owned());
+            }
+            Action::LeaveTerminal => self.set_focus(self.main_region()),
+            Action::RestartTerminal => {
+                let restart = |terminal_id| RequestBody::TerminalRestart { terminal_id };
+                return self.ask_of_terminal(restart).into_iter().collect();
+            }
+            Action::CloseTerminal => {
+                let close = |terminal_id| RequestBody::TerminalClose { terminal_id };
+                return self.ask_of_terminal(close).into_iter().collect();
+            }
+            Action::CopyMode => self.start_copy_mode(),
+            Action::EditScrollback => return self.edit_scrollback().into_iter().collect(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),
@@ -1503,15 +1861,21 @@ impl App {
 
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
+        // A program that has ended has no use for it, nor has what stands in for a Tab.
+        if matches!(self.focus, Focus::Terminal | Focus::Placeholder) {
+            return;
+        }
         let page = self.page_height();
         match key.code {
             KeyCode::PageUp if self.shows_sheet() => return self.scroll_sheet(-SHEET_PAGE),
             KeyCode::PageDown if self.shows_sheet() => return self.scroll_sheet(SHEET_PAGE),
+            // In another Tab, the conversation doesn't show.
+            KeyCode::PageUp | KeyCode::PageDown if self.tab_id().is_some() => return,
             KeyCode::PageUp => return self.scroll_up(page),
             KeyCode::PageDown => return self.scroll_down(page),
             KeyCode::Esc if self.focus == Focus::Panel => {
                 self.panel = false;
-                return self.set_focus(self.main_region());
+                return self.set_focus(self.region_of_tab());
             }
             KeyCode::Esc if self.focus == Focus::Conversation => return self.close_find(),
             _ => {}
@@ -1725,6 +2089,16 @@ impl App {
         let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
     }
+}
+
+/// Whether what Steady makes of this request is nothing to tell the user.
+fn is_quiet(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::ViewActivity { .. }
+            | RequestBody::ThreadMarkRead { .. }
+            | RequestBody::TerminalPalette { .. }
+    )
 }
 
 /// Puts the text of `earlier` before what `composer` has.

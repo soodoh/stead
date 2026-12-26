@@ -318,6 +318,7 @@ impl HolderClient {
     }
 
     /// Sets the colours a PTY holder answers its program's queries with.
+    /// A program that asked is told when the light or dark scheme changes.
     pub fn set_palette(&self, palette: &Palette) -> Result<(), ClientError> {
         self.writer.set_palette(palette)
     }

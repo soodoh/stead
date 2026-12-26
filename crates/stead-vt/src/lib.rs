@@ -15,6 +15,7 @@ mod modes;
 mod palette;
 mod screen;
 mod scrollback;
+mod semantic;
 
 pub use emulator::{Emulator, Error};
 pub use events::Event;

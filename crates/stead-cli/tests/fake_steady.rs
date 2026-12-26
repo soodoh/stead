@@ -16,7 +16,7 @@ use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::Stream;
-use stead_protocol::terminal::{TerminalId, TerminalSize};
+use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalSize};
 use stead_protocol::thread_log::{ItemKind, ThreadId};
 
 fn next_event(client: &Client) -> ClientEvent {
@@ -387,7 +387,7 @@ fn an_ended_terminal_keeps_its_last_screen_stops_output_and_updates_the_index() 
         ClientEvent::EnvironmentIndexSnapshot { .. }
     ) {}
 
-    steady.end_terminal(&terminal_id, "exited", Some(42));
+    steady.end_terminal(&terminal_id, TerminalEndReason::Exited { code: 42 });
     assert!(matches!(
         next_event(&client),
         ClientEvent::EnvironmentIndexChange { .. }
@@ -398,9 +398,7 @@ fn an_ended_terminal_keeps_its_last_screen_stops_output_and_updates_the_index() 
         Some(&json!({
             "kind": "shell",
             "title": "zsh",
-            "state": "ended",
-            "end_reason": "exited",
-            "exit_status": 42,
+            "state": { "type": "ended", "reason": { "type": "exited", "code": 42 } },
         }))
     );
 

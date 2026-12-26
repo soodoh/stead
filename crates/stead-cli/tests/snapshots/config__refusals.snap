@@ -114,12 +114,12 @@ show = 'used'
 
 [keys]
 prest = 'emacs'
-=> line 2: unknown field `prest`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `command`
+=> line 2: unknown field `prest`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `ended_terminal`, `command`
 => TOML parse error at line 2, column 1
      |
    2 | prest = 'emacs'
      | ^^^^^
-   unknown field `prest`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `command`
+   unknown field `prest`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `ended_terminal`, `command`
 
 [usage]
 show = 'used'

@@ -44,12 +44,14 @@ jobs:
           # Processes, sockets, file locks, terminals and native code, with the tests that drive them.
           os_paths=(
             .github/workflows/ci.yml
+            crates/stead-cli/src/app/launch.rs
             crates/stead-cli/src/cli/secret.rs
             crates/stead-cli/src/config/files.rs
             crates/stead-cli/src/connect
             crates/stead-cli/src/connect.rs
             crates/stead-cli/src/editor.rs
             crates/stead-cli/src/opener.rs
+            crates/stead-cli/src/terminal_input.rs
             crates/stead-cli/src/terminal_io.rs
             crates/stead-cli/tests/common/e2e.rs
             crates/stead-cli/tests/common/pty.rs
@@ -57,8 +59,14 @@ jobs:
             crates/stead-cli/tests/config_cli.rs
             crates/stead-cli/tests/config_e2e.rs
             crates/stead-cli/tests/connect.rs
+            crates/stead-cli/tests/copy_mode_view.rs
             crates/stead-cli/tests/e2e.rs
             crates/stead-cli/tests/opener.rs
+            crates/stead-cli/tests/outer_palette.rs
+            crates/stead-cli/tests/terminal_input.rs
+            crates/stead-cli/tests/terminal_popups.rs
+            crates/stead-cli/tests/terminal_view.rs
+            crates/stead-cli/tests/tui_e2e.rs
             crates/stead-client/src/lib.rs
             crates/stead-client/tests/keepalive.rs
             crates/stead-daemon/src/connections.rs

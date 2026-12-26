@@ -12,7 +12,7 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use common::pty::Pty;
-use common::{FakeSteady, Scratch, wait_for, write_script};
+use common::{FakeSteady, Scratch, write_script};
 use serde_json::{Value, json};
 use stead_cli::AutoStartPolicy;
 use stead_cli::build;
@@ -1412,6 +1412,7 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
     // Hidden TTY prompt never echoes the secret and leaves the terminal cooked.
     let mut pty = Pty::spawn(world.command(&["secret", "set", "tty-key"]), false);
     pty.wait_until_shown("Secret value for 'tty-key':");
+    assert!(!pty.is_cooked(), "the prompt showed before echo was off");
     pty.send("super-hidden-token\n");
     let status = pty.wait();
     assert_eq!(status.code(), Some(0));
@@ -1429,10 +1430,7 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
     for (name, sig) in [("interrupted", libc::SIGINT), ("terminated", libc::SIGTERM)] {
         let mut pty = Pty::spawn(world.command(&["secret", "set", name]), false);
         pty.wait_until_shown(&format!("Secret value for '{name}':"));
-        assert!(
-            wait_for(|| (!pty.is_cooked()).then_some(())).is_some(),
-            "echo was never disabled"
-        );
+        assert!(!pty.is_cooked(), "the prompt showed before echo was off");
         pty.signal(sig);
         let status = pty.wait();
         assert_eq!(status.signal(), Some(sig), "signal {sig} for {name}");

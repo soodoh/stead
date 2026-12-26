@@ -105,6 +105,14 @@ impl Pty {
         find(&self.output().raw, sequence.as_bytes()).is_some()
     }
 
+    /// How many times the command has written `sequence` so far.
+    pub fn times_written(&self, sequence: &str) -> usize {
+        let sequence = sequence.as_bytes();
+        let output = self.output();
+        let windows = output.raw.windows(sequence.len());
+        windows.filter(|window| *window == sequence).count()
+    }
+
     /// Waits until the screen shows `text`.
     #[track_caller]
     pub fn wait_until_shown(&self, text: &str) {

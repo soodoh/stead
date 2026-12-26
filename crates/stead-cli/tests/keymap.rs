@@ -19,7 +19,7 @@ const PAGES: [Context; 4] = [
     Context::OnPage(Page::Usage),
 ];
 
-const CONTEXTS: [Context; 13] = [
+const CONTEXTS: [Context; 14] = [
     Context::Global,
     Context::Sidebar,
     Context::Conversation,
@@ -33,6 +33,7 @@ const CONTEXTS: [Context; 13] = [
     PAGES[3],
     Context::Popup,
     Context::Terminal,
+    Context::EndedTerminal,
 ];
 
 fn keymap(config_toml: &str) -> Keymap {
@@ -187,16 +188,26 @@ const PANE_KEYS: &[(&str, Action)] = &[
 ];
 
 #[test]
-fn the_keys_of_stead_terminals_are_reserved_in_both_presets() {
+fn both_presets_have_the_keys_of_stead_terminals_and_reserve_those_not_built_yet() {
     for (keymap, prefix) in [(vim(), "C-Space"), (emacs(), "C-z")] {
         for (key, action) in PANE_KEYS {
             assert_global(&keymap, &[(&format!("{prefix} {key}"), *action)]);
-            assert!(action.is_reserved(), "{action:?}");
+            let is_missing = matches!(
+                action,
+                Action::MovePaneToNewTab
+                    | Action::ShowTab(_)
+                    | Action::RenameTab
+                    | Action::CloseTab
+                    | Action::ResizeMode
+                    | Action::QuickSelect
+                    | Action::LastPane
+                    | Action::SwapPaneLeft
+                    | Action::SwapPaneDown
+                    | Action::SwapPaneUp
+                    | Action::SwapPaneRight
+            );
+            assert_eq!(action.is_reserved(), is_missing, "{action:?}");
         }
-        assert_eq!(
-            resolve(&keymap, Context::Terminal, "C-\\ C-n"),
-            Resolution::Action(Action::LeaveTerminal)
-        );
     }
     assert_global(
         &vim(),
@@ -214,6 +225,28 @@ fn the_keys_of_stead_terminals_are_reserved_in_both_presets() {
             ("A-o", Action::MoveTabRight),
         ],
     );
+}
+
+#[test]
+fn a_terminal_can_be_left_and_an_ended_one_restarted_or_closed() {
+    for keymap in [vim(), emacs()] {
+        let action = |focus, keys| match resolve(&keymap, focus, keys) {
+            Resolution::Action(action) => action,
+            other => panic!("{keys} came to {other:?}"),
+        };
+        for focus in [Context::Terminal, Context::EndedTerminal] {
+            assert_eq!(action(focus, "C-\\ C-n"), Action::LeaveTerminal);
+        }
+        assert_eq!(action(Context::EndedTerminal, "R"), Action::RestartTerminal);
+        assert_eq!(
+            action(Context::EndedTerminal, "Enter"),
+            Action::RestartTerminal
+        );
+        assert_eq!(action(Context::EndedTerminal, "x"), Action::CloseTerminal);
+        for key in ["R", "Enter", "x"] {
+            assert_eq!(resolve(&keymap, Context::Terminal, key), passed(key));
+        }
+    }
 }
 
 #[test]
@@ -261,8 +294,8 @@ fn every_vim_alt_chord_has_a_prefix_form() {
             assert!(has_prefix_form, "{entry:?}");
         }
     }
-    // Those of Threads, Projects and the sidebar. The others are in the table above.
-    assert_eq!(chords, 18);
+    // All but the one that moves a Pane to a new Tab, which isn't built yet.
+    assert_eq!(chords, 28);
 }
 
 #[test]
@@ -623,6 +656,8 @@ fn the_help_lists_what_each_focus_can_do() {
             Context::Page,
             PAGES[3],
             Context::Popup,
+            Context::Terminal,
+            Context::EndedTerminal,
         ];
         for focus in regions.iter().chain(composers) {
             let help = help(&keymap, *focus);
@@ -637,7 +672,7 @@ fn the_help_lists_what_each_focus_can_do() {
 #[test]
 fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
     let keymap = keymap(
-        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'zoom_pane'\n\
+        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'resize_mode'\n\
          [keys.composer.normal]\n'Esc' = 'none'\n'Q' = 'stop_turn'\n\
          [[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'",
     );
@@ -662,8 +697,8 @@ fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
         Some("C-Space o               Thread options")
     );
     assert_eq!(line("Focus the conversation"), None);
-    // Nothing carries this out before #130.
-    assert_eq!(line("Zoom the Pane"), None);
+    // Nothing carries this out yet.
+    assert_eq!(line("Resize Panes"), None);
 }
 
 #[test]
@@ -736,6 +771,7 @@ fn the_schema_describes_the_keys() {
         "page",
         "popup",
         "terminal",
+        "ended_terminal",
         "command",
     ] {
         assert!(schema["properties"][table].is_object(), "{table}");

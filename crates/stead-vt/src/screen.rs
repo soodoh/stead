@@ -48,6 +48,17 @@ pub enum LineMark {
     PromptContinuation,
 }
 
+impl LineMark {
+    /// The mark that libghostty-vt keeps on a row.
+    pub(crate) fn of(prompt: RowSemanticPrompt) -> Option<Self> {
+        match prompt {
+            RowSemanticPrompt::None => None,
+            RowSemanticPrompt::Prompt => Some(Self::Prompt),
+            RowSemanticPrompt::Continuation => Some(Self::PromptContinuation),
+        }
+    }
+}
+
 /// One cell of a [`Line`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
@@ -223,11 +234,7 @@ pub(crate) fn read_line(
     let mut line = Line {
         cells: Vec::with_capacity(columns.into()),
         wrapped: row.is_wrapped()?,
-        mark: match row.semantic_prompt()? {
-            RowSemanticPrompt::None => None,
-            RowSemanticPrompt::Prompt => Some(LineMark::Prompt),
-            RowSemanticPrompt::Continuation => Some(LineMark::PromptContinuation),
-        },
+        mark: LineMark::of(row.semantic_prompt()?),
     };
     let mut characters = Vec::new();
     let mut address = Vec::new();

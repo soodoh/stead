@@ -88,7 +88,8 @@
 //! - A large snapshot comes in parts, one right after the other.
 //!
 //! A `SetPalette` sets the colours the emulator answers the program's queries with. Until
-//! then they are a dark default.
+//! then they are a dark default. A program that asked to be told when the light or dark scheme
+//! changes (mode 2031) is told.
 //!
 //! A PTY holder sends `TerminalReport`s without being asked: after `Welcome` what it knows
 //! already, and then each change. When reports change faster than Steady reads them, it gets
@@ -195,7 +196,8 @@ pub enum TerminalReport {
     },
     /// The program in the PTY's foreground changed.
     ForegroundProgram {
-        /// The name of its process.
+        /// Its name as it was started: the basename of its `argv[0]`, or the name that a title it
+        /// put there begins with.
         name: String,
         /// Whether it is the program the holder started: the Terminal's own shell.
         is_shell: bool,
