@@ -327,6 +327,23 @@ fn copy_mode_on_the_conversation_searches_selects_and_copies() {
 }
 
 #[test]
+fn a_long_query_leaves_room_for_the_count_while_steady_cant_be_reached() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = a_conversation(&steady, &mut log);
+    driver.resize(SIZES[2]);
+    driver.client_event(ClientEvent::Disconnected);
+    copy_mode(&mut driver);
+    driver.key(KeyCode::Char('/'));
+    driver.paste("still asks for the old name of the feature, which was renamed last week");
+    assert_shows(&driver, "reconnecting · copy mode · …");
+    assert_shows(&driver, "was renamed last week█  1 match");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "reconnecting · copy mode · …");
+    assert_shows(&driver, "was renamed last week  1 of 1");
+}
+
+#[test]
 fn copies_of_the_conversation_have_what_it_says_without_its_frames() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);

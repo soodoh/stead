@@ -602,17 +602,20 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         None => status,
     };
     let mut spans = vec![connection.clone(), " · ".dim(), status.into()];
-    let copying = view
-        .copying_on(&CopySource::Conversation)
-        .map(|copying| copy_mode::status(copying, area.width.into()));
+    // That Steady can't be reached matters more than what is looked for, so it goes in front.
+    let unreached = match view.connection {
+        ConnectionState::Connected => Vec::new(),
+        _ => vec![connection, " · ".dim()],
+    };
+    let copying = view.copying_on(&CopySource::Conversation).map(|copying| {
+        let room = usize::from(area.width).saturating_sub(width_of(&unreached));
+        copy_mode::status(copying, room)
+    });
     let has_own_keys = copying.is_some() || view.find.is_some();
     let find = || Some(find_status(view, view.find?, area.width));
     if let Some(status) = copying.or_else(find) {
-        spans = status;
-        // That Steady can't be reached matters more than what is looked for.
-        if view.connection != ConnectionState::Connected {
-            spans.splice(..0, [connection, " · ".dim()]);
-        }
+        spans = unreached;
+        spans.extend(status);
     }
     if view.loading_older {
         spans.extend([" · ".dim(), "loading earlier items".dim()]);
