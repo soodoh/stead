@@ -312,6 +312,11 @@ Read in the published packages or tested, as each line is marked. The versions a
 - **Sessions:** a reply of the model that has text, thoughts or a call names the model. One that was written from a history, such as a loaded checkpoint, doesn't. **[docs]** 0.65.0, 0.74.1
 - **Sessions:** an `AfterAgent` hook that clears the context starts a second log with the same session id. **[tested]** 0.74.1; **[docs]** 0.65.0
 - **Sessions:** a reply is logged without HTML comments, invisible characters and the space around it. Its copies and updates have them. **[tested]** 0.74.1
+- **Sessions:** after a compression failed by making the history longer, later automatic ones only cut tool output, and log the whole history again under new ids, even when nothing was cut. **[docs]** 0.65.0, 0.74.1
+- **Sessions:** no lock is taken, and each record is appended to a file that is then closed. **[docs]** 0.74.1
+- **Sessions:** under the macOS sandbox, they are kept under `~/.cache/.gemini`. **[docs]** 0.74.1
+- **Sessions:** an `AfterAgent` hook that blocks makes Gemini CLI go on with a user message that shows (`displayContent`) what the request before it did. **[docs]** 0.74.1
+- **Subagents:** one that failed, or ran out of time or turns, can be recorded as a successful call. What the call displays says what happened (`state`, `terminateReason`). **[docs]** 0.74.1
 - **Sessions:** a slash command's tool call has the id `<tool>-<ms>-<random hex>`. It is added to the last message if that is a reply, and otherwise gets an empty reply of its own, such as after a notice. **[docs]** 0.65.0, 0.74.1
 - **Sessions:** a reply is checked before it is logged, so no error follows the text of one that was cut off. **[docs]** 0.65.0, 0.74.1
 - **Subagents:** the call of a Subagent that the user cancelled has no `agentId`, so only the time in the Subagent's log ties the two together. **[docs]** 0.74.1

@@ -2,8 +2,8 @@
 //!
 //! A log holds what was said, and what became of the history that Gemini CLI sends the model. It
 //! rewrites that history in many ways: it compresses it, shortens what tools returned, merges
-//! messages, or leaves some out when it resumes a session. Only a rewind or a rollback says that
-//! something is no longer part of the conversation. So a [`Chat`] keeps every message as it was
+//! messages, or leaves some out when it resumes a session. Only a rewind, or taking back a
+//! request or a reply, says that something is no longer part of the conversation. So a [`Chat`] keeps every message as it was
 //! first logged, and beside it the history as Gemini CLI has it, which says what each later
 //! record is about.
 //!

@@ -11,9 +11,10 @@
 //! whatever the checkpoint held. So is a session whose log can't be told from one of those:
 //!
 //! - Gemini CLI wrote the whole history, or the environment message, under new ids, and not as a
-//!   compression does, nor as a copy of everything with shortened tool results, which 0.65.0 to
-//!   0.68.0 write to save memory. Its experimental context management, which is off by default,
-//!   can write the history so too.
+//!   compression does, nor as a copy of everything with shortened tool results, which it writes to
+//!   save memory. Where a compression once failed, a later one can write a copy that shortens no
+//!   result, which reads as a checkpoint of the conversation as it is. Its experimental context
+//!   management, which is off by default, can write the history in other ways too.
 //! - A history without the environment message was written where a rewind had left none, which
 //!   only a reply that names no model shows.
 //!

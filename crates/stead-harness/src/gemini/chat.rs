@@ -27,7 +27,8 @@ pub(super) struct ChatFile {
     pub(super) path: PathBuf,
     /// The directory under `chats/` that holds it, for a Subagent's log.
     pub(super) parent_dir: Option<String>,
-    /// The session id it records, or else its name.
+    /// The session id it records, or else its name. A directory that can't be listed stands as
+    /// one of these, named by its path in `tmp`.
     pub(super) id: String,
 }
 
@@ -47,7 +48,8 @@ const OLDER_VERSION: &str = "a Gemini CLI older than 0.65.0 wrote it, and only 0
 
 /// Why a session into which a checkpoint was loaded isn't read.
 const LOADED_CHECKPOINT: &str = "a saved checkpoint was loaded into it, as with `/resume resume`, \
-                                 and such sessions of Gemini CLI 0.65.0 and newer aren't supported";
+                                 or its log can't be told from one where that was done, and such \
+                                 sessions of Gemini CLI 0.65.0 and newer aren't supported";
 
 /// From the first message that Gemini CLI took back to the next one that it logged, if any.
 pub(super) struct Span {

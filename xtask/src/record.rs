@@ -1,8 +1,8 @@
 //! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what it
 //! recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
 //!
-//! The `session` scenario commits what the Harness stored instead, for the session reader,
-//! under `fixtures/<harness>-sessions/<version>/home/`.
+//! Claude's `session` scenario commits what it stored instead, for the session reader, under
+//! `fixtures/claude-sessions/<version>/home/`.
 //!
 //! - `claude` is driven through its adapter. The adapter writes everything that goes to the
 //!   Harness, so a replay of the transcript must write the same bytes. The format is
