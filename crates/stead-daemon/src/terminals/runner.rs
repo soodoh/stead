@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -20,7 +20,7 @@ use stead_holder::protocol::{
 use stead_holder::spool::{CommandId, ExitStatus, Record, Seq, SpooledRecord};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, RequestError};
-use stead_protocol::server::{TerminalSnapshot, TerminalViewId};
+use stead_protocol::server::{DedupeKey, TerminalSnapshot, TerminalViewId};
 use stead_protocol::terminal::{
     ForegroundProgram, TerminalEndReason, TerminalId, TerminalKind, TerminalOnExit, TerminalRecord,
     TerminalSize, TerminalState,
@@ -32,8 +32,12 @@ use crate::database::holders::{self, Holder, HolderState};
 use crate::database::terminals::{self as db_terminals, StoredTerminal};
 use crate::random;
 
+use super::open::remove_file_if_present;
 use super::parked::ParkedViews;
-use super::{Context, EPHEMERAL_IDLE_TIMEOUT, OnEnded, not_attachable, unknown_terminal};
+use super::{
+    Context, EPHEMERAL_IDLE_TIMEOUT, OnEnded, close_outcome, not_attachable, record_answer,
+    unknown_terminal,
+};
 
 /// How many `InputWritten` records accumulate before flushing a batched `Acknowledge`.
 const INPUT_ACK_BATCH: usize = 64;
@@ -115,7 +119,7 @@ pub(super) enum RunnerCommand {
     SetPalette(Box<Palette>),
     Close {
         reason: TerminalEndReason,
-        done: Option<SyncSender<()>>,
+        closer: Option<Closer>,
     },
     /// Lets go of the holder of a Terminal that has ended. The reply comes once the Terminal is
     /// registered as restarting, with its Views.
@@ -125,6 +129,15 @@ pub(super) enum RunnerCommand {
     /// Steady is shutting down: stop the runner thread. Non-ephemeral holders stay running;
     /// ephemeral holders are stopped so they do not linger unowned.
     Stop,
+}
+
+/// Someone who asked to close a Terminal.
+pub(super) struct Closer {
+    /// The request to answer in the transaction that removes the Terminal, if there is one.
+    pub(super) request: Option<(DedupeKey, Timestamp)>,
+    /// Told once the Terminal is removed and the request answered. When the database fails that,
+    /// or the runner ends without it, this is dropped untold.
+    pub(super) done: SyncSender<()>,
 }
 
 /// Events processed sequentially by one Terminal's runner thread.
@@ -178,6 +191,7 @@ pub(super) struct RunnerInit {
     pub(super) exit_seq: Option<Seq>,
     pub(super) record: TerminalRecord,
     pub(super) stored: Option<StoredTerminal>,
+    pub(super) input_file: Option<PathBuf>,
     pub(super) initial_views: Vec<AttachedView>,
     pub(super) detached_since: Option<Timestamp>,
     pub(super) on_ended: Option<OnEnded>,
@@ -218,6 +232,7 @@ pub(super) fn spawn_runner(
         input_ack_due: None,
         record: init.record,
         stored: init.stored,
+        input_file: init.input_file,
         holder_size,
         owed: None,
         last_request: 0,
@@ -251,7 +266,7 @@ pub(super) fn spawn_runner(
 struct Closing {
     reason: TerminalEndReason,
     kill_at: Option<Instant>,
-    done: Vec<SyncSender<()>>,
+    closers: Vec<Closer>,
 }
 
 /// The thread that passes on what a holder sends.
@@ -293,6 +308,7 @@ struct PtyRunner {
     input_ack_due: Option<Instant>,
     record: TerminalRecord,
     stored: Option<StoredTerminal>,
+    input_file: Option<PathBuf>,
     holder_size: TerminalSize,
     /// The snapshot that the runner asked for and that is still to come. It asks for one at a
     /// time.
@@ -328,6 +344,17 @@ struct PtyRunner {
     /// Feeds `inbox`, for the thread that reads from the holder.
     events: Sender<RunnerEvent>,
     inbox: Receiver<RunnerEvent>,
+}
+
+/// Records that a Terminal was closed as the answer to each of `requests`.
+fn answer_closed(
+    tx: &mut WriteTx<'_>,
+    requests: Vec<Option<(DedupeKey, Timestamp)>>,
+) -> rusqlite::Result<()> {
+    for request in requests {
+        record_answer(tx, request, &close_outcome(true))?;
+    }
+    Ok(())
 }
 
 impl PtyRunner {
@@ -557,8 +584,8 @@ impl PtyRunner {
                 self.palette = Some(palette);
                 LoopAction::Continue
             }
-            RunnerCommand::Close { reason, done } => {
-                if self.begin_close(reason, done) {
+            RunnerCommand::Close { reason, closer } => {
+                if self.begin_close(reason, closer) {
                     LoopAction::Exit(RunnerOutcome::Removed)
                 } else {
                     LoopAction::Continue
@@ -763,6 +790,7 @@ impl PtyRunner {
                 }
                 // Keep the holder alive (do NOT acknowledge `exit_seq`) so late attaches and
                 // Steady restarts still receive the program's last screen until Restart or close.
+                self.remove_input_file();
                 self.record.state = TerminalState::Ended {
                     reason: reason.clone(),
                 };
@@ -834,16 +862,17 @@ impl PtyRunner {
     fn handle_disconnected(&mut self, dropped: Dropped) -> RunnerOutcome {
         let closing = self.closing.take();
         if closing.is_some() || self.record.ephemeral {
-            let (reason, done) = closing.map_or_else(
+            let (reason, mut closers) = closing.map_or_else(
                 || (TerminalEndReason::HolderLost, Vec::new()),
-                |closing| (closing.reason, closing.done),
+                |closing| (closing.reason, closing.closers),
             );
-            if self.remove_terminal(&reason) {
+            self.remove_input_file();
+            if self.remove_terminal(&reason, &mut closers) {
                 let ended = dropped == Dropped::Gone
                     || stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
                 self.forget_holder(ended);
             }
-            self.tell_removed(reason, done);
+            self.tell_removed(reason, closers);
             return RunnerOutcome::Removed;
         }
         if dropped == Dropped::Unreachable {
@@ -851,6 +880,7 @@ impl PtyRunner {
         }
         let now = (self.context.clock)();
         let already_ended = matches!(self.record.state, TerminalState::Ended { .. });
+        self.remove_input_file();
         if !already_ended {
             self.record.state = TerminalState::Ended {
                 reason: TerminalEndReason::HolderLost,
@@ -944,15 +974,15 @@ impl PtyRunner {
 
     /// Starts closing this Terminal. Returns `true` if the close finished immediately (already
     /// exited), or `false` if waiting for the child to exit after `SIGHUP`.
-    fn begin_close(&mut self, reason: TerminalEndReason, done: Option<SyncSender<()>>) -> bool {
+    fn begin_close(&mut self, reason: TerminalEndReason, closer: Option<Closer>) -> bool {
         if let Some(closing) = &mut self.closing {
-            closing.done.extend(done);
+            closing.closers.extend(closer);
             return false;
         }
         self.closing = Some(Closing {
             reason,
             kill_at: (self.exit_seq.is_none()).then(|| Instant::now() + CLOSE_GRACE),
-            done: done.into_iter().collect(),
+            closers: closer.into_iter().collect(),
         });
         if self.exit_seq.is_some() {
             self.finish_close();
@@ -967,38 +997,43 @@ impl PtyRunner {
         let Some(closing) = self.closing.take() else {
             return;
         };
-        self.end_holder_and_remove(closing.reason, closing.done);
+        self.end_holder_and_remove(closing.reason, closing.closers);
     }
 
     /// Removes a Terminal whose program has exited, and then lets its holder go. In that order,
     /// a crash in between leaves a holder without a Terminal, which the next Steady ends.
-    fn end_holder_and_remove(&mut self, reason: TerminalEndReason, mut done: Vec<SyncSender<()>>) {
-        if self.remove_terminal(&reason) {
+    fn end_holder_and_remove(&mut self, reason: TerminalEndReason, mut closers: Vec<Closer>) {
+        self.remove_input_file();
+        if self.remove_terminal(&reason, &mut closers) {
             if let Some(exit_seq) = self.exit_seq {
                 let _ = self.writer.acknowledge(exit_seq);
             }
+            let mut late = Vec::new();
             let ended = self.wait_holder_eof(|command| {
-                if let RunnerCommand::Close {
-                    done: Some(waiter), ..
-                } = command
-                {
-                    done.push(waiter);
+                if let RunnerCommand::Close { closer, .. } = command {
+                    late.extend(closer);
                 }
             });
             self.forget_holder(ended);
+            self.answer_late(&mut late);
+            closers.append(&mut late);
         }
-        self.tell_removed(reason, done);
+        self.tell_removed(reason, closers);
     }
 
     /// Publishes why the Terminal ended, and removes its persisted row, Open items entry,
     /// Thread layout Pane/Tab (via `db_terminals::delete`), and index record, leaving only its
-    /// holder to be stopped next. Returns whether the database write succeeded.
-    fn remove_terminal(&mut self, reason: &TerminalEndReason) -> bool {
+    /// holder to be stopped next. The same transaction answers the requests of `closers`.
+    ///
+    /// Returns whether the database write succeeded. If not, it drops `closers`, and
+    /// [`super::Terminals`] removes the Terminal for them once this runner has ended.
+    fn remove_terminal(&mut self, reason: &TerminalEndReason, closers: &mut Vec<Closer>) -> bool {
         let now = (self.context.clock)();
         self.record.state = TerminalState::Ended {
             reason: reason.clone(),
         };
         let record = self.record.clone();
+        let requests: Vec<_> = closers.iter().map(|closer| closer.request).collect();
         let removed = self.context.database.write(move |tx| {
             if record.ephemeral {
                 db_terminals::publish_record(tx, &record, now)?;
@@ -1007,12 +1042,30 @@ impl PtyRunner {
                 db_terminals::publish_record(tx, &record, now)?;
                 db_terminals::delete(tx, &record.id, now)?;
             }
-            Ok(())
+            answer_closed(tx, requests)
         });
         if let Err(error) = &removed {
             tracing::warn!(terminal_id = %self.record.id, %error, "cannot remove a Terminal");
+            closers.clear();
         }
         removed.is_ok()
+    }
+
+    /// Answers those who asked to close the Terminal after it was removed already. If the
+    /// database fails, it drops them, as [`Self::remove_terminal`] does.
+    fn answer_late(&self, closers: &mut Vec<Closer>) {
+        let requests: Vec<_> = closers.iter().map(|closer| closer.request).collect();
+        if requests.is_empty() {
+            return;
+        }
+        let answered = self
+            .context
+            .database
+            .write(move |tx| answer_closed(tx, requests));
+        if let Err(error) = answered {
+            tracing::warn!(terminal_id = %self.record.id, %error, "cannot answer a close");
+            closers.clear();
+        }
     }
 
     /// Forgets the holder if it `ended`. If not, the next Steady ends it.
@@ -1029,16 +1082,17 @@ impl PtyRunner {
             .write(move |tx| holders::delete(tx, &holder_id));
     }
 
-    fn tell_removed(&mut self, reason: TerminalEndReason, done: Vec<SyncSender<()>>) {
+    fn tell_removed(&mut self, reason: TerminalEndReason, closers: Vec<Closer>) {
         self.fail_pending_views(unknown_terminal);
         self.fire_on_ended(reason);
-        for waiter in done {
-            let _ = waiter.send(());
+        for closer in closers {
+            let _ = closer.done.send(());
         }
     }
 
     fn stop_ephemeral_on_shutdown(&mut self) {
         self.disconnect();
+        self.remove_input_file();
         let ended = stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
         let now = (self.context.clock)();
         let id = self.record.id.clone();
@@ -1078,6 +1132,16 @@ impl PtyRunner {
     fn fire_on_ended(&mut self, reason: TerminalEndReason) {
         if let Some(callback) = self.on_ended.take() {
             callback(reason);
+        }
+    }
+
+    /// Deletes any `{file}` input file created for this Terminal and clears it on `stored`.
+    fn remove_input_file(&mut self) {
+        if let Some(path) = self.input_file.take() {
+            remove_file_if_present(&path);
+        }
+        if let Some(stored) = &mut self.stored {
+            stored.input_file = None;
         }
     }
 

@@ -293,7 +293,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open";
 
 /**
  * The program currently in a Terminal's PTY foreground process group.
@@ -736,6 +736,16 @@ export type LayoutNode = PaneNode | SplitNode;
 export type LayoutVersion = 1;
 
 /**
+ * Where a new terminal Tab is inserted among a Thread's Tabs in
+ * [`TerminalOpenPlacement::NewTab`].
+ */
+export type NewTabPosition = { "type": "after_conversation" } | { "type": "after", 
+/**
+ * The Tab to insert right after.
+ */
+tab_id: TabId, } | { "type": "end" };
+
+/**
  * The 32 random bytes the server sends in its
  * [`ServerHello`](crate::handshake::ServerHello), fresh for every connection.
  *
@@ -1101,11 +1111,31 @@ size: TerminalSize, } | { "type": "terminal_palette",
 /**
  * The outer terminal's palette.
  */
-palette: TerminalPalette, } | { "type": "terminal_restart", 
+palette: TerminalPalette, } | { "type": "terminal_open" } & TerminalOpen | { "type": "terminal_close", 
+/**
+ * The Terminal to close.
+ */
+terminal_id: TerminalId, } | { "type": "terminal_restart", 
 /**
  * The Terminal to restart.
  */
-terminal_id: TerminalId, } | { "type": "thread_create", 
+terminal_id: TerminalId, } | { "type": "open_items_layout_edit", 
+/**
+ * The Project that owns the Thread.
+ */
+project_id: ProjectId, 
+/**
+ * The Thread whose layout is being edited.
+ */
+thread_id: ThreadId, 
+/**
+ * The layout revision the client started from, for compare-and-swap.
+ */
+base_revision: number, 
+/**
+ * The new layout document.
+ */
+layout: ThreadLayout, } | { "type": "thread_create", 
 /**
  * The directory the Thread's Harness runs in: an absolute path to a directory on
  * the Environment.
@@ -1406,7 +1436,19 @@ items: Array<Item>,
 /**
  * Whether the log has items before these.
  */
-has_older: boolean, } | { "type": "terminal_resized" } | { "type": "terminal_palette_set" } | { "type": "terminal_restarted" } | { "type": "thread_created", 
+has_older: boolean, } | { "type": "terminal_resized" } | { "type": "terminal_palette_set" } | { "type": "terminal_opened", 
+/**
+ * The newly opened Terminal's id.
+ */
+terminal_id: TerminalId, } | { "type": "terminal_closed" } | { "type": "terminal_restarted" } | { "type": "open_items_layout_edited", 
+/**
+ * The Thread's new layout revision after the edit.
+ */
+revision: number, } | { "type": "open_items_layout_conflict", 
+/**
+ * The latest stored layout document.
+ */
+latest: ThreadLayout, } | { "type": "thread_created", 
 /**
  * The new Thread.
  */
@@ -1722,6 +1764,26 @@ message: string, } | { "type": "holder_lost" } | { "type": "idle_timeout" } | { 
 export type TerminalId = string;
 
 /**
+ * An input file sent with [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen).
+ *
+ * Steady writes it with mode `0600` in its runtime directory, substitutes its shell-quoted path
+ * for `{file}` in `command`, and deletes it when the Terminal ends. A Restart runs the same command
+ * again, but doesn't bring the file back.
+ */
+export type TerminalInputFile = { 
+/**
+ * Suggested basename (at most [`MAX_INPUT_FILE_NAME_LEN`] bytes, no path separators, NULs,
+ * control characters, `.` or `..`), preserved as the temp file's suffix so editors and
+ * pagers recognise the extension.
+ */
+name: string, 
+/**
+ * Raw file contents, carried on the wire as canonical standard RFC 4648 base64 (with `=`
+ * padding), at most [`MAX_INPUT_FILE_LEN`] bytes.
+ */
+bytes: string, };
+
+/**
  * What sort of Terminal it is.
  *
  * Later work may add kinds, so matches outside this crate need a wildcard arm.
@@ -1732,6 +1794,71 @@ export type TerminalKind = "shell" | "command" | "sign_in";
  * What happens to a Terminal when its program exits.
  */
 export type TerminalOnExit = "keep" | "close";
+
+/**
+ * Parameters for [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen).
+ */
+export type TerminalOpen = { 
+/**
+ * The Project this Terminal belongs to. Optional when `thread_id` belongs to a Project
+ * (inferred from the Thread) or when `ephemeral` is `true`.
+ */
+project_id?: ProjectId | null, 
+/**
+ * The Thread this Terminal belongs to. Required when `placement` is set; optional for
+ * ephemeral Terminals.
+ */
+thread_id?: ThreadId | null, 
+/**
+ * Working directory for the Terminal: an absolute path to a directory on this Environment.
+ * Defaults to the Thread's directory/Worktree, else the Project's root, else `$HOME`.
+ */
+cwd?: string | null, 
+/**
+ * Shell command string run via `terminal.shell -lc <command>`. When omitted, starts an
+ * interactive `terminal.shell`.
+ */
+command?: string | null, 
+/**
+ * What happens when the Terminal's program exits (`keep` by default, or `close`).
+ */
+on_exit: TerminalOnExit, 
+/**
+ * Optional input file written with mode `0600` in Steady's runtime directory, substituted as
+ * a shell-quoted path for `{file}` in `command`, and deleted when the Terminal ends.
+ */
+input_file?: TerminalInputFile | null, 
+/**
+ * Whether this Terminal is ephemeral: never stored in Open items, ignored by auto-archive,
+ * allowed to belong to no Project or Thread, and ended after 10 minutes with no View
+ * attached.
+ */
+ephemeral: boolean, 
+/**
+ * Where to place the Terminal in the Thread's layout. Required for non-ephemeral Terminals
+ * and forbidden for ephemeral Terminals.
+ */
+placement?: TerminalOpenPlacement | null, };
+
+/**
+ * Where [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen) places a
+ * newly opened non-ephemeral Terminal in its Thread's layout.
+ *
+ * Later work may add placements, so matches outside this crate need a wildcard arm.
+ */
+export type TerminalOpenPlacement = { "type": "conversation_pane" } | { "type": "new_tab", 
+/**
+ * Where the new Tab goes among the Thread's Tabs. Defaults to [`NewTabPosition::End`].
+ */
+position: NewTabPosition, } | { "type": "split", 
+/**
+ * The Terminal whose Pane is split.
+ */
+terminal_id: TerminalId, 
+/**
+ * Whether the new Pane goes beside or below `terminal_id`.
+ */
+direction: SplitDirection, };
 
 /**
  * The outer terminal's colours, sent with

@@ -31,11 +31,12 @@ use stead_protocol::layout::{
 };
 use stead_protocol::open_items::{MAX_LAYOUT_REVISION, OPEN_ITEMS_RECORD_KIND, OpenItemsRecord};
 use stead_protocol::project::ProjectId;
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody, ViewedObject};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody, ViewedObject};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
-    TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId, TerminalKind, TerminalOnExit,
-    TerminalRecord, TerminalSize, TerminalState,
+    NewTabPosition, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId, TerminalKind,
+    TerminalOnExit, TerminalOpen, TerminalOpenPlacement, TerminalRecord, TerminalSize,
+    TerminalState,
 };
 use stead_protocol::thread_log::ThreadId;
 
@@ -1903,4 +1904,373 @@ fn deleting_a_thread_removes_it_and_its_terminals_from_open_items_preserving_sib
 
     steady.terminals().close(&trm_b1.id).unwrap();
     steady.terminals().close(&trm_proj).unwrap();
+}
+
+#[test]
+fn open_items_layout_edit_compares_and_swaps_dedupes_and_validates() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client_a, _) = home.connect();
+    let (client_b, _) = home.connect();
+    let sub_a = subscribe_index(&client_a);
+    let sub_b = subscribe_index(&client_b);
+
+    let project_id = add_project(&client_a, &repo);
+    let thread_a = create_thread(&client_a, &repo, "thread A");
+    let thread_b = create_thread(&client_a, &repo, "thread B");
+
+    let trm_a1 = spawn_sleeping_terminal(
+        &steady,
+        Some(project_id.clone()),
+        Some(thread_a.clone()),
+        &repo,
+        false,
+    );
+    let trm_a2 = spawn_sleeping_terminal(
+        &steady,
+        Some(project_id.clone()),
+        Some(thread_a.clone()),
+        &repo,
+        false,
+    );
+    let trm_b1 = spawn_sleeping_terminal(
+        &steady,
+        Some(project_id.clone()),
+        Some(thread_b.clone()),
+        &repo,
+        false,
+    );
+    let trm_ephemeral = spawn_sleeping_terminal(
+        &steady,
+        Some(project_id.clone()),
+        Some(thread_a.clone()),
+        &repo,
+        true,
+    );
+
+    let initial = wait_for_open_items(&client_a, sub_a, &project_id, "terminals ready", |r| {
+        r.terminals.contains(&trm_a1)
+            && r.terminals.contains(&trm_a2)
+            && r.terminals.contains(&trm_b1)
+    });
+    let base = initial.layouts[&thread_a].clone();
+    assert_eq!(base.revision, 0);
+
+    // 1. Valid wire edit bumps revision to 1, syncs to client B, and dedupes by client_request_id.
+    let tab_1 = TabId::new("tab_wire_01");
+    let edit_1 = LayoutOp::OpenTab {
+        tab: tab_1.clone(),
+        terminal: trm_a1.clone(),
+        position: TabPosition::End,
+    }
+    .apply(&base)
+    .unwrap();
+    let dedupe_id: stead_protocol::UuidV7 = "0191e4a0-0000-7000-8000-000000000101".parse().unwrap();
+    let edit_1_body = RequestBody::OpenItemsLayoutEdit {
+        project_id: project_id.clone(),
+        thread_id: thread_a.clone(),
+        base_revision: 0,
+        layout: Box::new(edit_1),
+    };
+    let req_1 = client_a.request_with_client_request_id(edit_1_body.clone(), Some(dedupe_id));
+    assert_eq!(
+        outcome(&client_a, req_1),
+        Outcome::Result(ResponseBody::OpenItemsLayoutEdited { revision: 1 })
+    );
+    // Repeat with the same client_request_id returns the exact same result without bumping revision.
+    let req_1_dup = client_a.request_with_client_request_id(edit_1_body, Some(dedupe_id));
+    assert_eq!(
+        outcome(&client_a, req_1_dup),
+        Outcome::Result(ResponseBody::OpenItemsLayoutEdited { revision: 1 })
+    );
+
+    let synced_1 = wait_for_open_items(&client_b, sub_b, &project_id, "rev 1 synced", |r| {
+        r.layouts.get(&thread_a).is_some_and(|l| l.revision == 1)
+    });
+    assert_eq!(synced_1.layouts[&thread_a].terminals(), vec![&trm_a1]);
+
+    // 2. Stale CAS base_revision returns OpenItemsLayoutConflict carrying the latest document;
+    // re-applying onto `latest` succeeds with revision 2.
+    let conv_op = LayoutOp::SetConversationPane {
+        terminal: trm_a2.clone(),
+    };
+    let stale_doc = conv_op.apply(&base).unwrap();
+    let conflict_req = client_b.request(RequestBody::OpenItemsLayoutEdit {
+        project_id: project_id.clone(),
+        thread_id: thread_a.clone(),
+        base_revision: 0,
+        layout: Box::new(stale_doc),
+    });
+    let latest = match outcome(&client_b, conflict_req) {
+        Outcome::Result(ResponseBody::OpenItemsLayoutConflict { latest }) => *latest,
+        other => panic!("expected OpenItemsLayoutConflict, got {other:?}"),
+    };
+    assert_eq!(latest.revision, 1);
+    assert_eq!(latest, synced_1.layouts[&thread_a]);
+
+    let Reapplied::Changed(rebased) = conv_op.reapply(&latest) else {
+        panic!("expected Changed on reapply");
+    };
+    let retry_req = client_b.request(RequestBody::OpenItemsLayoutEdit {
+        project_id: project_id.clone(),
+        thread_id: thread_a.clone(),
+        base_revision: latest.revision,
+        layout: Box::new(rebased),
+    });
+    assert_eq!(
+        outcome(&client_b, retry_req),
+        Outcome::Result(ResponseBody::OpenItemsLayoutEdited { revision: 2 })
+    );
+    let synced_2 = wait_for_open_items(&client_a, sub_a, &project_id, "rev 2 synced", |r| {
+        r.layouts.get(&thread_a).is_some_and(|l| l.revision == 2)
+    });
+
+    // 3. Validation failures return typed error codes.
+    let unknown_proj = client_a.request(RequestBody::OpenItemsLayoutEdit {
+        project_id: ProjectId::new("01NOPE00000000000000000000"),
+        thread_id: thread_a.clone(),
+        base_revision: 0,
+        layout: Box::new(ThreadLayout::new()),
+    });
+    match outcome(&client_a, unknown_proj) {
+        Outcome::Error(err) => assert_eq!(err.code, ErrorCode::UnknownProject),
+        other => panic!("expected UnknownProject, got {other:?}"),
+    }
+
+    for forbidden in [
+        trm_b1.clone(),
+        trm_ephemeral.clone(),
+        TerminalId::new("trm_missing"),
+    ] {
+        let bad = LayoutOp::SplitPane {
+            pane: trm_a1.clone(),
+            direction: SplitDirection::Beside,
+            terminal: forbidden,
+        }
+        .apply(&synced_2.layouts[&thread_a])
+        .unwrap();
+        let req = client_a.request(RequestBody::OpenItemsLayoutEdit {
+            project_id: project_id.clone(),
+            thread_id: thread_a.clone(),
+            base_revision: 2,
+            layout: Box::new(bad),
+        });
+        match outcome(&client_a, req) {
+            Outcome::Error(err) => assert_eq!(err.code, ErrorCode::InvalidLayout),
+            other => panic!("expected InvalidLayout, got {other:?}"),
+        }
+    }
+
+    // Oversized edit returns LayoutTooLarge and keeps the connection healthy.
+    let mut oversized = synced_2.layouts[&thread_a].clone();
+    oversized
+        .extra
+        .insert("pad".to_owned(), json!("x".repeat(MAX_RECORD_LEN)));
+    let big_req = client_a.request(RequestBody::OpenItemsLayoutEdit {
+        project_id: project_id.clone(),
+        thread_id: thread_a.clone(),
+        base_revision: 2,
+        layout: Box::new(oversized),
+    });
+    match outcome(&client_a, big_req) {
+        Outcome::Error(err) => assert_eq!(err.code, ErrorCode::LayoutTooLarge),
+        other => panic!("expected LayoutTooLarge, got {other:?}"),
+    }
+
+    for tid in [&trm_a1, &trm_a2, &trm_b1, &trm_ephemeral] {
+        steady.terminals().close(tid).unwrap();
+    }
+}
+
+#[test]
+fn layout_edits_keep_tabs_of_an_unknown_kind() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client_a, _) = home.connect();
+    let (client_b, _) = home.connect();
+    let sub_b = subscribe_index(&client_b);
+    let project_id = add_project(&client_a, &repo);
+    let thread_a = create_thread(&client_a, &repo, "thread A");
+    let open = |placement| {
+        let request = client_a.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            thread_id: Some(thread_a.clone()),
+            command: Some("sleep 60".to_owned()),
+            placement: Some(placement),
+            ..TerminalOpen::default()
+        })));
+        match outcome(&client_a, request) {
+            Outcome::Result(ResponseBody::TerminalOpened { terminal_id }) => terminal_id,
+            other => panic!("expected TerminalOpened, got {other:?}"),
+        }
+    };
+    let trm_a1 = open(TerminalOpenPlacement::NewTab {
+        position: NewTabPosition::End,
+    });
+    let trm_a2 = open(TerminalOpenPlacement::ConversationPane);
+    let placed = wait_for_open_items(&client_b, sub_b, &project_id, "both placed", |r| {
+        r.layouts.get(&thread_a).is_some_and(|l| l.revision == 2)
+    });
+    let tab_1 = placed.layouts[&thread_a].tabs[0].id.clone();
+
+    // Adding an unknown Tab is refused with NonTerminalTabEdit.
+    let browser_tab_id = TabId::new("tab_browser_wire");
+    let with_browser_value = json!({
+        "version": 1,
+        "revision": 2,
+        "conversation_pane": { "terminal": trm_a2.as_str(), "visible": true },
+        "tabs": [
+            { "id": tab_1.as_str(), "kind": "terminal", "name": null, "root": { "pane": trm_a1.as_str() } },
+            { "id": browser_tab_id.as_str(), "kind": "browser", "url": "https://example.com", "zoom": 1.0 }
+        ]
+    });
+    let with_browser: ThreadLayout = serde_json::from_value(with_browser_value).unwrap();
+    let add_unknown_req = client_a.request(RequestBody::OpenItemsLayoutEdit {
+        project_id: project_id.clone(),
+        thread_id: thread_a.clone(),
+        base_revision: 2,
+        layout: Box::new(with_browser.clone()),
+    });
+    match outcome(&client_a, add_unknown_req) {
+        Outcome::Error(err) => assert_eq!(err.code, ErrorCode::NonTerminalTabEdit),
+        other => panic!("expected NonTerminalTabEdit on add, got {other:?}"),
+    }
+
+    // Seed the stored document with the unknown Tab (having float `zoom: 1.0`).
+    steady
+        .database()
+        .write({
+            let project_id = project_id.clone();
+            let thread_a = thread_a.clone();
+            let doc_json = serde_json::to_string(&with_browser).unwrap();
+            move |tx| {
+                tx.execute(
+                    "UPDATE open_item_threads SET layout = ?3, revision = 2 WHERE project_id = ?1 AND thread_id = ?2",
+                    [project_id.as_str(), thread_a.as_str(), &doc_json],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    // Changing the unknown Tab is refused with NonTerminalTabEdit.
+    let changed_browser: ThreadLayout = serde_json::from_value(json!({
+        "version": 1,
+        "revision": 2,
+        "conversation_pane": { "terminal": trm_a2.as_str(), "visible": true },
+        "tabs": [
+            { "id": tab_1.as_str(), "kind": "terminal", "name": null, "root": { "pane": trm_a1.as_str() } },
+            { "id": browser_tab_id.as_str(), "kind": "browser", "url": "https://evil.example", "zoom": 1.0 }
+        ]
+    }))
+    .unwrap();
+    let change_req = client_a.request(RequestBody::OpenItemsLayoutEdit {
+        project_id: project_id.clone(),
+        thread_id: thread_a.clone(),
+        base_revision: 2,
+        layout: Box::new(changed_browser),
+    });
+    match outcome(&client_a, change_req) {
+        Outcome::Error(err) => assert_eq!(err.code, ErrorCode::NonTerminalTabEdit),
+        other => panic!("expected NonTerminalTabEdit on change, got {other:?}"),
+    }
+
+    // Removing the unknown Tab is refused with NonTerminalTabEdit.
+    let mut removed_browser = with_browser.clone();
+    removed_browser.tabs.remove(1);
+    let remove_req = client_a.request(RequestBody::OpenItemsLayoutEdit {
+        project_id: project_id.clone(),
+        thread_id: thread_a.clone(),
+        base_revision: 2,
+        layout: Box::new(removed_browser),
+    });
+    match outcome(&client_a, remove_req) {
+        Outcome::Error(err) => assert_eq!(err.code, ErrorCode::NonTerminalTabEdit),
+        other => panic!("expected NonTerminalTabEdit on remove, got {other:?}"),
+    }
+
+    // Moving the unknown Tab is allowed, and even if a JS client serializes `zoom: 1.0` as `1`,
+    // Steady preserves the stored `1.0` verbatim in SQLite!
+    let moved_from_js: ThreadLayout = serde_json::from_value(json!({
+        "version": 1,
+        "revision": 2,
+        "conversation_pane": { "terminal": trm_a2.as_str(), "visible": true },
+        "tabs": [
+            { "id": browser_tab_id.as_str(), "kind": "browser", "url": "https://example.com", "zoom": 1 },
+            { "id": tab_1.as_str(), "kind": "terminal", "name": null, "root": { "pane": trm_a1.as_str() } }
+        ]
+    }))
+    .unwrap();
+    let move_req = client_a.request(RequestBody::OpenItemsLayoutEdit {
+        project_id: project_id.clone(),
+        thread_id: thread_a.clone(),
+        base_revision: 2,
+        layout: Box::new(moved_from_js),
+    });
+    assert_eq!(
+        outcome(&client_a, move_req),
+        Outcome::Result(ResponseBody::OpenItemsLayoutEdited { revision: 3 })
+    );
+    let stored_after_move = steady
+        .database()
+        .read(|conn| open_items::thread_layout(conn, &project_id, &thread_a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_after_move.revision, 3);
+    assert_eq!(stored_after_move.tabs[0].id, browser_tab_id);
+    assert_eq!(stored_after_move.tabs[1].id, tab_1);
+    // Stored JSON kept `1.0` (f64) rather than overwriting with integer `1`.
+    let stored_browser_json = serde_json::to_value(&stored_after_move.tabs[0]).unwrap();
+    assert!(
+        stored_browser_json["zoom"].is_f64(),
+        "expected stored unknown Tab float `1.0` to be preserved verbatim, got {stored_browser_json}"
+    );
+
+    // Steady's own atomic edits (wire `terminal_open` after the unknown Tab + closing `trm_a1`)
+    // keep the unknown Tab untouched in place.
+    let trm_after_unknown = open(TerminalOpenPlacement::NewTab {
+        position: NewTabPosition::After {
+            tab_id: browser_tab_id.clone(),
+        },
+    });
+    let after_open = wait_for_open_items(
+        &client_b,
+        sub_b,
+        &project_id,
+        "steady open kept unknown tab",
+        |r| {
+            r.layouts.get(&thread_a).is_some_and(|l| {
+                l.revision == 4 && l.tabs.len() == 3 && l.tabs[0].id == browser_tab_id
+            })
+        },
+    );
+    assert_eq!(after_open.layouts[&thread_a].tabs[2].id, tab_1);
+
+    let close_req = client_a.request(RequestBody::TerminalClose {
+        terminal_id: trm_a1.clone(),
+    });
+    assert_eq!(
+        outcome(&client_a, close_req),
+        Outcome::Result(ResponseBody::TerminalClosed)
+    );
+    let after_steady_close = wait_for_open_items(
+        &client_b,
+        sub_b,
+        &project_id,
+        "steady close kept unknown tab",
+        |r| !r.terminals.contains(&trm_a1),
+    );
+    assert_eq!(after_steady_close.layouts[&thread_a].revision, 5);
+    assert_eq!(after_steady_close.layouts[&thread_a].tabs.len(), 2);
+    assert_eq!(
+        after_steady_close.layouts[&thread_a].tabs[0].id,
+        browser_tab_id
+    );
+
+    for tid in [&trm_after_unknown, &trm_a2] {
+        steady.terminals().close(tid).unwrap();
+    }
 }

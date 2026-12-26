@@ -466,6 +466,11 @@ pub const MIGRATIONS: &[&str] = &[
     FROM terminals
     ORDER BY position;
 ",
+    "
+    -- Optional mode-0600 input file path in Steady's runtime directory for `{file}` substitution,
+    -- deleted when the Terminal ends (including across Steady restarts).
+    ALTER TABLE terminals ADD COLUMN input_file TEXT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after
