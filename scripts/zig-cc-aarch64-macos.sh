@@ -5,11 +5,7 @@ set -euo pipefail
 
 args=()
 for arg in "$@"; do
-  case $arg in
-    # cc-rs passes Rust's target triple, which Zig can't parse, and Apple clang's flags for the
-    # architecture and the oldest macOS, which Zig rejects.
-    --target=* | -arch | arm64 | -mmacosx-version-min=*) ;;
-    *) args+=("$arg") ;;
-  esac
+  # cc-rs passes an LLVM target triple for Apple, which Zig can't parse.
+  [[ $arg == --target=* ]] || args+=("$arg")
 done
 exec zig cc -target aarch64-macos "${args[@]}"
