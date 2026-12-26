@@ -7455,6 +7455,436 @@ fn a_written_auto_compaction_after_a_tool_call_continues_its_turn() {
     }
 }
 
+/// Edge cases for a written non-overflow automatic compaction after a 1.x answer: stale 1.x
+/// sessions outside the writing window, waking reports before compaction, in-step prompts paired
+/// with post-answer reports, post-summary reports, later 2.x `idle` markers, reverts, and chained
+/// compactions.
+#[test]
+fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
+    let day = 24 * 60 * 60 * 1000;
+    let add_written_auto = |home: &Home,
+                            session: &NativeSessionId,
+                            (req, sum, cont): (&str, &str, &str),
+                            at: i64,
+                            layout: Layout| {
+        let part = json!({"type": "compaction", "auto": true, "overflow": false});
+        send_part_in_1x(home, session, req, at, &part);
+        add_1x_summary_row(
+            home,
+            session,
+            sum,
+            Some(req),
+            (at + 1, Some(at + 2), at + 2),
+            (Some("stop"), None),
+            &[(
+                &format!("prt_{sum}"),
+                json!({"type": "text", "text": "SUMMARY"}),
+            )],
+        );
+        maybe_add_compaction_to_2x(home, session, req, at, None, layout);
+        add_synthetic_to_1x(home, session, cont, at + 3, "Continue");
+        if layout == Layout::Imported {
+            add_synthetic_to_2x(home, session, cont, at + 3, "Continue");
+        }
+    };
+    let assert_case = |home: &Home,
+                       main: &NativeSessionId,
+                       layout: Layout,
+                       time: i64,
+                       expected_turns: &str,
+                       expected_listed: Option<Listed>,
+                       label: &str| {
+        if layout == Layout::V1 {
+            set_1x_updated(home, time);
+        }
+        let events = check_session(&home.reader(), main);
+        assert_eq!(turns_from(&events, "first"), expected_turns, "{label}");
+        if let Some(listed) = expected_listed {
+            assert_eq!(listed_as(home, main), listed, "{label}");
+        }
+        assert!(!texts(&events).contains(&"SUMMARY"), "{label}");
+    };
+
+    // 1. V1 outside the writing window closes the Turn as the answer did.
+    for (with_next, expected) in [(false, "first: completed"), (true, "first next: completed")] {
+        let time = now() - day;
+        let (home, main) = stepped_home(LastStep::Answered, Layout::V1, time);
+        add_written_auto(
+            &home,
+            &main,
+            ("compact", "summary", "continue"),
+            time + 10,
+            Layout::V1,
+        );
+        if with_next {
+            say(&home, &main, "next", time + 20, Layout::V1);
+        }
+        assert_case(
+            &home,
+            &main,
+            Layout::V1,
+            time,
+            expected,
+            Some(Listed::Idle),
+            &format!("with_next: {with_next}"),
+        );
+    }
+
+    let time = now() - 1000;
+    for layout in [Layout::V1, Layout::Imported] {
+        let open_listed = match layout {
+            Layout::V1 => Listed::Written,
+            Layout::Imported => Listed::Idle,
+        };
+
+        // 2. A waking report after the answer ends Turn 1 before the auto compaction runs.
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        report(&home, &main, "report", time + 5, layout);
+        add_written_auto(
+            &home,
+            &main,
+            ("compact", "summary", "continue"),
+            time + 10,
+            layout,
+        );
+        say(&home, &main, "next", time + 20, layout);
+        answer(&home, &main, "answer", time + 21, layout);
+        assert_case(
+            &home,
+            &main,
+            layout,
+            time,
+            "first: completed | next: completed",
+            None,
+            &format!("waking report, {layout:?}"),
+        );
+
+        // 3. An in-step prompt keeps the post-answer report and compaction in Turn 1.
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        report(&home, &main, "report", time + 5, layout);
+        add_written_auto(
+            &home,
+            &main,
+            ("compact", "summary", "continue"),
+            time + 10,
+            layout,
+        );
+        say(&home, &main, "next", time + 20, layout);
+        let expected_turns = match layout {
+            Layout::V1 => "first meanwhile next: open",
+            Layout::Imported => "first meanwhile next: completed",
+        };
+        assert_case(
+            &home,
+            &main,
+            layout,
+            time,
+            expected_turns,
+            Some(open_listed),
+            &format!("in-step + report, {layout:?}"),
+        );
+
+        // 4. A report after the summary's Continue does not split Turn 1.
+        for with_next in [false, true] {
+            let (home, main) = stepped_home(LastStep::Answered, layout, time);
+            add_written_auto(
+                &home,
+                &main,
+                ("compact", "summary", "continue"),
+                time + 10,
+                layout,
+            );
+            report(&home, &main, "report", time + 14, layout);
+            if with_next {
+                say(&home, &main, "next", time + 20, layout);
+            }
+            let expected_turns = match (layout, with_next) {
+                (Layout::V1, false) => "first: open",
+                (Layout::V1, true) => "first next: open",
+                (Layout::Imported, false) => "first: completed",
+                (Layout::Imported, true) => "first next: completed",
+            };
+            assert_case(
+                &home,
+                &main,
+                layout,
+                time,
+                expected_turns,
+                Some(open_listed),
+                &format!("post-summary report, with_next: {with_next}, {layout:?}"),
+            );
+        }
+
+        // 5. Chained written non-overflow auto compactions keep both prompts in Turn 1.
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        add_written_auto(
+            &home,
+            &main,
+            ("compact", "summary", "continue"),
+            time + 10,
+            layout,
+        );
+        say(&home, &main, "next", time + 20, layout);
+        answer(&home, &main, "answer", time + 21, layout);
+        add_written_auto(
+            &home,
+            &main,
+            ("compact2", "summary2", "continue2"),
+            time + 30,
+            layout,
+        );
+        let expected_turns = match layout {
+            Layout::V1 => "first next: open",
+            Layout::Imported => "first next: completed",
+        };
+        assert_case(
+            &home,
+            &main,
+            layout,
+            time,
+            expected_turns,
+            Some(open_listed),
+            &format!("chained, {layout:?}"),
+        );
+    }
+
+    // 6. A later 2.x idle marker after an imported written auto compaction preserves Completed.
+    let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
+    add_written_auto(
+        &home,
+        &main,
+        ("compact", "summary", "continue"),
+        time + 10,
+        Layout::Imported,
+    );
+    let marker = json!({"outcome": "interrupted"});
+    add_to_2x(&home, &main, "idle", "idle", time + 100, &marker);
+    assert_case(
+        &home,
+        &main,
+        Layout::Imported,
+        time,
+        "first: completed",
+        Some(Listed::Idle),
+        "2x idle marker",
+    );
+
+    // 7. Staged and committed reverts starting at `meanwhile` drop the later compaction.
+    for revert in [Revert::Staged, Revert::Committed] {
+        let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
+        say_in_both(&home, &main, "meanwhile", time + 2);
+        add_written_auto(
+            &home,
+            &main,
+            ("compact", "summary", "continue"),
+            time + 10,
+            Layout::Imported,
+        );
+        let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
+        assert_eq!(
+            read,
+            with_the_next_turn("first: completed", revert),
+            "{revert:?}"
+        );
+    }
+}
+
+/// A 2.x follow-up prompt appended after a 1.x written non-overflow automatic compaction (directly
+/// or after an unanswered 1.x prompt) starts its own Turn instead of merging into Turn 1, in both
+/// full and incremental reads.
+#[test]
+fn a_2x_prompt_after_an_imported_written_auto_compaction_starts_its_own_turn() {
+    #[derive(Debug, Clone, Copy)]
+    enum FollowUp {
+        Interrupted,
+        Answered,
+        Live,
+    }
+
+    let time = now() - 1000;
+    for with_queued in [false, true] {
+        for follow_up in [FollowUp::Interrupted, FollowUp::Answered, FollowUp::Live] {
+            let case = format!("with_queued: {with_queued}, {follow_up:?}");
+            let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
+            let part = json!({"type": "compaction", "auto": true, "overflow": false});
+            send_part_in_1x(&home, &main, "compact", time + 10, &part);
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary",
+                Some("compact"),
+                (time + 11, Some(time + 12), time + 12),
+                (Some("stop"), None),
+                &[("prt_summary", json!({"type": "text", "text": "SUMMARY"}))],
+            );
+            maybe_add_compaction_to_2x(&home, &main, "compact", time + 10, None, Layout::Imported);
+            add_synthetic_to_1x(&home, &main, "continue", time + 13, "Continue");
+            add_synthetic_to_2x(&home, &main, "continue", time + 13, "Continue");
+            let anchor_id = if with_queued {
+                say(&home, &main, "queued", time + 20, Layout::Imported);
+                "msg_queued"
+            } else {
+                "msg_summary"
+            };
+
+            let first_turn = if with_queued {
+                "first queued: completed"
+            } else {
+                "first: completed"
+            };
+            say_in_2x(&home, &main, "later", time + 100);
+            let (expected_second, expected_listed) = match follow_up {
+                FollowUp::Interrupted => {
+                    let idle = json!({"outcome": "interrupted"});
+                    add_to_2x(&home, &main, "idle", "idle", time + 105, &idle);
+                    ("later: interrupted", Listed::Idle)
+                }
+                FollowUp::Answered => {
+                    let step = json!({
+                        "finish": "stop",
+                        "time": {"created": time + 101, "completed": time + 102},
+                        "content": [{"type": "text", "text": "done"}],
+                    });
+                    add_to_2x(&home, &main, "answer", "assistant", time + 101, &step);
+                    let idle = json!({"outcome": "succeeded"});
+                    add_to_2x(&home, &main, "idle", "idle", time + 105, &idle);
+                    ("later: completed", Listed::Idle)
+                }
+                FollowUp::Live => {
+                    home.execute(&format!(
+                        "UPDATE session_v2 SET time_busy = {}, time_idle = {} WHERE id = '{main}'",
+                        time + 100,
+                        time + 50,
+                    ));
+                    ("later: open", Listed::Written)
+                }
+            };
+
+            let events = check_session(&home.reader(), &main);
+            assert_eq!(
+                turns_from(&events, "first"),
+                format!("{first_turn} | {expected_second}"),
+                "{case}"
+            );
+            assert_eq!(listed_as(&home, &main), expected_listed, "{case}");
+            assert!(!texts(&events).contains(&"SUMMARY"), "{case}");
+
+            let tail = home
+                .reader()
+                .read(&main, Some(&Anchor::opencode_message_id(anchor_id)))
+                .unwrap();
+            assert!(
+                matches!(
+                    tail.first().map(|told| &told.event.kind),
+                    Some(EventKind::TurnStarted { .. })
+                ),
+                "incremental read from {anchor_id} must start a Turn, {case}: {tail:?}"
+            );
+        }
+    }
+}
+
+/// A user `/compact` requested while or after a written non-overflow automatic compaction runs
+/// after a 1.x answer ends Turn 1 where that `/compact` ends, in both `Layout::V1` and
+/// `Layout::Imported`, instead of leaving Turn 1 open or merging a follow-up prompt.
+#[test]
+fn a_compact_after_a_written_auto_compaction_after_an_answer_ends_the_turn() {
+    let time = now();
+    for layout in [Layout::V1, Layout::Imported] {
+        for (req_at, parent) in [(time + 12, "continue"), (time + 14, "asked")] {
+            for (finish, error, outcome) in [
+                (Some("stop"), None, "completed"),
+                (None, Some("MessageAbortedError"), "interrupted"),
+                (None, Some("APIError"), "failed"),
+                (None, None, "interrupted"),
+            ] {
+                for next in [
+                    AfterCompaction::Nothing,
+                    AfterCompaction::Unanswered,
+                    AfterCompaction::Answered,
+                ] {
+                    let case = format!(
+                        "{layout:?}, req_at +{}, parent: {parent}, {finish:?}, {error:?}, {next:?}",
+                        req_at - time
+                    );
+                    let (home, main) = stepped_home(LastStep::Answered, layout, time);
+                    let part = json!({"type": "compaction", "auto": true, "overflow": false});
+                    send_part_in_1x(&home, &main, "compact", time + 10, &part);
+                    add_1x_summary_row(
+                        &home,
+                        &main,
+                        "summary",
+                        Some("compact"),
+                        (time + 11, Some(time + 13), time + 13),
+                        (Some("stop"), None),
+                        &[("prt_summary", json!({"type": "text", "text": "SUMMARY"}))],
+                    );
+                    maybe_add_compaction_to_2x(&home, &main, "compact", time + 10, None, layout);
+                    ask_for_compaction_in_1x(&home, &main, "asked", req_at);
+                    add_synthetic_to_1x(&home, &main, "continue", time + 13, "Continue");
+                    if layout == Layout::Imported {
+                        add_synthetic_to_2x(&home, &main, "continue", time + 13, "Continue");
+                    }
+                    add_1x_summary_row(
+                        &home,
+                        &main,
+                        "asked_summary",
+                        Some(parent),
+                        (time + 15, Some(time + 16), time + 16),
+                        (finish, error),
+                        &[(
+                            "prt_asked_summary",
+                            json!({"type": "text", "text": "ASKED_SUMMARY"}),
+                        )],
+                    );
+                    if layout == Layout::Imported {
+                        if parent == "asked" {
+                            maybe_add_compaction_to_2x(
+                                &home, &main, "asked", req_at, error, layout,
+                            );
+                        } else {
+                            add_kept_summary_to_2x(
+                                &home,
+                                &main,
+                                "asked_summary",
+                                (time + 15, time + 40),
+                                (finish, error),
+                            );
+                        }
+                    }
+                    let (expected_turns, expected_listed) = match next {
+                        AfterCompaction::Nothing => (format!("first: {outcome}"), Listed::Idle),
+                        AfterCompaction::Unanswered => {
+                            say(&home, &main, "next", time + 20, layout);
+                            let listed = match layout {
+                                Layout::V1 => Listed::Written,
+                                Layout::Imported => Listed::Idle,
+                            };
+                            (format!("first: {outcome} | next: open"), listed)
+                        }
+                        AfterCompaction::Answered => {
+                            say(&home, &main, "next", time + 20, layout);
+                            answer(&home, &main, "answer", time + 21, layout);
+                            (format!("first: {outcome} | next: completed"), Listed::Idle)
+                        }
+                        _ => unreachable!(),
+                    };
+                    if layout == Layout::V1 {
+                        set_1x_updated(&home, time);
+                    }
+                    let events = check_session(&home.reader(), &main);
+                    assert_eq!(turns_from(&events, "first"), expected_turns, "{case}");
+                    assert_eq!(listed_as(&home, &main), expected_listed, "{case}");
+                    let seen = texts(&events);
+                    assert!(!seen.contains(&"SUMMARY"), "{case}");
+                    assert!(!seen.contains(&"ASKED_SUMMARY"), "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// Adds the 2.x `compaction` row that 2.6.7's import keeps for a compaction request whose paired
 /// summary step has `time.completed` and no `error` (including retry-wait stops with no `finish`).
 fn maybe_add_compaction_to_2x(
@@ -12797,40 +13227,9 @@ enum V2Compaction {
     Failed,
 }
 
-/// Why the reader gets a table row wrong. The row's test fails once it reads right.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum KnownDefect {
-    /// Reproducible defect found by this table, not yet filed as an issue.
-    Unfiled(&'static str),
-}
-
-/// Records a table failure in `wrong` when a passing row fails or a known-defect row starts to
-/// pass.
-fn record_table_mismatch(
-    wrong: &mut Vec<String>,
-    case: &str,
-    defect: Option<KnownDefect>,
-    is_right: bool,
-    mismatch: impl FnOnce() -> String,
-) {
-    match defect {
-        None if !is_right => wrong.push(format!("{case}:\n  {}", mismatch())),
-        Some(KnownDefect::Unfiled(reason)) if is_right => wrong.push(format!(
-            "{case}:\n  reads right now, so it is no longer an unfiled defect ({reason})"
-        )),
-        _ => {}
-    }
-}
-
 /// The imported Turn's last step if it got one, how 2.x's compaction ended, the Turns that this
-/// reads as, the message that the last of them ends at, and why the reader gets it wrong if it does.
-type ImportedThen2x = (
-    Option<LastStep>,
-    V2Compaction,
-    &'static str,
-    &'static str,
-    Option<KnownDefect>,
-);
+/// reads as, and the message that the last of them ends at.
+type ImportedThen2x = (Option<LastStep>, V2Compaction, &'static str, &'static str);
 
 /// How an imported 1.x Turn, which ended with the given step or got none, reads once 2.x runs a
 /// compaction of its own. That adds a `compaction` row and an `idle` row, and no prompt or step.
@@ -12841,33 +13240,33 @@ const IMPORTED_THEN_2X_COMPACTION: &[ImportedThen2x] = {
     use LastStep::*;
     use V2Compaction as Marker;
     &[
-        (Some(Answered), Marker::Completed, "first: completed", "msg_last", None),
-        (Some(Answered), Marker::Interrupted, "first: completed", "msg_last", None),
-        (Some(Answered), Marker::Failed, "first: completed", "msg_last", None),
-        (None, Marker::Completed, "first: interrupted", "msg_first", None),
-        (None, Marker::Interrupted, "first: interrupted", "msg_first", None),
-        (None, Marker::Failed, "first: interrupted", "msg_first", None),
-        (Some(CalledTool), Marker::Completed, "first: interrupted", "msg_last", None),
-        (Some(CalledTool), Marker::Interrupted, "first: interrupted", "msg_last", None),
-        (Some(CalledTool), Marker::Failed, "first: interrupted", "msg_last", None),
-        (Some(Died), Marker::Completed, "first: interrupted", "msg_last", None),
-        (Some(Died), Marker::Interrupted, "first: interrupted", "msg_last", None),
-        (Some(Died), Marker::Failed, "first: interrupted", "msg_last", None),
-        (Some(Failed), Marker::Completed, "first: failed", "msg_last", None),
-        (Some(Failed), Marker::Interrupted, "first: failed", "msg_last", None),
-        (Some(Failed), Marker::Failed, "first: failed", "msg_last", None),
-        (Some(Aborted), Marker::Completed, "first: interrupted", "msg_last", None),
-        (Some(Aborted), Marker::Interrupted, "first: interrupted", "msg_last", None),
-        (Some(Aborted), Marker::Failed, "first: interrupted", "msg_last", None),
-        (Some(Rejected), Marker::Completed, "first: interrupted", "msg_last", None),
-        (Some(Rejected), Marker::Interrupted, "first: interrupted", "msg_last", None),
-        (Some(Rejected), Marker::Failed, "first: interrupted", "msg_last", None),
-        (Some(CutOff), Marker::Completed, "first: interrupted", "msg_last", None),
-        (Some(CutOff), Marker::Interrupted, "first: interrupted", "msg_last", None),
-        (Some(CutOff), Marker::Failed, "first: interrupted", "msg_last", None),
-        (Some(CommandInterrupted), Marker::Completed, "-: interrupted", "msg_last", None),
-        (Some(CommandInterrupted), Marker::Interrupted, "-: interrupted", "msg_last", None),
-        (Some(CommandInterrupted), Marker::Failed, "-: interrupted", "msg_last", None),
+        (Some(Answered), Marker::Completed, "first: completed", "msg_last"),
+        (Some(Answered), Marker::Interrupted, "first: completed", "msg_last"),
+        (Some(Answered), Marker::Failed, "first: completed", "msg_last"),
+        (None, Marker::Completed, "first: interrupted", "msg_first"),
+        (None, Marker::Interrupted, "first: interrupted", "msg_first"),
+        (None, Marker::Failed, "first: interrupted", "msg_first"),
+        (Some(CalledTool), Marker::Completed, "first: interrupted", "msg_last"),
+        (Some(CalledTool), Marker::Interrupted, "first: interrupted", "msg_last"),
+        (Some(CalledTool), Marker::Failed, "first: interrupted", "msg_last"),
+        (Some(Died), Marker::Completed, "first: interrupted", "msg_last"),
+        (Some(Died), Marker::Interrupted, "first: interrupted", "msg_last"),
+        (Some(Died), Marker::Failed, "first: interrupted", "msg_last"),
+        (Some(Failed), Marker::Completed, "first: failed", "msg_last"),
+        (Some(Failed), Marker::Interrupted, "first: failed", "msg_last"),
+        (Some(Failed), Marker::Failed, "first: failed", "msg_last"),
+        (Some(Aborted), Marker::Completed, "first: interrupted", "msg_last"),
+        (Some(Aborted), Marker::Interrupted, "first: interrupted", "msg_last"),
+        (Some(Aborted), Marker::Failed, "first: interrupted", "msg_last"),
+        (Some(Rejected), Marker::Completed, "first: interrupted", "msg_last"),
+        (Some(Rejected), Marker::Interrupted, "first: interrupted", "msg_last"),
+        (Some(Rejected), Marker::Failed, "first: interrupted", "msg_last"),
+        (Some(CutOff), Marker::Completed, "first: interrupted", "msg_last"),
+        (Some(CutOff), Marker::Interrupted, "first: interrupted", "msg_last"),
+        (Some(CutOff), Marker::Failed, "first: interrupted", "msg_last"),
+        (Some(CommandInterrupted), Marker::Completed, "-: interrupted", "msg_last"),
+        (Some(CommandInterrupted), Marker::Interrupted, "-: interrupted", "msg_last"),
+        (Some(CommandInterrupted), Marker::Failed, "-: interrupted", "msg_last"),
     ]
 };
 
@@ -12875,9 +13274,7 @@ const IMPORTED_THEN_2X_COMPACTION: &[ImportedThen2x] = {
 fn a_2x_compaction_after_an_import_leaves_the_imported_turn_as_it_ended() {
     let time = 1_798_100_000_000_i64;
     let mut wrong = Vec::new();
-    for &(before, compaction, expected_turns, expected_anchor, defect) in
-        IMPORTED_THEN_2X_COMPACTION
-    {
+    for &(before, compaction, expected_turns, expected_anchor) in IMPORTED_THEN_2X_COMPACTION {
         let case = format!("{before:?}, {compaction:?}, Imported");
         println!("{case}");
         let (home, main) = match before {
@@ -12941,12 +13338,12 @@ fn a_2x_compaction_after_an_import_leaves_the_imported_turn_as_it_ended() {
         let is_right = read_turns == expected_turns
             && read_anchor.as_deref() == Some(expected_anchor)
             && read_time == Some(expected_time);
-        record_table_mismatch(&mut wrong, &case, defect, is_right, || {
-            format!(
-                "expected {expected_turns} (at {expected_anchor}, {expected_time:?})\n  \
+        if !is_right {
+            wrong.push(format!(
+                "{case}:\n  expected {expected_turns} (at {expected_anchor}, {expected_time:?})\n  \
                  read     {read_turns} (at {read_anchor:?}, {read_time:?})"
-            )
-        });
+            ));
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -13051,12 +13448,10 @@ enum AfterCompaction {
     RedoneAnswered,
 }
 
-/// The Turns of a `COMPACTION_BOUNDARIES` history in 1.x's layout, and whether the reader tells them.
+/// The Turns of a `COMPACTION_BOUNDARIES` history in 1.x's layout.
 #[derive(Debug, Clone, Copy)]
 enum CompactionV1 {
     Right(&'static str, Listed),
-    /// The Turns are these, and the reader tells others.
-    Wrong(&'static str, Listed, KnownDefect),
 }
 
 /// How a `COMPACTION_BOUNDARIES` row reads once 2.x has imported the history, when its session is
@@ -13067,10 +13462,6 @@ enum CompactionImport {
     Same,
     /// The Turns are these.
     Reads(&'static str),
-    /// The Turns are those of the 1.x session, and the reader tells others.
-    Wrong(KnownDefect),
-    /// The Turns are these, and the reader tells others.
-    ReadsWrong(&'static str, KnownDefect),
     /// There is no such import, for this reason.
     Impossible(&'static str),
 }
@@ -13091,7 +13482,6 @@ const WRITTEN_NOT_REDONE: &str =
 const UNWRITTEN_REDONE: &str =
     "1.x keeps an unwritten compaction in its task list and does it again before answering";
 const USER_REDO_STOPS: &str = "a run that does the user's compaction again ends there, unless another message comes meanwhile, which no `AfterCompaction` has";
-const ANSWER_COMPACTED: &str = "the run goes on past an answer that filled the context, but the Turn reads as completed before its next step";
 
 /// Where a Turn ends around a 1.x compaction, for each combination of the step before it, who
 /// asked for it, when it was requested, how its summary step ended, and what follows. Expected
@@ -13110,9 +13500,8 @@ const COMPACTION_BOUNDARIES: &[(
     use AfterCompaction as After;
     use AskedBy::*;
     use CompactedStep::*;
-    use CompactionImport::{Impossible, Reads, ReadsWrong, Same, Wrong as ImportWrong};
-    use CompactionV1::{Right, Wrong as V1Wrong};
-    use KnownDefect::Unfiled;
+    use CompactionImport::{Impossible, Reads, Same};
+    use CompactionV1::Right;
     use Listed::Idle;
     use Requested::*;
     use SummaryEnd::*;
@@ -13187,9 +13576,9 @@ const COMPACTION_BOUNDARIES: &[(
         // opencode then tells the model to go on, and the same run answers that and `next`. If
         // opencode dies first, as it has by the time of the import, the answer still ends the Turn
         // that `next` joined, as in `TURN_BOUNDARIES` for a prompt that joined an answer's run.
-        (Answered, Opencode, After, Written, After::Nothing, V1Wrong("first: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), Reads("first: completed")),
-        (Answered, Opencode, After, Written, After::Unanswered, V1Wrong("first next: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), ReadsWrong("first next: completed", Unfiled(ANSWER_COMPACTED))),
-        (Answered, Opencode, After, Written, After::Answered, V1Wrong("first next: completed", Idle, Unfiled(ANSWER_COMPACTED)), ImportWrong(Unfiled(ANSWER_COMPACTED))),
+        (Answered, Opencode, After, Written, After::Nothing, Right("first: open", Listed::Written), Reads("first: completed")),
+        (Answered, Opencode, After, Written, After::Unanswered, Right("first next: open", Listed::Written), Reads("first next: completed")),
+        (Answered, Opencode, After, Written, After::Answered, Right("first next: completed", Idle), Same),
         (Answered, Opencode, After, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
         (Answered, Opencode, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
         (Answered, Opencode, After, Aborted, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), Same),
@@ -13657,21 +14046,12 @@ fn check_compactions(step: CompactedStep) {
         if before != step {
             continue;
         }
-        let (v1_turns, v1_listed, v1_defect) = match v1 {
-            CompactionV1::Right(turns, listed) => (turns, listed, None),
-            CompactionV1::Wrong(turns, listed, defect) => (turns, listed, Some(defect)),
-        };
+        let CompactionV1::Right(v1_turns, v1_listed) = v1;
         for layout in [Layout::V1, Layout::Imported] {
-            let (expected, listed, defect) = match (layout, import) {
-                (Layout::V1, _) => (v1_turns, v1_listed, v1_defect),
-                (Layout::Imported, CompactionImport::Same) => (v1_turns, Listed::Idle, None),
-                (Layout::Imported, CompactionImport::Reads(turns)) => (turns, Listed::Idle, None),
-                (Layout::Imported, CompactionImport::Wrong(defect)) => {
-                    (v1_turns, Listed::Idle, Some(defect))
-                }
-                (Layout::Imported, CompactionImport::ReadsWrong(turns, defect)) => {
-                    (turns, Listed::Idle, Some(defect))
-                }
+            let (expected, listed) = match (layout, import) {
+                (Layout::V1, _) => (v1_turns, v1_listed),
+                (Layout::Imported, CompactionImport::Same) => (v1_turns, Listed::Idle),
+                (Layout::Imported, CompactionImport::Reads(turns)) => (turns, Listed::Idle),
                 (Layout::Imported, CompactionImport::Impossible(_)) => continue,
             };
             let times: &[i64] = match (before, who, when) {
@@ -13707,9 +14087,11 @@ fn check_compactions(step: CompactedStep) {
                     continue;
                 }
                 let is_right = read == expected && read_listed == listed;
-                record_table_mismatch(&mut wrong, &case, defect, is_right, || {
-                    format!("expected {expected} ({listed:?})\n  read     {read} ({read_listed:?})")
-                });
+                if !is_right {
+                    wrong.push(format!(
+                        "{case}:\n  expected {expected} ({listed:?})\n  read     {read} ({read_listed:?})"
+                    ));
+                }
             }
         }
     }
