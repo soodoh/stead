@@ -65,6 +65,28 @@ fn a_report_may_arrive_in_pieces() {
 }
 
 #[test]
+fn an_escape_read_on_its_own_after_a_report_starts_the_next_one() {
+    let whole = "\x1b]4;1;rgb:0/0/0\x1b\\\x1b]4;2;rgb:0/0/0\x07\x1b[?997;1nx";
+    let (first, rest) = whole.split_at(2);
+    let mut chunks = vec![first.to_owned()];
+    chunks.extend(rest.chars().map(String::from));
+    let chunks: Vec<&str> = chunks.iter().map(String::as_str).collect();
+    let (keys, reports) = split(&chunks);
+    assert_eq!((keys.as_str(), reports.len()), ("x", 3));
+
+    // Once there was a key or a pause, it is the Escape key again.
+    let mut filter = Filter::default();
+    let mut feed = |chunk: &[u8]| filter.split(chunk, &mut Vec::new());
+    assert_eq!(feed(b"\x1b[?997;1n"), b"");
+    assert_eq!(feed(b"x"), b"x");
+    assert_eq!(feed(b"\x1b"), b"\x1b");
+    assert_eq!(feed(b"\x1b[?997;1n"), b"");
+    assert_eq!(feed(b"\x1b"), b"");
+    assert_eq!(filter.give_up(), b"\x1b");
+    assert_eq!(filter.split(b"\x1b", &mut Vec::new()), b"\x1b");
+}
+
+#[test]
 fn what_crossterm_would_choke_on_is_dropped_and_its_own_answers_are_not() {
     let own = "\x1b[?0u\x1b[?62;22c";
     assert_eq!(split(&[own]), (own.to_owned(), vec![]));

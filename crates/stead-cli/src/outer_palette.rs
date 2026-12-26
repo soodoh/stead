@@ -40,6 +40,9 @@ pub enum Report {
 pub struct Filter {
     /// The start of what may become a report.
     held: Vec<u8>,
+    /// Whether a report came last. They come one after another, so an Escape after one is likely
+    /// the start of the next.
+    after_report: bool,
 }
 
 /// What the input starts with.
@@ -59,20 +62,19 @@ impl Filter {
         all.extend_from_slice(bytes);
         let mut input = Vec::with_capacity(all.len());
         let mut rest = &all[..];
-        // Reports come one after another, so an Escape after one is likely the start of the next.
-        let mut after_report = false;
         while !rest.is_empty() {
             let next = match rest {
-                b"\x1b" if after_report => Start::Unfinished,
+                b"\x1b" if self.after_report => Start::Unfinished,
                 rest => start(rest),
             };
-            after_report = matches!(next, Start::Report(..));
             let taken = match next {
                 Start::Input(length) => {
+                    self.after_report = false;
                     input.extend_from_slice(&rest[..length]);
                     length
                 }
                 Start::Report(length, report) => {
+                    self.after_report = true;
                     reports.extend(report);
                     length
                 }
@@ -98,6 +100,7 @@ impl Filter {
 
     /// Returns what was held, if it is the user's after all: `Esc`, `A-]` or `A-[`.
     pub fn give_up(&mut self) -> Vec<u8> {
+        self.after_report = false;
         let held = std::mem::take(&mut self.held);
         if held.len() > 2 { Vec::new() } else { held }
     }

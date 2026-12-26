@@ -1345,17 +1345,18 @@ impl App {
     }
 
     /// Moves the focus on. In vim's INSERT the key is text, so what comes after the conversation,
-    /// which Esc leads to, has to be the sidebar rather than the composer.
+    /// which Esc leads to, has to be the other regions rather than the composer. In a Terminal the
+    /// key is the program's, so its Pane comes last, after every region that would be cut off.
     fn next_region(&mut self) {
         let is_thread = self.view().is_thread();
         let has_sidebar = !self.state.sidebar_hidden || render::is_narrow(self.size);
         let regions = [
             (Focus::Composer, is_thread),
             (Focus::Conversation, is_thread),
-            (Focus::Terminal, self.view().conversation_pane().is_some()),
             (Focus::Page, !is_thread),
             (Focus::Panel, is_thread && self.panel),
             (Focus::Sidebar, has_sidebar),
+            (Focus::Terminal, self.view().conversation_pane().is_some()),
         ];
         let at = regions.iter().position(|(it, _)| *it == self.focus);
         let after = regions.iter().cycle().skip(at.unwrap_or(0) + 1);

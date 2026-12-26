@@ -184,11 +184,16 @@ fn focus_pane(driver: &mut Driver) {
     });
 }
 
-/// Goes from the composer over the conversation to the next region, which is the Pane.
-fn go_to_pane(driver: &mut Driver) {
-    driver.key(KeyCode::Esc);
+fn next_region(driver: &mut Driver) {
     driver.key(control('w'));
     driver.key(KeyCode::Char('w'));
+}
+
+/// Goes from the composer over the conversation and the sidebar to the last region, the Pane.
+fn go_to_pane(driver: &mut Driver) {
+    driver.key(KeyCode::Esc);
+    next_region(driver);
+    next_region(driver);
 }
 
 fn leave_pane(driver: &mut Driver) {
@@ -311,6 +316,53 @@ fn on_a_narrow_screen_the_pane_shows_while_it_has_the_focus() {
     go_to_pane(&mut driver);
     driver.wait_for(is_attached);
     assert_shows(&driver, "$ here");
+}
+
+/// What marks the region that has the focus, on a screen of 120x40 with the Pane.
+fn focused(driver: &Driver) -> &'static str {
+    let screen = driver.screen();
+    // The Pane's first row is the 26th.
+    let is_in_pane = driver.cursor().is_some_and(|(at, _)| at.y >= 25);
+    // The first line is the header's, after the quote that each line starts with.
+    let edge = screen.lines().next().unwrap().chars().nth(1 + 33);
+    match () {
+        () if is_in_pane => "Pane",
+        () if driver.cursor().is_some() => "composer",
+        () if edge == Some('┃') => "sidebar",
+        () if screen.contains("Esc closes") => "panel",
+        () => "conversation",
+    }
+}
+
+#[test]
+fn every_region_can_be_reached_by_key_while_the_pane_shows() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    assert_eq!(focused(&driver), "composer");
+    driver.key(KeyCode::Esc);
+    assert_eq!(focused(&driver), "conversation");
+    next_region(&mut driver);
+    assert_eq!(focused(&driver), "sidebar");
+    next_region(&mut driver);
+    assert_eq!(focused(&driver), "Pane");
+    leave_pane(&mut driver);
+    assert_eq!(focused(&driver), "composer");
+
+    // The right panel comes before the sidebar.
+    click_on(&mut driver, " diff ");
+    assert_eq!(focused(&driver), "panel");
+    for region in ["sidebar", "Pane"] {
+        next_region(&mut driver);
+        assert_eq!(focused(&driver), region);
+    }
+
+    driver.save_config("[keys]\npreset = \"emacs\"\n");
+    leave_pane(&mut driver);
+    for region in ["conversation", "panel", "sidebar", "Pane"] {
+        driver.key(control('x'));
+        driver.key(KeyCode::Char('o'));
+        assert_eq!(focused(&driver), region);
+    }
 }
 
 #[test]
