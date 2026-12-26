@@ -7251,7 +7251,7 @@ fn an_imported_auto_compaction_whose_summary_never_ended_ends_its_turn() {
 /// Turn as interrupted in 1.x (it still merges in imported sessions due to #661), and an unended
 /// automatic compaction taken back by a staged or committed revert still ends no Turn.
 #[test]
-fn an_unended_asked_or_reverted_compaction_after_a_tool_call_ends_no_turn() {
+fn an_unended_asked_or_reverted_compaction_after_a_tool_call_matches_1x() {
     let time = now() - 1000;
     for layout in [Layout::V1, Layout::Imported] {
         let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
@@ -10379,7 +10379,7 @@ fn a_1x_compaction_asked_for_while_an_earlier_one_runs_mid_turn_ends_its_turn() 
 /// compaction asked for later leaves the Turn as it was when the step stopped opencode, and ends
 /// it after a `tool-calls` step that recorded its end (nothing says its run had stopped).
 #[test]
-fn a_1x_compaction_asked_for_after_a_run_stopped_leaves_its_turn_as_it_was() {
+fn a_1x_compaction_asked_for_after_a_step_ended_matches_whether_it_stopped() {
     // The step: stopped while it waited to retry, or one opencode died after, or died in.
     for (finish, completed) in [(None, true), (Some("tool-calls"), true), (None, false)] {
         for (summary, error, outcome) in summary_endings() {
@@ -11732,11 +11732,24 @@ fn a_dropped_asked_summary_during_an_overflow_compaction_matches_1x() {
     }
 }
 
+fn expected_queued_turn(error: Option<&str>, answered: bool) -> String {
+    let outcome = if error.is_some() {
+        "failed"
+    } else {
+        "completed"
+    };
+    if answered {
+        format!("first queued: {outcome} | next: completed")
+    } else {
+        format!("first queued: {outcome}")
+    }
+}
+
 /// A kept asked summary after a dropped written summary (`overflow: true`, `auto: true` after
 /// `tool-calls`, `went_on_to_answer`, or `finish: "unknown"`) with a waiting prompt sent during
 /// that earlier summary ends the Turn matching 1.x without leaking summary text.
 #[test]
-fn an_idle_kept_asked_summary_after_a_dropped_written_summary_matches_1x() {
+fn a_kept_asked_summary_after_a_dropped_written_summary_matches_1x() {
     #[derive(Debug, Clone, Copy)]
     enum Earlier {
         Overflow,
@@ -11825,16 +11838,7 @@ fn an_idle_kept_asked_summary_after_a_dropped_written_summary_matches_1x() {
                     }
 
                     let read = turns_after_compaction(&home, &main, time, answered, layout);
-                    let outcome = if error.is_some() {
-                        "failed"
-                    } else {
-                        "completed"
-                    };
-                    let expected = if answered {
-                        format!("first queued: {outcome} | next: completed")
-                    } else {
-                        format!("first queued: {outcome}")
-                    };
+                    let expected = expected_queued_turn(error, answered);
                     assert_eq!(read, expected, "{case}");
                     assert!(
                         !texts(&check_session(&home.reader(), &main)).contains(&"last_summary"),
@@ -11938,7 +11942,7 @@ fn a_dropped_going_on_asked_summary_after_an_overflow_compaction_matches_1x() {
             for answered in [false, true] {
                 for layout in [Layout::V1, Layout::Imported] {
                     let case = format!(
-                        "idle, {going_on:?}, {finish:?}, {error:?}, answered: {answered}, \
+                        "after_queued, {going_on:?}, {finish:?}, {error:?}, answered: {answered}, \
                          {layout:?}"
                     );
                     let (home, main) = dropped_going_on_after_overflow_home(going_on, layout, time);
@@ -11963,16 +11967,7 @@ fn a_dropped_going_on_asked_summary_after_an_overflow_compaction_matches_1x() {
                         );
                     }
                     let read = turns_after_compaction(&home, &main, time, answered, layout);
-                    let outcome = if error.is_some() {
-                        "failed"
-                    } else {
-                        "completed"
-                    };
-                    let expected = if answered {
-                        format!("first queued: {outcome} | next: completed")
-                    } else {
-                        format!("first queued: {outcome}")
-                    };
+                    let expected = expected_queued_turn(error, answered);
                     assert_eq!(read, expected, "{case}");
                     assert!(
                         !texts(&check_session(&home.reader(), &main)).contains(&"last_summary"),
