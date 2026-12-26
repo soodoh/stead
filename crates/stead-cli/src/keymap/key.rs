@@ -30,8 +30,8 @@ const MODIFIERS: &[(&str, KeyModifiers)] = &[
     ("S-", KeyModifiers::SHIFT),
 ];
 
-/// The character of a chord with Ctrl alone. crossterm reads the bytes of C-\ C-] C-^ C-_ as C-4 to
-/// C-7, which send the same.
+/// The character of a chord with Ctrl. crossterm reads the bytes of C-\ C-] C-^ C-_ as C-4 to C-7,
+/// which send the same.
 pub(crate) fn control_character(typed: char) -> char {
     match typed {
         '4' => '\\',

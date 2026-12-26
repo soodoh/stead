@@ -100,6 +100,19 @@ const FUNCTION_KEYS: [Key; 25] = [
     Key::F25,
 ];
 
+/// The key that was pressed when crossterm reports `event`. Unless the outer terminal has enhanced
+/// keys, crossterm takes `C-\`, `C-]`, `C-^` and `C-_` for chords with a digit.
+pub fn pressed(event: KeyEvent, has_enhanced_keys: bool) -> KeyEvent {
+    let is_byte = event.modifiers.difference(KeyModifiers::ALT) == KeyModifiers::CONTROL;
+    match event.code {
+        KeyCode::Char(typed) if is_byte && !has_enhanced_keys => KeyEvent {
+            code: KeyCode::Char(control_character(typed)),
+            ..event
+        },
+        _ => event,
+    }
+}
+
 /// The bytes for a key. Empty for one that the program can't be told of.
 pub fn key(mirror: &mut Mirror, event: KeyEvent) -> Result<Vec<u8>, Error> {
     // The encoder doesn't know these, and would leave a key that the user didn't press.
@@ -129,11 +142,6 @@ pub fn key(mirror: &mut Mirror, event: KeyEvent) -> Result<Vec<u8>, Error> {
             ..stead_vt::KeyEvent::press(keypad_character(typed))
         },
         KeyCode::Char(typed) => {
-            let typed = if event.modifiers.difference(KeyModifiers::ALT) == KeyModifiers::CONTROL {
-                control_character(typed)
-            } else {
-                typed
-            };
             let character = Character::typed(typed, mods);
             stead_vt::KeyEvent {
                 action,

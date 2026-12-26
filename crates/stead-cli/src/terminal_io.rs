@@ -98,6 +98,11 @@ impl TerminalIo {
         &self.reports
     }
 
+    /// Whether the terminal reports enhanced keys.
+    pub fn has_enhanced_keys(&self) -> bool {
+        KEYS_ENHANCED.load(Ordering::SeqCst)
+    }
+
     /// Gives the cursor this shape.
     pub fn set_cursor_style(&self, style: SetCursorStyle) -> io::Result<()> {
         CURSOR_SHAPED.store(true, Ordering::SeqCst);

@@ -900,6 +900,12 @@ fn a_backslash_chord_reaches_the_program_unless_c_n_follows_in_time() {
     focus_pane(&mut driver);
     assert_eq!(sent(&steady, &mut driver)[3..], ["\x1c"]);
 
+    // So does anything else that could come between.
+    driver.key(control('\\'));
+    driver.save_config("");
+    driver.key(KeyCode::Char('y'));
+    assert_eq!(sent(&steady, &mut driver)[4..], ["\x1c", "y"]);
+
     // In time, it leaves for the composer, and the program gets neither.
     driver.key(control('\\'));
     driver.tick_at(1999);
@@ -908,7 +914,7 @@ fn a_backslash_chord_reaches_the_program_unless_c_n_follows_in_time() {
     driver.tick_at(5000);
     driver.key(KeyCode::Char('i'));
     assert_shows(&driver, "› hi");
-    assert_eq!(sent(&steady, &mut driver).len(), 4);
+    assert_eq!(sent(&steady, &mut driver).len(), 6);
 }
 
 #[test]
@@ -974,11 +980,32 @@ fn a_program_that_asks_is_told_when_its_pane_gains_and_loses_the_focus() {
     assert_eq!(sent(&steady, &mut driver).len(), 2);
     driver.focus(true);
     assert_eq!(sent(&steady, &mut driver)[2..], ["\x1b[I"]);
+    // What was pressed before comes first.
+    driver.key(control('\\'));
     driver.focus(false);
-    assert_eq!(sent(&steady, &mut driver)[3..], ["\x1b[O"]);
+    assert_eq!(sent(&steady, &mut driver)[3..], ["\x1c", "\x1b[O"]);
     leave_pane(&mut driver);
     driver.focus(true);
-    assert_eq!(sent(&steady, &mut driver).len(), 4);
+    assert_eq!(sent(&steady, &mut driver).len(), 5);
+}
+
+#[test]
+fn a_restarted_program_is_told_of_the_focus_only_if_it_asks() {
+    let steady = a_steady("$ \x1b[?1004h");
+    let mut driver = open(&steady);
+    focus_pane(&mut driver);
+    for (screen, expected) in [("$ ", 1), ("$ \x1b[?1004h", 2)] {
+        steady.end_terminal(&pane(), TerminalEndReason::Exited { code: 0 });
+        driver.wait_for(is_change);
+        // The last screen may come after the end.
+        resync(&steady, &mut driver, size(86, 14), "$ \x1b[?1004h");
+        change(&steady, &mut driver, &record(PANE));
+        assert_eq!(sent(&steady, &mut driver).len(), 1);
+        resync(&steady, &mut driver, size(86, 14), screen);
+        assert_eq!(sent(&steady, &mut driver), vec!["\x1b[I"; expected]);
+    }
+    driver.key(KeyCode::Char('a'));
+    assert_eq!(sent(&steady, &mut driver)[2..], ["a"]);
 }
 
 #[test]
@@ -1086,6 +1113,11 @@ fn the_real_stead_types_into_a_terminal() {
     typed("\x1b[I");
     pty.send("a\x1b[A\x1bf\x1b[200~b\nc\x1b[201~");
     for expected in ["a", "\x1b[A", "\x1bf", "\x1b[200~b\nc\x1b[201~"] {
+        typed(expected);
+    }
+    // Each of these starts a longer sequence, too.
+    for expected in ["\x1b[", "\x1bO"] {
+        pty.send(expected);
         typed(expected);
     }
     // The outer terminal loses the focus.

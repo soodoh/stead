@@ -132,18 +132,27 @@ impl Pending {
         std::mem::take(self).keys
     }
 
-    /// Lets time pass in a Terminal. Returns the keys for its program once it has waited
-    /// [`SEQUENCE_TIME`] for them, and gives the sequence up. One that began with the prefix key is
-    /// Stead's own, and waits for as long as it takes.
+    /// Gives the sequence up in a Terminal, and returns the keys for its program. One that began
+    /// with the prefix key is Stead's own, and stays.
+    pub fn give_up(&mut self) -> Vec<KeyEvent> {
+        if self.after_prefix {
+            Vec::new()
+        } else {
+            self.take()
+        }
+    }
+
+    /// Lets time pass in a Terminal, and [gives the sequence up](Self::give_up) once its program
+    /// has waited [`SEQUENCE_TIME`] for the keys.
     pub fn wait(&mut self, passed: Duration) -> Vec<KeyEvent> {
-        if self.time_left().is_none() {
+        if self.keys.is_empty() {
             return Vec::new();
         }
-        self.waited += passed;
-        if self.waited < SEQUENCE_TIME {
-            return Vec::new();
+        self.waited = self.waited.saturating_add(passed);
+        match self.time_left() {
+            Some(Duration::ZERO) => self.give_up(),
+            _ => Vec::new(),
         }
-        self.take()
     }
 
     /// How much longer the program would have to wait, if it does.

@@ -24,6 +24,7 @@ use crate::opener::Opener;
 use crate::outer_palette::OuterPalette;
 use crate::render;
 use crate::render::terminal::ClipboardWrite;
+use crate::terminal_input;
 use crate::terminal_io::TerminalIo;
 
 /// How long to wait for terminal input before looking for client state events. The two come
@@ -237,11 +238,13 @@ pub(crate) fn run(
             while event::poll(wait)? {
                 wait = Duration::ZERO;
                 is_fed = true;
-                let event = event::read()?;
-                // How long a key is waited for counts from when the one before it was pressed.
-                if matches!(event, Event::Key(_)) && last_tick.elapsed() >= POLL {
-                    last_tick = Instant::now();
-                    feed(&mut app, tick(), outside);
+                let mut event = event::read()?;
+                if let Event::Key(key) = &mut event {
+                    *key = terminal_input::pressed(*key, terminal_io.has_enhanced_keys());
+                    // How long the next key is waited for counts from now.
+                    if last_tick.elapsed() >= POLL {
+                        feed(&mut app, tick(), outside);
+                    }
                 }
                 if let Some(exit) = feed(&mut app, AppInput::Tty(event), outside) {
                     return Ok(exit);

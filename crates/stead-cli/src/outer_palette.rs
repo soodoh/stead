@@ -3,7 +3,8 @@
 //!
 //! [`OuterPalette`] asks for them and puts the answers together. The answers arrive among the
 //! user's keys, where crossterm can't read them: it takes a colour for typed text, and waits
-//! without end for the rest of what it doesn't know. So a [`Filter`] takes them out first.
+//! without end for the rest of what it doesn't know. So a [`Filter`] takes them out first. It also
+//! puts the two keys that crossterm would wait on in a form that it can read.
 
 use std::time::{Duration, Instant};
 
@@ -98,18 +99,24 @@ impl Filter {
         }
     }
 
-    /// Returns what was held, if it is the user's after all: `Esc`, `A-]` or `A-[`.
+    /// Returns what was held, if it is the user's after all: `Esc`, `A-]`, `A-[` or `A-O`.
     pub fn give_up(&mut self) -> Vec<u8> {
         self.after_report = false;
         let held = std::mem::take(&mut self.held);
-        if held.len() > 2 { Vec::new() } else { held }
+        match &held[..] {
+            // To crossterm these start a sequence, which the next key would become a part of.
+            b"\x1b[" => b"\x1b[91;3u".to_vec(),
+            b"\x1bO" => b"\x1b[79;4u".to_vec(),
+            [_, _, _, ..] => Vec::new(),
+            _ => held,
+        }
     }
 }
 
 /// Looks at the start of `input`, which isn't empty.
 fn start(input: &[u8]) -> Start {
     match input {
-        b"\x1b[" | b"\x1b]" => Start::Unfinished,
+        b"\x1b[" | b"\x1b]" | b"\x1bO" => Start::Unfinished,
         [b'\x1b', b'[', b'?', rest @ ..] => {
             let is_parameter = |byte: &u8| (b' '..=b'?').contains(byte);
             let length = rest.iter().take_while(|byte| is_parameter(byte)).count();

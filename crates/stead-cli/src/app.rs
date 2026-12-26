@@ -48,9 +48,7 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::composer::Composer;
 use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
-use crate::keymap::{
-    Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution, SEQUENCE_TIME,
-};
+use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
 use crate::render;
 use crate::render::conversation::Moving;
 use crate::render::folding::{Folds, has_ended};
@@ -731,6 +729,7 @@ impl App {
             AppInput::Config { loaded, error } => {
                 // The keys pressed so far may mean something else now, and so may the one that
                 // was asked for.
+                let held = self.type_held_keys();
                 self.pending = Pending::default();
                 self.withdraw_quit_question();
                 self.in_place(|app| {
@@ -742,7 +741,7 @@ impl App {
                     }
                 });
                 self.config_error = error;
-                Vec::new()
+                held.into_iter().collect()
             }
             AppInput::Palette(palette) => self.palette(palette).into_iter().collect(),
             AppInput::Tick(now) => self.tick(now),
@@ -807,7 +806,7 @@ impl App {
                 }
             });
         }
-        let typed = self.type_held_keys(passed);
+        let typed = self.hold_keys(passed);
         typed.into_iter().chain(self.mark_read(passed)).collect()
     }
 
@@ -1312,11 +1311,14 @@ impl App {
                 }
             }
             Event::FocusGained => self.has_outer_focus = true,
-            Event::FocusLost => self.has_outer_focus = false,
+            Event::FocusLost => {
+                self.has_outer_focus = false;
+                return self.type_held_keys().into_iter().collect();
+            }
             Event::Mouse(mouse) => {
                 // A click may take the focus elsewhere.
                 let is_click = matches!(mouse.kind, MouseEventKind::Down(_));
-                let held = is_click.then(|| self.type_held_keys(SEQUENCE_TIME));
+                let held = is_click.then(|| self.type_held_keys());
                 let mut effects: Vec<_> = held.flatten().into_iter().collect();
                 effects.extend(self.mouse(mouse));
                 return effects;
@@ -1471,16 +1473,17 @@ impl App {
                 let mut effects = Vec::new();
                 if context == Context::Terminal {
                     effects.extend(self.type_keys(&keys));
-                }
-                for key in keys {
-                    if self.popup.is_some() {
-                        effects.extend(self.popup_key(key));
-                    } else if self.page_state.is_searching {
-                        self.search_key(key);
-                    } else if self.is_typing_find() {
-                        self.find_key(key);
-                    } else {
-                        self.plain_key(key);
+                } else {
+                    for key in keys {
+                        if self.popup.is_some() {
+                            effects.extend(self.popup_key(key));
+                        } else if self.page_state.is_searching {
+                            self.search_key(key);
+                        } else if self.is_typing_find() {
+                            self.find_key(key);
+                        } else {
+                            self.plain_key(key);
+                        }
                     }
                 }
                 let hint = option_hint.and_then(|hint| self.hint_at_option(&hint));
@@ -1595,7 +1598,7 @@ impl App {
 
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
-        // Its program has it already, unless that has ended.
+        // A program that has ended has no use for it.
         if self.focus == Focus::Terminal {
             return;
         }

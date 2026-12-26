@@ -12,8 +12,8 @@
 //! - [`tui`]: runs the TUI in a terminal;
 //! - [`opener`]: opens web addresses in the user's browser;
 //! - [`terminal_io`]: sets the terminal up for the TUI and puts it back;
-//! - [`terminal_input`]: what a Terminal's program gets for the user's keys, pastes and mouse;
 //! - [`outer_palette`]: asks that terminal for its colours, which Steady answers programs with;
+//! - [`terminal_input`]: what a Terminal's program gets for the user's keys, pastes and mouse;
 //! - [`connect`]: local Environment socket resolution, auto-start and restart of Steady,
 //!   build-mismatch diagnostics, and per-Environment client state event streams.
 #![deny(missing_docs)]

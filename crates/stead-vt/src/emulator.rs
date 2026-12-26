@@ -52,7 +52,8 @@ impl From<libghostty_vt::Error> for Error {
 /// The PTY holder's emulator gives snapshots of the Terminal ([`Self::snapshot`]) and answers the
 /// program's queries ([`Self::set_query_replies`]). A client's emulator, which starts from such a
 /// snapshot, is what the client draws the Terminal from ([`Self::read_screen`]) and encodes input
-/// with ([`Self::encode_key`] and [`Self::encode_mouse`]).
+/// with ([`Self::encode_key`], [`Self::encode_mouse`], [`Self::encode_paste`] and
+/// [`Self::encode_focus`]).
 ///
 /// It keeps up to 10,000 lines of scrollback. The oldest lines are dropped a block at a time, so it
 /// can hold a few hundred fewer, or a few thousand fewer when the screen is very narrow.

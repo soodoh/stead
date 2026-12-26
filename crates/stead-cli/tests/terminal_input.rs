@@ -179,17 +179,27 @@ fn what_the_outer_terminal_can_only_report_with_enhanced_keys_gets_its_legacy_fo
 
 #[test]
 fn a_byte_that_crossterm_takes_for_a_digit_is_the_control_character_it_was() {
-    for (digit, byte, enhanced) in [
-        ('4', "\x1c", "\x1b[92;5u"),
-        ('5', "\x1d", "\x1b[93;5u"),
-        ('6', "\x1e", "\x1b[54;6u"),
-        ('7', "\x1f", "\x1b[45;6u"),
+    for (digit, byte, meant, digits_own) in [
+        ('4', "\x1c", "\x1b[92;5u", "\x1b[52;5u"),
+        ('5', "\x1d", "\x1b[93;5u", "\x1b[53;5u"),
+        ('6', "\x1e", "\x1b[54;6u", "\x1b[54;5u"),
+        ('7', "\x1f", "\x1b[45;6u", "\x1b[55;5u"),
     ] {
-        assert_eq!(sent("", typed(digit, CTRL)), byte);
-        assert_eq!(sent(DISAMBIGUATE, typed(digit, CTRL)), enhanced);
+        let read = typed(digit, CTRL);
+        let from_byte = terminal_input::pressed(read, false);
+        assert_eq!(sent("", from_byte), byte);
+        assert_eq!(sent(DISAMBIGUATE, from_byte), meant);
+        // An outer terminal with enhanced keys has no such bytes, so it really was the digit.
+        let enhanced = terminal_input::pressed(read, true);
+        assert_eq!(sent("", enhanced), byte);
+        assert_eq!(sent(DISAMBIGUATE, enhanced), digits_own);
     }
-    assert_eq!(sent("", typed('4', CTRL | ALT)), "\x1b\x1c");
-    assert_eq!(sent(DISAMBIGUATE, typed('4', CTRL | ALT)), "\x1b[92;7u");
+    let with_alt = terminal_input::pressed(typed('4', CTRL | ALT), false);
+    assert_eq!(sent("", with_alt), "\x1b\x1c");
+    assert_eq!(sent(DISAMBIGUATE, with_alt), "\x1b[92;7u");
+    for other in [typed('4', NONE), typed('4', ALT), typed('8', CTRL)] {
+        assert_eq!(terminal_input::pressed(other, false), other);
+    }
 }
 
 #[test]
@@ -236,7 +246,7 @@ fn a_key_that_no_program_could_be_told_of_sends_nothing() {
 fn after_backslash(waited: Duration, next: KeyEvent) -> (Vec<KeyEvent>, Resolution) {
     let keymap = Keymap::default();
     let mut pending = Pending::default();
-    let first = keymap.resolve(&mut pending, Context::Terminal, typed('4', CTRL));
+    let first = keymap.resolve(&mut pending, Context::Terminal, typed('\\', CTRL));
     assert_eq!(first, Resolution::Pending);
     let given_up = pending.wait(waited);
     let then = keymap.resolve(&mut pending, Context::Terminal, next);
@@ -248,7 +258,7 @@ fn the_program_gets_a_backslash_chord_that_leads_nowhere() {
     let just = Duration::from_millis(1);
     assert_eq!(SEQUENCE_TIME, Duration::from_millis(500));
     let leave = typed('n', CTRL);
-    let backslash = typed('4', CTRL);
+    let backslash = typed('\\', CTRL);
     let passed = |keys: &[KeyEvent]| Resolution::PassThrough {
         keys: keys.to_vec(),
         option_hint: None,
@@ -297,6 +307,13 @@ fn a_prefix_waits_for_as_long_as_it_takes() {
     assert_eq!(pending.time_left(), None);
     assert_eq!(pending.wait(SEQUENCE_TIME * 100), []);
     assert!(pending.after_prefix());
+    assert_eq!(pending.give_up(), []);
+    assert!(pending.after_prefix());
+
+    let mut pending = Pending::default();
+    keymap.resolve(&mut pending, Context::Terminal, typed('\\', CTRL));
+    assert_eq!(pending.give_up(), [typed('\\', CTRL)]);
+    assert_eq!(pending, Pending::default());
 }
 
 fn pasted(modes: &str, text: &str) -> String {
