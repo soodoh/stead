@@ -1578,8 +1578,6 @@ impl<'a> Database<'a> {
         let mut shell_only_tool: BTreeMap<String, bool> = BTreeMap::new();
         // Each compaction request in 1.x's rows, by message id.
         let mut requests: BTreeMap<String, CompactionRequest> = BTreeMap::new();
-        // Whether each compaction that 1.x started itself was for an overflow, by its request.
-        let mut auto_requests = BTreeMap::new();
         for part in self.rows(
             "SELECT message_id, \
              COALESCE(CASE WHEN json_type(data, '$.type') = 'text' THEN data ->> '$.type' END, ''), \
@@ -1662,9 +1660,6 @@ impl<'a> Database<'a> {
                             kind: CompactionKind::from_flags(part.auto, part.overflow),
                             tail_start: part.tail_start,
                         });
-                        if part.auto == Some(true) {
-                            auto_requests.insert(part.message, part.overflow);
-                        }
                     }
                 }
                 "file" => {
@@ -1837,24 +1832,39 @@ impl<'a> Database<'a> {
                 let wrote_summary = message.finish.is_some() && !message.has_error;
                 let stops_at =
                     summary_end(message.finish.as_deref(), message.has_error, message.ended);
-                let (asked_meta, non_overflow_auto) =
-                    match message.summary_parent.as_deref().and_then(|parent| {
-                        let (requesting, request) =
-                            compaction_request(&v1_messages[..index], parent)?;
-                        Some((parent, requesting.created, request.kind))
-                    }) {
-                        Some((parent, asked_at, CompactionKind::Asked)) => (
-                            Some(AskedSummaryMeta {
-                                v1_index: index,
-                                parent: parent.to_owned(),
-                                asked_at,
-                                stops_at,
-                            }),
-                            false,
-                        ),
-                        Some((_, _, CompactionKind::Auto { overflow: false })) => (None, true),
-                        _ => (None, false),
-                    };
+                let request = message.summary_parent.as_deref().and_then(|parent| {
+                    let (requesting, request) = compaction_request(&v1_messages[..index], parent)?;
+                    Some((parent, requesting, request.kind))
+                });
+                let non_overflow_auto = matches!(
+                    request,
+                    Some((_, _, CompactionKind::Auto { overflow: false }))
+                );
+                // The request of the automatic compaction that this is the summary step of, and
+                // whether it was for an overflow. 1.x can take one on a later message than its
+                // request. After another summary step of that request, such a step does the
+                // compaction again, which says nothing about the step before the request.
+                let auto_request = match request {
+                    Some((parent, requesting, CompactionKind::Auto { overflow }))
+                        if parent == requesting.id
+                            || !v1_messages[..index]
+                                .iter()
+                                .skip_while(|prior| prior.id != requesting.id)
+                                .any(|prior| prior.summary_on().is_some()) =>
+                    {
+                        Some((requesting.id.as_str(), overflow))
+                    }
+                    _ => None,
+                };
+                let asked_meta = match request {
+                    Some((parent, requesting, CompactionKind::Asked)) => Some(AskedSummaryMeta {
+                        v1_index: index,
+                        parent: parent.to_owned(),
+                        asked_at: requesting.created,
+                        stops_at,
+                    }),
+                    _ => None,
+                };
                 let asked = asked_meta.as_ref().map(|asked| asked.asked_at);
                 summaries.insert(
                     message.id.clone(),
@@ -1974,11 +1984,7 @@ impl<'a> Database<'a> {
                         }
                         AskedClassification::Quiet => {}
                     }
-                } else if let Some((parent, &overflow)) = message
-                    .summary_parent
-                    .as_deref()
-                    .and_then(|parent| Some((parent, auto_requests.get(parent)?)))
-                {
+                } else if let Some((request_id, overflow)) = auto_request {
                     if tracker.restores_auto_as_row(overflow) {
                         if wrote_summary {
                             tracker.advance_seen(message.ended);
@@ -1999,7 +2005,7 @@ impl<'a> Database<'a> {
                     let overflow_after_target = overflow
                         && v1_messages[target.step_index + 1..index]
                             .iter()
-                            .any(|prior| prior.id == parent);
+                            .any(|prior| prior.id == request_id);
                     if wrote_summary {
                         if overflow_after_target
                             && target.kind == StepKind::CutOff
