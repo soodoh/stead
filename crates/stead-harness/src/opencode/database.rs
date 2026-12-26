@@ -1197,6 +1197,8 @@ impl<'a> Database<'a> {
             summarized_overflow: bool,
             /// Whether a prompt or report came after the step.
             has_waiting: bool,
+            /// Whether a prompt or report came after the step ended.
+            waiting_after_end: bool,
             ended_by_summary: bool,
         }
         impl AutoStepTarget<'_> {
@@ -1529,6 +1531,7 @@ impl<'a> Database<'a> {
                         step_index,
                         kind,
                         last_waiting_at,
+                        waiting_after_end,
                         summarized_overflow,
                         ended_by_summary,
                         ..
@@ -1538,6 +1541,7 @@ impl<'a> Database<'a> {
                         kind,
                         summarized_overflow,
                         has_waiting: last_waiting_at.is_some(),
+                        waiting_after_end,
                         ended_by_summary,
                     }),
                 }
@@ -2050,6 +2054,13 @@ impl<'a> Database<'a> {
                         || message.ended.is_none()
                             && !overflow
                             && target.kind == StepKind::ToolCalls
+                        // opencode died during an overflow compaction after a cut-off step that a
+                        // prompt or report followed: 1.x lets the compaction explain the overflow,
+                        // so that message joins the Turn and the unended summary ends it later.
+                        || message.ended.is_none()
+                            && overflow_after_target
+                            && target.kind == StepKind::CutOff
+                            && target.waiting_after_end
                     {
                         if overflow_after_target && target.kind == StepKind::CutOff {
                             mark_overflow_explained(&mut after_step, target.id);

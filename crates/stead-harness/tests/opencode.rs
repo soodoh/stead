@@ -5924,6 +5924,92 @@ fn a_waiting_message_before_a_stopped_auto_compaction_matches_1x() {
     }
 }
 
+/// An `overflow: true` automatic compaction that never ended, after an ordinary cut-off step with a
+/// prompt or report after the step, reads as in 1.x: the compaction explains the overflow, so the
+/// message after the step joins the Turn and the unended summary step is abandoned at the next
+/// prompt.
+#[test]
+fn an_unended_overflow_compaction_after_a_cut_off_step_and_a_waiting_message_matches_1x() {
+    let old = now() - 24 * 60 * 60 * 1000;
+    for (wait_kind, tail, expected) in [
+        (
+            Next::Prompt,
+            "with_third",
+            "first second: interrupted | third: completed",
+        ),
+        (Next::Prompt, "nothing_after", "first second: open"),
+        (
+            Next::Report,
+            "with_third",
+            "first: interrupted | third: completed",
+        ),
+        (Next::Report, "nothing_after", "first: open"),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = empty_home(layout);
+            say(&home, &main, "first", old, layout);
+            let v1_step = json!({
+                "role": "assistant", "finish": null, "error": null,
+                "time": {"created": old + 1, "completed": old + 10},
+            });
+            say_in_1x(&home, &main, "last", old + 1, &v1_step);
+            home.execute(&format!(
+                "INSERT INTO part VALUES ('prt_last_0', 'msg_last', '{main}', {}, {}, \
+             '{{\"type\":\"step-start\"}}')",
+                old + 1,
+                old + 1,
+            ));
+            if layout == Layout::Imported {
+                add_to_2x(
+                    &home,
+                    &main,
+                    "last",
+                    "assistant",
+                    old + 1,
+                    &json!({
+                        "finish": null, "content": [],
+                        "time": {"created": old + 1, "completed": old + 15},
+                    }),
+                );
+            }
+            match wait_kind {
+                Next::Prompt => say(&home, &main, "second", old + 11, layout),
+                Next::Report => report(&home, &main, "rep", old + 11, layout),
+                Next::Command => unreachable!(),
+            }
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact1",
+                old + 12,
+                &json!({"type": "compaction", "auto": true, "overflow": true}),
+            );
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary1",
+                Some("compact1"),
+                (old + 13, None, old + 13),
+                (None, None),
+                &[],
+            );
+            if tail == "with_third" {
+                say(&home, &main, "third", old + 200, layout);
+                answer(&home, &main, "ans3", old + 201, layout);
+            }
+            if layout == Layout::V1 {
+                home.execute(&format!("UPDATE session SET time_updated = {old}"));
+            }
+            let events = check_session(&home.reader(), &main);
+            assert_eq!(
+                turns_from(&events, "first"),
+                expected,
+                "{wait_kind:?}, {tail}, {layout:?}"
+            );
+        }
+    }
+}
+
 /// An `overflow: true` automatic compaction after a cut-off summary step clears `cut_off` on the
 /// prior step (including one mutated in place by `Compaction::Stopped { error: None }`) across
 /// written, kept, ended unwritten, and unended summary shapes, while a duplicate kept summary for
