@@ -7316,32 +7316,22 @@ fn a_dropped_unended_asked_summary_after_a_tool_call_or_overflow_compaction_matc
                 });
                 say_in_1x(&home, &main, "s1", time + 21, &summary);
                 let (answered, expected) = match follow_up {
-                    FollowUp::Redone => {
-                        add_synthetic_to_1x(&home, &main, "move", time + 30, "Moved");
+                    FollowUp::Redone | FollowUp::Duplicate => {
+                        let parent = match follow_up {
+                            FollowUp::Redone => {
+                                add_synthetic_to_1x(&home, &main, "move", time + 30, "Moved");
+                                if layout == Layout::Imported {
+                                    add_synthetic_to_2x(&home, &main, "move", time + 30, "Moved");
+                                }
+                                "move"
+                            }
+                            FollowUp::Duplicate => "asked",
+                            FollowUp::Prompted => unreachable!(),
+                        };
                         summarize_until_in_1x(
                             &home,
                             &main,
-                            ("last_summary", "move"),
-                            (time + 31, time + 35),
-                            (Some("stop"), None),
-                        );
-                        if layout == Layout::Imported {
-                            add_synthetic_to_2x(&home, &main, "move", time + 30, "Moved");
-                            add_kept_summary_to_2x(
-                                &home,
-                                &main,
-                                "last_summary",
-                                (time + 31, time + 40),
-                                (Some("stop"), None),
-                            );
-                        }
-                        (false, "first: open")
-                    }
-                    FollowUp::Duplicate => {
-                        summarize_until_in_1x(
-                            &home,
-                            &main,
-                            ("last_summary", "asked"),
+                            ("last_summary", parent),
                             (time + 31, time + 35),
                             (Some("stop"), None),
                         );

@@ -1714,13 +1714,14 @@ impl<'a> Database<'a> {
         // `seen_at` was advanced by an earlier written summary. 2.6.7 drops only the first summary
         // whose `parentID` is a compaction request; restore it as a synthetic `MessageRow` at its
         // original `(created, id)` position when such a dropped asked-compaction summary ends the
-        // run or is unwritten (including without `time.completed`), when an automatic compaction's
-        // summary after a `tool-calls` step has no `time.completed`, when an automatic compaction
-        // stopped the run of a step that a prompt or report came after, when an automatic
-        // compaction's summary after an answer (with no call turned down and no later prompt,
-        // waking report, or asked compaction ending its run) wrote no summary, or when a later run
-        // runs an asked compaction or an unwritten automatic compaction before its first step. Every other summary stays in `session_message`, records
-        // its `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
+        // run or is unwritten (including without `time.completed`) on an unanswered Turn, when an
+        // automatic compaction's summary after a `tool-calls` step has no `time.completed`, when an
+        // automatic compaction stopped the run of a step that a prompt or report came after, when
+        // an automatic compaction's summary after an answer (with no call turned down and no later
+        // prompt, waking report, or asked compaction ending its run) wrote no summary, or when a
+        // later run runs an asked compaction or an unwritten automatic compaction before its first
+        // step. Every other summary stays in `session_message`, records its `V1Summary` metadata,
+        // and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
         let mut asked_summaries = BTreeMap::new();
         let mut summaries = BTreeMap::new();
@@ -1898,7 +1899,8 @@ impl<'a> Database<'a> {
                                         .insert(message.id.clone(), AskedSummaryOutcome::Quiet);
                                 }
                             } else {
-                                record_precomputed(false);
+                                let completes = false;
+                                record_precomputed(completes);
                             }
                         }
                         AskedClassification::DuplicateOfDropped => {
