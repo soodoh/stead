@@ -8,6 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1003,4 +1004,42 @@ fn a_link_shim_with_no_holder_to_reach_fails() {
         .err()
         .expect("connect must fail");
     assert!(matches!(error, ClientError::Io(_)), "{error}");
+}
+
+#[test]
+fn rapid_concurrent_steady_replacements_always_receive_welcome() {
+    let mut scratch = Scratch::new("race");
+    let req = scratch.spawn_request("race-1", sh_spec(&scratch.root, "exec sleep 60"));
+    let spawned = spawn_detached(&req).unwrap();
+    scratch.track(spawned.pid);
+
+    let rounds = 100;
+    let threads = 4;
+    let barrier = Arc::new(Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|id| {
+            let socket = spawned.paths.socket.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                for round in 0..rounds {
+                    let client = HolderClient::connect(&socket).unwrap_or_else(|err| {
+                        panic!("thread {id} round {round} failed handshake: {err:?}");
+                    });
+                    client.close();
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let mut final_client = HolderClient::connect(&spawned.paths.socket).unwrap();
+    final_client.read_from(0).unwrap();
+    final_client.signal(Signal::Kill).unwrap();
+    let (_, _, _, exit_seq, status) = read_until_exit(&mut final_client);
+    assert_eq!(status, ExitStatus::Signal(libc::SIGKILL));
+    final_client.acknowledge(exit_seq).unwrap();
+    assert_eq!(final_client.next_message_timeout(TIMEOUT).unwrap(), None);
 }
