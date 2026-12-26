@@ -9,10 +9,10 @@ use ratatui::text::Span;
 use stead_protocol::terminal::TerminalSize;
 
 use super::terminal::TerminalView;
-use super::{ACCENT, bars, copy_mode, pane, spread, whole};
+use super::{ACCENT, bars, copy_mode, pane, spread, whole, width_of};
 use crate::app::{ConnectionState, CopySource, FullScreen, PaneState, ViewState};
 use crate::keymap::{Action, Context};
-use crate::text::one_line;
+use crate::text::{one_line, truncate};
 
 /// Where the header and the Terminal's View go.
 fn areas(screen: Rect) -> (Rect, Rect) {
@@ -39,25 +39,35 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     let state = view.pane_state(id);
     let copying = view.copying_on(&CopySource::Terminal(id.clone()));
 
-    let mut left = vec![format!(" {} ", one_line(&full.title)).fg(ACCENT).reversed()];
-    // The bottom bar, which would say these, is covered.
+    let right = right(view);
+    let room = usize::from(header.width).saturating_sub(width_of(&right));
+    // What follows the title.
+    let mut said = Vec::new();
+    // The bottom bar, which would say this and the notice, is covered.
     if view.connection != ConnectionState::Connected {
-        left.push("  reconnecting".yellow());
+        said.push("  reconnecting".yellow());
     }
-    if let PaneState::Running(mirror) = state
+    // As on a Pane's border, copy mode's status takes the place of the size.
+    if let Some(copying) = copying {
+        said.push("  ".into());
+        let left_over = room.saturating_sub(width_of(&said));
+        said.extend(copy_mode::status(copying, left_over));
+    } else if let PaneState::Running(mirror) = state
         && Some(mirror.size()) != view_size(frame.area().as_size())
     {
-        left.push("  sized by another View".dim());
+        said.push("  sized by another View".dim());
     }
     if let Some(notice) = view.notice {
         let text = format!("  {}", one_line(&notice.text));
-        left.push(Span::styled(text, bars::notice_style(notice.kind)));
+        said.push(Span::styled(text, bars::notice_style(notice.kind)));
     }
-    if let Some(copying) = copying {
-        left.push("  ".into());
-        left.extend(copy_mode::status(copying, header.width.into()));
+    let mut title = format!(" {} ", one_line(&full.title));
+    if copying.is_some() {
+        // What is being searched for matters more than what the View is called.
+        title = truncate(&title, room.saturating_sub(width_of(&said)));
     }
-    frame.render_widget(spread(left, right(view), header.width), header);
+    said.insert(0, title.fg(ACCENT).reversed());
+    frame.render_widget(spread(said, right, header.width), header);
 
     if let Some(copying) = copying {
         return copy_mode::draw(frame, copying, screen, view.popup.is_none());

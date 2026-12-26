@@ -75,11 +75,9 @@ pub(super) fn draw(
         return;
     }
     match state {
-        PaneState::Ended { reason, mirror } => {
+        PaneState::Ended { reason, .. } => {
             let (screen, end) = with_end(inner);
-            if let Some(mirror) = mirror {
-                frame.render_widget(TerminalView::new(mirror), screen);
-            }
+            draw_screen(frame, state, screen);
             let keys = [
                 (Action::RestartTerminal, "restart"),
                 (Action::CloseTerminal, "close"),

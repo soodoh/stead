@@ -1236,3 +1236,33 @@ fn what_changes_behind_a_full_screen_terminal_view_leaves_its_keys_alone() {
     assert_eq!(driver.copied(), ["> /login"]);
     assert_eq!(steady.terminal_inputs(), []);
 }
+
+#[test]
+fn copy_modes_search_fits_in_the_header_of_a_narrow_full_screen_terminal_view() {
+    let steady = a_steady("$ ");
+    let mut driver = signing_in(&steady);
+    // Steady hasn't resized the Terminal, so the header has that to say too.
+    driver.resize(SIZES[2]);
+    assert_shows(&driver, "sized by another View");
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('['));
+    assert_shows(&driver, "Sign in to claude   copy mode");
+
+    let type_search = |driver: &mut Driver, query: &str| {
+        driver.key(KeyCode::Char('?'));
+        for typed in query.chars() {
+            driver.key(KeyCode::Char(typed));
+        }
+    };
+    type_search(&mut driver, "welcome");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "?welcome  1 of 1");
+    assert_shows(&driver, "C-Space x stop");
+
+    type_search(
+        &mut driver,
+        "a query too long for the header, up to its END",
+    );
+    assert_shows(&driver, "up to its END█  no matches");
+    assert_shows(&driver, "C-Space x stop");
+}
