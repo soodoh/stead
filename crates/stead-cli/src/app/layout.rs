@@ -15,6 +15,7 @@ use stead_protocol::terminal::{TerminalId, TerminalOpen, TerminalOpenPlacement};
 use stead_protocol::thread_log::ThreadId;
 
 use super::index::Index;
+use super::tabs::{AwaitedPane, CONVERSATION, why_not_opened};
 use super::{App, Effect, Focus, Memory, ViewState};
 use crate::config::{TerminalPanel, ThreadPanes};
 use crate::geometry::Pane;
@@ -245,7 +246,7 @@ impl<'a> ViewState<'a> {
     }
 
     /// What this Device keeps of the open Thread's Panes, if there is anything.
-    fn thread_panes(&self) -> Option<&'a ThreadPanes> {
+    pub(super) fn thread_panes(&self) -> Option<&'a ThreadPanes> {
         self.remembered.thread_panes.get(self.open_thread()?)
     }
 
@@ -254,32 +255,28 @@ impl<'a> ViewState<'a> {
         self.thread_panes()?.conversation_side
     }
 
-    /// Whether one Pane of the conversation Tab covers all of it, the one that has the focus. A
-    /// narrow screen has room for no more.
+    /// Whether one Pane of the open Tab covers all of it, the one that has the focus. A narrow screen
+    /// has room for no more.
     pub(crate) fn shows_one_pane(&self, is_narrow: bool) -> bool {
         let is_full = self.loaded.config.terminal.panel == TerminalPanel::Full;
-        is_narrow || is_full && self.chosen_side().is_none() || self.is_zoomed()
+        let is_full = is_full && self.chosen_side().is_none() && self.tab_id().is_none();
+        is_narrow || is_full || self.is_zoomed()
     }
 
-    fn is_zoomed(&self) -> bool {
-        let zoomed = self.thread_panes().and_then(|panes| panes.zoomed.as_ref());
-        zoomed.is_some_and(|zoomed| match zoomed {
-            Pane::Conversation => true,
-            Pane::Terminal(id) => self.conversation_pane() == Some(id),
-            Pane::Placeholder => false,
-        })
-    }
-
-    /// The Pane of the conversation Tab that has the focus, or had it last while something else,
-    /// such as the sidebar, has it.
+    /// The Pane of the open Tab that has the focus, or had it last while something else, such as the
+    /// sidebar, has it.
     pub(crate) fn focused_pane(&self) -> Pane {
+        if self.tab_id().is_some() {
+            let focused = self.focused_in_tab();
+            return focused.map_or(Pane::Placeholder, |id| Pane::Terminal(id.clone()));
+        }
         let last = || self.thread_panes()?.conversation.focused.as_ref();
         let pane = self
             .conversation_pane()
             .map(|id| Pane::Terminal(id.clone()));
         let has_pane = match self.focus {
             Focus::Terminal => true,
-            Focus::Composer | Focus::Conversation => false,
+            Focus::Composer | Focus::Conversation | Focus::Placeholder => false,
             Focus::Sidebar | Focus::Panel | Focus::Page => last() == pane.as_ref(),
         };
         pane.filter(|_| has_pane).unwrap_or(Pane::Conversation)
@@ -288,12 +285,14 @@ impl<'a> ViewState<'a> {
 
 impl App {
     /// Edits the open Thread's layout, which shows at once.
-    fn edit_layout(&mut self, operation: LayoutOp) -> Option<Effect> {
+    pub(super) fn edit_layout(&mut self, operation: LayoutOp) -> Option<Effect> {
         let id = self.thread.as_ref()?.id.clone();
         let mut request = Ok(None);
         self.in_place(|app| request = app.layouts.edit(&app.index, &id, operation));
         match request {
             Ok(request) => request.map(Effect::Request),
+            // It is as far as it goes.
+            Err(LayoutRefusal::AtEdge(_)) => None,
             Err(refusal) => {
                 self.fail(refusal.to_string());
                 None
@@ -317,11 +316,15 @@ impl App {
         self.layouts.index_changed(&self.index, is_whole);
         let has_pane = self.view().conversation_pane().is_some();
         let open = self.thread.as_ref().map(|thread| &thread.id);
-        if has_pane && self.awaited_pane.is_some() && self.awaited_pane.as_ref() == open {
-            self.set_focus(Focus::Terminal);
+        if has_pane
+            && let Some(AwaitedPane::Conversation(id)) = &self.awaited_pane
+            && Some(id) == open
+        {
+            self.focus_in(Focus::Terminal, CONVERSATION.clone());
             // Whatever it says, there is a Terminal now.
             self.notice = None;
         }
+        self.go_to_opened();
     }
 
     /// Shows the conversation's terminal Pane, or hides it. Where it covers the conversation, this
@@ -343,9 +346,12 @@ impl App {
         request.into_iter().collect()
     }
 
-    /// Shows the conversation's terminal Pane on this side, and remembers that for the Thread. The
-    /// Pane itself doesn't split.
-    pub(super) fn open_terminal_pane(&mut self, side: SplitDirection) -> Vec<Effect> {
+    /// Splits the focused Pane of a terminal Tab. In the conversation's, this shows its terminal Pane
+    /// on this side, and remembers that for the Thread. That Pane itself doesn't split.
+    pub(super) fn split(&mut self, side: SplitDirection) -> Vec<Effect> {
+        if self.view().tab_id().is_some() {
+            return self.split_pane(side).into_iter().collect();
+        }
         if self.focus == Focus::Terminal {
             let keymap = &self.loaded.keymap;
             let key = keymap.key_for(self.context(), Action::MovePaneToNewTab);
@@ -385,23 +391,24 @@ impl App {
         if self.has_conversation_pane(&thread_id) {
             let show = LayoutOp::ShowConversationPane { visible: true };
             let request = self.edit_layout(show);
-            self.set_focus(Focus::Terminal);
+            self.focus_in(Focus::Terminal, CONVERSATION.clone());
             return request.into_iter().collect();
         }
-        self.awaited_pane = Some(thread_id.clone());
+        self.awaited_pane = Some(AwaitedPane::Conversation(thread_id.clone()));
         let open = RequestBody::TerminalOpen(Box::new(TerminalOpen {
             thread_id: Some(thread_id),
             placement: Some(TerminalOpenPlacement::ConversationPane),
             ..TerminalOpen::default()
         }));
-        let is_asked = self.unanswered.values().any(|body| *body == open);
-        let request = (!is_asked).then_some(Effect::Request(open));
-        request.into_iter().collect()
+        self.ask_once(open).into_iter().collect()
     }
 
     /// Takes Steady's refusal to open a Terminal in the conversation's Pane.
     pub(super) fn pane_refused(&mut self, id: &ThreadId, error: RequestError) -> Vec<Effect> {
-        let is_awaited = self.awaited_pane.as_ref() == Some(id);
+        let is_awaited = matches!(
+            &self.awaited_pane,
+            Some(AwaitedPane::Conversation(awaited)) if awaited == id
+        );
         let has_pane = self.has_conversation_pane(id);
         // Another Device has opened one meanwhile, which does as well.
         let is_taken = error.code == ErrorCode::InvalidPlacement;
@@ -416,42 +423,29 @@ impl App {
         if is_awaited && !is_taken {
             self.awaited_pane = None;
         }
-        self.fail(match error.code {
-            ErrorCode::UnknownProject => "Only a Thread in a Project has Terminals".to_owned(),
-            _ => error.message,
-        });
+        self.fail(why_not_opened(error));
         Vec::new()
     }
 
-    /// Remembers which Pane of the conversation Tab has the focus, once that is another one.
+    /// Remembers which Tab is open and which of its Panes has the focus, once that is another one.
     pub(super) fn remember_focused_pane(&mut self) -> Option<Effect> {
         let thread_id = self.thread.as_ref()?.id.clone();
-        let pane = self.view().focused_pane();
-        let is_elsewhere = !matches!(
-            self.focus,
-            Focus::Terminal | Focus::Composer | Focus::Conversation
-        );
-        let panes = self.state.thread_panes.get(&thread_id);
-        let last = panes.and_then(|panes| panes.conversation.focused.as_ref());
-        if is_elsewhere || *last.unwrap_or(&Pane::Conversation) == pane {
+        let view = self.view();
+        let (tab, pane) = (view.tab_id().cloned(), view.focused_pane());
+        if matches!(self.focus, Focus::Sidebar | Focus::Panel | Focus::Page) {
             return None;
         }
-        Some(self.remember(Memory::PaneFocused {
-            thread_id,
-            tab: None,
-            pane,
-        }))
-    }
-
-    /// The region of the main column that had the focus last: the conversation's terminal Pane if
-    /// it was that one.
-    pub(super) fn last_region(&self) -> Focus {
-        let mut view = self.view();
-        // As if something else had the focus.
-        view.focus = Focus::Sidebar;
-        match view.focused_pane() {
-            Pane::Terminal(_) => Focus::Terminal,
-            Pane::Conversation | Pane::Placeholder => self.main_region(),
-        }
+        let remembered = self.state.thread_panes.get(&thread_id);
+        let is_same = match remembered {
+            None => tab.is_none() && pane == Pane::Conversation,
+            Some(panes) => panes.is_on(tab.as_ref(), &pane),
+        };
+        (!is_same).then(|| {
+            self.remember(Memory::PaneFocused {
+                thread_id,
+                tab,
+                pane,
+            })
+        })
     }
 }

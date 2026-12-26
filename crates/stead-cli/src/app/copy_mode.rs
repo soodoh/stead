@@ -41,7 +41,8 @@ impl<'a> ViewState<'a> {
 }
 
 impl App {
-    /// Starts copy mode: on the Terminal that has the focus, or else on the conversation.
+    /// Starts copy mode: on the Terminal that has the focus or whose Tab is open, or else on the
+    /// conversation.
     pub(super) fn start_copy_mode(&mut self) {
         if self.copying.is_some() {
             return;
@@ -52,7 +53,13 @@ impl App {
                 return self
                     .inform("There is no conversation or Terminal here to copy from".into());
             }
-            self.set_focus(Focus::Conversation);
+            self.set_focus(match self.region_of_tab() {
+                Focus::Terminal => Focus::Terminal,
+                Focus::Placeholder => {
+                    return self.inform("There is nothing to copy here".to_owned());
+                }
+                _ => Focus::Conversation,
+            });
         }
         let on = match self.focused_terminal() {
             Some(id) => CopySource::Terminal(id.clone()),

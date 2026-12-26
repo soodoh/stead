@@ -6,6 +6,7 @@ use ratatui::layout::{Margin, Position, Rect, Size};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use stead_protocol::terminal::TerminalId;
 use unicode_width::UnicodeWidthStr;
 
 use super::sidebar::status;
@@ -109,16 +110,44 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
         }
         Popup::Filters { at } => {
             let filters = FiltersPopup::new(view, *at, area);
-            let key_for = |action| view.loaded.keymap.key_for(Context::Popup, action);
-            let toggle = key_for(Action::Open).map(|key| format!("{key} toggles"));
-            let close = key_for(Action::Close).map(|key| format!("{key} closes"));
-            let keys: Vec<String> = toggle.into_iter().chain(close).collect();
-            draw_frame(frame, filters.outer, "Filters", &keys.join(" · "));
+            let footer = footer(view, "toggles", "closes");
+            draw_frame(frame, filters.outer, "Filters", &footer);
             let lines = filters.lines.into_iter().skip(filters.first);
             let lines: Vec<_> = lines.map(|(line, _)| line).collect();
             frame.render_widget(Paragraph::new(lines), inside(filters.outer));
         }
+        Popup::ClosePane(terminal) => {
+            let lines = close_question(view, terminal);
+            let outer = frame_of(area, lines.len());
+            let footer = footer(view, "closes it", "keeps it");
+            draw_frame(frame, outer, "Close the Pane?", &footer);
+            frame.render_widget(Paragraph::new(lines), inside(outer));
+        }
     }
+}
+
+/// The keys that choose in a popup and that close it, each with what that does there.
+fn footer(view: &ViewState<'_>, open: &str, close: &str) -> String {
+    let keys = [(Action::Open, open), (Action::Close, close)];
+    let keys = keys.into_iter().filter_map(|(action, does)| {
+        let key = view.loaded.keymap.key_for(Context::Popup, action)?;
+        Some(format!("{key} {does}"))
+    });
+    keys.collect::<Vec<_>>().join(" · ")
+}
+
+/// What ends if the Pane of this Terminal closes.
+fn close_question(view: &ViewState<'_>, terminal: &TerminalId) -> Vec<Line<'static>> {
+    let record = view.index.terminal(terminal);
+    let program = record.and_then(|record| record.foreground_program.as_ref());
+    // A command's program can pass for its shell.
+    let name = program.filter(|program| !program.is_shell);
+    let name = name.map_or("A program".to_owned(), |program| one_line(&program.name));
+    let name = truncate(&name, 40);
+    vec![
+        Line::from(vec![" ".into(), name.bold(), " is running in it.".into()]),
+        Line::from(" Closing the Pane ends it."),
+    ]
 }
 
 /// What a click at `at` is on, with `popup` open over `area`.
@@ -153,6 +182,7 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             }
             filters.outer
         }
+        Popup::ClosePane(terminal) => frame_of(area, close_question(view, terminal).len()),
     };
     if outer.contains(at) {
         Hit::Popup

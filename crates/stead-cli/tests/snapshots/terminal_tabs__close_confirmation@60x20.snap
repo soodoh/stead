@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/terminal_tabs.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"╭ Close the Pane? ─────────────────────────────────────────╮"
+"│ nvim is running in it.                                   │"
+"│ Closing the Pane ends it.                                │"
+"╰ Enter closes it · Esc keeps it ──────────────────────────╯"
+"$                                                           "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+" stead  ● local  1/1   1 󰍪  2 nvim                  F1 keys "

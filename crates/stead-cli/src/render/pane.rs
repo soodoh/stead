@@ -10,7 +10,7 @@ use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalSize};
 
 use super::terminal::TerminalView;
 use super::{border, copy_mode, draw_vertical, horizontal, spread};
-use crate::app::{CopySource, Focus, PaneState, ViewState};
+use crate::app::{CopySource, PaneState, ViewState};
 use crate::geometry::PlacedPane;
 use crate::keymap::{Action, Context};
 use crate::text::one_line;
@@ -42,7 +42,7 @@ pub(super) fn draw(
     placed: &PlacedPane,
 ) {
     let (edge, inner) = (placed.top, placed.inner);
-    let has_focus = view.focus == Focus::Terminal;
+    let has_focus = view.has_focus(&placed.pane);
     let state = view.pane_state(id);
     frame.render_widget(horizontal(edge, has_focus), edge);
     draw_vertical(frame, placed.left, has_focus);
@@ -131,7 +131,7 @@ pub(super) fn cursor(
     placed: &PlacedPane,
 ) -> Option<(Position, SetCursorStyle)> {
     // Under a popup, the cursor is the popup's.
-    if view.focus != Focus::Terminal || view.popup.is_some() {
+    if !view.has_focus(&placed.pane) || view.popup.is_some() {
         return None;
     }
     match view.pane_state(id) {

@@ -1,8 +1,9 @@
-//! What opens over the shell: the help, the Thread and Project pickers, the Command Palette and a
-//! page's filters. A popup takes every key but the global layer's, and a click outside it closes
-//! it.
+//! What opens over the shell: the help, the Thread and Project pickers, the Command Palette, a
+//! page's filters and the question before a Pane closes. A popup takes every key but the global
+//! layer's, and a click outside it closes it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
 
 use super::pages::{self, route::PageRoute};
@@ -29,6 +30,8 @@ pub(crate) enum Popup {
     },
     /// The open page's filters, with the option at this place selected.
     Filters { at: usize },
+    /// Whether to close the Pane of this Terminal, in which a program runs.
+    ClosePane(TerminalId),
 }
 
 /// What a picker lists.
@@ -225,9 +228,24 @@ impl App {
                 }
                 _ => {}
             },
+            Some(Popup::ClosePane(_)) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (_, Some('y' | 'Y')) => return self.confirm_close(),
+                (_, Some('n' | 'N')) => self.close_popup(),
+                _ => {}
+            },
             None => {}
         }
         None
+    }
+
+    /// Closes the Pane that the popup asks about.
+    fn confirm_close(&mut self) -> Option<Effect> {
+        let Some(Popup::ClosePane(terminal)) = self.popup.take() else {
+            return None;
+        };
+        self.close_popup();
+        self.close_terminal(terminal)
     }
 
     /// Adds pasted text to a picker's query.
@@ -269,13 +287,16 @@ impl App {
                 let at = moved(*at, last);
                 self.popup = Some(Popup::Filters { at });
             }
-            None => {}
+            Some(Popup::ClosePane(_)) | None => {}
         }
     }
 
-    /// Opens the selected row of a picker, or toggles the selected filter. The help has none, so
-    /// Enter closes it.
+    /// Opens the selected row of a picker, toggles the selected filter or says yes to a question. The
+    /// help has none, so Enter closes it.
     fn choose_selected(&mut self) -> Vec<Effect> {
+        if let Some(Popup::ClosePane(_)) = self.popup {
+            return self.confirm_close().into_iter().collect();
+        }
         if let Some(Popup::Filters { at }) = self.popup {
             return self.toggle_filter(at).into_iter().collect();
         }

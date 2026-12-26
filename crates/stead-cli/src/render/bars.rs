@@ -23,6 +23,9 @@ const ROOM_FOR_ERROR: usize = 24;
 /// The button that shows or hides the sidebar, at the header's left.
 const SIDEBAR_BUTTON: &str = " ≡ ";
 
+/// The most that the bottom bar shows of a Tab's title.
+const TAB_TITLE_WIDTH: usize = 16;
+
 /// nf-md-message_text_outline: the conversation Tab.
 const CONVERSATION_TAB: &str = "\u{f036a}";
 
@@ -116,7 +119,10 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
     for (toggle, label, area) in toggles {
         let is_on = match toggle {
             Toggle::Details => view.details,
-            Toggle::Terminal => shell.main.as_ref().is_some_and(|main| main.pane.is_some()),
+            Toggle::Terminal => {
+                let panes = shell.main.as_ref().map(|main| !main.panes.is_empty());
+                view.tab_id().is_none() && panes == Some(true)
+            }
             Toggle::Diff => shell.panel.is_some(),
         };
         let label = if is_on {
@@ -208,12 +214,15 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
         project = Segment::chip(spans, Hit::ProjectPill);
     }
     let mut segments = vec![project, Segment::new(environment(view))];
+    let mut has_tabs = false;
     if let Some(id) = view.open_thread() {
         let position = view.sidebar().position(id);
         let position =
             position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]);
         segments.push(Segment::new(position));
         segments.push(Segment::new(tabs(view)));
+        // There can be many, so they give way to any message that doesn't fit beside them.
+        has_tabs = view.layout().is_some_and(|layout| !layout.tabs.is_empty());
     }
 
     let notice = |kind| view.notice.filter(|notice| notice.kind == kind);
@@ -233,6 +242,11 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
         |segments: &[Segment]| usize::from(width).saturating_sub(used(segments) + used(&right) + 1);
     // Where it is tight, the segments give way to what has to be read, the last first.
     while has_to_be_read && segments.len() > 1 && room(&segments) < ROOM_FOR_ERROR {
+        segments.pop();
+        has_tabs = false;
+    }
+    let wanted: usize = messages.iter().map(|it| 2 + it.width()).sum();
+    if has_tabs && room(&segments) < wanted {
         segments.pop();
     }
     // Each message gets what the ones before it leave.
@@ -293,17 +307,25 @@ fn environment(view: &ViewState<'_>) -> Vec<Span<'static>> {
     }
 }
 
-/// The open Thread's Tabs. The conversation is the only one that can be opened until #262.
+/// The open Thread's Tabs, each by its number and title, with the open one marked.
 fn tabs(view: &ViewState<'_>) -> Vec<Span<'static>> {
-    let mark = match view.tab_mark(None) {
-        Some(Mark::Bell) => format!("{BELL} "),
-        Some(Mark::Activity) => "• ".to_owned(),
-        None => String::new(),
-    };
-    vec![
-        "  ".into(),
-        format!(" 1 {CONVERSATION_TAB} {mark}")
-            .fg(ACCENT)
-            .reversed(),
-    ]
+    let others = view.layout().into_iter().flat_map(|layout| &layout.tabs);
+    let others = others.map(|tab| (Some(&tab.id), one_line(&view.tab_title(tab))));
+    let tabs = std::iter::once((None, CONVERSATION_TAB.to_owned())).chain(others);
+    let mut spans = vec!["  ".into()];
+    spans.extend(tabs.enumerate().map(|(at, (id, title))| {
+        let mark = match view.tab_mark(id) {
+            Some(Mark::Bell) => format!("{BELL} "),
+            Some(Mark::Activity) => "• ".to_owned(),
+            None => String::new(),
+        };
+        let title = truncate(&title, TAB_TITLE_WIDTH);
+        let tab = format!(" {} {title} {mark}", at + 1);
+        if id == view.tab_id() {
+            tab.fg(ACCENT).reversed()
+        } else {
+            tab.dim()
+        }
+    }));
+    spans
 }

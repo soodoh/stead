@@ -23,7 +23,7 @@ impl ViewState<'_> {
             CancelStep::LeaveInsert
         } else if self.status == ThreadStatus::Working {
             CancelStep::Interrupt
-        } else if self.is_thread() && !self.composer.text().is_empty() {
+        } else if self.is_thread() && self.tab_id().is_none() && !self.composer.text().is_empty() {
             CancelStep::ClearComposer
         } else {
             CancelStep::Quit

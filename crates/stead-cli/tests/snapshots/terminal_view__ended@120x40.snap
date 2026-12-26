@@ -40,4 +40,4 @@ source: crates/stead-cli/tests/terminal_view.rs
 " ◎ Issues                        │                                                                                      "
 " ▤ Usage                         │                                                                                      "
 " ⚙ Settings                      │Exit status 101                                              R/Enter restart · x close"
-" stead  ● local  1/1   1 󰍪                                                                                      F1 keys "
+" stead  ● local  1/1   1 󰍪  2 shell                                                                             F1 keys "

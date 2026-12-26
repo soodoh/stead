@@ -20,4 +20,4 @@ source: crates/stead-cli/tests/conversation_pane.rs
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
 " connected · idle                                   C-d quit"
-" stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "
+" stead  ● local  1/1  Opened stead, the Project of… F1 keys "

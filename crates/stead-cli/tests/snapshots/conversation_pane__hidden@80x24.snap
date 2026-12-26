@@ -24,4 +24,4 @@ source: crates/stead-cli/tests/conversation_pane.rs
 " ◎ Issues                        │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ▤ Usage                         │ ›                                            "
 " ⚙ Settings                      │ connected · idle                     C-d quit"
-" stead  ● local  1/1   1 󰍪                                              F1 keys "
+" stead  ● local  1/1   1 󰍪  2 shell                                     F1 keys "
