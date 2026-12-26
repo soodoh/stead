@@ -39,7 +39,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     let state = view.pane_state(id);
     let copying = view.copying_on(&CopySource::Terminal(id.clone()));
 
-    let right = right(view, "stop", true);
+    let right = keys_at_right(view, "stop", true);
     let room = usize::from(header.width).saturating_sub(width_of(&right));
     // What follows the title.
     let mut said = Vec::new();
@@ -80,7 +80,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
 
 /// What is at the right of the header: whether the prefix key was pressed, unless something else
 /// shows that, and the keys that end the program, with what they are said to do.
-pub(super) fn right(view: &ViewState<'_>, does: &str, badge: bool) -> Vec<Span<'static>> {
+pub(super) fn keys_at_right(view: &ViewState<'_>, does: &str, badge: bool) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if badge && view.after_prefix {
         spans.extend(bars::prefix_badge());

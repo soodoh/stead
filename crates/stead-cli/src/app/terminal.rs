@@ -251,7 +251,6 @@ impl App {
         let held = self.type_held_keys();
         // What was under way behind it would take its keys.
         self.close_popup();
-        let closed = self.close_terminal_popup();
         self.close_find();
         self.page_state.is_searching = false;
         self.copying = None;
@@ -262,7 +261,7 @@ impl App {
             is_listed: false,
         });
         self.follow_full_screen();
-        self.after_call(held.into_iter().chain(closed).collect())
+        self.after_call(held.into_iter().collect())
     }
 
     /// Closes the full-screen View once the index says that its Terminal has ended.

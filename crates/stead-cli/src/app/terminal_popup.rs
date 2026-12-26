@@ -208,10 +208,15 @@ impl App {
         Some(popup)
     }
 
-    /// The key of the `[[keys.command]]` that opened the popup, if one is open.
-    pub(super) fn terminal_popup_key(&self) -> Option<Option<&String>> {
+    /// What the key of a `[[keys.command]]` does if a popup is open: the one that opened it closes
+    /// it, and any other only says that it is there.
+    pub(super) fn command_over_popup(&mut self, key: &str) -> Option<Vec<Effect>> {
         let popup = self.terminal_popup.as_ref()?;
-        Some(popup.opened_by.as_ref())
+        if popup.opened_by.as_deref() == Some(key) {
+            return Some(self.close_terminal_popup().into_iter().collect());
+        }
+        self.say_a_popup_is_open();
+        Some(Vec::new())
     }
 
     pub(super) fn say_a_popup_is_open(&mut self) {
@@ -238,6 +243,9 @@ impl App {
             Action::Quit => return vec![Effect::Exit(Exit::Quit)],
             Action::Help => self.toggle_help(),
             Action::CopyMode => self.start_copy_mode(),
+            Action::EditScrollback => {
+                self.inform("A popup's scrollback can't open in a Tab under it".to_owned());
+            }
             // The others act on what it covers.
             _ => {}
         }

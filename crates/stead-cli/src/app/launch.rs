@@ -127,9 +127,12 @@ fn newest(mut text: String) -> String {
     }
     let from = (over..text.len()).find(|at| text.is_char_boundary(*at));
     let from = from.unwrap_or(text.len());
-    // The byte before it says whether a line starts there.
+    // The byte before it says whether a line starts there. The last byte starts none, so a line
+    // that is too long on its own keeps its end.
     let before = from - 1;
-    let end = text.as_bytes()[before..].iter().position(|it| *it == b'\n');
+    let end = text.as_bytes()[before..text.len() - 1]
+        .iter()
+        .position(|it| *it == b'\n');
     text.split_off(end.map_or(from, |end| before + end + 1))
 }
 
@@ -197,12 +200,8 @@ impl App {
         if self.full_screen.is_some() {
             return Vec::new();
         }
-        if let Some(opened_by) = self.terminal_popup_key() {
-            if opened_by == Some(&command.key) {
-                return self.close_terminal_popup().into_iter().collect();
-            }
-            self.say_a_popup_is_open();
-            return Vec::new();
+        if let Some(effects) = self.command_over_popup(&command.key) {
+            return effects;
         }
         let launch = Launch::command(command.command);
         let on_exit = match command.on_exit {
@@ -266,6 +265,9 @@ mod tests {
         let rest = "a".repeat(MAX_INPUT_FILE_LEN - 4);
         let long = format!("old\nnew\n{rest}");
         assert_eq!(newest(long), format!("new\n{rest}"));
+        // One line that is too long on its own.
+        let line = format!("{}\n", "a".repeat(MAX_INPUT_FILE_LEN));
+        assert_eq!(newest(line.clone()), line[1..]);
         // The cut falls inside a character, and then inside the first line that is left.
         let long = format!("é\nkept\n{}", "a".repeat(MAX_INPUT_FILE_LEN - 7));
         assert_eq!(

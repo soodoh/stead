@@ -98,7 +98,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Terminal
     );
     said.insert(0, format!(" {title}").bold());
     said.push(" ".into());
-    let keys = full_screen::right(view, "close", is_narrow(size));
+    let keys = full_screen::keys_at_right(view, "close", is_narrow(size));
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))

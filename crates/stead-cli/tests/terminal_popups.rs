@@ -17,7 +17,7 @@ use stead_cli::config::ClientState;
 use stead_cli::connect::EnvironmentName;
 use stead_cli::geometry::Pane;
 use stead_client::ClientEvent;
-use stead_protocol::layout::{SplitDirection, TabId};
+use stead_protocol::layout::{SplitDirection, TabId, ThreadLayout};
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{ErrorCode, Outcome, Page, RequestBody, RequestError, ResponseBody};
 use stead_protocol::terminal::{
@@ -210,6 +210,26 @@ fn prefix_e_opens_the_scrollback_and_the_screen_in_the_editor_in_a_one_shot_tab(
         asked_until(&steady, 1),
         [one_shot_tab(EDIT_FILE, Some(file))]
     );
+
+    // The editor shows in its Tab.
+    steady.seed_terminal(&new(), size(86, 36), "~ editing");
+    driver.wait_for(is_response);
+    list_new(&steady, &mut driver, false);
+    put_and_tell(&steady, &mut driver, with_new_tab());
+    driver.wait_for(is_attached);
+    assert_at_each_size(&steady, &mut driver, "scrollback", "~ editing", WHOLE);
+}
+
+/// The layout with the Tab that Steady has opened for [`NEW`] after the conversation.
+fn with_new_tab() -> ThreadLayout {
+    let mut with_new = layout(2, json!({ "terminal": PANE, "visible": true }));
+    let tab = json!({
+        "id": "tab_new", "kind": "terminal", "name": null, "root": { "pane": NEW },
+    });
+    with_new
+        .tabs
+        .insert(0, serde_json::from_value(tab).unwrap());
+    with_new
 }
 
 #[test]
@@ -297,6 +317,41 @@ fn a_popup_closes_when_its_program_exits() {
 }
 
 #[test]
+fn a_popup_whose_program_exits_before_its_view_attaches_goes_away() {
+    // Steady has taken the Terminal away already, so it refuses the attach.
+    let steady = a_steady("$ pane");
+    opening(&steady);
+    let mut driver = in_pane(&steady, COMMANDS);
+    prefix(&mut driver, 'g');
+    driver.wait_for(is_response);
+    driver.wait_for(|event| matches!(event, ClientEvent::SubscribeFailed { .. }));
+    assert_hides(&driver, "lazygit");
+    assert_eq!(typed_into(&steady, &mut driver), PANE);
+}
+
+#[test]
+fn a_full_screen_terminal_covers_a_popup_and_leaves_its_program_running() {
+    let steady = a_steady_opening("in the popup");
+    let sign_in = TerminalId::new("trm_sign_in");
+    steady.seed_terminal(&sign_in, size(120, 39), "sign in");
+    let mut driver = in_pane(&steady, COMMANDS);
+    prefix(&mut driver, 'g');
+    wait_for_popup(&steady, &mut driver);
+    driver.open_full_screen_terminal(&sign_in, "Sign in");
+    driver.wait_for(is_attached);
+    assert_hides(&driver, "in the popup");
+    assert_eq!(typed_into(&steady, &mut driver), "trm_sign_in");
+    prefix(&mut driver, 'x');
+    assert_eq!(asked_until(&steady, 2)[1], close("trm_sign_in"));
+    // The Pane under the popup, and then the popup, show again.
+    for _ in 0..2 {
+        driver.wait_for(is_attached);
+    }
+    assert_shows(&driver, "in the popup");
+    assert_eq!(typed_into(&steady, &mut driver), NEW);
+}
+
+#[test]
 fn a_popup_that_keeps_stays_with_its_output_once_its_program_exits() {
     let steady = a_steady_opening("1 error");
     let mut driver = in_pane(&steady, COMMANDS);
@@ -339,6 +394,7 @@ fn help_and_copy_mode_open_on_a_popup_and_leave_it_open() {
     assert_eq!(driver.copied(), ["in the popup"]);
     // Nothing of the popup's is opened in a Tab under it.
     prefix(&mut driver, 'E');
+    assert_shows(&driver, "can't open in a Tab");
     assert_eq!(typed_into(&steady, &mut driver), NEW);
     assert_eq!(asked(&steady).len(), 1);
 }
@@ -440,6 +496,8 @@ fn a_popup_with_no_thread_and_no_project_names_neither() {
         ..popup("make test", TerminalOnExit::Close)
     };
     assert_eq!(asked_until(&steady, 1), [open(bare)]);
+    wait_for_popup(&steady, &mut driver);
+    assert_at_each_size(&steady, &mut driver, "no_project", "in the popup", POPUP);
 }
 
 #[test]
@@ -478,15 +536,8 @@ fn a_command_runs_in_a_new_tab_and_goes_there() {
         [placed("yazi", TerminalOnExit::Close, new_tab)]
     );
     driver.wait_for(is_response);
-    let mut with_new = layout(2, json!({ "terminal": PANE, "visible": true }));
-    let tab = json!({
-        "id": "tab_new", "kind": "terminal", "name": null, "root": { "pane": NEW },
-    });
-    with_new
-        .tabs
-        .insert(0, serde_json::from_value(tab).unwrap());
     list_new(&steady, &mut driver, false);
-    put_and_tell(&steady, &mut driver, with_new);
+    put_and_tell(&steady, &mut driver, with_new_tab());
     driver.wait_for(is_attached);
     assert_eq!(typed_into(&steady, &mut driver), NEW);
     assert_at_each_size(&steady, &mut driver, "tab", "yazi is here", WHOLE);

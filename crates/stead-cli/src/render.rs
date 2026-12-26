@@ -386,7 +386,7 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
         return Some(popup::hit(view, open, over_shell(whole(size)), at));
     }
     // A click outside it would kill its program if it closed it, and what it covers waits.
-    if view.terminal_popup.is_some() {
+    if view.terminal_popup.is_some() && view.full_screen.is_none() {
         return None;
     }
     if view
