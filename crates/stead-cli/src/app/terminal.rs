@@ -18,7 +18,7 @@ use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalPalette, TerminalSize};
 
 use super::index::{Index, TerminalRecord, TerminalState};
-use super::tabs::terminals_in;
+use super::tabs::{find, terminals_in};
 use super::{App, ConnectionState, Effect, Exit, Focus, Topic, ViewState};
 use crate::config::Osc52;
 use crate::keymap::{Action, Context};
@@ -225,7 +225,7 @@ impl<'a> ViewState<'a> {
                 let pane = layout.conversation_pane.iter();
                 pane.map(|pane| &pane.terminal).collect()
             }
-            Some(id) => terminals_in(layout.tabs.iter().find(|it| it.id == *id)?),
+            Some(id) => terminals_in(find(layout, id)?),
         };
         let seen = terminals.iter().map(|id| self.terminals.seen.get(id));
         seen.filter_map(|seen| seen?.mark).max()

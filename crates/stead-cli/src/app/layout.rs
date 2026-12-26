@@ -438,17 +438,7 @@ impl App {
         let remembered = self.state.thread_panes.get(&thread_id);
         let is_same = match remembered {
             None => tab.is_none() && pane == Pane::Conversation,
-            Some(panes) => {
-                let last = match &tab {
-                    None => panes
-                        .conversation
-                        .focused
-                        .as_ref()
-                        .or(Some(&Pane::Conversation)),
-                    Some(id) => panes.tabs.get(id).and_then(|panes| panes.focused.as_ref()),
-                };
-                panes.active_tab == tab && last == Some(&pane)
-            }
+            Some(panes) => panes.is_on(tab.as_ref(), &pane),
         };
         (!is_same).then(|| {
             self.remember(Memory::PaneFocused {

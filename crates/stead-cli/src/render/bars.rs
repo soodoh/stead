@@ -23,9 +23,6 @@ const ROOM_FOR_ERROR: usize = 24;
 /// The button that shows or hides the sidebar, at the header's left.
 const SIDEBAR_BUTTON: &str = " ≡ ";
 
-/// How many parts the bottom bar's left side has when it shows the Tabs, which come last.
-const WITH_TABS: usize = 4;
-
 /// The most that the bottom bar shows of a Tab's title.
 const TAB_TITLE_WIDTH: usize = 16;
 
@@ -217,12 +214,15 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
         project = Segment::chip(spans, Hit::ProjectPill);
     }
     let mut segments = vec![project, Segment::new(environment(view))];
+    let mut has_tabs = false;
     if let Some(id) = view.open_thread() {
         let position = view.sidebar().position(id);
         let position =
             position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]);
         segments.push(Segment::new(position));
         segments.push(Segment::new(tabs(view)));
+        // There can be many, so they give way to any message that doesn't fit beside them.
+        has_tabs = view.layout().is_some_and(|layout| !layout.tabs.is_empty());
     }
 
     let notice = |kind| view.notice.filter(|notice| notice.kind == kind);
@@ -243,12 +243,10 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     // Where it is tight, the segments give way to what has to be read, the last first.
     while has_to_be_read && segments.len() > 1 && room(&segments) < ROOM_FOR_ERROR {
         segments.pop();
+        has_tabs = false;
     }
-    // There can be many Tabs, so more than the conversation's give way to any message that doesn't
-    // fit beside them.
-    let has_more = view.layout().is_some_and(|layout| !layout.tabs.is_empty());
     let wanted: usize = messages.iter().map(|it| 2 + it.width()).sum();
-    if has_more && segments.len() == WITH_TABS && room(&segments) < wanted {
+    if has_tabs && room(&segments) < wanted {
         segments.pop();
     }
     // Each message gets what the ones before it leave.

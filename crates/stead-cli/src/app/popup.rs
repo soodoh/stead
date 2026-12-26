@@ -1,6 +1,6 @@
 //! What opens over the shell: the help, the Thread and Project pickers, the Command Palette, a
-//! page's filters and the question before a Pane closes. A popup takes every key but the global layer's, and a click outside it closes
-//! it.
+//! page's filters and the question before a Pane closes. A popup takes every key but the global
+//! layer's, and a click outside it closes it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::terminal::TerminalId;

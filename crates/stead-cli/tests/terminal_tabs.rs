@@ -376,7 +376,7 @@ fn a_new_tab_does_not_take_the_user_from_where_they_went_meanwhile() {
 }
 
 #[test]
-fn a_split_starts_in_the_directory_of_the_terminal_it_splits() {
+fn splitting_a_pane_starts_the_new_shell_in_the_directory_of_its_terminal() {
     let steady = steady_with(with_tabs(1, &[one_pane()]));
     opening(&steady, |_| None);
     let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), "");
@@ -410,7 +410,7 @@ fn a_split_starts_in_the_directory_of_the_terminal_it_splits() {
 }
 
 #[test]
-fn a_split_starts_where_the_thread_runs_if_that_directory_is_not_there() {
+fn the_new_shell_starts_where_the_thread_runs_if_that_directory_is_not_there() {
     let steady = steady_with(with_tabs(1, &[one_pane()]));
     opening(&steady, |open| {
         open.cwd.is_some().then_some(ErrorCode::InvalidCwd)
@@ -437,7 +437,7 @@ fn a_split_starts_where_the_thread_runs_if_that_directory_is_not_there() {
 }
 
 #[test]
-fn a_tab_or_split_that_cannot_be_opened_says_why() {
+fn a_tab_or_pane_that_cannot_be_opened_says_why() {
     for (code, why) in [
         (ErrorCode::TerminalSpawnFailed, "in Steady's own words"),
         (
@@ -489,22 +489,12 @@ fn a_pane_says_on_its_border_what_state_it_is_in() {
     let mut driver = open_nested(&steady, IN_TAB);
     steady.end_terminal(&terminal(BELOW), TerminalEndReason::Exited { code: 3 });
     driver.wait_for(is_change);
-    resync(&steady, &mut driver, size(80, 24), "$ ");
+    steady.terminal_resync(&terminal(TOP), size(80, 24), "$ ");
+    driver.wait_for(|event| matches!(event, ClientEvent::TerminalResync { .. }));
     let screen = driver.screen();
     assert!(screen.contains("─ ended ─"), "{screen}");
     assert!(screen.contains("sized by another View"), "{screen}");
     assert!(screen.contains("Exit status 3"), "{screen}");
-}
-
-/// Has Steady send this Terminal's View its screen again.
-fn resync(
-    steady: &FakeSteady,
-    driver: &mut Driver,
-    size: stead_protocol::terminal::TerminalSize,
-    screen: &str,
-) {
-    steady.terminal_resync(&terminal(TOP), size, screen);
-    driver.wait_for(|event| matches!(event, ClientEvent::TerminalResync { .. }));
 }
 
 #[test]
@@ -532,7 +522,7 @@ fn a_shell_closes_at_once() {
     driver.key(alt('x'));
     assert_eq!(asked_until(&steady, 1), [close(TOP)]);
     driver.wait_for(is_response);
-    // The Pane that is left alone at the right gets the focus, which it had before.
+    // No other Pane had the focus before, so the first gets it.
     let beside = split(
         "beside",
         &[json!({ "pane": IN_TAB }), json!({ "pane": BELOW })],
@@ -600,6 +590,47 @@ fn a_program_is_not_ended_without_a_question() {
     put_and_tell(&steady, &mut driver, left);
     assert_hides(&driver, question);
     assert_eq!(asked(&steady).len(), 2);
+}
+
+#[test]
+fn a_pane_that_does_not_have_the_focus_stays() {
+    let steady = steady_with(with_tabs(1, &[one_pane()]));
+    let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), "");
+    attach(&mut driver, 1);
+    // The sidebar covers it.
+    driver.resize(SIZES[2]);
+    driver.key(alt('B'));
+    driver.key(alt('x'));
+    assert_shows(&driver, "No Pane has the focus");
+    assert_eq!(asked(&steady), []);
+}
+
+#[test]
+fn the_question_goes_with_its_thread() {
+    let steady = steady_with(with_tabs(1, &[one_pane()]));
+    run(&steady, IN_TAB, "nvim", false);
+    let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), "");
+    attach(&mut driver, 1);
+    driver.key(alt('x'));
+    steady.delete_index_record("thread", THREAD);
+    driver.wait_for(is_change);
+    assert_hides(&driver, "nvim is running in it.");
+    assert_shows(&driver, "The Thread was deleted");
+}
+
+#[test]
+fn c_c_does_not_clear_a_composer_that_does_not_show() {
+    let steady = steady_with(with_tabs(1, &[one_pane()]));
+    let mut driver = open_on(&steady, ClientState::default(), "");
+    driver.key(KeyCode::Char('y'));
+    prefix(&mut driver, 'n');
+    attach(&mut driver, 1);
+    driver.resize(SIZES[2]);
+    driver.key(alt('B'));
+    driver.key(control('c'));
+    assert_shows(&driver, "Press C-c again to quit");
+    prefix(&mut driver, 'p');
+    assert_shows(&driver, "› y");
 }
 
 #[test]
@@ -871,6 +902,12 @@ fn the_conversation_can_be_zoomed_over_its_pane() {
     prefix(&mut driver, 'z');
     attach(&mut driver, 1);
     assert_shows(&driver, "$ pane");
+
+    // Without the Pane, there is nothing left to cover.
+    prefix(&mut driver, 'z');
+    assert_eq!(remembered(&driver).zoomed, Some(Pane::Conversation));
+    put_and_tell(&steady, &mut driver, with_tabs(2, &[]));
+    assert_eq!(remembered(&driver).zoomed, None);
 }
 
 #[test]

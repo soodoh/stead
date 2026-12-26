@@ -673,7 +673,7 @@ fn the_help_lists_what_each_focus_can_do() {
 #[test]
 fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
     let keymap = keymap(
-        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'zoom_pane'\n\
+        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'resize_mode'\n\
          [keys.composer.normal]\n'Esc' = 'none'\n'Q' = 'stop_turn'\n\
          [[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'",
     );

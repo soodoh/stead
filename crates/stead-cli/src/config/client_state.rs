@@ -78,6 +78,19 @@ pub struct FocusedPanes {
 }
 
 impl ThreadPanes {
+    /// Whether this Tab is open, and this Pane has the focus there.
+    pub(crate) fn is_on(&self, tab: Option<&TabId>, pane: &Pane) -> bool {
+        let focused = match tab {
+            None => self
+                .conversation
+                .focused
+                .as_ref()
+                .or(Some(&Pane::Conversation)),
+            Some(id) => self.tabs.get(id).and_then(|panes| panes.focused.as_ref()),
+        };
+        self.active_tab.as_ref() == tab && focused == Some(pane)
+    }
+
     /// Focuses a Pane, and opens its Tab, which without an id is the conversation. The zoom
     /// follows the focus.
     pub fn focus(&mut self, tab: Option<TabId>, pane: Pane) {

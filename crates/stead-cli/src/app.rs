@@ -1812,7 +1812,7 @@ impl App {
 
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
-        // A program that has ended has no use for it.
+        // A program that has ended has no use for it, nor has what stands in for a Tab.
         if matches!(self.focus, Focus::Terminal | Focus::Placeholder) {
             return;
         }

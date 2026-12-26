@@ -57,7 +57,7 @@ pub(super) fn terminals_in(tab: &Tab) -> Vec<&TerminalId> {
     }
 }
 
-fn find<'a>(layout: &'a ThreadLayout, id: &TabId) -> Option<&'a Tab> {
+pub(super) fn find<'a>(layout: &'a ThreadLayout, id: &TabId) -> Option<&'a Tab> {
     layout.tabs.iter().find(|tab| tab.id == *id)
 }
 
@@ -367,8 +367,8 @@ impl App {
                 self.go_to_opened();
             }
             Outcome::Result(_) => {}
-            // The directory of the split Terminal has gone, or is on a machine that its shell went
-            // on to. The Thread's own does instead.
+            // The directory of the Terminal beside it has gone, or is on a machine that its shell
+            // went on to. The Thread's own does instead.
             Outcome::Error(error) if error.code == ErrorCode::InvalidCwd && open.cwd.is_some() => {
                 open.cwd = None;
                 let again = RequestBody::TerminalOpen(open);
@@ -409,14 +409,16 @@ impl App {
             self.inform(NEEDS_NEWER.to_owned());
             return None;
         }
-        let is_in_pane = view.tab_id().is_some() || view.focus == Focus::Terminal;
-        let terminal = match view.focused_pane() {
-            Pane::Terminal(id) if is_in_pane => id,
-            _ => {
+        let is_on_conversation = view.tab_id().is_none();
+        let Some(terminal) = self.focused_terminal().cloned() else {
+            if is_on_conversation {
                 // Its dialog is #237's.
                 self.not_yet("Closing the Thread");
-                return None;
+            } else {
+                // The sidebar may even cover the Pane.
+                self.inform("No Pane has the focus".to_owned());
             }
+            return None;
         };
         let record = self.index.terminal(&terminal);
         let runs = record.is_some_and(|record| record.is_running_program());
@@ -440,7 +442,13 @@ impl App {
 
     /// Leaves the Tab, the Pane and the zoom that the layout no longer has.
     pub(super) fn follow_layout(&mut self) -> Option<Effect> {
-        let thread_id = self.thread.as_ref()?.id.clone();
+        let Some(thread) = &self.thread else {
+            if matches!(self.popup, Some(Popup::ClosePane(_))) {
+                self.close_popup();
+            }
+            return None;
+        };
+        let thread_id = thread.id.clone();
         let layout = self.layouts.get(&self.index, &thread_id);
         let tabs = layout.into_iter().flat_map(|layout| &layout.tabs);
         let tabs: Vec<TabId> = tabs.map(|tab| tab.id.clone()).collect();
@@ -450,9 +458,12 @@ impl App {
         let is_asked_of_gone = matches!(&self.popup, Some(Popup::ClosePane(id)) if !has(id));
         let panes = self.state.thread_panes.get(&thread_id);
         let zoomed = panes.and_then(|panes| panes.zoomed.as_ref());
-        // Without a layout, it isn't known.
-        let is_zoom_gone =
-            layout.is_some() && matches!(zoomed, Some(Pane::Terminal(id)) if !has(id));
+        // Without a layout, it isn't known. The conversation covers nothing once it is alone.
+        let is_zoom_gone = layout.is_some_and(|layout| match zoomed {
+            Some(Pane::Terminal(id)) => !has(id),
+            Some(Pane::Conversation) => layout.conversation_pane.is_none(),
+            Some(Pane::Placeholder) | None => false,
+        });
         let has_pane = self
             .layouts
             .conversation_pane(&self.index, &thread_id)

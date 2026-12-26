@@ -188,8 +188,8 @@ impl Default for TerminalRecord {
 }
 
 impl TerminalRecord {
-    /// Whether a program runs in it that isn't just its shell waiting for a command. This is what
-    /// Steady goes by too.
+    /// Whether a program runs in it that isn't just its shell waiting for a command. Steady
+    /// goes by the same, for the Terminals that a layout can have.
     pub(crate) fn is_running_program(&self) -> bool {
         if self.state != TerminalState::Running {
             return false;

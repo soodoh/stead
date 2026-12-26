@@ -110,11 +110,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
         }
         Popup::Filters { at } => {
             let filters = FiltersPopup::new(view, *at, area);
-            let key_for = |action| view.loaded.keymap.key_for(Context::Popup, action);
-            let toggle = key_for(Action::Open).map(|key| format!("{key} toggles"));
-            let close = key_for(Action::Close).map(|key| format!("{key} closes"));
-            let keys: Vec<String> = toggle.into_iter().chain(close).collect();
-            draw_frame(frame, filters.outer, "Filters", &keys.join(" · "));
+            let footer = footer(view, "toggles", "closes");
+            draw_frame(frame, filters.outer, "Filters", &footer);
             let lines = filters.lines.into_iter().skip(filters.first);
             let lines: Vec<_> = lines.map(|(line, _)| line).collect();
             frame.render_widget(Paragraph::new(lines), inside(filters.outer));
@@ -122,14 +119,21 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
         Popup::ClosePane(terminal) => {
             let lines = close_question(view, terminal);
             let outer = frame_of(area, lines.len());
-            let key_for = |action| view.loaded.keymap.key_for(Context::Popup, action);
-            let yes = key_for(Action::Open).map(|key| format!("{key} closes it"));
-            let no = key_for(Action::Close).map(|key| format!("{key} keeps it"));
-            let keys: Vec<String> = yes.into_iter().chain(no).collect();
-            draw_frame(frame, outer, "Close the Pane?", &keys.join(" · "));
+            let footer = footer(view, "closes it", "keeps it");
+            draw_frame(frame, outer, "Close the Pane?", &footer);
             frame.render_widget(Paragraph::new(lines), inside(outer));
         }
     }
+}
+
+/// The keys that choose in a popup and that close it, each with what that does there.
+fn footer(view: &ViewState<'_>, open: &str, close: &str) -> String {
+    let keys = [(Action::Open, open), (Action::Close, close)];
+    let keys = keys.into_iter().filter_map(|(action, does)| {
+        let key = view.loaded.keymap.key_for(Context::Popup, action)?;
+        Some(format!("{key} {does}"))
+    });
+    keys.collect::<Vec<_>>().join(" · ")
 }
 
 /// What ends if the Pane of this Terminal closes.
