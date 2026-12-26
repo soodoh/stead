@@ -88,7 +88,8 @@
 //! - A large snapshot comes in parts, one right after the other.
 //!
 //! A `SetPalette` sets the colours the emulator answers the program's queries with. Until
-//! then they are a dark default.
+//! then they are a dark default. A program that asked to be told when the light or dark scheme
+//! changes (mode 2031) is told.
 //!
 //! A PTY holder sends `TerminalReport`s without being asked: after `Welcome` what it knows
 //! already, and then each change. When reports change faster than Steady reads them, it gets

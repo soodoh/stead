@@ -256,6 +256,8 @@ impl TerminalThread {
         if let Some(palette) = work.palette {
             // This can only fail for lack of memory, and then the old colours stay.
             let _ = self.emulator.set_palette(&palette);
+            // A program can ask to be told when the scheme changes.
+            self.take_replies();
         }
         let resized = work.resize.is_some_and(|size| self.resize(size));
         if !work.snapshot {

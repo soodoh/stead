@@ -181,6 +181,13 @@ impl E2e {
         fs::write(self.home().join("fake-harness.json"), script).unwrap();
     }
 
+    /// Writes Steady's settings, `steady.toml`, for the Steady that starts next.
+    pub fn steady_settings(&self, toml: &str) {
+        let config = self.home().join("config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("steady.toml"), toml).unwrap();
+    }
+
     /// Runs `program`, found on the isolated `PATH`, in the isolated environment.
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
         self.isolation.command(program)
