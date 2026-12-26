@@ -20,11 +20,12 @@ pub(super) fn view_size(placed: &PlacedPane) -> Option<TerminalSize> {
     TerminalSize::new(placed.inner.width, placed.inner.height)
 }
 
-/// Where the screen of the Terminal in a Pane goes, over the line that says how it ended if it has.
-pub(super) fn screen_area(view: &ViewState<'_>, id: &TerminalId, placed: &PlacedPane) -> Rect {
+/// Where the screen of a Terminal goes inside its borders, over the line that says how it ended if
+/// it has.
+pub(super) fn screen_area(view: &ViewState<'_>, id: &TerminalId, inner: Rect) -> Rect {
     match view.pane_state(id) {
-        PaneState::Ended { .. } => with_end(placed.inner).0,
-        _ => placed.inner,
+        PaneState::Ended { .. } => with_end(inner).0,
+        _ => inner,
     }
 }
 
@@ -64,9 +65,22 @@ pub(super) fn draw(
     let place = edge.inner(Margin::new(2, 0));
     let width = place.width.min(label.width() as u16);
     frame.render_widget(label, Rect { width, ..place });
+    let has_cursor = has_focus && view.terminal_popup.is_none();
+    draw_inside(frame, view, id, inner, has_cursor);
+}
 
-    if let Some(copying) = copying {
-        let screen = screen_area(view, id, placed);
+/// Draws what is inside the borders around a Terminal: its screen or copy mode, and how its program
+/// ended.
+pub(super) fn draw_inside(
+    frame: &mut Frame<'_>,
+    view: &ViewState<'_>,
+    id: &TerminalId,
+    inner: Rect,
+    has_focus: bool,
+) {
+    let state = view.pane_state(id);
+    if let Some(copying) = view.copying_on(&CopySource::Terminal(id.clone())) {
+        let screen = screen_area(view, id, inner);
         copy_mode::draw(frame, copying, screen, view.popup.is_none());
         // Its keys do something else now.
         if let PaneState::Ended { reason, .. } = state {
@@ -78,12 +92,12 @@ pub(super) fn draw(
         PaneState::Ended { reason, .. } => {
             let (screen, end) = with_end(inner);
             draw_screen(frame, state, screen);
-            let keys = [
-                (Action::RestartTerminal, "restart"),
-                (Action::CloseTerminal, "close"),
-            ]
-            .into_iter()
-            .filter_map(|(action, name)| {
+            // Steady can't restart an ephemeral Terminal, which a popup's is.
+            let is_of_popup = view.terminal_popup.and_then(|popup| popup.terminal()) == Some(id);
+            let restart = (!is_of_popup).then_some((Action::RestartTerminal, "restart"));
+            let offered = restart.into_iter();
+            let offered = offered.chain([(Action::CloseTerminal, "close")]);
+            let keys = offered.filter_map(|(action, name)| {
                 let keymap = &view.loaded.keymap;
                 let keys = keymap.keys_for(Context::EndedTerminal, action);
                 (!keys.is_empty()).then(|| format!("{} {name}", keys.join("/")))
@@ -94,7 +108,7 @@ pub(super) fn draw(
         }
         _ => {
             draw_screen(frame, state, inner);
-            if let Some((at, _)) = cursor(view, id, placed) {
+            if let Some((at, _)) = cursor_inside(view, id, inner, has_focus) {
                 frame.set_cursor_position(at);
             }
         }
@@ -131,11 +145,22 @@ pub(super) fn cursor(
     placed: &PlacedPane,
 ) -> Option<(Position, SetCursorStyle)> {
     // Under a popup, the cursor is the popup's.
-    if !view.has_focus(&placed.pane) || view.popup.is_some() {
+    let has_focus = view.has_focus(&placed.pane) && view.terminal_popup.is_none();
+    cursor_inside(view, id, placed.inner, has_focus)
+}
+
+/// The same for a Terminal inside these borders.
+pub(super) fn cursor_inside(
+    view: &ViewState<'_>,
+    id: &TerminalId,
+    inner: Rect,
+    has_focus: bool,
+) -> Option<(Position, SetCursorStyle)> {
+    if !has_focus || view.popup.is_some() {
         return None;
     }
     match view.pane_state(id) {
-        PaneState::Running(mirror) => TerminalView::new(mirror).cursor(placed.inner),
+        PaneState::Running(mirror) => TerminalView::new(mirror).cursor(inner),
         _ => None,
     }
 }

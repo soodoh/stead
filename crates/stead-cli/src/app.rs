@@ -14,6 +14,7 @@ mod copy_mode;
 pub mod filter_bar;
 mod find;
 mod index;
+mod launch;
 mod layout;
 mod navigation;
 mod needs_you;
@@ -29,6 +30,7 @@ mod startup;
 mod subagent_view;
 mod tabs;
 mod terminal;
+mod terminal_popup;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -67,6 +69,7 @@ use crate::text::one_line;
 pub(crate) use copy_mode::{CopySource, Copying};
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
+pub use launch::Launch;
 use layout::Layouts;
 pub(crate) use open_thread::TAIL;
 use open_thread::{OpenThread, is_text};
@@ -84,6 +87,8 @@ pub(crate) use tabs::{CONVERSATION, NEEDS_NEWER, OpenTab};
 pub use terminal::Mark;
 use terminal::Terminals;
 pub(crate) use terminal::{FullScreen, PaneState};
+pub use terminal_popup::PopupPlace;
+pub(crate) use terminal_popup::TerminalPopup;
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -378,6 +383,8 @@ pub struct ViewState<'a> {
     pub(crate) focus: Focus,
     /// The Terminal that covers everything else, if one does.
     pub(crate) full_screen: Option<&'a FullScreen>,
+    /// The popup, if one is open.
+    pub(crate) terminal_popup: Option<&'a TerminalPopup>,
     /// Where the focused region's keys are looked up.
     pub(crate) context: Context,
     /// What was selected in the sidebar, if anything was.
@@ -567,6 +574,7 @@ pub struct App {
     awaited_pane: Option<AwaitedPane>,
     terminals: Terminals,
     full_screen: Option<FullScreen>,
+    terminal_popup: Option<TerminalPopup>,
     /// Copy mode, while it is on. What it is on has the focus.
     copying: Option<Copying>,
     /// The colours of the terminal that `stead` runs in, once it has told them.
@@ -658,6 +666,7 @@ impl App {
             awaited_pane: None,
             terminals: Terminals::default(),
             full_screen: None,
+            terminal_popup: None,
             copying: None,
             palette: None,
             unanswered: BTreeMap::new(),
@@ -722,6 +731,7 @@ impl App {
             tab: &self.tab,
             focus: self.focus,
             full_screen: self.full_screen.as_ref(),
+            terminal_popup: self.terminal_popup.as_ref(),
             context: self.context(),
             selection: self.selection.as_ref(),
             sidebar_hidden: self.state.sidebar_hidden,
@@ -852,6 +862,18 @@ impl App {
         effects
     }
 
+    /// What a public call does besides what it asked for, as after an input.
+    fn after_call(&mut self, mut effects: Vec<Effect>) -> Vec<Effect> {
+        self.changed = true;
+        effects.extend(self.sync_terminals());
+        effects
+    }
+
+    /// Whether a Terminal lies over the View, which takes every key but `stead`'s own.
+    fn is_covered(&self) -> bool {
+        self.full_screen.is_some() || self.terminal_popup.is_some()
+    }
+
     /// Whether what shows may be different after this input.
     fn may_show(&self, input: &AppInput) -> bool {
         match input {
@@ -889,7 +911,8 @@ impl App {
         let passed = now.unix_millis() - before.unix_millis();
         let passed = Duration::from_millis(u64::try_from(passed).unwrap_or_default());
         // Behind a popup it can't be read, so its time waits.
-        if let Some(tip) = self.tip.as_mut().filter(|_| self.popup.is_none()) {
+        let is_unread = self.popup.is_some() || self.terminal_popup.is_some();
+        if let Some(tip) = self.tip.as_mut().filter(|_| !is_unread) {
             tip.time_left = tip.time_left.saturating_sub(passed);
             if tip.time_left.is_zero() {
                 self.tip = None;
@@ -1201,8 +1224,13 @@ impl App {
             (RequestBody::OpenItemsLayoutEdit { thread_id, .. }, outcome) => {
                 self.layout_answered(&thread_id, outcome)
             }
+            (RequestBody::TerminalOpen(open), outcome) if open.ephemeral => {
+                self.popup_answered(open, outcome).into_iter().collect()
+            }
+            // One with a command of its own is no stand-in for another Device's shell.
             (RequestBody::TerminalOpen(open), Outcome::Error(error))
                 if let Some(id) = open.thread_id.clone()
+                    && open.command.is_none()
                     && open.placement == Some(TerminalOpenPlacement::ConversationPane) =>
             {
                 self.pane_refused(&id, error)
@@ -1458,7 +1486,7 @@ impl App {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.copying.is_some() {
                     self.paste_in_copy_mode(&text);
-                } else if self.focused_terminal().is_some() {
+                } else if self.focused_terminal().is_some() || self.terminal_popup.is_some() {
                     return self.paste_in_terminal(&text);
                 } else if self.focus == Focus::Composer {
                     self.composer_mut().insert(&text);
@@ -1523,8 +1551,9 @@ impl App {
             self.tab = tab;
             self.awaited_pane = None;
             self.page_state.is_searching = false;
-            // Under a full-screen View, copy mode and the keys pressed so far are that View's.
-            if self.full_screen.is_none() {
+            // Under a Terminal that covers the View, copy mode and the keys pressed so far are
+            // its own.
+            if !self.is_covered() {
                 self.copying = None;
                 self.pending = Pending::default();
             }
@@ -1601,6 +1630,13 @@ impl App {
         if self.full_screen.is_some() {
             return Context::Terminal;
         }
+        if self.terminal_popup.is_some() {
+            return if self.is_on_ended_terminal() {
+                Context::EndedTerminal
+            } else {
+                Context::Terminal
+            };
+        }
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
@@ -1660,16 +1696,14 @@ impl App {
             }
             Resolution::Action(action) if self.is_typing_find() => self.find_action(action),
             Resolution::Action(action) => self.act(action, asked),
-            Resolution::Command(command) => {
-                self.close_popup();
-                self.page_state.is_searching = false;
-                self.not_yet(&format!("Running `{}`", command.command));
-                Vec::new()
-            }
+            Resolution::Command(command) => self.run_command(command),
             Resolution::Pending | Resolution::Unbound => Vec::new(),
             Resolution::PassThrough { keys, option_hint } => {
                 let mut effects = Vec::new();
-                if context == Context::Terminal {
+                // Whatever a popup doesn't take is its program's, running or not.
+                let is_of_popup =
+                    context == Context::EndedTerminal && self.terminal_popup.is_some();
+                if context == Context::Terminal || is_of_popup {
                     effects.extend(self.type_keys(&keys));
                 } else {
                     for key in keys {
@@ -1722,6 +1756,9 @@ impl App {
     fn act(&mut self, action: Action, asked: Option<Action>) -> Vec<Effect> {
         if self.full_screen.is_some() {
             return self.full_screen_action(action);
+        }
+        if self.terminal_popup.is_some() {
+            return self.terminal_popup_action(action);
         }
         match action {
             Action::ToggleSidebar => return self.toggle_sidebar(),
@@ -1809,6 +1846,7 @@ impl App {
                 return self.ask_of_terminal(close).into_iter().collect();
             }
             Action::CopyMode => self.start_copy_mode(),
+            Action::EditScrollback => return self.edit_scrollback().into_iter().collect(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),

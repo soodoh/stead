@@ -34,6 +34,7 @@ C-Space p               Previous Tab
 A-i, C-Space <          Move the Tab left
 A-o, C-Space >          Move the Tab right
 C-Space [, C-Space EnterCopy mode, in a Terminal or the conversation
+C-Space E               Open the scrollback in $EDITOR
 A-1, C-Space ' 1        Go to Thread 1
 A-2, C-Space ' 2        Go to Thread 2
 A-3, C-Space ' 3        Go to Thread 3

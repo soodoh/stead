@@ -48,7 +48,7 @@ impl App {
             return;
         }
         let back = self.focus;
-        if back != Focus::Terminal && self.full_screen.is_none() {
+        if back != Focus::Terminal && !self.is_covered() {
             if self.thread.is_none() {
                 return self
                     .inform("There is no conversation or Terminal here to copy from".into());
@@ -63,6 +63,9 @@ impl App {
         }
         let on = match self.focused_terminal() {
             Some(id) => CopySource::Terminal(id.clone()),
+            None if self.terminal_popup.is_some() => {
+                return self.inform("There is nothing to copy yet".to_owned());
+            }
             None => CopySource::Conversation,
         };
         let view = self.view();
@@ -126,9 +129,9 @@ impl App {
                 }
                 Outcome::Paste(text) => self.composer_mut().insert(&text),
                 Outcome::Leave => {
-                    // A full-screen View didn't take the focus from what it covers.
+                    // A Terminal over the View didn't take the focus from what it covers.
                     if let Some(copying) = self.copying.take()
-                        && self.full_screen.is_none()
+                        && !self.is_covered()
                     {
                         self.set_focus(copying.back);
                     }

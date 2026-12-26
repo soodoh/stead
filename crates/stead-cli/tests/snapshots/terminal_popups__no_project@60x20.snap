@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/terminal_popups.rs
+---
+"╭ make test  Opened All Projects ──────────────────────────╮"
+"│in the popup                                              │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"╰───────────────────────────────────────── C-Space x close ╯"

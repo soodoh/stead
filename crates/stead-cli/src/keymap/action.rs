@@ -143,6 +143,7 @@ actions! {
         CloseTerminal "close_terminal" "Close the Terminal",
         LeaveTerminal "leave_terminal" "Leave the Terminal for the composer",
         CopyMode "copy_mode" "Copy mode, in a Terminal or the conversation",
+        EditScrollback "edit_scrollback" "Open the scrollback in $EDITOR",
     }
     reserved: {
         NextPane "next_pane" "Next Pane",
@@ -156,6 +157,5 @@ actions! {
         RenameTab "rename_tab" "Rename the Tab",
         CloseTab "close_tab" "Close the Tab",
         QuickSelect "quick_select" "Quick select",
-        EditScrollback "edit_scrollback" "Open the scrollback in $EDITOR",
     }
 }

@@ -34,6 +34,7 @@ C-z p                   Previous Tab
 C-z <                   Move the Tab left
 C-z >                   Move the Tab right
 C-z [, C-z Enter        Copy mode, in a Terminal or the conversation
+C-z E                   Open the scrollback in $EDITOR
 C-z ' 1                 Go to Thread 1
 C-z ' 2                 Go to Thread 2
 C-z ' 3                 Go to Thread 3

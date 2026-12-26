@@ -138,6 +138,18 @@ impl Mirror {
         Ok((TerminalLines(lines), Start { top, cursor }))
     }
 
+    /// All of its lines as plain text, the soft-wrapped ones joined, without the blank ones at the
+    /// end.
+    pub(crate) fn text(&self) -> Result<String, Error> {
+        let screen = self.screen.borrow();
+        let last = screen.emulator.line_count()?.saturating_sub(1);
+        let end = stead_vt::Position {
+            line: last,
+            column: u16::MAX,
+        };
+        screen.emulator.text(stead_vt::Position::default()..=end)
+    }
+
     /// The screen as it is now.
     fn screen(&self) -> Ref<'_, Screen> {
         self.screen.borrow_mut().read();
