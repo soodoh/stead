@@ -408,7 +408,10 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "project_move":
 		case "project_remove":
 		case "project_delete":
+		case "terminal_open":
+		case "terminal_close":
 		case "terminal_restart":
+		case "open_items_layout_edit":
 		case "steady_restart":
 			return true;
 		default: {

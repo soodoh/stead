@@ -558,6 +558,8 @@ fn terminal_and_layout_requests_are_recorded_with_their_full_json_payloads() {
             "thread_id": "t1",
             "command": "htop",
             "on_exit": "keep",
+            "ephemeral": false,
+            "placement": { "type": "new_tab", "position": { "type": "end" } },
         }),
         json!({
             "type": "terminal_close",
@@ -603,4 +605,17 @@ fn terminal_and_layout_requests_are_recorded_with_their_full_json_payloads() {
         .map(|request| request["body"].clone())
         .collect();
     assert_eq!(recorded_bodies, expected_bodies);
+
+    // Every one of these five requests now decodes as a typed `RequestBody` variant rather than
+    // `RequestBody::Unsupported`.
+    let typed = steady.requests();
+    assert_eq!(typed.len(), 5);
+    assert!(matches!(typed[0].body, RequestBody::TerminalPalette { .. }));
+    assert!(matches!(typed[1].body, RequestBody::TerminalOpen(_)));
+    assert!(matches!(typed[2].body, RequestBody::TerminalClose { .. }));
+    assert!(matches!(typed[3].body, RequestBody::TerminalRestart { .. }));
+    assert!(matches!(
+        typed[4].body,
+        RequestBody::OpenItemsLayoutEdit { .. }
+    ));
 }

@@ -9,6 +9,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,13 +20,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Home, PATIENCE, build, next_event, outcome, wait_for, write_script};
+use serde_json::json;
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use stead_daemon::database::terminals::{self as db_terminals, StoredTerminal, TerminalCommand};
-use stead_daemon::database::{Database, MIGRATIONS};
-use stead_daemon::serve::Options;
+use stead_daemon::database::{Database, MIGRATIONS, environment_index};
+use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
-use stead_daemon::terminals::{EPHEMERAL_IDLE_TIMEOUT, SpawnTerminal};
+use stead_daemon::terminals::{EPHEMERAL_IDLE_TIMEOUT, SpawnSignIn, SpawnTerminal};
 use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{
@@ -34,14 +36,18 @@ use stead_holder::protocol::{
 use stead_holder::spool::{ExitStatus, Record, SpooledRecord};
 use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR};
+use stead_protocol::layout::{SplitDirection, TabId, ThreadLayout};
+use stead_protocol::open_items::{OPEN_ITEMS_RECORD_KIND, OpenItemsRecord};
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
     ErrorCode, Outcome, Page, Request, RequestBody, Response, ResponseBody, ViewedObject,
 };
 use stead_protocol::stream::{Stream, SubscriptionId};
 use stead_protocol::terminal::{
-    TERMINAL_RECORD_KIND, TerminalColourScheme, TerminalEndReason, TerminalId, TerminalKind,
-    TerminalOnExit, TerminalPalette, TerminalRecord, TerminalRgb, TerminalSize, TerminalState,
+    MAX_INPUT_FILE_LEN, MAX_INPUT_FILE_NAME_LEN, NewTabPosition, TERMINAL_RECORD_KIND,
+    TerminalColourScheme, TerminalEndReason, TerminalId, TerminalInputFile, TerminalKind,
+    TerminalOnExit, TerminalOpen, TerminalOpenPlacement, TerminalPalette, TerminalRecord,
+    TerminalRgb, TerminalSize, TerminalState,
 };
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{ControlFrame, Timestamp, UuidV7};
@@ -452,6 +458,7 @@ fn incompatible_terminal_holder_is_left_running_and_marked_not_attachable_on_rec
         bell_count: 0,
         output_count: 0,
         holder_id: Some(holder_id.clone()),
+        input_file: None,
     };
     let holder = Holder {
         id: holder_id.clone(),
@@ -2212,7 +2219,7 @@ fn an_ended_terminal_restarts_and_closes_after_its_holder_was_incompatible() {
     let (done, is_done) = mpsc::channel();
     let terminals = Arc::clone(steady.terminals());
     thread::spawn(move || done.send(terminals.close(&closed)));
-    assert_eq!(is_done.recv_timeout(PATIENCE), Ok(Ok(())));
+    assert_eq!(is_done.recv_timeout(PATIENCE), Ok(Ok(true)));
     steady.terminals().close(&restarted).unwrap();
     wait_for("every holder to end", || {
         home.holder_sockets().is_empty().then_some(())
@@ -2266,6 +2273,7 @@ impl ScriptedHolder {
             bell_count: 0,
             output_count: 0,
             holder_id: Some(id.clone()),
+            input_file: None,
         };
         let holder = Holder {
             id,
@@ -2624,4 +2632,850 @@ fn spawning_fast_exiting_on_exit_close_terminals_succeeds_and_cleans_up() {
         let left = open_database(&home).read(holders::abandoned_by_terminals);
         left.unwrap().is_empty().then_some(())
     });
+}
+
+/// A Steady with a Project and a Thread in it, whose directory is a subdirectory of the Project.
+struct Opened {
+    steady: RunningSteady,
+    client: Client,
+    index: SubscriptionId,
+    project: ProjectId,
+    repo: PathBuf,
+    thread: ThreadId,
+    thread_dir: PathBuf,
+}
+
+impl Opened {
+    fn new(home: &Home, options: Options) -> Self {
+        let repo = home.paths().data.join("repo");
+        let thread_dir = repo.join("sub");
+        init_git_repo(&repo);
+        fs::create_dir_all(&thread_dir).unwrap();
+        let steady = home.start(options);
+        let (client, _) = home.connect();
+        let index = client.subscribe_environment_index();
+        let project = add_project(&client, &repo);
+        let thread = create_thread(&client, &thread_dir);
+        Self {
+            steady,
+            client,
+            index,
+            project,
+            repo: fs::canonicalize(repo).unwrap(),
+            thread,
+            thread_dir: fs::canonicalize(thread_dir).unwrap(),
+        }
+    }
+
+    /// A request for a new Tab at the end of the Thread's, running `command`.
+    fn in_new_tab(&self, command: impl Into<String>) -> TerminalOpen {
+        TerminalOpen {
+            thread_id: Some(self.thread.clone()),
+            command: Some(command.into()),
+            placement: Some(new_tab(NewTabPosition::End)),
+            ..TerminalOpen::default()
+        }
+    }
+
+    fn open_items(&self) -> OpenItemsRecord {
+        let (_, records) = self.client.environment_index(self.index).unwrap();
+        let record = records
+            .get(OPEN_ITEMS_RECORD_KIND, self.project.as_str())
+            .expect("the Project has Open items");
+        serde_json::from_value(record.clone()).unwrap()
+    }
+
+    fn layout(&self) -> ThreadLayout {
+        self.open_items().layouts[&self.thread].clone()
+    }
+
+    /// Waits until the Thread's layout shows exactly `terminals`, in this order.
+    fn wait_for_layout(&self, terminals: &[&TerminalId]) -> ThreadLayout {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let layout = self.layout();
+            if layout.terminals() == terminals {
+                return layout;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "expected {terminals:?}, got {layout:?}");
+            let _ = self
+                .client
+                .events()
+                .recv_timeout(left.min(Duration::from_millis(50)));
+        }
+    }
+
+    fn runs_a_program(&self) -> bool {
+        self.steady
+            .database()
+            .read(|connection| db_terminals::thread_has_running_program(connection, &self.thread))
+            .unwrap()
+    }
+}
+
+fn new_tab(position: NewTabPosition) -> TerminalOpenPlacement {
+    TerminalOpenPlacement::NewTab { position }
+}
+
+fn open(client: &Client, request: TerminalOpen) -> TerminalId {
+    let id = client.request(RequestBody::TerminalOpen(Box::new(request)));
+    match outcome(client, id) {
+        Outcome::Result(ResponseBody::TerminalOpened { terminal_id }) => terminal_id,
+        other => panic!("expected TerminalOpened, got {other:?}"),
+    }
+}
+
+fn open_error(client: &Client, request: TerminalOpen) -> ErrorCode {
+    let id = client.request(RequestBody::TerminalOpen(Box::new(request)));
+    match outcome(client, id) {
+        Outcome::Error(error) => error.code,
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+fn close(client: &Client, terminal: &TerminalId) {
+    let id = client.request(RequestBody::TerminalClose {
+        terminal_id: terminal.clone(),
+    });
+    assert_eq!(
+        outcome(client, id),
+        Outcome::Result(ResponseBody::TerminalClosed)
+    );
+}
+
+/// A shell command that writes what `command` prints to `file` in one step.
+fn write_script_output(command: &str, file: &Path) -> String {
+    let file = file.display();
+    format!("{command} > '{file}.part' && mv '{file}.part' '{file}'")
+}
+
+/// The options for a Steady whose `HOME` is `user_home` and whose `PATH` starts with it.
+fn options_with_home(home: &Home, user_home: Option<&Path>) -> Options {
+    let user_home = user_home.map(Path::to_path_buf);
+    Options {
+        variables: Arc::new(move |name| match (name, &user_home) {
+            ("HOME", user_home) => user_home.clone().map(PathBuf::into_os_string),
+            ("SHELL", _) => Some("/bin/sh".into()),
+            ("PATH", Some(user_home)) => {
+                let mut path = user_home.clone().into_os_string();
+                path.push(":");
+                path.push(std::env::var_os("PATH").unwrap_or_default());
+                Some(path)
+            }
+            _ => std::env::var_os(name),
+        }),
+        ..steady_options(home)
+    }
+}
+
+fn user_home(home: &Home) -> PathBuf {
+    let dir = home.paths().data.join("user-home");
+    fs::create_dir_all(&dir).unwrap();
+    fs::canonicalize(dir).unwrap()
+}
+
+#[test]
+fn terminal_open_places_the_terminal_in_one_layout_edit() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+
+    let pane = open(
+        &at.client,
+        TerminalOpen {
+            placement: Some(TerminalOpenPlacement::ConversationPane),
+            ..at.in_new_tab("sleep 60")
+        },
+    );
+    let layout = at.wait_for_layout(&[&pane]);
+    assert_eq!(layout.revision, 1);
+    let shown = layout.conversation_pane.unwrap();
+    assert_eq!((shown.terminal, shown.visible), (pane.clone(), true));
+
+    let last = open(&at.client, at.in_new_tab("sleep 60"));
+    let layout = at.wait_for_layout(&[&pane, &last]);
+    assert_eq!(layout.revision, 2);
+    let last_tab = layout.tabs[0].id.clone();
+    let first = open(
+        &at.client,
+        TerminalOpen {
+            placement: Some(new_tab(NewTabPosition::AfterConversation)),
+            ..at.in_new_tab("sleep 60")
+        },
+    );
+    let after = open(
+        &at.client,
+        TerminalOpen {
+            placement: Some(new_tab(NewTabPosition::After { tab_id: last_tab })),
+            ..at.in_new_tab("sleep 60")
+        },
+    );
+    at.wait_for_layout(&[&pane, &first, &last, &after]);
+
+    let split = |direction| TerminalOpen {
+        placement: Some(TerminalOpenPlacement::Split {
+            terminal_id: last.clone(),
+            direction,
+        }),
+        ..at.in_new_tab("sleep 60")
+    };
+    let beside = open(&at.client, split(SplitDirection::Beside));
+    let below = open(&at.client, split(SplitDirection::Below));
+    let layout = at.wait_for_layout(&[&pane, &first, &last, &below, &beside, &after]);
+    assert_eq!(
+        serde_json::to_value(&layout.tabs[1]).unwrap()["root"],
+        json!({ "split": "beside", "children": [
+            { "weight": 1.0, "node": { "split": "below", "children": [
+                { "weight": 1.0, "node": { "pane": last.as_str() } },
+                { "weight": 1.0, "node": { "pane": below.as_str() } },
+            ] } },
+            { "weight": 1.0, "node": { "pane": beside.as_str() } },
+        ] })
+    );
+    assert_eq!(
+        at.open_items().terminals,
+        [&pane, &last, &first, &after, &beside, &below].map(Clone::clone)
+    );
+    assert_eq!(layout.revision, 6);
+}
+
+#[test]
+fn a_refused_terminal_open_leaves_the_layout_as_it_was() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let in_pane = || TerminalOpen {
+        placement: Some(TerminalOpenPlacement::ConversationPane),
+        ..at.in_new_tab("sleep 60")
+    };
+    let pane = open(&at.client, in_pane());
+    let before = at.wait_for_layout(&[&pane]);
+
+    let split_of = |terminal_id| TerminalOpen {
+        placement: Some(TerminalOpenPlacement::Split {
+            terminal_id,
+            direction: SplitDirection::Beside,
+        }),
+        ..at.in_new_tab("sleep 60")
+    };
+    let missing_tab = NewTabPosition::After {
+        tab_id: TabId::new("tab_missing"),
+    };
+    for (request, code) in [
+        (in_pane(), ErrorCode::InvalidPlacement),
+        (split_of(pane.clone()), ErrorCode::InvalidPlacement),
+        (
+            split_of(TerminalId::new("trm_missing")),
+            ErrorCode::UnknownTerminal,
+        ),
+        (
+            TerminalOpen {
+                placement: Some(new_tab(missing_tab)),
+                ..at.in_new_tab("sleep 60")
+            },
+            ErrorCode::InvalidPlacement,
+        ),
+        (
+            TerminalOpen {
+                placement: None,
+                ..at.in_new_tab("sleep 60")
+            },
+            ErrorCode::InvalidPlacement,
+        ),
+        (
+            TerminalOpen {
+                ephemeral: true,
+                ..at.in_new_tab("sleep 60")
+            },
+            ErrorCode::InvalidPlacement,
+        ),
+        (
+            TerminalOpen {
+                project_id: Some(at.project.clone()),
+                thread_id: None,
+                ..at.in_new_tab("sleep 60")
+            },
+            ErrorCode::InvalidPlacement,
+        ),
+        (
+            TerminalOpen {
+                thread_id: Some(ThreadId::new("thr_missing")),
+                ..at.in_new_tab("sleep 60")
+            },
+            ErrorCode::UnknownThread,
+        ),
+        (
+            TerminalOpen {
+                cwd: Some("sub".to_owned()),
+                ..at.in_new_tab("sleep 60")
+            },
+            ErrorCode::InvalidCwd,
+        ),
+        (at.in_new_tab(" "), ErrorCode::InvalidCommand),
+    ] {
+        assert_eq!(open_error(&at.client, request.clone()), code, "{request:?}");
+    }
+    assert_eq!(at.layout(), before);
+    assert_eq!(at.open_items().terminals, [pane]);
+}
+
+#[test]
+fn a_repeated_terminal_open_or_close_is_answered_without_doing_it_again() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let twice = |body: RequestBody, key: &str| -> [Outcome; 2] {
+        let key: UuidV7 = key.parse().unwrap();
+        let requests = [(); 2].map(|()| {
+            at.client
+                .request_with_client_request_id(body.clone(), Some(key))
+        });
+        // They can be answered in any order.
+        let mut answers = Vec::new();
+        while answers.len() < 2 {
+            if let ClientEvent::Response {
+                request_id,
+                outcome,
+            } = next_event(&at.client)
+                && requests.contains(&request_id)
+            {
+                answers.push(outcome);
+            }
+        }
+        answers.try_into().unwrap()
+    };
+
+    // The second is sent while the first may still be under way.
+    let [first, second] = twice(
+        RequestBody::TerminalOpen(Box::new(at.in_new_tab("sleep 60"))),
+        "0191e4a0-0000-7000-8000-000000000201",
+    );
+    assert_eq!(first, second);
+    let Outcome::Result(ResponseBody::TerminalOpened { terminal_id }) = first else {
+        panic!("expected TerminalOpened, got {first:?}");
+    };
+    at.wait_for_layout(&[&terminal_id]);
+    assert_eq!(
+        at.open_items().terminals,
+        std::slice::from_ref(&terminal_id)
+    );
+
+    let closed = twice(
+        RequestBody::TerminalClose { terminal_id },
+        "0191e4a0-0000-7000-8000-000000000202",
+    );
+    for outcome in closed {
+        assert_eq!(outcome, Outcome::Result(ResponseBody::TerminalClosed));
+    }
+    at.wait_for_layout(&[]);
+}
+
+#[test]
+fn terminals_leave_the_layout_when_closed_or_when_on_exit_close_ends() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let kept = open(&at.client, at.in_new_tab("exit 0"));
+    let one_shot = open(
+        &at.client,
+        TerminalOpen {
+            on_exit: TerminalOnExit::Close,
+            placement: Some(TerminalOpenPlacement::Split {
+                terminal_id: kept.clone(),
+                direction: SplitDirection::Below,
+            }),
+            ..at.in_new_tab(wait_file_script(&at.repo, "go"))
+        },
+    );
+    at.wait_for_layout(&[&kept, &one_shot]);
+
+    fs::write(at.repo.join("go"), "").unwrap();
+    let layout = at.wait_for_layout(&[&kept]);
+    assert_eq!(
+        serde_json::to_value(&layout.tabs[0]).unwrap()["root"],
+        json!({ "pane": kept.as_str() })
+    );
+    wait_for_index_record(
+        &at.client,
+        at.index,
+        &kept,
+        "kept after its end",
+        |record| {
+            record.state
+                == TerminalState::Ended {
+                    reason: TerminalEndReason::Exited { code: 0 },
+                }
+        },
+    );
+
+    close(&at.client, &kept);
+    let layout = at.wait_for_layout(&[]);
+    assert!(layout.tabs.is_empty());
+    assert!(at.open_items().terminals.is_empty());
+    let again = at
+        .client
+        .request(RequestBody::TerminalClose { terminal_id: kept });
+    match outcome(&at.client, again) {
+        Outcome::Error(error) => assert_eq!(error.code, ErrorCode::UnknownTerminal),
+        other => panic!("expected UnknownTerminal, got {other:?}"),
+    }
+}
+
+/// Closes `terminal` while a trigger `on` some change fails the database, and then without it.
+fn close_despite_a_storage_failure(
+    home: &Home,
+    steady: &RunningSteady,
+    client: &Client,
+    terminal: &TerminalId,
+    on: &str,
+) {
+    let tamper = |sql: String| {
+        let write = steady.database().write(move |tx| tx.execute_batch(&sql));
+        write.unwrap();
+    };
+    tamper(format!(
+        "CREATE TRIGGER fails BEFORE {on} BEGIN SELECT RAISE(ABORT, 'a test fails this'); END"
+    ));
+    let closing = client.request(RequestBody::TerminalClose {
+        terminal_id: terminal.clone(),
+    });
+    // The client gets no answer, and sends the request again when it is connected anew.
+    while !matches!(next_event(client), ClientEvent::Disconnected) {}
+    let record = steady.database().read(|connection| {
+        environment_index::get(connection, TERMINAL_RECORD_KIND, terminal.as_str())
+    });
+    assert!(record.unwrap().is_some(), "removed without an answer: {on}");
+
+    tamper("DROP TRIGGER fails".to_owned());
+    assert_eq!(
+        outcome(client, closing),
+        Outcome::Result(ResponseBody::TerminalClosed),
+        "{on}"
+    );
+    let record = steady.database().read(|connection| {
+        environment_index::get(connection, TERMINAL_RECORD_KIND, terminal.as_str())
+    });
+    assert_eq!(record.unwrap(), None, "{on}");
+    wait_for("the holder to end", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+}
+
+const REMOVING_A_TERMINAL: &str = "DELETE ON terminals";
+const RECORDING_THE_CLOSE: &str = "INSERT ON dedupe WHEN NEW.outcome LIKE '%terminal_closed%'";
+
+#[test]
+fn a_running_terminal_is_removed_and_its_close_answered_in_one_transaction() {
+    for on in [REMOVING_A_TERMINAL, RECORDING_THE_CLOSE] {
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let terminal = open(&at.client, at.in_new_tab("sleep 60"));
+        close_despite_a_storage_failure(&home, &at.steady, &at.client, &terminal, on);
+        at.wait_for_layout(&[]);
+    }
+}
+
+#[test]
+fn a_terminal_without_a_holder_is_removed_and_its_close_answered_in_one_transaction() {
+    for on in [REMOVING_A_TERMINAL, RECORDING_THE_CLOSE] {
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let terminal = open(&at.client, at.in_new_tab("sleep 60"));
+        let holder = registered(&home, &terminal).pop().unwrap();
+        // SAFETY: `kill` has no memory effects.
+        unsafe { libc::kill(holder.pid.unwrap().try_into().unwrap(), libc::SIGKILL) };
+        wait_for_index_record(&at.client, at.index, &terminal, "the loss", |record| {
+            matches!(record.state, TerminalState::Ended { .. })
+        });
+        close_despite_a_storage_failure(&home, &at.steady, &at.client, &terminal, on);
+        at.wait_for_layout(&[]);
+    }
+}
+
+#[test]
+fn an_ephemeral_terminal_is_removed_and_its_close_answered_in_one_transaction() {
+    let home = Home::new();
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let popup = open(
+        &client,
+        TerminalOpen {
+            cwd: Some(home.paths().data.to_string_lossy().into_owned()),
+            command: Some("sleep 60".to_owned()),
+            ephemeral: true,
+            ..TerminalOpen::default()
+        },
+    );
+    close_despite_a_storage_failure(&home, &steady, &client, &popup, RECORDING_THE_CLOSE);
+}
+
+#[test]
+fn terminal_close_kills_a_program_that_ignores_sighup_after_5_seconds() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let stubborn = open(
+        &at.client,
+        at.in_new_tab(format!(
+            "trap '' HUP; {}; while true; do sleep 1; done",
+            write_script_output("echo $$", &at.repo.join("pid"))
+        )),
+    );
+    let pid: libc::pid_t = wait_for_file(&at.repo, "pid").trim().parse().unwrap();
+
+    let started = Instant::now();
+    close(&at.client, &stubborn);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(4500), "killed after {took:?}");
+    at.wait_for_layout(&[]);
+    wait_for("the program to be gone", || {
+        // SAFETY: `kill` takes no pointers, and signal 0 only checks whether the process exists.
+        (unsafe { libc::kill(pid, 0) } == -1).then_some(())
+    });
+}
+
+#[test]
+fn terminal_open_runs_in_the_given_cwd_else_the_threads_else_the_projects_else_home() {
+    let home = Home::new();
+    let user_home = user_home(&home);
+    let at = Opened::new(&home, options_with_home(&home, Some(&user_home)));
+    let given = home.paths().data.join("given");
+    fs::create_dir_all(&given).unwrap();
+    let given = fs::canonicalize(given).unwrap();
+
+    let in_thread = TerminalOpen {
+        project_id: Some(at.project.clone()),
+        thread_id: Some(at.thread.clone()),
+        ..TerminalOpen::default()
+    };
+    let in_project = TerminalOpen {
+        project_id: Some(at.project.clone()),
+        ..TerminalOpen::default()
+    };
+    let in_given = TerminalOpen {
+        cwd: Some(given.to_string_lossy().into_owned()),
+        ..in_thread.clone()
+    };
+    for (index, (request, expected)) in [
+        (in_given, &given),
+        (in_thread, &at.thread_dir),
+        (in_project, &at.repo),
+        (TerminalOpen::default(), &user_home),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("cwd-{index}");
+        let terminal = open(
+            &at.client,
+            TerminalOpen {
+                command: Some(write_script_output("pwd -P", &at.repo.join(&name))),
+                on_exit: TerminalOnExit::Close,
+                ephemeral: true,
+                ..request
+            },
+        );
+        let cwd = wait_for_file(&at.repo, &name);
+        assert_eq!(Path::new(cwd.trim_end()), expected);
+        wait_for_index_record_absent(&at.client, at.index, &terminal, "it ended");
+    }
+}
+
+#[test]
+fn terminal_open_without_a_command_starts_an_interactive_shell() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let shell = open(
+        &at.client,
+        TerminalOpen {
+            command: None,
+            ..at.in_new_tab("")
+        },
+    );
+    let record = wait_for_index_record(&at.client, at.index, &shell, "running", |_| true);
+    assert_eq!(record.kind, TerminalKind::Shell);
+    assert_eq!(record.on_exit, TerminalOnExit::Keep);
+
+    let view = ViewMirror::attach(&at.client, &shell, size(80, 24));
+    let command = write_script_output("echo hello", &at.repo.join("typed"));
+    at.client
+        .terminal_input(view.sub, format!("{command}\n").as_bytes());
+    assert_eq!(wait_for_file(&at.repo, "typed"), "hello\n");
+}
+
+#[test]
+fn terminal_open_refuses_a_bad_input_file() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let input = |name: &str, len: usize| {
+        Some(TerminalInputFile {
+            name: name.to_owned(),
+            bytes: vec![b'a'; len],
+        })
+    };
+    let long_name = "x".repeat(MAX_INPUT_FILE_NAME_LEN + 1);
+    for (name, len) in [
+        ("../escape", 1),
+        ("sub/file", 1),
+        ("..", 1),
+        ("", 1),
+        ("bad\nname", 1),
+        (long_name.as_str(), 1),
+        ("huge", MAX_INPUT_FILE_LEN + 1),
+    ] {
+        let request = TerminalOpen {
+            input_file: input(name, len),
+            ..at.in_new_tab("cat {file}")
+        };
+        assert_eq!(
+            open_error(&at.client, request),
+            ErrorCode::InvalidInputFile,
+            "{name:?} of {len} bytes"
+        );
+    }
+    let no_command = TerminalOpen {
+        input_file: input("a.txt", 1),
+        command: None,
+        ..at.in_new_tab("")
+    };
+    assert_eq!(
+        open_error(&at.client, no_command),
+        ErrorCode::InvalidInputFile
+    );
+    let unplaceable = TerminalOpen {
+        input_file: input("a.txt", 1),
+        placement: Some(TerminalOpenPlacement::Split {
+            terminal_id: TerminalId::new("trm_missing"),
+            direction: SplitDirection::Beside,
+        }),
+        ..at.in_new_tab("cat {file}")
+    };
+    assert_eq!(
+        open_error(&at.client, unplaceable),
+        ErrorCode::UnknownTerminal
+    );
+    let left = fs::read_dir(home.paths().terminal_inputs()).map_or(0, Iterator::count);
+    assert_eq!(left, 0);
+}
+
+/// Opens a Terminal that writes the path it gets for `{file}`, copies the file and then waits
+/// for the file `go`. Returns the Terminal and that path.
+fn open_with_input(at: &Opened, name: &str, on_exit: TerminalOnExit) -> (TerminalId, PathBuf) {
+    let out = |file: &str| at.repo.join(file);
+    let terminal = open(
+        &at.client,
+        TerminalOpen {
+            on_exit,
+            input_file: Some(TerminalInputFile {
+                name: name.to_owned(),
+                bytes: b"line 1\n\xff'$HOME'\n".to_vec(),
+            }),
+            ..at.in_new_tab(format!(
+                "{} && {}; {}; {}",
+                write_script_output("cat {file}", &out("copy")),
+                write_script_output("printf %s {file}", &out("path")),
+                wait_file_script(&at.repo, "go"),
+                write_script_output("cat {file}", &out("late-copy")),
+            ))
+        },
+    );
+    (terminal, PathBuf::from(wait_for_file(&at.repo, "path")))
+}
+
+#[test]
+fn an_input_file_is_private_quoted_and_deleted_when_the_terminal_ends() {
+    for on_exit in [TerminalOnExit::Keep, TerminalOnExit::Close] {
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let name = r"my 'scroll' $HOME $(touch pwned) `touch pwned`.diff";
+        let (terminal, path) = open_with_input(&at, name, on_exit);
+
+        assert!(path.starts_with(&home.paths().runtime), "{path:?}");
+        assert!(path.to_string_lossy().ends_with(name), "{path:?}");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            fs::read(at.repo.join("copy")).unwrap(),
+            b"line 1\n\xff'$HOME'\n"
+        );
+        assert!(!at.thread_dir.join("pwned").exists());
+
+        fs::write(at.repo.join("go"), "").unwrap();
+        wait_for("the input file to be deleted", || {
+            (!path.exists()).then_some(())
+        });
+        match on_exit {
+            TerminalOnExit::Keep => at.wait_for_layout(&[&terminal]),
+            _ => at.wait_for_layout(&[]),
+        };
+    }
+}
+
+#[test]
+fn an_input_file_is_deleted_when_the_terminal_is_closed() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let (terminal, path) = open_with_input(&at, "a.txt", TerminalOnExit::Keep);
+    assert!(path.exists());
+    close(&at.client, &terminal);
+    assert!(!path.exists());
+}
+
+#[test]
+fn an_input_file_outlives_steady_but_not_its_terminal() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let (terminal, path) = open_with_input(&at, "a.txt", TerminalOnExit::Close);
+    let orphan = home.paths().terminal_inputs().join("trm_gone-b.txt");
+    fs::write(&orphan, "").unwrap();
+
+    drop(at.client);
+    drop(at.steady);
+    let _steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    assert!(!orphan.exists());
+    assert!(path.exists());
+
+    fs::write(at.repo.join("go"), "").unwrap();
+    wait_for("the file to be read again", || {
+        at.repo.join("late-copy").exists().then_some(())
+    });
+    assert_eq!(
+        fs::read(at.repo.join("late-copy")).unwrap(),
+        b"line 1\n\xff'$HOME'\n"
+    );
+    wait_for_index_record_absent(&client, index, &terminal, "it ended");
+    assert!(!path.exists());
+}
+
+#[test]
+fn an_ephemeral_terminal_needs_no_project_and_ends_after_10_minutes_without_a_view() {
+    let home = Home::new();
+    let _steady = home.start(options_with_home(&home, None));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let dir = home.paths().data.clone();
+    let popup = |cwd: Option<&Path>| TerminalOpen {
+        cwd: cwd.map(|cwd| cwd.to_string_lossy().into_owned()),
+        command: Some(format!(
+            "{}; sleep 60",
+            write_script_output("printf %s {file}", &dir.join("path"))
+        )),
+        input_file: Some(TerminalInputFile {
+            name: "run.log".to_owned(),
+            bytes: b"log".to_vec(),
+        }),
+        ephemeral: true,
+        ..TerminalOpen::default()
+    };
+
+    // Without a `HOME` either, only one that names its cwd can start.
+    assert_eq!(open_error(&client, popup(None)), ErrorCode::InvalidCwd);
+    let terminal = open(&client, popup(Some(&dir)));
+    let record = wait_for_index_record(&client, index, &terminal, "running", |_| true);
+    assert!(record.ephemeral);
+    assert_eq!((record.project_id, record.thread_id), (None, None));
+    let input = PathBuf::from(wait_for_file(&dir, "path"));
+    assert!(input.exists());
+
+    home.advance_clock(EPHEMERAL_IDLE_TIMEOUT);
+    wait_for_index_record_absent(&client, index, &terminal, "it timed out");
+    assert!(!input.exists());
+}
+
+#[test]
+fn only_a_terminal_that_is_not_ephemeral_counts_as_running_a_program() {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let ephemeral = open(
+        &at.client,
+        TerminalOpen {
+            ephemeral: true,
+            placement: None,
+            ..at.in_new_tab("sleep 60")
+        },
+    );
+    let record = wait_for_index_record(&at.client, at.index, &ephemeral, "running", |_| true);
+    assert_eq!(record.thread_id.as_ref(), Some(&at.thread));
+    assert!(!at.runs_a_program());
+    assert!(at.open_items().terminals.is_empty());
+
+    let command = open(&at.client, at.in_new_tab(wait_file_script(&at.repo, "go")));
+    assert!(at.runs_a_program());
+    fs::write(at.repo.join("go"), "").unwrap();
+    wait_for_index_record(&at.client, at.index, &command, "ended", |record| {
+        matches!(record.state, TerminalState::Ended { .. })
+    });
+    assert!(!at.runs_a_program());
+
+    let shell = open(
+        &at.client,
+        TerminalOpen {
+            command: None,
+            ..at.in_new_tab("")
+        },
+    );
+    let view = ViewMirror::attach(&at.client, &shell, size(80, 24));
+    assert!(!at.runs_a_program());
+    // The holder looks for the foreground program when there is output.
+    let wait_until_runs = |expected: bool, input: &[u8]| {
+        wait_for("the foreground program", || {
+            at.client.terminal_input(view.sub, input);
+            thread::sleep(Duration::from_millis(50));
+            (at.runs_a_program() == expected).then_some(())
+        });
+    };
+    at.client.terminal_input(view.sub, b"set -m; cat\n");
+    wait_until_runs(true, b"ping\n");
+    at.client.terminal_input(view.sub, b"\x04");
+    wait_until_runs(false, b"\n");
+}
+
+#[test]
+fn a_sign_in_terminal_ends_with_its_program_or_unwatched_and_steady_probes_the_profile_again() {
+    let home = Home::new();
+    let user_home = user_home(&home);
+    let probes = user_home.join("probes");
+    write_script(
+        &user_home.join("pi"),
+        &format!("echo \"$*\" >> '{}'\necho 1.10.0\n", probes.display()),
+    );
+    let steady = home.start(options_with_home(&home, Some(&user_home)));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let sign_in = |profile: &str, script: String| {
+        steady.terminals().spawn_sign_in(SpawnSignIn {
+            profile_slug: profile.to_owned(),
+            cwd: user_home.clone(),
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), script],
+                env: BTreeMap::new(),
+            },
+            size: None,
+            on_ended: None,
+        })
+    };
+    let wait_for_probes = |expected: &str| {
+        wait_for("the profile to be probed", || {
+            (fs::read_to_string(&probes).ok()? == expected).then_some(())
+        });
+    };
+
+    let exits = sign_in("pi", wait_file_script(&user_home, "go")).unwrap();
+    let record = wait_for_index_record(&client, index, &exits.id, "running", |_| true);
+    assert_eq!(record.kind, TerminalKind::SignIn);
+    assert!(record.ephemeral);
+    assert_eq!((record.project_id, record.thread_id), (None, None));
+    assert!(!probes.exists());
+    fs::write(user_home.join("go"), "").unwrap();
+    wait_for_index_record_absent(&client, index, &exits.id, "it exited");
+    wait_for_probes("--version\n");
+
+    let unwatched = sign_in("pi", "sleep 60".to_owned()).unwrap();
+    home.advance_clock(EPHEMERAL_IDLE_TIMEOUT);
+    wait_for_index_record_absent(&client, index, &unwatched.id, "it timed out");
+    wait_for_probes("--version\n--version\n");
+
+    let unknown = sign_in("no-such-profile", "exit 0".to_owned()).unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::UnknownProfile);
 }

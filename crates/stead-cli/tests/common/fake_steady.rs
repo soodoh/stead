@@ -842,9 +842,8 @@ impl FakeSteady {
     }
 
     /// Raw JSON of every request received so far (`{ id, client_request_id?, body }`), in order,
-    /// preserving payloads of request types that this protocol build decodes as
-    /// `RequestBody::Unsupported` (such as `terminal_open`, `terminal_close`,
-    /// `terminal_restart`, `terminal_palette`, and `open_items_layout_edit`).
+    /// preserving payloads even for request types that this protocol build decodes as
+    /// `RequestBody::Unsupported`.
     pub fn raw_requests(&self) -> Vec<Value> {
         self.shared.lock().raw_requests.clone()
     }

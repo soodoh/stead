@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # The layout document and unknown JSON pass through Steady and clients again and again, so a
 # float must decode to exactly the value that was encoded, which takes `float_roundtrip`.

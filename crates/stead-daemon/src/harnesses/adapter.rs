@@ -4,12 +4,14 @@ use std::io;
 use std::path::Path;
 
 use stead_harness::catalogue::Protocol;
-use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
+use stead_harness::launch::{
+    HeadlessLaunchRequest, HeadlessSession, ProbeKind, ProbeLaunchRequest, ProbeReport,
+};
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
     AcpAdapter, Adapter, AdapterOutput, Anchor, Capabilities, ClaudeAdapter, ClockTick, Command,
-    CommandId, Event, LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream,
-    PiAdapter, StateBlob, StateError, TestedVersionRange,
+    CommandId, Event, LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputError,
+    OutputStream, PiAdapter, StateBlob, StateError, TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -161,6 +163,19 @@ impl HarnessAdapter {
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         with!(self, adapter => adapter.headless_launch_spec(request))
+    }
+
+    /// [`Adapter::probe_launch_spec`].
+    pub fn probe_launch_spec(
+        &self,
+        request: &ProbeLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        with!(self, adapter => adapter.probe_launch_spec(request))
+    }
+
+    /// [`Adapter::parse_probe`].
+    pub fn parse_probe(&self, probe: ProbeKind, stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+        with!(self, adapter => adapter.parse_probe(probe, stdout))
     }
 
     /// [`Adapter::feed_output`].
