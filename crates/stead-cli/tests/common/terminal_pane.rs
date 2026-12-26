@@ -1,13 +1,17 @@
 //! A Thread whose conversation shows a Terminal in its Pane, over a fake Steady, and what the
 //! Terminal does.
 
+use std::sync::{Arc, Mutex};
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
 use serde_json::{Value, json};
+use stead_cli::config::{ClientState, ThreadPanes};
 use stead_client::ClientEvent;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OpenItemsRecord;
 use stead_protocol::project::ProjectId;
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::terminal::{
     TerminalId, TerminalKind, TerminalOnExit, TerminalRecord, TerminalSize, TerminalState,
 };
@@ -22,7 +26,7 @@ pub const CWD: &str = "/work/stead";
 pub const THREAD: &str = "fix";
 /// The Terminal in the conversation's Pane.
 pub const PANE: &str = "trm_pane";
-/// The one in the Thread's terminal Tab, which can't be opened yet.
+/// The one in the Thread's terminal Tab.
 pub const IN_TAB: &str = "trm_tab";
 pub const TAB: &str = "tab_build";
 
@@ -155,4 +159,99 @@ pub fn resync(
 ) {
     steady.terminal_resync(&pane(), size, screen);
     driver.wait_for(|event| matches!(event, ClientEvent::TerminalResync { .. }));
+}
+
+pub fn is_thread_log(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::ThreadLogSnapshot { .. })
+}
+
+/// `stead` on a Device that remembers `state`, with the Thread open.
+pub fn open_on(steady: &FakeSteady, state: ClientState, config: &str) -> AppDriver<SteadTui> {
+    let mut driver = AppDriver::new(SteadTui::on_device(CWD, state), steady.client());
+    driver.save_config(config);
+    driver.tick();
+    driver.wait_for(is_thread_log);
+    driver
+}
+
+pub fn prefix(driver: &mut AppDriver<SteadTui>, key: char) {
+    driver.key(control(' '));
+    driver.key(KeyCode::Char(key));
+}
+
+/// What another Device does to the layout, or Steady itself.
+pub fn put_and_tell(steady: &FakeSteady, driver: &mut AppDriver<SteadTui>, layout: ThreadLayout) {
+    put_layout(steady, layout);
+    driver.wait_for(is_change);
+}
+
+/// A Steady that keeps the document, and answers edits by comparing revisions. It tells the index
+/// only when a test does.
+pub fn storing(steady: &FakeSteady, layout: ThreadLayout) -> Arc<Mutex<ThreadLayout>> {
+    put_layout(steady, layout.clone());
+    let stored = Arc::new(Mutex::new(layout));
+    let answering = Arc::clone(&stored);
+    steady.respond_with(move |body, _| {
+        let RequestBody::OpenItemsLayoutEdit {
+            base_revision,
+            layout,
+            ..
+        } = body
+        else {
+            return None;
+        };
+        let mut stored = answering.lock().unwrap();
+        Some(Outcome::Result(if *base_revision == stored.revision {
+            *stored = (**layout).clone();
+            stored.revision = base_revision + 1;
+            ResponseBody::OpenItemsLayoutEdited {
+                revision: stored.revision,
+            }
+        } else {
+            ResponseBody::OpenItemsLayoutConflict {
+                latest: Box::new(stored.clone()),
+            }
+        }))
+    });
+    stored
+}
+
+pub fn edit(base: ThreadLayout) -> RequestBody {
+    RequestBody::OpenItemsLayoutEdit {
+        project_id: ProjectId::new(PROJECT),
+        thread_id: ThreadId::new(THREAD),
+        base_revision: base.revision,
+        layout: Box::new(base),
+    }
+}
+
+/// The requests about Terminals and layouts, so far. Attaches aren't among them.
+pub fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
+    let requests = steady.requests().into_iter().map(|request| request.body);
+    let is_about_terminals = |body: &RequestBody| {
+        matches!(
+            body,
+            RequestBody::TerminalOpen(_)
+                | RequestBody::TerminalClose { .. }
+                | RequestBody::OpenItemsLayoutEdit { .. }
+        )
+    };
+    requests.filter(is_about_terminals).collect()
+}
+
+/// Waits until Steady has got this many of them, and returns them.
+#[track_caller]
+pub fn asked_until(steady: &FakeSteady, count: usize) -> Vec<RequestBody> {
+    let asked = super::wait_for(|| {
+        let asked = asked(steady);
+        (asked.len() >= count).then_some(asked)
+    });
+    asked.expect("the requests arrive")
+}
+
+/// What the Device remembers of the Thread's Panes.
+pub fn remembered(driver: &AppDriver<SteadTui>) -> ThreadPanes {
+    let state = driver.app().remembered();
+    let panes = state.thread_panes.get(&ThreadId::new(THREAD));
+    panes.cloned().unwrap_or_default()
 }

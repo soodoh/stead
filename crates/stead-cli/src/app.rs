@@ -27,6 +27,7 @@ mod quit;
 mod sidebar;
 mod startup;
 mod subagent_view;
+mod tabs;
 mod terminal;
 
 use std::collections::BTreeMap;
@@ -39,7 +40,7 @@ use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
 use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::handshake::RejectReason;
-use stead_protocol::layout::{SplitDirection, TabId};
+use stead_protocol::layout::{MoveDirection, SplitDirection, TabId};
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
@@ -55,7 +56,7 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::composer::Composer;
 use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
-use crate::geometry::Pane;
+use crate::geometry::{Direction, Pane};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
 use crate::render;
 use crate::render::conversation::Moving;
@@ -78,6 +79,8 @@ pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 use subagent_view::ComposerKey;
+use tabs::AwaitedPane;
+pub(crate) use tabs::{CONVERSATION, NEEDS_NEWER, OpenTab};
 pub use terminal::Mark;
 use terminal::Terminals;
 pub(crate) use terminal::{FullScreen, PaneState};
@@ -203,6 +206,13 @@ pub enum Memory {
         /// The Pane.
         pane: Pane,
     },
+    /// This Pane of a Thread's covers its Tab from here on, or none does.
+    Zoomed {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Pane.
+        pane: Option<Pane>,
+    },
     /// The terminal Pane of this Thread's conversation was put on this side.
     ConversationSide {
         /// The Thread.
@@ -247,6 +257,10 @@ impl Memory {
             } => {
                 let panes = state.thread_panes.entry(thread_id.clone()).or_default();
                 panes.focus(tab.clone(), pane.clone());
+            }
+            Self::Zoomed { thread_id, pane } => {
+                let panes = state.thread_panes.entry(thread_id.clone()).or_default();
+                panes.zoomed.clone_from(pane);
             }
             Self::ConversationSide { thread_id, side } => {
                 let panes = state.thread_panes.entry(thread_id.clone()).or_default();
@@ -296,8 +310,10 @@ pub(crate) enum Focus {
     Sidebar,
     Conversation,
     Composer,
-    /// The conversation's terminal Pane.
+    /// A terminal Pane of the open Tab.
     Terminal,
+    /// What stands in for the open Tab, whose kind this `stead` doesn't know.
+    Placeholder,
     /// A page, such as Needs you.
     Page,
     /// The right panel.
@@ -355,6 +371,8 @@ pub struct ViewState<'a> {
     pub(crate) project: Option<&'a ProjectKey>,
     /// The open View, once there is one.
     pub(crate) view: Option<&'a View>,
+    /// The Tab of the open Thread that shows.
+    pub(crate) tab: &'a OpenTab,
     pub(crate) focus: Focus,
     /// The Terminal that covers everything else, if one does.
     pub(crate) full_screen: Option<&'a FullScreen>,
@@ -543,9 +561,7 @@ pub struct App {
     /// Whether Steady refused to stream its Environment index.
     index_refused: bool,
     layouts: Layouts,
-    /// The Thread whose terminal Pane gets the focus once Steady has opened its Terminal, unless
-    /// the focus moves before that.
-    awaited_pane: Option<ThreadId>,
+    awaited_pane: Option<AwaitedPane>,
     terminals: Terminals,
     full_screen: Option<FullScreen>,
     /// Copy mode, while it is on. What it is on has the focus.
@@ -565,6 +581,11 @@ pub struct App {
     left_for_new_thread: Option<View>,
     /// The open Thread, if the View is one.
     thread: Option<OpenThread>,
+    /// The open Thread's Tab that shows. Only the conversation's has the composer and the
+    /// conversation, so one of those has the focus only there.
+    tab: OpenTab,
+    /// The Tabs that the open Thread had after the last input, without the conversation's.
+    tabs: Vec<TabId>,
     focus: Focus,
     /// Whether the terminal that `stead` runs in has the focus, as far as it tells.
     has_outer_focus: bool,
@@ -641,6 +662,8 @@ impl App {
             awaited: None,
             left_for_new_thread: None,
             thread: None,
+            tab: OpenTab::default(),
+            tabs: Vec::new(),
             focus: Focus::Composer,
             has_outer_focus: true,
             selection: None,
@@ -685,6 +708,7 @@ impl App {
             terminals: &self.terminals,
             project: self.project.as_ref(),
             view: self.view.as_ref(),
+            tab: &self.tab,
             focus: self.focus,
             full_screen: self.full_screen.as_ref(),
             context: self.context(),
@@ -1172,6 +1196,9 @@ impl App {
             {
                 self.pane_refused(&id, error)
             }
+            (RequestBody::TerminalOpen(open), outcome) => {
+                self.terminal_opened(open, outcome).into_iter().collect()
+            }
             (body, _) if is_quiet(&body) => Vec::new(),
             (_, Outcome::Result(_)) => Vec::new(),
             (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
@@ -1370,6 +1397,9 @@ impl App {
         }
         self.left_for_new_thread = None;
         self.selection = None;
+        if is_new {
+            self.tab = self.remembered_tab();
+        }
         self.set_focus(if is_new {
             self.last_region()
         } else {
@@ -1385,6 +1415,8 @@ impl App {
     fn leave_thread(&mut self) -> Option<Effect> {
         let thread = self.thread.take()?;
         self.awaited_pane = None;
+        self.tab = OpenTab::default();
+        self.tabs.clear();
         let composer = std::mem::take(&mut self.composer);
         if !composer.text().is_empty() {
             self.composers.insert(thread.id, composer);
@@ -1450,20 +1482,34 @@ impl App {
                 self.set_focus(if self.panel {
                     Focus::Panel
                 } else {
-                    self.main_region()
+                    self.region_of_tab()
                 });
             }
         }
         Vec::new()
     }
 
+    /// Gives a region the focus. The conversation and the composer are in the conversation's Tab,
+    /// which that opens.
     fn set_focus(&mut self, focus: Focus) {
-        if self.focus != focus {
+        let tab = match focus {
+            Focus::Composer | Focus::Conversation | Focus::Page => OpenTab::default(),
+            Focus::Terminal | Focus::Placeholder | Focus::Sidebar | Focus::Panel => {
+                self.tab.clone()
+            }
+        };
+        self.focus_in(focus, tab);
+    }
+
+    /// Opens a Tab, and gives a region the focus.
+    fn focus_in(&mut self, focus: Focus, tab: OpenTab) {
+        if self.focus != focus || self.tab != tab {
             // Find belongs to the conversation, and takes the status line while it is open.
             if self.focus == Focus::Conversation {
                 self.close_find();
             }
             self.focus = focus;
+            self.tab = tab;
             self.awaited_pane = None;
             self.page_state.is_searching = false;
             // Under a full-screen View, copy mode and the keys pressed so far are that View's.
@@ -1487,15 +1533,22 @@ impl App {
     /// which Esc leads to, has to be the other regions rather than the composer. In a Terminal the
     /// key is the program's, so its Pane comes last, after every region that would be cut off.
     fn next_region(&mut self) {
-        let is_thread = self.view().is_thread();
+        let view = self.view();
+        let is_thread = view.is_thread();
+        let in_conversation = is_thread && view.tab_id().is_none();
+        let has_pane = match view.tab_id() {
+            None => view.conversation_pane().is_some(),
+            Some(_) => !view.is_on_unknown_tab(),
+        };
         let has_sidebar = !self.state.sidebar_hidden || render::is_narrow(self.size);
         let regions = [
-            (Focus::Composer, is_thread),
-            (Focus::Conversation, is_thread),
+            (Focus::Composer, in_conversation),
+            (Focus::Conversation, in_conversation),
             (Focus::Page, !is_thread),
             (Focus::Panel, is_thread && self.panel),
             (Focus::Sidebar, has_sidebar),
-            (Focus::Terminal, self.view().conversation_pane().is_some()),
+            (Focus::Terminal, has_pane),
+            (Focus::Placeholder, view.is_on_unknown_tab()),
         ];
         let at = regions.iter().position(|(it, _)| *it == self.focus);
         let after = regions.iter().cycle().skip(at.unwrap_or(0) + 1);
@@ -1546,6 +1599,8 @@ impl App {
             }),
             Focus::Terminal if self.is_on_ended_terminal() => Context::EndedTerminal,
             Focus::Terminal => Context::Terminal,
+            // It has no keys of its own.
+            Focus::Placeholder => Context::Global,
             Focus::Page => pages::context(self.view.as_ref()),
             Focus::Panel => Context::Page,
         }
@@ -1713,8 +1768,26 @@ impl App {
                 return self.control_subagent(action).into_iter().collect();
             }
             Action::ToggleTerminalPane => return self.toggle_terminal_pane(),
-            Action::SplitBeside => return self.open_terminal_pane(SplitDirection::Beside),
-            Action::SplitBelow => return self.open_terminal_pane(SplitDirection::Below),
+            Action::SplitBeside => return self.split(SplitDirection::Beside),
+            Action::SplitBelow => return self.split(SplitDirection::Below),
+            Action::NewTab => return self.new_tab().into_iter().collect(),
+            Action::NextTab => self.step_tab(false),
+            Action::PreviousTab => self.step_tab(true),
+            Action::MoveTabLeft => {
+                return self.move_tab(MoveDirection::Left).into_iter().collect();
+            }
+            Action::MoveTabRight => {
+                return self.move_tab(MoveDirection::Right).into_iter().collect();
+            }
+            Action::FocusPaneLeft => self.move_focus(Direction::Left),
+            Action::FocusPaneDown => self.move_focus(Direction::Down),
+            Action::FocusPaneUp => self.move_focus(Direction::Up),
+            Action::FocusPaneRight => self.move_focus(Direction::Right),
+            Action::ZoomPane => return self.toggle_zoom().into_iter().collect(),
+            Action::ClosePane => return self.close_pane().into_iter().collect(),
+            Action::RenameTab | Action::CloseTab if self.view().is_on_unknown_tab() => {
+                self.inform(NEEDS_NEWER.to_owned());
+            }
             Action::LeaveTerminal => self.set_focus(self.main_region()),
             Action::RestartTerminal => {
                 let restart = |terminal_id| RequestBody::TerminalRestart { terminal_id };
@@ -1740,18 +1813,20 @@ impl App {
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
         // A program that has ended has no use for it.
-        if self.focus == Focus::Terminal {
+        if matches!(self.focus, Focus::Terminal | Focus::Placeholder) {
             return;
         }
         let page = self.page_height();
         match key.code {
             KeyCode::PageUp if self.shows_sheet() => return self.scroll_sheet(-SHEET_PAGE),
             KeyCode::PageDown if self.shows_sheet() => return self.scroll_sheet(SHEET_PAGE),
+            // In another Tab, the conversation doesn't show.
+            KeyCode::PageUp | KeyCode::PageDown if self.tab_id().is_some() => return,
             KeyCode::PageUp => return self.scroll_up(page),
             KeyCode::PageDown => return self.scroll_down(page),
             KeyCode::Esc if self.focus == Focus::Panel => {
                 self.panel = false;
-                return self.set_focus(self.main_region());
+                return self.set_focus(self.region_of_tab());
             }
             KeyCode::Esc if self.focus == Focus::Conversation => return self.close_find(),
             _ => {}

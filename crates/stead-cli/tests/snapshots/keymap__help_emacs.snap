@@ -20,8 +20,19 @@ F1, C-z ?               Show the keys
 C-z C-z                 Send the prefix key itself
 C-z d                   Quit; Steady keeps running
 C-z t                   Show or hide the conversation's terminal Pane
-C-z %, C-z 3            Open the terminal Pane beside
-C-z ", C-z 2            Open the terminal Pane below
+C-z %, C-z 3            Split, or open the conversation's Pane, beside
+C-z ", C-z 2            Split, or open the conversation's Pane, below
+C-z x, C-z 0            Close the Pane
+C-z z                   Zoom the Pane
+C-z Left                To the Pane on the left
+C-z Down                To the Pane below
+C-z Up                  To the Pane above
+C-z Right               To the Pane on the right
+C-z c                   New terminal Tab
+C-z n                   Next Tab
+C-z p                   Previous Tab
+C-z <                   Move the Tab left
+C-z >                   Move the Tab right
 C-z [, C-z Enter        Copy mode, in a Terminal or the conversation
 C-z ' 1                 Go to Thread 1
 C-z ' 2                 Go to Thread 2

@@ -6,6 +6,7 @@ use ratatui::layout::{Margin, Position, Rect, Size};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use stead_protocol::terminal::TerminalId;
 use unicode_width::UnicodeWidthStr;
 
 use super::sidebar::status;
@@ -118,7 +119,31 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             let lines: Vec<_> = lines.map(|(line, _)| line).collect();
             frame.render_widget(Paragraph::new(lines), inside(filters.outer));
         }
+        Popup::ClosePane(terminal) => {
+            let lines = close_question(view, terminal);
+            let outer = frame_of(area, lines.len());
+            let key_for = |action| view.loaded.keymap.key_for(Context::Popup, action);
+            let yes = key_for(Action::Open).map(|key| format!("{key} closes it"));
+            let no = key_for(Action::Close).map(|key| format!("{key} keeps it"));
+            let keys: Vec<String> = yes.into_iter().chain(no).collect();
+            draw_frame(frame, outer, "Close the Pane?", &keys.join(" · "));
+            frame.render_widget(Paragraph::new(lines), inside(outer));
+        }
     }
+}
+
+/// What ends if the Pane of this Terminal closes.
+fn close_question(view: &ViewState<'_>, terminal: &TerminalId) -> Vec<Line<'static>> {
+    let record = view.index.terminal(terminal);
+    let program = record.and_then(|record| record.foreground_program.as_ref());
+    // A command's program can pass for its shell.
+    let name = program.filter(|program| !program.is_shell);
+    let name = name.map_or("A program".to_owned(), |program| one_line(&program.name));
+    let name = truncate(&name, 40);
+    vec![
+        Line::from(vec![" ".into(), name.bold(), " is running in it.".into()]),
+        Line::from(" Closing the Pane ends it."),
+    ]
 }
 
 /// What a click at `at` is on, with `popup` open over `area`.
@@ -153,6 +178,7 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             }
             filters.outer
         }
+        Popup::ClosePane(terminal) => frame_of(area, close_question(view, terminal).len()),
     };
     if outer.contains(at) {
         Hit::Popup

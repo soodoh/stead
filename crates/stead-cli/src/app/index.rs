@@ -20,7 +20,9 @@ use stead_protocol::Timestamp;
 use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
-use stead_protocol::terminal::{TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId};
+use stead_protocol::terminal::{
+    ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
+};
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
 
@@ -159,7 +161,12 @@ pub(crate) enum PullRequestState {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub(crate) struct TerminalRecord {
+    /// The protocol's `TerminalKind` by its name, which may be one that this `stead` doesn't know.
+    kind: String,
     pub(crate) state: TerminalState,
+    /// The directory it is in now.
+    pub(crate) cwd: String,
+    pub(crate) foreground_program: Option<ForegroundProgram>,
     /// Whether Steady can speak to its holder.
     pub(crate) attachable: bool,
     pub(crate) bell_count: u64,
@@ -169,11 +176,28 @@ pub(crate) struct TerminalRecord {
 impl Default for TerminalRecord {
     fn default() -> Self {
         Self {
+            kind: "shell".to_owned(),
             state: TerminalState::default(),
+            cwd: String::new(),
+            foreground_program: None,
             attachable: true,
             bell_count: 0,
             output_count: 0,
         }
+    }
+}
+
+impl TerminalRecord {
+    /// Whether a program runs in it that isn't just its shell waiting for a command. This is what
+    /// Steady goes by too.
+    pub(crate) fn is_running_program(&self) -> bool {
+        if self.state != TerminalState::Running {
+            return false;
+        }
+        // A command's own shell has no job control, so what it runs can pass for the shell itself.
+        let has_shell = self.kind == "shell";
+        let program = self.foreground_program.as_ref();
+        !has_shell || program.is_some_and(|program| !program.is_shell)
     }
 }
 

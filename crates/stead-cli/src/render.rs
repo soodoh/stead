@@ -2,7 +2,7 @@
 //! of the [`ViewState`] and the size.
 //!
 //! The focus shows where it is, in the line at the edge of the region that has it: the sidebar's
-//! border, the conversation's or the page's gutter, the composer's top border, the terminal Pane's
+//! border, the conversation's or the page's gutter, the composer's top border, a terminal Pane's
 //! borders or the right panel's edge. That line is heavy and coloured, so it also shows without colours.
 
 mod bars;
@@ -39,11 +39,12 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
-    CancelStep, ConnectionState, CopySource, Find, Focus, Hit, ThreadStatus, ViewState,
+    CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, NEEDS_NEWER,
+    ThreadStatus, ViewState,
 };
 use crate::composer::Composer;
 use crate::config::View;
-use crate::geometry::{Geometry, Pane, PlacedPane};
+use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
 use crate::keymap::{Action, Context};
 use crate::text::truncate;
 
@@ -83,10 +84,12 @@ struct MainColumn {
     /// The line under the header.
     rule: Rect,
     details: Rect,
-    /// The View, unless the panel or the terminal Pane is over it.
+    /// The open Tab or the page, unless the panel is over it.
+    tab: Option<Rect>,
+    /// The page or the conversation, unless a terminal Pane or another Tab is over it.
     body: Option<Rect>,
-    /// The conversation's terminal Pane, if it shows.
-    pane: Option<PlacedPane>,
+    /// The other Panes of the open Tab that show.
+    panes: Vec<PlacedPane>,
 }
 
 impl Shell {
@@ -159,36 +162,48 @@ impl MainColumn {
             header,
             rule,
             details,
+            tab: None,
             body: None,
-            pane: None,
+            panes: Vec::new(),
         };
         (column, below)
     }
 
-    /// The column with the View in `area`: a page, or the Panes of the conversation Tab.
+    /// The column with the View in `area`: a page, or the Panes of the open Tab.
     fn with_body(self, view: &ViewState<'_>, area: Rect, is_narrow: bool) -> Self {
-        let Some(layout) = view.layout() else {
-            let body = Some(area);
-            return Self { body, ..self };
-        };
+        let tab = Some(area);
         let focused = view.focused_pane();
-        let geometry = Geometry {
-            layout,
-            area,
-            side: view.conversation_side(),
-            zoomed: view.shows_one_pane(is_narrow).then_some(&focused),
-            edge: view.loaded.config.terminal.edge,
+        let zoomed = view.shows_one_pane(is_narrow).then_some(&focused);
+        let Some(geometry) = geometry(view, area, zoomed) else {
+            let body = tab;
+            return Self { tab, body, ..self };
         };
-        let (conversation, terminals): (Vec<_>, Vec<_>) = geometry
-            .panes(None)
+        let (conversation, panes): (Vec<_>, Vec<_>) = geometry
+            .panes(view.tab_id())
             .into_iter()
             .partition(|placed| placed.pane == Pane::Conversation);
         Self {
+            tab,
             body: conversation.first().map(|placed| placed.area),
-            pane: terminals.into_iter().next(),
+            panes,
             ..self
         }
     }
+}
+
+/// How the open Thread's Panes go in `area`, if its layout is known.
+fn geometry<'a>(
+    view: &ViewState<'a>,
+    area: Rect,
+    zoomed: Option<&'a Pane>,
+) -> Option<Geometry<'a>> {
+    Some(Geometry {
+        layout: view.layout()?,
+        area,
+        side: view.conversation_side(),
+        zoomed,
+        edge: view.loaded.config.terminal.edge,
+    })
 }
 
 /// Where the parts of a Thread's View go.
@@ -256,6 +271,7 @@ pub(crate) fn conversation_size(view: &ViewState<'_>, size: Size) -> Size {
     let body = |view: &ViewState<'_>| Shell::new(view, whole(size)).main.and_then(|it| it.body);
     let body = body(view).or_else(|| {
         let mut view = *view;
+        view.tab = &CONVERSATION;
         view.focus = Focus::Composer;
         body(&view)
     });
@@ -276,15 +292,26 @@ pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
         && conversation.is_some_and(|area| !area.is_empty())
 }
 
-/// The conversation's terminal Pane on a screen of this size, if it shows.
-fn terminal_pane<'a>(view: &ViewState<'a>, size: Size) -> Option<(&'a TerminalId, PlacedPane)> {
-    let id = view.conversation_pane()?;
-    Some((id, Shell::new(view, whole(size)).main?.pane?))
+/// The terminal Panes that show on a screen of this size.
+fn terminal_panes(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, PlacedPane)> {
+    let main = Shell::new(view, whole(size)).main;
+    let panes = main.into_iter().flat_map(|main| main.panes);
+    let panes = panes.filter_map(|placed| match &placed.pane {
+        Pane::Terminal(id) => Some((id.clone(), placed)),
+        Pane::Conversation | Pane::Placeholder => None,
+    });
+    panes.collect()
+}
+
+/// The Pane that a move from the focused one goes to, on a screen of this size.
+pub(crate) fn neighbour(view: &ViewState<'_>, size: Size, towards: Direction) -> Option<Neighbour> {
+    let area = Shell::new(view, whole(size)).main?.tab?;
+    geometry(view, area, None)?.neighbour(view.tab_id(), &view.focused_pane(), towards)
 }
 
 /// Whether the conversation's terminal Pane shows on a screen of this size.
 pub(crate) fn shows_terminal_pane(view: &ViewState<'_>, size: Size) -> bool {
-    terminal_pane(view, size).is_some()
+    view.tab_id().is_none() && !terminal_panes(view, size).is_empty()
 }
 
 /// The Terminals that show on a screen of this size, each with the size of its View.
@@ -294,9 +321,9 @@ pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, Te
         let shown = full_screen::view_size(size).map(|size| (full.terminal.clone(), size));
         return shown.into_iter().collect();
     }
-    let pane = terminal_pane(view, size);
-    let shown = pane.and_then(|(id, placed)| Some((id.clone(), pane::view_size(&placed)?)));
-    shown.into_iter().collect()
+    let panes = terminal_panes(view, size).into_iter();
+    let shown = panes.filter_map(|(id, placed)| Some((id, pane::view_size(&placed)?)));
+    shown.collect()
 }
 
 /// How much room copy mode has on a screen of this size.
@@ -306,9 +333,10 @@ pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) 
         CopySource::Terminal(_) if view.full_screen.is_some() => {
             full_screen::screen_area(size).as_size()
         }
-        CopySource::Terminal(_) => {
-            let pane = terminal_pane(view, size);
-            let area = pane.map(|(id, placed)| pane::screen_area(view, id, &placed));
+        CopySource::Terminal(on) => {
+            let mut panes = terminal_panes(view, size).into_iter();
+            let pane = panes.find(|(id, _)| id == on);
+            let area = pane.map(|(id, placed)| pane::screen_area(view, &id, &placed));
             area.unwrap_or_default().as_size()
         }
     }
@@ -324,8 +352,8 @@ pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
     let cursor = match view.full_screen {
         Some(full) => full_screen::cursor(view, full, size),
         None => {
-            let pane = terminal_pane(view, size);
-            pane.and_then(|(id, placed)| pane::cursor(view, id, &placed))
+            let mut panes = terminal_panes(view, size).into_iter();
+            panes.find_map(|(id, placed)| pane::cursor(view, &id, &placed))
         }
     };
     cursor.map_or(SetCursorStyle::DefaultUserShape, |(_, style)| style)
@@ -365,9 +393,8 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     if main.header.contains(at) {
         return bars::hit_header(view, &shell, main.header, at);
     }
-    let pane = main.pane.as_ref();
-    if pane.is_some_and(|pane| pane.area.contains(at)) {
-        return Some(Hit::Terminal);
+    if let Some(placed) = main.panes.iter().find(|placed| placed.area.contains(at)) {
+        return Some(Hit::Pane(placed.pane.clone()));
     }
     let body = main.body.filter(|body| body.contains(at))?;
     match view.view {
@@ -452,8 +479,13 @@ fn draw_shell(frame: &mut Frame<'_>, view: &ViewState<'_>) {
                 Some(_) => draw_page(frame, view, body),
             }
         }
-        if let Some((id, placed)) = view.conversation_pane().zip(main.pane.as_ref()) {
-            pane::draw(frame, view, id, placed);
+        for placed in &main.panes {
+            match &placed.pane {
+                Pane::Terminal(id) => pane::draw(frame, view, id, placed),
+                Pane::Placeholder => draw_placeholder(frame, view, placed.area),
+                // It is the body.
+                Pane::Conversation => {}
+            }
         }
     }
     if let Some(area) = shell.panel {
@@ -699,6 +731,13 @@ fn draw_page(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     if let Some(page) = view.outline(is_narrow(frame.area().as_size())) {
         outline::draw(frame, &page, view.page_state.selection.as_ref(), inner);
     }
+}
+
+/// What stands in for a Tab of a kind that this `stead` doesn't know.
+fn draw_placeholder(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+    let (edge, inner) = page_areas(area);
+    draw_edge(frame, edge, view.focus == Focus::Placeholder);
+    frame.render_widget(Line::from(NEEDS_NEWER).dim(), inner);
 }
 
 /// The right panel, which is the diff's place.

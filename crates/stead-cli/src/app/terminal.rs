@@ -12,12 +12,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ratatui::crossterm::event::KeyEvent;
-use stead_protocol::layout::{TabId, TabKind};
+use stead_protocol::layout::TabId;
 use stead_protocol::request::{ErrorCode, RequestBody, RequestError};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalPalette, TerminalSize};
 
 use super::index::{Index, TerminalRecord, TerminalState};
+use super::tabs::terminals_in;
 use super::{App, ConnectionState, Effect, Exit, Focus, Topic, ViewState};
 use crate::config::Osc52;
 use crate::keymap::{Action, Context};
@@ -224,12 +225,7 @@ impl<'a> ViewState<'a> {
                 let pane = layout.conversation_pane.iter();
                 pane.map(|pane| &pane.terminal).collect()
             }
-            Some(id) => match &layout.tabs.iter().find(|it| it.id == *id)?.kind {
-                TabKind::Terminal { root, .. } => {
-                    root.panes().into_iter().map(|pane| &pane.pane).collect()
-                }
-                TabKind::Unknown { .. } => Vec::new(),
-            },
+            Some(id) => terminals_in(layout.tabs.iter().find(|it| it.id == *id)?),
         };
         let seen = terminals.iter().map(|id| self.terminals.seen.get(id));
         seen.filter_map(|seen| seen?.mark).max()
@@ -325,11 +321,15 @@ impl App {
 
     /// Attaches the Terminals that show now, and detaches those that no longer do.
     pub(super) fn sync_terminals(&mut self) -> Vec<Effect> {
-        if self.focus == Focus::Terminal && self.view().conversation_pane().is_none() {
-            self.set_focus(self.main_region());
+        let mut effects: Vec<_> = self.follow_layout().into_iter().collect();
+        let view = self.view();
+        let mut shown = render::terminals(&view, self.size);
+        let mut seen: Vec<TerminalId> = shown.iter().map(|(id, _)| id.clone()).collect();
+        // A terminal Tab that shows is seen whole, though a Pane that covers it hides the others.
+        if !shown.is_empty() && view.full_screen.is_none() && view.tab_id().is_some() {
+            seen = view.terminals_of_tab().into_iter().cloned().collect();
         }
-        let mut shown = render::terminals(&self.view(), self.size);
-        for (id, _) in &shown {
+        for id in &seen {
             if let Some(seen) = self.terminals.seen.get_mut(id) {
                 seen.mark = None;
             }
@@ -337,7 +337,7 @@ impl App {
         // Steady would only refuse to attach those.
         shown.retain(|(id, _)| self.index.terminal(id).is_none_or(|it| it.attachable));
         // First, since a Pane that loses the focus may no longer show.
-        let mut effects = self.tell_focus();
+        effects.extend(self.tell_focus());
         self.terminals.views.retain(|id, view| {
             let is_shown = shown.iter().any(|(it, _)| it == id);
             // One that is due gets its subscription first, so that it can be ended.
@@ -439,8 +439,8 @@ impl App {
         self.terminals.views.retain(|_, view| !view.is_refused());
     }
 
-    /// The Terminal that keys go to: the one over the whole screen, or else the one in the
-    /// conversation's Pane if that has the focus.
+    /// The Terminal that keys go to: the one over the whole screen, or else the one in the Pane that
+    /// has the focus, if one has.
     pub(super) fn focused_terminal(&self) -> Option<&TerminalId> {
         if let Some(full) = &self.full_screen {
             return Some(&full.terminal);
@@ -448,7 +448,10 @@ impl App {
         // `view` asks for this, so it can't be asked.
         let thread = self.thread.as_ref();
         let thread = thread.filter(|_| self.focus == Focus::Terminal)?;
-        self.layouts.conversation_pane(&self.index, &thread.id)
+        match self.tab_id() {
+            None => self.layouts.conversation_pane(&self.index, &thread.id),
+            Some(_) => self.focused_in_tab(),
+        }
     }
 
     /// Whether the focused Terminal's program has ended.
@@ -543,7 +546,7 @@ impl App {
         told.collect()
     }
 
-    /// Restarts the focused Terminal, or closes it, unless Steady was asked to already.
+    /// Restarts the focused Terminal, or closes it, once its program has ended.
     pub(super) fn ask_of_terminal(
         &self,
         request: impl FnOnce(TerminalId) -> RequestBody,
@@ -551,9 +554,7 @@ impl App {
         if !self.is_on_ended_terminal() {
             return None;
         }
-        let request = request(self.focused_terminal()?.clone());
-        let is_asked = self.unanswered.values().any(|body| *body == request);
-        (!is_asked).then_some(Effect::Request(request))
+        self.ask_once(request(self.focused_terminal()?.clone()))
     }
 
     /// Takes the outer terminal's colours, for Steady to answer programs with.

@@ -192,14 +192,22 @@ fn both_presets_have_the_keys_of_stead_terminals_and_reserve_those_not_built_yet
     for (keymap, prefix) in [(vim(), "C-Space"), (emacs(), "C-z")] {
         for (key, action) in PANE_KEYS {
             assert_global(&keymap, &[(&format!("{prefix} {key}"), *action)]);
-            let is_built = matches!(
+            let is_missing = matches!(
                 action,
-                Action::CopyMode
-                    | Action::ToggleTerminalPane
-                    | Action::SplitBeside
-                    | Action::SplitBelow
+                Action::MovePaneToNewTab
+                    | Action::ShowTab(_)
+                    | Action::RenameTab
+                    | Action::CloseTab
+                    | Action::ResizeMode
+                    | Action::QuickSelect
+                    | Action::EditScrollback
+                    | Action::LastPane
+                    | Action::SwapPaneLeft
+                    | Action::SwapPaneDown
+                    | Action::SwapPaneUp
+                    | Action::SwapPaneRight
             );
-            assert_eq!(action.is_reserved(), !is_built, "{action:?}");
+            assert_eq!(action.is_reserved(), is_missing, "{action:?}");
         }
     }
     assert_global(
@@ -287,9 +295,8 @@ fn every_vim_alt_chord_has_a_prefix_form() {
             assert!(has_prefix_form, "{entry:?}");
         }
     }
-    // Those of Threads, Projects, the sidebar and the conversation's Pane. The others are in the
-    // table above.
-    assert_eq!(chords, 20);
+    // All but the one that moves a Pane to a new Tab, which isn't built yet.
+    assert_eq!(chords, 28);
 }
 
 #[test]
@@ -691,8 +698,8 @@ fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
         Some("C-Space o               Thread options")
     );
     assert_eq!(line("Focus the conversation"), None);
-    // Nothing carries this out before #130.
-    assert_eq!(line("Zoom the Pane"), None);
+    // Nothing carries this out yet.
+    assert_eq!(line("Resize Panes"), None);
 }
 
 #[test]

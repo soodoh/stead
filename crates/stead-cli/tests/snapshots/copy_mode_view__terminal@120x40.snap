@@ -40,4 +40,4 @@ source: crates/stead-cli/tests/copy_mode_view.rs
 " ◎ Issues                        │Compiling crate-29 v0.0.0                                                             "
 " ▤ Usage                         │error in crate-30 v0.0.0                                                              "
 " ⚙ Settings                      │$                                                                                     "
-" stead  ● local  1/1   1 󰍪                                                                                      F1 keys "
+" stead  ● local  1/1   1 󰍪  2 shell                                                                             F1 keys "

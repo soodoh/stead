@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/terminal_tabs.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"┃ This Tab needs a newer stead                              "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+" stead  ● local  1/1   1 󰍪  2 fish  3 Tab  4 fish   F1 keys "

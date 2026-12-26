@@ -3,8 +3,6 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
-
 use common::app_driver::{AppDriver, SIZES, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{assert_hides, assert_shows, click_on, control, is_response};
@@ -15,7 +13,6 @@ use stead_cli::config::{ClientState, ThreadPanes};
 use stead_cli::geometry::Pane;
 use stead_client::ClientEvent;
 use stead_protocol::layout::{SplitDirection, TabId, ThreadLayout};
-use stead_protocol::project::ProjectId;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::Stream;
 use stead_protocol::terminal::{
@@ -29,26 +26,8 @@ fn is_detached(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::Unsubscribed { .. })
 }
 
-fn is_thread_log(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::ThreadLogSnapshot { .. })
-}
-
-/// `stead` on a Device that remembers `state`, with the Thread open.
-fn open_on(steady: &FakeSteady, state: ClientState, config: &str) -> Driver {
-    let mut driver = AppDriver::new(SteadTui::on_device(CWD, state), steady.client());
-    driver.save_config(config);
-    driver.tick();
-    driver.wait_for(is_thread_log);
-    driver
-}
-
 fn open(steady: &FakeSteady) -> Driver {
     open_on(steady, ClientState::default(), "")
-}
-
-fn prefix(driver: &mut Driver, key: char) {
-    driver.key(control(' '));
-    driver.key(KeyCode::Char(key));
 }
 
 fn shown(revision: u64) -> ThreadLayout {
@@ -65,76 +44,6 @@ fn renamed(mut layout: ThreadLayout) -> ThreadLayout {
     value["tabs"][0]["name"] = "build".into();
     layout = serde_json::from_value(value).unwrap();
     layout
-}
-
-/// What another Device does to the layout, or Steady itself.
-fn put_and_tell(steady: &FakeSteady, driver: &mut Driver, layout: ThreadLayout) {
-    put_layout(steady, layout);
-    driver.wait_for(is_change);
-}
-
-/// A Steady that keeps the document, and answers edits by comparing revisions. It tells the index
-/// only when a test does.
-fn storing(steady: &FakeSteady, layout: ThreadLayout) -> Arc<Mutex<ThreadLayout>> {
-    put_layout(steady, layout.clone());
-    let stored = Arc::new(Mutex::new(layout));
-    let answering = Arc::clone(&stored);
-    steady.respond_with(move |body, _| {
-        let RequestBody::OpenItemsLayoutEdit {
-            base_revision,
-            layout,
-            ..
-        } = body
-        else {
-            return None;
-        };
-        let mut stored = answering.lock().unwrap();
-        Some(Outcome::Result(if *base_revision == stored.revision {
-            *stored = (**layout).clone();
-            stored.revision = base_revision + 1;
-            ResponseBody::OpenItemsLayoutEdited {
-                revision: stored.revision,
-            }
-        } else {
-            ResponseBody::OpenItemsLayoutConflict {
-                latest: Box::new(stored.clone()),
-            }
-        }))
-    });
-    stored
-}
-
-fn edit(base: ThreadLayout) -> RequestBody {
-    RequestBody::OpenItemsLayoutEdit {
-        project_id: ProjectId::new(PROJECT),
-        thread_id: ThreadId::new(THREAD),
-        base_revision: base.revision,
-        layout: Box::new(base),
-    }
-}
-
-/// The requests about Terminals and layouts, so far. Attaches aren't among them.
-fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
-    let requests = steady.requests().into_iter().map(|request| request.body);
-    let is_about_terminals = |body: &RequestBody| {
-        matches!(
-            body,
-            RequestBody::TerminalOpen(_)
-                | RequestBody::TerminalClose { .. }
-                | RequestBody::OpenItemsLayoutEdit { .. }
-        )
-    };
-    requests.filter(is_about_terminals).collect()
-}
-
-/// Waits until Steady has got this many of them, and returns them.
-#[track_caller]
-fn asked_until(steady: &FakeSteady, count: usize) -> Vec<RequestBody> {
-    let asked = common::wait_for(|| {
-        let asked = asked(steady);
-        (asked.len() >= count).then_some(asked)
-    });
-    asked.expect("the requests arrive")
 }
 
 /// The sizes that Views were attached with, so far.
@@ -170,13 +79,6 @@ fn open_in_pane() -> RequestBody {
         placement: Some(TerminalOpenPlacement::ConversationPane),
         ..TerminalOpen::default()
     }))
-}
-
-/// What the Device remembers of the Thread's Panes.
-fn remembered(driver: &Driver) -> ThreadPanes {
-    let state = driver.app().remembered();
-    let panes = state.thread_panes.get(&ThreadId::new(THREAD));
-    panes.cloned().unwrap_or_default()
 }
 
 fn terminal_pane() -> Pane {
