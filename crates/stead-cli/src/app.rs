@@ -1465,9 +1465,12 @@ impl App {
             }
             self.focus = focus;
             self.awaited_pane = None;
-            self.copying = None;
             self.page_state.is_searching = false;
-            self.pending = Pending::default();
+            // Under a full-screen View, copy mode and the keys pressed so far are that View's.
+            if self.full_screen.is_none() {
+                self.copying = None;
+                self.pending = Pending::default();
+            }
         }
     }
 

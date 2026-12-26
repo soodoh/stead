@@ -119,7 +119,10 @@ impl App {
                 }
                 Outcome::Paste(text) => self.composer_mut().insert(&text),
                 Outcome::Leave => {
-                    if let Some(copying) = self.copying.take() {
+                    // A full-screen View didn't take the focus from what it covers.
+                    if let Some(copying) = self.copying.take()
+                        && self.full_screen.is_none()
+                    {
                         self.set_focus(copying.back);
                     }
                 }

@@ -103,7 +103,7 @@ pub(super) fn draw(
     }
 }
 
-/// Draws the screen of a Terminal, or why there is none to draw.
+/// Draws the screen of a Terminal, if it has one to show, or else says why not.
 pub(super) fn draw_screen(frame: &mut Frame<'_>, state: PaneState<'_>, area: Rect) {
     match state {
         PaneState::Attaching => say(frame, "Attaching…", area),

@@ -9,8 +9,8 @@ use ratatui::text::Span;
 use stead_protocol::terminal::TerminalSize;
 
 use super::terminal::TerminalView;
-use super::{ACCENT, copy_mode, pane, spread, whole};
-use crate::app::{ConnectionState, CopySource, FullScreen, NoticeKind, PaneState, ViewState};
+use super::{ACCENT, bars, copy_mode, pane, spread, whole};
+use crate::app::{ConnectionState, CopySource, FullScreen, PaneState, ViewState};
 use crate::keymap::{Action, Context};
 use crate::text::one_line;
 
@@ -51,11 +51,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     }
     if let Some(notice) = view.notice {
         let text = format!("  {}", one_line(&notice.text));
-        left.push(match notice.kind {
-            NoticeKind::Error => text.red(),
-            NoticeKind::Prompt => text.yellow().bold(),
-            NoticeKind::Info => text.into(),
-        });
+        left.push(Span::styled(text, bars::notice_style(notice.kind)));
     }
     if let Some(copying) = copying {
         left.push("  ".into());
@@ -77,7 +73,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
 fn right(view: &ViewState<'_>) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if view.after_prefix {
-        spans.extend([" PREFIX ".black().on_yellow().bold(), " ".into()]);
+        spans.extend(bars::prefix_badge());
     }
     let keys = view
         .loaded

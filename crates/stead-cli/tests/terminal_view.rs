@@ -1215,3 +1215,24 @@ fn stopping_a_terminal_that_is_gone_already_says_nothing() {
     driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
     assert_hides(&driver, "no such Terminal");
 }
+
+#[test]
+fn what_changes_behind_a_full_screen_terminal_view_leaves_its_keys_alone() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    // Once the program has ended, the focus goes back to the Pane.
+    focus_pane(&mut driver);
+    start_sign_in(&steady, &mut driver);
+    driver.open_full_screen_terminal(&sign_in(), FULL_SCREEN);
+    driver.wait_for(is_attached);
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('['));
+    // Another Device hides the Pane, so it can't keep the focus.
+    put_layout(&steady, layout(2, Value::Null));
+    driver.wait_for(is_change);
+    for key in ['k', 'V', 'y'] {
+        driver.key(KeyCode::Char(key));
+    }
+    assert_eq!(driver.copied(), ["> /login"]);
+    assert_eq!(steady.terminal_inputs(), []);
+}

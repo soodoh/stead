@@ -6,7 +6,7 @@
 //! Environment index, which is also where its Tab's marks come from.
 //!
 //! One Terminal can be shown over the whole screen, which then has every key but `stead`'s own.
-//! It covers the rest until its program ends.
+//! It covers the rest until its program ends or the user stops it.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -295,7 +295,7 @@ impl App {
     /// Carries out an action while a Terminal shows over the whole screen.
     pub(super) fn full_screen_action(&mut self, action: Action) -> Vec<Effect> {
         match action {
-            // Its key, since closing a Pane is what ends a program elsewhere.
+            // The key that closes a Pane, which ends its program.
             Action::ClosePane => {
                 let terminal = self.full_screen.as_ref().map(|it| it.terminal.clone());
                 self.close_full_screen();
