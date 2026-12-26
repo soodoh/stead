@@ -7247,8 +7247,9 @@ fn an_imported_auto_compaction_whose_summary_never_ended_ends_its_turn() {
     }
 }
 
-/// An unended user-requested compaction (`auto: false`) after the `tool-calls` step ended, and an
-/// unended automatic compaction taken back by a staged or committed revert, still end no Turn.
+/// An unended user-requested compaction (`auto: false`) after the `tool-calls` step ended ends the
+/// Turn as interrupted in 1.x (it still merges in imported sessions due to #661), and an unended
+/// automatic compaction taken back by a staged or committed revert still ends no Turn.
 #[test]
 fn an_unended_asked_or_reverted_compaction_after_a_tool_call_ends_no_turn() {
     let time = now() - 1000;
@@ -7256,7 +7257,12 @@ fn an_unended_asked_or_reverted_compaction_after_a_tool_call_ends_no_turn() {
         let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
         unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, false);
         let read = turns_after_compaction(&home, &main, time, true, layout);
-        assert_eq!(read, "first next: completed", "auto: false, {layout:?}");
+        let expected = match layout {
+            Layout::V1 => "first: interrupted | next: completed",
+            // 2.6.7 drops the unended summary step; restoring it is tracked in #661.
+            Layout::Imported => "first next: completed",
+        };
+        assert_eq!(read, expected, "auto: false, {layout:?}");
     }
 
     for revert in [Revert::Staged, Revert::Committed] {
@@ -10370,12 +10376,13 @@ fn a_1x_compaction_asked_for_while_an_earlier_one_runs_mid_turn_ends_its_turn() 
 }
 
 /// A prompt was sent during a step that stopped short of an answer, and nothing ran after it. A
-/// compaction asked for later, while opencode was idle, is no part of that run.
+/// compaction asked for later leaves the Turn as it was when the step stopped opencode, and ends
+/// it after a `tool-calls` step that recorded its end (nothing says its run had stopped).
 #[test]
 fn a_1x_compaction_asked_for_after_a_run_stopped_leaves_its_turn_as_it_was() {
     // The step: stopped while it waited to retry, or one opencode died after, or died in.
     for (finish, completed) in [(None, true), (Some("tool-calls"), true), (None, false)] {
-        for (summary, error, _) in summary_endings() {
+        for (summary, error, outcome) in summary_endings() {
             let case = format!("{finish:?}, completed: {completed}, {summary:?}, {error:?}");
             let home = Home::recorded(V1);
             let (main, _) = home.main_and_child();
@@ -10402,17 +10409,14 @@ fn a_1x_compaction_asked_for_after_a_run_stopped_leaves_its_turn_as_it_was() {
             answer_in_1x(&home, &main, "answer", time + 51);
             let events = home.read(&main);
             let ended = outcomes(&events[before..]);
-            // A call's step that records its end doesn't say that opencode stopped, so the next
-            // prompt joins its Turn.
-            if finish.is_some() {
-                assert_eq!(ended, [TurnOutcome::Completed], "{case}");
+            // A call's step that records its end doesn't say that opencode stopped, so the later
+            // compaction ends Turn 1 with its own outcome (`queued` arrived before the step ended).
+            let first = if finish.is_some() {
+                outcome
             } else {
-                assert_eq!(
-                    ended,
-                    [TurnOutcome::Interrupted, TurnOutcome::Completed],
-                    "{case}"
-                );
-            }
+                TurnOutcome::Interrupted
+            };
+            assert_eq!(ended, [first, TurnOutcome::Completed], "{case}");
             check_home(&home.reader());
         }
     }
@@ -11728,10 +11732,9 @@ fn a_dropped_asked_summary_during_an_overflow_compaction_matches_1x() {
     }
 }
 
-/// An idle kept asked summary after a dropped written summary (`overflow: true`, `auto: true`
-/// after `tool-calls`, `went_on_to_answer`, or `finish: "unknown"`) with a waiting prompt sent
-/// during that earlier summary reads as `Quiet`, matching 1.x without prematurely closing or
-/// splitting the Turn.
+/// A kept asked summary after a dropped written summary (`overflow: true`, `auto: true` after
+/// `tool-calls`, `went_on_to_answer`, or `finish: "unknown"`) with a waiting prompt sent during
+/// that earlier summary ends the Turn matching 1.x without leaking summary text.
 #[test]
 fn an_idle_kept_asked_summary_after_a_dropped_written_summary_matches_1x() {
     #[derive(Debug, Clone, Copy)]
@@ -11822,10 +11825,15 @@ fn an_idle_kept_asked_summary_after_a_dropped_written_summary_matches_1x() {
                     }
 
                     let read = turns_after_compaction(&home, &main, time, answered, layout);
-                    let expected = if answered {
-                        "first queued next: completed"
+                    let outcome = if error.is_some() {
+                        "failed"
                     } else {
-                        "first queued: open"
+                        "completed"
+                    };
+                    let expected = if answered {
+                        format!("first queued: {outcome} | next: completed")
+                    } else {
+                        format!("first queued: {outcome}")
                     };
                     assert_eq!(read, expected, "{case}");
                     assert!(
@@ -11924,7 +11932,8 @@ fn a_dropped_going_on_asked_summary_after_an_overflow_compaction_matches_1x() {
             );
         }
 
-        // A prompt sent while the dropped summary was written keeps the later `/compact` idle.
+        // A prompt sent while the dropped summary was written stays before `seen`, so the later
+        // `/compact` completes Turn 1 (when written) or fails it, matching 1.x.
         for (finish, error) in [(Some("stop"), None), (None, Some("APIError"))] {
             for answered in [false, true] {
                 for layout in [Layout::V1, Layout::Imported] {
@@ -11954,10 +11963,15 @@ fn a_dropped_going_on_asked_summary_after_an_overflow_compaction_matches_1x() {
                         );
                     }
                     let read = turns_after_compaction(&home, &main, time, answered, layout);
-                    let expected = if answered {
-                        "first queued next: completed"
+                    let outcome = if error.is_some() {
+                        "failed"
                     } else {
-                        "first queued: open"
+                        "completed"
+                    };
+                    let expected = if answered {
+                        format!("first queued: {outcome} | next: completed")
+                    } else {
+                        format!("first queued: {outcome}")
                     };
                     assert_eq!(read, expected, "{case}");
                     assert!(
@@ -13007,7 +13021,6 @@ const UNWRITTEN_REDONE: &str =
     "1.x keeps an unwritten compaction in its task list and does it again before answering";
 const USER_REDO_STOPS: &str = "a run that does the user's compaction again ends there, unless another message comes meanwhile, which no `AfterCompaction` has";
 const ANSWER_COMPACTED: &str = "the run goes on past an answer that filled the context, but the Turn reads as completed before its next step";
-const ASKED_AFTER_TOOL_CALL: &str = "/compact asked at or after a tool-calls step ended leaves the Turn open and merges the next prompt";
 
 /// Where a Turn ends around a 1.x compaction, for each combination of the step before it, who
 /// asked for it, when it was requested, how its summary step ended, and what follows. Expected
@@ -13178,26 +13191,26 @@ const COMPACTION_BOUNDARIES: &[(
 
         // CalledTool + User + After: `/compact` sent at or after the tool call ended while the run
         // goes on cuts short and ends Turn 1, matching `CalledTool + User + During`.
-        (CalledTool, User, After, Written, After::Nothing, V1Wrong("first: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Written, After::Unanswered, V1Wrong("first: completed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Written, After::Answered, V1Wrong("first: completed | next: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Aborted, After::Nothing, V1Wrong("first: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Aborted, After::Unanswered, V1Wrong("first: interrupted | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Aborted, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Failed, After::Nothing, V1Wrong("first: failed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Failed, After::Unanswered, V1Wrong("first: failed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Failed, After::RedoneOnly, V1Wrong("first: failed | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, TooLarge, After::Nothing, V1Wrong("first: failed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, TooLarge, After::Unanswered, V1Wrong("first: failed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, TooLarge, After::Answered, V1Wrong("first: failed | next: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, CutOff, After::Nothing, V1Wrong("first: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, CutOff, After::Unanswered, V1Wrong("first: interrupted | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, CutOff, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Written, After::Nothing, Right("first: completed", Idle), Same),
+        (CalledTool, User, After, Written, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (CalledTool, User, After, Written, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (CalledTool, User, After, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, User, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, After, Aborted, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, After, Failed, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, User, After, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, After, Failed, After::RedoneOnly, Right("first: failed | next: interrupted", Idle), Same),
+        (CalledTool, User, After, TooLarge, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, User, After, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, After, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), Same),
+        (CalledTool, User, After, CutOff, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, User, After, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, After, CutOff, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), Same),
         (CalledTool, User, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, User, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, User, After, Died, After::Nothing, Right("first: open", Idle), Same),
-        (CalledTool, User, After, Died, After::Unanswered, V1Wrong("first: interrupted | next: open", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Died, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(661))),
+        (CalledTool, User, After, Died, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), ImportWrong(Issue(661))),
 
         // CalledTool + User + BeforeNextStep: `second` joined Turn 1, then `/compact` ended Turn 1.
         (CalledTool, User, BeforeNextStep, Written, After::Nothing, Right("first second: interrupted", Idle), Same),

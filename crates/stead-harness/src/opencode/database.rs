@@ -1136,10 +1136,7 @@ impl<'a> Database<'a> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum AskedClassification {
             /// Prior step continues (`ToolCalls` or summarized overflow).
-            Continuing {
-                has_open_turn: bool,
-                completes: bool,
-            },
+            Continuing { completes: bool },
             /// `OpenTurn::Unanswered { completes: false }`.
             Unanswered,
             /// `OpenTurn::Answered`: ends the run only when `ended` is `Some` and
@@ -1398,10 +1395,7 @@ impl<'a> Database<'a> {
                                 return AskedClassification::Quiet;
                             };
                             AskedClassification::Continuing {
-                                has_open_turn: asked_at < seen
-                                    || last_waiting_at.is_some_and(|sent| sent >= seen),
-                                completes: asked_at < seen
-                                    && last_waiting_at.is_none_or(|sent| sent < seen),
+                                completes: last_waiting_at.is_none_or(|sent| sent < seen),
                             }
                         }
                         (StepKind::CutOff, false) => {
@@ -1881,17 +1875,7 @@ impl<'a> Database<'a> {
                         }
                     };
                     match classification {
-                        AskedClassification::Continuing {
-                            has_open_turn,
-                            completes,
-                        } => {
-                            if !has_open_turn {
-                                if is_kept {
-                                    asked_summaries
-                                        .insert(message.id.clone(), AskedSummaryOutcome::Quiet);
-                                }
-                                continue;
-                            }
+                        AskedClassification::Continuing { completes } => {
                             // A dropped unended summary is left to #661, but one that goes on
                             // still moves `seen` on, as in `open_turn_at_compaction`.
                             record_precomputed(PrecomputedPolicy {

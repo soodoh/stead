@@ -31,12 +31,14 @@
 //! - In 1.x, a compaction that opencode starts itself is part of the Turn. Until it writes its
 //!   summary, its summary step ends or holds open the Turn as another step would, with none of
 //!   its text told. One that the user asked for opens no Turn. It ends one at its summary step if
-//!   the run took the request while it was still going, as during a tool call or an earlier
-//!   compaction, or if it leaves a prompt or report unanswered, as when a run does a stopped
-//!   compaction again. A written summary completes a Turn whose run was still going and got no
-//!   prompt since, and otherwise leaves it interrupted. A summary step that wrote none ends the
-//!   Turn as it ended. After an answer, a compaction that the user asked for leaves the Turn as
-//!   the answer did, however the compaction ended.
+//!   its run had not stopped (during or after a step that called a tool with none turned down, or
+//!   during or after a compaction for an overflowed step that wrote its summary), if the run took
+//!   the request while an earlier compaction still ran, or if it leaves a prompt or report
+//!   unanswered, as when a run does a stopped compaction again. A written summary completes a Turn
+//!   whose run had not stopped and got no prompt or report once its step (or an earlier summary)
+//!   ended, and otherwise leaves it interrupted. A summary step that wrote none ends the Turn as
+//!   it ended. After an answer, a compaction that the user asked for leaves the Turn as the answer
+//!   did, however the compaction ended.
 //! - 2.x's import leaves out the summary step that answers a compaction's request. When opencode
 //!   started the compaction and its summary step ended without writing a summary (after a step that
 //!   overflowed the context, or one that called a tool and had none turned down), the step before
@@ -48,10 +50,10 @@
 //!   the Turn reads as in 1.x. When a later prompt or waking report runs an automatic compaction
 //!   that wrote no summary, or a compaction that the user asked for, before its first step, an
 //!   imported session reads the summary step from 1.x's rows too, so that Turn ends (or stays open
-//!   if opencode died) as in 1.x. When the user asked for one while a step that called a tool (and
-//!   had none turned down) still ran, while a compaction after an overflowed step that wrote its
-//!   summary ran, or while a later compaction of its run did, and the summary step ended, an
-//!   imported session reads the summary step from 1.x's rows so the Turn ends there too. Any 1.x
+//!   if opencode died) as in 1.x. When the user asked for one during or after a step that called a
+//!   tool (and had none turned down) or a compaction after an overflowed step that wrote its
+//!   summary, or while a later compaction of its run ran, and the summary step ended, an imported
+//!   session reads the summary step from 1.x's rows so the Turn ends there too. Any 1.x
 //!   `summary: true` step that 2.x kept (such as a redone compaction's) is read from 1.x's rows
 //!   too, so none of its text or parts is told and a redone manual compaction ends its Turn as in
 //!   1.x. Once 2.x has imported the session, an answer's Turn reads as the answer left
