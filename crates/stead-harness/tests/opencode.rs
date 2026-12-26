@@ -5828,7 +5828,8 @@ fn a_waiting_message_before_a_stopped_auto_compaction_matches_1x() {
 
         // Trigger (4): Same-millisecond `second(t+16)` and `summary1(t+16..t+16, APIError)`
         // (`"msg_second" < "msg_summary1"`), plus post-step `second(t+11)` before `summary1`
-        // (which also verifies `CutOff`'s `cut_off` flag is cleared by `summarized_overflow`).
+        // (which also verifies `CutOff`'s `cut_off` flag is cleared by
+        // `Compaction::OverflowExplained`).
         for (case, second_at, summary_created, summary_ended) in [
             ("same_ms", time + 16, time + 16, time + 16),
             ("post_step_before_summary", time + 11, time + 13, time + 60),
@@ -5920,6 +5921,457 @@ fn a_waiting_message_before_a_stopped_auto_compaction_matches_1x() {
                 "chained overflow error: {step_name}, {layout:?}"
             );
         }
+    }
+}
+
+/// An `overflow: true` automatic compaction after a cut-off summary step clears `cut_off` on the
+/// prior step (including one mutated in place by `Compaction::Stopped { error: None }`) across
+/// written, kept, ended unwritten, and unended summary shapes, while a duplicate kept summary for
+/// an earlier overflow request does not clear a later cut-off summary.
+#[test]
+fn a_chained_overflow_compaction_after_a_cut_off_summary_matches_1x() {
+    let old = now() - 24 * 60 * 60 * 1000;
+    let add_prior_step =
+        |home: &Home, main: &NativeSessionId, finish: Option<&str>, ended: i64, layout: Layout| {
+            let v1_step = json!({
+                "role": "assistant", "finish": finish,
+                "time": {"created": old + 1, "completed": ended},
+            });
+            say_in_1x(home, main, "last", old + 1, &v1_step);
+            home.execute(&format!(
+                "INSERT INTO part VALUES ('prt_last_0', 'msg_last', '{main}', {}, {}, \
+             '{{\"type\":\"step-start\"}}')",
+                old + 1,
+                old + 1,
+            ));
+            if layout == Layout::Imported {
+                add_to_2x(
+                    home,
+                    main,
+                    "last",
+                    "assistant",
+                    old + 1,
+                    &json!({
+                        "finish": finish, "content": [],
+                        "time": {"created": old + 1, "completed": ended + 5},
+                    }),
+                );
+            }
+        };
+    let read_turns_and_errors =
+        |home: &Home, main: &NativeSessionId, layout: Layout| -> (String, Vec<String>) {
+            if layout == Layout::V1 {
+                home.execute(&format!("UPDATE session SET time_updated = {old}"));
+            }
+            let events = check_session(&home.reader(), main);
+            let errors = events
+                .iter()
+                .filter_map(|SessionEvent { event, .. }| match &event.kind {
+                    EventKind::TurnFinished {
+                        outcome: TurnOutcome::Failed { error },
+                    } => Some(error.clone()),
+                    _ => None,
+                })
+                .collect();
+            (turns_from(&events, "first"), errors)
+        };
+
+    for (step_name, finish, overflow1) in [
+        ("tool_calls", Some("tool-calls"), false),
+        ("cutoff_overflow", None, true),
+    ] {
+        // (1) Written chained overflow after `Compaction::Stopped { error: None }`:
+        // (1a) followed by `third` + `ans3`, (1b) with nothing after, and (1c) with a `/compact`
+        // asked during `summary2` (`compact3` + `second` + kept `summary3`).
+        for (tail, expected) in [
+            ("followed_by_third", "first third: completed"),
+            ("nothing_after", "first: open"),
+            (
+                "asked_during_summary2",
+                "first second: completed | third: completed",
+            ),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = empty_home(layout);
+                say(&home, &main, "first", old, layout);
+                add_prior_step(&home, &main, finish, old + 10, layout);
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact1",
+                    old + 11,
+                    &json!({"type": "compaction", "auto": true, "overflow": overflow1}),
+                );
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "summary1",
+                    Some("compact1"),
+                    (old + 12, Some(old + 20), old + 20),
+                    (None, None),
+                    &[],
+                );
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact2",
+                    old + 25,
+                    &json!({"type": "compaction", "auto": true, "overflow": true}),
+                );
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "summary2",
+                    Some("compact2"),
+                    (old + 26, Some(old + 30), old + 30),
+                    (Some("stop"), None),
+                    &[],
+                );
+                if layout == Layout::Imported {
+                    add_to_2x(
+                        &home,
+                        &main,
+                        "compact1",
+                        "compaction",
+                        old + 11,
+                        &json!({"time": {"created": old + 11}}),
+                    );
+                    add_to_2x(
+                        &home,
+                        &main,
+                        "compact2",
+                        "compaction",
+                        old + 25,
+                        &json!({"time": {"created": old + 25}}),
+                    );
+                }
+                match tail {
+                    "followed_by_third" => {
+                        say(&home, &main, "third", old + 200, layout);
+                        answer(&home, &main, "ans3", old + 201, layout);
+                    }
+                    "nothing_after" => {}
+                    "asked_during_summary2" => {
+                        send_part_in_1x(
+                            &home,
+                            &main,
+                            "compact3",
+                            old + 27,
+                            &json!({"type": "compaction", "auto": false}),
+                        );
+                        say(&home, &main, "second", old + 28, layout);
+                        add_1x_summary_row(
+                            &home,
+                            &main,
+                            "summary3",
+                            Some("second"),
+                            (old + 35, Some(old + 36), old + 36),
+                            (Some("stop"), None),
+                            &[],
+                        );
+                        if layout == Layout::Imported {
+                            add_kept_summary_to_2x(
+                                &home,
+                                &main,
+                                "summary3",
+                                (old + 35, old + 36),
+                                (Some("stop"), None),
+                            );
+                        }
+                        say(&home, &main, "third", old + 200, layout);
+                        answer(&home, &main, "ans3", old + 201, layout);
+                    }
+                    _ => unreachable!(),
+                }
+                let (turns, errors) = read_turns_and_errors(&home, &main, layout);
+                assert_eq!(
+                    turns, expected,
+                    "(1) written chained overflow ({tail}): {step_name}, {layout:?}"
+                );
+                assert!(
+                    errors.is_empty(),
+                    "(1) unexpected error ({tail}): {errors:?}, {step_name}, {layout:?}"
+                );
+            }
+        }
+
+        // (2) Ended unwritten chained overflow after `Compaction::Stopped { error: None }` with
+        // a Prompt, Report, or Subtask between `summary1` and `compact2`.
+        for (wait_kind, expected) in [
+            (Next::Prompt, "first second: failed | third: completed"),
+            (Next::Report, "first: failed | third: completed"),
+            (Next::Command, "first: failed | third: completed"),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = empty_home(layout);
+                say(&home, &main, "first", old, layout);
+                add_prior_step(&home, &main, finish, old + 10, layout);
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact1",
+                    old + 11,
+                    &json!({"type": "compaction", "auto": true, "overflow": overflow1}),
+                );
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "summary1",
+                    Some("compact1"),
+                    (old + 12, Some(old + 20), old + 20),
+                    (None, None),
+                    &[],
+                );
+                match wait_kind {
+                    Next::Prompt => say(&home, &main, "second", old + 22, layout),
+                    Next::Report => report(&home, &main, "rep", old + 22, layout),
+                    Next::Command => command_in_1x(&home, &main, "cmd", old + 22),
+                }
+                send_part_in_1x(
+                    &home,
+                    &main,
+                    "compact2",
+                    old + 25,
+                    &json!({"type": "compaction", "auto": true, "overflow": true}),
+                );
+                add_1x_summary_row(
+                    &home,
+                    &main,
+                    "summary2",
+                    Some("compact2"),
+                    (old + 26, Some(old + 60), old + 60),
+                    (None, Some("APIError")),
+                    &[],
+                );
+                say(&home, &main, "third", old + 200, layout);
+                answer(&home, &main, "ans3", old + 201, layout);
+                let (turns, errors) = read_turns_and_errors(&home, &main, layout);
+                assert_eq!(
+                    turns, expected,
+                    "(2) ended unwritten chained overflow ({wait_kind:?}): {step_name}, {layout:?}"
+                );
+                assert_eq!(
+                    errors,
+                    ["Overloaded"],
+                    "(2) error ({wait_kind:?}): {step_name}, {layout:?}"
+                );
+            }
+        }
+
+        // (3b) Unended (`ended: None`) chained overflow after `Compaction::Stopped { error: None }`
+        // with a waiting message between `summary1` and `compact2`.
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = empty_home(layout);
+            say(&home, &main, "first", old, layout);
+            add_prior_step(&home, &main, finish, old + 10, layout);
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact1",
+                old + 11,
+                &json!({"type": "compaction", "auto": true, "overflow": overflow1}),
+            );
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary1",
+                Some("compact1"),
+                (old + 12, Some(old + 20), old + 20),
+                (None, None),
+                &[],
+            );
+            say(&home, &main, "second", old + 22, layout);
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact2",
+                old + 25,
+                &json!({"type": "compaction", "auto": true, "overflow": true}),
+            );
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary2",
+                Some("compact2"),
+                (old + 26, None, old + 26),
+                (None, None),
+                &[],
+            );
+            say(&home, &main, "third", old + 200, layout);
+            answer(&home, &main, "ans3", old + 201, layout);
+            let (turns, errors) = read_turns_and_errors(&home, &main, layout);
+            assert_eq!(
+                turns, "first second: interrupted | third: completed",
+                "(3b) unended chained overflow after Compaction::Stopped: {step_name}, {layout:?}"
+            );
+            assert!(
+                errors.is_empty(),
+                "(3b) unexpected error: {errors:?}, {step_name}, {layout:?}"
+            );
+        }
+
+        // (4a) Kept unwritten `summary2` for `compact2(overflow: true)` after
+        // `Compaction::Stopped { error: None }` + waiting `second` clears `cut_off`.
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = empty_home(layout);
+            say(&home, &main, "first", old, layout);
+            add_prior_step(&home, &main, finish, old + 10, layout);
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact1",
+                old + 11,
+                &json!({"type": "compaction", "auto": true, "overflow": overflow1}),
+            );
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary1",
+                Some("compact1"),
+                (old + 12, Some(old + 20), old + 20),
+                (None, None),
+                &[],
+            );
+            say(&home, &main, "second", old + 22, layout);
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact2",
+                old + 25,
+                &json!({"type": "compaction", "auto": true, "overflow": true}),
+            );
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary2",
+                Some("compact2"),
+                (old + 26, Some(old + 60), old + 60),
+                (None, Some("APIError")),
+                &[],
+            );
+            if layout == Layout::Imported {
+                add_kept_summary_to_2x(
+                    &home,
+                    &main,
+                    "summary2",
+                    (old + 26, old + 60),
+                    (None, Some("APIError")),
+                );
+            }
+            say(&home, &main, "third", old + 200, layout);
+            answer(&home, &main, "ans3", old + 201, layout);
+            let (turns, errors) = read_turns_and_errors(&home, &main, layout);
+            assert_eq!(
+                turns, "first second: failed | third: completed",
+                "(4a) kept unwritten chained overflow: {step_name}, {layout:?}"
+            );
+            assert_eq!(
+                errors,
+                ["Overloaded"],
+                "(4a) error: {step_name}, {layout:?}"
+            );
+        }
+    }
+
+    // (3a) Unended (`ended: None`) chained overflow after a restored `CutOff` summary with a
+    // waiting message between `summary1` and `compact2`.
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = empty_home(layout);
+        say(&home, &main, "first", old, layout);
+        answer(&home, &main, "ans1", old + 1, layout);
+        say(&home, &main, "second", old + 10, layout);
+        send_part_in_1x(
+            &home,
+            &main,
+            "compact1",
+            old + 11,
+            &json!({"type": "compaction", "auto": true}),
+        );
+        add_1x_summary_row(
+            &home,
+            &main,
+            "summary1",
+            Some("compact1"),
+            (old + 12, Some(old + 20), old + 20),
+            (None, None),
+            &[],
+        );
+        say(&home, &main, "second2", old + 22, layout);
+        send_part_in_1x(
+            &home,
+            &main,
+            "compact2",
+            old + 25,
+            &json!({"type": "compaction", "auto": true, "overflow": true}),
+        );
+        add_1x_summary_row(
+            &home,
+            &main,
+            "summary2",
+            Some("compact2"),
+            (old + 26, None, old + 26),
+            (None, None),
+            &[],
+        );
+        say(&home, &main, "third", old + 200, layout);
+        answer(&home, &main, "ans3", old + 201, layout);
+        let (turns, errors) = read_turns_and_errors(&home, &main, layout);
+        assert_eq!(
+            turns, "first: completed | second second2: interrupted | third: completed",
+            "(3a) unended chained overflow after restored CutOff summary: {layout:?}"
+        );
+        assert!(errors.is_empty(), "(3a) unexpected error: {errors:?}");
+    }
+
+    // (4b) Control: a duplicate kept summary sharing an earlier `compact1(overflow: true)` that
+    // came *before* `summary1a(CutOff)` must not clear `summary1a`'s `cut_off`.
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = empty_home(layout);
+        say(&home, &main, "first", old, layout);
+        add_prior_step(&home, &main, None, old + 10, layout);
+        send_part_in_1x(
+            &home,
+            &main,
+            "compact1",
+            old + 11,
+            &json!({"type": "compaction", "auto": true, "overflow": true}),
+        );
+        add_1x_summary_row(
+            &home,
+            &main,
+            "summary1a",
+            Some("compact1"),
+            (old + 12, Some(old + 20), old + 20),
+            (None, None),
+            &[],
+        );
+        say(&home, &main, "second", old + 22, layout);
+        add_1x_summary_row(
+            &home,
+            &main,
+            "summary1b",
+            Some("compact1"),
+            (old + 26, Some(old + 60), old + 60),
+            (None, Some("APIError")),
+            &[],
+        );
+        if layout == Layout::Imported {
+            add_kept_summary_to_2x(
+                &home,
+                &main,
+                "summary1b",
+                (old + 26, old + 60),
+                (None, Some("APIError")),
+            );
+        }
+        say(&home, &main, "third", old + 200, layout);
+        answer(&home, &main, "ans3", old + 201, layout);
+        let (turns, errors) = read_turns_and_errors(&home, &main, layout);
+        assert_eq!(
+            turns, "first: interrupted | second: failed | third: completed",
+            "(4b) duplicate kept summary for earlier overflow: {layout:?}"
+        );
+        assert_eq!(errors, ["Overloaded"], "(4b) error: {layout:?}");
     }
 }
 

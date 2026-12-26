@@ -491,11 +491,14 @@ enum Compaction {
     /// as a step of its own. One written after another step says nothing of that step.
     OverflowExplained,
     /// Its summary step ended without writing one, at `at`. `overflow` says whether the step
-    /// overflowed the context, rather than recorded a `finish`.
+    /// overflowed the context, rather than recorded a `finish`. `overflow_explained` is set when
+    /// a later overflow compaction followed this stopped summary step (when `error` is `None`),
+    /// explaining why it ended without a `finish` or error.
     Stopped {
         overflow: bool,
         at: i64,
         error: Option<Failure>,
+        overflow_explained: bool,
     },
 }
 
@@ -519,6 +522,7 @@ impl Assistant {
             overflow,
             at,
             error,
+            ..
         }) = &row.compaction
             && if *overflow {
                 self.ended_without_a_reason()
@@ -530,7 +534,16 @@ impl Assistant {
             self.finish = None;
             self.error = error.clone();
         }
-        let went_on = matches!(row.compaction, Some(Compaction::OverflowExplained));
+        let went_on = matches!(
+            row.compaction,
+            Some(
+                Compaction::OverflowExplained
+                    | Compaction::Stopped {
+                        overflow_explained: true,
+                        ..
+                    }
+            )
+        );
         self.cut_off = !went_on && self.ended_without_a_reason();
         let ended_badly = self.error.is_some() || self.cut_off;
         self.imported_stop = stop_dated_by_1x(self.turned_down_at, ended_badly);
@@ -1153,6 +1166,7 @@ impl<'a> Database<'a> {
         #[derive(Clone, Copy)]
         struct AutoStepTarget<'a> {
             id: &'a str,
+            step_index: usize,
             kind: StepKind,
             summarized_overflow: bool,
             /// Whether a prompt or report came after the step.
@@ -1255,8 +1269,9 @@ impl<'a> Database<'a> {
             }
             /// Updates the active `AfterStep` in place when `Compaction::Stopped` mutates its
             /// target step via `Assistant::stop_as_1x_did`. No message waits after that step yet.
-            fn stop_step(&mut self, at: i64, has_error: bool) {
+            fn stop_step(&mut self, index: usize, at: i64, has_error: bool) {
                 if let RunState::AfterStep {
+                    step_index,
                     kind,
                     ended,
                     seen_at,
@@ -1264,6 +1279,7 @@ impl<'a> Database<'a> {
                     ..
                 } = &mut self.state
                 {
+                    *step_index = index;
                     *kind = if has_error {
                         StepKind::EndedRun
                     } else {
@@ -1473,6 +1489,7 @@ impl<'a> Database<'a> {
                     RunState::NoStep { .. } => None,
                     RunState::AfterStep {
                         id,
+                        step_index,
                         kind,
                         last_waiting_at,
                         summarized_overflow,
@@ -1480,6 +1497,7 @@ impl<'a> Database<'a> {
                         ..
                     } => Some(AutoStepTarget {
                         id,
+                        step_index,
                         kind,
                         summarized_overflow,
                         has_waiting: last_waiting_at.is_some(),
@@ -1723,6 +1741,28 @@ impl<'a> Database<'a> {
         let mut summaries = BTreeMap::new();
         let mut dropped_summaries = Vec::new();
         let mut tracker = V1RunTracker::new();
+        fn mark_overflow_explained(
+            after_step: &mut BTreeMap<String, Compaction>,
+            id: &str,
+        ) -> bool {
+            match after_step.entry(id.to_owned()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Compaction::OverflowExplained);
+                    true
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => match slot.get_mut() {
+                    Compaction::Stopped {
+                        error: None,
+                        overflow_explained,
+                        ..
+                    } => {
+                        *overflow_explained = true;
+                        true
+                    }
+                    _ => false,
+                },
+            }
+        }
         for (index, message) in live.iter().enumerate() {
             if message.is_step {
                 if !message.is_summary {
@@ -1916,10 +1956,10 @@ impl<'a> Database<'a> {
                         }
                         AskedClassification::Quiet => {}
                     }
-                } else if let Some(&overflow) = message
+                } else if let Some((parent, &overflow)) = message
                     .summary_parent
                     .as_deref()
-                    .and_then(|parent| auto_requests.get(parent))
+                    .and_then(|parent| Some((parent, auto_requests.get(parent)?)))
                 {
                     if tracker.restores_auto_as_row(overflow) {
                         if wrote_summary {
@@ -1938,13 +1978,15 @@ impl<'a> Database<'a> {
                         }
                         continue;
                     };
+                    let overflow_after_target = overflow
+                        && v1_messages[target.step_index + 1..index]
+                            .iter()
+                            .any(|prior| prior.id == parent);
                     if wrote_summary {
-                        if overflow
+                        if overflow_after_target
                             && target.kind == StepKind::CutOff
-                            && let std::collections::btree_map::Entry::Vacant(slot) =
-                                after_step.entry(target.id.to_owned())
+                            && mark_overflow_explained(&mut after_step, target.id)
                         {
-                            slot.insert(Compaction::OverflowExplained);
                             tracker.mark_summarized_overflow();
                         }
                         tracker.advance_seen(message.ended);
@@ -1954,36 +1996,42 @@ impl<'a> Database<'a> {
                         }
                         tracker.record_summary_step(message, index, summary_updated);
                     } else if is_kept {
+                        if overflow_after_target && target.kind == StepKind::CutOff {
+                            mark_overflow_explained(&mut after_step, target.id);
+                        }
                         tracker.record_summary_step(message, index, summary_updated);
                     } else if let Some(at) = message.ended
                         && target.matches_stopped(overflow)
                     {
-                        match after_step.entry(target.id.to_owned()) {
-                            std::collections::btree_map::Entry::Vacant(slot)
-                                if !target.has_waiting =>
-                            {
-                                slot.insert(Compaction::Stopped {
-                                    overflow,
-                                    at,
-                                    error: message.error.clone(),
-                                });
-                                tracker.stop_step(at, message.error.is_some());
+                        if !target.has_waiting
+                            && let std::collections::btree_map::Entry::Vacant(slot) =
+                                after_step.entry(target.id.to_owned())
+                        {
+                            slot.insert(Compaction::Stopped {
+                                overflow,
+                                at,
+                                error: message.error.clone(),
+                                overflow_explained: false,
+                            });
+                            tracker.stop_step(index, at, message.error.is_some());
+                        } else {
+                            // Either a prompt or report came after the step, or an earlier stopped
+                            // compaction already took its slot, so restore this summary step at
+                            // its own place instead of folding it into the step before.
+                            if overflow_after_target {
+                                mark_overflow_explained(&mut after_step, target.id);
                             }
-                            // The step comes before what waits, but the summary step ended the run
-                            // after it.
-                            slot => {
-                                if overflow {
-                                    slot.or_insert(Compaction::OverflowExplained);
-                                }
-                                dropped_summaries.push(message.as_dropped_row());
-                                tracker.record_summary_step(message, index, summary_updated);
-                            }
+                            dropped_summaries.push(message.as_dropped_row());
+                            tracker.record_summary_step(message, index, summary_updated);
                         }
                     } else if target.ended_by_summary
                         || message.ended.is_none()
                             && !overflow
                             && target.kind == StepKind::ToolCalls
                     {
+                        if overflow_after_target && target.kind == StepKind::CutOff {
+                            mark_overflow_explained(&mut after_step, target.id);
+                        }
                         dropped_summaries.push(message.as_dropped_row());
                         tracker.record_summary_step(message, index, summary_updated);
                     }
