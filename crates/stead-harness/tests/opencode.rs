@@ -11656,6 +11656,82 @@ fn an_imported_asked_summary_during_an_overflow_compaction_matches_1x() {
     }
 }
 
+/// A dropped paired summary of a `/compact` asked during a written overflow auto-compaction ends
+/// the Turn as 1.x does without leaking summary text, and a kept duplicate summary sharing that
+/// request is ignored as `Quiet`.
+#[test]
+fn a_dropped_asked_summary_during_an_overflow_compaction_matches_1x() {
+    let time = now() - 1000;
+    for (finish, error, outcome) in summary_endings() {
+        let outcome = in_turns_notation(&outcome);
+        for answered in [false, true] {
+            for duplicate in [
+                None,
+                Some((Some("stop"), None)),
+                Some((None, Some("APIError"))),
+            ] {
+                for layout in [Layout::V1, Layout::Imported] {
+                    let case = format!(
+                        "{finish:?}, {error:?}, answered: {answered}, duplicate: {duplicate:?}, \
+                         {layout:?}"
+                    );
+                    let (home, main) = filled_home(Filled::Overflowed, layout, time);
+                    end_in_1x(&home, "overflowed", time + 10);
+                    let part = json!({"type": "compaction", "auto": true, "overflow": true});
+                    send_part_in_1x(&home, &main, "earlier", time + 10, &part);
+                    summarize_until_in_1x(
+                        &home,
+                        &main,
+                        ("earlier_summary", "earlier"),
+                        (time + 11, time + 20),
+                        (Some("stop"), None),
+                    );
+                    ask_for_compaction_in_1x(&home, &main, "asked", time + 15);
+                    summarize_until_in_1x(
+                        &home,
+                        &main,
+                        ("last_summary", "asked"),
+                        (time + 21, time + 30),
+                        (finish, error),
+                    );
+                    maybe_add_compaction_to_2x(&home, &main, "earlier", time + 10, None, layout);
+                    maybe_add_compaction_to_2x(&home, &main, "asked", time + 15, error, layout);
+                    if let Some((dup_finish, dup_error)) = duplicate {
+                        summarize_until_in_1x(
+                            &home,
+                            &main,
+                            ("dup_summary", "asked"),
+                            (time + 31, time + 35),
+                            (dup_finish, dup_error),
+                        );
+                        if layout == Layout::Imported {
+                            add_kept_summary_to_2x(
+                                &home,
+                                &main,
+                                "dup_summary",
+                                (time + 31, time + 40),
+                                (dup_finish, dup_error),
+                            );
+                        }
+                    }
+                    let read = turns_after_compaction(&home, &main, time, answered, layout);
+                    let expected = if answered {
+                        format!("first: {outcome} | next: completed")
+                    } else {
+                        format!("first: {outcome}")
+                    };
+                    assert_eq!(read, expected, "{case}");
+                    assert!(!is_listed_as_being_written(&home, &main), "{case}");
+                    let events = check_session(&home.reader(), &main);
+                    let session_texts = texts(&events);
+                    assert!(!session_texts.contains(&"last_summary"), "{case}");
+                    assert!(!session_texts.contains(&"dup_summary"), "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// An idle kept asked summary after a dropped written summary (`overflow: true`, `auto: true`
 /// after `tool-calls`, `went_on_to_answer`, or `finish: "unknown"`) with a waiting prompt sent
 /// during that earlier summary reads as `Quiet`, matching 1.x without prematurely closing or

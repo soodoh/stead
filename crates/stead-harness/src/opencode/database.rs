@@ -1139,7 +1139,6 @@ impl<'a> Database<'a> {
             Continuing {
                 has_open_turn: bool,
                 completes: bool,
-                dropped_may_end_run: bool,
             },
             /// `OpenTurn::Unanswered { completes: false }`.
             Unanswered,
@@ -1404,7 +1403,6 @@ impl<'a> Database<'a> {
                                     || last_waiting_at.is_some_and(|sent| sent >= seen),
                                 completes: asked_at < seen
                                     && last_waiting_at.is_none_or(|sent| sent < seen),
-                                dropped_may_end_run: kind == StepKind::ToolCalls,
                             }
                         }
                         (StepKind::CutOff, false) => {
@@ -1890,7 +1888,6 @@ impl<'a> Database<'a> {
                         AskedClassification::Continuing {
                             has_open_turn,
                             completes,
-                            dropped_may_end_run,
                         } => {
                             if !has_open_turn {
                                 if is_kept {
@@ -1899,13 +1896,11 @@ impl<'a> Database<'a> {
                                 }
                                 continue;
                             }
-                            // A dropped summary that ends a summarized overflow's run is left to
-                            // #646, and a dropped unended summary after `ToolCalls` is left to
-                            // #661, but one that goes on still moves `seen` on, as in
-                            // `open_turn_at_compaction`.
+                            // A dropped unended summary is left to #661, but one that goes on
+                            // still moves `seen` on, as in `open_turn_at_compaction`.
                             record_precomputed(PrecomputedPolicy {
                                 completes,
-                                may_end_run: is_kept || dropped_may_end_run,
+                                may_end_run: true,
                                 restore_unended: false,
                             });
                         }
