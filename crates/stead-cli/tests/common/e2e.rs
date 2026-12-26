@@ -184,7 +184,8 @@ pub struct E2e {
 
 impl E2e {
     /// An Environment with no Steady running yet. It fails the test, naming the binary, when
-    /// `steady` or `stead-fake-harness` isn't built beside `stead`.
+    /// `steady` or `stead-fake-harness` isn't built beside `stead`, or when `steady` is from
+    /// another commit.
     pub fn new(name: &str) -> Self {
         let stead = Path::new(env!("CARGO_BIN_EXE_stead"));
         Self::with_binaries_in(stead.parent().unwrap(), name)
