@@ -4756,3 +4756,450 @@ fn failed_parent_transcript_send_message_does_not_unsuppress_stopped_subagent() 
         } if subagent.as_str() == child && text == "Real resumed done"
     )));
 }
+
+const STOPPED_NOTICE: &str = "<SYSTEM_MESSAGE>[Message] sender=system content=All your subagents were stopped.</SYSTEM_MESSAGE>";
+
+/// Feeds a finished live tool call of `session`.
+fn feed_live_tool(
+    adapter: &mut AgyAdapter,
+    session: &str,
+    id: &str,
+    name: &str,
+    input: &Value,
+    output: &str,
+) {
+    for update in [
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "name": name,
+            "kind": "other",
+            "status": "in_progress",
+            "title": name,
+            "rawInput": input
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": "completed",
+            "rawOutput": { "output": output }
+        }),
+    ] {
+        feed_json(
+            adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": session, "update": update }
+            }),
+        );
+    }
+}
+
+/// Appends steps to a conversation's transcript, numbered from its current end.
+fn append_steps(home: &home::Home, conversation: &str, steps: &[Value]) {
+    let path = home.transcript(conversation);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    for step in steps {
+        let mut step = step.clone();
+        step["step_index"] = json!(text.lines().count());
+        text.push_str(&format!("{step}\n"));
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// The planner response and result of one tool call in a transcript.
+fn tool_steps(name: &str, args: &Value, output: &str) -> [Value; 2] {
+    [
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{ "name": name, "args": args }]
+        }),
+        json!({ "type": "GENERIC", "status": "DONE", "content": output }),
+    ]
+}
+
+fn message_step(sender: &str, text: &str) -> Value {
+    json!({
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "content": format!("<SYSTEM_MESSAGE>[Message] sender={sender} content={text}</SYSTEM_MESSAGE>")
+    })
+}
+
+/// The prompt after everything was stopped, and the notice that agy writes only then.
+fn prompt_after_stop_steps() -> [Value; 2] {
+    [
+        json!({ "type": "USER_INPUT", "status": "DONE", "content": "Go on" }),
+        json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE }),
+    ]
+}
+
+fn started_output(subagent: &str) -> String {
+    format!("Started {{\"conversationId\":\"{subagent}\"}} successfully.")
+}
+
+fn interrupt_live(adapter: &mut AgyAdapter, id: &str) -> Vec<Event> {
+    adapter.handle_command(Command::prompt_text(CommandId::new(id), "Wait"));
+    let prompt = drain_writes(adapter);
+    adapter.handle_command(Command::new(
+        CommandId::new(format!("{id}-interrupt")),
+        CommandBody::Interrupt,
+    ));
+    let _ = drain_writes(adapter);
+    feed_json(
+        adapter,
+        &json!({ "jsonrpc": "2.0", "id": prompt[0]["id"], "result": { "stopReason": "cancelled" } }),
+    );
+    drain_events(adapter)
+}
+
+/// The Subagents that `events` finish, with how they ended.
+fn finished(events: &[Event]) -> Vec<(String, stead_harness::event::SubagentOutcome)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::SubagentFinished {
+                subagent, outcome, ..
+            } => Some((subagent.as_str().to_owned(), outcome.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn deferred_stop_notice_of_a_previous_process_does_not_pair_with_a_later_live_stop() {
+    use stead_harness::event::SubagentOutcome::Stopped;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        Interrupt,
+        Crash,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Order {
+        NoticeThenLiveSend,
+        LiveSendThenNotice,
+        BothThenLiveSend,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Stop {
+        Kill,
+        KillAll,
+        Interrupt,
+    }
+
+    let parent = "00000000-0000-4000-8000-0000000000b0";
+    let child = "00000000-0000-4000-8000-0000000000b1";
+    let nested = |round: usize| format!("00000000-0000-4000-8000-0000000000c{round}");
+    let invoke = json!({ "Role": "W", "Prompt": "Go" });
+    let send = json!({ "Recipient": child, "Message": "More" });
+
+    let mut cases = Vec::new();
+    for end in [End::Interrupt, End::Crash] {
+        for order in [
+            Order::NoticeThenLiveSend,
+            Order::LiveSendThenNotice,
+            Order::BothThenLiveSend,
+        ] {
+            for stop in [Stop::Kill, Stop::KillAll, Stop::Interrupt] {
+                cases.push((end, order, stop));
+            }
+        }
+    }
+    for case @ (end, order, stop) in cases {
+        let temp = home::Home::empty();
+        let reader = temp.reader();
+
+        // Process 1 starts `child` and ends while it runs.
+        let (mut first, _) = open_session("1.6.4", None, parent);
+        feed_live_tool(
+            &mut first,
+            parent,
+            "invoke",
+            "invoke_subagent",
+            &invoke,
+            &started_output(child),
+        );
+        let _ = drain_events(&mut first);
+        append_steps(
+            &temp,
+            parent,
+            &tool_steps("invoke_subagent", &invoke, &started_output(child)),
+        );
+        append_steps(&temp, child, &[message_step(parent, "Go")]);
+        let _ = first.poll_child_work(&reader).unwrap();
+        if end == End::Interrupt {
+            assert_eq!(
+                finished(&interrupt_live(&mut first, "first")),
+                [(child.to_owned(), Stopped)]
+            );
+        }
+        drop(first);
+
+        // Process 2 resumes the session as `launch::prepare` seeds it.
+        let child_id = NativeSessionId::new(child);
+        let mut adapter = AgyAdapter::new(
+            Path::new("/work"),
+            HeadlessSession::Resume {
+                session_id: NativeSessionId::new(parent),
+            },
+        )
+        .unwrap()
+        .with_cursors(
+            Some(Anchor::agy_step_index("1")),
+            [(child_id.clone(), Anchor::agy_step_index("0"))].into(),
+        )
+        .with_tracked_subagents([child_id]);
+        let init = drain_writes(&mut adapter);
+        feed_json(
+            &mut adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init[0]["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "sessionCapabilities": { "resume": {} } },
+                    "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                    "authMethods": []
+                }
+            }),
+        );
+        let open = drain_writes(&mut adapter);
+        feed_json(
+            &mut adapter,
+            &json!({ "jsonrpc": "2.0", "id": open[0]["id"], "result": {} }),
+        );
+        let _ = drain_events(&mut adapter);
+
+        let live_send = |adapter: &mut AgyAdapter, round: usize| {
+            let id = format!("send-{round}");
+            feed_live_tool(adapter, parent, &id, "send_message", &send, "Sent.");
+            assert_eq!(finished(&drain_events(adapter)), [], "{case:?}");
+        };
+        let poll = |adapter: &mut AgyAdapter| {
+            let events = adapter.poll_child_work(&reader).unwrap();
+            assert_eq!(finished(&events), [], "{case:?}: {events:?}");
+        };
+        let send_steps = tool_steps("send_message", &send, "Sent.");
+        match order {
+            Order::NoticeThenLiveSend => {
+                append_steps(&temp, parent, &prompt_after_stop_steps());
+                poll(&mut adapter);
+                live_send(&mut adapter, 0);
+                append_steps(&temp, parent, &send_steps);
+            }
+            Order::LiveSendThenNotice => {
+                live_send(&mut adapter, 0);
+                append_steps(&temp, parent, &prompt_after_stop_steps());
+                poll(&mut adapter);
+                append_steps(&temp, parent, &send_steps);
+            }
+            Order::BothThenLiveSend => {
+                append_steps(&temp, parent, &prompt_after_stop_steps());
+                append_steps(&temp, parent, &send_steps);
+                poll(&mut adapter);
+                live_send(&mut adapter, 0);
+            }
+        }
+
+        // Each live stop must also stop the nested Subagent, and leave nothing behind that a
+        // later one could pair with.
+        for round in 0..3 {
+            if round > 0 {
+                live_send(&mut adapter, round);
+                append_steps(&temp, parent, &send_steps);
+            }
+            let grandchild = nested(round);
+            append_steps(&temp, child, &[message_step(parent, "More")]);
+            append_steps(
+                &temp,
+                child,
+                &tool_steps("invoke_subagent", &invoke, &started_output(&grandchild)),
+            );
+            poll(&mut adapter);
+
+            let manage = match stop {
+                Stop::Kill => json!({ "Action": "kill", "ConversationIds": [child] }),
+                Stop::KillAll | Stop::Interrupt => json!({ "Action": "kill_all" }),
+            };
+            let id = format!("stop-{round}");
+            let stopped = if stop == Stop::Interrupt {
+                interrupt_live(&mut adapter, &id)
+            } else {
+                feed_live_tool(
+                    &mut adapter,
+                    parent,
+                    &id,
+                    "manage_subagents",
+                    &manage,
+                    "Killed.",
+                );
+                drain_events(&mut adapter)
+            };
+            assert_eq!(
+                finished(&stopped),
+                [(grandchild, Stopped), (child.to_owned(), Stopped)],
+                "{case:?}, round {round}"
+            );
+
+            // A report from before the stop must not replace `Stopped`.
+            if round == 1 {
+                append_steps(&temp, parent, &[message_step(child, "Stale")]);
+            }
+            if stop == Stop::Interrupt {
+                append_steps(&temp, parent, &prompt_after_stop_steps());
+            } else {
+                append_steps(
+                    &temp,
+                    parent,
+                    &tool_steps("manage_subagents", &manage, "Killed."),
+                );
+            }
+            poll(&mut adapter);
+        }
+    }
+}
+
+#[test]
+fn a_start_and_stop_polled_before_live_acp_still_pair_with_the_live_stop() {
+    use stead_harness::event::SubagentOutcome::Stopped;
+
+    let parent = "00000000-0000-4000-8000-0000000000d0";
+    let child = "00000000-0000-4000-8000-0000000000d1";
+    let grandchild = "00000000-0000-4000-8000-0000000000d2";
+    let invoke = json!({ "Role": "W", "Prompt": "Go" });
+    let send = json!({ "Recipient": child, "Message": "More" });
+    let kill = json!({ "Action": "kill", "ConversationIds": [child] });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, parent);
+
+    // Disk has the start, the kill, the resume and the resumed run's nested Subagent first.
+    append_steps(
+        &temp,
+        parent,
+        &tool_steps("invoke_subagent", &invoke, &started_output(child)),
+    );
+    let _ = adapter.poll_child_work(&reader).unwrap();
+    for steps in [
+        tool_steps("manage_subagents", &kill, "Killed."),
+        tool_steps("send_message", &send, "Sent."),
+    ] {
+        append_steps(&temp, parent, &steps);
+    }
+    append_steps(&temp, child, &[message_step(parent, "More")]);
+    append_steps(
+        &temp,
+        child,
+        &tool_steps("invoke_subagent", &invoke, &started_output(grandchild)),
+    );
+    assert_eq!(finished(&adapter.poll_child_work(&reader).unwrap()), []);
+
+    // The late live kill ends only the first run, not what the second one started.
+    let mut live = |id: &str, name: &str, input: &Value, output: &str| {
+        feed_live_tool(&mut adapter, parent, id, name, input, output);
+        finished(&drain_events(&mut adapter))
+    };
+    assert_eq!(
+        live("invoke", "invoke_subagent", &invoke, &started_output(child)),
+        []
+    );
+    assert_eq!(
+        live("kill-1", "manage_subagents", &kill, "Killed."),
+        [(child.to_owned(), Stopped)]
+    );
+    assert_eq!(live("send", "send_message", &send, "Sent."), []);
+    assert_eq!(
+        live("kill-2", "manage_subagents", &kill, "Killed."),
+        [
+            (grandchild.to_owned(), Stopped),
+            (child.to_owned(), Stopped)
+        ]
+    );
+}
+
+#[test]
+fn stopping_an_idle_subagent_does_not_hide_a_later_disk_ahead_stop() {
+    use stead_harness::event::SubagentOutcome::Stopped;
+
+    let parent = "00000000-0000-4000-8000-0000000000e0";
+    let child = "00000000-0000-4000-8000-0000000000e1";
+    let grandchild = "00000000-0000-4000-8000-0000000000e2";
+    let invoke = json!({ "Role": "W", "Prompt": "Go" });
+    let send = json!({ "Recipient": child, "Message": "More" });
+    let kill = json!({ "Action": "kill", "ConversationIds": [child] });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, parent);
+    feed_live_tool(
+        &mut adapter,
+        parent,
+        "invoke",
+        "invoke_subagent",
+        &invoke,
+        &started_output(child),
+    );
+    feed_live_tool(
+        &mut adapter,
+        parent,
+        "kill-1",
+        "manage_subagents",
+        &kill,
+        "Killed.",
+    );
+    assert_eq!(
+        finished(&drain_events(&mut adapter)),
+        [(child.to_owned(), Stopped)]
+    );
+
+    // `child` is already stopped, so agy writes no step for these.
+    assert_eq!(finished(&interrupt_live(&mut adapter, "idle-1")), []);
+    assert_eq!(finished(&interrupt_live(&mut adapter, "idle-2")), []);
+
+    append_steps(
+        &temp,
+        parent,
+        &tool_steps("invoke_subagent", &invoke, &started_output(child)),
+    );
+    append_steps(
+        &temp,
+        parent,
+        &tool_steps("manage_subagents", &kill, "Killed."),
+    );
+    assert_eq!(finished(&adapter.poll_child_work(&reader).unwrap()), []);
+    let saved = serde_json::to_value(adapter.save_state().unwrap()).unwrap();
+    assert!(
+        !saved.to_string().contains("unpolled_live_stops"),
+        "no live stop may still wait for a step on disk: {saved}"
+    );
+
+    // A resumed run is still stopped as a whole.
+    feed_live_tool(&mut adapter, parent, "send", "send_message", &send, "Sent.");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, parent, &tool_steps("send_message", &send, "Sent."));
+    append_steps(&temp, child, &[message_step(parent, "More")]);
+    append_steps(
+        &temp,
+        child,
+        &tool_steps("invoke_subagent", &invoke, &started_output(grandchild)),
+    );
+    let _ = adapter.poll_child_work(&reader).unwrap();
+    feed_live_tool(
+        &mut adapter,
+        parent,
+        "kill-2",
+        "manage_subagents",
+        &kill,
+        "Killed.",
+    );
+    assert_eq!(
+        finished(&drain_events(&mut adapter)),
+        [
+            (grandchild.to_owned(), Stopped),
+            (child.to_owned(), Stopped)
+        ]
+    );
+}

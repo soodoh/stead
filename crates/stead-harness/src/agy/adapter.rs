@@ -118,6 +118,10 @@ struct ChildPollState {
     /// parent-transcript `send_message`/`SubagentFinished` events.
     #[serde(default)]
     subagent_sends: BTreeMap<NativeSessionId, SubagentSendState>,
+    /// Direct Subagents whose start was scanned in the parent transcript before live ACP
+    /// delivered their `invoke_subagent`, and which disk hasn't finished or stopped since.
+    #[serde(default)]
+    disk_ahead_starts: BTreeSet<NativeSessionId>,
     /// Open `send_message` tool calls seen in the parent transcript whose result step has not
     /// been polled yet, keyed by the reader's `call_id` so multi-poll splits still match.
     #[serde(default)]
@@ -169,18 +173,21 @@ impl ChildPollState {
             .running_subagents
             .extract_if(.., |id| matches_target(id))
             .collect();
+        // An idle Subagent gets no `Stopped` step on disk, so waiting for one would leave a stop
+        // that pairs with a later, unrelated one.
         let mut direct_targets: BTreeSet<NativeSessionId> = self
             .subagent_sends
-            .keys()
-            .filter(|id| matches_target(id))
-            .cloned()
+            .iter()
+            .filter(|(id, state)| matches_target(id) && state.can_stop_live())
+            .map(|(id, _)| id.clone())
             .collect();
         direct_targets.extend(killed_direct.iter().cloned());
+        self.disk_ahead_starts.retain(|id| !matches_target(id));
 
         let mut consumed_disk_stops: BTreeSet<NativeSessionId> = BTreeSet::new();
         for id in direct_targets {
             let state = self.subagent_sends.entry(id.clone()).or_default();
-            if state.on_live_stopped() {
+            if state.on_live_stopped() == StopPairing::Paired {
                 consumed_disk_stops.insert(id.clone());
             }
             if state.is_empty() {
@@ -267,6 +274,14 @@ struct DiskAheadSend {
     stopped: bool,
 }
 
+/// Whether a stop is the second report of one that the other source, live ACP or the parent
+/// transcript, already gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopPairing {
+    Paired,
+    Unpaired,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiskCompletedEffect {
     Suppress,
@@ -289,6 +304,19 @@ impl SubagentSendState {
             .any(|send| send.resumed && !send.stopped)
     }
 
+    fn has_running_disk_ahead_send(&self) -> bool {
+        self.disk_ahead_sends
+            .iter()
+            .any(|send| !send.completed && !send.stopped)
+    }
+
+    /// Whether a live stop can concern this Subagent although live ACP doesn't have it running.
+    fn can_stop_live(&self) -> bool {
+        self.disk_ahead_stops > 0
+            || self.has_active_unpolled_live_send()
+            || self.has_running_disk_ahead_send()
+    }
+
     fn on_live_send_finished(&mut self, resumed: bool) -> bool {
         if let Some(ahead) = self.disk_ahead_sends.pop_front() {
             resumed && !ahead.completed && !ahead.stopped
@@ -301,13 +329,13 @@ impl SubagentSendState {
         }
     }
 
-    /// Records a live stop (`manage_subagents` kill/kill_all or interrupted Turn). Returns `true`
-    /// when it consumed an already-scanned disk-ahead `Stopped`, leaving any post-stop
-    /// `disk_ahead_sends` and `suppress_stale_completed` intact.
-    fn on_live_stopped(&mut self) -> bool {
+    /// Records a live stop (`manage_subagents` kill/kill_all or interrupted Turn). When it pairs
+    /// with an already-scanned disk-ahead `Stopped`, any post-stop `disk_ahead_sends` and
+    /// `suppress_stale_completed` stay intact.
+    fn on_live_stopped(&mut self) -> StopPairing {
         if self.disk_ahead_stops > 0 {
             self.disk_ahead_stops -= 1;
-            return true;
+            return StopPairing::Paired;
         }
         for send in &mut self.unpolled_live_sends {
             send.stopped = true;
@@ -317,22 +345,30 @@ impl SubagentSendState {
         }
         self.suppress_stale_completed = true;
         self.unpolled_live_stops += 1;
-        false
+        StopPairing::Unpaired
     }
 
-    /// Records a parent-transcript `SubagentFinished(Stopped)` step. Returns `true` when this
-    /// stop was scanned ahead of live (not paired with an earlier unpolled live stop).
-    fn on_disk_stopped(&mut self) -> bool {
+    /// Records a parent-transcript `SubagentFinished(Stopped)` step.
+    ///
+    /// `running_in_process` says whether this process knows of a start or resume that the stop
+    /// can end. Without one, or when live ACP already delivered a `send_message` that comes later
+    /// on disk, live ACP won't deliver the stop anymore: agy notes only at the next prompt that a
+    /// previous process or Turn was stopped. Such a stop must not wait for a live one.
+    fn on_disk_stopped(&mut self, running_in_process: bool) -> StopPairing {
         if self.unpolled_live_stops > 0 {
             self.unpolled_live_stops -= 1;
-            return false;
+            return StopPairing::Paired;
         }
-        self.disk_ahead_stops += 1;
+        if self.unpolled_live_sends.is_empty()
+            && (running_in_process || self.has_running_disk_ahead_send())
+        {
+            self.disk_ahead_stops += 1;
+        }
         for send in &mut self.disk_ahead_sends {
             send.stopped = true;
         }
         self.suppress_stale_completed = true;
-        true
+        StopPairing::Unpaired
     }
 
     /// Records a parent-transcript `send_message` completion. Returns `true` when this step
@@ -606,6 +642,11 @@ impl AgyAdapter {
                                 }
                                 EventKind::SubagentStarted { subagent, .. } => {
                                     let id = NativeSessionId::new(subagent.as_str());
+                                    if !next.running_subagents.contains(&id)
+                                        && !next.subagent_sends.contains_key(&id)
+                                    {
+                                        next.disk_ahead_starts.insert(id.clone());
+                                    }
                                     next.register_child(id, &parent, &mut visited, &mut queue);
                                 }
                                 EventKind::SubagentFinished {
@@ -618,16 +659,20 @@ impl AgyAdapter {
                                         &mut visited,
                                         &mut queue,
                                     );
+                                    let started_ahead = next.disk_ahead_starts.remove(&id);
                                     // All parent `Stopped` outcomes (`manage_subagents` kill /
-                                    // kill_all and interrupted Turns) are emitted live, but disk
-                                    // may scan `Stopped` ahead of live `send_message` or before
-                                    // child transcripts flush pre-kill descendants.
+                                    // kill_all and interrupted Turns) are emitted live, or settled
+                                    // when their process ended, but disk may scan `Stopped` ahead
+                                    // of live `send_message` or before child transcripts flush
+                                    // pre-kill descendants.
                                     if *outcome == SubagentOutcome::Stopped {
+                                        let running_in_process =
+                                            started_ahead || next.running_subagents.contains(&id);
                                         let state =
                                             next.subagent_sends.entry(id.clone()).or_default();
-                                        let disk_ahead = state.on_disk_stopped();
+                                        let pairing = state.on_disk_stopped(running_in_process);
                                         let has_live_resume = state.has_active_unpolled_live_send();
-                                        if disk_ahead && !has_live_resume {
+                                        if pairing == StopPairing::Unpaired && !has_live_resume {
                                             // Settle nested descendants already known from prior
                                             // polls even if a post-kill `send_message` appears
                                             // later in this same parent poll.
@@ -932,6 +977,7 @@ impl AgyAdapter {
                             if let EventKind::SubagentStarted { ref subagent, .. } = started {
                                 let id = NativeSessionId::new(subagent.as_str());
                                 self.child_poll.active_subagents.insert(id.clone());
+                                self.child_poll.disk_ahead_starts.remove(&id);
                                 if let Some(parent) = self.inner.session_id().cloned()
                                     && id != parent
                                 {

@@ -1762,9 +1762,9 @@ mod tests {
 
         let reader = AgyReader::new(&agy_data);
         // Process 2's first poll must NOT re-emit gc_killed's suppressed pre-kill Completed
-        // or gc_completed's trailing unanchored Completed (and ignore child_log_ahead's AnchorNotFound
-        // or wait: child_log_ahead's step 9 < cursor 10 is tested separately below).
-        // Append step 10 to child_log_ahead so reader.read succeeds cleanly during polling.
+        // or gc_completed's trailing unanchored Completed. child_log_ahead's cursor (10) is past
+        // its last step on disk (9), which the reader rejects as AnchorNotFound, so append the
+        // already recorded step 10 before polling.
         append_transcript(
             child_log_ahead,
             &[serde_json::json!({
