@@ -122,10 +122,11 @@ fn read_secret_value(name: &str) -> Result<SecretText, Failure> {
     let limit = MAX_SECRET_LEN + 3;
     let stdin = io::stdin();
     let raw = if stdin.is_terminal() {
+        // The terminal echoes input as it arrives, so echo is off before the prompt asks for it.
+        let _echo = EchoGuard::disable(stdin.as_raw_fd())?;
         let mut stderr = io::stderr();
         let _ = write!(stderr, "Secret value for '{name}': ");
         let _ = stderr.flush();
-        let _echo = EchoGuard::disable(stdin.as_raw_fd())?;
         let mut line = Vec::new();
         let read = stdin.lock().take(limit as u64).read_until(b'\n', &mut line);
         drop(_echo);
