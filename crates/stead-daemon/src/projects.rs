@@ -493,7 +493,7 @@ fn run_monitor_loop<W: notify::Watcher>(
             Ok(MonitorEvent::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(first) => {
                 let mut immediate_sync = false;
-                let mut clear_watch_saturation = false;
+                let mut clear_watch_suppressions = false;
                 let mut rebuild_watches = false;
                 let mut saw_watch_event = false;
                 let mut classify = |event: MonitorEvent| {
@@ -501,7 +501,7 @@ fn run_monitor_loop<W: notify::Watcher>(
                         MonitorEvent::Stop => return true,
                         MonitorEvent::SettingsChanged => {
                             immediate_sync = true;
-                            clear_watch_saturation = true;
+                            clear_watch_suppressions = true;
                         }
                         MonitorEvent::RescanRequired => {
                             immediate_sync = true;
@@ -526,8 +526,9 @@ fn run_monitor_loop<W: notify::Watcher>(
                     }
                 }
                 if immediate_sync {
-                    if clear_watch_saturation {
+                    if clear_watch_suppressions {
                         root_state.clear_watch_limit_saturation();
+                        root_state.clear_failed_watches();
                     }
                     timers.flush_sync(root_state, database, clock, rebuild_watches);
                 } else if saw_watch_event {
