@@ -315,6 +315,7 @@ fn non_ephemeral_terminal_persists_survives_view_close_and_steady_restart() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: Some(size(80, 24)),
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -612,6 +613,7 @@ fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: None,
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -651,6 +653,7 @@ fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: None,
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -736,6 +739,7 @@ fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
                 ephemeral: false,
                 on_exit: TerminalOnExit::Keep,
                 size: None,
+                placement: None,
                 on_ended: None,
             })
             .unwrap();
@@ -774,6 +778,7 @@ fn latest_activity_sizing_and_terminal_resync_across_views() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: Some(size(80, 24)),
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -887,6 +892,7 @@ fn palette_from_most_recently_active_client_propagates_to_all_holders() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: None,
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -952,6 +958,7 @@ fn palette_from_most_recently_active_client_propagates_to_all_holders() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: None,
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -1053,6 +1060,7 @@ fn environment_index_publishes_metadata_counters_and_foreground_program() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: Some(size(80, 24)),
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -1144,6 +1152,7 @@ fn ended_terminal_keeps_last_screen_and_restarts_cleanly() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: Some(size(80, 24)),
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -1272,6 +1281,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
             ephemeral: true,
             on_exit: TerminalOnExit::Close,
             size: Some(size(80, 24)),
+            placement: None,
             on_ended: Some(Box::new(move |reason| {
                 let _ = popup_ended_tx.send(reason);
             })),
@@ -1350,6 +1360,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
             ephemeral: true,
             on_exit: TerminalOnExit::Close,
             size: None,
+            placement: None,
             on_ended: Some(Box::new(move |reason| {
                 let _ = signin_ended_tx.send(reason);
             })),
@@ -1384,6 +1395,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
             ephemeral: true,
             on_exit: TerminalOnExit::Close,
             size: None,
+            placement: None,
             on_ended: Some(Box::new(move |reason| {
                 let _ = never_attached_tx.send(reason);
             })),
@@ -1419,6 +1431,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
             ephemeral: true,
             on_exit: TerminalOnExit::Close,
             size: None,
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -1475,6 +1488,7 @@ fn slow_terminal_client_resyncs_through_real_steady() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: Some(size(80, 24)),
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -1624,6 +1638,7 @@ fn signaled_exit_on_exit_close_and_project_delete_clean_up_terminals() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: None,
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -1652,6 +1667,7 @@ fn signaled_exit_on_exit_close_and_project_delete_clean_up_terminals() {
             ephemeral: false,
             on_exit: TerminalOnExit::Close,
             size: None,
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -1673,6 +1689,7 @@ fn signaled_exit_on_exit_close_and_project_delete_clean_up_terminals() {
             ephemeral: false,
             on_exit: TerminalOnExit::Keep,
             size: None,
+            placement: None,
             on_ended: None,
         })
         .unwrap();
@@ -1720,6 +1737,7 @@ fn command(project_id: &ProjectId, cwd: &Path, script: &str) -> SpawnTerminal {
         ephemeral: false,
         on_exit: TerminalOnExit::Keep,
         size: Some(size(80, 24)),
+        placement: None,
         on_ended: None,
     }
 }

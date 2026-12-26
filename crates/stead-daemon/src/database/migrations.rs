@@ -426,6 +426,46 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX terminals_by_project ON terminals (project_id);
     CREATE INDEX terminals_by_thread ON terminals (thread_id);
 ",
+    "
+    -- One Open items record per Project: open Threads with their Tab/Pane layout JSON and
+    -- monotonic revision, plus open non-ephemeral Terminals.
+    CREATE TABLE open_items (
+        project_id TEXT PRIMARY KEY REFERENCES projects (id)
+    ) STRICT;
+
+    CREATE TABLE open_item_threads (
+        position INTEGER PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES open_items (project_id),
+        thread_id TEXT NOT NULL UNIQUE REFERENCES threads (id),
+        -- `stead_protocol::layout::ThreadLayout` as JSON.
+        layout TEXT NOT NULL,
+        -- Monotonic layout revision (< 2^53), matching `layout`'s `revision` field.
+        revision INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE INDEX open_item_threads_by_project ON open_item_threads (project_id, position);
+
+    CREATE TABLE open_item_terminals (
+        position INTEGER PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES open_items (project_id),
+        terminal_id TEXT NOT NULL UNIQUE REFERENCES terminals (id)
+    ) STRICT;
+    CREATE INDEX open_item_terminals_by_project ON open_item_terminals (project_id, position);
+
+    -- Backfill existing Projects, Project-linked Threads, and non-ephemeral Terminals.
+    INSERT INTO open_items (project_id)
+    SELECT id FROM projects ORDER BY position;
+
+    INSERT INTO open_item_threads (project_id, thread_id, layout, revision)
+    SELECT project_id, id, '{\"version\":1,\"revision\":0,\"conversation_pane\":null,\"tabs\":[]}', 0
+    FROM threads
+    WHERE project_id IS NOT NULL
+    ORDER BY position;
+
+    INSERT INTO open_item_terminals (project_id, terminal_id)
+    SELECT project_id, id
+    FROM terminals
+    ORDER BY position;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

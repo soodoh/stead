@@ -308,7 +308,7 @@ impl Requests for CreatesChildren {
         _: RequestBody,
         _: &Profiles,
         _: Option<&str>,
-        _: Timestamp,
+        now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let parents = [
             ThreadParent::Fork {
@@ -338,7 +338,7 @@ impl Requests for CreatesChildren {
                 plan_mode: false,
                 parent: Some(Box::new(parent)),
             };
-            threads::create(tx, &thread)?;
+            threads::create(tx, &thread, now)?;
             created.push(thread);
         }
         let thread = created.pop().expect("there are three");

@@ -696,7 +696,7 @@ pub(crate) fn link_threads(
     let current_profiles = profiles.current();
     database.write(move |tx| {
         for (thread_id, repo) in &inside {
-            if db_threads::link_to_project_at(tx, thread_id, repo)? {
+            if db_threads::link_to_project_at(tx, thread_id, repo, now)? {
                 crate::threads::index::publish(tx, thread_id, &current_profiles, now)?;
             }
         }

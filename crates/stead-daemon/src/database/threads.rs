@@ -10,7 +10,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, environment_index, get_timestamp, json, terminals};
+use super::{WriteTx, environment_index, get_timestamp, json, open_items, terminals};
 
 /// A Thread together with the Steady-side metadata carried in its Environment index record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,8 +36,9 @@ macro_rules! select {
 }
 
 /// Adds a Thread with an empty log. It fails when there is already one with its id. A title it
-/// has already is one that the user chose.
-pub fn create(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()> {
+/// has already is one that the user chose. When the Thread belongs to a Project, it is also
+/// opened in that Project's Open items.
+pub fn create(tx: &mut WriteTx<'_>, thread: &Thread, now: Timestamp) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO threads
          (id, project_id, cwd, title, state, profile, model, effort, access_level, plan_mode,
@@ -58,6 +59,16 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()> {
         json::encode_optional(thread.parent.as_deref())?,
         thread.title.is_some(),
     ])?;
+    if let Some(project_id) = &thread.project_id
+        && let Err(error) = open_items::open_thread(tx, project_id, &thread.id, now)?
+    {
+        tracing::error!(
+            thread_id = %thread.id,
+            %project_id,
+            %error,
+            "cannot add new Thread to Open items"
+        );
+    }
     tx.git_targets_changed();
     Ok(())
 }
@@ -281,20 +292,34 @@ pub fn unlinked(connection: &Connection) -> rusqlite::Result<Vec<(ThreadId, Stri
         .collect()
 }
 
-/// Links a Thread that is in no Project to the one whose repository is at `path`, if there is one.
-/// Returns whether the Thread was linked.
+/// Links a Thread that is in no Project to the one whose repository is at `path`, if there is one,
+/// and adds it to that Project's Open items. Returns whether the Thread was linked.
 pub fn link_to_project_at(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     path: &str,
+    now: Timestamp,
 ) -> rusqlite::Result<bool> {
+    let project_id: Option<String> = tx
+        .prepare_cached("SELECT id FROM projects WHERE path = ?1")?
+        .query_row([path], |row| row.get(0))
+        .optional()?;
+    let Some(project_id) = project_id.map(ProjectId::new) else {
+        return Ok(false);
+    };
     let updated = tx
-        .prepare_cached(
-            "UPDATE threads SET project_id = (SELECT id FROM projects WHERE path = ?2)
-             WHERE id = ?1 AND project_id IS NULL
-               AND EXISTS (SELECT 1 FROM projects WHERE path = ?2)",
-        )?
-        .execute([thread_id.as_str(), path])?;
+        .prepare_cached("UPDATE threads SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL")?
+        .execute([thread_id.as_str(), project_id.as_str()])?;
+    if updated > 0
+        && let Err(error) = open_items::open_thread(tx, &project_id, thread_id, now)?
+    {
+        tracing::error!(
+            %thread_id,
+            %project_id,
+            %error,
+            "cannot add linked Thread to Open items"
+        );
+    }
     Ok(updated > 0)
 }
 
@@ -320,7 +345,11 @@ pub fn delete(
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
+    let affected_project = open_items::remove_thread_rows(tx, thread_id)?;
     terminals::delete_by_thread(tx, thread_id, now)?;
+    if let Some(project_id) = affected_project {
+        open_items::publish(tx, &project_id, now)?;
+    }
     for table in ["open_requests", "outbox", "harness_sessions", "thread_log"] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE thread_id = ?1"))?
             .execute([thread_id.as_str()])?;

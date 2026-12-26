@@ -334,6 +334,7 @@ mod tests {
                     plan_mode: false,
                     parent: None,
                 },
+                now,
             )?;
             assert!(!has_session_activity(tx, &thread_id, 0, true)?);
             assert!(!has_session_activity(tx, &thread_id, 0, false)?);
@@ -429,6 +430,7 @@ mod tests {
                     plan_mode: false,
                     parent: None,
                 },
+                now,
             )?;
             // Message created on session 0, moved to session 1, then anchored via `set_anchor`.
             append(

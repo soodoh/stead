@@ -15,6 +15,7 @@ use std::path::Path;
 use stead_protocol::ControlFrame;
 use stead_protocol::git_status::GitStatusRecord;
 use stead_protocol::layout::ThreadLayout;
+use stead_protocol::open_items::OpenItemsRecord;
 use stead_protocol::settings::SettingsStatus;
 use stead_protocol::terminal::TerminalRecord;
 use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand};
@@ -43,6 +44,7 @@ pub fn render() -> String {
     declarations.visit::<BackgroundWorkReport>();
     declarations.visit::<GitStatusRecord>();
     declarations.visit::<HarnessCommand>();
+    declarations.visit::<OpenItemsRecord>();
     declarations.visit::<SettingsStatus>();
     declarations.visit::<TerminalRecord>();
     declarations.visit::<ThreadLayout>();
@@ -241,6 +243,10 @@ mod tests {
                 r#"{ id: TabId, } & ({ "kind": "terminal", name: string | null, root: LayoutNode, } | { kind: string, [key: string]: JsonValue, })"#,
             ),
             ("LayoutNode", "PaneNode | SplitNode"),
+            (
+                "OpenItemsRecord",
+                "{ project_id: ProjectId, threads: Array<ThreadId>, terminals: Array<TerminalId>, layouts: { [key in ThreadId]: ThreadLayout }, }",
+            ),
         ] {
             assert_eq!(
                 declaration(name),
