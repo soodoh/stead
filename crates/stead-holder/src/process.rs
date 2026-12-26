@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 /// A process that is still running.
 pub(crate) struct Process {
-    /// The program as it was started, without its directory: `node`, not the `node-MainThread`
-    /// that Node calls its process. It is the system's name for the process when that can't be
-    /// read.
+    /// The program's name from its first argument (see `program_name`): `node`, not the
+    /// `node-MainThread` that Node calls its process. It is the system's name for the process
+    /// when that argument can't be read.
     pub name: String,
     /// Its working directory, unless that is gone or can't be read.
     pub directory: Option<PathBuf>,
@@ -22,22 +22,44 @@ pub(crate) fn in_group(group: libc::pid_t) -> Option<Process> {
     })
 }
 
-/// The name of the program in `argv0`, the first of a process's arguments.
+/// The name of the program in `argv0`, the first of the arguments of a process that the system
+/// calls `system_name`.
 ///
-/// A program can overwrite its arguments with a title, such as `npm install @scope/pkg` or
-/// `nginx: master process /usr/sbin/nginx`. That begins with the program's name, where a path
-/// with spaces in it, such as `/opt/My App/bin/tool`, has a `/` in its first word already.
+/// A program can overwrite its arguments with a title, such as `npm install @scope/pkg`,
+/// `nginx: master process /usr/sbin/nginx` or `[celeryd: worker@host] -active-`, which begins
+/// with the program's name.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn program_name(argv0: &[u8]) -> Option<String> {
+fn program_name(argv0: &[u8], system_name: &str) -> Option<String> {
     let first_word = argv0.split(|&byte| byte == b' ').next()?;
-    let name = if first_word.len() < argv0.len() && !first_word.contains(&b'/') {
-        first_word.strip_suffix(b":").unwrap_or(first_word)
+    let titled = match first_word.strip_prefix(b"[") {
+        Some(rest) => rest.split(|byte| b":]".contains(byte)).next()?,
+        None => first_word.strip_suffix(b":").unwrap_or(first_word),
+    };
+    let titled_name = titled.rsplit(|&byte| byte == b'/').next()?;
+    let is_title = first_word.len() < argv0.len()
+        && (!first_word.contains(&b'/')
+            || is_title_with_path(argv0, titled_name, system_name.as_bytes()));
+    let name = if is_title {
+        titled_name
     } else {
         argv0.rsplit(|&byte| byte == b'/').next()?
     };
     // A login shell is started as `-zsh`.
     let name = name.strip_prefix(b"-").unwrap_or(name);
     (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
+/// Whether `argv0`, whose first word is a path to `titled_name`, is a title such as
+/// `./redis-server *:6379` and not a path with spaces in it such as `/opt/My App/bin/tool`. Only
+/// the system's name for the process can tell.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_title_with_path(argv0: &[u8], titled_name: &[u8], system_name: &[u8]) -> bool {
+    /// Linux cuts its names to this many bytes. macOS keeps more.
+    const SHORTEST_CUT: usize = 15;
+    titled_name == system_name
+        || (system_name.len() >= SHORTEST_CUT && titled_name.starts_with(system_name))
+        // A file's name has no `/`, so the program gave the system its title too.
+        || (system_name.contains(&b'/') && argv0.starts_with(system_name))
 }
 
 #[cfg(target_os = "linux")]
@@ -67,7 +89,7 @@ mod os {
         let argv0 = arguments.split(|&byte| byte == 0).next();
         Some(Process {
             name: argv0
-                .and_then(program_name)
+                .and_then(|argv0| program_name(argv0, name))
                 .unwrap_or_else(|| name.to_owned()),
             directory,
         })
@@ -104,14 +126,14 @@ mod os {
         if libc::pid_t::try_from(info.pbi_pgid) != Ok(group) || info.pbi_status == ZOMBIE {
             return None;
         }
-        let started_as = argv0(pid).and_then(|argv0| program_name(&argv0));
-        let name = started_as.unwrap_or_else(|| {
-            // The longer one of its two names can be empty.
-            let name = Some(text(&info.pbi_name))
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| text(&info.pbi_comm));
-            String::from_utf8_lossy(&name).into_owned()
-        });
+        // The longer one of its two names can be empty.
+        let system_name = Some(text(&info.pbi_name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| text(&info.pbi_comm));
+        let system_name = String::from_utf8_lossy(&system_name).into_owned();
+        let name = argv0(pid)
+            .and_then(|argv0| program_name(&argv0, &system_name))
+            .unwrap_or(system_name);
         // SAFETY: as above.
         let paths: Option<libc::proc_vnodepathinfo> =
             unsafe { pid_info(pid, libc::PROC_PIDVNODEPATHINFO) };
@@ -132,8 +154,8 @@ mod os {
         pids
     }
 
-    /// The first argument the process was started with. Only the arguments of this user's
-    /// processes can be read.
+    /// The first of the process's arguments. Only the arguments of this user's processes can be
+    /// read.
     fn argv0(pid: libc::pid_t) -> Option<Vec<u8>> {
         let mut longest: libc::c_int = 0;
         // SAFETY: KERN_ARGMAX is a `c_int`, which `longest` is.
@@ -231,32 +253,79 @@ mod os {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
-    use super::program_name;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use super::{in_group, program_name};
 
     #[test]
     fn a_program_is_named_without_its_directory_or_the_dash_of_a_login_shell() {
-        for (argv0, name) in [
-            ("nvim", Some("nvim")),
-            ("/usr/bin/lazygit", Some("lazygit")),
-            ("-zsh", Some("zsh")),
-            ("/bin/", None),
-            ("", None),
+        for (argv0, system_name, name) in [
+            ("nvim", "nvim", Some("nvim")),
+            ("/usr/bin/lazygit", "lazygit", Some("lazygit")),
+            ("-zsh", "zsh", Some("zsh")),
+            ("/bin/", "tool", None),
+            ("", "tool", None),
         ] {
-            assert_eq!(program_name(argv0.as_bytes()).as_deref(), name, "{argv0}");
+            assert_eq!(
+                program_name(argv0.as_bytes(), system_name).as_deref(),
+                name,
+                "{argv0}"
+            );
         }
     }
 
     #[test]
     fn a_program_that_set_a_process_title_is_named_by_its_first_word() {
-        for (title, name) in [
-            ("npm install @scope/pkg", "npm"),
-            ("npm run dev", "npm"),
-            ("npm exec @scope/tool", "npm"),
-            ("puma 6.4.2 (tcp://localhost:3000) [myapp]", "puma"),
-            ("nginx: master process /usr/sbin/nginx", "nginx"),
+        for (title, system_name, name) in [
+            ("npm install @scope/pkg", "npm install @sc", "npm"),
+            ("npm run dev", "npm run dev", "npm"),
+            ("npm exec @scope/tool", "npm exec @scope", "npm"),
+            ("puma 6.4.2 (tcp://localhost:3000) [myapp]", "ruby", "puma"),
+            ("nginx: master process /usr/sbin/nginx", "nginx", "nginx"),
+            (
+                "[celeryd: celery@host:MainProcess] -active-",
+                "[celeryd: celer",
+                "celeryd",
+            ),
+            ("[celeryd:MainProcess] -active-", "celery", "celeryd"),
+            ("[celery beat] -A app", "celery", "celery"),
         ] {
             assert_eq!(
-                program_name(title.as_bytes()).as_deref(),
+                program_name(title.as_bytes(), system_name).as_deref(),
+                Some(name),
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_title_can_begin_with_the_path_the_program_was_started_with() {
+        for (title, system_name, name) in [
+            ("./redis-server *:6379", "redis-server", "redis-server"),
+            (
+                "/usr/local/bin/redis-server 127.0.0.1:6379",
+                "redis-server",
+                "redis-server",
+            ),
+            (
+                "./redis-server unixsocket:/tmp/redis.sock",
+                "redis-server",
+                "redis-server",
+            ),
+            ("/usr/sbin/tool: worker", "tool", "tool"),
+            // Linux cuts its name.
+            (
+                "./a-server-with-a-long-name *:80",
+                "a-server-with-a",
+                "a-server-with-a-long-name",
+            ),
+            // The program gave the system its title too.
+            ("./server worker 1", "./server worker", "server"),
+            ("/usr/local/bin/server worker", "/usr/local/bin/", "server"),
+        ] {
+            assert_eq!(
+                program_name(title.as_bytes(), system_name).as_deref(),
                 Some(name),
                 "{title}"
             );
@@ -265,12 +334,34 @@ mod tests {
 
     #[test]
     fn a_path_with_spaces_is_not_taken_for_a_process_title() {
-        for path in ["/opt/My App/bin/tool", "./My App/bin/tool"] {
+        for (path, system_name, name) in [
+            ("/opt/My App/bin/tool", "tool", "tool"),
+            ("./My App/bin/tool", "tool", "tool"),
+            (
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "Google Chrome",
+                "Google Chrome",
+            ),
+        ] {
             assert_eq!(
-                program_name(path.as_bytes()).as_deref(),
-                Some("tool"),
+                program_name(path.as_bytes(), system_name).as_deref(),
+                Some(name),
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn a_running_process_is_named_by_its_title_and_the_systems_name() {
+        let mut child = Command::new("/bin/cat")
+            .arg0("./cat *:6379")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = in_group(child.id().try_into().unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(process.unwrap().name, "cat");
     }
 }

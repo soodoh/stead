@@ -81,7 +81,7 @@ pub enum TerminalOnExit {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ForegroundProgram {
     /// The program's name as it was started: the basename of its `argv[0]`, such as `nvim`. For a
-    /// program that put a title there, such as `npm run dev`, it is the title's first word.
+    /// program that put a title there, such as `npm run dev`, it is the name the title begins with.
     pub name: String,
     /// Whether it is the Terminal's own shell (the process the holder started).
     pub is_shell: bool,
