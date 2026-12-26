@@ -71,27 +71,25 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Terminal
     // A space at each end of the frame's top, and a column of it at each side of them.
     let room = usize::from(area.width.saturating_sub(6));
     let mut said: Vec<Span<'static>> = Vec::new();
+    // A narrow screen's bottom bar, which would say this, is covered.
+    let notice = view.notice.filter(|_| is_narrow(size)).map(|notice| {
+        let text = format!("  {}", one_line(&notice.text));
+        Span::styled(text, bars::notice_style(notice.kind))
+    });
     if view.connection != ConnectionState::Connected {
         said.push("  reconnecting".yellow());
     }
     if let Some(copying) = copying {
         said.push("  ".into());
-        said.extend(copy_mode::status(
-            copying,
-            room.saturating_sub(width_of(&said)),
-        ));
+        let left_over = room.saturating_sub(width_of(&said));
+        let after = notice.as_ref().map_or(0, Span::width);
+        said.extend(copy_mode::status(copying, left_over, after));
     } else if let PaneState::Running(mirror) = state
         && Some(mirror.size()) != view_size(size)
     {
         said.push("  sized by another View".dim());
     }
-    // A narrow screen's bottom bar, which would say this, is covered.
-    if is_narrow(size)
-        && let Some(notice) = view.notice
-    {
-        let text = format!("  {}", one_line(&notice.text));
-        said.push(Span::styled(text, bars::notice_style(notice.kind)));
-    }
+    said.extend(notice);
     let title = truncate(
         &one_line(&popup.title),
         room.saturating_sub(width_of(&said)).max(1),

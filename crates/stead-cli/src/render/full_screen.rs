@@ -43,6 +43,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     let room = usize::from(header.width).saturating_sub(width_of(&right));
     // What follows the title.
     let mut said = Vec::new();
+    let notice = view.notice.map(|notice| {
+        let text = format!("  {}", one_line(&notice.text));
+        Span::styled(text, bars::notice_style(notice.kind))
+    });
     // The bottom bar, which would say this and the notice, is covered.
     if view.connection != ConnectionState::Connected {
         said.push("  reconnecting".yellow());
@@ -51,16 +55,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     if let Some(copying) = copying {
         said.push("  ".into());
         let left_over = room.saturating_sub(width_of(&said));
-        said.extend(copy_mode::status(copying, left_over));
+        let after = notice.as_ref().map_or(0, Span::width);
+        said.extend(copy_mode::status(copying, left_over, after));
     } else if let PaneState::Running(mirror) = state
         && Some(mirror.size()) != view_size(frame.area().as_size())
     {
         said.push("  sized by another View".dim());
     }
-    if let Some(notice) = view.notice {
-        let text = format!("  {}", one_line(&notice.text));
-        said.push(Span::styled(text, bars::notice_style(notice.kind)));
-    }
+    said.extend(notice);
     let mut title = format!(" {} ", one_line(&full.title));
     if copying.is_some() {
         // What is being searched for matters more than what the View is called.

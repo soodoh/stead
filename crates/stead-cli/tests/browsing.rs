@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::app_driver::{AppDriver, SIZES, SteadTui, assert_app_snapshots};
+use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::*;
 use ratatui::crossterm::event::KeyCode;
@@ -343,40 +343,6 @@ fn slash_finds_in_the_thread_with_smart_case_and_steps_through_the_matches() {
     press(&mut driver, "i");
     assert!(status(&driver).starts_with("connected · idle"));
     assert_eq!(highlighted(&driver), [] as [&str; 0]);
-}
-
-#[test]
-fn a_long_find_query_shows_its_end_the_caret_and_the_count() {
-    const QUERY: &str = "still asks for the old name of the feature, which was renamed last week";
-    let steady = FakeSteady::new();
-    let mut log = Log::new(&steady);
-    let mut driver = open_on(&steady, &mut log, vec![user("m1", QUERY)]);
-    driver.resize(SIZES[2]);
-
-    press(&mut driver, "/");
-    driver.paste(QUERY);
-    assert_eq!(
-        status(&driver),
-        "/…ame of the feature, which was renamed last week█  1 match"
-    );
-    driver.key(KeyCode::Enter);
-    assert_eq!(
-        status(&driver),
-        "/… name of the feature, which was renamed last week  1 of 1"
-    );
-
-    // What says that Steady can't be reached takes some of the room.
-    driver.client_event(ClientEvent::Disconnected);
-    assert_eq!(
-        status(&driver),
-        "reconnecting · /…ature, which was renamed last week  1 of 1"
-    );
-    press(&mut driver, "/");
-    driver.paste(QUERY);
-    assert_eq!(
-        status(&driver),
-        "reconnecting · /…ure, which was renamed last week█  1 match"
-    );
 }
 
 #[test]

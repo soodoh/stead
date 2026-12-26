@@ -68,8 +68,9 @@ fn cursor(copying: &Copying, area: Rect) -> Position {
 }
 
 /// That copy mode is on, what it searches for, and how far along its matches the cursor is, in at
-/// most `width` columns.
-pub(super) fn status(copying: &Copying, width: usize) -> Vec<Span<'static>> {
+/// most `width` columns. What goes after it in them is `after` columns wide, and a long query leaves
+/// that as much as half of the query's own room.
+pub(super) fn status(copying: &Copying, width: usize, after: usize) -> Vec<Span<'static>> {
     let mut spans = vec!["copy mode".into()];
     let Some(search) = copying.mode.search() else {
         return spans;
@@ -84,6 +85,7 @@ pub(super) fn status(copying: &Copying, width: usize) -> Vec<Span<'static>> {
     };
     spans.push(" · ".dim());
     let room = width.saturating_sub(width_of(&spans) + caret.width() + told.width());
+    let room = room - after.min(room / 2);
     // The end of a long query is what is being typed.
     let query = truncate_start(&search.text(), room);
     spans.extend([format!("{query}{caret}").into(), told.dim()]);

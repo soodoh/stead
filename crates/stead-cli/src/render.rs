@@ -633,7 +633,7 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     };
     let room = usize::from(area.width).saturating_sub(width_of(&unreached));
     let copying = view.copying_on(&CopySource::Conversation);
-    let copying = copying.map(|copying| copy_mode::status(copying, room));
+    let copying = copying.map(|copying| copy_mode::status(copying, room, 0));
     let has_own_keys = copying.is_some() || view.find.is_some();
     let find = || Some(find_status(view, view.find?, area.width, room));
     if let Some(status) = copying.or_else(find) {
