@@ -4,23 +4,37 @@
 //! app attaches a View to every Terminal that shows now, detaches the ones that no longer do, and
 //! tells Steady their sizes. A Terminal that doesn't show is only known by its record in the
 //! Environment index, which is also where its Tab's marks come from.
+//!
+//! One Terminal can be shown over the whole screen, which then has every key but `stead`'s own.
+//! It covers the rest until its program ends.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ratatui::crossterm::event::KeyEvent;
 use stead_protocol::layout::{TabId, TabKind};
-use stead_protocol::request::RequestBody;
+use stead_protocol::request::{ErrorCode, RequestBody, RequestError};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalPalette, TerminalSize};
 
 use super::index::{Index, TerminalRecord, TerminalState};
-use super::{App, ConnectionState, Effect, Focus, Topic, ViewState};
+use super::{App, ConnectionState, Effect, Exit, Focus, Topic, ViewState};
 use crate::config::Osc52;
-use crate::keymap::Context;
+use crate::keymap::{Action, Context};
 use crate::render;
 use crate::render::terminal::Mirror;
 use crate::terminal_input;
+
+/// The Terminal that shows over the whole screen.
+#[derive(Debug)]
+pub(crate) struct FullScreen {
+    pub(crate) terminal: TerminalId,
+    /// What its header calls it.
+    pub(crate) title: String,
+    /// Whether the index has had its record, which it may not have yet when it opens. Only then
+    /// does a missing record say that it has ended.
+    is_listed: bool,
+}
 
 /// What a Tab has to say about a Terminal of its that doesn't show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -229,6 +243,74 @@ impl App {
         self.view().tab_mark(tab)
     }
 
+    /// Shows this Terminal over the whole screen under this title, until its program ends or the
+    /// user stops it. This is for a Terminal that isn't in any Thread's layout, such as the one
+    /// that signs in to a Harness profile.
+    pub fn open_full_screen_terminal(
+        &mut self,
+        terminal: TerminalId,
+        title: String,
+    ) -> Vec<Effect> {
+        // Those are for what had the focus until now.
+        let held = self.type_held_keys();
+        // What was under way behind it would take its keys.
+        self.close_popup();
+        self.close_find();
+        self.page_state.is_searching = false;
+        self.copying = None;
+        self.notice = None;
+        self.full_screen = Some(FullScreen {
+            terminal,
+            title,
+            is_listed: false,
+        });
+        self.follow_full_screen();
+        self.changed = true;
+        held.into_iter().chain(self.sync_terminals()).collect()
+    }
+
+    /// Closes the full-screen View once the index says that its Terminal has ended.
+    fn follow_full_screen(&mut self) {
+        let Some(full) = &mut self.full_screen else {
+            return;
+        };
+        let is_over = match self.index.terminal(&full.terminal) {
+            Some(record) => {
+                full.is_listed = true;
+                matches!(record.state, TerminalState::Ended(_))
+            }
+            None => full.is_listed,
+        };
+        if is_over {
+            self.close_full_screen();
+        }
+    }
+
+    fn close_full_screen(&mut self) {
+        self.full_screen = None;
+        // The keys pressed so far were for it.
+        self.pending = Default::default();
+    }
+
+    /// Carries out an action while a Terminal shows over the whole screen.
+    pub(super) fn full_screen_action(&mut self, action: Action) -> Vec<Effect> {
+        match action {
+            // Its key, since closing a Pane is what ends a program elsewhere.
+            Action::ClosePane => {
+                let terminal = self.full_screen.as_ref().map(|it| it.terminal.clone());
+                self.close_full_screen();
+                let close = terminal.map(|terminal_id| RequestBody::TerminalClose { terminal_id });
+                return close.map(Effect::Request).into_iter().collect();
+            }
+            Action::Quit => return vec![Effect::Exit(Exit::Quit)],
+            Action::Help => self.toggle_help(),
+            Action::CopyMode => self.start_copy_mode(),
+            // The others act on what it covers.
+            _ => {}
+        }
+        Vec::new()
+    }
+
     /// Takes over what the index says of Terminals, of which this one has changed, or all may have.
     pub(super) fn terminals_changed(&mut self, id: Option<TerminalId>) {
         self.terminals.index_changed(&self.index);
@@ -238,6 +320,7 @@ impl App {
         if let Some(id) = id {
             self.terminals.try_again(&id);
         }
+        self.follow_full_screen();
     }
 
     /// Attaches the Terminals that show now, and detaches those that no longer do.
@@ -335,14 +418,20 @@ impl App {
     }
 
     /// Takes Steady's refusal to attach a View, if it is about one.
-    pub(super) fn attach_refused(&mut self, id: SubscriptionId, why: &str) -> bool {
-        let view = self.terminals.by_subscription(id).map(|(_, view)| view);
-        let is_view = view.is_some();
-        if let Some(view) = view {
-            view.attachment = Attachment::Refused(why.to_owned());
-            view.mirror = None;
+    pub(super) fn attach_refused(&mut self, id: SubscriptionId, error: &RequestError) -> bool {
+        let Some((terminal, view)) = self.terminals.by_subscription(id) else {
+            return false;
+        };
+        view.attachment = Attachment::Refused(error.message.clone());
+        view.mirror = None;
+        let full = self.full_screen.as_ref();
+        // It ended before the index could tell of it.
+        if error.code == ErrorCode::UnknownTerminal
+            && full.is_some_and(|full| full.terminal == *terminal)
+        {
+            self.close_full_screen();
         }
-        is_view
+        true
     }
 
     /// Has what was refused tried again: another Steady may answer now.
@@ -350,8 +439,12 @@ impl App {
         self.terminals.views.retain(|_, view| !view.is_refused());
     }
 
-    /// The Terminal in the conversation's Pane, if that has the focus.
+    /// The Terminal that keys go to: the one over the whole screen, or else the one in the
+    /// conversation's Pane if that has the focus.
     pub(super) fn focused_terminal(&self) -> Option<&TerminalId> {
+        if let Some(full) = &self.full_screen {
+            return Some(&full.terminal);
+        }
         // `view` asks for this, so it can't be asked.
         let thread = self.thread.as_ref();
         let thread = thread.filter(|_| self.focus == Focus::Terminal)?;
