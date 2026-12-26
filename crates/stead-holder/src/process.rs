@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 /// A process that is still running.
 pub(crate) struct Process {
+    /// The program as it was started, without its directory: `node`, not the `node-MainThread`
+    /// that Node calls its process. It is the system's name for the process when that can't be
+    /// read.
     pub name: String,
     /// Its working directory, unless that is gone or can't be read.
     pub directory: Option<PathBuf>,
@@ -19,12 +22,21 @@ pub(crate) fn in_group(group: libc::pid_t) -> Option<Process> {
     })
 }
 
+/// The name of the program in `argv0`, the first argument a process was started with.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn program_name(argv0: &[u8]) -> Option<String> {
+    let name = argv0.rsplit(|&byte| byte == b'/').next()?;
+    // A login shell is started as `-zsh`.
+    let name = name.strip_prefix(b"-").unwrap_or(name);
+    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
 #[cfg(target_os = "linux")]
 mod os {
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
 
-    use super::Process;
+    use super::{Process, program_name};
 
     /// The process `pid`, when it runs and is in `group`.
     pub fn describe(pid: libc::pid_t, group: libc::pid_t) -> Option<Process> {
@@ -42,8 +54,12 @@ mod os {
         let directory = fs::read_link(format!("/proc/{pid}/cwd"))
             .ok()
             .filter(|directory| !directory.as_os_str().as_bytes().ends_with(b" (deleted)"));
+        let arguments = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let argv0 = arguments.split(|&byte| byte == 0).next();
         Some(Process {
-            name: name.to_owned(),
+            name: argv0
+                .and_then(program_name)
+                .unwrap_or_else(|| name.to_owned()),
             directory,
         })
     }
@@ -64,8 +80,9 @@ mod os {
     use std::mem;
     use std::os::unix::ffi::OsStringExt;
     use std::path::PathBuf;
+    use std::ptr;
 
-    use super::Process;
+    use super::{Process, program_name};
 
     /// `SZOMB` in `sys/proc.h`.
     const ZOMBIE: u32 = 5;
@@ -78,10 +95,14 @@ mod os {
         if libc::pid_t::try_from(info.pbi_pgid) != Ok(group) || info.pbi_status == ZOMBIE {
             return None;
         }
-        // The longer one of its two names can be empty.
-        let name = Some(text(&info.pbi_name))
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| text(&info.pbi_comm));
+        let started_as = argv0(pid).and_then(|argv0| program_name(&argv0));
+        let name = started_as.unwrap_or_else(|| {
+            // The longer one of its two names can be empty.
+            let name = Some(text(&info.pbi_name))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| text(&info.pbi_comm));
+            String::from_utf8_lossy(&name).into_owned()
+        });
         // SAFETY: as above.
         let paths: Option<libc::proc_vnodepathinfo> =
             unsafe { pid_info(pid, libc::PROC_PIDVNODEPATHINFO) };
@@ -89,10 +110,7 @@ mod os {
             .map(|paths| text(paths.pvi_cdir.vip_path.as_flattened()))
             .filter(|path| !path.is_empty())
             .map(|path| PathBuf::from(OsString::from_vec(path)));
-        Some(Process {
-            name: String::from_utf8_lossy(&name).into_owned(),
-            directory,
-        })
+        Some(Process { name, directory })
     }
 
     pub fn candidates(group: libc::pid_t) -> Vec<libc::pid_t> {
@@ -103,6 +121,66 @@ mod os {
         // What it didn't fill in is still 0.
         pids.retain(|&pid| pid > 0);
         pids
+    }
+
+    /// The first argument the process was started with. Only the arguments of this user's
+    /// processes can be read.
+    fn argv0(pid: libc::pid_t) -> Option<Vec<u8>> {
+        let mut longest: libc::c_int = 0;
+        // SAFETY: KERN_ARGMAX is a `c_int`, which `longest` is.
+        unsafe {
+            sysctl(
+                &mut [libc::CTL_KERN, libc::KERN_ARGMAX],
+                (&raw mut longest).cast(),
+                mem::size_of::<libc::c_int>(),
+            )
+        }?;
+        // A shorter buffer would get the end of the arguments, not the start.
+        let mut buf = vec![0; usize::try_from(longest).ok()?];
+        // SAFETY: `buf` is valid for writes of its length.
+        let len = unsafe {
+            sysctl(
+                &mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid],
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        }?;
+        // The number of arguments, the executable's path, zeroes, and then the arguments.
+        let (count, rest) = buf.get(..len)?.split_first_chunk()?;
+        if libc::c_int::from_ne_bytes(*count) < 1 {
+            return None;
+        }
+        let rest = &rest[rest.iter().position(|&byte| byte == 0)?..];
+        let arguments = &rest[rest.iter().position(|&byte| byte != 0)?..];
+        arguments
+            .split(|&byte| byte == 0)
+            .next()
+            .map(<[u8]>::to_vec)
+    }
+
+    /// Reads the value called `name` into `value`, and returns its length in bytes.
+    ///
+    /// # Safety
+    ///
+    /// `value` must be valid for writes of `len` bytes.
+    unsafe fn sysctl(
+        name: &mut [libc::c_int],
+        value: *mut libc::c_void,
+        mut len: usize,
+    ) -> Option<usize> {
+        let name_len = libc::c_uint::try_from(name.len()).ok()?;
+        // SAFETY: the caller guarantees `value`, and `name` is valid for its length.
+        let result = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                name_len,
+                value,
+                &raw mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        (result == 0).then_some(len)
     }
 
     /// # Safety
@@ -139,5 +217,23 @@ mod os {
 
     pub fn candidates(_group: libc::pid_t) -> Vec<libc::pid_t> {
         Vec::new()
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::program_name;
+
+    #[test]
+    fn a_program_is_named_without_its_directory_or_the_dash_of_a_login_shell() {
+        for (argv0, name) in [
+            ("nvim", Some("nvim")),
+            ("/usr/bin/lazygit", Some("lazygit")),
+            ("-zsh", Some("zsh")),
+            ("/bin/", None),
+            ("", None),
+        ] {
+            assert_eq!(program_name(argv0.as_bytes()).as_deref(), name, "{argv0}");
+        }
     }
 }

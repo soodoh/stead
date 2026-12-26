@@ -80,7 +80,7 @@ pub enum TerminalOnExit {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ForegroundProgram {
-    /// The foreground process's name.
+    /// The program's name as it was started: the basename of its `argv[0]`, such as `nvim`.
     pub name: String,
     /// Whether it is the Terminal's own shell (the process the holder started).
     pub is_shell: bool,

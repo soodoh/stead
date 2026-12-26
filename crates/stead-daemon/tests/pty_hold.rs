@@ -455,6 +455,20 @@ fn the_foreground_program_is_reported() {
 }
 
 #[test]
+fn a_foreground_program_is_named_as_it_was_started() {
+    // Linux cuts the name it keeps of a process itself to 15 bytes.
+    let holder = Holder::run(
+        "ln -s /bin/sh a-shell-with-a-long-name
+        set -m; ./a-shell-with-a-long-name -c 'while :; do echo again; sleep 0.05; done'",
+    );
+    let mut client = holder.connect();
+    client.until_reported(TerminalReport::ForegroundProgram {
+        name: "a-shell-with-a-long-name".to_owned(),
+        is_shell: false,
+    });
+}
+
+#[test]
 fn the_exit_and_the_last_screen_stay_until_steady_acknowledges_the_exit() {
     let holder = Holder::run("read -r line; echo \"last words: $line\"; exit 7");
     let mut client = holder.connect();
