@@ -40,7 +40,7 @@ use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec, OneShotLaunchRequest,
     OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
 };
-use crate::reader::{FlagReason, ReaderError, SessionReader};
+use crate::reader::{FlagReason, ReaderError, SessionEvent, SessionReader};
 use crate::request::{AnswerError, QuestionAnswer, RequestId};
 use crate::version_notice::SessionVersionNotice;
 
@@ -60,16 +60,10 @@ pub struct AgyAdapter {
     /// field layout.
     #[serde(flatten)]
     child_poll: ChildPollState,
-    /// In-flight `invoke_subagent` calls awaiting their result to extract `conversationId`.
+    /// Tool calls that live output has started but not finished yet, and that can start, message
+    /// or stop Subagents.
     #[serde(default)]
-    pending_subagent_calls: BTreeMap<ToolCallId, PendingSubagentCall>,
-    /// In-flight `manage_subagents` calls awaiting completion.
-    #[serde(default)]
-    pending_manage_calls: BTreeMap<ToolCallId, Value>,
-    /// In-flight `send_message` calls awaiting completion so resumed subagents re-enter
-    /// `running_subagents`.
-    #[serde(default)]
-    pending_send_calls: BTreeMap<ToolCallId, Value>,
+    pending_calls: BTreeMap<ToolCallId, PendingCall>,
     /// Outputs intercepted or synthesized by this layer, drained ahead of `inner`.
     #[serde(default)]
     buffered: VecDeque<AdapterOutput>,
@@ -114,22 +108,146 @@ struct ChildPollState {
     /// child transcript must be ignored until their parent resumes or restarts them.
     #[serde(default)]
     suppress_nested_completed: BTreeSet<NativeSessionId>,
-    /// Per-subagent synchronization between live ACP `send_message`/stop events and disk-polled
-    /// parent-transcript `send_message`/`SubagentFinished` events.
+    /// What live output reported about the parent's Subagents that the parent transcript hasn't
+    /// been read up to yet, in order.
+    ///
+    /// agy reports every call of a [`SUBAGENT_TOOLS`] tool live, in transcript order and with the
+    /// same arguments. A poll reads a call's result from the transcript only once it is here, so
+    /// the transcript never gets ahead of live output.
     #[serde(default)]
-    subagent_sends: BTreeMap<NativeSessionId, SubagentSendState>,
-    /// Direct Subagents whose start was scanned in the parent transcript before live ACP
-    /// delivered their `invoke_subagent`, and which disk hasn't finished or stopped since.
+    unread_live: VecDeque<LiveStep>,
+    /// The highest parent step that live output has shown text or reasoning of. Live output has
+    /// finished every call before it.
     #[serde(default)]
-    disk_ahead_starts: BTreeSet<NativeSessionId>,
-    /// Open `send_message` tool calls seen in the parent transcript whose result step has not
-    /// been polled yet, keyed by the reader's `call_id` so multi-poll splits still match.
+    live_step: Option<u64>,
+    /// Direct Subagents that are stopped as far as the parent transcript has been read, whose
+    /// reports are stale until `send_message` resumes them.
     #[serde(default)]
-    parent_transcript_send_calls: BTreeMap<ToolCallId, NativeSessionId>,
+    stopped_subagents: BTreeSet<NativeSessionId>,
+    /// Open [`SUBAGENT_TOOLS`] calls seen in the parent transcript whose result step has not been
+    /// polled yet, keyed by the reader's `call_id` so multi-poll splits still match.
+    #[serde(default)]
+    parent_transcript_calls: BTreeMap<ToolCallId, SubagentCall>,
     /// Open `send_message` tool calls seen in child transcripts whose result step has not been
     /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, recipient)`.
     #[serde(default)]
     child_transcript_send_calls: BTreeMap<ToolCallId, (NativeSessionId, NativeSessionId)>,
+}
+
+/// The tools with which agy starts, messages and stops Subagents.
+const SUBAGENT_TOOLS: [&str; 3] = ["invoke_subagent", "send_message", "manage_subagents"];
+
+/// A call of one of [`SUBAGENT_TOOLS`]. Live output and the transcript give it different ids, so
+/// its arguments identify it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SubagentCall {
+    tool_name: String,
+    input: Value,
+}
+
+impl SubagentCall {
+    fn new(tool_name: &str, input: &Value) -> Option<Self> {
+        SUBAGENT_TOOLS.contains(&tool_name).then(|| Self {
+            tool_name: tool_name.to_owned(),
+            input: input.clone(),
+        })
+    }
+
+    /// The conversation that a `send_message` call messages.
+    fn recipient(&self) -> Option<&str> {
+        (self.tool_name == "send_message")
+            .then(|| self.input["Recipient"].as_str())
+            .flatten()
+    }
+
+    /// The Subagents that a `manage_subagents` call stops.
+    fn stops(&self) -> Option<StopTarget<'_>> {
+        if self.tool_name != "manage_subagents" {
+            return None;
+        }
+        match self.input["Action"].as_str()? {
+            "kill_all" => Some(StopTarget::All),
+            "kill" => {
+                let ids = self.input["ConversationIds"].as_array();
+                let ids = ids.into_iter().flatten().filter_map(Value::as_str);
+                Some(StopTarget::Ids(ids.collect()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Which Subagents a stop is for, beside the ones they started.
+#[derive(Debug)]
+enum StopTarget<'a> {
+    All,
+    Ids(Vec<&'a str>),
+}
+
+impl StopTarget<'_> {
+    fn names(&self, id: &NativeSessionId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ids(ids) => ids.contains(&id.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingCall {
+    call: SubagentCall,
+    output: String,
+}
+
+/// One entry of [`ChildPollState::unread_live`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LiveStep {
+    /// The finished call, or `None` for an interrupted Turn, which stops every Subagent.
+    call: Option<LiveCall>,
+    /// The direct Subagents that this step stopped, which Steady has been told.
+    stopped: BTreeSet<NativeSessionId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LiveCall {
+    call_id: ToolCallId,
+    call: SubagentCall,
+    succeeded: bool,
+    /// The Subagent it started, if live output named it. agy 1.5.31 and 1.6.4 don't, so that the
+    /// start is emitted when the transcript names it.
+    started: Option<NativeSessionId>,
+}
+
+impl LiveStep {
+    fn stops(&self, id: &NativeSessionId) -> bool {
+        self.call.as_ref().is_none_or(|live| {
+            live.succeeded && live.call.stops().is_some_and(|target| target.names(id))
+        })
+    }
+
+    /// The Subagent that this step messaged.
+    fn resumed(&self) -> Option<&str> {
+        let live = self.call.as_ref().filter(|live| live.succeeded)?;
+        live.call.recipient()
+    }
+
+    fn resumes(&self, id: &NativeSessionId) -> bool {
+        self.resumed() == Some(id.as_str())
+    }
+
+    fn is_unnamed_start(&self) -> bool {
+        self.call.as_ref().is_some_and(|live| {
+            live.succeeded && live.started.is_none() && live.call.tool_name == "invoke_subagent"
+        })
+    }
+
+    /// Changes which Subagents are stopped the way this step does.
+    fn apply_to(&self, stopped: &mut BTreeSet<NativeSessionId>) {
+        stopped.extend(self.stopped.iter().cloned());
+        if let Some(id) = self.resumed() {
+            stopped.remove(&NativeSessionId::new(id));
+        }
+    }
 }
 
 impl ChildPollState {
@@ -160,259 +278,145 @@ impl ChildPollState {
             })
     }
 
-    fn stop_live_subagents(&mut self, target_ids: Option<&[&str]>, out: &mut Vec<AdapterOutput>) {
+    /// Stops the running Subagents that `target` names, and every one they started. Returns the
+    /// direct ones.
+    fn stop_live_subagents(
+        &mut self,
+        target: &StopTarget<'_>,
+        out: &mut Vec<AdapterOutput>,
+    ) -> BTreeSet<NativeSessionId> {
         let parents = &self.subagent_parents;
-        let matches_target = |id: &NativeSessionId| match target_ids {
-            None => true,
-            Some(ids) => {
-                ids.contains(&id.as_str())
-                    || has_ancestor(id, parents, |ancestor| ids.contains(&ancestor.as_str()))
-            }
+        let is_target = |id: &NativeSessionId| {
+            target.names(id) || has_ancestor(id, parents, |ancestor| target.names(ancestor))
         };
-        let killed_direct: Vec<NativeSessionId> = self
+        let direct: BTreeSet<NativeSessionId> = self
             .running_subagents
-            .extract_if(.., |id| matches_target(id))
+            .extract_if(.., |id| is_target(id))
             .collect();
-        // An idle Subagent gets no `Stopped` step on disk, so waiting for one would leave a stop
-        // that pairs with a later, unrelated one.
-        let mut direct_targets: BTreeSet<NativeSessionId> = self
-            .subagent_sends
-            .iter()
-            .filter(|(id, state)| matches_target(id) && state.can_stop_live())
-            .map(|(id, _)| id.clone())
-            .collect();
-        direct_targets.extend(killed_direct.iter().cloned());
-        self.disk_ahead_starts.retain(|id| !matches_target(id));
-
-        let mut consumed_disk_stops: BTreeSet<NativeSessionId> = BTreeSet::new();
-        for id in direct_targets {
-            let state = self.subagent_sends.entry(id.clone()).or_default();
-            if state.on_live_stopped() == StopPairing::Paired {
-                consumed_disk_stops.insert(id.clone());
-            }
-            if state.is_empty() {
-                self.subagent_sends.remove(&id);
-            }
-        }
-
-        let parents = &self.subagent_parents;
-        let should_stop_nested = |id: &NativeSessionId| -> bool {
-            let mut current = id;
-            for _ in 0..=parents.len() {
-                if consumed_disk_stops.contains(current) {
-                    return false;
-                }
-                if let Some(ids) = target_ids
-                    && ids.contains(&current.as_str())
-                {
-                    return true;
-                }
-                let Some(parent) = parents.get(current) else {
-                    return target_ids.is_none();
-                };
-                current = parent;
-            }
-            target_ids.is_none()
-        };
-        let killed_nested: Vec<NativeSessionId> = self
+        let nested: Vec<NativeSessionId> = self
             .running_nested
-            .extract_if(.., |id| should_stop_nested(id))
+            .extract_if(.., |id| is_target(id))
             .collect();
         self.suppress_nested_completed
-            .extend(killed_nested.iter().cloned());
-        let mut killed: Vec<NativeSessionId> =
-            killed_nested.into_iter().chain(killed_direct).collect();
+            .extend(nested.iter().cloned());
+        let mut killed: Vec<NativeSessionId> = nested;
+        killed.extend(direct.iter().cloned());
         sort_deepest_first(&mut killed, &self.subagent_parents);
         out.extend(killed.iter().map(stopped));
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PendingSubagentCall {
-    input: Value,
-    output: String,
-}
-
-/// Synchronization state between live ACP `send_message`/stop events and disk-polled
-/// parent-transcript `send_message`/`SubagentFinished` events for one direct Subagent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct SubagentSendState {
-    /// Live `send_message` `ToolCallFinished` events not yet scanned in the parent transcript.
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
-    unpolled_live_sends: VecDeque<LiveSend>,
-    /// Parent-transcript `send_message` `ToolCallFinished` events scanned on disk before live ACP
-    /// delivered their `ToolCallFinished`.
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
-    disk_ahead_sends: VecDeque<DiskAheadSend>,
-    /// Live `Stopped` events (`manage_subagents` kill/kill_all or interrupted Turn) not yet
-    /// paired with a parent-transcript `SubagentFinished(Stopped)` step.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    unpolled_live_stops: usize,
-    /// Parent-transcript `SubagentFinished(Stopped)` steps scanned on disk before live ACP
-    /// delivered their stop event.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    disk_ahead_stops: usize,
-    /// Whether a live or disk `Stopped` (`manage_subagents` or interrupted Turn) settled this
-    /// Subagent and disk has not yet crossed a post-stop `send_message` resume.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    suppress_stale_completed: bool,
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct LiveSend {
-    resumed: bool,
-    stopped: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct DiskAheadSend {
-    completed: bool,
-    stopped: bool,
-}
-
-/// Whether a stop is the second report of one that the other source, live ACP or the parent
-/// transcript, already gave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StopPairing {
-    Paired,
-    Unpaired,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiskCompletedEffect {
-    Suppress,
-    EmitKeepRunning,
-    EmitClearRunning,
-}
-
-impl SubagentSendState {
-    fn is_empty(&self) -> bool {
-        self.unpolled_live_sends.is_empty()
-            && self.disk_ahead_sends.is_empty()
-            && self.unpolled_live_stops == 0
-            && self.disk_ahead_stops == 0
-            && !self.suppress_stale_completed
+        direct
     }
 
-    fn has_active_unpolled_live_send(&self) -> bool {
-        self.unpolled_live_sends
-            .iter()
-            .any(|send| send.resumed && !send.stopped)
-    }
-
-    fn has_running_disk_ahead_send(&self) -> bool {
-        self.disk_ahead_sends
-            .iter()
-            .any(|send| !send.completed && !send.stopped)
-    }
-
-    /// Whether a live stop can concern this Subagent although live ACP doesn't have it running.
-    fn can_stop_live(&self) -> bool {
-        self.disk_ahead_stops > 0
-            || self.has_active_unpolled_live_send()
-            || self.has_running_disk_ahead_send()
-    }
-
-    fn on_live_send_finished(&mut self, resumed: bool) -> bool {
-        if let Some(ahead) = self.disk_ahead_sends.pop_front() {
-            resumed && !ahead.completed && !ahead.stopped
-        } else {
-            self.unpolled_live_sends.push_back(LiveSend {
-                resumed,
-                stopped: false,
+    /// Records that live output interrupted the Turn, which stops every Subagent.
+    fn interrupt_live(&mut self, out: &mut Vec<AdapterOutput>) {
+        let stopped = self.stop_live_subagents(&StopTarget::All, out);
+        // It also stops Subagents that the transcript hasn't named yet.
+        if !stopped.is_empty() || self.unread_live.iter().any(LiveStep::is_unnamed_start) {
+            self.unread_live.push_back(LiveStep {
+                call: None,
+                stopped,
             });
-            resumed
         }
     }
 
-    /// Records a live stop (`manage_subagents` kill/kill_all or interrupted Turn). When it pairs
-    /// with an already-scanned disk-ahead `Stopped`, any post-stop `disk_ahead_sends` and
-    /// `suppress_stale_completed` stay intact.
-    fn on_live_stopped(&mut self) -> StopPairing {
-        if self.disk_ahead_stops > 0 {
-            self.disk_ahead_stops -= 1;
-            return StopPairing::Paired;
+    /// Records a call that live output finished.
+    fn finish_live_call(&mut self, live: LiveCall, out: &mut Vec<AdapterOutput>) {
+        let mut stopped = BTreeSet::new();
+        if live.succeeded {
+            if let Some(target) = live.call.stops() {
+                stopped = self.stop_live_subagents(&target, out);
+            }
+            if let Some(id) = live.call.recipient().map(NativeSessionId::new)
+                && self.active_subagents.contains(&id)
+            {
+                self.running_subagents.insert(id);
+            }
         }
-        for send in &mut self.unpolled_live_sends {
-            send.stopped = true;
-        }
-        for send in &mut self.disk_ahead_sends {
-            send.stopped = true;
-        }
-        self.suppress_stale_completed = true;
-        self.unpolled_live_stops += 1;
-        StopPairing::Unpaired
+        self.unread_live.push_back(LiveStep {
+            call: Some(live),
+            stopped,
+        });
     }
 
-    /// Records a parent-transcript `SubagentFinished(Stopped)` step.
-    ///
-    /// `running_in_process` says whether this process knows of a start or resume that the stop
-    /// can end. Without one, or when live ACP already delivered a `send_message` that comes later
-    /// on disk, live ACP won't deliver the stop anymore: agy notes only at the next prompt that a
-    /// previous process or Turn was stopped. Such a stop must not wait for a live one.
-    fn on_disk_stopped(&mut self, running_in_process: bool) -> StopPairing {
-        if self.unpolled_live_stops > 0 {
-            self.unpolled_live_stops -= 1;
-            return StopPairing::Paired;
+    /// Whether live output has already reported every Subagent call whose result one parent
+    /// `step` holds.
+    fn live_reported(&self, step: &[SessionEvent]) -> bool {
+        let number = step
+            .first()
+            .and_then(|event| agy_step_number(event.event.anchor.as_ref()?));
+        if number.is_some_and(|number| self.live_step.is_some_and(|live| number <= live)) {
+            return true;
         }
-        if self.unpolled_live_sends.is_empty()
-            && (running_in_process || self.has_running_disk_ahead_send())
+        let mut unread = self.unread_live.iter();
+        step.iter()
+            .filter_map(|event| match &event.event.kind {
+                EventKind::ToolCallFinished { call_id, .. } => {
+                    self.parent_transcript_calls.get(call_id)
+                }
+                _ => None,
+            })
+            .all(|call| {
+                unread.any(|live| live.call.as_ref().is_some_and(|live| live.call == *call))
+            })
+    }
+
+    /// Moves past the live report of a call whose result the parent transcript holds, and
+    /// returns it. There is none for a call from before this process, or if the process ended
+    /// first.
+    fn pass_live_call(&mut self, call: &SubagentCall) -> Option<LiveCall> {
+        let position = self
+            .unread_live
+            .iter()
+            .position(|live| live.call.as_ref().is_some_and(|live| live.call == *call))?;
+        let mut passed = None;
+        for step in self.unread_live.drain(..=position) {
+            step.apply_to(&mut self.stopped_subagents);
+            passed = step.call;
+        }
+        passed
+    }
+
+    /// Marks the Subagent `id`, whose start only the transcript names, as started. Returns
+    /// whether live output already stopped it, without knowing what to report as stopped.
+    fn start_unnamed(&mut self, id: &NativeSessionId) -> bool {
+        let mut running = true;
+        let mut was_stopped = false;
+        for step in &mut self.unread_live {
+            if running && step.stops(id) {
+                step.stopped.insert(id.clone());
+                running = false;
+                was_stopped = true;
+            } else if step.resumes(id) {
+                running = true;
+            }
+        }
+        if running {
+            self.running_subagents.insert(id.clone());
+        }
+        was_stopped
+    }
+
+    /// The direct Subagents that are stopped as far as live output says.
+    fn stopped_live(&self) -> BTreeSet<NativeSessionId> {
+        let mut stopped = self.stopped_subagents.clone();
+        for step in &self.unread_live {
+            step.apply_to(&mut stopped);
+        }
+        stopped
+    }
+
+    /// Clears the anchor of a parent `event` whose step Steady is already past, so that it never
+    /// moves the session's last anchor back.
+    fn claim_parent_anchor(&mut self, event: &mut Event) {
+        let Some(step) = event.anchor.as_ref().and_then(agy_step_number) else {
+            return;
+        };
+        if self
+            .highest_parent_step
+            .is_some_and(|highest| step <= highest)
         {
-            self.disk_ahead_stops += 1;
-        }
-        for send in &mut self.disk_ahead_sends {
-            send.stopped = true;
-        }
-        self.suppress_stale_completed = true;
-        StopPairing::Unpaired
-    }
-
-    /// Records a parent-transcript `send_message` completion. Returns `true` when this step
-    /// resumed the Subagent without having already been cancelled by a later live stop.
-    fn on_disk_send_finished(&mut self, resumed: bool) -> bool {
-        if let Some(live) = self.unpolled_live_sends.pop_front() {
-            if live.resumed && resumed && !live.stopped {
-                self.suppress_stale_completed = false;
-                self.unpolled_live_stops = 0;
-                true
-            } else {
-                false
-            }
-        } else if resumed {
-            self.disk_ahead_sends.push_back(DiskAheadSend {
-                completed: false,
-                stopped: false,
-            });
-            self.suppress_stale_completed = false;
-            self.unpolled_live_stops = 0;
-            true
+            event.anchor = None;
         } else {
-            self.disk_ahead_sends.push_back(DiskAheadSend {
-                completed: false,
-                stopped: true,
-            });
-            false
-        }
-    }
-
-    fn on_disk_completed(&mut self) -> DiskCompletedEffect {
-        if self.suppress_stale_completed {
-            return DiskCompletedEffect::Suppress;
-        }
-        if !self.disk_ahead_sends.is_empty() {
-            for send in &mut self.disk_ahead_sends {
-                send.completed = true;
-            }
-            return DiskCompletedEffect::EmitClearRunning;
-        }
-        if self.has_active_unpolled_live_send() {
-            DiskCompletedEffect::EmitKeepRunning
-        } else {
-            DiskCompletedEffect::EmitClearRunning
+            self.highest_parent_step = Some(step);
         }
     }
 }
@@ -426,9 +430,7 @@ impl AgyAdapter {
             inner: AcpAdapter::new_agy(cwd, session)?,
             version_notice: SessionVersionNotice::default(),
             child_poll: ChildPollState::default(),
-            pending_subagent_calls: BTreeMap::new(),
-            pending_manage_calls: BTreeMap::new(),
-            pending_send_calls: BTreeMap::new(),
+            pending_calls: BTreeMap::new(),
             buffered: VecDeque::new(),
         })
     }
@@ -513,18 +515,45 @@ impl AgyAdapter {
         self.child_poll.active_subagents.iter().cloned().collect()
     }
 
+    /// Whether there are Subagents to poll, or live output started one that only its transcript
+    /// names.
+    pub fn has_child_work(&self) -> bool {
+        !self.child_poll.active_subagents.is_empty()
+            || self
+                .child_poll
+                .unread_live
+                .iter()
+                .any(LiveStep::is_unnamed_start)
+    }
+
     /// Reads new Subagent-scoped events from child conversations linked to the active session
-    /// via `parent_conversation_id` (or started live via `invoke_subagent`), plus new
-    /// `SubagentFinished` records from the parent transcript, advancing one step anchor per
-    /// conversation.
+    /// via `parent_conversation_id` (or started via `invoke_subagent`), plus new
+    /// `SubagentStarted` and `SubagentFinished` records from the parent transcript, advancing
+    /// one step anchor per conversation.
+    ///
+    /// Nothing is read while the parent transcript is ahead of live output: what it says about
+    /// Subagents, and what they did after it, must wait for the live report of the same calls.
+    /// The next poll then reads everything.
     ///
     /// Cursor and tracked-subagent updates are staged locally and committed only when returning
     /// `Ok(events)`, so a read error on one conversation never advances another conversation's
     /// cursor while discarding its events.
     pub fn poll_child_work(&mut self, reader: &AgyReader) -> Result<Vec<Event>, ReaderError> {
+        self.poll(reader, false)
+    }
+
+    /// The last [`poll_child_work`](Self::poll_child_work), after the process ended and all its
+    /// output was fed. Live output can't catch up anymore, so this waits for nothing.
+    pub fn finish_child_work(&mut self, reader: &AgyReader) -> Result<Vec<Event>, ReaderError> {
+        self.poll(reader, true)
+    }
+
+    fn poll(&mut self, reader: &AgyReader, live_ended: bool) -> Result<Vec<Event>, ReaderError> {
         let Some(parent) = self.inner.session_id().cloned() else {
             return Ok(Vec::new());
         };
+        let parent_end = || reader.last_step_anchor(&parent).ok().flatten();
+        let end_before = parent_end();
         let mut next = self.child_poll.clone();
         let mut queue: VecDeque<NativeSessionId> = VecDeque::new();
         let mut visited: BTreeSet<NativeSessionId> = BTreeSet::new();
@@ -535,9 +564,9 @@ impl AgyAdapter {
         // so the mapper sees a child's real AssistantMessage before finishing it, and reversed
         // across BFS order so nested subagents finish before their parents.
         let mut deferred_finished: Vec<Vec<Event>> = Vec::new();
-        // Ancestors stopped live before this poll or on disk during this poll, whose newly
-        // discovered unpolled descendants must immediately emit `SubagentFinished(Stopped)` and
-        // whose pre-kill `send_message` steps must not resurrect killed descendants.
+        // Subagents stopped by now, whose newly discovered unpolled descendants must immediately
+        // emit `SubagentFinished(Stopped)` and whose pre-kill `send_message` steps must not
+        // resurrect killed descendants.
         let mut stopped_in_poll: BTreeSet<NativeSessionId> = next.suppress_nested_completed.clone();
         let mut killed_descendants: Vec<NativeSessionId> = Vec::new();
         let mut first_error: Option<ReaderError> = None;
@@ -601,134 +630,126 @@ impl AgyAdapter {
                 let mut parent_finished = Vec::new();
                 match reader.read(&parent, next.parent_cursor.as_ref()) {
                     Ok(read) => {
-                        for session_event in read {
-                            if let Some(anchor) = session_event.event.anchor.clone() {
-                                next.parent_cursor = Some(anchor);
+                        for step in read.chunk_by(|a, b| a.event.anchor == b.event.anchor) {
+                            if !live_ended && !next.live_reported(step) {
+                                return Ok(Vec::new());
                             }
-                            match &session_event.event.kind {
-                                EventKind::ToolCallStarted {
-                                    call_id,
-                                    tool_name,
-                                    input,
-                                    ..
-                                } if tool_name == "send_message" => {
-                                    if let Some(recipient) = input["Recipient"].as_str() {
-                                        next.parent_transcript_send_calls.insert(
-                                            call_id.clone(),
-                                            NativeSessionId::new(recipient),
+                            let mut live_call = None;
+                            for SessionEvent { event, .. } in step {
+                                if let Some(anchor) = event.anchor.clone() {
+                                    next.parent_cursor = Some(anchor);
+                                }
+                                match &event.kind {
+                                    EventKind::ToolCallStarted {
+                                        call_id,
+                                        tool_name,
+                                        input,
+                                        ..
+                                    } => {
+                                        if let Some(call) = SubagentCall::new(tool_name, input) {
+                                            next.parent_transcript_calls
+                                                .insert(call_id.clone(), call);
+                                        }
+                                    }
+                                    EventKind::ToolCallFinished {
+                                        call_id, status, ..
+                                    } => {
+                                        if let Some(call) =
+                                            next.parent_transcript_calls.remove(call_id)
+                                        {
+                                            live_call = next.pass_live_call(&call);
+                                            if live_call.is_none()
+                                                && *status == ToolCallStatus::Completed
+                                                && let Some(recipient) = call.recipient()
+                                            {
+                                                next.stopped_subagents
+                                                    .remove(&NativeSessionId::new(recipient));
+                                            }
+                                        }
+                                    }
+                                    EventKind::SubagentStarted { subagent, .. } => {
+                                        let id = NativeSessionId::new(subagent.as_str());
+                                        next.register_child(
+                                            id.clone(),
+                                            &parent,
+                                            &mut visited,
+                                            &mut queue,
                                         );
-                                    }
-                                }
-                                EventKind::ToolCallFinished {
-                                    call_id, status, ..
-                                } => {
-                                    if let Some(recipient) =
-                                        next.parent_transcript_send_calls.remove(call_id)
-                                        && next.active_subagents.contains(&recipient)
-                                    {
-                                        let resumed = *status == ToolCallStatus::Completed;
-                                        let state = next
-                                            .subagent_sends
-                                            .entry(recipient.clone())
-                                            .or_default();
-                                        let resumed = state.on_disk_send_finished(resumed);
-                                        if state.is_empty() {
-                                            next.subagent_sends.remove(&recipient);
+                                        // Without a live report, the start is from before this
+                                        // process.
+                                        let Some(live) = live_call.take() else {
+                                            continue;
+                                        };
+                                        if live.started.is_some() {
+                                            continue;
                                         }
-                                        if resumed {
-                                            stopped_in_poll.remove(&recipient);
+                                        let mut event = event.clone();
+                                        if let EventKind::SubagentStarted { call_id, .. } =
+                                            &mut event.kind
+                                        {
+                                            *call_id = Some(live.call_id);
+                                        }
+                                        next.claim_parent_anchor(&mut event);
+                                        events.push(event);
+                                        if next.start_unnamed(&id) {
+                                            killed_descendants.push(id);
                                         }
                                     }
-                                }
-                                EventKind::SubagentStarted { subagent, .. } => {
-                                    let id = NativeSessionId::new(subagent.as_str());
-                                    if !next.running_subagents.contains(&id)
-                                        && !next.subagent_sends.contains_key(&id)
-                                    {
-                                        next.disk_ahead_starts.insert(id.clone());
-                                    }
-                                    next.register_child(id, &parent, &mut visited, &mut queue);
-                                }
-                                EventKind::SubagentFinished {
-                                    subagent, outcome, ..
-                                } => {
-                                    let id = NativeSessionId::new(subagent.as_str());
-                                    next.register_child(
-                                        id.clone(),
-                                        &parent,
-                                        &mut visited,
-                                        &mut queue,
-                                    );
-                                    let started_ahead = next.disk_ahead_starts.remove(&id);
-                                    // All parent `Stopped` outcomes (`manage_subagents` kill /
-                                    // kill_all and interrupted Turns) are emitted live, or settled
-                                    // when their process ended, but disk may scan `Stopped` ahead
-                                    // of live `send_message` or before child transcripts flush
-                                    // pre-kill descendants.
-                                    if *outcome == SubagentOutcome::Stopped {
-                                        let running_in_process =
-                                            started_ahead || next.running_subagents.contains(&id);
-                                        let state =
-                                            next.subagent_sends.entry(id.clone()).or_default();
-                                        let pairing = state.on_disk_stopped(running_in_process);
-                                        let has_live_resume = state.has_active_unpolled_live_send();
-                                        if pairing == StopPairing::Unpaired && !has_live_resume {
-                                            // Settle nested descendants already known from prior
-                                            // polls even if a post-kill `send_message` appears
-                                            // later in this same parent poll.
-                                            let parents = &next.subagent_parents;
-                                            let prior_descendants: Vec<NativeSessionId> = next
-                                                .running_nested
-                                                .extract_if(.., |desc| {
-                                                    has_ancestor(desc, parents, |ancestor| {
-                                                        ancestor == &id
+                                    EventKind::SubagentFinished {
+                                        subagent, outcome, ..
+                                    } => {
+                                        let id = NativeSessionId::new(subagent.as_str());
+                                        next.register_child(
+                                            id.clone(),
+                                            &parent,
+                                            &mut visited,
+                                            &mut queue,
+                                        );
+                                        let stopped_later = next
+                                            .unread_live
+                                            .iter()
+                                            .any(|live| live.stopped.contains(&id));
+                                        let resumed_later =
+                                            next.unread_live.iter().any(|live| live.resumes(&id));
+                                        if *outcome == SubagentOutcome::Stopped {
+                                            next.stopped_subagents.insert(id.clone());
+                                            // Live output emitted the stop of anything it knew to
+                                            // be running, so this is left only for a stop it
+                                            // didn't report, such as when the process ended.
+                                            if !stopped_later
+                                                && !resumed_later
+                                                && next.running_subagents.remove(&id)
+                                            {
+                                                let parents = &next.subagent_parents;
+                                                let nested: Vec<NativeSessionId> = next
+                                                    .running_nested
+                                                    .extract_if(.., |nested| {
+                                                        has_ancestor(nested, parents, |ancestor| {
+                                                            ancestor == &id
+                                                        })
                                                     })
-                                                })
-                                                .collect();
-                                            for desc in prior_descendants {
-                                                next.suppress_nested_completed.insert(desc.clone());
-                                                stopped_in_poll.insert(desc.clone());
-                                                killed_descendants.push(desc);
+                                                    .collect();
+                                                next.suppress_nested_completed
+                                                    .extend(nested.iter().cloned());
+                                                killed_descendants.extend(nested);
+                                                killed_descendants.push(id);
                                             }
+                                            continue;
                                         }
-                                        if !has_live_resume {
-                                            stopped_in_poll.insert(id);
+                                        // A report from before a stop that Steady already knows
+                                        // of must not replace it.
+                                        if stopped_later || next.stopped_subagents.contains(&id) {
+                                            continue;
                                         }
-                                        continue;
-                                    }
-                                    let effect = match next.subagent_sends.get_mut(&id) {
-                                        Some(state) => {
-                                            let effect = state.on_disk_completed();
-                                            if state.is_empty() {
-                                                next.subagent_sends.remove(&id);
-                                            }
-                                            effect
-                                        }
-                                        None => DiskCompletedEffect::EmitClearRunning,
-                                    };
-                                    match effect {
-                                        DiskCompletedEffect::Suppress => continue,
-                                        DiskCompletedEffect::EmitKeepRunning => {}
-                                        DiskCompletedEffect::EmitClearRunning => {
+                                        if !resumed_later {
                                             next.running_subagents.remove(&id);
                                         }
+                                        let mut event = event.clone();
+                                        next.claim_parent_anchor(&mut event);
+                                        parent_finished.push(event);
                                     }
-                                    let mut event = session_event.event;
-                                    if let Some(step) =
-                                        event.anchor.as_ref().and_then(agy_step_number)
-                                    {
-                                        if next
-                                            .highest_parent_step
-                                            .is_some_and(|highest| step <= highest)
-                                        {
-                                            event.anchor = None;
-                                        } else {
-                                            next.highest_parent_step = Some(step);
-                                        }
-                                    }
-                                    parent_finished.push(event);
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
@@ -741,17 +762,8 @@ impl AgyAdapter {
                         first_error.get_or_insert(err);
                     }
                 }
-                // Include direct subagents already settled by a live or disk-ahead kill/interrupt
-                // that have not been resumed yet, even when the parent transcript has no new
-                // `Stopped` step in this poll.
-                for (id, state) in &next.subagent_sends {
-                    if state.suppress_stale_completed
-                        && !state.has_active_unpolled_live_send()
-                        && (!next.running_subagents.contains(id) || state.disk_ahead_stops > 0)
-                    {
-                        stopped_in_poll.insert(id.clone());
-                    }
-                }
+                // Their unpolled descendants were stopped with them.
+                stopped_in_poll.extend(next.stopped_live());
                 if !parent_finished.is_empty() {
                     deferred_finished.push(parent_finished);
                 }
@@ -836,6 +848,10 @@ impl AgyAdapter {
                 deferred_finished.push(child_finished);
             }
         }
+        // What the children did can come after parent steps that this poll hasn't seen.
+        if !live_ended && parent_end() != end_before {
+            return Ok(Vec::new());
+        }
         if !stopped_in_poll.is_empty() {
             let parents = &next.subagent_parents;
             let more_descendants: Vec<NativeSessionId> = next
@@ -872,6 +888,7 @@ impl AgyAdapter {
             && event.scope.is_none()
         {
             if let Some(step) = event.anchor.as_ref().and_then(agy_step_number) {
+                self.child_poll.live_step = self.child_poll.live_step.max(Some(step));
                 if self
                     .child_poll
                     .highest_parent_step
@@ -909,42 +926,22 @@ impl AgyAdapter {
                 EventKind::TurnFinished {
                     outcome: TurnOutcome::Interrupted,
                 } => {
-                    self.child_poll.stop_live_subagents(None, &mut before);
+                    self.child_poll.interrupt_live(&mut before);
                 }
                 EventKind::ToolCallStarted {
                     call_id,
                     tool_name,
                     input,
                     ..
-                } if tool_name == "invoke_subagent" => {
-                    self.pending_subagent_calls.insert(
-                        call_id.clone(),
-                        PendingSubagentCall {
-                            input: input.clone(),
-                            output: String::new(),
-                        },
-                    );
-                }
-                EventKind::ToolCallStarted {
-                    call_id,
-                    tool_name,
-                    input,
-                    ..
-                } if tool_name == "manage_subagents" => {
-                    self.pending_manage_calls
-                        .insert(call_id.clone(), input.clone());
-                }
-                EventKind::ToolCallStarted {
-                    call_id,
-                    tool_name,
-                    input,
-                    ..
-                } if tool_name == "send_message" => {
-                    self.pending_send_calls
-                        .insert(call_id.clone(), input.clone());
+                } => {
+                    if let Some(call) = SubagentCall::new(tool_name, input) {
+                        let output = String::new();
+                        self.pending_calls
+                            .insert(call_id.clone(), PendingCall { call, output });
+                    }
                 }
                 EventKind::ToolOutputDelta { call_id, delta } => {
-                    if let Some(pending) = self.pending_subagent_calls.get_mut(call_id) {
+                    if let Some(pending) = self.pending_calls.get_mut(call_id) {
                         pending.output.push_str(delta);
                     }
                 }
@@ -953,65 +950,23 @@ impl AgyAdapter {
                     status,
                     result,
                 } => {
-                    if let Some(pending) = self.pending_subagent_calls.remove(call_id)
-                        && *status == ToolCallStatus::Completed
-                    {
-                        let started = result_text(result.as_ref())
-                            .and_then(|text| {
-                                events::parse_started_subagent(
-                                    Some(call_id.clone()),
-                                    &pending.input,
-                                    text,
-                                )
-                            })
-                            .or_else(|| {
-                                (!pending.output.is_empty()).then(|| {
-                                    events::parse_started_subagent(
-                                        Some(call_id.clone()),
-                                        &pending.input,
-                                        &pending.output,
-                                    )
-                                })?
-                            });
-                        if let Some(started) = started {
-                            if let EventKind::SubagentStarted { ref subagent, .. } = started {
-                                let id = NativeSessionId::new(subagent.as_str());
-                                self.child_poll.active_subagents.insert(id.clone());
-                                self.child_poll.disk_ahead_starts.remove(&id);
-                                if let Some(parent) = self.inner.session_id().cloned()
-                                    && id != parent
-                                {
-                                    self.child_poll.subagent_parents.insert(id.clone(), parent);
-                                }
-                                self.child_poll.running_subagents.insert(id);
-                            }
-                            follow_up.push(AdapterOutput::event(Event::new(started)));
-                        }
-                    }
-                    if let Some(args) = self.pending_manage_calls.remove(call_id)
-                        && *status == ToolCallStatus::Completed
-                    {
-                        self.finish_managed_subagents(&args, &mut follow_up);
-                    }
-                    if let Some(args) = self.pending_send_calls.remove(call_id)
-                        && let Some(recipient) = args["Recipient"].as_str()
-                    {
-                        let id = NativeSessionId::new(recipient);
-                        if self.child_poll.active_subagents.contains(&id) {
-                            let resumed = *status == ToolCallStatus::Completed;
-                            let state = self
-                                .child_poll
-                                .subagent_sends
-                                .entry(id.clone())
-                                .or_default();
-                            let should_run = state.on_live_send_finished(resumed);
-                            if state.is_empty() {
-                                self.child_poll.subagent_sends.remove(&id);
-                            }
-                            if should_run {
-                                self.child_poll.running_subagents.insert(id);
-                            }
-                        }
+                    if let Some(pending) = self.pending_calls.remove(call_id) {
+                        let succeeded = *status == ToolCallStatus::Completed;
+                        let started = succeeded
+                            .then(|| started_subagent(call_id, &pending, result.as_ref()))
+                            .flatten();
+                        let started = started.map(|(id, event)| {
+                            self.start_live_subagent(id.clone());
+                            follow_up.push(AdapterOutput::event(event));
+                            id
+                        });
+                        let live = LiveCall {
+                            call_id: call_id.clone(),
+                            call: pending.call,
+                            succeeded,
+                            started,
+                        };
+                        self.child_poll.finish_live_call(live, &mut follow_up);
                     }
                 }
                 _ => {}
@@ -1022,21 +977,40 @@ impl AgyAdapter {
         self.buffered.extend(follow_up);
     }
 
-    fn finish_managed_subagents(&mut self, args: &Value, follow_up: &mut Vec<AdapterOutput>) {
-        match args["Action"].as_str() {
-            Some("kill_all") => self.child_poll.stop_live_subagents(None, follow_up),
-            Some("kill") => {
-                let ids: Vec<&str> = args["ConversationIds"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                self.child_poll.stop_live_subagents(Some(&ids), follow_up);
-            }
-            _ => {}
+    /// Tracks a Subagent whose start live output named.
+    fn start_live_subagent(&mut self, id: NativeSessionId) {
+        self.child_poll.active_subagents.insert(id.clone());
+        if let Some(parent) = self.inner.session_id()
+            && id != *parent
+        {
+            self.child_poll
+                .subagent_parents
+                .insert(id.clone(), parent.clone());
         }
+        self.child_poll.running_subagents.insert(id);
     }
+}
+
+/// The Subagent that a finished live `invoke_subagent` call started, if its output names it.
+fn started_subagent(
+    call_id: &ToolCallId,
+    pending: &PendingCall,
+    result: Option<&Value>,
+) -> Option<(NativeSessionId, Event)> {
+    if pending.call.tool_name != "invoke_subagent" {
+        return None;
+    }
+    let started = [result_text(result), Some(pending.output.as_str())]
+        .into_iter()
+        .flatten()
+        .find_map(|text| {
+            events::parse_started_subagent(Some(call_id.clone()), &pending.call.input, text)
+        })?;
+    let EventKind::SubagentStarted { subagent, .. } = &started else {
+        return None;
+    };
+    let id = NativeSessionId::new(subagent.as_str());
+    Some((id, Event::new(started)))
 }
 
 fn stopped_event(subagent: &NativeSessionId) -> Event {

@@ -141,7 +141,7 @@ impl HarnessAdapter {
     /// Whether this adapter is an Antigravity adapter with tracked Subagents to poll.
     pub fn has_tracked_agy_subagents(&self) -> bool {
         match self {
-            Self::Agy(adapter) => !adapter.tracked_subagents().is_empty(),
+            Self::Agy(adapter) => adapter.has_child_work(),
             _ => false,
         }
     }
@@ -150,6 +150,15 @@ impl HarnessAdapter {
     pub fn poll_child_work(&mut self, reader: &AgyReader) -> Result<Vec<Event>, ReaderError> {
         match self {
             Self::Agy(adapter) => adapter.poll_child_work(reader),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The last poll of an Antigravity adapter's child work, after its process exited and all its
+    /// output was fed.
+    pub fn finish_child_work(&mut self, reader: &AgyReader) -> Result<Vec<Event>, ReaderError> {
+        match self {
+            Self::Agy(adapter) => adapter.finish_child_work(reader),
             _ => Ok(Vec::new()),
         }
     }

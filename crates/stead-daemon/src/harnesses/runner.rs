@@ -31,6 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use stead_harness::agy::{self, AgyReader};
+use stead_harness::reader::ReaderError;
 use stead_harness::{
     AdapterOutput, ClockTick, Command, CommandBody, CommandId, Event, EventKind, ExitRequest,
     StateBlob,
@@ -942,7 +943,8 @@ impl Process {
                         && self.adapter.is_agy()
                     {
                         self.drain_outputs(now, &mut events, &mut inputs, &mut exit_request)?;
-                        self.poll_agy_child_work(reader, &mut events);
+                        let polled = self.adapter.finish_child_work(reader);
+                        self.add_agy_child_work(polled, &mut events);
                         polled_agy = true;
                     }
                     self.adapter
@@ -973,7 +975,8 @@ impl Process {
             && let Some(reader) = agy_reader
             && self.adapter.is_agy()
         {
-            self.poll_agy_child_work(reader, &mut events);
+            let polled = self.adapter.poll_child_work(reader);
+            self.add_agy_child_work(polled, &mut events);
         }
         let rewind_after = self.adapter.pending_rewind().cloned();
         let pending_rewind = if rewind_after == rewind_before {
@@ -1028,8 +1031,8 @@ impl Process {
         Ok(())
     }
 
-    fn poll_agy_child_work(&mut self, reader: &AgyReader, events: &mut Vec<Event>) {
-        match self.adapter.poll_child_work(reader) {
+    fn add_agy_child_work(&self, polled: Result<Vec<Event>, ReaderError>, events: &mut Vec<Event>) {
+        match polled {
             Ok(child_events) => events.extend(child_events),
             Err(error) => {
                 tracing::debug!(holder_id = %self.holder_id, %error, "cannot poll agy child work");

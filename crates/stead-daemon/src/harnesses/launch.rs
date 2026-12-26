@@ -1276,8 +1276,8 @@ mod tests {
         while adapter.poll_output().is_some() {}
 
         let reader = AgyReader::new(&agy_data);
-        // Process 2's first poll must NOT re-emit Process 1's suppressed Completed or push a
-        // phantom DiskAheadSend from Process 1's historical send_message.
+        // Process 2's first poll must NOT re-emit Process 1's suppressed Completed or read
+        // Process 1's historical send_message.
         let initial_poll = adapter.poll_child_work(&reader).unwrap();
         assert!(
             initial_poll.is_empty(),
@@ -1361,7 +1361,7 @@ mod tests {
         )));
 
         // Turn 3: live send_message(child) followed by live kill([child]) must still pair cleanly
-        // (not shifted off-by-1 by a phantom DiskAheadSend from Process 1) and emit Stopped.
+        // (not with Process 1's send_message) and emit Stopped.
         feed_live_tool(
             &mut adapter,
             "p2-t3-send",
