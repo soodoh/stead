@@ -75,7 +75,7 @@ pub(super) struct ToolCall {
 /// Agy appends whole lines, so a last line without its newline is still being written and is
 /// left out. Only a line without a step index makes the transcript undecodable.
 pub(super) fn records(path: &Path) -> Result<Vec<Record>, ReaderError> {
-    let bytes = fs::read(path).map_err(|source| io_error(path, source))?;
+    let bytes = fs::read(path).map_err(|source| ReaderError::io(path, source))?;
     let mut records = Vec::new();
     for (index, line) in bytes.split_inclusive(|&byte| byte == b'\n').enumerate() {
         let Some(line) = line.strip_suffix(b"\n") else {
@@ -104,7 +104,7 @@ pub(super) fn last_step(path: &Path) -> Result<Option<u64>, ReaderError> {
     struct Step {
         step_index: u64,
     }
-    let Some(line) = last_line(path).map_err(|source| io_error(path, source))? else {
+    let Some(line) = last_line(path).map_err(|source| ReaderError::io(path, source))? else {
         return Ok(None);
     };
     let step: Step = decode(&line, || "the last line".to_owned())?;
@@ -147,11 +147,4 @@ fn undecodable(place: &str, err: &serde_json::Error) -> ReaderError {
     ReaderError::Flagged(FlagReason::Undecodable {
         detail: format!("{place}: {err}"),
     })
-}
-
-pub(super) fn io_error(path: &Path, source: io::Error) -> ReaderError {
-    ReaderError::Io {
-        path: path.to_owned(),
-        source,
-    }
 }

@@ -62,6 +62,8 @@ pub enum AnchorKind {
     AcpMessageId,
     /// A Copilot CLI session event's `id`.
     CopilotEventId,
+    /// A Gemini CLI chat file message identifier.
+    GeminiMessageId,
     /// An opencode message identifier, as in its database.
     OpencodeMessageId,
     /// The place of a record in a Codex rollout: its ordinal, or its line number where Codex
@@ -116,6 +118,11 @@ impl Anchor {
     /// Creates a [`AnchorKind::CopilotEventId`] anchor.
     pub fn copilot_event_id(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::CopilotEventId, value)
+    }
+
+    /// Creates a [`AnchorKind::GeminiMessageId`] anchor.
+    pub fn gemini_message_id(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::GeminiMessageId, value)
     }
 
     /// Creates a [`AnchorKind::OpencodeMessageId`] anchor.

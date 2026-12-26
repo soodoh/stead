@@ -5,8 +5,8 @@
 //! cargo run -p stead-harness --example session_check -- <harness> [home]
 //! ```
 //!
-//! `<harness>` is `agy`, `claude`, `codex`, `copilot`, `opencode` or `pi`, and `home` is that
-//! Harness's own unless given. It reads every session that the reader lists and never writes to
+//! `<harness>` is `agy`, `claude`, `codex`, `copilot`, `gemini`, `opencode` or `pi`, and `home`
+//! is that Harness's own unless given. It reads every session that the reader lists and never writes to
 //! the home. What it prints holds no text, title, path or id of a session, so it can go into a PR.
 //! The one string it takes from a session is the wire type of an unrecognized record, and only
 //! when that looks like the name of a type. Add each quirk it turns up to the reader's tests as a
@@ -31,6 +31,7 @@ use stead_harness::agy::AgyReader;
 use stead_harness::claude::ClaudeReader;
 use stead_harness::codex::CodexReader;
 use stead_harness::copilot::CopilotReader;
+use stead_harness::gemini::GeminiReader;
 use stead_harness::opencode::OpencodeReader;
 use stead_harness::pi::PiReader;
 use stead_harness::reader::{
@@ -75,6 +76,11 @@ pub const HARNESSES: &[Harness] = &[
         name: "copilot",
         default_home: CopilotReader::default_home,
         open: |home| Reader::plain(CopilotReader::new(home)),
+    },
+    Harness {
+        name: "gemini",
+        default_home: GeminiReader::default_home,
+        open: |home| Reader::plain(GeminiReader::new(home)),
     },
     Harness {
         name: "opencode",
