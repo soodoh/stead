@@ -958,9 +958,12 @@ impl Teller<'_> {
     }
 
     /// Whether opencode's process died during a step, going by when the next one was made. A step
-    /// that is still running has no other after it, though it can have a queued prompt.
+    /// that is still running has no other after it, though it can have a queued prompt. A step
+    /// that 1.x wrote in a session that 2.x has imported is never running, as 1.x runs none of
+    /// them once 2.x has imported its session, even before 2.x writes the first step of its run.
     fn is_abandoned(&self, step: &Assistant, next_step: Option<i64>) -> bool {
-        step.completed_at.is_none() && (!self.may_go_on || next_step.is_some())
+        let imported_from_1x = !self.source.session.is_v1 && step.v1_end.is_some();
+        step.completed_at.is_none() && (!self.may_go_on || next_step.is_some() || imported_from_1x)
     }
 
     /// When 1.x last wrote `message`, a step, or one of its parts. `None` if that says nothing

@@ -14198,3 +14198,96 @@ fn recorded_events_match() {
         );
     }
 }
+
+/// What 2.x's `session_v2` row says while it runs the prompt `next`, once `next` is in 2.x's table
+/// and before it has written the first step of its run.
+fn run_next_in_2x(home: &Home, session: &NativeSessionId, time: i64) {
+    say_in_2x(home, session, "next", time);
+    home.execute(&format!(
+        "UPDATE session_v2 SET time_busy = {time}, time_idle = NULL WHERE id = '{session}'"
+    ));
+}
+
+/// The imported 1.x histories whose last step has no `time.completed`: an ordinary step that
+/// opencode died in, the unended summary of an automatic compaction that the import dropped, a
+/// kept unended summary, and the unended step that runs a command's Subagent, which the import
+/// drops. With the notation of the Turn they end.
+fn unended_imported_steps(time: i64) -> Vec<(&'static str, Home, NativeSessionId, &'static str)> {
+    let mut homes = Vec::new();
+
+    let (home, main) = stepped_home(LastStep::Died, Layout::Imported, time);
+    homes.push(("died", home, main, "first"));
+
+    let (home, main) = stepped_home(LastStep::CalledTool, Layout::Imported, time);
+    let part = json!({"type": "compaction", "auto": true, "overflow": false});
+    send_part_in_1x(&home, &main, "compact", time + 5, &part);
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_compact", "summary": true,
+        "time": {"created": time + 6},
+    });
+    say_in_1x(&home, &main, "summary", time + 6, &summary);
+    homes.push(("dropped auto summary", home, main, "first"));
+
+    let (home, main) = stepped_home(LastStep::CalledTool, Layout::Imported, time);
+    ask_for_compaction_in_1x(&home, &main, "compact", time + 5);
+    let parts = [("prt_summary", json!({"type": "text", "text": "SUMMARY"}))];
+    let times = (time + 6, None, time + 7);
+    add_1x_summary_row(
+        &home,
+        &main,
+        "summary",
+        Some("compact"),
+        times,
+        (None, None),
+        &parts,
+    );
+    let created = (time + 6, time + 7);
+    add_kept_summary_to_2x(&home, &main, "summary", created, (None, None));
+    homes.push(("kept summary", home, main, "first"));
+
+    let (home, main) = empty_home(Layout::Imported);
+    command_in_1x(&home, &main, "first", time);
+    let step = json!({
+        "role": "assistant", "parentID": "msg_first", "time": {"created": time + 1},
+    });
+    let state = json!({
+        "status": "running", "input": {"prompt": "review"}, "time": {"start": time + 1},
+    });
+    let call = json!({"type": "tool", "tool": "task", "callID": "call_task", "state": state});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_task', '{main}', {0}, {0}, '{step}'); \
+         INSERT INTO part VALUES ('prt_task', 'msg_task', '{main}', {0}, {0}, '{call}')",
+        time + 1
+    ));
+    homes.push(("dropped subtask", home, main, "-"));
+    homes
+}
+
+/// 2.x has imported a session, so 1.x runs none of its steps: one without an end is already
+/// abandoned when 2.x starts the run of the next prompt, before it writes that run's first step.
+#[test]
+fn an_imported_1x_step_without_an_end_is_abandoned_while_2x_starts_the_next_run() {
+    let time = now() - 1000;
+    for (case, home, main, prompt) in unended_imported_steps(time) {
+        run_next_in_2x(&home, &main, now());
+
+        let events = check_session(&home.reader(), &main);
+        let started = turns_from(&events, if prompt == "-" { "first" } else { prompt });
+        assert_eq!(
+            started,
+            format!("{prompt}: interrupted | next: open"),
+            "{case}"
+        );
+        if case == "dropped subtask" {
+            assert_eq!(failed_calls(&events).len(), 1, "{case}");
+        }
+
+        answer_in_2x(&home, &main, "fresh", now() + 1);
+        let events = check_session(&home.reader(), &main);
+        assert_eq!(
+            turns_from(&events, if prompt == "-" { "first" } else { prompt }),
+            format!("{prompt}: interrupted | next: open"),
+            "{case}, once 2.x writes a step"
+        );
+    }
+}
