@@ -145,7 +145,7 @@ pub fn create(
         plan_mode: options.plan_mode,
         parent: None,
     };
-    threads::create(tx, &thread)?;
+    threads::create(tx, &thread, now)?;
     threads::touch_activity(tx, &thread.id, now)?;
     harness_sessions::create_first(tx, &thread.id)?;
     index::publish(tx, &thread.id, profiles, now)?;
