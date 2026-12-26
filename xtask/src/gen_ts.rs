@@ -15,7 +15,6 @@ use std::path::Path;
 
 use stead_protocol::ControlFrame;
 use stead_protocol::git_status::GitStatusRecord;
-use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OpenItemsRecord;
 use stead_protocol::settings::SettingsStatus;
 use stead_protocol::terminal::TerminalRecord;
@@ -48,7 +47,6 @@ pub fn render() -> String {
     declarations.visit::<OpenItemsRecord>();
     declarations.visit::<SettingsStatus>();
     declarations.visit::<TerminalRecord>();
-    declarations.visit::<ThreadLayout>();
     let mut module = HEADER.to_owned();
     for declaration in declarations.by_name.values() {
         module.push('\n');

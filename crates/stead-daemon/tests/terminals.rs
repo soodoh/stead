@@ -24,7 +24,7 @@ use serde_json::json;
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use stead_daemon::database::terminals::{self as db_terminals, StoredTerminal, TerminalCommand};
-use stead_daemon::database::{Database, MIGRATIONS};
+use stead_daemon::database::{Database, MIGRATIONS, environment_index};
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
 use stead_daemon::terminals::{EPHEMERAL_IDLE_TIMEOUT, SpawnSignIn, SpawnTerminal};
@@ -2219,7 +2219,7 @@ fn an_ended_terminal_restarts_and_closes_after_its_holder_was_incompatible() {
     let (done, is_done) = mpsc::channel();
     let terminals = Arc::clone(steady.terminals());
     thread::spawn(move || done.send(terminals.close(&closed)));
-    assert_eq!(is_done.recv_timeout(PATIENCE), Ok(Ok(())));
+    assert_eq!(is_done.recv_timeout(PATIENCE), Ok(Ok(true)));
     steady.terminals().close(&restarted).unwrap();
     wait_for("every holder to end", || {
         home.holder_sockets().is_empty().then_some(())
@@ -3016,6 +3016,94 @@ fn terminals_leave_the_layout_when_closed_or_when_on_exit_close_ends() {
         Outcome::Error(error) => assert_eq!(error.code, ErrorCode::UnknownTerminal),
         other => panic!("expected UnknownTerminal, got {other:?}"),
     }
+}
+
+/// Closes `terminal` while a trigger `on` some change fails the database, and then without it.
+fn close_despite_a_storage_failure(
+    home: &Home,
+    steady: &RunningSteady,
+    client: &Client,
+    terminal: &TerminalId,
+    on: &str,
+) {
+    let tamper = |sql: String| {
+        let write = steady.database().write(move |tx| tx.execute_batch(&sql));
+        write.unwrap();
+    };
+    tamper(format!(
+        "CREATE TRIGGER fails BEFORE {on} BEGIN SELECT RAISE(ABORT, 'a test fails this'); END"
+    ));
+    let closing = client.request(RequestBody::TerminalClose {
+        terminal_id: terminal.clone(),
+    });
+    // The client gets no answer, and sends the request again when it is connected anew.
+    while !matches!(next_event(client), ClientEvent::Disconnected) {}
+    let record = steady.database().read(|connection| {
+        environment_index::get(connection, TERMINAL_RECORD_KIND, terminal.as_str())
+    });
+    assert!(record.unwrap().is_some(), "removed without an answer: {on}");
+
+    tamper("DROP TRIGGER fails".to_owned());
+    assert_eq!(
+        outcome(client, closing),
+        Outcome::Result(ResponseBody::TerminalClosed),
+        "{on}"
+    );
+    let record = steady.database().read(|connection| {
+        environment_index::get(connection, TERMINAL_RECORD_KIND, terminal.as_str())
+    });
+    assert_eq!(record.unwrap(), None, "{on}");
+    wait_for("the holder to end", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+}
+
+const REMOVING_A_TERMINAL: &str = "DELETE ON terminals";
+const RECORDING_THE_CLOSE: &str = "INSERT ON dedupe WHEN NEW.outcome LIKE '%terminal_closed%'";
+
+#[test]
+fn a_running_terminal_is_removed_and_its_close_answered_in_one_transaction() {
+    for on in [REMOVING_A_TERMINAL, RECORDING_THE_CLOSE] {
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let terminal = open(&at.client, at.in_new_tab("sleep 60"));
+        close_despite_a_storage_failure(&home, &at.steady, &at.client, &terminal, on);
+        at.wait_for_layout(&[]);
+    }
+}
+
+#[test]
+fn a_terminal_without_a_holder_is_removed_and_its_close_answered_in_one_transaction() {
+    for on in [REMOVING_A_TERMINAL, RECORDING_THE_CLOSE] {
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let terminal = open(&at.client, at.in_new_tab("sleep 60"));
+        let holder = registered(&home, &terminal).pop().unwrap();
+        // SAFETY: `kill` has no memory effects.
+        unsafe { libc::kill(holder.pid.unwrap().try_into().unwrap(), libc::SIGKILL) };
+        wait_for_index_record(&at.client, at.index, &terminal, "the loss", |record| {
+            matches!(record.state, TerminalState::Ended { .. })
+        });
+        close_despite_a_storage_failure(&home, &at.steady, &at.client, &terminal, on);
+        at.wait_for_layout(&[]);
+    }
+}
+
+#[test]
+fn an_ephemeral_terminal_is_removed_and_its_close_answered_in_one_transaction() {
+    let home = Home::new();
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let popup = open(
+        &client,
+        TerminalOpen {
+            cwd: Some(home.paths().data.to_string_lossy().into_owned()),
+            command: Some("sleep 60".to_owned()),
+            ephemeral: true,
+            ..TerminalOpen::default()
+        },
+    );
+    close_despite_a_storage_failure(&home, &steady, &client, &popup, RECORDING_THE_CLOSE);
 }
 
 #[test]

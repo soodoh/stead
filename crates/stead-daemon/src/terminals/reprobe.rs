@@ -43,7 +43,10 @@ fn probe(
                 .resolve(&profile)
                 .map_err(|error| error.to_string())?,
             probe: ProbeKind::Version,
-            cwd: variable("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from),
+            cwd: variable("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute() && home.is_dir())
+                .unwrap_or_else(|| PathBuf::from("/")),
         })
         .map_err(|error| error.to_string())?;
 

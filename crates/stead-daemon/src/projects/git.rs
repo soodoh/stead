@@ -663,6 +663,9 @@ pub(crate) fn run_cancellable(
             _ => Ok(()),
         });
     }
+    if is_stopping() {
+        return Err("Steady is stopping".to_owned());
+    }
     let failed = |error: io::Error| format!("cannot run `{label}`: {error}");
     let mut git = spawn_guarded(&mut command, upgrader).map_err(failed)?;
     let stdout_reader = git.stdout.take().map(|mut pipe| {
@@ -694,6 +697,20 @@ pub(crate) fn run_cancellable(
         }
         thread::sleep(POLL_INTERVAL);
     };
+    // Something that the command left running may keep its pipes open.
+    while !reading.is_finished()
+        || stdout_reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished())
+    {
+        if is_stopping() {
+            return Err("Steady is stopping".to_owned());
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(format!("`{label}` timed out"));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
     let stdout = stdout_reader
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();

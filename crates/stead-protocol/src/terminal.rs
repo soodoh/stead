@@ -311,6 +311,8 @@ impl From<NewTabPosition> for TabPosition {
 
 /// Where [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen) places a
 /// newly opened non-ephemeral Terminal in its Thread's layout.
+///
+/// Later work may add placements, so matches outside this crate need a wildcard arm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]

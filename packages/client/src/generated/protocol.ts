@@ -1843,6 +1843,8 @@ placement?: TerminalOpenPlacement | null, };
 /**
  * Where [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen) places a
  * newly opened non-ephemeral Terminal in its Thread's layout.
+ *
+ * Later work may add placements, so matches outside this crate need a wildcard arm.
  */
 export type TerminalOpenPlacement = { "type": "conversation_pane" } | { "type": "new_tab", 
 /**

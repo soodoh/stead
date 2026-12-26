@@ -65,9 +65,9 @@ use open::{
 };
 use parked::ParkedViews;
 use runner::{
-    AttachedView, OnFinish, RunnerCommand, RunnerEvent, RunnerHandle, RunnerInit, RunnerOutcome,
-    SPAWN_GRACE, connect_with_grace, is_gone, pty_size, remove_holder_files, spawn_runner,
-    stop_pty_holder, stop_pty_holder_socket, terminal_environment,
+    AttachedView, Closer, OnFinish, RunnerCommand, RunnerEvent, RunnerHandle, RunnerInit,
+    RunnerOutcome, SPAWN_GRACE, connect_with_grace, is_gone, pty_size, remove_holder_files,
+    spawn_runner, stop_pty_holder, stop_pty_holder_socket, terminal_environment,
 };
 
 /// How long an ephemeral Terminal may stay without any attached View before Steady ends it.
@@ -676,7 +676,10 @@ fn clean_up_deleted(inner: &Inner, terminal_id: &TerminalId) {
         let (tx, rx) = mpsc::sync_channel(1);
         if handle.send(RunnerCommand::Close {
             reason: TerminalEndReason::Closed,
-            done: Some(tx),
+            closer: Some(Closer {
+                request: None,
+                done: tx,
+            }),
         }) {
             let _ = rx.recv();
         }
@@ -1049,11 +1052,8 @@ impl Terminals {
         {
             return Ok(recorded);
         }
-        let outcome = match self.close(terminal_id) {
-            Ok(()) => Outcome::Result(ResponseBody::TerminalClosed),
-            Err(error) => Outcome::Error(error),
-        };
-        self.record_outcome(key, now, outcome)
+        let closed = self.close_and_answer(terminal_id, Some((key, now)))?;
+        Ok(close_outcome(closed))
     }
 
     /// Spawns a new Terminal (persisted non-ephemeral or in-memory ephemeral) backed by a real
@@ -1148,6 +1148,10 @@ impl Terminals {
             return Ok(Err(error));
         }
 
+        // Settled once, because the settings can change before the holder starts, and the quoting
+        // must be for the shell that runs the command.
+        let shell = current_shell(&self.inner.context);
+
         // Write the mode-0600 `{file}` input file inside Steady's runtime directory and substitute
         // its shell-quoted path into `command` before launching the holder.
         let mut input_file_guard = match input_file {
@@ -1158,11 +1162,6 @@ impl Terminals {
                     &file,
                 ) {
                     Ok(guard) => {
-                        let settings = self.inner.context.profiles.settings.current();
-                        let shell = resolve_shell(
-                            settings.get::<TerminalSettings>(),
-                            &self.inner.context.profiles.variables,
-                        );
                         let quoted = shell_quote(&guard.path().to_string_lossy(), &shell);
                         if let TerminalCommand::ShellCommand { command } = &mut request.command {
                             *command = command.replace("{file}", &quoted);
@@ -1187,6 +1186,7 @@ impl Terminals {
         let spawn_spec = build_spawn_spec(
             &self.inner.context,
             SpawnLaunch {
+                shell,
                 terminal_id: &terminal_id,
                 project_id: request.project_id.as_ref().map(ProjectId::as_str),
                 thread_id: request.thread_id.as_ref().map(ThreadId::as_str),
@@ -1332,14 +1332,14 @@ impl Terminals {
             let err = spawn_failed(format!("cannot start Terminal runner: {error}"));
             let id = terminal_id.clone();
             let err_outcome = Outcome::Error(err.clone());
-            let _ = self.inner.context.database.write(move |tx| {
+            let removed = self.inner.context.database.write(move |tx| {
                 if !db_terminals::delete(tx, &id, now)? {
                     db_terminals::delete_index_record(tx, &id, now)?;
                 }
                 record_answer(tx, dedupe, &err_outcome)
             });
             self.abandon_holder(holder_id);
-            return Ok(Err(err));
+            return removed.map(|()| Err(err));
         }
         Ok(Ok(record))
     }
@@ -1354,7 +1354,18 @@ impl Terminals {
 
     /// Explicitly closes a Terminal (ephemeral or persisted), sending `SIGHUP` then `SIGKILL`
     /// after 5 s, acknowledging its exit, and removing its persisted state and index record.
-    pub fn close(&self, terminal_id: &TerminalId) -> Result<(), RequestError> {
+    /// Returns whether there was such a Terminal.
+    pub fn close(&self, terminal_id: &TerminalId) -> rusqlite::Result<bool> {
+        self.close_and_answer(terminal_id, None)
+    }
+
+    /// [`Self::close`], which also records the answer to `request` in the transaction that
+    /// removes the Terminal, so that a repeat of it never finds one without the other.
+    fn close_and_answer(
+        &self,
+        terminal_id: &TerminalId,
+        request: Option<(DedupeKey, Timestamp)>,
+    ) -> rusqlite::Result<bool> {
         let mut asked = false;
         loop {
             self.wait_while_starting(terminal_id);
@@ -1364,48 +1375,62 @@ impl Terminals {
                     let (done, closed) = mpsc::sync_channel(1);
                     asked = handle.send(RunnerCommand::Close {
                         reason: TerminalEndReason::Closed,
-                        done: Some(done),
+                        closer: Some(Closer { request, done }),
                     });
                     if !asked {
                         entries.remove(terminal_id);
                         drop(entries);
-                        return self.delete_closed(terminal_id);
+                        return self.delete_closed(terminal_id, request, true);
                     }
                     drop(entries);
                     if closed.recv().is_ok() {
-                        return Ok(());
+                        return Ok(true);
                     }
-                    // Its holder ended first, so what it left is still to be removed.
+                    // Its holder ended first, or the database failed the runner, so what it left
+                    // is still to be removed.
                 }
                 Some(TerminalEntry::Starting(_)) => {}
                 Some(TerminalEntry::EndedWithoutHolder(_) | TerminalEntry::Incompatible) => {
                     entries.remove(terminal_id);
                     drop(entries);
-                    return self.delete_closed(terminal_id);
+                    return self.delete_closed(terminal_id, request, true);
                 }
-                None if asked => return Ok(()),
-                None => return Err(unknown_terminal()),
+                // The database may have failed to remove one whose runner is gone.
+                None => {
+                    drop(entries);
+                    return self.delete_closed(terminal_id, request, asked);
+                }
             }
         }
     }
 
-    /// Deletes a Terminal that has no runner. The supervisor then ends any holder it still has,
-    /// unless Steady can't speak to it.
-    fn delete_closed(&self, terminal_id: &TerminalId) -> Result<(), RequestError> {
-        remove_input_files_for_terminal(&self.inner.context.paths.terminal_inputs(), terminal_id);
+    /// Deletes a Terminal that has no runner, and records the answer to `request`. The supervisor
+    /// then ends any holder it still has, unless Steady can't speak to it.
+    ///
+    /// Returns whether there was such a Terminal, which `known` says of one that is deleted
+    /// already.
+    fn delete_closed(
+        &self,
+        terminal_id: &TerminalId,
+        request: Option<(DedupeKey, Timestamp)>,
+        known: bool,
+    ) -> rusqlite::Result<bool> {
         let now = (self.inner.context.clock)();
         let id = terminal_id.clone();
-        let deleted = self.inner.context.database.write(move |tx| {
-            if !db_terminals::delete(tx, &id, now)? {
-                // An ephemeral one has only its index record.
-                db_terminals::delete_index_record(tx, &id, now)?;
-            }
-            Ok(())
-        });
-        if let Err(error) = deleted {
-            tracing::error!(%terminal_id, %error, "cannot delete a closed Terminal");
+        let closed = self.inner.context.database.write(move |tx| {
+            // An ephemeral one has only its index record.
+            let stored = db_terminals::delete(tx, &id, now)?;
+            let closed = stored || db_terminals::delete_ephemeral(tx, &id, now)? || known;
+            record_answer(tx, request, &close_outcome(closed))?;
+            Ok(closed)
+        })?;
+        if closed {
+            remove_input_files_for_terminal(
+                &self.inner.context.paths.terminal_inputs(),
+                terminal_id,
+            );
         }
-        Ok(())
+        Ok(closed)
     }
 
     /// Handles `RequestBody::TerminalRestart` with mutating request deduplication.
@@ -1524,6 +1549,7 @@ impl Terminals {
         let spawn_spec = build_spawn_spec(
             &self.inner.context,
             SpawnLaunch {
+                shell: current_shell(&self.inner.context),
                 terminal_id,
                 project_id: Some(stored.project_id.as_str()),
                 thread_id: stored.thread_id.as_ref().map(ThreadId::as_str),
@@ -1905,7 +1931,16 @@ impl Drop for Starting<'_> {
     }
 }
 
-/// Records the answer to the request that a Terminal is opened for, if it is for one.
+/// The answer to a `terminal_close`, by whether there was such a Terminal.
+fn close_outcome(closed: bool) -> Outcome {
+    if closed {
+        Outcome::Result(ResponseBody::TerminalClosed)
+    } else {
+        Outcome::Error(unknown_terminal())
+    }
+}
+
+/// Records the answer to the request that a Terminal is opened or closed for, if there is one.
 fn record_answer(
     tx: &mut WriteTx<'_>,
     request: Option<(DedupeKey, Timestamp)>,
@@ -1983,6 +2018,7 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
 }
 
 struct SpawnLaunch<'a> {
+    shell: PathBuf,
     terminal_id: &'a TerminalId,
     project_id: Option<&'a str>,
     thread_id: Option<&'a str>,
@@ -2008,11 +2044,8 @@ fn spawning_holder(id: &HolderId, terminal_id: &TerminalId, paths: &HolderPaths)
 
 fn build_spawn_spec(context: &Context, launch: SpawnLaunch<'_>) -> SpawnSpec {
     let settings = context.profiles.settings.current();
-    let shell = resolve_shell(
-        settings.get::<TerminalSettings>(),
-        &context.profiles.variables,
-    );
     let oom_score_adj = settings.get::<HarnessSettings>().oom_score_adj;
+    let shell = launch.shell;
     let (binary, args, extra_env) = match launch.command {
         TerminalCommand::Shell => (shell, Vec::new(), BTreeMap::new()),
         TerminalCommand::ShellCommand { command } => (
@@ -2042,6 +2075,15 @@ fn build_spawn_spec(context: &Context, launch: SpawnLaunch<'_>) -> SpawnSpec {
         spec = spec.oom_score_adj(i32::from(oom_score_adj));
     }
     spec
+}
+
+/// The shell that Terminals start with the settings as they are now.
+fn current_shell(context: &Context) -> PathBuf {
+    let settings = context.profiles.settings.current();
+    resolve_shell(
+        settings.get::<TerminalSettings>(),
+        &context.profiles.variables,
+    )
 }
 
 fn resolve_shell(settings: &TerminalSettings, variables: &crate::profile::Variables) -> PathBuf {

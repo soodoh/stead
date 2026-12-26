@@ -826,7 +826,8 @@ pub enum ErrorCode {
     UnknownStream,
     /// The request names a Thread that Steady doesn't have.
     UnknownThread,
-    /// A `subscribe` names a Terminal that Steady doesn't have.
+    /// The request names a Terminal that Steady doesn't have, as a `subscribe`, a
+    /// `terminal_close` or the `split` of a `terminal_open` can.
     UnknownTerminal,
     /// A `subscribe` picks a subscription id that is already in use on this connection.
     SubscriptionIdInUse,
@@ -837,7 +838,8 @@ pub enum ErrorCode {
     /// A `thread_log_page` names an item that isn't in the Thread log, as far as the
     /// subscription has been sent it.
     UnknownItem,
-    /// A `thread_create` has a `cwd` that isn't an absolute path to a directory.
+    /// A `thread_create` or `terminal_open` has a `cwd` that isn't an absolute path to a
+    /// directory.
     InvalidCwd,
     /// A `thread_create` has a title that is blank or longer than [`MAX_TITLE_LEN`].
     InvalidTitle,

@@ -378,6 +378,22 @@ pub fn publish_record(
     Ok(())
 }
 
+/// Deletes an ephemeral Terminal, which has only its index record, and notifies the Terminals
+/// supervisor so its PTY holder is ended. Returns whether there was one.
+pub fn delete_ephemeral(
+    tx: &mut WriteTx<'_>,
+    terminal_id: &TerminalId,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let id = terminal_id.as_str();
+    if environment_index::get(tx, TERMINAL_RECORD_KIND, id)?.is_none() {
+        return Ok(false);
+    }
+    delete_index_record(tx, terminal_id, now)?;
+    tx.terminal_deleted(terminal_id);
+    Ok(true)
+}
+
 /// Deletes the Environment index record for `terminal_id`.
 pub fn delete_index_record(
     tx: &mut WriteTx<'_>,
