@@ -10,6 +10,7 @@
 //! directory stands in for its Project.
 
 mod conversation;
+mod copy_mode;
 pub mod filter_bar;
 mod find;
 mod index;
@@ -55,6 +56,7 @@ use crate::render::folding::{Folds, has_ended};
 use crate::render::motion::Pulse;
 use crate::render::terminal::ClipboardWrite;
 use crate::text::one_line;
+pub(crate) use copy_mode::{Copied, Copying};
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 pub(crate) use open_thread::TAIL;
@@ -344,6 +346,8 @@ pub struct ViewState<'a> {
     pub(crate) has_older: bool,
     /// What is being looked for in the conversation, if something is.
     pub(crate) find: Option<&'a Find>,
+    /// Copy mode, if it is on.
+    copying: Option<&'a Copying>,
     /// The item that started the Subagent whose View shows, if one does.
     subagent: Option<&'a ItemId>,
     /// The composer that shows, which in a Subagent View is that View's.
@@ -495,6 +499,8 @@ pub struct App {
     /// Whether Steady refused to stream its Environment index.
     index_refused: bool,
     terminals: Terminals,
+    /// Copy mode, while it is on. What it is on has the focus.
+    copying: Option<Copying>,
     /// The colours of the terminal that `stead` runs in, once it has told them.
     palette: Option<TerminalPalette>,
     /// The requests Steady hasn't answered.
@@ -575,6 +581,7 @@ impl App {
             index_subscription: None,
             index_refused: false,
             terminals: Terminals::default(),
+            copying: None,
             palette: None,
             unanswered: BTreeMap::new(),
             project: None,
@@ -646,6 +653,7 @@ impl App {
             has_older: thread
                 .is_some_and(|thread| thread.older.possible && thread.subagents.is_empty()),
             find: thread.and_then(|thread| thread.reading().find.as_ref()),
+            copying: self.copying.as_ref(),
             subagent: thread
                 .and_then(|thread| thread.subagents.last())
                 .map(|it| &it.item),
@@ -748,6 +756,7 @@ impl App {
         };
         self.check_quit_question();
         effects.extend(self.sync_terminals());
+        self.fit_copy_mode();
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
         effects
@@ -1304,6 +1313,8 @@ impl App {
                     self.write_find(|query| query.push_str(one_line(&text).trim()));
                 } else if self.page_state.is_searching {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
+                } else if self.copying.is_some() {
+                    self.paste_in_copy_mode(&text);
                 } else if self.focus == Focus::Composer {
                     self.composer_mut().insert(&text);
                 } else if self.focus == Focus::Terminal {
@@ -1352,6 +1363,7 @@ impl App {
                 self.close_find();
             }
             self.focus = focus;
+            self.copying = None;
             self.page_state.is_searching = false;
             self.pending = Pending::default();
         }
@@ -1413,6 +1425,10 @@ impl App {
         if self.popup.is_some() || self.page_state.is_searching || self.is_typing_find() {
             return Context::Popup;
         }
+        // Its other keys are its own.
+        if self.copying.is_some() {
+            return Context::Global;
+        }
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
@@ -1446,6 +1462,14 @@ impl App {
         {
             self.write_find(|query| query.push(typed));
             return Vec::new();
+        }
+        if self.popup.is_none()
+            && self.is_typing_search()
+            && self.pending == Pending::default()
+            && let (KeyCode::Char(_), KeyModifiers::NONE | KeyModifiers::SHIFT) =
+                (key.code, key.modifiers)
+        {
+            return self.copy_mode_key(key);
         }
         let context = self.context();
         let keymap = &self.loaded.keymap;
@@ -1481,6 +1505,8 @@ impl App {
                             self.search_key(key);
                         } else if self.is_typing_find() {
                             self.find_key(key);
+                        } else if self.copying.is_some() {
+                            effects.extend(self.copy_mode_key(key));
                         } else {
                             self.plain_key(key);
                         }
@@ -1584,6 +1610,7 @@ impl App {
                 let close = |terminal_id| RequestBody::TerminalClose { terminal_id };
                 return self.ask_of_terminal(close).into_iter().collect();
             }
+            Action::CopyMode => self.start_copy_mode(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),

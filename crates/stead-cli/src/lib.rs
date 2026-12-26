@@ -5,6 +5,7 @@
 //! - [`cli`]: the clap command tree, global flags, the `thread` commands, output formats and
 //!   the frozen exit-code contract;
 //! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
+//! - [`copy_mode`]: moving through lines of text, searching them and copying from them;
 //! - [`keymap`]: which key does what: contexts, presets, remaps and the help listing;
 //! - [`config`]: `config.toml`, loaded, watched and edited, and the client state file;
 //! - [`editor`]: reusable local `$EDITOR` compare-and-swap edit flow;
@@ -24,6 +25,7 @@ pub mod cli;
 mod composer;
 pub mod config;
 pub mod connect;
+pub mod copy_mode;
 pub mod editor;
 pub mod keymap;
 pub mod opener;

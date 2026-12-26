@@ -8,6 +8,7 @@
 mod bars;
 mod cards;
 pub(crate) mod conversation;
+mod copy_mode;
 mod filter_bar;
 pub(crate) mod folding;
 mod highlight;
@@ -36,7 +37,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{CancelStep, ConnectionState, Find, Focus, Hit, ThreadStatus, ViewState};
+use crate::app::{CancelStep, ConnectionState, Copied, Find, Focus, Hit, ThreadStatus, ViewState};
 use crate::composer::Composer;
 use crate::config::View;
 use crate::keymap::{Action, Context};
@@ -253,6 +254,7 @@ pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
     view.popup.is_none()
         && view.open_thread().is_some()
         && view.open_subagent().is_none()
+        && view.copying_on(&Copied::Conversation).is_none()
         && view.scroll == 0
         && conversation.is_some_and(|area| !area.is_empty())
 }
@@ -270,8 +272,25 @@ pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, Te
     shown.into_iter().collect()
 }
 
-/// The shape of the cursor on a screen of this size: a focused Terminal's own, or else the user's.
+/// How much room copy mode has on a screen of this size.
+pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &Copied) -> Size {
+    match on {
+        Copied::Conversation => conversation_size(view, size),
+        Copied::Terminal(_) => {
+            let pane = terminal_pane(view, size);
+            let area = pane.map(|(id, area)| pane::screen_area(view, id, area));
+            area.unwrap_or_default().as_size()
+        }
+    }
+}
+
+/// The shape of the cursor on a screen of this size: copy mode's, a focused Terminal's own, or else
+/// the user's.
 pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
+    if view.is_copying() && view.popup.is_none() {
+        // It is on the character that a selection ends with, not before it.
+        return SetCursorStyle::SteadyBlock;
+    }
     let pane = terminal_pane(view, size);
     let cursor = pane.and_then(|(id, area)| pane::cursor(view, id, area));
     cursor.map_or(SetCursorStyle::DefaultUserShape, |(_, style)| style)
@@ -317,7 +336,9 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
             let areas = ThreadAreas::new(view, body);
             if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
-            } else if areas.conversation.contains(at) {
+            } else if areas.conversation.contains(at)
+                && view.copying_on(&Copied::Conversation).is_none()
+            {
                 let rows = conversation::window(view, areas.conversation.as_size());
                 let shown = rows.into_iter().nth((at.y - areas.conversation.y).into());
                 let column = usize::from(at.x - areas.conversation.x);
@@ -326,7 +347,7 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                     None => shown.block.map_or(Hit::Conversation, Hit::Block),
                 });
                 Some(hit.unwrap_or(Hit::Conversation))
-            } else if areas.edge.contains(at) {
+            } else if areas.edge.contains(at) || areas.conversation.contains(at) {
                 Some(Hit::Conversation)
             } else {
                 None
@@ -431,6 +452,10 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
 /// Draws the conversation, and the cursor as a thicker part of the line at its left.
 fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, areas: &ThreadAreas) {
     let area = areas.conversation;
+    if let Some(copying) = view.copying_on(&Copied::Conversation) {
+        draw_edge(frame, areas.edge, true);
+        return copy_mode::draw(frame, copying, area, view.popup.is_none());
+    }
     let shown = conversation::window(view, area.as_size());
     if view.focus == Focus::Conversation {
         draw_edge(frame, areas.edge, true);
@@ -499,8 +524,13 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         None => status,
     };
     let mut spans = vec![connection.clone(), " · ".dim(), status.into()];
-    if let Some(find) = view.find {
-        spans = find_status(view, find, area.width);
+    let copying = view
+        .copying_on(&Copied::Conversation)
+        .map(copy_mode::status);
+    let has_own_keys = copying.is_some() || view.find.is_some();
+    let find = || Some(find_status(view, view.find?, area.width));
+    if let Some(status) = copying.or_else(find) {
+        spans = status;
         // That Steady can't be reached matters more than what is looked for.
         if view.connection != ConnectionState::Connected {
             spans.splice(..0, [connection, " · ".dim()]);
@@ -512,7 +542,7 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     if view.sending > 0 && view.connection != ConnectionState::Connected {
         spans.extend([" · ".dim(), format!("{} sending", view.sending).yellow()]);
     }
-    let hint = if view.find.is_some() {
+    let hint = if has_own_keys {
         None
     } else if let Some(subagent) = subagent.filter(|_| view.focus == Focus::Conversation) {
         // At least two spaces go between the two sides.

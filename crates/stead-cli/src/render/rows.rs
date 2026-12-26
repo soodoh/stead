@@ -2,13 +2,17 @@
 
 use std::ops::Range;
 
+use ratatui::buffer::{Buffer, CellWidth as _};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Widget as _};
 use unicode_width::UnicodeWidthStr;
 
 use super::gutter;
 use super::hyperlink::{self, Link};
 use crate::app::Hit;
+use crate::copy_mode::{self, Wrap};
 use crate::text::{TAB, exact, is_url, matches_of, one_line, printable, truncate, urls, wrap_line};
 
 /// How a link looks.
@@ -23,6 +27,9 @@ pub(crate) struct Row {
     /// What of it says something of its item, as opposed to marks, borders and labels, from the
     /// left. It is what find looks through.
     said: Vec<Said>,
+    /// The columns inside the frame around it, which are none if it is all frame. Copy mode leaves
+    /// frames out of what it copies.
+    inside: Option<Range<usize>>,
 }
 
 /// A stretch of a row's text.
@@ -59,7 +66,94 @@ impl Row {
         self.click = self
             .click
             .map(|(columns, hit)| (columns.start + by..columns.end + by, hit));
+        let inside = self.inside;
+        self.inside = inside.map(|columns| columns.start + by..columns.end + by);
         self
+    }
+
+    /// The row as what is inside a frame, which is whatever goes around it from here on. If it has a
+    /// frame already, that stays the one.
+    pub(super) fn framed(self) -> Self {
+        // A blank one is inside too.
+        let columns = 0..self.line.width().max(1);
+        self.framed_at(columns)
+    }
+
+    /// The row with what is outside of `columns` as a frame, unless it has one already.
+    pub(super) fn framed_at(mut self, columns: Range<usize>) -> Self {
+        self.inside.get_or_insert(columns);
+        self
+    }
+
+    /// The row as a part of a frame.
+    pub(super) fn frame(mut self) -> Self {
+        self.inside = Some(0..0);
+        self
+    }
+
+    /// The column that its text starts in, and how that follows what is above it, if it is all in one
+    /// stretch.
+    fn stretch(&self) -> Option<(Range<usize>, Break)> {
+        let [said] = &self.said[..] else {
+            return None;
+        };
+        let text: String = self.line.spans.iter().map(|span| &*span.content).collect();
+        let start = text[..said.bytes.start].width();
+        let columns = start..start + text[said.bytes.clone()].width();
+        Some((columns, said.after))
+    }
+
+    /// The row for copy mode, between the ones before and after it.
+    pub(super) fn copy_line(&self, before: Option<&Self>, after: Option<&Self>) -> copy_mode::Line {
+        let stretch = self.stretch();
+        // How `row` goes on in `next`, which has the text in the same column.
+        let goes_on = |row: &Self, next: &Self| {
+            let (columns, after) = next.stretch()?;
+            let is_below = row.stretch()?.0.start == columns.start;
+            match after {
+                Break::Line => None,
+                Break::Space => Some(Wrap::AtSpace),
+                Break::Word => Some(Wrap::Direct),
+            }
+            .filter(|_| is_below)
+        };
+        let is_rest = before.is_some_and(|before| goes_on(before, self).is_some());
+        let wraps = after.and_then(|after| goes_on(self, after));
+        let width = self.line.width();
+        let mut inside = self.inside.clone().unwrap_or(0..width);
+        if let Some((columns, _)) = stretch {
+            if is_rest {
+                inside.start = columns.start;
+            }
+            if wraps.is_some() {
+                inside.end = columns.end;
+            }
+        }
+        copy_mode::Line {
+            wraps,
+            text: Some(inside),
+            ..copy_mode::Line::new(self.cells())
+        }
+    }
+
+    /// Its cells, as they are drawn.
+    fn cells(&self) -> Vec<copy_mode::Cell> {
+        let area = Rect::new(0, 0, self.line.width().try_into().unwrap_or(u16::MAX), 1);
+        let mut drawn = Buffer::empty(area);
+        Paragraph::new(self.line.clone()).render(area, &mut drawn);
+        let plain = drawn.clone();
+        hyperlink::write(&mut drawn, area, &self.links);
+        let mut cells = Vec::new();
+        for (cell, plain) in drawn.content.into_iter().zip(plain.content) {
+            let is_tail = cells.last().is_some_and(|(_, width)| *width > 1);
+            let (text, width) = if is_tail {
+                ("", 1)
+            } else {
+                (plain.symbol(), plain.cell_width())
+            };
+            cells.push((copy_mode::Cell::saying(cell, text), width));
+        }
+        cells.into_iter().map(|(cell, _)| cell).collect()
     }
 
     /// The row with `span` after it.
@@ -474,7 +568,7 @@ pub(super) fn marked(mark: Span<'static>, rows: Vec<Row>) -> Vec<Row> {
 pub(super) fn divider(label: &str, color: Color, width: usize) -> Row {
     let label = truncate(&format!("── {} ", one_line(label)), width);
     let rest = "─".repeat(width.saturating_sub(label.width()));
-    Line::from(format!("{label}{rest}").fg(color).dim()).into()
+    Row::from(Line::from(format!("{label}{rest}").fg(color).dim())).framed()
 }
 
 /// `rows` in a box that is `width` columns wide, with `title` in its top border at the left and
@@ -490,15 +584,16 @@ pub(super) fn boxed(
     if width < 5 {
         return rows;
     }
-    let mut boxed = vec![top_border(title, label, border, width)];
+    let mut boxed = vec![top_border(title, label, border, width).frame()];
     boxed.extend(rows.into_iter().map(|row| {
         let fill = (width - 4).saturating_sub(row.line.width());
-        row.after(Span::styled("│ ", border))
+        row.framed()
+            .after(Span::styled("│ ", border))
             .then(" ".repeat(fill).into())
             .then(Span::styled(" │", border))
     }));
     let bottom = format!("╰{}╯", "─".repeat(width - 2));
-    boxed.push(Line::from(Span::styled(bottom, border)).into());
+    boxed.push(Row::from(Line::from(Span::styled(bottom, border))).frame());
     boxed
 }
 

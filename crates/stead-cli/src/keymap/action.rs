@@ -128,6 +128,7 @@ actions! {
         RestartTerminal "restart_terminal" "Restart the Terminal",
         CloseTerminal "close_terminal" "Close the Terminal",
         LeaveTerminal "leave_terminal" "Leave the Terminal for the composer",
+        CopyMode "copy_mode" "Copy mode, in a Terminal or the conversation",
     }
     reserved: {
         FocusPaneLeft "focus_pane_left" "To the Pane on the left",
@@ -154,7 +155,6 @@ actions! {
         MoveTabRight "move_tab_right" "Move the Tab right",
         RenameTab "rename_tab" "Rename the Tab",
         CloseTab "close_tab" "Close the Tab",
-        CopyMode "copy_mode" "Copy mode",
         QuickSelect "quick_select" "Quick select",
         EditScrollback "edit_scrollback" "Open the scrollback in $EDITOR",
     }

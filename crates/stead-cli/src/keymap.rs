@@ -25,6 +25,11 @@ pub use config::{
 use key::Key;
 pub(crate) use key::control_character;
 
+/// `event` in the one form that every way terminals report it comes down to.
+pub(crate) fn canonical(event: KeyEvent) -> KeyEvent {
+    Key::from(event).event()
+}
+
 /// How long the program of a Terminal waits for a key that may start a sequence, such as `C-\`.
 pub const SEQUENCE_TIME: Duration = Duration::from_millis(500);
 

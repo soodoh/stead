@@ -9,8 +9,8 @@ use ratatui::widgets::{Paragraph, Wrap};
 use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalSize};
 
 use super::terminal::TerminalView;
-use super::{border, horizontal, spread};
-use crate::app::{Focus, PaneState, ViewState};
+use super::{border, copy_mode, horizontal, spread};
+use crate::app::{Copied, Focus, PaneState, ViewState};
 use crate::keymap::{Action, Context};
 use crate::text::one_line;
 
@@ -27,25 +27,55 @@ pub(super) fn view_size(area: Rect) -> Option<TerminalSize> {
     TerminalSize::new(inner.width, inner.height)
 }
 
+/// Where the screen of the Terminal in the Pane in `area` goes, over the line that says how it ended
+/// if it has.
+pub(super) fn screen_area(view: &ViewState<'_>, id: &TerminalId, area: Rect) -> Rect {
+    let (_, inner) = areas(area);
+    match view.pane_state(id) {
+        PaneState::Ended { .. } => with_end(inner).0,
+        _ => inner,
+    }
+}
+
+/// The areas of the screen of a Terminal that has ended and of the line that says how.
+fn with_end(inner: Rect) -> (Rect, Rect) {
+    let [screen, end] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+    (screen, end)
+}
+
 /// Draws the Pane of this Terminal in `area`.
 pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, id: &TerminalId, area: Rect) {
     let (edge, inner) = areas(area);
     let has_focus = view.focus == Focus::Terminal;
     let state = view.pane_state(id);
     frame.render_widget(horizontal(edge, has_focus), edge);
+    let copying = view.copying_on(&Copied::Terminal(id.clone()));
     let label = match state {
-        PaneState::Ended { .. } => " ended ",
-        PaneState::NotAttachable(_) => " not attachable ",
-        PaneState::Running(mirror) if Some(mirror.size()) != view_size(area) => {
-            " sized by another View "
+        _ if let Some(copying) = copying => {
+            let status = copy_mode::status(copying);
+            Line::from([vec![" ".into()], status, vec![" ".into()]].concat())
         }
-        PaneState::Running(_) | PaneState::Attaching => "",
+        PaneState::Ended { .. } => " ended ".into(),
+        PaneState::NotAttachable(_) => " not attachable ".into(),
+        PaneState::Running(mirror) if Some(mirror.size()) != view_size(area) => {
+            " sized by another View ".into()
+        }
+        PaneState::Running(_) | PaneState::Attaching => Line::default(),
     };
-    let label = Line::from(label).style(border(has_focus));
+    let label = label.style(border(has_focus));
     let place = edge.inner(Margin::new(2, 0));
     let width = place.width.min(label.width() as u16);
     frame.render_widget(label, Rect { width, ..place });
 
+    if let Some(copying) = copying {
+        let screen = screen_area(view, id, area);
+        copy_mode::draw(frame, copying, screen, view.popup.is_none());
+        // Its keys do something else now.
+        if let PaneState::Ended { reason, .. } = state {
+            frame.render_widget(ending(reason).bold(), with_end(inner).1);
+        }
+        return;
+    }
     match state {
         PaneState::Attaching => say(frame, "Attaching…", inner),
         PaneState::Running(mirror) => {
@@ -55,8 +85,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, id: &TerminalId,
             }
         }
         PaneState::Ended { reason, mirror } => {
-            let [screen, end] =
-                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+            let (screen, end) = with_end(inner);
             if let Some(mirror) = mirror {
                 frame.render_widget(TerminalView::new(mirror), screen);
             }

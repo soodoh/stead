@@ -12,7 +12,7 @@ use super::folding::{Layout, between, created, is_done, is_request};
 use super::hyperlink::{self, Link};
 use super::motion::Pulse;
 use super::rows::{Row, boxed, cut, cut_linked};
-use super::tool_calls::{Call, more, rail, status_mark};
+use super::tool_calls::{Call, beside_rail, more, rail, status_mark};
 use crate::config::{Conversation as Settings, Thinking};
 use crate::text::{duration, one_line, truncate};
 
@@ -218,7 +218,7 @@ pub(super) fn peek_at(
     lines.drain(..hidden);
     let lines = more(hidden, "earlier").into_iter().chain(lines);
     // All of it is said by the items themselves.
-    lines.map(|row| row.after(rail()).label()).collect()
+    lines.map(|row| beside_rail(row).label()).collect()
 }
 
 /// `text`, and the links to the web addresses that it says.
