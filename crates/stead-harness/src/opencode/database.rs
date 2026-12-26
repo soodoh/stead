@@ -1842,7 +1842,7 @@ impl<'a> Database<'a> {
                 );
                 // The request of the automatic compaction that this is the summary step of, and
                 // whether it was for an overflow. 1.x can take one on a later message than its
-                // request. After another summary step of that request, such a step does the
+                // request. If a summary step already followed the request, such a step does the
                 // compaction again, which says nothing about the step before the request.
                 let auto_request = match request {
                     Some((parent, requesting, CompactionKind::Auto { overflow }))

@@ -6026,26 +6026,8 @@ fn an_overflow_compaction_summary_on_a_waiting_prompt_matches_1x() {
     ] {
         for layout in [Layout::V1, Layout::Imported] {
             let case = format!("{finish:?}, {layout:?}");
-            let (home, main) = empty_home(layout);
-            say(&home, &main, "first", old, layout);
-            let step = json!({
-                "role": "assistant", "finish": null, "error": null,
-                "time": {"created": old + 1, "completed": old + 10},
-            });
-            say_in_1x(&home, &main, "last", old + 1, &step);
-            home.execute(&format!(
-                "INSERT INTO part VALUES ('prt_last_0', 'msg_last', '{main}', {}, {}, \
-                 '{{\"type\":\"step-start\"}}')",
-                old + 1,
-                old + 1,
-            ));
-            if layout == Layout::Imported {
-                let step = json!({
-                    "finish": null, "content": [],
-                    "time": {"created": old + 1, "completed": old + 15},
-                });
-                add_to_2x(&home, &main, "last", "assistant", old + 1, &step);
-            }
+            let (home, main) = filled_home(Filled::Overflowed, layout, old);
+            end_in_1x(&home, "overflowed", old + 10);
             let part = json!({"type": "compaction", "auto": true, "overflow": true});
             send_part_in_1x(&home, &main, "compact1", old + 12, &part);
             say(&home, &main, "second", old + 13, layout);
