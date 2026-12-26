@@ -975,13 +975,13 @@ fn serve_steady(
     // so Welcome is always first on the wire and a peer that reconnects immediately cannot race
     // ahead of it. Bound the write so a stalled peer cannot hold the handshake lock indefinitely.
     let _ = set_write_timeout(&writer_stream, Some(WELCOME_WRITE_TIMEOUT));
-    let welcomed = write_welcome(&mut writer_stream);
+    let welcome_result = write_welcome(&mut writer_stream);
     let _ = set_write_timeout(&writer_stream, None);
     if let Some(replaced) = replaced {
         let _ = replaced.shutdown(Shutdown::Both);
     }
     drop(handshake);
-    if welcomed.is_err() {
+    if welcome_result.is_err() {
         close_steady(&shared, conn, &stream);
         return;
     }
@@ -1389,5 +1389,24 @@ mod tests {
 
         set_write_timeout(&stream, Some(Duration::from_secs(10))).unwrap();
         set_write_timeout(&stream, None).unwrap();
+    }
+
+    #[test]
+    fn welcome_is_received_before_eof_after_shutdown_both() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        write_welcome(&mut server).unwrap();
+        server.shutdown(Shutdown::Both).unwrap();
+
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).unwrap();
+        let mut decoder = Decoder::<HolderMessage>::new();
+        decoder.push(&bytes);
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(HolderMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            })
+        );
+        assert_eq!(decoder.next_message().unwrap(), None);
     }
 }
