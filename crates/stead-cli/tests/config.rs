@@ -136,6 +136,7 @@ fn every_value_of_every_choice_is_accepted() {
         ("conversation.motion", "full reduced off"),
         ("diff.layout", "unified split"),
         ("usage.show", "left used"),
+        ("terminal.osc52", "write off"),
         ("statusline.style", "chips powerline plain"),
         (
             "mode_indicator.position",
@@ -222,7 +223,8 @@ fn settings_that_stead_does_not_know_are_only_warned_about() {
         [
             "unknown setting `activity_filter`",
             "unknown setting `usage.colour`",
-            "unknown setting `terminal`",
+            "unknown setting `terminal.panel`",
+            "unknown setting `terminal.edge`",
             "unknown setting `harness.claude.size`",
             "unknown setting `chips.files.shape`",
             "unknown setting `statusline.lines.0.1.bold`",

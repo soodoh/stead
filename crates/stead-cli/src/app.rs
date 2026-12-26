@@ -25,6 +25,7 @@ mod quit;
 mod sidebar;
 mod startup;
 mod subagent_view;
+mod terminal;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -32,9 +33,11 @@ use std::time::Duration;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
+use stead_protocol::environment_index::IndexChange;
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
+use stead_protocol::terminal::{TERMINAL_RECORD_KIND, TerminalId, TerminalPalette, TerminalSize};
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId,
 };
@@ -48,6 +51,7 @@ use crate::render;
 use crate::render::conversation::Moving;
 use crate::render::folding::{Folds, has_ended};
 use crate::render::motion::Pulse;
+use crate::render::terminal::ClipboardWrite;
 use crate::text::one_line;
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
@@ -62,6 +66,9 @@ pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 use subagent_view::ComposerKey;
+pub use terminal::Mark;
+pub(crate) use terminal::PaneState;
+use terminal::Terminals;
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -76,6 +83,9 @@ const IDLE_TICK: Duration = Duration::from_millis(100);
 const TEXT_TICK: Duration = Duration::from_millis(33);
 const SHIMMER_TICK: Duration = Duration::from_millis(66);
 const SLOW_TICK: Duration = Duration::from_millis(200);
+
+/// What a focused Terminal can't do yet (#260).
+const TYPING: &str = "Typing into a Terminal";
 
 /// The message that has the agent carry out the plan it proposed.
 const IMPLEMENT: &str = "Implement the plan.";
@@ -97,6 +107,8 @@ pub enum AppInput {
         /// What is wrong with the version on disk, on one line.
         error: Option<String>,
     },
+    /// The terminal `stead` itself runs in has these colours, now or since the start.
+    Palette(TerminalPalette),
     /// Time passed, and it is now this late.
     Tick(Timestamp),
 }
@@ -107,12 +119,14 @@ pub enum Effect {
     /// Send this request, then tell the app its id with [`App::requested`].
     Request(RequestBody),
     /// Subscribe to this, then tell the app the id with [`App::subscribed`]. A Thread log starts
-    /// at a tail window of its latest items.
+    /// at a tail window of its latest items. For a Terminal, that attaches a View.
     Subscribe(Topic),
     /// Load a page of the items before the ones that this subscription holds.
     LoadOlder(SubscriptionId),
-    /// End this subscription.
+    /// End this subscription. For a Terminal's, that detaches the View.
     Unsubscribe(SubscriptionId),
+    /// Tell Steady that the View attached to a Terminal under this subscription has this size now.
+    ResizeTerminal(SubscriptionId, TerminalSize),
     /// Make this change to the client state on disk.
     Remember(Memory),
     /// Make this change to `config.toml`.
@@ -121,6 +135,8 @@ pub enum Effect {
     OpenUrl(String),
     /// Put this on the user's clipboard.
     Copy(String),
+    /// Put what a program in a Terminal copied on the user's clipboard.
+    CopyForProgram(ClipboardWrite),
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -132,6 +148,8 @@ pub enum Topic {
     EnvironmentIndex,
     /// This Thread's log.
     ThreadLog(ThreadId),
+    /// A View of this Terminal, with its size.
+    Terminal(TerminalId, TerminalSize),
 }
 
 /// A change to what `stead` remembers on this Device.
@@ -233,6 +251,8 @@ pub(crate) enum Focus {
     Sidebar,
     Conversation,
     Composer,
+    /// The conversation's terminal Pane.
+    Terminal,
     /// A page, such as Needs you.
     Page,
     /// The right panel.
@@ -283,6 +303,8 @@ pub struct ViewState<'a> {
     /// What is wrong with the `config.toml` on disk.
     pub(crate) config_error: Option<&'a str>,
     pub(crate) index: &'a Index,
+    /// The Terminals that show.
+    terminals: &'a Terminals,
     /// The open Project, once there is one.
     pub(crate) project: Option<&'a ProjectKey>,
     /// The open View, once there is one.
@@ -470,6 +492,9 @@ pub struct App {
     index_subscription: Option<SubscriptionId>,
     /// Whether Steady refused to stream its Environment index.
     index_refused: bool,
+    terminals: Terminals,
+    /// The colours of the terminal that `stead` runs in, once it has told them.
+    palette: Option<TerminalPalette>,
     /// The requests Steady hasn't answered.
     unanswered: BTreeMap<RequestId, RequestBody>,
     /// The open Project, which is chosen once the Threads are known.
@@ -545,6 +570,8 @@ impl App {
             index: Index::default(),
             index_subscription: None,
             index_refused: false,
+            terminals: Terminals::default(),
+            palette: None,
             unanswered: BTreeMap::new(),
             project: None,
             view: None,
@@ -590,6 +617,7 @@ impl App {
             loaded: &self.loaded,
             config_error: self.config_error.as_deref(),
             index: &self.index,
+            terminals: &self.terminals,
             project: self.project.as_ref(),
             view: self.view.as_ref(),
             focus: self.focus,
@@ -706,9 +734,11 @@ impl App {
                 self.config_error = error;
                 Vec::new()
             }
+            AppInput::Palette(palette) => self.palette(palette).into_iter().collect(),
             AppInput::Tick(now) => self.tick(now).into_iter().collect(),
         };
         self.check_quit_question();
+        effects.extend(self.sync_terminals());
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
         effects
@@ -721,10 +751,7 @@ impl App {
                 ClientEvent::Response { request_id, .. } => {
                     // Their answers say nothing.
                     let body = self.unanswered.get(request_id);
-                    !matches!(
-                        body,
-                        Some(RequestBody::ViewActivity { .. } | RequestBody::ThreadMarkRead { .. })
-                    )
+                    !body.is_some_and(is_quiet)
                 }
                 // What it does to the screen is known once it is there.
                 ClientEvent::ThreadLogEntry { entry, .. } => {
@@ -735,6 +762,7 @@ impl App {
                 _ => true,
             },
             AppInput::Tick(now) => self.moving().is_some() || self.ages_change(*now),
+            AppInput::Palette(_) => false,
             AppInput::Tty(_) | AppInput::Config { .. } => true,
         }
     }
@@ -805,6 +833,7 @@ impl App {
                     thread.subscription = Some(id);
                 }
             }
+            Topic::Terminal(terminal, size) => self.attached(terminal, *size, id),
         }
     }
 
@@ -835,6 +864,8 @@ impl App {
                 self.connection = ConnectionState::Connected;
                 self.environment_id = Some(environment_id);
                 let mut effects: Vec<_> = self.view_activity().into_iter().collect();
+                effects.extend(self.send_palette());
+                self.forget_refusals();
                 // The Steady that answers now may be a newer one, which has an index.
                 if first || std::mem::take(&mut self.index_refused) {
                     effects.push(Effect::Subscribe(Topic::EnvironmentIndex));
@@ -853,6 +884,7 @@ impl App {
             }
             ClientEvent::EnvironmentIndexSnapshot { records, .. } => {
                 self.index.replace(&records);
+                self.terminals_changed(None);
                 if !self.index.is_live() {
                     return vec![Effect::Request(RequestBody::ThreadList)];
                 }
@@ -860,6 +892,12 @@ impl App {
             }
             ClientEvent::EnvironmentIndexChange { change, .. } => {
                 self.index.apply(&change);
+                self.terminals_changed(match &change {
+                    IndexChange::Upsert { record } if record.kind == TERMINAL_RECORD_KIND => {
+                        Some(TerminalId::new(&record.key))
+                    }
+                    _ => None,
+                });
                 // Until the first `thread_list` is answered, there is nothing to choose from.
                 if self.project.is_some() {
                     return self.index_changed();
@@ -930,10 +968,27 @@ impl App {
                     }
                 }
             }
+            ClientEvent::TerminalAttached {
+                subscription_id,
+                size,
+                snapshot,
+            }
+            | ClientEvent::TerminalResync {
+                subscription_id,
+                size,
+                snapshot,
+            } => self.mirror(subscription_id, size, &snapshot),
+            ClientEvent::TerminalOutput {
+                subscription_id,
+                bytes,
+            } => return self.terminal_output(subscription_id, &bytes),
             ClientEvent::SubscribeFailed {
                 subscription_id,
                 error,
             } => {
+                if self.attach_refused(subscription_id, &error.message) {
+                    return Vec::new();
+                }
                 if self.index_subscription == Some(subscription_id) {
                     self.index_subscription = None;
                     self.index_refused = true;
@@ -1011,9 +1066,8 @@ impl App {
                 self.index.sent(&thread_id);
                 Vec::new()
             }
-            // What Steady makes of these is nothing to tell the user.
-            (RequestBody::ViewActivity { .. } | RequestBody::ThreadMarkRead { .. }, _)
-            | (_, Outcome::Result(_)) => Vec::new(),
+            (body, _) if is_quiet(&body) => Vec::new(),
+            (_, Outcome::Result(_)) => Vec::new(),
             (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
@@ -1242,6 +1296,8 @@ impl App {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.focus == Focus::Composer {
                     self.composer_mut().insert(&text);
+                } else if self.focus == Focus::Terminal {
+                    self.not_yet(TYPING);
                 }
             }
             Event::Mouse(mouse) => return self.mouse(mouse),
@@ -1296,6 +1352,7 @@ impl App {
         let regions = [
             (Focus::Composer, is_thread),
             (Focus::Conversation, is_thread),
+            (Focus::Terminal, self.view().conversation_pane().is_some()),
             (Focus::Page, !is_thread),
             (Focus::Panel, is_thread && self.panel),
             (Focus::Sidebar, has_sidebar),
@@ -1340,6 +1397,8 @@ impl App {
                 Preset::Vim => ComposerMode::Insert,
                 Preset::Emacs => ComposerMode::Emacs,
             }),
+            Focus::Terminal if self.is_on_ended_terminal() => Context::EndedTerminal,
+            Focus::Terminal => Context::Terminal,
             Focus::Page => pages::context(self.view.as_ref()),
             Focus::Panel => Context::Page,
         }
@@ -1489,6 +1548,15 @@ impl App {
             Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
                 return self.control_subagent(action).into_iter().collect();
             }
+            Action::LeaveTerminal => self.set_focus(self.main_region()),
+            Action::RestartTerminal => {
+                let restart = |terminal_id| RequestBody::TerminalRestart { terminal_id };
+                return self.ask_of_terminal(restart).into_iter().collect();
+            }
+            Action::CloseTerminal => {
+                let close = |terminal_id| RequestBody::TerminalClose { terminal_id };
+                return self.ask_of_terminal(close).into_iter().collect();
+            }
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),
@@ -1503,6 +1571,13 @@ impl App {
 
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
+        if self.focus == Focus::Terminal {
+            // An ended one has no program to type to.
+            if !self.is_on_ended_terminal() {
+                self.not_yet(TYPING);
+            }
+            return;
+        }
         let page = self.page_height();
         match key.code {
             KeyCode::PageUp if self.shows_sheet() => return self.scroll_sheet(-SHEET_PAGE),
@@ -1725,6 +1800,16 @@ impl App {
         let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
     }
+}
+
+/// Whether what Steady makes of this request is nothing to tell the user.
+fn is_quiet(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::ViewActivity { .. }
+            | RequestBody::ThreadMarkRead { .. }
+            | RequestBody::TerminalPalette { .. }
+    )
 }
 
 /// Puts the text of `earlier` before what `composer` has.

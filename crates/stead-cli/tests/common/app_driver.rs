@@ -10,19 +10,23 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
-use ratatui::backend::TestBackend;
+use ratatui::backend::{Backend, TestBackend};
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{Event, KeyEvent, MouseEvent};
-use ratatui::layout::Size;
+use ratatui::layout::{Position, Size};
 use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
 use stead_cli::app::pages::route::{PageRoute, PageTab};
-use stead_cli::app::{App, AppInput, Effect, Exit};
+use stead_cli::app::{App, AppInput, Effect, Exit, Mark};
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use stead_cli::{render, tui};
 use stead_client::{Client, ClientEvent};
 use stead_protocol::Timestamp;
+use stead_protocol::layout::TabId;
+use stead_protocol::terminal::TerminalPalette;
+use stead_vt::ClipboardTarget;
 
 use super::{PATIENCE, Scratch};
 
@@ -61,6 +65,8 @@ pub struct SteadTui {
     pub opened: RefCell<Vec<String>>,
     /// What it put on the clipboard.
     pub copied: RefCell<Vec<String>>,
+    /// What it put on the clipboard for programs in Terminals.
+    pub copied_for_programs: RefCell<Vec<(ClipboardTarget, Vec<u8>)>>,
     /// Why the browser can't be opened, if it can't.
     pub no_browser: Option<String>,
     pub exit: Option<Exit>,
@@ -84,6 +90,7 @@ impl SteadTui {
             _directory: directory,
             opened: RefCell::default(),
             copied: RefCell::default(),
+            copied_for_programs: RefCell::default(),
             no_browser: None,
             exit: None,
         }
@@ -103,6 +110,11 @@ impl SteadTui {
             },
             copy: &|text| {
                 self.copied.borrow_mut().push(text.to_owned());
+                Ok(())
+            },
+            copy_for_program: &|write| {
+                let mut copied = self.copied_for_programs.borrow_mut();
+                copied.push((write.target, write.text.clone()));
                 Ok(())
             },
         };
@@ -331,6 +343,30 @@ impl AppDriver<SteadTui> {
     /// What was put on the clipboard.
     pub fn copied(&self) -> Vec<String> {
         self.app.copied.borrow().clone()
+    }
+
+    /// What was put on the clipboard for programs in Terminals.
+    pub fn copied_for_programs(&self) -> Vec<(ClipboardTarget, Vec<u8>)> {
+        self.app.copied_for_programs.borrow().clone()
+    }
+
+    /// The outer terminal tells its colours.
+    pub fn palette(&mut self, palette: TerminalPalette) {
+        self.handle(AppInput::Palette(palette));
+    }
+
+    /// Where the cursor shows, if it does, and its shape.
+    pub fn cursor(&self) -> Option<(Position, SetCursorStyle)> {
+        let mut terminal = self.draw();
+        let style = render::cursor_style(&self.app.app.view(), self.size);
+        let backend = terminal.backend_mut();
+        let at = backend.get_cursor_position().unwrap();
+        backend.cursor_visible().then_some((at, style))
+    }
+
+    /// What a Tab of the open Thread is marked with: this one, or the conversation.
+    pub fn tab_mark(&self, tab: Option<&TabId>) -> Option<Mark> {
+        self.app.app.tab_mark(tab)
     }
 
     /// Has the browser fail to open from here on, for this reason.

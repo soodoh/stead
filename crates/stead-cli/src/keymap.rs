@@ -44,6 +44,8 @@ pub enum Context {
     Popup,
     /// A Terminal, whose program gets every key that isn't bound.
     Terminal,
+    /// A Terminal whose program has ended.
+    EndedTerminal,
 }
 
 /// The composer's mode.
@@ -99,6 +101,7 @@ impl fmt::Display for Context {
             Self::OnPage(Page::Usage) => "page.usage",
             Self::Popup => "popup",
             Self::Terminal => "terminal",
+            Self::EndedTerminal => "ended_terminal",
         })
     }
 }
@@ -354,6 +357,14 @@ impl Keymap {
             .acting(focus)
             .find(|it| it.target == Target::Action(action))?;
         Some(shown(&binding.keys))
+    }
+
+    /// Every key sequence that does `action` in `context` itself, in the order they were bound.
+    pub fn keys_for(&self, context: Context, action: Action) -> Vec<String> {
+        let own = self.bindings.iter().filter(|it| it.context == context);
+        own.filter(|it| it.target == Target::Action(action))
+            .map(|it| shown(&it.keys))
+            .collect()
     }
 
     /// Takes a key press while `focus` has the focus. `pending` holds what came before it.

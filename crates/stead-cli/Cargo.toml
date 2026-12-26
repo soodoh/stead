@@ -27,6 +27,7 @@ sha2 = "0.11.3"
 similar = { version = "3.3.0", default-features = false }
 stead-client = { path = "../stead-client" }
 stead-protocol = { path = "../stead-protocol" }
+stead-vt = { path = "../stead-vt" }
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
 # `config.toml`: read through serde, and edited in place with its comments kept.
 toml_edit = { version = "0.25.22", features = ["serde"] }

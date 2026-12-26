@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/terminal_view.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"━━ not attachable ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" This Terminal keeps running, but it can't be shown: Steady "
+" can't speak to its holder, which is from another version.  "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+" stead  ● local  1/1   1 󰍪                          F1 keys "

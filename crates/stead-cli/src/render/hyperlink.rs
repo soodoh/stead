@@ -116,10 +116,6 @@ fn write(buffer: &mut Buffer, line: Rect, links: &[Link]) {
         return;
     }
     for Link { columns, url } in links {
-        let mut id = DefaultHasher::new();
-        url.hash(&mut id);
-        let id = id.finish();
-        let url = encoded(url);
         let column = |at: usize| {
             let at = u16::try_from(at).unwrap_or(u16::MAX);
             line.x.saturating_add(at).min(line.right())
@@ -130,13 +126,22 @@ fn write(buffer: &mut Buffer, line: Rect, links: &[Link]) {
             let width = NonZeroU16::new(cell.cell_width()).unwrap_or(NonZeroU16::MIN);
             let shown = cell.symbol();
             if !shown.starts_with('\x1b') {
-                let linked = format!("\x1b]8;id={id:x};{url}\x1b\\{shown}\x1b]8;;\x1b\\");
+                let linked = linked(shown, url);
                 cell.set_symbol(&linked)
                     .set_diff_option(CellDiffOption::ForcedWidth(width));
             }
             x = x.saturating_add(width.get());
         }
     }
+}
+
+/// `shown` as a link to `url`. The links to one address are one link to the terminal.
+pub(super) fn linked(shown: &str, url: &str) -> String {
+    let mut id = DefaultHasher::new();
+    url.hash(&mut id);
+    let id = id.finish();
+    let url = encoded(url);
+    format!("\x1b]8;id={id:x};{url}\x1b\\{shown}\x1b]8;;\x1b\\")
 }
 
 /// `url` with only what an OSC 8 sequence may have.

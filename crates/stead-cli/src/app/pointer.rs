@@ -44,6 +44,8 @@ pub(crate) enum Hit {
     /// A link in the conversation to this Thread.
     Thread(ThreadId),
     Composer,
+    /// The conversation's terminal Pane.
+    Terminal,
     /// A part of the outline page.
     Page(super::outline::Part),
     /// The line that closes a page's sheet.
@@ -117,6 +119,7 @@ impl App {
             }
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
+            Hit::Terminal => self.set_focus(Focus::Terminal),
             Hit::Page(part) => return self.click_page(part),
             Hit::CloseSheet => self.page_state.sheet = None,
             Hit::Choice(choice) => return self.choose(choice),

@@ -123,6 +123,11 @@ actions! {
         StopSubagent "stop_subagent" "Stop the Subagent",
         BackgroundSubagent "background_subagent" "Move the Subagent to the background",
         SteerSubagent "steer_subagent" "Steer the Subagent",
+
+        // Terminals
+        RestartTerminal "restart_terminal" "Restart the Terminal",
+        CloseTerminal "close_terminal" "Close the Terminal",
+        LeaveTerminal "leave_terminal" "Leave the Terminal for the composer",
     }
     reserved: {
         FocusPaneLeft "focus_pane_left" "To the Pane on the left",
@@ -152,6 +157,5 @@ actions! {
         CopyMode "copy_mode" "Copy mode",
         QuickSelect "quick_select" "Quick select",
         EditScrollback "edit_scrollback" "Open the scrollback in $EDITOR",
-        LeaveTerminal "leave_terminal" "Leave the Terminal for the composer",
     }
 }
