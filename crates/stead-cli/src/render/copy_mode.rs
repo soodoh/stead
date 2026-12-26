@@ -49,7 +49,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, copying: &Copying, area: Rect, has_cur
             paint(columns.start..end, SELECTED);
         }
     }
-    if has_cursor {
+    if has_cursor && !area.is_empty() {
         frame.set_cursor_position(cursor(copying, area));
     }
 }

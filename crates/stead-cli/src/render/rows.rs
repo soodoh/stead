@@ -42,12 +42,12 @@ struct Said {
 }
 
 /// How a stretch of text follows the one above it, which starts in the same column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Break {
     /// It is a line of its own.
     Line,
-    /// It goes on after a space that wrapping left out.
-    Space,
+    /// It goes on after these blanks, which wrapping left out.
+    Blanks(Box<str>),
     /// It goes on in the middle of a word.
     Word,
 }
@@ -93,14 +93,14 @@ impl Row {
 
     /// The column that its text starts in, and how that follows what is above it, if it is all in one
     /// stretch.
-    fn stretch(&self) -> Option<(Range<usize>, Break)> {
+    fn stretch(&self) -> Option<(Range<usize>, &Break)> {
         let [said] = &self.said[..] else {
             return None;
         };
         let text: String = self.line.spans.iter().map(|span| &*span.content).collect();
         let start = text[..said.bytes.start].width();
         let columns = start..start + text[said.bytes.clone()].width();
-        Some((columns, said.after))
+        Some((columns, &said.after))
     }
 
     /// The row for copy mode, between the ones before and after it.
@@ -112,7 +112,7 @@ impl Row {
             let is_below = row.stretch()?.0.start == columns.start;
             match after {
                 Break::Line => None,
-                Break::Space => Some(Wrap::AtSpace),
+                Break::Blanks(blanks) => Some(Wrap::AtBlanks(blanks.clone())),
                 Break::Word => Some(Wrap::Direct),
             }
             .filter(|_| is_below)
@@ -381,7 +381,7 @@ fn laid_out(text: &str, pieces: &[Placed], width: usize) -> Vec<Row> {
         for row in wrap_line(line, width) {
             let after = match ended {
                 None => Break::Line,
-                Some(ended) if ended < row.start => Break::Space,
+                Some(ended) if ended < row.start => Break::Blanks(line[ended..row.start].into()),
                 Some(_) => Break::Word,
             };
             ended = Some(row.end);
@@ -529,7 +529,7 @@ pub(super) fn matches_in(rows: &[Row], query: &str) -> Vec<Vec<Part>> {
                 lines.len() - 1
             });
             let line = &mut lines[line];
-            if said.after == Break::Space && goes_on.is_some() {
+            if matches!(said.after, Break::Blanks(_)) && goes_on.is_some() {
                 line.text.push(' ');
             }
             line.parts.push((line.text.len(), (at, said.bytes.clone())));

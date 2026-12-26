@@ -71,12 +71,12 @@ pub struct Line {
 }
 
 /// How the text of a line goes on in the next one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wrap {
     /// Right after its last cell.
     Direct,
-    /// After a space that wrapping left out.
-    AtSpace,
+    /// After these blanks, which wrapping left out.
+    AtBlanks(Box<str>),
 }
 
 /// One column of a [`Line`].
@@ -308,10 +308,10 @@ impl Search {
                     });
                 }
                 index += 1;
-                match line.wraps.filter(|_| index < source.line_count()) {
+                match line.wraps.as_ref().filter(|_| index < source.line_count()) {
                     None => break,
                     Some(Wrap::Direct) => {}
-                    Some(Wrap::AtSpace) => text.push(' '),
+                    Some(Wrap::AtBlanks(blanks)) => text.push_str(blanks),
                 }
                 goes_on = true;
             }
@@ -485,8 +485,7 @@ impl CopyMode {
         if self.size != size {
             self.size = size;
             // A higher one shows more lines above rather than nothing below.
-            let last = source.line_count().saturating_sub(size.height.into());
-            self.top = self.top.min(last);
+            self.top = self.top.min(self.last_top(source));
             self.show_cursor(false);
         }
     }
@@ -741,16 +740,25 @@ impl CopyMode {
     }
 
     fn scroll_view(&mut self, source: &dyn LineSource, lines: isize) {
-        let last = source.line_count().saturating_sub(self.size.height.into());
         // It may have started further down than it scrolls.
-        let last = last.max(self.top);
+        let last = self.last_top(source).max(self.top);
         self.top = self.top.saturating_add_signed(lines).min(last);
+    }
+
+    /// How many lines the screen has, where the cursor's always counts as one: a window can be too
+    /// low for any.
+    fn height(&self) -> usize {
+        usize::from(self.size.height).max(1)
+    }
+
+    /// The line at the top once the last one is at the bottom.
+    fn last_top(&self, source: &dyn LineSource) -> usize {
+        source.line_count().saturating_sub(self.height())
     }
 
     /// The last line on the screen.
     fn bottom(&self, source: &dyn LineSource) -> usize {
-        let height = usize::from(self.size.height).max(1);
-        (self.top + height - 1).min(last_line(source))
+        (self.top + self.height() - 1).min(last_line(source))
     }
 
     /// Moves to the first character of a line.
@@ -786,7 +794,7 @@ impl CopyMode {
 
     /// Scrolls as far as it takes for the cursor to be on the screen.
     fn show_cursor(&mut self, in_middle: bool) {
-        let height = usize::from(self.size.height).max(1);
+        let height = self.height();
         let Position { line, column } = self.cursor;
         let end = self.cursor_end;
         let is_above = line < self.top;
@@ -859,12 +867,9 @@ fn joined(
             columns = columns.start.max(inside.start)..columns.end.min(inside.end);
         }
         text.push_str(&line.text_in(columns));
-        match line.wraps.filter(|_| without_frames) {
+        match line.wraps.as_ref().filter(|_| without_frames) {
             Some(Wrap::Direct) => {}
-            Some(Wrap::AtSpace) => {
-                trim(&mut text);
-                text.push(' ');
-            }
+            Some(Wrap::AtBlanks(blanks)) => text.push_str(blanks),
             None => {
                 trim(&mut text);
                 text.push('\n');

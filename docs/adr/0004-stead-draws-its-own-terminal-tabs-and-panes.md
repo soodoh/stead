@@ -18,6 +18,6 @@ A Thread's Tabs and Panes are part of its **Open items**. Steady keeps them, so 
 ## Consequences
 
 - `stead` contains a terminal renderer. It draws a Terminal from the holder's libghostty-vt snapshot and then its byte stream ([ADR 0007](0007-one-holder-process-per-terminal-and-harness-process.md)). Copy mode, search, scrollback and selection are Stead's to provide, since no outer Multiplexer does them. Copies reach the system clipboard through the outer terminal with OSC 52.
-- In a focused Terminal only Stead's global key layer reaches Stead, as with herdr's keys. Every other key goes to the program.
+- In a focused Terminal only Stead's global key layer reaches Stead, as with herdr's keys. Every other key goes to the program, except in copy mode, which takes them itself.
 - Running a **Harness**'s own CLI in an ordinary Terminal is an external writer to Steady, which brings the Turns it adds to a Thread's current **Harness session** into the **Thread log** ([ADR 0006](0006-the-thread-log-is-the-system-of-record.md)).
 - Nothing remains of the multiplexer integration: no adapters or herdr plugin, no OSC 7501 or 7577, no status reporting to herdr, and no notification de-duplication against it. Steady still strips multiplexer environment variables from what it launches. A notification click focuses Stead's own Tab, then raises the terminal app.

@@ -9,8 +9,8 @@ use common::Scratch;
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{
-    self, Log, TOGGLE_SIDEBAR, append_text, assert_hides, assert_shows, completed, control, find,
-    set_turn, started, text, tool, type_text, user, wheel,
+    self, Log, TOGGLE_SIDEBAR, append_output, append_text, assert_hides, assert_shows, completed,
+    control, find, set_turn, started, text, tool, type_text, user, wheel,
 };
 use common::pty::Pty;
 use common::terminal_pane::*;
@@ -360,6 +360,80 @@ fn copies_of_the_conversation_have_what_it_says_without_its_frames() {
         "{whole}"
     );
     assert!(!whole.contains(['│', '╭', '\x1b']), "{whole}");
+}
+
+#[test]
+fn copies_of_a_wrapped_line_have_every_space_of_it() {
+    let code = "let x = 1;                    // a long trailing comment";
+    let command = "echo 'one two three                    four five six seven'";
+    let output = "NAME                           STATUS     AGE of the thing";
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([
+        started(),
+        tool("t1", command, "completed"),
+        append_output("t1", output),
+        text(
+            "a1",
+            "assistant_message",
+            &format!("```rust\n{code}\n```\n\nThe end."),
+        ),
+    ]);
+    let mut driver = open_thread::open(&steady);
+    driver.key(TOGGLE_SIDEBAR);
+    driver.tick();
+    // What find goes to shows in full: the command, and all of its output.
+    driver.key(KeyCode::Esc);
+    type_text(&mut driver, "/STATUS");
+    driver.key(KeyCode::Enter);
+    // At each of these widths, the lines wrap somewhere else.
+    for width in 24..=60 {
+        driver.resize(Size::new(width, 30));
+        copy_mode(&mut driver);
+        type_text(&mut driver, "ggVGy");
+        let copied = driver.copied().pop().unwrap();
+        for line in [code, command, output] {
+            assert!(copied.contains(line), "{width}: {copied}");
+        }
+        // It is found as it is written, too.
+        copy_mode(&mut driver);
+        type_text(&mut driver, "gg/1;                    //");
+        assert_shows(&driver, "1 match");
+        // The first takes the search away, and the second leaves.
+        driver.key(KeyCode::Esc);
+        driver.key(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn a_window_too_low_for_any_line_can_be_scrolled() {
+    let turn = |driver: &mut Driver| {
+        for height in (1..=14).rev() {
+            driver.resize(Size::new(100, height));
+            for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
+                for _ in 0..3 {
+                    driver.mouse(wheel(kind));
+                }
+            }
+            driver.key(KeyCode::Char('G'));
+            driver.mouse(wheel(MouseEventKind::ScrollDown));
+            driver.screen();
+        }
+        driver.resize(SIZES[0]);
+        assert_shows(driver, "copy mode");
+    };
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = a_conversation(&steady, &mut log);
+    copy_mode(&mut driver);
+    turn(&mut driver);
+
+    let steady = a_steady(&session());
+    let mut driver = in_pane(&steady);
+    steady.end_terminal(&pane(), TerminalEndReason::Exited { code: 0 });
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    copy_mode(&mut driver);
+    turn(&mut driver);
 }
 
 #[test]

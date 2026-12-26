@@ -42,17 +42,17 @@ fn cells(text: &str) -> Vec<Cell> {
 }
 
 /// One line for each line of `text`. One that ends in `↩` wraps right there, and one that ends in
-/// `␣` at a space.
+/// one or more `␣` at as many spaces.
 fn lines(text: &str) -> Lines {
     let lines = text.lines().map(|text| {
-        let wraps = match text.chars().next_back() {
-            Some('↩') => Some(Wrap::Direct),
-            Some('␣') => Some(Wrap::AtSpace),
-            _ => None,
+        let shown = text.trim_end_matches(['↩', '␣']);
+        let wraps = match text[shown.len()..].replace('␣', " ") {
+            wrap if wrap.is_empty() => None,
+            wrap if wrap == "↩" => Some(Wrap::Direct),
+            blanks => Some(Wrap::AtBlanks(blanks.into())),
         };
-        let text = text.trim_end_matches(['↩', '␣']);
         Line {
-            cells: cells(text),
+            cells: cells(shown),
             wraps,
             ..Line::default()
         }
@@ -305,6 +305,28 @@ fn a_new_size_keeps_the_cursor_on_the_screen() {
 }
 
 #[test]
+fn a_screen_without_rows_or_columns_can_be_scrolled() {
+    for size in [Size::new(20, 0), Size::new(0, 5), Size::new(0, 0)] {
+        let mut started = Copying::at(lines(&numbered(20)), size, Start::default());
+        let mut resized = on(&numbered(20));
+        resized.mode.resize(&resized.source, size);
+        for copying in [&mut started, &mut resized] {
+            copying.go("G");
+            let mut scroll = |lines| {
+                copying.mode.scroll(&copying.source, lines);
+                copying.mode.cursor().line
+            };
+            assert_eq!(scroll(3), 19, "{size}");
+            scroll(-30);
+            assert_eq!(scroll(-3), usize::from(size.height.max(1)) - 1, "{size}");
+            scroll(30);
+            assert_eq!(scroll(3), 20 - usize::from(size.height.max(1)), "{size}");
+            copying.go("H M L C-d C-u C-f C-b gg");
+        }
+    }
+}
+
+#[test]
 fn v_selects_characters_up_to_the_cursor() {
     let text = "one two\nthree\nfour";
     assert_eq!(copied(text, "v e y"), "one");
@@ -355,6 +377,12 @@ fn copies_join_lines_that_wrapped_and_trim_blanks() {
     assert_eq!(copied(text, "V jj y"), joined);
     assert_eq!(copied(text, "v jjj 0 y"), joined);
     assert_eq!(copied(text, "w v j $ y"), "log --oneline");
+
+    // However many spaces it wrapped at, they are part of the text.
+    let mut copying = on("a = 1;␣␣␣\n// one␣\ntwo");
+    copying.go("/ ; Space Space Space / / Enter");
+    assert_eq!(copying.matches(), ["a = 1<;>", "<//> one"]);
+    assert_eq!(copying.copy("gg V G y"), "a = 1;   // one two");
 }
 
 #[test]
@@ -372,7 +400,7 @@ fn copies_leave_out_the_frame_around_a_text() {
             framed("│ - ship       │", 2..14),
             framed("╰──────────────╯", 0..0),
         ];
-        lines[1].wraps = Some(Wrap::AtSpace);
+        lines[1].wraps = Some(Wrap::AtBlanks(" ".into()));
         Lines(lines)
     };
     let copy = |keys| Copying::new(source()).copy(keys);
