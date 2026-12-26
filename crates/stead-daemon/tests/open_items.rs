@@ -19,12 +19,12 @@ use serde_json::json;
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::open_items::{self, OpenItemsError, TerminalPlacement};
 use stead_daemon::database::terminals::TerminalCommand;
-use stead_daemon::database::{Database, MIGRATIONS, threads as db_threads};
+use stead_daemon::database::{Database, MIGRATIONS, environment_index, threads as db_threads};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_daemon::terminals::{SpawnTerminal, SpawnWorktreeSetup};
 use stead_protocol::Timestamp;
-use stead_protocol::environment_index::MAX_RECORD_LEN;
+use stead_protocol::environment_index::{IndexChange, MAX_RECORD_LEN};
 use stead_protocol::layout::{
     ClientEditRefusal, LayoutNode, LayoutOp, LayoutViolation, MoveDirection, Reapplied,
     SplitDirection, TabId, TabKind, TabPosition, ThreadLayout,
@@ -1808,46 +1808,69 @@ fn deleting_a_thread_removes_it_and_its_terminals_from_open_items_preserving_sib
     });
     let expected_b_layout = before.layouts[&thread_b].clone();
 
-    // Drain any buffered events so we can also observe the Environment index changes produced by
-    // deleting `thread_a`.
-    while client.events().try_recv().is_ok() {}
-
-    let deleted = steady
+    // Bracket `db_threads::delete` with Environment index cursors inside the same transaction so
+    // any pre-delete events still in flight on `client.events()` are ignored without a racy
+    // `try_recv()` drain, while every change emitted by the deletion is inspected.
+    let (before_seq, after_seq, deleted) = steady
         .database()
         .write({
             let thread_a = thread_a.clone();
-            move |tx| db_threads::delete(tx, &thread_a, ts(1_700_000_050_000))
+            move |tx| {
+                let before_seq = environment_index::head(tx)?.last_seq;
+                let deleted = db_threads::delete(tx, &thread_a, ts(1_700_000_050_000))?;
+                let after_seq = environment_index::head(tx)?.last_seq;
+                Ok((before_seq, after_seq, deleted))
+            }
         })
         .unwrap();
     assert!(deleted);
+    assert!(after_seq > before_seq);
 
     let mut open_items_updates = 0usize;
+    let mut observed_record = None;
     let deadline = Instant::now() + PATIENCE;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         assert!(
             !left.is_zero(),
-            "timed out waiting for thread_a deletion in open_items"
+            "timed out waiting for thread_a deletion in open_items (before_seq={before_seq}, after_seq={after_seq})"
         );
-        if let Ok(ClientEvent::EnvironmentIndexChange {
-            change: stead_protocol::environment_index::IndexChange::Upsert { record },
-            ..
-        }) = client
-            .events()
-            .recv_timeout(left.min(Duration::from_millis(50)))
-            && record.kind == OPEN_ITEMS_RECORD_KIND
-            && record.key == project_id.as_str()
+        let event = client.events().recv_timeout(left).unwrap_or_else(|error| {
+            panic!(
+                "timed out waiting for thread_a deletion in open_items (before_seq={before_seq}, after_seq={after_seq}): {error}"
+            )
+        });
+        if let ClientEvent::EnvironmentIndexChange {
+            subscription_id,
+            cursor,
+            change,
+        } = event
+            && subscription_id == sub
+            && cursor.seq > before_seq
         {
-            open_items_updates += 1;
-            let parsed: OpenItemsRecord =
-                serde_json::from_value(record.value).expect("valid OpenItemsRecord JSON");
-            if !parsed.threads.contains(&thread_a) {
-                assert_eq!(parsed.threads, vec![thread_b.clone()]);
-                assert_eq!(parsed.terminals, vec![trm_b1.id.clone(), trm_proj.clone()]);
-                assert_eq!(
-                    parsed.layouts,
-                    BTreeMap::from([(thread_b.clone(), expected_b_layout.clone())])
-                );
+            if cursor.seq <= after_seq {
+                match change {
+                    IndexChange::Upsert { record }
+                        if record.kind == OPEN_ITEMS_RECORD_KIND
+                            && record.key == project_id.as_str() =>
+                    {
+                        open_items_updates += 1;
+                        observed_record = Some(
+                            serde_json::from_value::<OpenItemsRecord>(record.value)
+                                .expect("valid OpenItemsRecord JSON"),
+                        );
+                    }
+                    IndexChange::Delete { kind, key }
+                        if kind == OPEN_ITEMS_RECORD_KIND && key == project_id.as_str() =>
+                    {
+                        panic!(
+                            "unexpected open_items delete for project {project_id} while sibling thread remains"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if cursor.seq >= after_seq {
                 break;
             }
         }
@@ -1855,6 +1878,13 @@ fn deleting_a_thread_removes_it_and_its_terminals_from_open_items_preserving_sib
     assert_eq!(
         open_items_updates, 1,
         "deleting a Thread with multiple Terminals should publish one open_items update"
+    );
+    let parsed = observed_record.expect("open_items upsert observed");
+    assert_eq!(parsed.threads, vec![thread_b.clone()]);
+    assert_eq!(parsed.terminals, vec![trm_b1.id.clone(), trm_proj.clone()]);
+    assert_eq!(
+        parsed.layouts,
+        BTreeMap::from([(thread_b.clone(), expected_b_layout.clone())])
     );
 
     assert_eq!(
