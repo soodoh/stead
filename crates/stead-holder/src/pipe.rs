@@ -36,6 +36,9 @@ use crate::state::{HolderState, Input, Received, SteadyConn, Step};
 const PIPE_READ_BUF_LEN: usize = 64 * 1024;
 /// How long an incoming connection has to send its initial `Hello` frame.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds how long a stalled Steady peer can hold the handshake lock while `Welcome` is written.
+/// Kept well below the client's handshake timeout so the next connection still finishes.
+const WELCOME_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Plain-data specification of the child process a holder runs.
 ///
@@ -521,6 +524,9 @@ fn raise_oom_score_adj(_cmd: &mut Command, _oom_score_adj: i32) {}
 
 /// What a holder's threads share.
 pub(crate) struct Shared {
+    /// Serializes Steady handshakes so a newer connection cannot shut down an incoming one
+    /// before its `Welcome` is written. Always locked before `state`, never after.
+    steady_handshake: Mutex<()>,
     /// Never held while writing to a socket or the child's stdin, so a slow peer can't stall
     /// the others.
     state: Mutex<HolderState<UnixStream>>,
@@ -533,6 +539,12 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    fn lock_steady_handshake(&self) -> MutexGuard<'_, ()> {
+        self.steady_handshake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn lock_state(&self) -> MutexGuard<'_, HolderState<UnixStream>> {
         self.state
             .lock()
@@ -605,6 +617,7 @@ fn serve_holder(
     let child_pid =
         i32::try_from(child.id()).map_err(|_| io::Error::other("child pid does not fit in i32"))?;
     let shared = Arc::new(Shared {
+        steady_handshake: Mutex::new(()),
         state: Mutex::new(match pty {
             Some(_) => HolderState::with_terminal(spool),
             None => HolderState::new(spool),
@@ -858,6 +871,21 @@ pub(crate) fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -
     }
 }
 
+/// Sets `stream`'s write timeout, ignoring macOS's `EINVAL` once the peer has closed the
+/// socket. Zero-duration timeouts and other I/O errors still fail.
+fn set_write_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while propagating zero-duration and other errors"
+    )]
+    match stream.set_write_timeout(timeout) {
+        // macOS refuses socket options once the peer has closed the connection. Writes can't
+        // block then, so no timeout is needed.
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
 fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
     let _ = set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT));
     let mut decoder = Decoder::<ClientMessage>::new();
@@ -934,17 +962,26 @@ fn serve_steady(
         return;
     };
 
-    // Close the connection this one replaces before sending Welcome.
+    // Serialize registration, Welcome, and evicting the previous connection so no newer
+    // connection can shut this socket down before Welcome is buffered for the client.
+    let handshake = shared.lock_steady_handshake();
     let Some((conn, replaced)) = shared.update(|state| state.steady_connected(handle)) else {
+        drop(handshake);
         let _ = stream.shutdown(Shutdown::Both);
         return;
     };
+
+    // Send Welcome before shutting down the replaced connection and before starting the writer,
+    // so Welcome is always first on the wire and a peer that reconnects immediately cannot race
+    // ahead of it. Bound the write so a stalled peer cannot hold the handshake lock indefinitely.
+    let _ = set_write_timeout(&writer_stream, Some(WELCOME_WRITE_TIMEOUT));
+    let welcomed = write_welcome(&mut writer_stream);
+    let _ = set_write_timeout(&writer_stream, None);
     if let Some(replaced) = replaced {
         let _ = replaced.shutdown(Shutdown::Both);
     }
-
-    // Send Welcome before starting the writer, so it is always first on the wire.
-    if write_welcome(&mut writer_stream).is_err() {
+    drop(handshake);
+    if welcomed.is_err() {
         close_steady(&shared, conn, &stream);
         return;
     }
@@ -1339,5 +1376,18 @@ mod tests {
         stream.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"buffered");
         set_read_timeout(&stream, None).unwrap();
+    }
+
+    #[test]
+    fn set_write_timeout_rejects_zero_and_allows_a_closed_socket() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let err = set_write_timeout(&stream, Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.raw_os_error(), None);
+
+        drop(peer);
+
+        set_write_timeout(&stream, Some(Duration::from_secs(10))).unwrap();
+        set_write_timeout(&stream, None).unwrap();
     }
 }
