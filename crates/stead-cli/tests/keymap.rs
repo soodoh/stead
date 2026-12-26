@@ -188,11 +188,12 @@ const PANE_KEYS: &[(&str, Action)] = &[
 ];
 
 #[test]
-fn the_keys_of_stead_terminals_are_reserved_in_both_presets() {
+fn both_presets_have_the_keys_of_stead_terminals_and_reserve_those_not_built_yet() {
     for (keymap, prefix) in [(vim(), "C-Space"), (emacs(), "C-z")] {
         for (key, action) in PANE_KEYS {
             assert_global(&keymap, &[(&format!("{prefix} {key}"), *action)]);
-            assert!(action.is_reserved(), "{action:?}");
+            let is_built = *action == Action::CopyMode;
+            assert_eq!(action.is_reserved(), !is_built, "{action:?}");
         }
     }
     assert_global(

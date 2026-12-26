@@ -7,6 +7,7 @@
 //! is written as escape sequences around the text of the cell that has it. Each cell carries all of
 //! its own, since ratatui only redraws the ones that change.
 
+use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::num::NonZeroU16;
 
@@ -22,6 +23,7 @@ use stead_vt::{
 };
 
 use super::hyperlink;
+use crate::copy_mode::{self, LineSource, Position as LinePosition, Start, Wrap};
 
 /// What a program wrote to the clipboard.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +114,30 @@ impl Mirror {
         self.screen().first_row(height)
     }
 
+    /// All of its lines as they are now, for copy mode to start on in a View of this height, with
+    /// the program's cursor.
+    pub fn lines(&self, height: u16) -> Result<(TerminalLines, Start), Error> {
+        let screen = self.screen();
+        let emulator = &screen.emulator;
+        let scrollback = emulator.scrollback_len()?;
+        let mut lines = Vec::new();
+        for index in 0..emulator.line_count()? {
+            lines.extend(emulator.line(index)?.map(|line| copy_line(&line)));
+        }
+        let at = |row: u16| scrollback as usize + usize::from(row);
+        let cursor = LinePosition {
+            line: at(screen.cursor.row),
+            column: screen.cursor.column.into(),
+        };
+        // The rest of the screen, which the program hasn't got to.
+        let is_empty = |line: &copy_mode::Line| line.cells.is_empty() && line.mark.is_none();
+        while lines.len() > cursor.line + 1 && lines.last().is_some_and(is_empty) {
+            lines.pop();
+        }
+        let top = at(screen.first_row(height));
+        Ok((TerminalLines(lines), Start { top, cursor }))
+    }
+
     /// The screen as it is now.
     fn screen(&self) -> Ref<'_, Screen> {
         self.screen.borrow_mut().read();
@@ -138,6 +164,46 @@ impl Screen {
     /// below the area.
     fn first_row(&self, height: u16) -> u16 {
         self.cursor.row.saturating_sub(height.saturating_sub(1))
+    }
+}
+
+/// The scrollback and the screen of a Terminal as they were at one moment, for copy mode.
+#[derive(Debug)]
+pub struct TerminalLines(Vec<copy_mode::Line>);
+
+impl LineSource for TerminalLines {
+    fn line_count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn line(&self, index: usize) -> Cow<'_, copy_mode::Line> {
+        Cow::Borrowed(&self.0[index])
+    }
+}
+
+/// `line` for copy mode.
+fn copy_line(line: &Line) -> copy_mode::Line {
+    let cells = line.cells.iter().map(|it| {
+        let text = match it.width {
+            CellWidth::Narrow | CellWidth::Wide => text(it),
+            CellWidth::SpacerTail | CellWidth::SpacerHead => "",
+        };
+        copy_mode::Cell::saying(cell(it), text)
+    });
+    let cells: Vec<_> = cells.collect();
+    let shown = if line.wrapped {
+        // The blanks at its end are between two words.
+        copy_mode::Line {
+            cells,
+            ..copy_mode::Line::default()
+        }
+    } else {
+        copy_mode::Line::new(cells)
+    };
+    copy_mode::Line {
+        wraps: line.wrapped.then_some(Wrap::Direct),
+        mark: line.mark,
+        ..shown
     }
 }
 
@@ -203,6 +269,13 @@ fn cells(line: &Line) -> Vec<Cell> {
     line.cells.iter().map(cell).collect()
 }
 
+/// The character that shows in `cell`.
+fn text(cell: &stead_vt::Cell) -> &str {
+    // A control character would act on the outer terminal.
+    let is_blank = cell.grapheme.is_empty() || cell.grapheme.contains(char::is_control);
+    if is_blank { " " } else { &cell.grapheme }
+}
+
 fn cell(cell: &stead_vt::Cell) -> Cell {
     let attributes = &cell.attributes;
     let mut drawn = Cell::default();
@@ -224,9 +297,7 @@ fn cell(cell: &stead_vt::Cell) -> Cell {
     let modifiers = modifiers.into_iter().filter(|(is_on, _)| *is_on);
     drawn.modifier = modifiers.map(|(_, modifier)| modifier).collect();
 
-    // A control character would act on the outer terminal.
-    let is_blank = cell.grapheme.is_empty() || cell.grapheme.contains(char::is_control);
-    let text = if is_blank { " " } else { &cell.grapheme };
+    let text = text(cell);
     let mut shown = text.to_owned();
     for (on, off) in unnamed_attributes(cell) {
         shown = format!("{on}{shown}{off}");

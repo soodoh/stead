@@ -82,11 +82,14 @@ impl App {
     }
 
     fn wheel(&mut self, up: bool) {
+        let lines = WHEEL_LINES as isize;
+        let lines = if up { -lines } else { lines };
         if self.popup.is_some() {
             self.move_in_popup(if up { -1 } else { 1 });
+        } else if self.copying.is_some() {
+            self.scroll_copy_mode(lines);
         } else if self.shows_sheet() {
-            let lines = WHEEL_LINES as isize;
-            self.scroll_sheet(if up { -lines } else { lines });
+            self.scroll_sheet(lines);
         } else if self.focus == Focus::Page {
             let to = if up { Move::Previous } else { Move::Next };
             self.move_on_page(to);

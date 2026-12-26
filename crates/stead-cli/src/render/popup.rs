@@ -12,6 +12,7 @@ use super::sidebar::status;
 use super::{ACCENT, gutter, spread};
 use crate::app::{Choice, Hit, PickerKind, Popup, ViewState};
 use crate::config::ProjectKey;
+use crate::copy_mode;
 use crate::keymap::{Action, Context};
 use crate::text::{one_line, truncate, wrap};
 
@@ -168,8 +169,12 @@ pub(super) fn help_max_scroll(view: &ViewState<'_>, of: Context, area: Rect) -> 
 
 /// The keys that work in `of`, as lines `width` wide.
 fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
-    let groups = view.loaded.keymap.help(of);
-    let entries = groups.iter().flat_map(|group| &group.entries);
+    let groups = view.loaded.keymap.help(of).into_iter();
+    let groups = groups.map(|group| (group.context.to_string(), group.entries));
+    let copy_mode = ("copy mode".to_owned(), copy_mode::help());
+    let own = view.is_copying().then_some(copy_mode);
+    let groups: Vec<_> = own.into_iter().chain(groups).collect();
+    let entries = groups.iter().flat_map(|(_, entries)| entries);
     let keys_width = entries
         .map(|entry| entry.keys.join(", ").width())
         .max()
@@ -177,12 +182,12 @@ fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
         .min(KEYS_WIDTH)
         .min(usize::from(width) / 3);
     let mut lines = Vec::new();
-    for group in groups {
+    for (name, entries) in groups {
         if !lines.is_empty() {
             lines.push(Line::default());
         }
-        lines.push(Line::from(format!(" {}", group.context)).bold());
-        for entry in group.entries {
+        lines.push(Line::from(format!(" {name}")).bold());
+        for entry in entries {
             let keys = truncate(&entry.keys.join(", "), keys_width);
             let pad = " ".repeat(keys_width - keys.width());
             let room = usize::from(width).saturating_sub(keys_width + 3);

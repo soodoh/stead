@@ -356,7 +356,7 @@ impl App {
     }
 
     /// The Terminal in the conversation's Pane, if that has the focus.
-    fn focused_terminal(&self) -> Option<&TerminalId> {
+    pub(super) fn focused_terminal(&self) -> Option<&TerminalId> {
         let thread = self.thread.as_ref();
         let thread = thread.filter(|_| self.focus == Focus::Terminal)?;
         self.index.conversation_pane(&thread.id)

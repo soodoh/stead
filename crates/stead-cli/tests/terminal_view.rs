@@ -10,137 +10,30 @@ use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{assert_hides, assert_shows, click_on, control};
 use common::pty::Pty;
+use common::terminal_pane::*;
 use common::{Scratch, wait_for};
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::{Position, Size};
+use ratatui::layout::Position;
 use serde_json::{Value, json};
 use stead_cli::app::Mark;
 use stead_cli::build;
 use stead_client::ClientEvent;
 use stead_protocol::layout::{TabId, ThreadLayout};
-use stead_protocol::open_items::OpenItemsRecord;
-use stead_protocol::project::ProjectId;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::Stream;
 use stead_protocol::terminal::{
-    TerminalColourScheme, TerminalEndReason, TerminalId, TerminalKind, TerminalOnExit,
-    TerminalPalette, TerminalRecord, TerminalRgb, TerminalSize, TerminalState,
+    TerminalColourScheme, TerminalEndReason, TerminalPalette, TerminalRecord, TerminalRgb,
+    TerminalSize,
 };
-use stead_protocol::thread_log::ThreadId;
 use stead_vt::ClipboardTarget;
-
-const PROJECT: &str = "stead";
-const CWD: &str = "/work/stead";
-const THREAD: &str = "fix";
-/// The Terminal in the conversation's Pane.
-const PANE: &str = "trm_pane";
-/// The one in the Thread's terminal Tab, which can't be opened yet.
-const IN_TAB: &str = "trm_tab";
-const TAB: &str = "tab_build";
 
 type Driver = AppDriver<SteadTui>;
 
-fn pane() -> TerminalId {
-    TerminalId::new(PANE)
-}
-
-fn size(columns: u16, rows: u16) -> TerminalSize {
-    TerminalSize::new(columns, rows).unwrap()
-}
-
-/// The size of the Pane's View on a screen of each of [`SIZES`]. The conversation keeps 60% of the
-/// height, and the Pane's border takes a row. In the narrow one, the Pane has the whole Tab.
-fn view_size(screen: Size) -> TerminalSize {
-    match (screen.width, screen.height) {
-        (120, 40) => size(86, 14),
-        (80, 24) => size(46, 7),
-        (60, 20) => size(60, 16),
-        other => panic!("no such size: {other:?}"),
-    }
-}
-
-fn record(id: &str) -> TerminalRecord {
-    TerminalRecord {
-        id: TerminalId::new(id),
-        project_id: Some(ProjectId::new(PROJECT)),
-        thread_id: Some(ThreadId::new(THREAD)),
-        kind: TerminalKind::Shell,
-        ephemeral: false,
-        on_exit: TerminalOnExit::Keep,
-        title: None,
-        cwd: CWD.to_owned(),
-        foreground_program: None,
-        size: size(86, 14),
-        state: TerminalState::Running,
-        attachable: true,
-        bell_count: 0,
-        output_count: 0,
-    }
-}
-
-fn put(steady: &FakeSteady, record: &TerminalRecord) {
-    let value = serde_json::to_value(record).unwrap();
-    steady.upsert_index_record("terminal", record.id.as_str(), value);
-}
-
-/// Has the Thread's conversation Pane show, or hides it.
-fn show_pane(steady: &FakeSteady, visible: bool) {
-    let layout: ThreadLayout = serde_json::from_value(json!({
-        "version": 1,
-        "revision": 1,
-        "conversation_pane": { "terminal": PANE, "visible": visible },
-        "tabs": [{ "id": TAB, "kind": "terminal", "name": null, "root": { "pane": IN_TAB } }],
-    }))
-    .unwrap();
-    put_layout(steady, layout);
-}
-
-fn put_layout(steady: &FakeSteady, layout: ThreadLayout) {
-    let mut open_items = OpenItemsRecord::empty(ProjectId::new(PROJECT));
-    open_items.layouts.insert(ThreadId::new(THREAD), layout);
-    let value = serde_json::to_value(open_items).unwrap();
-    steady.upsert_index_record("open_items", PROJECT, value);
-}
-
-/// A Steady with a Thread whose conversation Pane shows a Terminal with this on its screen, and
-/// that has another Terminal in a Tab.
-fn a_steady(screen: &str) -> FakeSteady {
-    a_steady_at(screen, FakeSteady::new())
-}
-
-fn a_steady_at(screen: &str, steady: FakeSteady) -> FakeSteady {
-    let project = json!({ "path": CWD, "title": PROJECT });
-    steady.upsert_index_record("project", PROJECT, project);
-    steady.append_thread_log(&ThreadId::new(THREAD), []);
-    let thread = json!({
-        "cwd": CWD,
-        "title": "Fix the build",
-        "profile": "claude",
-        "state": "idle",
-        "project_id": PROJECT,
-        "updated_at": "2026-12-24T11:55:00.000Z",
-    });
-    steady.upsert_index_record("thread", THREAD, thread);
-    steady.seed_terminal(&pane(), size(86, 14), screen);
-    put(&steady, &record(PANE));
-    put(&steady, &record(IN_TAB));
-    show_pane(&steady, true);
-    steady
-}
-
 fn is_attached(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::TerminalAttached { .. })
-}
-
-fn is_resync(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::TerminalResync { .. })
-}
-
-fn is_output(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::TerminalOutput { .. })
 }
 
 fn is_change(event: &ClientEvent) -> bool {
@@ -161,12 +54,6 @@ fn open(steady: &FakeSteady) -> Driver {
     driver.tick();
     driver.wait_for(is_attached);
     driver
-}
-
-/// Has the Terminal write this.
-fn write(steady: &FakeSteady, driver: &mut Driver, output: &str) {
-    steady.terminal_output(&pane(), output.as_bytes());
-    driver.wait_for(is_output);
 }
 
 /// Changes the record of a Terminal.
@@ -246,12 +133,6 @@ fn assert_at_each_size(
         });
     }
     driver.resize(SIZES[0]);
-}
-
-/// Has the Terminal take this size, with this on its screen.
-fn resync(steady: &FakeSteady, driver: &mut Driver, size: TerminalSize, screen: &str) {
-    steady.terminal_resync(&pane(), size, screen);
-    driver.wait_for(is_resync);
 }
 
 const SHELL: &str = "$ cargo test\r\n   Compiling stead v0.0.0\r\n\x1b[32mok\x1b[0m\r\n$ ";

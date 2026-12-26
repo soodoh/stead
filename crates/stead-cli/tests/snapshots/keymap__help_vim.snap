@@ -19,6 +19,7 @@ C-Space F               Pick a file to edit
 F1, C-Space ?           Show the keys
 C-Space C-Space         Send the prefix key itself
 C-Space d               Quit; Steady keeps running
+C-Space [, C-Space EnterCopy mode, in a Terminal or the conversation
 A-1, C-Space ' 1        Go to Thread 1
 A-2, C-Space ' 2        Go to Thread 2
 A-3, C-Space ' 3        Go to Thread 3

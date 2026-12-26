@@ -532,13 +532,14 @@ impl Renderer {
         let mut rows = Vec::new();
         if !language.is_empty() {
             let label = cut(language, Style::new().dim(), width);
-            rows.push(label.after("│ ".dim()));
+            rows.push(label.after("│ ".dim()).all_frame());
         }
         for line in highlight(language, code, self.colors) {
             let line = wrapped(&line, width).into_iter().enumerate();
             rows.extend(line.map(|(at, row)| {
                 // The rest of a line that is too long isn't a line of the code.
-                row.after(if at == 0 { "│ ".dim() } else { "┆ ".dim() })
+                let side = if at == 0 { "│ ".dim() } else { "┆ ".dim() };
+                row.framed().after(side)
             }));
         }
         self.add(rows);

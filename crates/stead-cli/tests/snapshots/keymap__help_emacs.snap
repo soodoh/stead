@@ -19,6 +19,7 @@ C-z F                   Pick a file to edit
 F1, C-z ?               Show the keys
 C-z C-z                 Send the prefix key itself
 C-z d                   Quit; Steady keeps running
+C-z [, C-z Enter        Copy mode, in a Terminal or the conversation
 C-z ' 1                 Go to Thread 1
 C-z ' 2                 Go to Thread 2
 C-z ' 3                 Go to Thread 3

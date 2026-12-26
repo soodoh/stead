@@ -110,7 +110,7 @@ pub(super) fn draw_lines(
 }
 
 /// Makes `links` of what `line` shows. Where two are in the same place, the first one counts.
-fn write(buffer: &mut Buffer, line: Rect, links: &[Link]) {
+pub(super) fn write(buffer: &mut Buffer, line: Rect, links: &[Link]) {
     let line = line.intersection(buffer.area);
     if line.is_empty() {
         return;

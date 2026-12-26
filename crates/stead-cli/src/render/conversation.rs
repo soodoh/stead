@@ -4,6 +4,7 @@
 //! with a mark in the first column. A long Thread is drawn many times a second while a Turn
 //! streams, so only the blocks that show, and those below them, are drawn.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -24,9 +25,10 @@ use super::item_text::item_text;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, plain};
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
-use super::{GUTTER, cards, gutter, markdown};
+use super::{GUTTER, cards, gutter, markdown, match_style};
 use crate::app::{Hit, ThreadStatus, ViewState};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
+use crate::copy_mode::{self, LineSource, Position, Start};
 use crate::keymap::{Action, Context};
 use crate::text::{counted, duration, one_line, outcome_name};
 
@@ -66,6 +68,47 @@ pub(crate) fn window(view: &ViewState<'_>, size: Size) -> Vec<Shown> {
         return conversation.window(total.saturating_sub(height), height).0;
     }
     rows
+}
+
+/// All rows of the conversation as they were at one moment, for copy mode.
+#[derive(Debug)]
+pub(crate) struct ConversationLines(Vec<Row>);
+
+impl LineSource for ConversationLines {
+    fn line_count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn line(&self, index: usize) -> Cow<'_, copy_mode::Line> {
+        let before = index.checked_sub(1).map(|at| &self.0[at]);
+        Cow::Owned(self.0[index].copy_line(before, self.0.get(index + 1)))
+    }
+}
+
+/// All rows of the conversation as they are now, for copy mode to start on in an area of this size,
+/// at the block that has the cursor.
+pub(crate) fn lines(view: &ViewState<'_>, size: Size) -> (ConversationLines, Start) {
+    let shown = window(view, size);
+    let conversation = Conversation::new(view, size);
+    let mut rows = Vec::new();
+    for at in 0..conversation.layout.blocks.len() {
+        let (blank, block) = conversation.block(at, Colors::On);
+        rows.extend(blank);
+        rows.extend(block);
+    }
+    rows.extend(conversation.footer());
+    let top = rows.len().saturating_sub(view.scroll + shown.len());
+    let block = cursor(view, &shown);
+    let at = block.and_then(|id| shown.iter().position(|it| it.block.as_ref() == Some(id)));
+    let line = top + at.unwrap_or_else(|| shown.len().saturating_sub(1));
+    let lines = ConversationLines(rows);
+    let column = if line < lines.line_count() {
+        lines.line(line).first_character()
+    } else {
+        0
+    };
+    let cursor = Position { line, column };
+    (lines, Start { top, cursor })
 }
 
 /// The block that has the cursor while these rows show: the one it was put on, or else the last.
@@ -535,16 +578,11 @@ impl<'a> Conversation<'a> {
         if block.level != Level::Item || !is_searched(&self.items[block.at]) {
             return;
         }
-        let style = Style::new().fg(Color::Yellow).reversed();
         let current = find.current.as_ref().filter(|(block, _)| block == id);
         let mut found: Vec<Vec<(Range<usize>, Style)>> = vec![Vec::new(); rows.len()];
         for (nth, parts) in matches_in(rows, &find.query).into_iter().enumerate() {
             let is_current = current.is_some_and(|(_, current)| *current == nth);
-            let style = if is_current {
-                style.bold().underlined()
-            } else {
-                style
-            };
+            let style = match_style(is_current);
             for (row, bytes) in parts {
                 found[row].push((bytes, style));
             }
@@ -608,6 +646,12 @@ impl<'a> Conversation<'a> {
         if rows.is_empty() {
             return (Vec::new(), rows);
         }
+        // What has no frame of its own is after the gutter.
+        let after_gutter = |row: Row| {
+            let end = row.line.width().max(usize::from(GUTTER) + 1);
+            row.framed_at(GUTTER.into()..end)
+        };
+        rows = rows.into_iter().map(after_gutter).collect();
         let is_rewound = match &block.kind {
             BlockKind::Worked { work, .. } => work.is_rewound,
             _ => item.rewound_by.is_some(),
@@ -636,10 +680,13 @@ impl<'a> Conversation<'a> {
         let mut blank = Vec::new();
         if let Some(origin) = origin {
             if goes_on && is_apart {
-                blank.push(Row::from(Line::from(bar.clone())));
+                blank.push(Row::from(Line::default()).framed().after(bar.clone()));
             }
             if !goes_on {
-                rows.insert(0, cut(origin, Style::new().magenta(), width).label());
+                rows.insert(
+                    0,
+                    cut(origin, Style::new().magenta(), width).label().framed(),
+                );
             }
             rows = rows.into_iter().map(|row| row.after(bar.clone())).collect();
         } else if goes_on && is_apart {

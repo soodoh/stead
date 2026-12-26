@@ -162,11 +162,11 @@ pub(super) fn tool_call(
                 }
             });
             let shown = shown.chain(more(hidden, "more"));
-            rows.extend(shown.map(|row| row.after(rail())));
+            rows.extend(shown.map(beside_rail));
             let is_done = has_ended(status);
             if output.trim_start().is_empty() && changes.is_empty() && is_done {
                 let nothing = cut("No output", Style::new().dim(), width.saturating_sub(2));
-                rows.push(nothing.label().after(rail()));
+                rows.push(beside_rail(nothing.label()));
             }
             lines.max(OPENED_OUTPUT_LINES)
         }
@@ -174,7 +174,7 @@ pub(super) fn tool_call(
     if output_lines > 0 && !output.trim_start().is_empty() {
         let lines: Vec<&str> = output.rsplit('\n').take(output_lines).collect();
         let hidden = output.matches('\n').count() + 1 - lines.len();
-        rows.extend(more(hidden, "earlier").map(|row| row.after(rail())));
+        rows.extend(more(hidden, "earlier").map(beside_rail));
         let lines = lines.into_iter().rev().flat_map(|line| {
             let (style, width) = (Style::new().dim(), width.saturating_sub(2));
             if in_full_lines {
@@ -183,7 +183,7 @@ pub(super) fn tool_call(
                 vec![cut(line, style, width)]
             }
         });
-        rows.extend(lines.map(|row| row.after(rail())));
+        rows.extend(lines.map(beside_rail));
     }
     marked(mark, rows)
 }
@@ -260,6 +260,11 @@ enum Sort {
 /// The line down the side of what belongs to a call.
 pub(super) fn rail() -> Span<'static> {
     "│ ".dim()
+}
+
+/// `row` after the line down its side.
+pub(super) fn beside_rail(row: Row) -> Row {
+    row.framed().after(rail())
 }
 
 /// Says how many lines don't show, if any don't.
