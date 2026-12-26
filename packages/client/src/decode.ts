@@ -512,7 +512,12 @@ export function decodeItem(value: unknown): Item | undefined {
 			return { ...common, type: "turn_finished", outcome };
 		}
 		case "user_message": {
-			if (typeof value.text !== "string" || !Array.isArray(value.attachments)) {
+			const { withdrawn = false } = value;
+			if (
+				typeof value.text !== "string" ||
+				!Array.isArray(value.attachments) ||
+				typeof withdrawn !== "boolean"
+			) {
 				return undefined;
 			}
 			const attachments: Attachment[] = [];
@@ -528,6 +533,7 @@ export function decodeItem(value: unknown): Item | undefined {
 				type: "user_message",
 				text: value.text,
 				attachments,
+				...(withdrawn ? { withdrawn } : {}),
 			};
 		}
 		case "assistant_message":
@@ -834,6 +840,8 @@ export function decodePatch(value: unknown): Patch | undefined {
 			return typeof value.turn_id === "string"
 				? { type: "set_turn", turn_id: value.turn_id }
 				: undefined;
+		case "withdraw":
+			return { type: "withdraw" };
 		case "resolve": {
 			const resolution = decodeResolution(value.resolution);
 			return resolution !== undefined

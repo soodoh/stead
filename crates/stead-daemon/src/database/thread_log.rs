@@ -244,6 +244,25 @@ pub fn snapshot(
     Ok(Some((last_seq, items_at(connection, thread_id, last_seq)?)))
 }
 
+/// The item `item_id` of a Thread's log as it is now, if there is one.
+pub fn item(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+) -> rusqlite::Result<Option<Item>> {
+    let mut items = Items::new();
+    let mut statement = connection.prepare_cached(
+        "SELECT entry FROM thread_log
+         WHERE thread_id = ?1
+             AND ifnull(entry ->> '$.body.item.id', entry ->> '$.body.item_id') = ?2
+         ORDER BY seq",
+    )?;
+    for entry in statement.query_map([thread_id.as_str(), item_id.as_str()], decode_entry)? {
+        items = fold(items, &entry?);
+    }
+    Ok(items.get(item_id).cloned())
+}
+
 /// A Thread's log up to and including the entry `seq`, folded into items.
 pub fn items_at(
     connection: &Connection,
@@ -457,6 +476,7 @@ mod tests {
                     ItemKind::UserMessage {
                         text: "Hi".to_owned(),
                         attachments: Vec::new(),
+                        withdrawn: false,
                     },
                 ),
             )?;
@@ -531,6 +551,7 @@ mod tests {
                     ItemKind::UserMessage {
                         text: "Moved".to_owned(),
                         attachments: Vec::new(),
+                        withdrawn: false,
                     },
                 ),
             )?;

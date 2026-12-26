@@ -30,6 +30,7 @@ use crate::upgrade::Upgrader;
 pub mod adapter;
 pub mod catch_up;
 mod ingest;
+pub use ingest::settle_stopped;
 mod launch;
 pub use launch::can_resume;
 pub mod replacement;

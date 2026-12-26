@@ -799,6 +799,45 @@ fn an_interrupt_cancels_the_turn_even_if_a_v1_agent_reports_it_as_an_error() {
 }
 
 #[test]
+fn a_message_after_an_interrupt_waits_until_a_v1_agent_has_answered_for_the_turn() {
+    let mut adapter = ready(&v1_agent());
+    let first = prompt(&mut adapter, "cmd-1", "hello");
+    interrupt(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "instead"));
+    assert!(drain(&mut adapter).writes.is_empty());
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-2")]);
+
+    let mut adapter = round_trip(&adapter);
+    feed(
+        &mut adapter,
+        &[result(&first, &json!({"stopReason": "cancelled"}))],
+    );
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.events.last(),
+        Some(&turn_finished(TurnOutcome::Interrupted))
+    );
+    let [(Some(id), second)] = drained.writes.as_slice() else {
+        panic!("expected the message, got {:?}", drained.writes);
+    };
+    assert_eq!(id.as_str(), "cmd-2");
+    assert_eq!(adapter.held_commands(), []);
+
+    feed(
+        &mut adapter,
+        &[result(second, &json!({"stopReason": "end_turn"}))],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            turn_started(),
+            user_message(Some("cmd-2"), "instead"),
+            turn_finished(TurnOutcome::Completed),
+        ]
+    );
+}
+
+#[test]
 fn commands_wait_for_the_session_and_go_out_in_order() {
     let mut adapter = adapter(new_session());
     let initialize = written(&mut adapter);

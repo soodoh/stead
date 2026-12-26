@@ -967,6 +967,7 @@ fn external_events_prepend_a_catch_up_divider_and_mark_items_external() {
         ItemKind::UserMessage {
             text: "Outside Stead".to_owned(),
             attachments: Vec::new(),
+            withdrawn: false,
         }
     );
     assert_eq!(list[2].anchor, Some(HarnessAnchor::new("u-ext")));
@@ -1077,6 +1078,7 @@ fn external_catch_up_handles_pi_edge_cases_open_turns_and_preserves_waiting_stat
         ItemKind::UserMessage {
             text: "Continue".to_owned(),
             attachments: Vec::new(),
+            withdrawn: false,
         }
     );
     assert!(matches!(

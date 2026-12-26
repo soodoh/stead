@@ -1,0 +1,844 @@
+//! Messages to a Thread that works, through `stead-client` against a real Steady: steering, the
+//! queue, taking a message back, `thread_interrupt_and_send` and Stop.
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use common::claude::{FakeClaude, Follower, outcomes, says, shape};
+use common::{Home, outcome, wait_for};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use stead_daemon::database::WriteTx;
+use stead_daemon::profile::Profiles;
+use stead_daemon::serve::Options;
+use stead_daemon::session::{Requests, SteadyRequests};
+use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
+use stead_protocol::Timestamp;
+use stead_protocol::request::{
+    ErrorCode, FollowUp, MAX_MESSAGE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
+    WithdrawalOutcome,
+};
+use stead_protocol::server::Principal;
+use stead_protocol::thread::{
+    THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, ThreadOptions, ThreadQueue, ThreadState,
+};
+use stead_protocol::thread_log::{
+    ApprovalOptionId, HarnessRequestId, InterruptReason, Item, ItemId, ItemKind, ThreadId, TurnId,
+    TurnOutcome,
+};
+
+fn options(home: &Home) -> Options {
+    Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    }
+}
+
+/// A Turn that asks for approval, which holds it open until [`approve`], and then reads what it was
+/// steered with.
+fn held_turn(text: &str) -> TurnSpec {
+    TurnSpec::new()
+        .with_action(Action::Approval(ApprovalSpec {
+            request_id: Some("hold".to_owned()),
+            tool_use_id: "toolu_hold".to_owned(),
+            tool_name: "Bash".to_owned(),
+            title: Some("Run ls".to_owned()),
+            decision_reason: None,
+            input: json!({ "command": "ls" }),
+            permission_suggestions: Vec::new(),
+            suppress_always_allow_rule: true,
+            auto_mode_unchecked: false,
+            options: Vec::new(),
+            timeout_ms: Some(30_000),
+        }))
+        .with_action(Action::ConsumeSteers)
+        .with_action(Action::text([text]))
+}
+
+fn ask(thread: &Follower, body: RequestBody) -> Result<ResponseBody, RequestError> {
+    let request = thread.client.request(body);
+    match outcome(&thread.client, request) {
+        Outcome::Result(result) => Ok(result),
+        Outcome::Error(error) => Err(error),
+    }
+}
+
+/// Lets a [`held_turn`] go on.
+fn approve(thread: &Follower) {
+    let items = thread.items();
+    let option = items.iter().find_map(|item| match &item.kind {
+        ItemKind::ApprovalRequest { options, .. } if item.resolution.is_none() => {
+            Some(options[0].id.clone())
+        }
+        _ => None,
+    });
+    let answered = ask(
+        thread,
+        RequestBody::ApprovalAnswer {
+            thread_id: thread.thread_id.clone(),
+            request_id: HarnessRequestId::new("hold"),
+            option_id: option.unwrap_or(ApprovalOptionId::new("allow")),
+            message: None,
+        },
+    );
+    assert_eq!(answered, Ok(ResponseBody::ApprovalAnswered));
+}
+
+/// Starts the Thread's first Turn, and waits until it is held open.
+fn start_held(thread: &Follower) {
+    thread.send("Start");
+    thread.wait_until("the approval request", |items| {
+        shape(items)
+            .iter()
+            .any(|item| item.starts_with("approval("))
+    });
+}
+
+/// Sends a message, and returns its id and whether it was queued.
+fn send(thread: &Follower, text: &str, follow_up: Option<FollowUp>) -> (ItemId, bool) {
+    let sent = ask(
+        thread,
+        RequestBody::ThreadSend {
+            thread_id: thread.thread_id.clone(),
+            text: text.to_owned(),
+            follow_up,
+        },
+    );
+    match sent {
+        Ok(ResponseBody::ThreadSent { item_id, queued }) => (item_id, queued),
+        other => panic!("the message wasn't accepted: {other:?}"),
+    }
+}
+
+fn enqueue(thread: &Follower, text: &str) -> ItemId {
+    let (id, queued) = send(thread, text, Some(FollowUp::Queue));
+    assert!(queued, "{text}");
+    id
+}
+
+fn withdraw(thread: &Follower, item_id: &ItemId) -> Result<WithdrawalOutcome, ErrorCode> {
+    let body = RequestBody::ThreadMessageWithdraw {
+        thread_id: thread.thread_id.clone(),
+        item_id: item_id.clone(),
+    };
+    match ask(thread, body) {
+        Ok(ResponseBody::ThreadMessageWithdrawn { outcome }) => Ok(outcome),
+        Ok(other) => panic!("not the end of a withdrawal: {other:?}"),
+        Err(error) => Err(error.code),
+    }
+}
+
+/// A Thread's queue, as a client that has just connected sees it.
+fn queue(home: &Home, thread_id: &ThreadId) -> Option<ThreadQueue> {
+    index_record(home, THREAD_QUEUE_RECORD_KIND, thread_id)
+        .map(|queue| serde_json::from_value(queue).unwrap())
+}
+
+fn index_record(home: &Home, kind: &str, thread_id: &ThreadId) -> Option<Value> {
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let records = wait_for("the Environment index", || {
+        while client.events().try_recv().is_ok() {}
+        let (cursor, records) = client.environment_index(index)?;
+        cursor.map(|_| records)
+    });
+    records.get(kind, thread_id.as_str()).cloned()
+}
+
+fn queued_texts(home: &Home, thread_id: &ThreadId) -> Vec<String> {
+    let messages = queue(home, thread_id).unwrap_or_default().messages;
+    messages.into_iter().map(|message| message.text).collect()
+}
+
+/// The user's messages in the log, in order.
+fn messages(items: &[Item]) -> Vec<&str> {
+    let messages = items.iter().filter_map(|item| match &item.kind {
+        ItemKind::UserMessage { text, .. } => Some(text.as_str()),
+        _ => None,
+    });
+    messages.collect()
+}
+
+fn item<'a>(items: &'a [Item], id: &ItemId) -> &'a Item {
+    items.iter().find(|item| item.id == *id).unwrap()
+}
+
+/// The ids of the Turns, in order.
+fn turns(items: &[Item]) -> Vec<TurnId> {
+    let started = items
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::TurnStarted { .. }));
+    started.map(|item| item.turn_id.clone().unwrap()).collect()
+}
+
+const COMPLETED: TurnOutcome = TurnOutcome::Completed;
+const INTERRUPTED: TurnOutcome = TurnOutcome::Interrupted {
+    reason: InterruptReason::User,
+};
+
+#[test]
+fn a_follow_up_steers_the_turn_and_is_unread_until_the_agent_takes_it() {
+    let home = Home::new();
+    FakeClaude::install(&home, &Scenario::claude().with_turn(held_turn("Done")));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+
+    let (steer, queued) = send(&thread, "Also the docs", None);
+    assert!(!queued);
+    let items = thread.wait_until("the steer", |items| messages(items).len() == 2);
+    // Sent, but unread.
+    assert_eq!(item(&items, &steer).turn_id, None);
+
+    approve(&thread);
+    let items = thread.wait_for_turns(1);
+    // Read, in the Turn that was running.
+    let [turn] = turns(&items).try_into().unwrap();
+    assert_eq!(item(&items, &steer).turn_id, Some(turn));
+    assert_eq!(outcomes(&items), [COMPLETED]);
+    assert_eq!(thread.state(), ThreadState::Idle);
+}
+
+#[test]
+fn queued_messages_go_out_one_by_one_as_turns_end_and_survive_a_restart() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(held_turn("First done"))
+        .with_turn(says("Second done"))
+        .with_turn(says("Third done"));
+    FakeClaude::install(&home, &scenario);
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+    let second = enqueue(&thread, "Second");
+    let third = enqueue(&thread, "Third");
+
+    let queued = queue(&home, &thread.thread_id).unwrap();
+    let ids: Vec<&ItemId> = queued.messages.iter().map(|message| &message.id).collect();
+    assert_eq!(ids, [&second, &third]);
+    assert!(!queued.held);
+    // What Steady still holds isn't in the conversation.
+    assert_eq!(messages(&thread.items()), ["Start"]);
+
+    let thread_id = thread.stop_with(steady);
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    assert_eq!(queued_texts(&home, &thread.thread_id), ["Second", "Third"]);
+    thread.wait_until("the log", |items| !items.is_empty());
+    approve(&thread);
+
+    let items = thread.wait_for_turns(3);
+    assert_eq!(outcomes(&items), [COMPLETED; 3]);
+    assert_eq!(messages(&items), ["Start", "Second", "Third"]);
+    let turns = turns(&items);
+    assert_eq!(item(&items, &second).turn_id.as_ref(), Some(&turns[1]));
+    assert_eq!(item(&items, &third).turn_id.as_ref(), Some(&turns[2]));
+    assert_eq!(queue(&home, &thread.thread_id), None);
+    assert_eq!(thread.state(), ThreadState::Idle);
+}
+
+#[test]
+fn a_setting_queues_follow_ups_and_a_message_can_ask_for_the_other_way() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(held_turn("Done"))
+        .with_turn(says("And that"));
+    FakeClaude::install(&home, &scenario);
+    fs::create_dir_all(home.paths().settings().parent().unwrap()).unwrap();
+    fs::write(home.paths().settings(), "threads.follow_up = \"queue\"\n").unwrap();
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+    assert!(send(&thread, "Later", None).1);
+    let (steer, queued) = send(&thread, "Now", Some(FollowUp::Steer));
+    assert!(!queued);
+
+    approve(&thread);
+    let items = thread.wait_for_turns(2);
+    assert_eq!(messages(&items), ["Start", "Now", "Later"]);
+    let turns = turns(&items);
+    assert_eq!(item(&items, &steer).turn_id.as_ref(), Some(&turns[0]));
+}
+
+#[test]
+fn queued_messages_can_be_edited_cancelled_and_moved() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(held_turn("One"))
+        .with_turn(says("Two"))
+        .with_turn(says("Three"));
+    FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+    let [a, b, c] = ["A", "B", "C"].map(|text| enqueue(&thread, text));
+    let thread_id = || thread.thread_id.clone();
+    let edit = |item_id: &ItemId, text: &str| {
+        ask(
+            &thread,
+            RequestBody::ThreadQueueEdit {
+                thread_id: thread_id(),
+                item_id: item_id.clone(),
+                text: text.to_owned(),
+            },
+        )
+    };
+    let cancel = |item_id: &ItemId| {
+        let item_id = item_id.clone();
+        ask(
+            &thread,
+            RequestBody::ThreadQueueCancel {
+                thread_id: thread_id(),
+                item_id,
+            },
+        )
+    };
+    let move_before = |item_id: &ItemId, before: Option<&ItemId>| {
+        ask(
+            &thread,
+            RequestBody::ThreadQueueMove {
+                thread_id: thread_id(),
+                item_id: item_id.clone(),
+                before: before.cloned(),
+            },
+        )
+    };
+
+    assert_eq!(edit(&b, "B, again"), Ok(ResponseBody::ThreadQueueEdited));
+    assert_eq!(
+        move_before(&c, Some(&a)),
+        Ok(ResponseBody::ThreadQueueMoved)
+    );
+    assert_eq!(queued_texts(&home, &thread_id()), ["C", "A", "B, again"]);
+    assert_eq!(move_before(&c, None), Ok(ResponseBody::ThreadQueueMoved));
+    assert_eq!(
+        move_before(&a, Some(&a)),
+        Ok(ResponseBody::ThreadQueueMoved)
+    );
+    assert_eq!(queued_texts(&home, &thread_id()), ["A", "B, again", "C"]);
+    assert_eq!(cancel(&a), Ok(ResponseBody::ThreadQueueCancelled));
+
+    // It is gone now, and nothing about the others has changed.
+    let gone = ErrorCode::UnknownQueuedMessage;
+    assert_eq!(cancel(&a).unwrap_err().code, gone);
+    assert_eq!(edit(&a, "A").unwrap_err().code, gone);
+    assert_eq!(move_before(&b, Some(&a)).unwrap_err().code, gone);
+    assert_eq!(edit(&b, " ").unwrap_err().code, ErrorCode::InvalidMessage);
+    let missing = RequestBody::ThreadQueueCancel {
+        thread_id: ThreadId::new("missing"),
+        item_id: b.clone(),
+    };
+    let unknown = ask(&thread, missing).unwrap_err().code;
+    assert_eq!(unknown, ErrorCode::UnknownThread);
+    assert_eq!(queued_texts(&home, &thread_id()), ["B, again", "C"]);
+
+    approve(&thread);
+    let items = thread.wait_for_turns(3);
+    assert_eq!(messages(&items), ["Start", "B, again", "C"]);
+    assert_eq!(cancel(&b).unwrap_err().code, gone);
+}
+
+#[test]
+fn a_queue_takes_no_more_than_clients_can_be_told_of() {
+    let home = Home::new();
+    FakeClaude::install(&home, &Scenario::claude().with_turn(held_turn("Done")));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+    // JSON escapes each of these to six bytes.
+    let long = "\u{1}".repeat(MAX_MESSAGE_LEN);
+    enqueue(&thread, &long);
+    let body = RequestBody::ThreadSend {
+        thread_id: thread.thread_id.clone(),
+        text: long.clone(),
+        follow_up: Some(FollowUp::Queue),
+    };
+    assert_eq!(ask(&thread, body).unwrap_err().code, ErrorCode::QueueFull);
+    assert_eq!(queued_texts(&home, &thread.thread_id), [long]);
+}
+
+#[test]
+fn a_message_is_refused_while_the_agent_waits_for_an_answer() {
+    let home = Home::new();
+    let asks = TurnSpec::new()
+        .with_action(Action::Question {
+            request_id: Some("q-1".to_owned()),
+            tool_use_id: "toolu_ask".to_owned(),
+            questions: vec![json!({
+                "header": "Target",
+                "question": "Which environment?",
+                "multiSelect": false,
+                "options": [{ "label": "Dev" }, { "label": "Prod" }],
+            })],
+            timeout_ms: Some(30_000),
+        })
+        .with_action(Action::ConsumeSteers)
+        .with_action(Action::text(["Fine"]));
+    let scenario = Scenario::claude()
+        .with_turn(asks)
+        .with_turn(says("After that"));
+    FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Deploy");
+    thread.wait_until("the question", |items| {
+        shape(items)
+            .iter()
+            .any(|item| item.starts_with("question("))
+    });
+
+    let steer = RequestBody::ThreadSend {
+        thread_id: thread.thread_id.clone(),
+        text: "Prod".to_owned(),
+        follow_up: None,
+    };
+    let refused = ask(&thread, steer.clone()).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::QuestionPending);
+    assert_eq!(messages(&thread.items()), ["Deploy"]);
+    // It can still wait for the end of the Turn, and can't jump the question then either.
+    let queued = enqueue(&thread, "And tell me");
+    let send_now = RequestBody::ThreadQueueSendNow {
+        thread_id: thread.thread_id.clone(),
+        item_id: queued,
+    };
+    let refused = ask(&thread, send_now).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::QuestionPending);
+
+    let dismiss = RequestBody::QuestionDismiss {
+        thread_id: thread.thread_id.clone(),
+        request_id: HarnessRequestId::new("q-1"),
+    };
+    assert_eq!(ask(&thread, dismiss), Ok(ResponseBody::QuestionDismissed));
+    let items = thread.wait_for_turns(2);
+    assert_eq!(messages(&items), ["Deploy", "And tell me"]);
+}
+
+#[test]
+fn an_unread_steer_can_be_taken_back_and_a_read_one_cannot() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(held_turn("Done"))
+        .with_turn(says("Again"));
+    let claude = FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+    let (kept, _) = send(&thread, "Keep this", None);
+    let (dropped, _) = send(&thread, "Drop this", None);
+    wait_for("both steers", || claude.was_sent("Drop this").then_some(()));
+
+    assert_eq!(
+        withdraw(&thread, &dropped),
+        Ok(WithdrawalOutcome::Withdrawn)
+    );
+    // Another Device's request finds it withdrawn too.
+    assert_eq!(
+        withdraw(&thread, &dropped),
+        Ok(WithdrawalOutcome::Withdrawn)
+    );
+    approve(&thread);
+    let items = thread.wait_for_turns(1);
+    let ItemKind::UserMessage { withdrawn, .. } = item(&items, &dropped).kind else {
+        panic!("not a message");
+    };
+    assert!(withdrawn);
+    assert_eq!(item(&items, &dropped).turn_id, None);
+    assert_eq!(item(&items, &kept).turn_id, Some(turns(&items)[0].clone()));
+    assert_eq!(withdraw(&thread, &kept), Ok(WithdrawalOutcome::AlreadyRead));
+    let unknown = withdraw(&thread, &ItemId::new("missing"));
+    assert_eq!(unknown, Err(ErrorCode::UnknownMessage));
+
+    // The Thread doesn't wait for the message any more.
+    assert_eq!(thread.state(), ThreadState::Idle);
+    thread.send("Again");
+    assert_eq!(outcomes(&thread.wait_for_turns(2)), [COMPLETED; 2]);
+}
+
+#[test]
+fn interrupt_and_send_answers_the_unread_steer_as_well() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(held_turn("Never said"))
+        .with_turn(says("To the steer"))
+        .with_turn(says("To the message"));
+    let claude = FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+    let (steer, _) = send(&thread, "Steer", None);
+    wait_for("the steer", || claude.was_sent("Steer").then_some(()));
+    let sent = ask(
+        &thread,
+        RequestBody::ThreadInterruptAndSend {
+            thread_id: thread.thread_id.clone(),
+            text: "Do this instead".to_owned(),
+        },
+    );
+    let Ok(ResponseBody::ThreadSent {
+        item_id,
+        queued: false,
+    }) = sent
+    else {
+        panic!("the message wasn't sent: {sent:?}");
+    };
+
+    let items = thread.wait_for_turns(3);
+    assert_eq!(outcomes(&items), [INTERRUPTED, COMPLETED, COMPLETED]);
+    let turns = turns(&items);
+    assert_eq!(item(&items, &steer).turn_id.as_ref(), Some(&turns[1]));
+    assert_eq!(item(&items, &item_id).turn_id.as_ref(), Some(&turns[2]));
+}
+
+#[test]
+fn a_queued_message_sent_now_steers() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(held_turn("Done"))
+        .with_turn(says("Then this"));
+    FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+    enqueue(&thread, "Waits");
+    let urgent = enqueue(&thread, "Urgent");
+    let sent = ask(
+        &thread,
+        RequestBody::ThreadQueueSendNow {
+            thread_id: thread.thread_id.clone(),
+            item_id: urgent.clone(),
+        },
+    );
+    let expected = ResponseBody::ThreadSent {
+        item_id: urgent.clone(),
+        queued: false,
+    };
+    assert_eq!(sent, Ok(expected));
+    assert_eq!(queued_texts(&home, &thread.thread_id), ["Waits"]);
+    approve(&thread);
+    let items = thread.wait_for_turns(2);
+    assert_eq!(messages(&items), ["Start", "Urgent", "Waits"]);
+    assert_eq!(
+        item(&items, &urgent).turn_id,
+        Some(turns(&items)[0].clone())
+    );
+}
+
+/// An ACP v1 agent, which can't be steered.
+fn follower_on_acp(home: &Home, scenario: &Scenario) -> (FakeClaude, Follower) {
+    let program = home.claude().with_file_name("gemini");
+    let agent = FakeClaude::install_at(&program, scenario);
+    // The fake doesn't know the arguments that turn Gemini CLI into an ACP agent.
+    let script = fs::read_to_string(&program).unwrap();
+    fs::write(&program, script.replace(r#" "$@""#, "")).unwrap();
+    let options = ThreadOptions {
+        profile: Some("gemini".to_owned()),
+        ..ThreadOptions::default()
+    };
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(options));
+    (agent, thread)
+}
+
+#[test]
+fn a_harness_that_cannot_be_steered_queues_and_is_interrupted_to_send_now() {
+    let home = Home::new();
+    let scenario = Scenario::acp_v1()
+        .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
+        .with_turn(says("Now this"))
+        .with_turn(says("Then that"));
+    let _steady = home.start(options(&home));
+    let (agent, thread) = follower_on_acp(&home, &scenario);
+    thread.send("Start");
+    wait_for("the prompt", || agent.was_sent("Start").then_some(()));
+
+    let (first, queued) = send(&thread, "First", Some(FollowUp::Steer));
+    assert!(queued);
+    let second = enqueue(&thread, "Second");
+    let send_now = RequestBody::ThreadQueueSendNow {
+        thread_id: thread.thread_id.clone(),
+        item_id: second.clone(),
+    };
+    assert!(ask(&thread, send_now).is_ok());
+
+    let items = thread.wait_for_turns(3);
+    assert_eq!(outcomes(&items), [INTERRUPTED, COMPLETED, COMPLETED]);
+    assert_eq!(messages(&items), ["Start", "Second", "First"]);
+    let turns = turns(&items);
+    assert_eq!(item(&items, &second).turn_id.as_ref(), Some(&turns[1]));
+    assert_eq!(item(&items, &first).turn_id.as_ref(), Some(&turns[2]));
+}
+
+#[test]
+fn an_interrupt_ends_only_the_turn_and_a_stop_holds_the_queue_too() {
+    let home = Home::new();
+    let waits = || TurnSpec::new().with_action(Action::wait_for_interrupt());
+    let scenario = Scenario::claude()
+        .with_turn(waits())
+        .with_turn(waits())
+        .with_turn(says("Hello again"))
+        .with_turn(says("At last"));
+    let claude = FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Start");
+    wait_for("the prompt", || claude.was_sent("Start").then_some(()));
+    enqueue(&thread, "First");
+    enqueue(&thread, "Second");
+
+    thread.interrupt();
+    let items = thread.wait_until("the queued message", |items| turns(items).len() == 2);
+    assert_eq!(messages(&items), ["Start", "First"]);
+
+    let stop = RequestBody::ThreadStop {
+        thread_id: thread.thread_id.clone(),
+    };
+    assert_eq!(
+        ask(&thread, stop.clone()),
+        Ok(ResponseBody::ThreadStopRequested)
+    );
+    let items = thread.wait_for_turns(2);
+    assert_eq!(outcomes(&items), [INTERRUPTED; 2]);
+    assert_eq!(thread.state(), ThreadState::Interrupted);
+    let held = queue(&home, &thread.thread_id).unwrap();
+    assert!(held.held);
+    assert_eq!(held.messages[0].text, "Second");
+    // Nothing runs, so there is nothing more to stop.
+    let refused = ask(&thread, stop).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ThreadNotWorking);
+
+    // The next message sets the queue going again.
+    thread.send("Hello");
+    let items = thread.wait_for_turns(4);
+    assert_eq!(messages(&items), ["Start", "First", "Hello", "Second"]);
+}
+
+/// A Claude with Background work of its own, which `stead-fake-harness` doesn't have: a command and
+/// a Subagent run after every Turn. A message with "hold" in it starts a Turn that goes on until it
+/// is interrupted. As the real one does, it starts a Turn when that Subagent is stopped by itself.
+struct Busy {
+    stdin: PathBuf,
+    alive: PathBuf,
+}
+
+impl Busy {
+    fn install(home: &Home) -> Self {
+        let stdin = home.paths().state.join("busy-stdin");
+        let alive = home.paths().state.join("busy-alive");
+        fs::create_dir_all(&home.paths().state).unwrap();
+        let script = format!(
+            r#"
+echo $$ >> "{alive}"
+trap 'exit 143' TERM
+field() {{ printf '%s' "$line" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }}
+answer() {{ printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":%s}}}}\n' "$(field request_id)" "$1"; }}
+turn_of() {{
+    printf '{{"type":"system","subtype":"init","session_id":"s","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$1"
+    printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s","message":{{"role":"user","content":[]}}}}\n' "$1"
+    printf '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"c","task_type":"local_bash","description":"tests"}},{{"task_id":"a","task_type":"local_agent","description":"review"}}]}}\n'
+}}
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{stdin}"
+    case "$line" in
+        *'"subtype":"initialize"'*) answer '{{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","commands":[],"models":[]}}';;
+        *'"subtype":"interrupt"'*)
+            answer '{{"still_queued":[]}}'
+            printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","num_turns":1,"session_id":"s","errors":[]}}\n';;
+        *'"subtype":"stop_task"'*)
+            answer '{{}}'
+            printf '{{"type":"system","subtype":"task_notification","task_id":"a","status":"stopped","summary":"review","run_id":"r"}}\n'
+            printf '{{"type":"system","subtype":"init","session_id":"s","claude_code_version":"2.1.348"}}\n'
+            printf '{{"type":"assistant","uuid":"w","session_id":"s","message":{{"id":"w","role":"assistant","content":[{{"type":"text","text":"It was stopped"}}]}}}}\n';;
+        *'"type":"control_request"'*) answer '{{}}';;
+        *hold*) turn_of "$(field uuid)";;
+        *'"type":"user"'*)
+            turn_of "$(field uuid)"
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s","result":"ok"}}\n';;
+    esac
+done
+"#,
+            alive = alive.display(),
+            stdin = stdin.display(),
+        );
+        home.install(&script);
+        Self { stdin, alive }
+    }
+
+    fn was_sent(&self, text: &str) -> bool {
+        fs::read_to_string(&self.stdin).is_ok_and(|sent| sent.contains(text))
+    }
+
+    /// How many processes have been started, and how many of them still run.
+    fn processes(&self) -> (usize, usize) {
+        let pids = fs::read_to_string(&self.alive).unwrap_or_default();
+        let runs = |pid: &&str| {
+            let kill = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .output();
+            kill.is_ok_and(|kill| kill.status.success())
+        };
+        (pids.lines().count(), pids.lines().filter(runs).count())
+    }
+}
+
+/// The names of the Background work in a Thread's record.
+fn background_work(home: &Home, thread_id: &ThreadId) -> Vec<String> {
+    let record = index_record(home, THREAD_RECORD_KIND, thread_id).unwrap();
+    let entries = record["background_work"]["entries"].as_array().cloned();
+    let entries = entries.unwrap_or_default().into_iter();
+    entries
+        .map(|entry| entry["description"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn stop(thread: &Follower) {
+    let body = RequestBody::ThreadStop {
+        thread_id: thread.thread_id.clone(),
+    };
+    assert_eq!(ask(thread, body), Ok(ResponseBody::ThreadStopRequested));
+}
+
+#[test]
+fn a_stop_during_a_turn_leaves_background_work_and_one_between_turns_ends_it() {
+    let home = Home::new();
+    let claude = Busy::install(&home);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("hold on");
+    thread.wait_until("the Turn", |items| turns(items).len() == 1);
+    wait_for("the Background work", || {
+        (background_work(&home, &thread.thread_id).len() == 2).then_some(())
+    });
+    // Claude would end the Subagent with the Turn if it weren't told not to.
+    assert!(claude.was_sent(r#""perTaskStopAffordance":true"#));
+
+    stop(&thread);
+    let items = thread.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [INTERRUPTED]);
+    let left = background_work(&home, &thread.thread_id);
+    assert_eq!(left, ["tests", "review"]);
+    assert_eq!(claude.processes(), (1, 1));
+
+    stop(&thread);
+    wait_for("the end of the Background work", || {
+        background_work(&home, &thread.thread_id)
+            .is_empty()
+            .then_some(())
+    });
+    wait_for("the end of the process", || {
+        (claude.processes() == (1, 0)).then_some(())
+    });
+    // No Turn came of it, and the next message goes on in the same session.
+    assert_eq!(turns(&thread.items()).len(), 1);
+    thread.send("Hello");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(outcomes(&items), [INTERRUPTED, COMPLETED]);
+    assert_eq!(claude.processes(), (2, 1));
+}
+
+/// Steady's requests, where a Thread whose title is another's id is Delegated by that one. No
+/// request delegates yet.
+struct Delegates;
+
+impl Requests for Delegates {
+    fn check(
+        &self,
+        body: &RequestBody,
+        profiles: &Profiles,
+        project_path: Option<&str>,
+    ) -> Option<RequestError> {
+        SteadyRequests.check(body, profiles, project_path)
+    }
+
+    fn apply(
+        &self,
+        tx: &mut WriteTx<'_>,
+        principal: Principal,
+        body: RequestBody,
+        profiles: &Profiles,
+        repo: Option<&str>,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        let outcome = SteadyRequests.apply(tx, principal, body, profiles, repo, now)?;
+        if let Outcome::Result(ResponseBody::ThreadCreated { thread }) = &outcome
+            && let Some(parent) = &thread.title
+        {
+            let parent = json!({ "type": "delegated", "thread_id": parent }).to_string();
+            tx.execute(
+                "UPDATE threads SET parent = ?2 WHERE id = ?1",
+                [thread.id.as_str(), &parent],
+            )?;
+        }
+        Ok(outcome)
+    }
+
+    fn answer(
+        &self,
+        connection: &Connection,
+        principal: Principal,
+        body: RequestBody,
+    ) -> rusqlite::Result<Outcome> {
+        SteadyRequests.answer(connection, principal, body)
+    }
+}
+
+fn delegated_by(home: &Home, parent: &Follower) -> Follower {
+    let (client, _) = home.connect();
+    let request = client.request(RequestBody::ThreadCreate {
+        cwd: "/".to_owned(),
+        title: Some(parent.thread_id.to_string()),
+        options: None,
+    });
+    match outcome(&client, request) {
+        Outcome::Result(ResponseBody::ThreadCreated { thread }) => {
+            Follower::follow(client, thread.id)
+        }
+        other => panic!("not a new Thread: {other:?}"),
+    }
+}
+
+#[test]
+fn a_stop_ends_every_turn_and_all_background_work_below() {
+    let home = Home::new();
+    let claude = Busy::install(&home);
+    let _steady = home.start(Options {
+        requests: Arc::new(Delegates),
+        ..options(&home)
+    });
+    // The parent does nothing itself, its child is between Turns, and its grandchild in one.
+    let parent = Follower::of_a_new_thread(&home);
+    let child = delegated_by(&home, &parent);
+    let grandchild = delegated_by(&home, &child);
+    let bystander = Follower::of_a_new_thread(&home);
+    child.send("Hello");
+    child.wait_for_turns(1);
+    grandchild.send("hold on");
+    bystander.send("hold on too");
+    grandchild.wait_until("its Turn", |items| turns(items).len() == 1);
+    bystander.wait_until("its Turn", |items| turns(items).len() == 1);
+    enqueue(&grandchild, "And then");
+
+    stop(&parent);
+    let items = grandchild.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [INTERRUPTED]);
+    wait_for("the end of both processes", || {
+        (claude.processes() == (3, 1)).then_some(())
+    });
+    for thread in [&child, &grandchild] {
+        wait_for("the end of the Background work", || {
+            background_work(&home, &thread.thread_id)
+                .is_empty()
+                .then_some(())
+        });
+        assert_eq!(outcomes(&thread.items()).len(), 1);
+    }
+    assert_eq!(child.state(), ThreadState::Idle);
+    assert_eq!(grandchild.state(), ThreadState::Interrupted);
+    assert!(queue(&home, &grandchild.thread_id).unwrap().held);
+    assert_eq!(bystander.state(), ThreadState::Working);
+
+    // A message sent after the stop is new work.
+    child.send("Hello again");
+    assert_eq!(outcomes(&child.wait_for_turns(2)), [COMPLETED; 2]);
+}

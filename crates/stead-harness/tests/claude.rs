@@ -218,7 +218,10 @@ fn handshake_sends_initialize_and_reports_the_session() {
     let mut adapter = adapter();
     let [request, ..] = startup(&mut adapter);
     assert_eq!(request["type"], "control_request");
-    assert_eq!(request["request"], json!({"subtype": "initialize"}));
+    assert_eq!(
+        request["request"],
+        json!({"subtype": "initialize", "perTaskStopAffordance": true})
+    );
 
     feed(&mut adapter, &[initialize_response(&request["request_id"])]);
     assert_eq!(

@@ -867,6 +867,10 @@ fn shows(item: &Item) -> bool {
         | ItemKind::ContextUsage { .. }
         | ItemKind::TurnFinished {
             outcome: TurnOutcome::Completed,
+        }
+        // The agent never read it.
+        | ItemKind::UserMessage {
+            withdrawn: true, ..
         } => false,
         ItemKind::AssistantMessage { text }
         | ItemKind::Reasoning { text }

@@ -445,12 +445,19 @@ impl Runner {
                 progress.recovering = None;
             }
             // What was just read may have ended the Turn, or started one.
-            if replacement != Replacement::NotNeeded
-                && process.ending.is_none()
-                && self.agenda()?.replacement == Replacement::Now
-            {
-                tracing::info!(thread_id = %self.thread_id, "replacing a Harness's process");
-                process.end(writer, false, ProcessEnd::Replaced);
+            if replacement != Replacement::NotNeeded && process.ending.is_none() {
+                let thread_id = &self.thread_id;
+                match self.agenda()?.replacement {
+                    Replacement::NotNeeded | Replacement::AfterTurn => {}
+                    Replacement::Now => {
+                        tracing::info!(%thread_id, "replacing a Harness's process");
+                        process.end(writer, false, ProcessEnd::Replaced);
+                    }
+                    Replacement::Stopped => {
+                        tracing::info!(%thread_id, "ending a stopped Thread's Harness");
+                        process.end(writer, false, ProcessEnd::Replaced);
+                    }
+                }
             }
             process.end_overdue(writer);
             let mut wait = process.next_wake((self.context.clock)());

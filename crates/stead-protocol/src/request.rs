@@ -170,20 +170,114 @@ pub enum RequestBody {
     },
     /// Asks for every Thread. Steady answers [`ResponseBody::ThreadList`].
     ThreadList,
-    /// Sends a Thread's agent a message. Steady answers [`ResponseBody::ThreadSent`] once
-    /// the message is in the Thread log, which is before the Harness has it.
+    /// Sends a Thread's agent a message. Steady answers [`ResponseBody::ThreadSent`] once it has
+    /// the message, which is before the Harness does.
+    ///
+    /// While the Thread works, the message is a follow-up: it steers the running Turn, or it joins
+    /// the Thread's [queue](crate::thread::ThreadQueue), whose messages go out one by one as Turns
+    /// end. It
+    /// always queues where the running Harness can't be steered, or is about to be replaced because
+    /// the Thread runs on something else now. A steer is refused with
+    /// [`ErrorCode::QuestionPending`] while the agent waits for the answer to a question.
     ThreadSend {
         /// The Thread.
         thread_id: ThreadId,
         /// The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
         text: String,
+        /// What becomes of it while the Thread works. Without this, `threads.follow_up` in
+        /// Steady's settings says so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow_up: Option<FollowUp>,
     },
     /// Interrupts a Thread's Turn, whether it is running or about to. Steady answers
     /// [`ResponseBody::ThreadInterruptRequested`] once it has recorded the request; the
     /// Thread log says when the Turn has ended.
+    ///
+    /// It interrupts only the Turn. A steer that the agent hasn't read yet, and what is in the
+    /// Thread's [queue](crate::thread::ThreadQueue), go out after it. [`ThreadStop`](Self::ThreadStop)
+    /// stops more.
     ThreadInterrupt {
         /// The Thread.
         thread_id: ThreadId,
+    },
+    /// Interrupts a Thread's Turn, if there is one, and sends a message that starts the next.
+    /// Steady answers [`ResponseBody::ThreadSent`].
+    ///
+    /// A steer that the agent hasn't read yet goes out again before the message, where the Harness
+    /// can give it back, so that it doesn't stay in the session unanswered.
+    ThreadInterruptAndSend {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
+        text: String,
+    },
+    /// Stops a Thread, and every Delegated thread that it launched, at any depth. Steady answers
+    /// [`ResponseBody::ThreadStopRequested`] once it has recorded the request, or refuses with
+    /// [`ErrorCode::ThreadNotWorking`] when none of them does anything.
+    ///
+    /// - **The Thread itself:** while it works, only its Turn is interrupted, and its Background
+    ///   work goes on, except where the Harness ends both. When it is idle, all of its Background
+    ///   work is stopped, and the agent starts no Turn because of that.
+    /// - **The Delegated threads:** both the Turn and the Background work of each end, and so do
+    ///   the messages that its agent hasn't read.
+    ///
+    /// The queue of each Thread it stops is [held](crate::thread::ThreadQueue::held), so that no
+    /// queued message sets the agent to work again.
+    ThreadStop {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Takes back a message that was sent but that the agent hasn't read, to edit or cancel it.
+    /// Steady answers [`ResponseBody::ThreadMessageWithdrawn`] once the Harness has said whether
+    /// that was in time. The message then has its end in the Thread log: a
+    /// [`Withdraw`](crate::thread_log::Patch::Withdraw) or the Turn that read it.
+    ///
+    /// It needs a Harness whose live capabilities include `withdraw_steer`, unless Steady hasn't
+    /// given the Harness the message yet.
+    ThreadMessageWithdraw {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The message's `user_message` item.
+        item_id: ItemId,
+    },
+    /// Changes the text of a message in a Thread's [queue](crate::thread::ThreadQueue). Steady
+    /// answers [`ResponseBody::ThreadQueueEdited`].
+    ThreadQueueEdit {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The queued message.
+        item_id: ItemId,
+        /// Its new text: not blank, and at most [`MAX_MESSAGE_LEN`] long.
+        text: String,
+    },
+    /// Takes a message out of a Thread's queue without sending it. Steady answers
+    /// [`ResponseBody::ThreadQueueCancelled`].
+    ThreadQueueCancel {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The queued message.
+        item_id: ItemId,
+    },
+    /// Moves a message to another place in a Thread's queue. Steady answers
+    /// [`ResponseBody::ThreadQueueMoved`].
+    ThreadQueueMove {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The queued message.
+        item_id: ItemId,
+        /// The queued message that it comes right before, or `None` for the end of the queue.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<ItemId>,
+    },
+    /// Sends a queued message now, ahead of the others: it steers the running Turn where the
+    /// Harness can do that, and otherwise interrupts the Turn first, as a
+    /// [`ThreadInterruptAndSend`](Self::ThreadInterruptAndSend) does. Steady answers
+    /// [`ResponseBody::ThreadSent`].
+    ThreadQueueSendNow {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The queued message.
+        item_id: ItemId,
     },
     /// Changes what a Thread runs on. Steady answers [`ResponseBody::ThreadOptionsSet`].
     ///
@@ -478,6 +572,13 @@ impl RequestBody {
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
             | Self::ThreadInterrupt { .. }
+            | Self::ThreadInterruptAndSend { .. }
+            | Self::ThreadStop { .. }
+            | Self::ThreadMessageWithdraw { .. }
+            | Self::ThreadQueueEdit { .. }
+            | Self::ThreadQueueCancel { .. }
+            | Self::ThreadQueueMove { .. }
+            | Self::ThreadQueueSendNow { .. }
             | Self::ThreadSetOptions { .. }
             | Self::ThreadFreshSession { .. }
             | Self::ThreadMarkRead { .. }
@@ -507,6 +608,28 @@ impl RequestBody {
             Self::TestIncrement => true,
         }
     }
+}
+
+/// What becomes of a message that is sent while a Thread works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUp {
+    /// The agent gets it in the running Turn, where its Harness can do that. Otherwise it queues.
+    Steer,
+    /// It waits in the Thread's queue until the Turn ends.
+    Queue,
+}
+
+/// Whether a message was taken back in time, in a [`ResponseBody::ThreadMessageWithdrawn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawalOutcome {
+    /// The agent never read it, and never will.
+    Withdrawn,
+    /// The agent had read it already.
+    AlreadyRead,
 }
 
 /// What a View shows, in a [`RequestBody::ViewActivity`] or [`RequestBody::ViewClose`].
@@ -682,13 +805,32 @@ pub enum ResponseBody {
         /// Every Thread, in the order they were created in.
         threads: Vec<Thread>,
     },
-    /// The answer to [`RequestBody::ThreadSend`].
+    /// The answer to [`RequestBody::ThreadSend`], [`RequestBody::ThreadInterruptAndSend`] and
+    /// [`RequestBody::ThreadQueueSendNow`].
     ThreadSent {
-        /// The `user_message` item the message became.
+        /// The message's `user_message` item. One that is `queued` is in the Thread's
+        /// [queue](crate::thread::ThreadQueue) under this id, and gets the item once it is sent.
         item_id: ItemId,
+        /// Whether Steady holds the message in the Thread's queue.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        queued: bool,
     },
     /// The answer to [`RequestBody::ThreadInterrupt`].
     ThreadInterruptRequested,
+    /// The answer to [`RequestBody::ThreadStop`].
+    ThreadStopRequested,
+    /// The answer to [`RequestBody::ThreadMessageWithdraw`].
+    ThreadMessageWithdrawn {
+        /// Whether that was in time.
+        outcome: WithdrawalOutcome,
+    },
+    /// The answer to [`RequestBody::ThreadQueueEdit`].
+    ThreadQueueEdited,
+    /// The answer to [`RequestBody::ThreadQueueCancel`].
+    ThreadQueueCancelled,
+    /// The answer to [`RequestBody::ThreadQueueMove`].
+    ThreadQueueMoved,
     /// The answer to [`RequestBody::ThreadSetOptions`].
     ThreadOptionsSet {
         /// The Thread as it is now.
@@ -843,10 +985,22 @@ pub enum ErrorCode {
     InvalidCwd,
     /// A `thread_create` has a title that is blank or longer than [`MAX_TITLE_LEN`].
     InvalidTitle,
-    /// A `thread_send` has a text that is blank or longer than [`MAX_MESSAGE_LEN`].
+    /// A message to a Thread has a text that is blank or longer than [`MAX_MESSAGE_LEN`].
     InvalidMessage,
-    /// A `thread_interrupt` names a Thread that has no Turn to interrupt.
+    /// A `thread_interrupt` names a Thread that has no Turn to interrupt, or a `thread_stop` one
+    /// with nothing to stop.
     ThreadNotWorking,
+    /// A message would reach the agent while it waits for the answer to a blocking question. The
+    /// client makes it the question's answer, or dismisses the question first.
+    QuestionPending,
+    /// A message doesn't fit in the Thread's queue, which holds at most what fits in one record of
+    /// the Environment index.
+    QueueFull,
+    /// A request names a message that isn't in the Thread's queue, such as one that has been sent
+    /// meanwhile.
+    UnknownQueuedMessage,
+    /// A `thread_message_withdraw` names an item that is no message to the Thread's agent.
+    UnknownMessage,
     /// A `thread_fresh_session` names a Thread that is working.
     ThreadWorking,
     /// A `thread_create` or `thread_set_options` comes to a Harness profile that can't run a

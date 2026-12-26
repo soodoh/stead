@@ -471,6 +471,19 @@ pub const MIGRATIONS: &[&str] = &[
     -- deleted when the Terminal ends (including across Steady restarts).
     ALTER TABLE terminals ADD COLUMN input_file TEXT;
 ",
+    "
+    -- The messages that wait until a Thread's Turn ends, from `position` 0. `item_id` is the id that
+    -- each one's `user_message` item in the Thread log gets once it is sent.
+    CREATE TABLE thread_queue (
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        position INTEGER NOT NULL,
+        item_id TEXT NOT NULL UNIQUE,
+        text TEXT NOT NULL,
+        PRIMARY KEY (thread_id, position)
+    ) STRICT;
+    -- Whether they wait until the user sends something, even with no Turn running.
+    ALTER TABLE threads ADD COLUMN queue_held INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

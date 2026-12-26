@@ -35,8 +35,6 @@ pub(super) struct Background {
     wake_ups: BTreeSet<String>,
     /// Why the Turn starts that the latest `init` began.
     next_cause: Option<TurnCause>,
-    /// The Subagents that ran when Claude answered an interrupt, which kills them.
-    interrupted: BTreeSet<BackgroundWorkId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,23 +117,6 @@ impl Background {
         cause
     }
 
-    /// Notes that Claude answered an interrupt. It may say only afterwards that a Subagent it
-    /// killed has stopped.
-    pub(super) fn note_interrupt(&mut self) {
-        let subagents = self
-            .entries
-            .iter()
-            .flatten()
-            .filter(|work| work.kind == BackgroundWorkKind::Subagent);
-        self.interrupted
-            .extend(subagents.map(|work| work.id.clone()));
-    }
-
-    /// Notes that the user explicitly stopped `id`, so its stop isn't from an earlier interrupt.
-    pub(super) fn forget_interrupted(&mut self, id: &BackgroundWorkId) {
-        self.interrupted.remove(id);
-    }
-
     /// Notes that Claude told the model about the end of the task run `run_id` during a Turn, so
     /// it starts none of its own.
     pub(super) fn forget_ended(&mut self, run_id: &str) {
@@ -144,22 +125,18 @@ impl Background {
     }
 
     /// Notes that a task ended, which comes before the list without it.
-    pub(super) fn end_task(&mut self, task: &wire::TaskNotification, is_interrupting: bool) {
+    pub(super) fn end_task(&mut self, task: &wire::TaskNotification) {
         let id = BackgroundWorkId::new(task.task_id.as_str());
-        let was_interrupted = self.interrupted.remove(&id);
         let mut entries = self.entries.iter().flatten();
         let Some(work) = entries.find(|work| work.id == id) else {
             return;
         };
-        // Claude starts no Turn for a command or monitor that was stopped, or for a Subagent that
-        // an interrupt killed; it does for a Subagent stopped on its own.
+        // Claude starts no Turn for a command or monitor that was stopped, but does for a Subagent.
         let is_quiet = task.status == "stopped"
-            && (is_interrupting
-                || was_interrupted
-                || matches!(
-                    work.kind,
-                    BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
-                ));
+            && matches!(
+                work.kind,
+                BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
+            );
         if !is_quiet && !task.owned_by_subagent {
             self.ended.push(EndedWork {
                 work: work.clone(),
@@ -203,9 +180,6 @@ impl ClaudeAdapter {
         self.background
             .monitors
             .retain(|id| entries.iter().any(|work| work.id == *id));
-        self.background
-            .interrupted
-            .retain(|id| entries.iter().any(|work| work.id == *id));
         self.report_background(entries);
     }
 
@@ -244,7 +218,6 @@ impl ClaudeAdapter {
         if !entries.any(|work| work.id == *id) {
             return Err("That Background work isn't running".to_owned());
         }
-        self.background.forget_interrupted(id);
         Ok(self.control_request(ControlRequest::StopTask, json!({"task_id": id})))
     }
 }

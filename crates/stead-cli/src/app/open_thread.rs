@@ -324,12 +324,16 @@ fn ends_text(item: &Item) -> bool {
 }
 
 /// Whether a message to the Thread itself has no Turn yet. Only a message Steady recorded as
-/// it was sent waits for one.
+/// it was sent waits for one, unless it was withdrawn.
 fn is_message_waiting(items: &[Item]) -> bool {
     items.iter().any(|item| {
-        matches!(item.kind, ItemKind::UserMessage { .. })
-            && item.turn_id.is_none()
-            && item.scope.is_none()
-            && item.origin == Origin::Live
+        let is_message = matches!(
+            item.kind,
+            ItemKind::UserMessage {
+                withdrawn: false,
+                ..
+            }
+        );
+        is_message && item.turn_id.is_none() && item.scope.is_none() && item.origin == Origin::Live
     })
 }

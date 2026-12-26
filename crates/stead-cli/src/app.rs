@@ -533,7 +533,9 @@ impl ViewState<'_> {
             };
             match item.kind {
                 ItemKind::Plan { .. }
-                | ItemKind::UserMessage { .. }
+                | ItemKind::UserMessage {
+                    withdrawn: false, ..
+                }
                 | ItemKind::FreshSession
                 | ItemKind::ToolCall { .. } => true,
                 ItemKind::ApprovalRequest { .. } => is_allowed(),
@@ -1217,8 +1219,12 @@ impl App {
                 let view = self.view().view_of(&id);
                 self.show(view)
             }
-            (RequestBody::ThreadSend { thread_id, .. }, Outcome::Result(_)) => {
+            (RequestBody::ThreadSend { thread_id, .. }, Outcome::Result(result)) => {
                 self.index.sent(&thread_id);
+                if let ResponseBody::ThreadSent { queued: true, .. } = result {
+                    // It isn't in the conversation until it is sent.
+                    self.inform("Queued until the Turn ends".to_owned());
+                }
                 Vec::new()
             }
             (RequestBody::OpenItemsLayoutEdit { thread_id, .. }, outcome) => {
@@ -1240,7 +1246,12 @@ impl App {
             }
             (body, _) if is_quiet(&body) => Vec::new(),
             (_, Outcome::Result(_)) => Vec::new(),
-            (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
+            (
+                RequestBody::ThreadSend {
+                    thread_id, text, ..
+                },
+                Outcome::Error(error),
+            ) => {
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
                 Vec::new()
@@ -2045,6 +2056,7 @@ impl App {
         vec![Effect::Request(RequestBody::ThreadSend {
             thread_id: thread.id.clone(),
             text,
+            follow_up: None,
         })]
     }
 

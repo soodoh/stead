@@ -7,7 +7,8 @@
 //! when the Thread is to get another Harness session.
 //!
 //! [`decide`] is the one place that says whether and when. A process isn't replaced while a Turn
-//! runs, and the messages that come meanwhile wait for the next one. It doesn't know yet of
+//! runs, unless the user stopped the Thread, and the messages that come meanwhile wait for the next
+//! one, but for a steer, which is for the running Turn. It doesn't know yet of
 //! Background work, which ends with the process (#468).
 
 use rusqlite::Connection;
@@ -80,10 +81,16 @@ pub enum Replacement {
     AfterTurn,
     /// Now.
     Now,
+    /// It ends now, even during a Turn, because the user stopped the Thread. Another takes its
+    /// place only once there is a message for it.
+    Stopped,
 }
 
 /// Decides whether a Thread's process is replaced, and when.
 pub fn decide(situation: &Situation<'_>) -> Replacement {
+    if situation.mapping.is_stopping() {
+        return Replacement::Stopped;
+    }
     let is_outdated = situation.wanted.is_some() && situation.runs_with != situation.wanted;
     if !is_outdated && !situation.is_leaving_session && !situation.is_stale {
         Replacement::NotNeeded
@@ -138,13 +145,23 @@ pub fn agenda(
         .is_some_and(|process| process.stale);
     let wanted = profiles.find(&thread.profile).ok();
     let wanted = wanted.map(|profile| RunsWith::of(&thread, &profile));
+    let mapping = harness_sessions::mapping(connection, thread_id)?;
     let mut commands = outbox::accepted(connection, thread_id)?;
+    if !mapping.is_in_turn() {
+        // The Turn that these were to steer has ended, so they start the next one.
+        for command in &mut commands {
+            if let CommandBody::Steer { content } = &mut command.body {
+                let content = std::mem::take(content);
+                command.body = CommandBody::Prompt { content };
+            }
+        }
+    }
     let replacement = decide(&Situation {
         runs_with,
         wanted: wanted.as_ref(),
         is_leaving_session: threads::next_session(connection, thread_id)?.is_some(),
         is_stale,
-        mapping: &harness_sessions::mapping(connection, thread_id)?,
+        mapping: &mapping,
         waiting: &commands,
     });
     match replacement {
@@ -153,7 +170,7 @@ pub fn agenda(
         Replacement::AfterTurn => {
             commands.retain(|command| !matches!(command.body, CommandBody::Prompt { .. }));
         }
-        Replacement::Now => commands.clear(),
+        Replacement::Now | Replacement::Stopped => commands.clear(),
     }
     Ok(Agenda {
         replacement,

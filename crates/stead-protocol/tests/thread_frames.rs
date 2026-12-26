@@ -1,16 +1,16 @@
 //! Golden JSON for the Thread requests: `thread_create`, `thread_list`, `thread_send`,
-//! `thread_interrupt`, `thread_set_options`, `thread_fresh_session`, `thread_mark_read` and the
-//! Subagent controls, with their responses and errors.
+//! `thread_interrupt`, `thread_set_options`, `thread_fresh_session`, `thread_mark_read`, the queue
+//! and the Subagent controls, with their responses and errors.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fmt::Debug;
 use stead_protocol::project::ProjectId;
-use stead_protocol::request::{ErrorCode, RequestBody, ResponseBody};
+use stead_protocol::request::{ErrorCode, FollowUp, RequestBody, ResponseBody, WithdrawalOutcome};
 use stead_protocol::thread::{
-    AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, RunId,
-    Thread, ThreadOptions, ThreadParent, ThreadState,
+    AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
+    QueuedMessage, RunId, Thread, ThreadOptions, ThreadParent, ThreadQueue, ThreadState,
 };
 use stead_protocol::thread_log::{
     ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, SubagentId,
@@ -134,9 +134,25 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
         RequestBody::ThreadSend {
             thread_id: ThreadId::new(THREAD_ID),
             text: "Hello".to_owned(),
+            follow_up: None,
         },
         json!({ "type": "thread_send", "thread_id": THREAD_ID, "text": "Hello" }),
     );
+    for (follow_up, golden) in [(FollowUp::Steer, "steer"), (FollowUp::Queue, "queue")] {
+        assert_golden(
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD_ID),
+                text: "Hello".to_owned(),
+                follow_up: Some(follow_up),
+            },
+            json!({
+                "type": "thread_send",
+                "thread_id": THREAD_ID,
+                "text": "Hello",
+                "follow_up": golden,
+            }),
+        );
+    }
     assert_golden(
         RequestBody::ThreadInterrupt {
             thread_id: ThreadId::new(THREAD_ID),
@@ -144,6 +160,52 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
         json!({ "type": "thread_interrupt", "thread_id": THREAD_ID }),
     );
     assert_golden(RequestBody::ThreadList, json!({ "type": "thread_list" }));
+}
+
+#[test]
+fn a_queued_message_is_named_by_the_item_it_becomes() {
+    let (thread_id, item_id) = (ThreadId::new(THREAD_ID), ItemId::new(ITEM_ID));
+    assert_golden(
+        RequestBody::ThreadQueueMove {
+            thread_id: thread_id.clone(),
+            item_id: item_id.clone(),
+            before: Some(ItemId::new("01KCRT0000ITEM000000000009")),
+        },
+        json!({
+            "type": "thread_queue_move",
+            "thread_id": THREAD_ID,
+            "item_id": ITEM_ID,
+            "before": "01KCRT0000ITEM000000000009",
+        }),
+    );
+    assert_golden(
+        RequestBody::ThreadMessageWithdraw { thread_id, item_id },
+        json!({
+            "type": "thread_message_withdraw",
+            "thread_id": THREAD_ID,
+            "item_id": ITEM_ID,
+        }),
+    );
+    for (outcome, golden) in [
+        (WithdrawalOutcome::Withdrawn, "withdrawn"),
+        (WithdrawalOutcome::AlreadyRead, "already_read"),
+    ] {
+        assert_golden(
+            ResponseBody::ThreadMessageWithdrawn { outcome },
+            json!({ "type": "thread_message_withdrawn", "outcome": golden }),
+        );
+    }
+    let queued = QueuedMessage {
+        id: ItemId::new(ITEM_ID),
+        text: "Then the docs".to_owned(),
+    };
+    let queue = |held| ThreadQueue {
+        messages: vec![queued.clone()],
+        held,
+    };
+    let messages = json!([{ "id": ITEM_ID, "text": "Then the docs" }]);
+    assert_golden(queue(false), json!({ "messages": messages }));
+    assert_golden(queue(true), json!({ "messages": messages, "held": true }));
 }
 
 #[test]
@@ -216,9 +278,39 @@ fn only_thread_list_is_a_plain_request() {
         RequestBody::ThreadSend {
             thread_id: thread_id.clone(),
             text: "Hello".to_owned(),
+            follow_up: None,
         },
         RequestBody::ThreadInterrupt {
             thread_id: thread_id.clone(),
+        },
+        RequestBody::ThreadInterruptAndSend {
+            thread_id: thread_id.clone(),
+            text: "Hello".to_owned(),
+        },
+        RequestBody::ThreadStop {
+            thread_id: thread_id.clone(),
+        },
+        RequestBody::ThreadMessageWithdraw {
+            thread_id: thread_id.clone(),
+            item_id: ItemId::new(ITEM_ID),
+        },
+        RequestBody::ThreadQueueEdit {
+            thread_id: thread_id.clone(),
+            item_id: ItemId::new(ITEM_ID),
+            text: "Hello".to_owned(),
+        },
+        RequestBody::ThreadQueueCancel {
+            thread_id: thread_id.clone(),
+            item_id: ItemId::new(ITEM_ID),
+        },
+        RequestBody::ThreadQueueMove {
+            thread_id: thread_id.clone(),
+            item_id: ItemId::new(ITEM_ID),
+            before: None,
+        },
+        RequestBody::ThreadQueueSendNow {
+            thread_id: thread_id.clone(),
+            item_id: ItemId::new(ITEM_ID),
         },
         RequestBody::ThreadSetOptions {
             thread_id: thread_id.clone(),
@@ -338,8 +430,16 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
     assert_golden(
         ResponseBody::ThreadSent {
             item_id: ItemId::new(ITEM_ID),
+            queued: false,
         },
         json!({ "type": "thread_sent", "item_id": ITEM_ID }),
+    );
+    assert_golden(
+        ResponseBody::ThreadSent {
+            item_id: ItemId::new(ITEM_ID),
+            queued: true,
+        },
+        json!({ "type": "thread_sent", "item_id": ITEM_ID, "queued": true }),
     );
     assert_golden(
         ResponseBody::ThreadInterruptRequested,

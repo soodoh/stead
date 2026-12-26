@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{ClaudeAdapter, ControlRequest, wire};
-use crate::event::{BackgroundWorkId, EventKind, SubagentOutcome, SubagentScope, ToolCallId};
+use crate::event::{EventKind, SubagentOutcome, SubagentScope, ToolCallId};
 
 /// The task type of a Subagent. Claude's other tasks, such as background commands, are none.
 const AGENT_TASK: &str = "local_agent";
@@ -144,8 +144,6 @@ impl ClaudeAdapter {
     /// The bytes that stop a Subagent.
     pub(super) fn stop_subagent(&mut self, scope: &SubagentScope) -> Result<Vec<u8>, String> {
         let task_id = self.running_subagent(scope)?.0.to_owned();
-        self.background
-            .forget_interrupted(&BackgroundWorkId::new(task_id.as_str()));
         let fields = json!({"task_id": task_id});
         Ok(self.control_request(ControlRequest::StopTask, fields))
     }

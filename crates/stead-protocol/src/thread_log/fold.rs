@@ -175,6 +175,7 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
         }
         (Patch::SetAnchor { anchor }, _) => item.anchor = Some(anchor.clone()),
         (Patch::SetTurn { turn_id }, _) => item.turn_id = Some(turn_id.clone()),
+        (Patch::Withdraw, ItemKind::UserMessage { withdrawn, .. }) => *withdrawn = true,
         (Patch::Resolve { resolution }, _) => item.resolution = Some(resolution.clone()),
         (Patch::MarkRewound { rewind_id }, _) => item.rewound_by = Some(rewind_id.clone()),
         (Patch::Unknown { name, raw }, _) => {
@@ -199,7 +200,8 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
             | Patch::SetStatus { .. }
             | Patch::SetPlan { .. }
             | Patch::SetTodos { .. }
-            | Patch::SetContextUsage { .. },
+            | Patch::SetContextUsage { .. }
+            | Patch::Withdraw,
             _,
         ) => {}
     }

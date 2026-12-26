@@ -36,6 +36,7 @@ use crate::settings::watch::Watcher;
 use crate::settings::{self, status};
 use crate::startup::{self, Recovery};
 use crate::terminals::{self, Terminals, TerminalsRuntime};
+use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
 use crate::view_activity::ViewActivityTracker;
@@ -275,6 +276,7 @@ struct Steady {
     /// Taken by the git status monitor when it starts.
     git_status_notifications: Option<git_status::Notifications>,
     connections: OpenConnections,
+    withdrawals: Arc<Withdrawals>,
     paths: Paths,
     options: Options,
     /// Told once connections are accepted.
@@ -313,6 +315,7 @@ impl Steady {
             git_status_notifier,
             git_status_notifications: Some(git_status_notifications),
             connections: OpenConnections::default(),
+            withdrawals: Arc::default(),
             paths,
             options,
             listening: None,
@@ -340,6 +343,7 @@ impl Recovery for Steady {
         let terminal_notifier = self.terminal_notifier.clone();
         let git_status_notifier = self.git_status_notifier.clone();
         let settings_files = Arc::clone(&self.settings_files);
+        let withdrawals = Arc::clone(&self.withdrawals);
         let database = Database::open(
             &self.paths.database(),
             &self.paths.progress_note(),
@@ -364,6 +368,9 @@ impl Recovery for Steady {
                 }
                 if changes.git_targets_changed {
                     git_status_notifier.targets_changed();
+                }
+                if changes.withdrawals_settled {
+                    withdrawals.settled();
                 }
             },
         )
@@ -498,6 +505,7 @@ impl Recovery for Steady {
                 view_activity: Arc::clone(&self.view_activity),
                 profiles: self.profiles(),
                 connections: self.connections.clone(),
+                withdrawals: Arc::clone(&self.withdrawals),
                 upgrader: Arc::clone(&self.upgrader),
                 dead_after: self.options.dead_after,
             }),

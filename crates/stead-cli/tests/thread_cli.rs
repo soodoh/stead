@@ -234,6 +234,7 @@ impl World {
             matches!(body, RequestBody::ThreadSend { .. }).then(|| {
                 Outcome::Result(ResponseBody::ThreadSent {
                     item_id: serde_json::from_value(json!("m2")).unwrap(),
+                    queued: false,
                 })
             })
         });
@@ -379,6 +380,7 @@ fn send_without_wait_returns_once_the_message_is_in_the_log() {
         [RequestBody::ThreadSend {
             thread_id: ThreadId::new(THREAD),
             text: "Go on".to_owned(),
+            follow_up: None,
         }]
     );
 

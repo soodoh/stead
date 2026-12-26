@@ -177,9 +177,10 @@ impl Follower {
         let request = self.client.request(RequestBody::ThreadSend {
             thread_id: self.thread_id.clone(),
             text: text.to_owned(),
+            follow_up: None,
         });
         match outcome(&self.client, request) {
-            Outcome::Result(ResponseBody::ThreadSent { item_id }) => item_id,
+            Outcome::Result(ResponseBody::ThreadSent { item_id, .. }) => item_id,
             other => panic!("the message wasn't accepted: {other:?}"),
         }
     }

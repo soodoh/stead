@@ -343,6 +343,7 @@ fn message(seq: u64, text: String, now: Timestamp) -> NewEntry {
                 kind: ItemKind::UserMessage {
                     text,
                     attachments: Vec::new(),
+                    withdrawn: false,
                 },
             },
         },

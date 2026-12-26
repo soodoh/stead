@@ -42,6 +42,7 @@ pub mod outbox;
 pub mod projects;
 pub mod terminals;
 pub mod thread_log;
+pub mod thread_queue;
 pub mod threads;
 pub mod untested_notices;
 
@@ -126,6 +127,8 @@ pub struct Changes {
     /// Whether a Project or Thread directory target was added, moved, or changed presence, so the
     /// git status monitor should refresh promptly.
     pub git_targets_changed: bool,
+    /// Whether it became known what came of taking a message back.
+    pub withdrawals_settled: bool,
 }
 
 impl Changes {
@@ -177,6 +180,12 @@ impl WriteTx<'_> {
     /// transaction commits.
     pub fn git_targets_changed(&mut self) {
         self.changes.git_targets_changed = true;
+    }
+
+    /// Tells the requests that wait for a Harness to take a message back that it is known what came
+    /// of it, once this transaction commits.
+    pub fn withdrawal_settled(&mut self) {
+        self.changes.withdrawals_settled = true;
     }
 }
 

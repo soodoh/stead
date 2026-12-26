@@ -1335,6 +1335,7 @@ fn project_delete_requires_confirmation_permanently_deletes_threads_and_keeps_re
                 RequestBody::ThreadSend {
                     thread_id: deleted_id.clone(),
                     text: "Still there?".to_owned(),
+                    follow_up: None,
                 },
             )
             .code,

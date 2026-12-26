@@ -257,7 +257,9 @@ impl ClaudeAdapter {
             held_messages: BTreeSet::new(),
             session_saved: false,
         };
-        let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
+        // Without this, an interrupt would end the background Subagents along with the Turn.
+        let initialize = json!({"perTaskStopAffordance": true});
+        let initialize = adapter.control_request(ControlRequest::Initialize, initialize);
         adapter.write_protocol(initialize);
         let settings = json!({"settings": {"autoContinueAtUsageLimit": false}});
         let settings = adapter.control_request(ControlRequest::ApplyFixedSettings, settings);
@@ -401,11 +403,7 @@ impl ClaudeAdapter {
                 self.start_subagent(task);
             }
             wire::Message::System(wire::System::TaskNotification(task)) => {
-                let is_interrupting = self
-                    .pending_requests
-                    .values()
-                    .any(|request| matches!(request, ControlRequest::Interrupt));
-                self.background.end_task(&task, is_interrupting);
+                self.background.end_task(&task);
                 self.finish_subagent(task);
             }
             wire::Message::System(wire::System::BackgroundTasksChanged { tasks }) => {
@@ -490,10 +488,10 @@ impl ClaudeAdapter {
             }
         };
         match (self.pending_requests.remove(&request_id), answer) {
-            (Some(ControlRequest::Interrupt), Ok(_)) => return self.background.note_interrupt(),
             (
                 Some(
-                    ControlRequest::ApplyFixedSettings
+                    ControlRequest::Interrupt
+                    | ControlRequest::ApplyFixedSettings
                     | ControlRequest::StopTask
                     | ControlRequest::RenameSession,
                 ),

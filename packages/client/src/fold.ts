@@ -203,6 +203,14 @@ export function fold(items: readonly Item[], entry: Entry): Item[] {
 			next[at] = { ...target, anchor: patch.anchor };
 			return next;
 		}
+		case "withdraw": {
+			if (target.type !== "user_message") {
+				return [...items];
+			}
+			const next = [...items];
+			next[at] = { ...target, withdrawn: true };
+			return next;
+		}
 		case "set_turn": {
 			const next = [...items];
 			next[at] = { ...target, turn_id: patch.turn_id };

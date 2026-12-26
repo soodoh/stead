@@ -118,7 +118,8 @@ pub struct AcpAdapter {
     connection: Connection<Request>,
     agent: Agent,
     protocol: Protocol,
-    /// Commands from before the session was open.
+    /// Commands from before the session was open, and the messages that come while a v1 agent still
+    /// stops what the user interrupted.
     waiting: VecDeque<Command>,
     /// Updates from before the session was open.
     early: Vec<Value>,
@@ -1244,6 +1245,21 @@ impl AcpAdapter {
             .push_back(AdapterOutput::request_exit(error, false));
     }
 
+    /// Whether a v1 agent still has to answer for the Turn that the user interrupted. It would take
+    /// a message sent now for a part of that Turn, or answer it as cancelled too.
+    fn awaits_cancelled_turn(&self) -> bool {
+        self.protocol == Protocol::V1 && self.interrupted
+    }
+
+    /// Sends the messages that waited for an interrupted Turn to end.
+    fn release_waiting(&mut self) {
+        if self.phase == Phase::Ready && !self.awaits_cancelled_turn() {
+            for command in std::mem::take(&mut self.waiting) {
+                self.handle_command(command);
+            }
+        }
+    }
+
     /// Stops the work of the session or of a Subagent's.
     fn cancel(&mut self, command_id: CommandId, session_id: &NativeSessionId) {
         let cancel = self.protocol.cancel(session_id);
@@ -2037,6 +2053,7 @@ impl Adapter for AcpAdapter {
             for message in self.connection.receive(bytes) {
                 self.handle_message(message);
             }
+            self.release_waiting();
         }
     }
 
@@ -2061,6 +2078,14 @@ impl Adapter for AcpAdapter {
             }
             _ => return self.waiting.push_back(command),
         };
+        if self.awaits_cancelled_turn()
+            && matches!(
+                command.body,
+                CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+            )
+        {
+            return self.waiting.push_back(command);
+        }
         let command_id = command.id;
         match command.body {
             CommandBody::Prompt { content } => self.prompt(command_id, content),
@@ -2139,7 +2164,7 @@ impl Adapter for AcpAdapter {
         }
     }
 
-    /// The commands that came before the session was open.
+    /// The commands that wait for the session to open or for an interrupted Turn to end.
     fn held_commands(&self) -> Vec<CommandId> {
         let waiting = self.waiting.iter();
         waiting.map(|command| command.id.clone()).collect()

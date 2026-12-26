@@ -42,6 +42,7 @@ scenarios!(
     background_clear,
     background_command,
     background_interrupt,
+    background_interrupt_agent,
     background_monitor,
     background_several,
     background_stop,
@@ -785,6 +786,28 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 assert_eq!(
                     causes(&events),
                     [["message"], ["message"], ["slow wait"]],
+                    "{name}"
+                );
+            }
+            "background_interrupt_agent" => {
+                assert_eq!(
+                    outcomes(&events),
+                    [
+                        TurnOutcome::Interrupted,
+                        TurnOutcome::Completed,
+                        TurnOutcome::Completed,
+                    ],
+                    "{name}"
+                );
+                // The Subagent went on through the interrupt and the next Turn.
+                assert_eq!(
+                    background_lists(&events),
+                    [vec!["slow agent"], vec![]],
+                    "{name}"
+                );
+                assert_eq!(
+                    causes(&events),
+                    [["message"], ["message"], ["slow agent"]],
                     "{name}"
                 );
             }
