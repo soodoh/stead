@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 use toml_edit::de::Deserializer;
 
 use crate::keymap::{Keymap, KeysError};
-pub use client_state::{ClientState, ClientStateFile, Filters, PendingClick, ProjectKey, View};
+pub use client_state::{
+    ClientState, ClientStateFile, Filters, FocusedPanes, PendingClick, ProjectKey, ThreadPanes,
+    View,
+};
 pub use edit::Edit;
 use files::Exclusive;
 pub use files::{ClientFiles, Revision};
@@ -34,7 +37,8 @@ pub use look::{
 };
 pub use settings::{
     CommandOutput, Config, Conversation, Diff, DiffLayout, FinishedTurns, Messages, Motion, Osc52,
-    Sidebar, SidebarGroup, Subagents, Terminal, Thinking, ToolCalls, Usage, UsageFigure,
+    Sidebar, SidebarGroup, Subagents, Terminal, TerminalEdge, TerminalPanel, Thinking, ToolCalls,
+    Usage, UsageFigure,
 };
 /// A TOML value, for [`Edit::set`].
 pub use toml_edit::Value;

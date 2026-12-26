@@ -183,11 +183,6 @@ impl Count {
 }
 
 impl<'a> ViewState<'a> {
-    /// The Terminal in the conversation's Pane, if the open Thread has one and shows it.
-    pub(crate) fn conversation_pane(&self) -> Option<&'a TerminalId> {
-        self.index.conversation_pane(self.open_thread()?)
-    }
-
     /// What shows of a Terminal.
     pub(crate) fn pane_state(&self, id: &TerminalId) -> PaneState<'a> {
         let view = self.terminals.views.get(id);
@@ -209,7 +204,7 @@ impl<'a> ViewState<'a> {
 
     /// What the conversation Tab, or else this one, has to say about its Terminals that don't show.
     pub(crate) fn tab_mark(&self, tab: Option<&TabId>) -> Option<Mark> {
-        let layout = self.index.layout(self.open_thread()?)?;
+        let layout = self.layout()?;
         let terminals: Vec<&TerminalId> = match tab {
             None => {
                 let pane = layout.conversation_pane.iter();
@@ -357,9 +352,10 @@ impl App {
 
     /// The Terminal in the conversation's Pane, if that has the focus.
     pub(super) fn focused_terminal(&self) -> Option<&TerminalId> {
+        // `view` asks for this, so it can't be asked.
         let thread = self.thread.as_ref();
         let thread = thread.filter(|_| self.focus == Focus::Terminal)?;
-        self.index.conversation_pane(&thread.id)
+        self.layouts.conversation_pane(&self.index, &thread.id)
     }
 
     /// Whether the focused Terminal's program has ended.

@@ -374,16 +374,11 @@ impl Index {
         self.terminals.iter()
     }
 
-    /// How a Thread arranges its Terminals, if it has any.
-    pub(crate) fn layout(&self, id: &ThreadId) -> Option<&ThreadLayout> {
-        let mut projects = self.open_items.values();
-        projects.find_map(|project| project.layouts.get(id))
-    }
-
-    /// The Terminal in the conversation Pane of a Thread, if it has one and shows it.
-    pub(crate) fn conversation_pane(&self, id: &ThreadId) -> Option<&TerminalId> {
-        let pane = self.layout(id)?.conversation_pane.as_ref();
-        pane.filter(|pane| pane.visible).map(|pane| &pane.terminal)
+    /// How a Thread arranges its Terminals, if it is open in a Project, with the Project's id.
+    pub(crate) fn layout(&self, id: &ThreadId) -> Option<(&str, &ThreadLayout)> {
+        let mut projects = self.open_items.iter();
+        projects
+            .find_map(|(project_id, project)| Some((project_id.as_str(), project.layouts.get(id)?)))
     }
 
     /// The times whose age shows somewhere.

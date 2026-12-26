@@ -105,7 +105,7 @@ impl App {
             Hit::SidebarButton => return self.toggle_sidebar(),
             Hit::ProjectPill => self.open_picker(PickerKind::Projects),
             Hit::Sidebar(entry) => return self.open_entry(entry),
-            Hit::Toggle(toggle) => self.toggle(toggle),
+            Hit::Toggle(toggle) => return self.toggle(toggle),
             Hit::NeedsYou => return self.show(View::NeedsYou),
             Hit::Help => self.toggle_help(),
             Hit::Tip => self.tip = None,

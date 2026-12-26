@@ -209,6 +209,24 @@ choices! {
         /// Nothing.
         Off,
     }
+
+    /// Where the conversation's terminal Pane shows.
+    TerminalPanel {
+        /// Below the conversation, which keeps 60% of the height.
+        Bottom,
+        /// At the right of the conversation, which keeps 55% of the width.
+        Right,
+        /// Over the conversation.
+        Full,
+    }
+
+    /// Where moving left or right goes from a Pane at the edge of its Tab.
+    TerminalEdge {
+        /// To the previous or next Tab.
+        Tab,
+        /// To the other side of the same Tab.
+        Wrap,
+    }
 }
 
 /// `[diff]`: the diff View.
@@ -286,6 +304,11 @@ pub struct Usage {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Terminal {
+    /// Where the conversation's terminal Pane shows. In a window under 80 columns wide it is always
+    /// over the conversation.
+    pub panel: TerminalPanel,
+    /// Where moving left or right goes from a Pane at the edge of its Tab.
+    pub edge: TerminalEdge,
     /// Whether a program can write to your clipboard with OSC 52. It can never read it, and what
     /// you copy in Stead itself always gets there.
     pub osc52: Osc52,

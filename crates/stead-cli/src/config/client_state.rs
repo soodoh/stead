@@ -9,11 +9,13 @@ use std::str::FromStr;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use stead_protocol::layout::{SplitDirection, TabId};
 use stead_protocol::request::Page;
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, Ulid};
 
 use super::files::{self, Exclusive};
+use crate::geometry::Pane;
 
 /// What `stead` remembers on this Device.
 // Reading it is `parse`'s job, since a part that can't be read must not take the rest along.
@@ -33,6 +35,8 @@ pub struct ClientState {
     pub last_views: BTreeMap<ProjectKey, View>,
     /// Whether the sidebar is hidden.
     pub sidebar_hidden: bool,
+    /// How each Thread's Tabs and Panes were left. A Thread that isn't here is as it comes.
+    pub thread_panes: BTreeMap<ThreadId, ThreadPanes>,
     /// The one-time hints that were shown, by name.
     pub hints_shown: BTreeSet<String>,
     /// Whether the welcome wizard was finished or skipped.
@@ -43,6 +47,54 @@ pub struct ClientState {
     /// one knows but can't read isn't among them.
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
+}
+
+/// What this Device keeps for itself of a Thread's Tabs and Panes. How they are arranged is in the
+/// Project's Open items, which every Device shares. So any Tab or Pane here may be gone by now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThreadPanes {
+    /// The Tab that is open. Without one, it is the conversation.
+    pub active_tab: Option<TabId>,
+    /// The Panes that had the focus in the conversation Tab.
+    pub conversation: FocusedPanes,
+    /// The same for the other Tabs.
+    pub tabs: BTreeMap<TabId, FocusedPanes>,
+    /// The Pane that covers its Tab.
+    pub zoomed: Option<Pane>,
+    /// Where the conversation's terminal Pane goes from the conversation, if the user has chosen.
+    /// It then goes before `terminal.panel`.
+    pub conversation_side: Option<SplitDirection>,
+}
+
+/// Which Panes of a Tab had the focus.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FocusedPanes {
+    /// The Pane that has it. Without one, it is the Tab's first.
+    pub focused: Option<Pane>,
+    /// The one that had it before.
+    pub last: Option<Pane>,
+}
+
+impl ThreadPanes {
+    /// Focuses a Pane, and opens its Tab, which without an id is the conversation. The zoom
+    /// follows the focus.
+    pub fn focus(&mut self, tab: Option<TabId>, pane: Pane) {
+        let (panes, first) = match &tab {
+            None => (&mut self.conversation, Some(Pane::Conversation)),
+            Some(id) => (self.tabs.entry(id.clone()).or_default(), None),
+        };
+        let before = panes.focused.clone().or(first);
+        if before.as_ref() != Some(&pane) {
+            if self.zoomed.is_some() && self.zoomed == before {
+                self.zoomed = Some(pane.clone());
+            }
+            panes.last = before;
+            panes.focused = Some(pane);
+        }
+        self.active_tab = tab;
+    }
 }
 
 /// What a list is filtered by.
@@ -244,6 +296,7 @@ fn parse(read: io::Result<Option<String>>) -> io::Result<ClientState> {
     };
     let mut fields: BTreeMap<String, Value> = serde_json::from_str(&text).unwrap_or_default();
     let views: BTreeMap<String, Value> = take(&mut fields, "last_views");
+    let panes: BTreeMap<ThreadId, Value> = take(&mut fields, "thread_panes");
     Ok(ClientState {
         folds: take(&mut fields, "folds"),
         page_tabs: take(&mut fields, "page_tabs"),
@@ -257,6 +310,10 @@ fn parse(read: io::Result<Option<String>>) -> io::Result<ClientState> {
             })
             .collect(),
         sidebar_hidden: take(&mut fields, "sidebar_hidden"),
+        thread_panes: panes
+            .into_iter()
+            .filter_map(|(id, panes)| Some((id, serde_json::from_value(panes).ok()?)))
+            .collect(),
         hints_shown: take(&mut fields, "hints_shown"),
         welcome_done: take(&mut fields, "welcome_done"),
         pending_click: take(&mut fields, "pending_click"),

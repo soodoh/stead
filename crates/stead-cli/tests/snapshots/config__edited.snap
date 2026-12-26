@@ -11,7 +11,7 @@ confirm_destructive = false
 show = "left"   # not left
 
 [terminal] # of a newer stead
-panel = 'right'
+shell = 'fish'
 
 # Keys
 [keys.sidebar]

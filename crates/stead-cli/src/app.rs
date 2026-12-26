@@ -14,6 +14,7 @@ mod copy_mode;
 pub mod filter_bar;
 mod find;
 mod index;
+mod layout;
 mod navigation;
 mod needs_you;
 mod open_thread;
@@ -36,11 +37,16 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
-use stead_protocol::environment_index::IndexChange;
+use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::handshake::RejectReason;
+use stead_protocol::layout::{SplitDirection, TabId};
+use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::terminal::{TERMINAL_RECORD_KIND, TerminalId, TerminalPalette, TerminalSize};
+use stead_protocol::terminal::{
+    TERMINAL_RECORD_KIND, TerminalId, TerminalOpenPlacement, TerminalPalette, TerminalSize,
+};
+use stead_protocol::thread::THREAD_RECORD_KIND;
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId,
 };
@@ -49,6 +55,7 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::composer::Composer;
 use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
+use crate::geometry::Pane;
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
 use crate::render;
 use crate::render::conversation::Moving;
@@ -59,6 +66,7 @@ use crate::text::one_line;
 pub(crate) use copy_mode::{CopySource, Copying};
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
+use layout::Layouts;
 pub(crate) use open_thread::TAIL;
 use open_thread::{OpenThread, is_text};
 use outline::{Group, Move};
@@ -186,6 +194,24 @@ pub enum Memory {
     SidebarHidden(bool),
     /// The one-time hint with this name was shown.
     HintShown(String),
+    /// This Pane of a Thread's got the focus.
+    PaneFocused {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Tab that the Pane is in, or the conversation.
+        tab: Option<TabId>,
+        /// The Pane.
+        pane: Pane,
+    },
+    /// The terminal Pane of this Thread's conversation was put on this side.
+    ConversationSide {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// Where the Pane goes from the conversation.
+        side: SplitDirection,
+    },
+    /// This Thread was deleted.
+    ThreadGone(ThreadId),
 }
 
 impl Memory {
@@ -213,6 +239,21 @@ impl Memory {
             Self::SidebarHidden(hidden) => state.sidebar_hidden = *hidden,
             Self::HintShown(name) => {
                 state.hints_shown.insert(name.clone());
+            }
+            Self::PaneFocused {
+                thread_id,
+                tab,
+                pane,
+            } => {
+                let panes = state.thread_panes.entry(thread_id.clone()).or_default();
+                panes.focus(tab.clone(), pane.clone());
+            }
+            Self::ConversationSide { thread_id, side } => {
+                let panes = state.thread_panes.entry(thread_id.clone()).or_default();
+                panes.conversation_side = Some(*side);
+            }
+            Self::ThreadGone(thread_id) => {
+                state.thread_panes.remove(thread_id);
             }
         }
     }
@@ -307,6 +348,7 @@ pub struct ViewState<'a> {
     /// What is wrong with the `config.toml` on disk.
     pub(crate) config_error: Option<&'a str>,
     pub(crate) index: &'a Index,
+    layouts: &'a Layouts,
     /// The Terminals that show.
     terminals: &'a Terminals,
     /// The open Project, once there is one.
@@ -498,6 +540,10 @@ pub struct App {
     index_subscription: Option<SubscriptionId>,
     /// Whether Steady refused to stream its Environment index.
     index_refused: bool,
+    layouts: Layouts,
+    /// The Thread whose terminal Pane gets the focus once Steady has opened its Terminal, unless
+    /// the focus moves before that.
+    awaited_pane: Option<ThreadId>,
     terminals: Terminals,
     /// Copy mode, while it is on. What it is on has the focus.
     copying: Option<Copying>,
@@ -580,6 +626,8 @@ impl App {
             index: Index::default(),
             index_subscription: None,
             index_refused: false,
+            layouts: Layouts::default(),
+            awaited_pane: None,
             terminals: Terminals::default(),
             copying: None,
             palette: None,
@@ -629,6 +677,7 @@ impl App {
             loaded: &self.loaded,
             config_error: self.config_error.as_deref(),
             index: &self.index,
+            layouts: &self.layouts,
             terminals: &self.terminals,
             project: self.project.as_ref(),
             view: self.view.as_ref(),
@@ -756,6 +805,7 @@ impl App {
         };
         self.check_quit_question();
         effects.extend(self.sync_terminals());
+        effects.extend(self.remember_focused_pane());
         self.fit_copy_mode();
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
@@ -902,7 +952,10 @@ impl App {
                 }
             }
             ClientEvent::EnvironmentIndexSnapshot { records, .. } => {
-                self.index.replace(&records);
+                self.in_place(|app| {
+                    app.index.replace(&records);
+                    app.layouts_changed(true);
+                });
                 self.terminals_changed(None);
                 if !self.index.is_live() {
                     return vec![Effect::Request(RequestBody::ThreadList)];
@@ -910,17 +963,37 @@ impl App {
                 return self.index_changed();
             }
             ClientEvent::EnvironmentIndexChange { change, .. } => {
-                self.index.apply(&change);
+                let (IndexChange::Upsert {
+                    record: IndexRecord { kind, .. },
+                }
+                | IndexChange::Delete { kind, .. }) = &change;
+                if kind == OPEN_ITEMS_RECORD_KIND {
+                    self.in_place(|app| {
+                        app.index.apply(&change);
+                        app.layouts_changed(false);
+                    });
+                } else {
+                    self.index.apply(&change);
+                }
                 self.terminals_changed(match &change {
                     IndexChange::Upsert { record } if record.kind == TERMINAL_RECORD_KIND => {
                         Some(TerminalId::new(&record.key))
                     }
                     _ => None,
                 });
+                let mut effects = Vec::new();
+                if let IndexChange::Delete { kind, key } = &change
+                    && kind == THREAD_RECORD_KIND
+                    && let id = ThreadId::new(key)
+                    && self.state.thread_panes.contains_key(&id)
+                {
+                    effects.push(self.remember(Memory::ThreadGone(id)));
+                }
                 // Until the first `thread_list` is answered, there is nothing to choose from.
                 if self.project.is_some() {
-                    return self.index_changed();
+                    effects.extend(self.index_changed());
                 }
+                return effects;
             }
             ClientEvent::ThreadLogSnapshot {
                 subscription_id,
@@ -1084,6 +1157,15 @@ impl App {
             (RequestBody::ThreadSend { thread_id, .. }, Outcome::Result(_)) => {
                 self.index.sent(&thread_id);
                 Vec::new()
+            }
+            (RequestBody::OpenItemsLayoutEdit { thread_id, .. }, outcome) => {
+                self.layout_answered(&thread_id, outcome)
+            }
+            (RequestBody::TerminalOpen(open), Outcome::Error(error))
+                if let Some(id) = open.thread_id.clone()
+                    && open.placement == Some(TerminalOpenPlacement::ConversationPane) =>
+            {
+                self.pane_refused(&id, error)
             }
             (body, _) if is_quiet(&body) => Vec::new(),
             (_, Outcome::Result(_)) => Vec::new(),
@@ -1275,7 +1357,11 @@ impl App {
         }
         self.left_for_new_thread = None;
         self.selection = None;
-        self.set_focus(self.main_region());
+        self.set_focus(if is_new {
+            self.last_region()
+        } else {
+            self.main_region()
+        });
         if is_new {
             effects.extend(self.view_activity());
         }
@@ -1285,6 +1371,7 @@ impl App {
     /// Closes the open Thread's View, and puts the text in its composer aside.
     fn leave_thread(&mut self) -> Option<Effect> {
         let thread = self.thread.take()?;
+        self.awaited_pane = None;
         let composer = std::mem::take(&mut self.composer);
         if !composer.text().is_empty() {
             self.composers.insert(thread.id, composer);
@@ -1340,10 +1427,10 @@ impl App {
         Vec::new()
     }
 
-    fn toggle(&mut self, toggle: Toggle) {
+    fn toggle(&mut self, toggle: Toggle) -> Vec<Effect> {
         match toggle {
             Toggle::Details => self.details = !self.details,
-            Toggle::Terminal => self.not_yet("The terminal Pane"),
+            Toggle::Terminal => return self.toggle_terminal_pane(),
             Toggle::Diff => {
                 // An open panel may be hidden behind the conversation. Then this brings it back.
                 self.panel = !render::shows_panel(&self.view(), self.size);
@@ -1354,6 +1441,7 @@ impl App {
                 });
             }
         }
+        Vec::new()
     }
 
     fn set_focus(&mut self, focus: Focus) {
@@ -1363,6 +1451,7 @@ impl App {
                 self.close_find();
             }
             self.focus = focus;
+            self.awaited_pane = None;
             self.copying = None;
             self.page_state.is_searching = false;
             self.pending = Pending::default();
@@ -1406,7 +1495,7 @@ impl App {
         let has_focus = self.focus == Focus::Sidebar;
         if render::is_narrow(self.size) {
             self.set_focus(if has_focus {
-                self.main_region()
+                self.last_region()
             } else {
                 Focus::Sidebar
             });
@@ -1414,7 +1503,7 @@ impl App {
         }
         let hidden = !self.state.sidebar_hidden || has_focus;
         if has_focus {
-            self.set_focus(self.main_region());
+            self.set_focus(self.last_region());
         }
         vec![self.remember(Memory::SidebarHidden(hidden))]
     }
@@ -1601,6 +1690,9 @@ impl App {
             Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
                 return self.control_subagent(action).into_iter().collect();
             }
+            Action::ToggleTerminalPane => return self.toggle_terminal_pane(),
+            Action::SplitBeside => return self.open_terminal_pane(SplitDirection::Beside),
+            Action::SplitBelow => return self.open_terminal_pane(SplitDirection::Below),
             Action::LeaveTerminal => self.set_focus(self.main_region()),
             Action::RestartTerminal => {
                 let restart = |terminal_id| RequestBody::TerminalRestart { terminal_id };
