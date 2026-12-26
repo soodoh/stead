@@ -1,6 +1,6 @@
 //! Git operations for Projects: resolving any directory inside a repository or one of its
 //! worktrees to the main repository path, extracting and normalising remote URLs, parsing clone
-//! sources, and cloning repositories.
+//! sources, and cloning repositories. `run_cancellable` also runs other programs.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -189,7 +189,7 @@ pub fn fetch_targets(
             .arg(first_dir)
             .args(["fetch", "--"])
             .arg(&remote);
-        if let Err(error) = run_cancellable_git(
+        if let Err(error) = run_cancellable(
             command,
             "git fetch",
             Some(deadline),
@@ -220,7 +220,7 @@ fn select_fetch_remotes(
 ) -> Result<Vec<String>, String> {
     let mut list_cmd = git_command(home);
     list_cmd.arg("-C").arg(first_dir).arg("remote");
-    let stdout = run_cancellable_git(
+    let stdout = run_cancellable(
         list_cmd,
         "git remote",
         Some(deadline),
@@ -278,7 +278,7 @@ fn branch_remote(
         .arg("-C")
         .arg(dir)
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let head = run_cancellable_git(
+    let head = run_cancellable(
         head_cmd,
         "git symbolic-ref",
         Some(deadline),
@@ -296,7 +296,7 @@ fn branch_remote(
         .arg("-C")
         .arg(dir)
         .args(["config", "--get", &format!("branch.{branch}.remote")]);
-    let remote = run_cancellable_git(
+    let remote = run_cancellable(
         remote_cmd,
         "git config",
         Some(deadline),
@@ -622,7 +622,7 @@ fn run_clone(
         .args(["-c", "protocol.ext.allow=never", "clone", "--"])
         .arg(url)
         .arg(destination);
-    run_cancellable_git(command, "git clone", None, false, None, is_stopping).map(drop)
+    run_cancellable(command, "git clone", None, false, None, is_stopping).map(drop)
 }
 
 fn spawn_guarded(command: &mut Command, upgrader: Option<&Upgrader>) -> io::Result<Child> {
@@ -636,7 +636,10 @@ fn output_guarded(command: &mut Command, upgrader: Option<&Upgrader>) -> io::Res
     child.wait_with_output()
 }
 
-fn run_cancellable_git(
+/// Runs `command` in a process group of its own, which is killed once `deadline` has passed or
+/// `is_stopping`, and returns its stdout if `capture_stdout`. `upgrader` is held off while the
+/// process starts. An error message names it as `label`.
+pub(crate) fn run_cancellable(
     mut command: Command,
     label: &str,
     deadline: Option<Instant>,
@@ -659,6 +662,9 @@ fn run_cancellable_git(
             -1 => Err(io::Error::last_os_error()),
             _ => Ok(()),
         });
+    }
+    if is_stopping() {
+        return Err("Steady is stopping".to_owned());
     }
     let failed = |error: io::Error| format!("cannot run `{label}`: {error}");
     let mut git = spawn_guarded(&mut command, upgrader).map_err(failed)?;
@@ -691,6 +697,20 @@ fn run_cancellable_git(
         }
         thread::sleep(POLL_INTERVAL);
     };
+    // Something that the command left running may keep its pipes open.
+    while !reading.is_finished()
+        || stdout_reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished())
+    {
+        if is_stopping() {
+            return Err("Steady is stopping".to_owned());
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(format!("`{label}` timed out"));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
     let stdout = stdout_reader
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
@@ -898,4 +918,20 @@ fn redact_credentials(text: &str) -> String {
     }
     result.push_str(rest);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_whose_child_keeps_the_pipes_open_still_ends_at_its_deadline() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5 & echo done"]);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(200);
+        let ran = run_cancellable(command, "sh", Some(deadline), true, None, &|| false);
+        assert_eq!(ran, Err("`sh` timed out".to_owned()));
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
 }

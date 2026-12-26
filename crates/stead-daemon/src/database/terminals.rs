@@ -90,6 +90,9 @@ pub struct StoredTerminal {
     pub output_count: u64,
     /// Current PTY holder id, if one has been registered.
     pub holder_id: Option<HolderId>,
+    /// Optional mode-`0600` input file path in Steady's runtime directory, deleted when the
+    /// Terminal ends.
+    pub input_file: Option<PathBuf>,
 }
 
 impl StoredTerminal {
@@ -112,6 +115,24 @@ impl StoredTerminal {
             output_count: self.output_count,
         }
     }
+
+    /// Whether this non-ephemeral Terminal is currently running a program (either a running
+    /// `command` Terminal, or a running `shell` Terminal whose foreground process is not its own
+    /// shell).
+    fn is_running_program(&self) -> bool {
+        if !matches!(self.state, TerminalState::Running) {
+            return false;
+        }
+        match self.kind {
+            TerminalKind::Shell => self
+                .foreground_program
+                .as_ref()
+                .is_some_and(|fg| !fg.is_shell),
+            TerminalKind::Command => true,
+            TerminalKind::SignIn => false,
+            _ => true,
+        }
+    }
 }
 
 /// Selects the columns that [`decode`] reads.
@@ -120,7 +141,7 @@ macro_rules! select {
         concat!(
             "SELECT id, project_id, thread_id, kind, on_exit, launch_cwd, command, title, cwd,
                     foreground_program, columns, rows, state, attachable, bell_count, output_count,
-                    holder_id
+                    holder_id, input_file
              FROM terminals ",
             $rest
         )
@@ -157,8 +178,8 @@ pub(crate) fn insert_and_publish(
         "INSERT INTO terminals
          (id, project_id, thread_id, kind, on_exit, launch_cwd, command, title, cwd,
           foreground_program, columns, rows, state, attachable, bell_count, output_count,
-          holder_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+          holder_id, input_file)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
     )?
     .execute(params![
         terminal.id.as_str(),
@@ -178,6 +199,10 @@ pub(crate) fn insert_and_publish(
         to_sql(terminal.bell_count),
         to_sql(terminal.output_count),
         terminal.holder_id.as_ref().map(HolderId::as_str),
+        terminal
+            .input_file
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
     ])?;
     publish_record(tx, &terminal.to_record(), now)
 }
@@ -188,6 +213,19 @@ pub fn all(connection: &Connection) -> rusqlite::Result<Vec<StoredTerminal>> {
         .prepare_cached(select!("ORDER BY position"))?
         .query_map([], decode)?
         .collect()
+}
+
+/// Whether a Terminal of `thread_id` is running a program, which holds off auto-archive. An
+/// ephemeral Terminal isn't stored, so it never counts.
+pub fn thread_has_running_program(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<bool> {
+    let terminals: Vec<StoredTerminal> = connection
+        .prepare_cached(select!("WHERE thread_id = ?1"))?
+        .query_map([thread_id.as_str()], decode)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(terminals.iter().any(StoredTerminal::is_running_program))
 }
 
 /// The persisted Terminal with this id, if there is one.
@@ -212,7 +250,8 @@ pub fn update_live(
         .prepare_cached(
             "UPDATE terminals
              SET title = ?2, cwd = ?3, foreground_program = ?4, columns = ?5, rows = ?6,
-                 state = ?7, attachable = ?8, bell_count = ?9, output_count = ?10, holder_id = ?11
+                 state = ?7, attachable = ?8, bell_count = ?9, output_count = ?10, holder_id = ?11,
+                 input_file = ?12
              WHERE id = ?1",
         )?
         .execute(params![
@@ -227,6 +266,10 @@ pub fn update_live(
             to_sql(terminal.bell_count),
             to_sql(terminal.output_count),
             terminal.holder_id.as_ref().map(HolderId::as_str),
+            terminal
+                .input_file
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
         ])?;
     if updated > 0 {
         publish_record(tx, &terminal.to_record(), now)?;
@@ -335,6 +378,22 @@ pub fn publish_record(
     Ok(())
 }
 
+/// Deletes an ephemeral Terminal, which has only its index record, and notifies the Terminals
+/// supervisor so its PTY holder is ended. Returns whether there was one.
+pub fn delete_ephemeral(
+    tx: &mut WriteTx<'_>,
+    terminal_id: &TerminalId,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let id = terminal_id.as_str();
+    if environment_index::get(tx, TERMINAL_RECORD_KIND, id)?.is_none() {
+        return Ok(false);
+    }
+    delete_index_record(tx, terminal_id, now)?;
+    tx.terminal_deleted(terminal_id);
+    Ok(true)
+}
+
 /// Deletes the Environment index record for `terminal_id`.
 pub fn delete_index_record(
     tx: &mut WriteTx<'_>,
@@ -385,5 +444,6 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<StoredTerminal> {
         bell_count: from_sql(row.get(14)?),
         output_count: from_sql(row.get(15)?),
         holder_id,
+        input_file: row.get::<_, Option<String>>(17)?.map(PathBuf::from),
     })
 }

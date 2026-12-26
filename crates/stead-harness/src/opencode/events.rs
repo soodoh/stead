@@ -48,15 +48,33 @@ fn look_back(messages: &[Message]) -> (Option<(usize, &Body)>, Option<i64>) {
     (None, waiting)
 }
 
+/// Whether a message is a written non-overflow automatic compaction summary.
+fn is_non_overflow_auto(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::SummaryInRun {
+            non_overflow_auto: true,
+            ..
+        }
+    )
+}
+
 /// Whether messages that hold no end-of-Turn marker end in the middle of a Turn.
 pub(super) fn awaits_more(messages: &[Message]) -> bool {
     let (last, waiting) = look_back(messages);
     match last {
-        Some((_, Body::Assistant(step))) => match stopped_at(step) {
+        Some((index, Body::Assistant(step))) => match stopped_at(step) {
             // What was sent before a step stopped opencode counts as unanswered until a step
             // follows it.
             Some(end) => waiting.is_some_and(|at| at >= end),
-            None => !is_answer(step) || waiting.is_some(),
+            None => {
+                !is_answer(step)
+                    || waiting.is_some()
+                    || is_live_answer(step)
+                        && messages[index + 1..]
+                            .iter()
+                            .any(|message| is_non_overflow_auto(&message.body))
+            }
         },
         // Its run ended here, or at a compaction it did next, so only what came after it still
         // waits.
@@ -71,16 +89,19 @@ pub(super) enum OpenTurn {
     /// An answer, which the run goes on from to the compaction, as a prompt joined it.
     Answered,
     /// No answer yet. `completes` says that a compaction which writes its summary completes the
-    /// Turn: the run took the request while it was still going, and no prompt came after.
+    /// Turn: the run had not stopped, and no prompt or report came once its step (or an earlier
+    /// summary) ended.
     Unanswered { completes: bool },
 }
 
 /// The Turn that the run of a compaction asked for at `asked_at` had going, if it had one, going
 /// by the `messages` before its summary step, which the run took on the message `parent`. It did if
-/// it took the request while it was still going, or if a prompt or report was left unanswered. Not
-/// one left by a run that was over when the compaction was asked for, nor one sent during a step
-/// that failed or whose call the user turned down, as that ended its run, unless that prompt or
-/// report is the `parent`: it then started this run.
+/// the run had not stopped (a step that called a tool with none turned down, or an overflowed step
+/// whose compaction wrote its summary, even when the compaction was asked for after that step or
+/// summary ended), if the run took the request while it was still going, or if a prompt or report
+/// was left unanswered. Not one left by a run that was over when the compaction was asked for, nor
+/// one sent during a step that failed or whose call the user turned down, as that ended its run,
+/// unless that prompt or report is the `parent`: it then started this run.
 pub(super) fn open_turn_at_compaction(
     messages: &[Message],
     asked_at: i64,
@@ -102,23 +123,29 @@ pub(super) fn open_turn_at_compaction(
         .filter(|_| !matches!(step.v1_end, Some(V1End::Unrecorded)));
     // A summary step after a prompt or report that came once the step had ended can be of the run
     // that one started, so it doesn't show that the step's run was still going.
+    let mut continued_auto = false;
     let summarized = after
         .iter()
         .take_while(|message| {
             !(awaits_answer(&message.body) && step_end.is_some_and(|end| message.created >= end))
         })
         .filter_map(|message| match message.body {
-            Body::SummaryInRun { ended_at } => Some(ended_at),
+            Body::SummaryInRun {
+                ended_at,
+                non_overflow_auto,
+            } => {
+                continued_auto |= non_overflow_auto;
+                Some(ended_at)
+            }
             _ => None,
         })
         .max();
     // When the run was last seen going: at the end of its step, or of a later summary step.
     let seen = step_end.map(|end| summarized.unwrap_or(end).max(end));
-    let goes_on = step.goes_on_after_its_calls() || overflowed && step.ended_without_a_reason();
-    if goes_on
-        && let Some(seen) = seen
-        && asked_at < seen
-    {
+    let goes_on = step.goes_on_after_its_calls()
+        || overflowed && step.ended_without_a_reason()
+        || continued_auto && is_live_answer(step);
+    if goes_on && let Some(seen) = seen {
         let completes = waiting.is_none_or(|sent| sent < seen);
         return Some(OpenTurn::Unanswered { completes });
     }
@@ -188,6 +215,12 @@ fn is_answer(step: &Assistant) -> bool {
             .finish
             .as_deref()
             .is_some_and(|finish| finish != "tool-calls")
+}
+
+/// Whether a step is an answer that did not end its run by failing, having a call turned down,
+/// or being cut off.
+fn is_live_answer(step: &Assistant) -> bool {
+    is_answer(step) && step.error.is_none() && step.turned_down_at.is_none() && !step.cut_off
 }
 
 /// When a step that stopped opencode ended: one that failed, whose call the user turned down, or
@@ -467,7 +500,7 @@ impl<'a> SubagentWalk<'a> {
             }
             activity.record_immutable(message.created);
             match &message.body {
-                Body::SummaryInRun { ended_at } => {
+                Body::SummaryInRun { ended_at, .. } => {
                     activity.record_immutable(*ended_at);
                 }
                 Body::Assistant(step) => match step.completed_at {
@@ -653,10 +686,12 @@ impl Teller<'_> {
     ) {
         let mut open = false;
         // The running Turn's last step, when 1.x was last seen working in it (or a running
-        // `task` call's Subagent tree), and the last text it wrote.
+        // `task` call's Subagent tree), the last text it wrote, and whether a written non-overflow
+        // automatic compaction kept the Turn open past an answer step.
         let mut last_step = None;
         let mut last_step_activity = LastActivity::default();
         let mut last_text = None;
+        let mut continued_by_summary = false;
         for (index, message) in messages.iter().enumerate() {
             let mut told = Told {
                 anchor: Anchor::opencode_message_id(&message.id),
@@ -682,6 +717,7 @@ impl Teller<'_> {
                 last_step = None;
                 last_step_activity = LastActivity::default();
                 last_text = None;
+                continued_by_summary = false;
                 // A Subagent has no Turns.
                 if self.scope.is_none() {
                     told.push(EventKind::TurnStarted {
@@ -702,6 +738,7 @@ impl Teller<'_> {
                 Body::Assistant(step) => {
                     last_step = Some(step);
                     last_step_activity = LastActivity::default();
+                    continued_by_summary = false;
                     if let Some(updated) = self.last_written(message, next_step) {
                         last_step_activity.record_updated(updated);
                     }
@@ -800,12 +837,21 @@ impl Teller<'_> {
             // ends after it, at a later prompt or at a report that woke opencode. Where the
             // messages end, only an answer, such a prompt or a step that was cut off ends it, or
             // for a Subagent the call that waited for it or a later prompt above it: opencode may
-            // still be working on anything else. The summary step of a compaction the user asked
+            // still be working on anything else. A written non-overflow automatic compaction after
+            // an answer holds the Turn open the same way until the run's next step or until the
+            // session stops being written. The summary step of a compaction the user asked
             // for ends the Turn itself where the run ended at it.
-            if open && ended.is_none() && is_in_turn(&message.body) {
-                let mut later = messages[index + 1..]
-                    .iter()
-                    .filter(|message| turn_part(message).is_some());
+            let after_live_answer = last_step.is_some_and(is_live_answer);
+            let continued_here =
+                open && ended.is_none() && after_live_answer && is_non_overflow_auto(&message.body);
+            if continued_here {
+                continued_by_summary = true;
+            }
+            if open && ended.is_none() && (is_in_turn(&message.body) || continued_here) {
+                let mut later = messages[index + 1..].iter().filter(|message| {
+                    turn_part(message).is_some()
+                        || after_live_answer && is_non_overflow_auto(&message.body)
+                });
                 let answer = match &message.body {
                     Body::Assistant(step) if is_answer(step) => Some(step),
                     _ => None,
@@ -863,7 +909,9 @@ impl Teller<'_> {
                                         joins_run(next, step, next_step.is_some())
                                     });
                                     !next_joins
-                                        && (died_before_next || run.is_some() && !next_unanswered)
+                                        && (died_before_next
+                                            || run.is_some() && !next_unanswered
+                                            || continued_by_summary && !next.by_v1)
                                         || run_end.is_some_and(|end| next.created >= end)
                                 }
                             }
@@ -885,6 +933,7 @@ impl Teller<'_> {
                             self.is_over()
                                 || !self.may_go_on
                                     && (run.is_some()
+                                        || continued_by_summary
                                         || unanswered
                                         || cut_off
                                         || self.is_prompted_past())
@@ -909,9 +958,12 @@ impl Teller<'_> {
     }
 
     /// Whether opencode's process died during a step, going by when the next one was made. A step
-    /// that is still running has no other after it, though it can have a queued prompt.
+    /// that is still running has no other after it, though it can have a queued prompt. A step
+    /// that 1.x wrote in a session that 2.x has imported is never running, as 1.x runs none of
+    /// them once 2.x has imported its session, even before 2.x writes the first step of its run.
     fn is_abandoned(&self, step: &Assistant, next_step: Option<i64>) -> bool {
-        step.completed_at.is_none() && (!self.may_go_on || next_step.is_some())
+        let imported_from_1x = !self.source.session.is_v1 && step.v1_end.is_some();
+        step.completed_at.is_none() && (!self.may_go_on || next_step.is_some() || imported_from_1x)
     }
 
     /// When 1.x last wrote `message`, a step, or one of its parts. `None` if that says nothing
