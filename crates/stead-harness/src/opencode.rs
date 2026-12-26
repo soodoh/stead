@@ -28,9 +28,11 @@
 //!   session that 2.x has imported reads the same, going by 1.x's rows. A 2.x fork's copy of the
 //!   step has no 1.x row, so there the next prompt stays in its Turn, and one that only called
 //!   `bash` reads as a command.
-//! - In 1.x, a compaction that opencode starts itself is part of the Turn. Until it writes its
-//!   summary, its summary step ends or holds open the Turn as another step would, with none of
-//!   its text told. One that the user asked for opens no Turn. It ends one at its summary step if
+//! - In 1.x, a compaction that opencode starts itself is part of the Turn. Its summary step ends or
+//!   holds open the Turn as another step would, with none of its text told; once a non-overflow
+//!   automatic compaction writes its summary after an answer, it keeps the Turn open until the
+//!   run's next step (or ends it as the answer did if opencode stopped writing). One that the user
+//!   asked for opens no Turn. It ends one at its summary step if
 //!   its run had not stopped (during or after a step that called a tool with none turned down, or
 //!   during or after a compaction for an overflowed step that wrote its summary), if the run took
 //!   the request while an earlier compaction still ran, or if it leaves a prompt or report
@@ -46,8 +48,9 @@
 //!   came after that step: an imported session then reads the summary step from 1.x's rows, so the
 //!   run ends after that message as in 1.x. When opencode started one after an answer (with no call
 //!   turned down and no later prompt, waking report, or manual compaction ending its run) and its
-//!   summary step wrote no summary, an imported session reads the summary step from 1.x's rows so
-//!   the Turn reads as in 1.x. When a later prompt or waking report runs an automatic compaction
+//!   summary step wrote no summary or wrote a non-overflow summary, an imported session reads the
+//!   summary step from 1.x's rows so the Turn reads as in 1.x (ending as the answer did when the
+//!   import is no longer writing it). When a later prompt or waking report runs an automatic compaction
 //!   that wrote no summary, or a compaction that the user asked for, before its first step, an
 //!   imported session reads the summary step from 1.x's rows too, so that Turn ends (or stays open
 //!   if opencode died) as in 1.x. When the user asked for one during or after a step that called a
@@ -56,10 +59,10 @@
 //!   step from 1.x's rows so the Turn ends (or stays open if opencode died) as in 1.x. Any 1.x
 //!   `summary: true` step that 2.x kept (such as a redone compaction's) is read from 1.x's rows
 //!   too, so none of its text or parts is told and a redone manual compaction ends its Turn as in
-//!   1.x. Once 2.x has imported the session, an answer's Turn reads as the answer left
-//!   it if the compaction after it wrote its summary, followed a prompt or waking report sent after
-//!   the answer ended, or was asked for by the user without also following a post-answer report
-//!   after an in-step message.
+//!   1.x. Once 2.x has imported the session, an answer's Turn reads as the answer left it if the
+//!   compaction after it wrote an overflow summary, wrote a non-overflow summary followed by
+//!   nothing, followed a prompt or waking report sent after the answer ended, or was asked for by
+//!   the user without also following a post-answer report after an in-step message.
 //! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
 //!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt

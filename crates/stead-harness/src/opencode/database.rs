@@ -97,9 +97,19 @@ enum V1Kind {
 struct CompactionRequest {
     /// Whether the user asked for it, rather than opencode, which then goes on with its run.
     is_asked: bool,
+    /// Whether opencode started it itself (`auto: true`).
+    is_auto: bool,
+    /// Whether it was for a context overflow (`overflow: true`).
+    overflow: bool,
     /// The first message of those that 1.x keeps after the summary. 1.x saves it even if the
     /// summary step failed, but not if the user stopped it.
     tail_start: Option<String>,
+}
+
+impl CompactionRequest {
+    fn is_non_overflow_auto(&self) -> bool {
+        self.is_auto && !self.overflow
+    }
 }
 
 impl V1Message {
@@ -109,6 +119,8 @@ impl V1Message {
             V1Kind::User {
                 request: request.map(|part| CompactionRequest {
                     is_asked: part.data["auto"] == false,
+                    is_auto: part.data["auto"] == true,
+                    overflow: part.data["overflow"] == true,
                     tail_start: part.data["tail_start_id"].as_str().map(str::to_owned),
                 }),
             }
@@ -147,18 +159,32 @@ impl V1Message {
     }
 }
 
-/// When the compaction that a 1.x summary step is of was asked for, if the user asked for it. Its
-/// run took the step on `parent`, which requests the compaction itself unless the run does it
-/// again, or had got another user message after the request. `before` is what the session holds
-/// before the step.
-fn asked_at(before: &[V1Message], parent: &str) -> Option<i64> {
+/// The compaction request that a 1.x summary step on `parent` is for, going by what the session
+/// holds `before` the step.
+fn compaction_request<'a>(
+    before: &'a [V1Message],
+    parent: &str,
+) -> Option<(&'a V1Message, &'a CompactionRequest)> {
     let parent_message = before.iter().find(|message| message.id == parent)?;
     let requesting = match parent_message.request() {
         Some(_) => parent_message,
         None => request_to_do(before, parent)?,
     };
-    let is_asked = requesting.request().is_some_and(|request| request.is_asked);
-    is_asked.then_some(requesting.created)
+    Some((requesting, requesting.request()?))
+}
+
+/// When the compaction that a 1.x summary step is of was asked for, if the user asked for it. Its
+/// run took the step on `parent`, which requests the compaction itself unless the run does it
+/// again, or had got another user message after the request. `before` is what the session holds
+/// before the step.
+fn asked_at(before: &[V1Message], parent: &str) -> Option<i64> {
+    let (requesting, request) = compaction_request(before, parent)?;
+    request.is_asked.then_some(requesting.created)
+}
+
+/// Whether a 1.x summary step on `parent` is for a non-overflow automatic compaction.
+fn is_non_overflow_auto(before: &[V1Message], parent: &str) -> bool {
+    compaction_request(before, parent).is_some_and(|(_, request)| request.is_non_overflow_auto())
 }
 
 /// The request that a 1.x run takes next when its last user message is `parent`, picked from what
@@ -252,7 +278,10 @@ fn read_asked_summary(
         Some(ended_at)
             if went_on_to_answer(v1_messages, asked.v1_index, &asked.parent, ended_at) =>
         {
-            Body::SummaryInRun { ended_at }
+            Body::SummaryInRun {
+                ended_at,
+                continues_answer: false,
+            }
         }
         Some(_) => Body::CompactionEnd { completes },
         // One that still runs, or wrote no summary, is a step of the Turn: it says that the
@@ -273,7 +302,7 @@ impl AskedSummary {
             stops_at: run_end_after_summary(&self.data),
         };
         read_asked_summary(before, v1_messages, &asked, ended_at, || {
-            v1_body(self.data, self.parts)
+            v1_body(self.data, self.parts, false)
         })
     }
 }
@@ -349,8 +378,12 @@ pub(super) enum Body {
     },
     /// A summary step of a 1.x compaction that wrote its summary inside a run: one that opencode
     /// started itself, or one that the user asked for after which the run went on. It has no
-    /// event, and shows that the run was still going when it ended.
-    SummaryInRun { ended_at: i64 },
+    /// event, and shows that the run was still going when it ended. `continues_answer` is set for
+    /// a non-overflow automatic compaction, whose run goes on past a preceding answer step.
+    SummaryInRun {
+        ended_at: i64,
+        continues_answer: bool,
+    },
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -422,11 +455,12 @@ struct OnlyInV1 {
 
 /// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
 /// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step,
-/// unwritten automatic summaries that stopped a step's run after a prompt or report came, unwritten
-/// automatic summaries after an answer with no call turned down that no later prompt, waking
-/// report, or asked compaction ended, and dropped summaries of a later run before its first step —
-/// asked summaries and unwritten automatic summaries) restored at their original `(created, id)`
-/// position, and the 1.x message index used to read kept and restored asked-compaction summaries.
+/// unwritten automatic summaries that stopped a step's run after a prompt or report came, written
+/// non-overflow and unwritten automatic summaries after an answer with no call turned down that no
+/// later prompt, waking report, or asked compaction ended, and dropped summaries of a later run
+/// before its first step — asked summaries and unwritten automatic summaries) restored at their
+/// original `(created, id)` position, and the 1.x message index used to read kept and restored
+/// asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -457,6 +491,9 @@ struct V1Row {
 struct V1Summary {
     /// Whether 1.x recorded a `finish` and no `error`.
     wrote_summary: bool,
+    /// Whether its compaction request is a non-overflow automatic compaction (`auto: true`,
+    /// `overflow != true`).
+    continues_answer: bool,
     /// 1.x's `finish` and `error`, used when decoding an unwritten summary directly from 1.x.
     finish: Option<String>,
     error: Option<Failure>,
@@ -880,6 +917,7 @@ impl<'a> Database<'a> {
                             }
                             AskedSummaryOutcome::SummaryInRun { ended_at } => Body::SummaryInRun {
                                 ended_at: *ended_at,
+                                continues_answer: false,
                             },
                             AskedSummaryOutcome::Quiet | AskedSummaryOutcome::DuplicateSummary => {
                                 Body::Quiet
@@ -957,7 +995,12 @@ impl<'a> Database<'a> {
                         Some((parent.to_owned(), asked_at(&v1_messages, parent)?))
                     });
                     let body = match asked {
-                        None => v1_body(data, parts),
+                        None => {
+                            let continues_answer = message
+                                .summary_on()
+                                .is_some_and(|parent| is_non_overflow_auto(&v1_messages, parent));
+                            v1_body(data, parts, continues_answer)
+                        }
                         Some((parent, asked_at)) => {
                             asked_summaries.push(AskedSummary {
                                 index: messages.len(),
@@ -982,7 +1025,7 @@ impl<'a> Database<'a> {
                     {
                         Some((row, summary)) => read_summary(row, summary, false, &messages),
                         None => {
-                            let mut body = v1_body(data, parts);
+                            let mut body = v1_body(data, parts, false);
                             if let Body::Assistant(step) = &mut body
                                 && let Some(row) = &v1_row
                             {
@@ -1606,6 +1649,8 @@ impl<'a> Database<'a> {
                     {
                         slot.insert(CompactionRequest {
                             is_asked: part.is_asked,
+                            is_auto: part.is_auto,
+                            overflow: part.overflow,
                             tail_start: part.tail_start,
                         });
                         if part.is_auto {
@@ -1718,7 +1763,8 @@ impl<'a> Database<'a> {
         // automatic compaction's summary after a `tool-calls` step has no `time.completed`, when an
         // automatic compaction stopped the run of a step that a prompt or report came after, when
         // an automatic compaction's summary after an answer (with no call turned down and no later
-        // prompt, waking report, or asked compaction ending its run) wrote no summary, or when a
+        // prompt, waking report, or asked compaction ending its run) wrote no summary or wrote a
+        // non-overflow summary, or when a
         // later run runs an asked compaction or an unwritten automatic compaction before its first
         // step. Every other summary stays in `session_message`, records its `V1Summary` metadata,
         // and carries an `AskedSummaryOutcome` when applicable.
@@ -1792,10 +1838,16 @@ impl<'a> Database<'a> {
                     })
                 });
                 let asked = asked_meta.as_ref().map(|asked| asked.asked_at);
+                let continues_answer = asked_meta.is_none()
+                    && message
+                        .summary_parent
+                        .as_deref()
+                        .is_some_and(|parent| is_non_overflow_auto(&v1_messages[..index], parent));
                 summaries.insert(
                     message.id.clone(),
                     V1Summary {
                         wrote_summary,
+                        continues_answer,
                         finish: message.finish.clone(),
                         error: message.error.clone(),
                         asked: asked_meta,
@@ -1941,6 +1993,12 @@ impl<'a> Database<'a> {
                             && mark_overflow_explained(&mut after_step, target.id)
                         {
                             tracker.mark_summarized_overflow();
+                        } else if !overflow
+                            && !is_kept
+                            && message.ended.is_some()
+                            && tracker.restores_answer_summary()
+                        {
+                            dropped_summaries.push(message.as_dropped_row());
                         }
                         tracker.advance_seen(message.ended);
                     } else if tracker.restores_answer_summary() {
@@ -2399,7 +2457,10 @@ fn imported_summary_body(v1_row: &V1Row, summary: &V1Summary) -> Body {
     if summary.wrote_summary {
         return v1_row
             .ended
-            .map_or(Body::Quiet, |ended_at| Body::SummaryInRun { ended_at });
+            .map_or(Body::Quiet, |ended_at| Body::SummaryInRun {
+                ended_at,
+                continues_answer: summary.continues_answer,
+            });
     }
     let mut step = Assistant {
         parts: Vec::new(),
@@ -2643,7 +2704,7 @@ impl From<V1Error> for Failure {
     }
 }
 
-fn v1_body(data: Value, parts: Vec<PartRow<Value>>) -> Body {
+fn v1_body(data: Value, parts: Vec<PartRow<Value>>, continues_answer: bool) -> Body {
     #[derive(Deserialize)]
     struct Step {
         finish: Option<String>,
@@ -2691,9 +2752,10 @@ fn v1_body(data: Value, parts: Vec<PartRow<Value>>) -> Body {
                 summary: true,
                 finish: Some(_),
                 error: None,
-            }) => {
-                completed_at(&data).map_or(Body::Quiet, |ended_at| Body::SummaryInRun { ended_at })
-            }
+            }) => completed_at(&data).map_or(Body::Quiet, |ended_at| Body::SummaryInRun {
+                ended_at,
+                continues_answer,
+            }),
             Ok(step) => {
                 // A summary step without one is a step of the Turn all the same: it says how the
                 // run ended, or that it still goes on. What it wrote isn't told.
