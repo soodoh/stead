@@ -160,7 +160,7 @@ pub fn record_events(
         if event.scope.is_none()
             && let Some(anchor) = &event.anchor
         {
-            harness_sessions::set_last_anchor(tx, thread_id, anchor)?;
+            harness_sessions::advance_last_anchor(tx, thread_id, anchor)?;
         }
     }
     ids.check()?;
@@ -782,5 +782,63 @@ mod tests {
             index::publish(tx, thread_id, profiles, at(2_000))
         });
         assert_eq!(fixture.record_in_index()["state"], "setup_failed");
+    }
+
+    #[test]
+    fn agy_step_last_anchor_advances_monotonically_without_regressing_on_late_events() {
+        use stead_harness::MessageId;
+        use stead_protocol::thread_log::HarnessAnchor;
+
+        let fixture = Fixture::new();
+        let make_msg = |id: &str, step: &str| Event {
+            scope: None,
+            anchor: Some(Anchor::agy_step_index(step)),
+            kind: EventKind::AssistantMessageStarted {
+                message_id: MessageId::new(id),
+            },
+        };
+        let events = vec![
+            make_msg("m-5", "5"),
+            // Late-arriving live *Started at an older step keeps its own item anchor without
+            // regressing `harness_sessions.last_anchor`.
+            make_msg("m-4", "4"),
+        ];
+        fixture.write(move |tx, thread_id, profiles| {
+            record_events(tx, thread_id, &events, false, profiles, at(2_000))
+        });
+        let session = fixture
+            .database
+            .read(|c| harness_sessions::current(c, &fixture.thread_id))
+            .unwrap();
+        assert_eq!(session.last_anchor, Some(Anchor::agy_step_index("5")));
+
+        let (_, items) = fixture
+            .database
+            .read(|c| thread_log::snapshot(c, &fixture.thread_id))
+            .unwrap()
+            .unwrap();
+        let anchors: Vec<Option<&HarnessAnchor>> = items
+            .as_slice()
+            .iter()
+            .map(|item| item.anchor.as_ref())
+            .collect();
+        assert_eq!(
+            anchors,
+            vec![
+                Some(&HarnessAnchor::new("5")),
+                Some(&HarnessAnchor::new("4")),
+            ]
+        );
+
+        // Numeric comparison: step 10 > step 5, and step 9 < step 10 must not regress from 10.
+        let more = vec![make_msg("m-10", "10"), make_msg("m-9", "9")];
+        fixture.write(move |tx, thread_id, profiles| {
+            record_events(tx, thread_id, &more, false, profiles, at(2_100))
+        });
+        let session = fixture
+            .database
+            .read(|c| harness_sessions::current(c, &fixture.thread_id))
+            .unwrap();
+        assert_eq!(session.last_anchor, Some(Anchor::agy_step_index("10")));
     }
 }

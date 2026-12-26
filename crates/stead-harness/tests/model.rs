@@ -69,6 +69,7 @@ fn capabilities_serialize_as_sorted_snake_case_list() {
         Capability::AutoAcceptEditsAccess,
         Capability::ReportsSteerRead,
         Capability::WithdrawSteer,
+        Capability::StopEndsBackgroundWork,
         Capability::Interrupt,
         Capability::Streaming,
     ]);
@@ -80,6 +81,7 @@ fn capabilities_serialize_as_sorted_snake_case_list() {
             "withdraw_steer",
             "reports_steer_read",
             "auto_accept_edits_access",
+            "stop_ends_background_work",
             "rewind"
         ]),
     );
@@ -1363,6 +1365,9 @@ fn sign_in_one_shot_and_probe_requests_carry_the_profile() {
         env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
         home_dir: Some(PathBuf::from("/homes/work")),
         api_key: None,
+        auth_method: None,
+        gcp_project: None,
+        gcp_location: None,
     };
     assert_json_roundtrip(
         &SignInLaunchRequest {
@@ -1383,6 +1388,26 @@ fn sign_in_one_shot_and_probe_requests_carry_the_profile() {
             profile: LaunchProfile::default(),
         },
         json!({ "cwd": "/repo" }),
+    );
+    let agy_profile = LaunchProfile {
+        auth_method: Some(stead_harness::AgyAuth::AgentPlatform),
+        gcp_project: Some("my-proj".to_owned()),
+        gcp_location: Some("us-central1".to_owned()),
+        api_key: Some("k".to_owned()),
+        ..LaunchProfile::default()
+    };
+    assert_json_roundtrip(
+        &SignInLaunchRequest {
+            cwd: PathBuf::from("/repo"),
+            profile: agy_profile,
+        },
+        json!({
+            "cwd": "/repo",
+            "api_key": "k",
+            "auth_method": "agent_platform",
+            "gcp_project": "my-proj",
+            "gcp_location": "us-central1"
+        }),
     );
     assert_json_roundtrip(
         &OneShotLaunchRequest {

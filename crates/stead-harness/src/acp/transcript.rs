@@ -17,6 +17,30 @@ const UNCLAIMED_OUTPUT: usize = 64 * 1024;
 /// Turn. The state is saved again and again, so it can't keep them all.
 const REMEMBERED: usize = 256;
 
+/// How a streamed message's `messageId` turns into a Harness [`Anchor`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum AnchorMode {
+    #[default]
+    None,
+    AcpMessageId,
+    /// Antigravity encodes the session step index as `step-<N>`.
+    AgyStepIndex,
+}
+
+impl AnchorMode {
+    fn anchor(self, message_id: &str) -> Option<Anchor> {
+        match self {
+            Self::None => None,
+            Self::AcpMessageId => Some(Anchor::acp_message_id(message_id)),
+            Self::AgyStepIndex => {
+                let digits = message_id.strip_prefix("step-")?;
+                let step = digits.parse::<u64>().ok()?;
+                Some(Anchor::agy_step_index(step.to_string()))
+            }
+        }
+    }
+}
+
 /// What the agent has reported so far, as far as later updates can refer to it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Transcript {
@@ -221,13 +245,13 @@ impl Transcript {
     }
 
     /// Takes a change of a message's text. A message without an id goes on until something
-    /// else comes. `is_anchor` says whether its id names it in the Harness session.
+    /// else comes. `anchor_mode` says whether and how its id names it in the Harness session.
     pub(super) fn text(
         &mut self,
         kind: BlockKind,
         message_id: Option<String>,
         change: Change<String>,
-        is_anchor: bool,
+        anchor_mode: AnchorMode,
         events: &mut Vec<Event>,
     ) {
         let is_open = self
@@ -286,10 +310,7 @@ impl Transcript {
         };
         if let Some(part_id) = part_id {
             self.close_text(events);
-            let anchor = message_id
-                .as_ref()
-                .filter(|_| is_anchor)
-                .map(Anchor::acp_message_id);
+            let anchor = message_id.as_deref().and_then(|id| anchor_mode.anchor(id));
             events.push(Event {
                 scope: None,
                 anchor: anchor.clone(),

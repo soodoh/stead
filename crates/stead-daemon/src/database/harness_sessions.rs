@@ -11,7 +11,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use stead_harness::{Anchor, Capabilities, Capability, NativeSessionId, StateBlob};
+use stead_harness::{Anchor, AnchorKind, Capabilities, Capability, NativeSessionId, StateBlob};
 use stead_holder::paths::HolderId;
 use stead_protocol::Timestamp;
 use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand};
@@ -383,6 +383,32 @@ pub fn set_last_anchor(
     tx.prepare_cached(current!("UPDATE harness_sessions SET last_anchor = ?2"))?
         .execute(params![thread_id.as_str(), json::encode(anchor)?])?;
     Ok(())
+}
+
+/// Advances the last Harness-native anchor seen on an unscoped event of a Thread's current Harness
+/// session, refusing to regress an existing numeric [`AnchorKind::AgyStepIndex`] anchor backwards.
+pub fn advance_last_anchor(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    anchor: &Anchor,
+) -> rusqlite::Result<()> {
+    if anchor.kind == AnchorKind::AgyStepIndex
+        && let Ok(new_step) = anchor.value.parse::<u64>()
+    {
+        let existing: Option<Anchor> = tx
+            .prepare_cached(current!("SELECT last_anchor FROM harness_sessions"))?
+            .query_row([thread_id.as_str()], |row| json::get_optional(row, 0))
+            .optional()?
+            .flatten();
+        if let Some(current) = existing
+            && current.kind == AnchorKind::AgyStepIndex
+            && let Ok(current_step) = current.value.parse::<u64>()
+            && (new_step < current_step || current == *anchor)
+        {
+            return Ok(());
+        }
+    }
+    set_last_anchor(tx, thread_id, anchor)
 }
 
 /// Records or clears the pending Claude Rewind cut on a Thread's current Harness session.

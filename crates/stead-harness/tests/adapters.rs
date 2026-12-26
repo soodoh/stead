@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 use stead_harness::acp::AcpAdapter;
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
+use stead_harness::agy::AgyAdapter;
 use stead_harness::capabilities::{AccessLevel, Capability};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::event::{Event, EventKind, NativeSessionId};
@@ -20,7 +21,55 @@ use crate::impl_scan::{implementors, name_of};
 ///
 /// The Harness output in the entries is trimmed from what `claude -p` 2.1.348 and
 /// `pi --mode rpc` 1.10.0 write.
-const ADAPTERS: &[fn() -> String] = &[acp, claude, pi];
+const ADAPTERS: &[fn() -> String] = &[acp, agy, claude, pi];
+
+fn agy() -> String {
+    let launch = HeadlessLaunchRequest::new_session("/work").with_binary("agy");
+    let init = json!({
+        "jsonrpc": "2.0", "id": 0, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": {"resume": {}, "fork": {}},
+                "_meta": {"antigravity": {"systemPrompt": {"append": true}}},
+            },
+            "agentInfo": {"name": "Antigravity ACP Server", "version": "1.6.4"},
+        },
+    });
+    let opened = json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "sess-1"}});
+    let approval = json!({
+        "jsonrpc": "2.0", "id": 10, "method": "session/request_permission", "params": {
+            "sessionId": "sess-1",
+            "toolCall": {"toolCallId": "call-1", "title": "Run command", "kind": "execute", "status": "pending"},
+            "options": [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Reject", "kind": "reject_once"},
+            ],
+        },
+    });
+    let question = json!({
+        "jsonrpc": "2.0", "id": 11, "method": "elicitation/create", "params": {
+            "mode": "form",
+            "sessionId": "sess-1",
+            "message": "The agent has 1 question.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {"type": "string", "title": "Color?", "oneOf": [{"const": "1", "title": "Red"}]},
+                    "q1_other": {"type": "string", "title": "Other", "description": "Optional free-form answer to: Color?"},
+                },
+            },
+        },
+    });
+    check_adapter(Entry {
+        adapter: AgyAdapter::new("/work", launch.session.clone()).unwrap(),
+        launch,
+        opening: &[
+            (Capability::Approvals, vec![init, opened, approval]),
+            (Capability::Questions, vec![question]),
+        ],
+    })
+}
 
 fn acp() -> String {
     let launch = HeadlessLaunchRequest::new_session("/work").with_binary("some-agent");

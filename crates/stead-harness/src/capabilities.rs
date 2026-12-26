@@ -74,6 +74,8 @@ pub enum Capability {
     BackgroundSubagent,
     /// Stops a single entry of the Background work.
     StopBackgroundWork,
+    /// Stopping a running Turn also ends the Harness's Background work.
+    StopEndsBackgroundWork,
     /// Takes a message for a running Subagent.
     SteerSubagent,
     /// Rewinds a session natively.

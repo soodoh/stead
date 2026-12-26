@@ -50,6 +50,14 @@ pub(super) fn agent(answer: &Value) -> serde_json::Result<Agent> {
     let (name, version) = answer.agent_info.map_or((None, None), |info| {
         (Some(info.title.unwrap_or(info.name)), Some(info.version))
     });
+    let takes_agy_instructions = capabilities
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("antigravity"))
+        .and_then(|agy| agy.get("systemPrompt"))
+        .and_then(|sp| sp.get("append"))
+        .and_then(Value::as_bool)
+        == Some(true);
     Ok(Agent {
         name,
         version,
@@ -62,6 +70,7 @@ pub(super) fn agent(answer: &Value) -> serde_json::Result<Agent> {
         forks: session.fork.is_some(),
         renames: session.title.is_some(),
         takes_instructions: session.system_prompt.is_some(),
+        takes_agy_instructions,
     })
 }
 

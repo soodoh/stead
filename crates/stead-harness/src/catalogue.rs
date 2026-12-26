@@ -46,8 +46,8 @@ pub struct Harness {
 /// Where a Harness keeps its home directory.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HomeDir {
-    /// The environment variable that names it.
-    pub variable: &'static str,
+    /// The environment variable that names it, when the Harness honors one.
+    pub variable: Option<&'static str>,
     /// Where it is without the variable, from the user's home directory.
     pub default: &'static str,
 }
@@ -68,7 +68,7 @@ pub const HARNESSES: &[Harness] = &[
         args: &[],
         env: &[],
         home: Some(HomeDir {
-            variable: "CLAUDE_CONFIG_DIR",
+            variable: Some("CLAUDE_CONFIG_DIR"),
             default: ".claude",
         }),
     },
@@ -80,28 +80,32 @@ pub const HARNESSES: &[Harness] = &[
         args: &[],
         env: &[],
         home: Some(HomeDir {
-            variable: "PI_CODING_AGENT_DIR",
+            variable: Some("PI_CODING_AGENT_DIR"),
             default: ".pi/agent",
         }),
     },
-    acp(
-        "agy",
-        "Antigravity",
-        "agy",
-        &["acp", "--process-per-session"],
-    ),
+    Harness {
+        // AgyAdapter supplies `acp --process-per-session` and `--gemini-dir` itself so one-shot
+        // (`agy -p`) and probe (`agy usage`) launches don't inherit ACP flags. `agy` ignores
+        // `GEMINI_HOME` and always defaults to `$HOME/.gemini`.
+        home: Some(HomeDir {
+            variable: None,
+            default: ".gemini",
+        }),
+        ..acp("agy", "Antigravity", "agy", &[])
+    },
     acp("gemini", "Gemini CLI", "gemini", &["--acp"]),
     Harness {
         // It keeps its sessions in `opencode` there.
         home: Some(HomeDir {
-            variable: "XDG_DATA_HOME",
+            variable: Some("XDG_DATA_HOME"),
             default: ".local/share",
         }),
         ..acp("opencode", "opencode", "opencode", &["acp"])
     },
     Harness {
         home: Some(HomeDir {
-            variable: "COPILOT_HOME",
+            variable: Some("COPILOT_HOME"),
             default: ".copilot",
         }),
         ..acp("copilot", "Copilot CLI", "copilot", &["--acp"])
@@ -111,7 +115,7 @@ pub const HARNESSES: &[Harness] = &[
     acp("amp", "Amp", "amp-acp", &[]),
     Harness {
         home: Some(HomeDir {
-            variable: "CODEX_HOME",
+            variable: Some("CODEX_HOME"),
             default: ".codex",
         }),
         ..acp("codex", "Codex", "codex-acp", &[])
@@ -124,7 +128,7 @@ pub const HARNESSES: &[Harness] = &[
     acp("kiro", "Kiro", "kiro-cli", &["acp"]),
     Harness {
         home: Some(HomeDir {
-            variable: "FX_HOME",
+            variable: Some("FX_HOME"),
             default: ".fx",
         }),
         ..acp("fx", "fx", "fx", &["acp"])

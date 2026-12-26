@@ -22,7 +22,7 @@ const EXPECTED_ACP_ENTRIES: &[ExpectedAcp<'_>] = &[
         &["acp"],
         &[],
         Some(HomeDir {
-            variable: "XDG_DATA_HOME",
+            variable: Some("XDG_DATA_HOME"),
             default: ".local/share",
         }),
     ),
@@ -32,7 +32,7 @@ const EXPECTED_ACP_ENTRIES: &[ExpectedAcp<'_>] = &[
         &["--acp"],
         &[],
         Some(HomeDir {
-            variable: "COPILOT_HOME",
+            variable: Some("COPILOT_HOME"),
             default: ".copilot",
         }),
     ),
@@ -45,7 +45,7 @@ const EXPECTED_ACP_ENTRIES: &[ExpectedAcp<'_>] = &[
         &[],
         &[],
         Some(HomeDir {
-            variable: "CODEX_HOME",
+            variable: Some("CODEX_HOME"),
             default: ".codex",
         }),
     ),
@@ -64,7 +64,7 @@ const EXPECTED_ACP_ENTRIES: &[ExpectedAcp<'_>] = &[
         &["acp"],
         &[],
         Some(HomeDir {
-            variable: "FX_HOME",
+            variable: Some("FX_HOME"),
             default: ".fx",
         }),
     ),

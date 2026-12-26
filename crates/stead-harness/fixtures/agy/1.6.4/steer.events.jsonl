@@ -1,0 +1,25 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.6.4","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","plan_mode","set_model","set_effort","stop_ends_background_work","fork","system_prompt"]}
+{"type":"mode_changed","access_level":"supervised","plan_mode":false}
+{"type":"model_changed","model":"gemini-4-neon","effort":"high"}
+{"type":"commands_changed","commands":[{"name":"compact","kind":"command","description":"Compact the conversation."},{"name":"plan","kind":"command","description":"Plan before executing."}]}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run sleep"}]}
+{"type":"context_usage","used_tokens":0,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"reasoning_started","reasoning_id":"step-1"}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"reasoning_delta","reasoning_id":"step-1","delta":"Thinking before command."}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"reasoning_finished","reasoning_id":"step-1"}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_message_started","message_id":"step-1"}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_text_delta","message_id":"step-1","delta":"Running command now."}
+{"type":"context_usage","used_tokens":15,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_message_finished","message_id":"step-1"}
+{"type":"tool_call_started","call_id":"00000000-0000-4000-8000-000000000002","tool_name":"run_command","tool_kind":"command","input":{"CommandLine":"sleep 1 && echo DONE_CMD","WaitMsBeforeAsync":5000,"toolSummary":"Sleep command"},"title":"sleep 1 && echo DONE_CMD"}
+{"type":"title_changed","title":"Steer"}
+{"type":"tool_output_delta","call_id":"00000000-0000-4000-8000-000000000002","delta":"Command exited with code 0.\n\nCommand output:\nDONE_CMD\r\n"}
+{"type":"tool_call_finished","call_id":"00000000-0000-4000-8000-000000000002","status":"completed","result":{"output":"Command exited with code 0.\n\nCommand output:\nDONE_CMD\r\n","exit_code":0}}
+{"anchor":{"kind":"agy_step_index","value":"4"},"type":"assistant_message_started","message_id":"step-4"}
+{"anchor":{"kind":"agy_step_index","value":"4"},"type":"assistant_text_delta","message_id":"step-4","delta":"Handled steer after command finished."}
+{"type":"context_usage","used_tokens":15,"window_tokens":1048576}
+{"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Steer now"}]}
+{"anchor":{"kind":"agy_step_index","value":"4"},"type":"assistant_message_finished","message_id":"step-4"}
+{"type":"turn_usage","input_tokens":20,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":10,"model":"gemini-4-neon"}
+{"type":"turn_finished","outcome":{"type":"completed"}}
