@@ -6,7 +6,9 @@
 //! Environment index, which is also where its Tab's marks come from.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
+use ratatui::crossterm::event::KeyEvent;
 use stead_protocol::layout::{TabId, TabKind};
 use stead_protocol::request::RequestBody;
 use stead_protocol::stream::SubscriptionId;
@@ -15,8 +17,10 @@ use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalPalette, T
 use super::index::{Index, TerminalRecord, TerminalState};
 use super::{App, ConnectionState, Effect, Focus, Topic, ViewState};
 use crate::config::Osc52;
+use crate::keymap::{Context, SEQUENCE_TIME};
 use crate::render;
 use crate::render::terminal::Mirror;
+use crate::terminal_input;
 
 /// What a Tab has to say about a Terminal of its that doesn't show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,6 +51,9 @@ pub(crate) enum PaneState<'a> {
 pub(crate) struct Terminals {
     views: BTreeMap<TerminalId, AttachedView>,
     seen: BTreeMap<TerminalId, Seen>,
+    /// The one whose program was last told that it has the focus, if it wants to know, and not yet
+    /// that it has lost it.
+    focused: Option<TerminalId>,
 }
 
 /// A View of a Terminal that shows.
@@ -245,7 +252,8 @@ impl App {
         }
         // Steady would only refuse to attach those.
         shown.retain(|(id, _)| self.index.terminal(id).is_none_or(|it| it.attachable));
-        let mut effects = Vec::new();
+        // First, since a Pane that loses the focus may no longer show.
+        let mut effects = self.tell_focus();
         self.terminals.views.retain(|id, view| {
             let is_shown = shown.iter().any(|(it, _)| it == id);
             // One that is due gets its subscription first, so that it can be ended.
@@ -348,10 +356,91 @@ impl App {
 
     /// Whether the focused Terminal's program has ended.
     pub(super) fn is_on_ended_terminal(&self) -> bool {
-        let record = self
-            .focused_terminal()
-            .and_then(|id| self.index.terminal(id));
+        self.focused_terminal().is_some_and(|id| self.has_ended(id))
+    }
+
+    fn has_ended(&self, id: &TerminalId) -> bool {
+        let record = self.index.terminal(id);
         record.is_some_and(|record| matches!(record.state, TerminalState::Ended(_)))
+    }
+
+    /// Whether there is a program in this Terminal that can be sent something: its View has to be
+    /// attached, since the mirror has the modes to encode it for.
+    fn takes_input(&self, id: &TerminalId) -> bool {
+        let view = self.terminals.views.get(id);
+        view.is_some_and(|view| view.mirror.is_some()) && !self.has_ended(id)
+    }
+
+    /// Sends a Terminal's program what `encode` makes of its mirror, if that is anything.
+    fn send_input(
+        &mut self,
+        id: &TerminalId,
+        encode: impl FnOnce(&mut Mirror) -> Result<Vec<u8>, stead_vt::Error>,
+    ) -> Option<Effect> {
+        if !self.takes_input(id) {
+            return None;
+        }
+        let view = self.terminals.views.get_mut(id)?;
+        let subscription = view.subscription()?;
+        match encode(view.mirror.as_mut()?) {
+            Ok(bytes) => (!bytes.is_empty()).then_some(Effect::TerminalInput(subscription, bytes)),
+            Err(error) => {
+                self.fail(error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Types keys into the focused Terminal.
+    pub(super) fn type_keys(&mut self, keys: &[KeyEvent]) -> Option<Effect> {
+        let id = self.focused_terminal()?.clone();
+        self.send_input(&id, |mirror| {
+            let mut bytes = Vec::new();
+            for key in keys {
+                bytes.extend(terminal_input::key(mirror, *key)?);
+            }
+            Ok(bytes)
+        })
+    }
+
+    /// Lets time pass for the keys that are held back from the focused Terminal, since they may
+    /// start a sequence such as `C-\ C-n`, and types them once it was too long.
+    pub(super) fn type_held_keys(&mut self, passed: Duration) -> Option<Effect> {
+        if self.context() != Context::Terminal {
+            return None;
+        }
+        let keys = self.pending.wait(passed);
+        self.type_keys(&keys)
+    }
+
+    /// Pastes into the focused Terminal, after the keys that were held back from it.
+    pub(super) fn paste_in_terminal(&mut self, text: &str) -> Vec<Effect> {
+        let Some(id) = self.focused_terminal().cloned() else {
+            return Vec::new();
+        };
+        let held = self.type_held_keys(SEQUENCE_TIME);
+        let pasted = self.send_input(&id, |mirror| terminal_input::paste(mirror, text));
+        held.into_iter().chain(pasted).collect()
+    }
+
+    /// Tells the programs that ask for it which one has the focus, if that has changed. None has it
+    /// while another window does.
+    fn tell_focus(&mut self) -> Vec<Effect> {
+        // It wouldn't arrive.
+        if self.connection != ConnectionState::Connected {
+            return Vec::new();
+        }
+        let focused = self.focused_terminal().filter(|_| self.has_outer_focus);
+        let focused = focused.filter(|id| self.takes_input(id)).cloned();
+        if focused == self.terminals.focused {
+            return Vec::new();
+        }
+        let before = std::mem::replace(&mut self.terminals.focused, focused.clone());
+        let changes = [(before, false), (focused, true)];
+        let told = changes.into_iter().filter_map(|(id, gained)| {
+            self.send_input(&id?, |mirror| terminal_input::focus(mirror, gained))
+        });
+        told.collect()
     }
 
     /// Restarts the focused Terminal, or closes it, unless Steady was asked to already.

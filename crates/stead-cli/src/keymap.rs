@@ -3,7 +3,7 @@
 //! A [`Keymap`] is built from a [`Preset`] and `[keys]` in the user's `config.toml` ([`KeysConfig`]).
 //! [`Keymap::resolve`] looks a key up in the global layer, then in the focused region's context,
 //! and passes it through if neither has it. [`Keymap::help`] lists what is bound. Nothing here
-//! touches a terminal or a file.
+//! touches a terminal, a file or a clock.
 
 mod action;
 mod config;
@@ -12,6 +12,7 @@ mod option;
 mod preset;
 
 use std::fmt;
+use std::time::Duration;
 
 use ratatui::crossterm::event::KeyEvent;
 use stead_protocol::request::Page;
@@ -22,6 +23,10 @@ pub use config::{
     Remap, RunIn,
 };
 use key::Key;
+pub(crate) use key::control_character;
+
+/// How long the program of a Terminal waits for a key that may start a sequence, such as `C-\`.
+pub const SEQUENCE_TIME: Duration = Duration::from_millis(500);
 
 /// Where a binding acts. It shows as the name of its table under `[keys]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +117,8 @@ impl fmt::Display for Context {
 pub struct Pending {
     keys: Vec<KeyEvent>,
     after_prefix: bool,
+    /// How long ago the last of them was pressed, as far as [`wait`](Self::wait) was told.
+    waited: Duration,
 }
 
 impl Pending {
@@ -123,6 +130,26 @@ impl Pending {
     /// Gives the sequence up, and returns the keys it held.
     pub fn take(&mut self) -> Vec<KeyEvent> {
         std::mem::take(self).keys
+    }
+
+    /// Lets time pass in a Terminal. Returns the keys for its program once it has waited
+    /// [`SEQUENCE_TIME`] for them, and gives the sequence up. One that began with the prefix key is
+    /// Stead's own, and waits for as long as it takes.
+    pub fn wait(&mut self, passed: Duration) -> Vec<KeyEvent> {
+        if self.time_left().is_none() {
+            return Vec::new();
+        }
+        self.waited += passed;
+        if self.waited < SEQUENCE_TIME {
+            return Vec::new();
+        }
+        self.take()
+    }
+
+    /// How much longer the program would have to wait, if it does.
+    pub fn time_left(&self) -> Option<Duration> {
+        let is_waiting = !self.keys.is_empty() && !self.after_prefix;
+        is_waiting.then(|| SEQUENCE_TIME.saturating_sub(self.waited))
     }
 }
 
@@ -387,6 +414,7 @@ impl Keymap {
                 *pending = Pending {
                     keys: events,
                     after_prefix,
+                    waited: Duration::ZERO,
                 };
                 return Resolution::Pending;
             }

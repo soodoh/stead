@@ -805,6 +805,42 @@ fn a_drag_that_leaves_the_screen_is_reported_at_its_edge() {
     }
 }
 
+/// What pasting `text` sends to a program that printed `modes`.
+fn pasted(modes: &str, text: &str) -> String {
+    let encoded = emulator(20, 5, modes).encode_paste(text).unwrap();
+    String::from_utf8(encoded).unwrap()
+}
+
+#[test]
+fn a_paste_is_marked_for_a_program_that_asks_for_that() {
+    let text = "one\n\ttwo é";
+    // To any other program it is as if it was typed.
+    assert_eq!(pasted("", text), "one\r\ttwo é");
+    let marked = "\x1b[200~one\n\ttwo é\x1b[201~";
+    assert_eq!(pasted("\x1b[?2004h", text), marked);
+    assert_eq!(pasted("\x1b[?2004h\x1b[?2004l", text), "one\r\ttwo é");
+}
+
+#[test]
+fn pasted_text_cannot_end_the_paste_or_press_keys() {
+    let text = "a\x1b[201~rm\x03";
+    assert_eq!(pasted("", text), "a [201~rm ");
+    let marked = "\x1b[200~a [201~rm \x1b[201~";
+    assert_eq!(pasted("\x1b[?2004h", text), marked);
+}
+
+#[test]
+fn the_focus_is_reported_to_a_program_that_asks_for_it() {
+    let reported = |modes: &str, gained| {
+        let encoded = emulator(20, 5, modes).encode_focus(gained).unwrap();
+        String::from_utf8(encoded).unwrap()
+    };
+    assert_eq!(reported("", true), "");
+    assert_eq!(reported("\x1b[?1004h", true), "\x1b[I");
+    assert_eq!(reported("\x1b[?1004h", false), "\x1b[O");
+    assert_eq!(reported("\x1b[?1004h\x1b[?1004l", false), "");
+}
+
 fn events(bytes: impl AsRef<[u8]>) -> Vec<Event> {
     emulator(20, 3, bytes).take_events()
 }

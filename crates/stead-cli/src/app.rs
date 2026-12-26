@@ -30,7 +30,9 @@ mod terminal;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
 use stead_protocol::environment_index::IndexChange;
@@ -46,7 +48,9 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::composer::Composer;
 use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
-use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
+use crate::keymap::{
+    Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution, SEQUENCE_TIME,
+};
 use crate::render;
 use crate::render::conversation::Moving;
 use crate::render::folding::{Folds, has_ended};
@@ -83,9 +87,6 @@ const IDLE_TICK: Duration = Duration::from_millis(100);
 const TEXT_TICK: Duration = Duration::from_millis(33);
 const SHIMMER_TICK: Duration = Duration::from_millis(66);
 const SLOW_TICK: Duration = Duration::from_millis(200);
-
-/// What a focused Terminal can't do yet (#260).
-const TYPING: &str = "Typing into a Terminal";
 
 /// The message that has the agent carry out the plan it proposed.
 const IMPLEMENT: &str = "Implement the plan.";
@@ -127,6 +128,9 @@ pub enum Effect {
     Unsubscribe(SubscriptionId),
     /// Tell Steady that the View attached to a Terminal under this subscription has this size now.
     ResizeTerminal(SubscriptionId, TerminalSize),
+    /// Send these bytes to the program in the Terminal that a View is attached to under this
+    /// subscription.
+    TerminalInput(SubscriptionId, Vec<u8>),
     /// Make this change to the client state on disk.
     Remember(Memory),
     /// Make this change to `config.toml`.
@@ -509,6 +513,8 @@ pub struct App {
     /// The open Thread, if the View is one.
     thread: Option<OpenThread>,
     focus: Focus,
+    /// Whether the terminal that `stead` runs in has the focus, as far as it tells.
+    has_outer_focus: bool,
     selection: Option<Entry>,
     /// The keys of a sequence that isn't complete.
     pending: Pending,
@@ -579,6 +585,7 @@ impl App {
             left_for_new_thread: None,
             thread: None,
             focus: Focus::Composer,
+            has_outer_focus: true,
             selection: None,
             pending: Pending::default(),
             popup: None,
@@ -666,12 +673,15 @@ impl App {
 
     /// How long after a tick the next one is due.
     pub fn tick_after(&self) -> Duration {
-        match (self.moving(), self.motion()) {
+        let after = match (self.moving(), self.motion()) {
             (None, _) => IDLE_TICK,
             (Some(Moving::Text), Motion::Full) => TEXT_TICK,
             (_, Motion::Full) | (Some(Moving::Text), Motion::Reduced) => SHIMMER_TICK,
             (_, Motion::Reduced | Motion::Off) => SLOW_TICK,
-        }
+        };
+        let is_typing = self.context() == Context::Terminal;
+        let held = self.pending.time_left().filter(|_| is_typing);
+        held.map_or(after, |left| after.min(left))
     }
 
     fn motion(&self) -> Motion {
@@ -735,7 +745,7 @@ impl App {
                 Vec::new()
             }
             AppInput::Palette(palette) => self.palette(palette).into_iter().collect(),
-            AppInput::Tick(now) => self.tick(now).into_iter().collect(),
+            AppInput::Tick(now) => self.tick(now),
         };
         self.check_quit_question();
         effects.extend(self.sync_terminals());
@@ -775,7 +785,7 @@ impl App {
     }
 
     /// Lets time pass until `now`.
-    fn tick(&mut self, now: Timestamp) -> Option<Effect> {
+    fn tick(&mut self, now: Timestamp) -> Vec<Effect> {
         let before = self.now.replace(now).unwrap_or(now);
         // A clock may have been set back.
         let passed = now.unix_millis() - before.unix_millis();
@@ -797,7 +807,8 @@ impl App {
                 }
             });
         }
-        self.mark_read(passed)
+        let typed = self.type_held_keys(passed);
+        typed.into_iter().chain(self.mark_read(passed)).collect()
     }
 
     /// Marks the open Thread as read, once the head of its log has been on the screen for a
@@ -1297,10 +1308,19 @@ impl App {
                 } else if self.focus == Focus::Composer {
                     self.composer_mut().insert(&text);
                 } else if self.focus == Focus::Terminal {
-                    self.not_yet(TYPING);
+                    return self.paste_in_terminal(&text);
                 }
             }
-            Event::Mouse(mouse) => return self.mouse(mouse),
+            Event::FocusGained => self.has_outer_focus = true,
+            Event::FocusLost => self.has_outer_focus = false,
+            Event::Mouse(mouse) => {
+                // A click may take the focus elsewhere.
+                let is_click = matches!(mouse.kind, MouseEventKind::Down(_));
+                let held = is_click.then(|| self.type_held_keys(SEQUENCE_TIME));
+                let mut effects: Vec<_> = held.flatten().into_iter().collect();
+                effects.extend(self.mouse(mouse));
+                return effects;
+            }
             Event::Resize(width, height) => self.size = Size::new(width, height),
             _ => {}
         }
@@ -1449,6 +1469,9 @@ impl App {
             Resolution::Pending | Resolution::Unbound => Vec::new(),
             Resolution::PassThrough { keys, option_hint } => {
                 let mut effects = Vec::new();
+                if context == Context::Terminal {
+                    effects.extend(self.type_keys(&keys));
+                }
                 for key in keys {
                     if self.popup.is_some() {
                         effects.extend(self.popup_key(key));
@@ -1572,11 +1595,8 @@ impl App {
 
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
+        // Its program has it already, unless that has ended.
         if self.focus == Focus::Terminal {
-            // An ended one has no program to type to.
-            if !self.is_on_ended_terminal() {
-                self.not_yet(TYPING);
-            }
             return;
         }
         let page = self.page_height();

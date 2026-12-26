@@ -86,6 +86,7 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
             }
             Effect::Unsubscribe(id) => client.unsubscribe(id),
             Effect::ResizeTerminal(id, size) => client.resize_terminal(id, size),
+            Effect::TerminalInput(id, bytes) => client.terminal_input(id, &bytes),
             Effect::LoadOlder(id) => client.load_older(id, TAIL),
             Effect::Remember(memory) => {
                 if let Err(error) = client_state.update(|state| memory.apply(state)) {
@@ -236,7 +237,13 @@ pub(crate) fn run(
             while event::poll(wait)? {
                 wait = Duration::ZERO;
                 is_fed = true;
-                if let Some(exit) = feed(&mut app, AppInput::Tty(event::read()?), outside) {
+                let event = event::read()?;
+                // How long a key is waited for counts from when the one before it was pressed.
+                if matches!(event, Event::Key(_)) && last_tick.elapsed() >= POLL {
+                    last_tick = Instant::now();
+                    feed(&mut app, tick(), outside);
+                }
+                if let Some(exit) = feed(&mut app, AppInput::Tty(event), outside) {
                     return Ok(exit);
                 }
             }

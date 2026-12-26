@@ -102,6 +102,16 @@ impl Mirror {
         fed
     }
 
+    /// The emulator, to encode input for the program's modes with.
+    pub(crate) fn emulator(&mut self) -> &mut Emulator {
+        &mut self.screen.get_mut().emulator
+    }
+
+    /// The first of its rows that shows in a View of this height.
+    pub(crate) fn first_row(&self, height: u16) -> u16 {
+        self.screen().first_row(height)
+    }
+
     /// The screen as it is now.
     fn screen(&self) -> Ref<'_, Screen> {
         self.screen.borrow_mut().read();
