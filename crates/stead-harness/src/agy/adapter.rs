@@ -145,7 +145,7 @@ impl ChildPollState {
         }
     }
 
-    fn is_stopped_ancestor(
+    fn is_stopped_or_under(
         &self,
         id: &NativeSessionId,
         stopped: &BTreeSet<NativeSessionId>,
@@ -169,21 +169,48 @@ impl ChildPollState {
             .running_subagents
             .extract_if(.., |id| matches_target(id))
             .collect();
-        let killed_nested: Vec<NativeSessionId> = self
-            .running_nested
-            .extract_if(.., |id| matches_target(id))
+        let mut direct_targets: BTreeSet<NativeSessionId> = self
+            .subagent_sends
+            .keys()
+            .filter(|id| matches_target(id))
+            .cloned()
             .collect();
-        for (id, state) in &mut self.subagent_sends {
-            if matches_target(id) {
-                state.on_live_stopped();
+        direct_targets.extend(killed_direct.iter().cloned());
+
+        let mut consumed_disk_stops: BTreeSet<NativeSessionId> = BTreeSet::new();
+        for id in direct_targets {
+            let state = self.subagent_sends.entry(id.clone()).or_default();
+            if state.on_live_stopped() {
+                consumed_disk_stops.insert(id.clone());
+            }
+            if state.is_empty() {
+                self.subagent_sends.remove(&id);
             }
         }
-        for id in &killed_direct {
-            self.subagent_sends
-                .entry(id.clone())
-                .or_default()
-                .on_live_stopped();
-        }
+
+        let parents = &self.subagent_parents;
+        let should_stop_nested = |id: &NativeSessionId| -> bool {
+            let mut current = id;
+            for _ in 0..=parents.len() {
+                if consumed_disk_stops.contains(current) {
+                    return false;
+                }
+                if let Some(ids) = target_ids
+                    && ids.contains(&current.as_str())
+                {
+                    return true;
+                }
+                let Some(parent) = parents.get(current) else {
+                    return target_ids.is_none();
+                };
+                current = parent;
+            }
+            target_ids.is_none()
+        };
+        let killed_nested: Vec<NativeSessionId> = self
+            .running_nested
+            .extract_if(.., |id| should_stop_nested(id))
+            .collect();
         self.suppress_nested_completed
             .extend(killed_nested.iter().cloned());
         let mut killed: Vec<NativeSessionId> =
@@ -210,10 +237,22 @@ struct SubagentSendState {
     /// delivered their `ToolCallFinished`.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     disk_ahead_sends: VecDeque<DiskAheadSend>,
+    /// Live `Stopped` events (`manage_subagents` kill/kill_all or interrupted Turn) not yet
+    /// paired with a parent-transcript `SubagentFinished(Stopped)` step.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    unpolled_live_stops: usize,
+    /// Parent-transcript `SubagentFinished(Stopped)` steps scanned on disk before live ACP
+    /// delivered their stop event.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    disk_ahead_stops: usize,
     /// Whether a live or disk `Stopped` (`manage_subagents` or interrupted Turn) settled this
     /// Subagent and disk has not yet crossed a post-stop `send_message` resume.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     suppress_stale_completed: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +278,8 @@ impl SubagentSendState {
     fn is_empty(&self) -> bool {
         self.unpolled_live_sends.is_empty()
             && self.disk_ahead_sends.is_empty()
+            && self.unpolled_live_stops == 0
+            && self.disk_ahead_stops == 0
             && !self.suppress_stale_completed
     }
 
@@ -260,7 +301,14 @@ impl SubagentSendState {
         }
     }
 
-    fn on_live_stopped(&mut self) {
+    /// Records a live stop (`manage_subagents` kill/kill_all or interrupted Turn). Returns `true`
+    /// when it consumed an already-scanned disk-ahead `Stopped`, leaving any post-stop
+    /// `disk_ahead_sends` and `suppress_stale_completed` intact.
+    fn on_live_stopped(&mut self) -> bool {
+        if self.disk_ahead_stops > 0 {
+            self.disk_ahead_stops -= 1;
+            return true;
+        }
         for send in &mut self.unpolled_live_sends {
             send.stopped = true;
         }
@@ -268,32 +316,50 @@ impl SubagentSendState {
             send.stopped = true;
         }
         self.suppress_stale_completed = true;
+        self.unpolled_live_stops += 1;
+        false
     }
 
-    fn on_disk_stopped(&mut self) {
+    /// Records a parent-transcript `SubagentFinished(Stopped)` step. Returns `true` when this
+    /// stop was scanned ahead of live (not paired with an earlier unpolled live stop).
+    fn on_disk_stopped(&mut self) -> bool {
+        if self.unpolled_live_stops > 0 {
+            self.unpolled_live_stops -= 1;
+            return false;
+        }
+        self.disk_ahead_stops += 1;
         for send in &mut self.disk_ahead_sends {
             send.stopped = true;
         }
         self.suppress_stale_completed = true;
+        true
     }
 
     /// Records a parent-transcript `send_message` completion. Returns `true` when this step
     /// resumed the Subagent without having already been cancelled by a later live stop.
-    fn on_disk_send_finished(&mut self) -> bool {
+    fn on_disk_send_finished(&mut self, resumed: bool) -> bool {
         if let Some(live) = self.unpolled_live_sends.pop_front() {
-            if live.resumed && !live.stopped {
+            if live.resumed && resumed && !live.stopped {
                 self.suppress_stale_completed = false;
+                self.unpolled_live_stops = 0;
                 true
             } else {
                 false
             }
-        } else {
+        } else if resumed {
             self.disk_ahead_sends.push_back(DiskAheadSend {
                 completed: false,
                 stopped: false,
             });
             self.suppress_stale_completed = false;
+            self.unpolled_live_stops = 0;
             true
+        } else {
+            self.disk_ahead_sends.push_back(DiskAheadSend {
+                completed: false,
+                stopped: true,
+            });
+            false
         }
     }
 
@@ -437,6 +503,7 @@ impl AgyAdapter {
         // discovered unpolled descendants must immediately emit `SubagentFinished(Stopped)` and
         // whose pre-kill `send_message` steps must not resurrect killed descendants.
         let mut stopped_in_poll: BTreeSet<NativeSessionId> = next.suppress_nested_completed.clone();
+        let mut killed_descendants: Vec<NativeSessionId> = Vec::new();
         let mut first_error: Option<ReaderError> = None;
         loop {
             if queue.is_empty() {
@@ -516,16 +583,19 @@ impl AgyAdapter {
                                         );
                                     }
                                 }
-                                EventKind::ToolCallFinished { call_id, .. } => {
+                                EventKind::ToolCallFinished {
+                                    call_id, status, ..
+                                } => {
                                     if let Some(recipient) =
                                         next.parent_transcript_send_calls.remove(call_id)
                                         && next.active_subagents.contains(&recipient)
                                     {
+                                        let resumed = *status == ToolCallStatus::Completed;
                                         let state = next
                                             .subagent_sends
                                             .entry(recipient.clone())
                                             .or_default();
-                                        let resumed = state.on_disk_send_finished();
+                                        let resumed = state.on_disk_send_finished(resumed);
                                         if state.is_empty() {
                                             next.subagent_sends.remove(&recipient);
                                         }
@@ -555,8 +625,28 @@ impl AgyAdapter {
                                     if *outcome == SubagentOutcome::Stopped {
                                         let state =
                                             next.subagent_sends.entry(id.clone()).or_default();
-                                        state.on_disk_stopped();
-                                        if !state.has_active_unpolled_live_send() {
+                                        let disk_ahead = state.on_disk_stopped();
+                                        let has_live_resume = state.has_active_unpolled_live_send();
+                                        if disk_ahead && !has_live_resume {
+                                            // Settle nested descendants already known from prior
+                                            // polls even if a post-kill `send_message` appears
+                                            // later in this same parent poll.
+                                            let parents = &next.subagent_parents;
+                                            let prior_descendants: Vec<NativeSessionId> = next
+                                                .running_nested
+                                                .extract_if(.., |desc| {
+                                                    has_ancestor(desc, parents, |ancestor| {
+                                                        ancestor == &id
+                                                    })
+                                                })
+                                                .collect();
+                                            for desc in prior_descendants {
+                                                next.suppress_nested_completed.insert(desc.clone());
+                                                stopped_in_poll.insert(desc.clone());
+                                                killed_descendants.push(desc);
+                                            }
+                                        }
+                                        if !has_live_resume {
                                             stopped_in_poll.insert(id);
                                         }
                                         continue;
@@ -606,10 +696,14 @@ impl AgyAdapter {
                         first_error.get_or_insert(err);
                     }
                 }
-                // Include direct subagents already settled by a live kill/interrupt that are not
-                // currently running, even when the parent transcript has not flushed `Stopped` yet.
+                // Include direct subagents already settled by a live or disk-ahead kill/interrupt
+                // that have not been resumed yet, even when the parent transcript has no new
+                // `Stopped` step in this poll.
                 for (id, state) in &next.subagent_sends {
-                    if state.suppress_stale_completed && !next.running_subagents.contains(id) {
+                    if state.suppress_stale_completed
+                        && !state.has_active_unpolled_live_send()
+                        && (!next.running_subagents.contains(id) || state.disk_ahead_stops > 0)
+                    {
                         stopped_in_poll.insert(id.clone());
                     }
                 }
@@ -657,7 +751,7 @@ impl AgyAdapter {
                             next.child_transcript_send_calls.remove(call_id)
                             && *status == ToolCallStatus::Completed
                             && next.subagent_parents.get(&recipient) == Some(&sender)
-                            && !next.is_stopped_ancestor(&sender, &stopped_in_poll)
+                            && !next.is_stopped_or_under(&sender, &stopped_in_poll)
                         {
                             next.suppress_nested_completed.remove(&recipient);
                             stopped_in_poll.remove(&recipient);
@@ -699,19 +793,20 @@ impl AgyAdapter {
         }
         if !stopped_in_poll.is_empty() {
             let parents = &next.subagent_parents;
-            let mut killed_descendants: Vec<NativeSessionId> = next
+            let more_descendants: Vec<NativeSessionId> = next
                 .running_nested
                 .extract_if(.., |id| {
                     has_ancestor(id, parents, |ancestor| stopped_in_poll.contains(ancestor))
                 })
                 .collect();
-            sort_deepest_first(&mut killed_descendants, &next.subagent_parents);
-            if !killed_descendants.is_empty() {
-                for desc in &killed_descendants {
-                    next.suppress_nested_completed.insert(desc.clone());
-                }
-                deferred_finished.push(killed_descendants.iter().map(stopped_event).collect());
+            for desc in more_descendants {
+                next.suppress_nested_completed.insert(desc.clone());
+                killed_descendants.push(desc);
             }
+        }
+        if !killed_descendants.is_empty() {
+            sort_deepest_first(&mut killed_descendants, &next.subagent_parents);
+            deferred_finished.push(killed_descendants.iter().map(stopped_event).collect());
         }
         for finished in deferred_finished.into_iter().rev() {
             events.extend(finished);
