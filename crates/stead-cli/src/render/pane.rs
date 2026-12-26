@@ -10,7 +10,7 @@ use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalSize};
 
 use super::terminal::TerminalView;
 use super::{border, copy_mode, horizontal, spread};
-use crate::app::{Copied, Focus, PaneState, ViewState};
+use crate::app::{CopySource, Focus, PaneState, ViewState};
 use crate::keymap::{Action, Context};
 use crate::text::one_line;
 
@@ -49,10 +49,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, id: &TerminalId,
     let has_focus = view.focus == Focus::Terminal;
     let state = view.pane_state(id);
     frame.render_widget(horizontal(edge, has_focus), edge);
-    let copying = view.copying_on(&Copied::Terminal(id.clone()));
+    let copying = view.copying_on(&CopySource::Terminal(id.clone()));
     let label = match state {
         _ if let Some(copying) = copying => {
-            let status = copy_mode::status(copying);
+            // Two columns of the edge show at each end, and a space around it.
+            let status = copy_mode::status(copying, edge.width.saturating_sub(6).into());
             Line::from([vec![" ".into()], status, vec![" ".into()]].concat())
         }
         PaneState::Ended { .. } => " ended ".into(),

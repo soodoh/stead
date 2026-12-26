@@ -25,7 +25,7 @@ use super::item_text::item_text;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, plain};
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
-use super::{GUTTER, cards, gutter, markdown};
+use super::{GUTTER, cards, gutter, markdown, match_style};
 use crate::app::{Hit, ThreadStatus, ViewState};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};
@@ -578,16 +578,11 @@ impl<'a> Conversation<'a> {
         if block.level != Level::Item || !is_searched(&self.items[block.at]) {
             return;
         }
-        let style = Style::new().fg(Color::Yellow).reversed();
         let current = find.current.as_ref().filter(|(block, _)| block == id);
         let mut found: Vec<Vec<(Range<usize>, Style)>> = vec![Vec::new(); rows.len()];
         for (nth, parts) in matches_in(rows, &find.query).into_iter().enumerate() {
             let is_current = current.is_some_and(|(_, current)| *current == nth);
-            let style = if is_current {
-                style.bold().underlined()
-            } else {
-                style
-            };
+            let style = match_style(is_current);
             for (row, bytes) in parts {
                 found[row].push((bytes, style));
             }

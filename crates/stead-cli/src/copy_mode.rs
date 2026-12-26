@@ -17,7 +17,7 @@ use stead_vt::LineMark;
 use crate::keymap::{HelpEntry, canonical};
 use crate::text::{matches_of, one_line};
 
-/// What its keys do, for the help. They are vi's, and can't be bound to something else.
+/// What its keys do, for the help. They are vi's, and have no names in `config.toml`.
 const KEYS: &[(&[&str], &str)] = &[
     (&["h", "j", "k", "l"], "Left, down, up, right"),
     (&["w", "b", "e"], "Next word, start or end of the word"),
@@ -61,9 +61,10 @@ pub struct Line {
     pub cells: Vec<Cell>,
     /// How its text goes on in the next line, if it does because it didn't fit (a soft wrap).
     pub wraps: Option<Wrap>,
-    /// The columns that have its text, if the others are a frame around it, such as a box or a
-    /// gutter. A line that is all frame has none. Copies leave frames out.
-    pub text: Option<Range<usize>>,
+    /// The columns inside the frame around it, such as a box or a gutter, if it has one. In a line
+    /// that is all frame they are empty. Characters and lines are copied without their frames, unless
+    /// there is nothing else to them. A block is copied as it shows.
+    pub inside: Option<Range<usize>>,
     /// What a shell with `OSC 133` marks said about it. A command's output is the lines without a
     /// mark that follow those of its prompt.
     pub mark: Option<LineMark>,
@@ -145,13 +146,19 @@ impl Line {
             let mut columns = columns.start..columns.end.min(self.cells.len());
             columns.find(|at| !self.cells[*at].is_blank())
         };
-        let in_text = self.text.clone().and_then(first);
-        in_text.or_else(|| first(0..usize::MAX)).unwrap_or(0)
+        let inside = self.inside.clone().and_then(first);
+        inside.or_else(|| first(0..usize::MAX)).unwrap_or(0)
     }
 
-    /// The first column of the character at `column`, or of the last one.
+    /// The first column of the character at `column`, or of the last one. Where the line wraps, that
+    /// can be a blank.
     fn snap(&self, column: usize) -> usize {
-        let mut column = column.min(self.width().saturating_sub(1));
+        let end = if self.wraps.is_some() {
+            self.cells.len()
+        } else {
+            self.width()
+        };
+        let mut column = column.min(end.saturating_sub(1));
         while column > 0 && self.cells[column].is_tail() {
             column -= 1;
         }
@@ -174,10 +181,10 @@ impl Line {
     /// The columns of the text that lines are joined by. `goes_on` says whether it goes on from the
     /// line before.
     fn flow(&self, goes_on: bool) -> Range<usize> {
-        let text = self.text.clone().unwrap_or(0..self.cells.len());
-        let start = if goes_on { text.start } else { 0 };
+        let inside = self.inside.clone().unwrap_or(0..self.cells.len());
+        let start = if goes_on { inside.start } else { 0 };
         let end = if self.wraps.is_some() {
-            text.end.min(self.cells.len())
+            inside.end.min(self.cells.len())
         } else {
             self.width()
         };
@@ -534,9 +541,9 @@ impl CopyMode {
             'l' => self.right_by_one(source),
             'j' => self.go_to_line(source, line + 1),
             'k' => self.go_to_line(source, line.saturating_sub(1)),
-            'w' | 'W' => self.walk(source, |walk| walk.to_next_word(typed == 'W')),
-            'b' | 'B' => self.walk(source, |walk| walk.to_word_start(typed == 'B')),
-            'e' | 'E' => self.walk(source, |walk| walk.to_word_end(typed == 'E')),
+            'w' | 'W' => self.walk(source, |walk| walk.next_word(typed == 'W')),
+            'b' | 'B' => self.walk(source, |walk| walk.word_start(typed == 'B')),
+            'e' | 'E' => self.walk(source, |walk| walk.word_end(typed == 'E')),
             '0' => self.go_to(source, Position { line, column: 0 }),
             '^' => self.go_to_text(source, line),
             '$' => {
@@ -647,19 +654,18 @@ impl CopyMode {
         let output = |prompt| {
             let end = next_prompt(source, prompt + 1).unwrap_or(source.line_count());
             let mut lines = prompt + 1..end;
-            let start = lines.find(|at| source.line(*at).mark.is_none())?;
-            let text = joined(source, start..=end - 1, |_, _| 0..LINE_END, true);
-            (!text.is_empty()).then_some(text)
+            let start = lines.find(|at| source.line(*at).mark.is_none());
+            start.map(|start| joined(source, start..=end - 1, |_, _| 0..LINE_END, true))
         };
-        let mut copied = output(prompt);
-        // At the last prompt, there may be no command yet.
-        if copied.is_none()
-            && next_prompt(source, prompt + 1).is_none()
-            && let Some(before) = last_prompt(source, prompt)
-        {
-            copied = output(before);
-        }
-        match copied {
+        // Once a command runs, there is a line after its prompt. Without one, the last prompt still
+        // waits for its command.
+        let waits = |prompt| next_prompt(source, prompt + 1).is_none() && output(prompt).is_none();
+        let command = if waits(prompt) {
+            last_prompt(source, prompt).unwrap_or(prompt)
+        } else {
+            prompt
+        };
+        match output(command).filter(|text| !text.is_empty()) {
             Some(text) => vec![Outcome::Copy(text), Outcome::Leave],
             None => vec![Outcome::Tell("That command printed nothing")],
         }
@@ -773,6 +779,7 @@ impl CopyMode {
     fn jump_to(&mut self, source: &dyn LineSource, to: Position) {
         self.goal = to.column;
         self.cursor = to;
+        self.cursor_end = line_at(source, to.line).after(to.column);
         self.show_cursor(true);
         self.go_to(source, to);
     }
@@ -781,6 +788,7 @@ impl CopyMode {
     fn show_cursor(&mut self, in_middle: bool) {
         let height = usize::from(self.size.height).max(1);
         let Position { line, column } = self.cursor;
+        let end = self.cursor_end;
         let is_above = line < self.top;
         if is_above || line >= self.top + height {
             self.top = if in_middle {
@@ -792,12 +800,12 @@ impl CopyMode {
             };
         }
         let width = usize::from(self.size.width).max(1);
-        if column < width {
+        if end <= width {
             self.left = 0;
         } else if column < self.left {
             self.left = column;
-        } else if column >= self.left + width {
-            self.left = column + 1 - width;
+        } else if end > self.left + width {
+            self.left = end - width;
         }
     }
 }
@@ -844,11 +852,11 @@ fn joined(
     for index in lines {
         let line = source.line(index);
         let mut columns = columns(index, &line);
-        if let Some(own) = line.text.as_ref().filter(|_| without_frames) {
-            if own.is_empty() {
+        if let Some(inside) = line.inside.as_ref().filter(|_| without_frames) {
+            if inside.is_empty() {
                 continue;
             }
-            columns = columns.start.max(own.start)..columns.end.min(own.end);
+            columns = columns.start.max(inside.start)..columns.end.min(inside.end);
         }
         text.push_str(&line.text_in(columns));
         match line.wraps.filter(|_| without_frames) {
@@ -950,7 +958,7 @@ impl<'a> Walk<'a> {
         self.flow.is_empty()
     }
 
-    fn to_next_word(&mut self, big: bool) {
+    fn next_word(&mut self, big: bool) {
         let class = self.class(big);
         let mut is_apart = false;
         while !is_apart && self.class(big) == class {
@@ -966,7 +974,7 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn to_word_end(&mut self, big: bool) {
+    fn word_end(&mut self, big: bool) {
         loop {
             if self.next().is_none() {
                 return;
@@ -975,10 +983,10 @@ impl<'a> Walk<'a> {
                 break;
             }
         }
-        self.to_edge(big, Self::next);
+        self.edge(big, Self::next);
     }
 
-    fn to_word_start(&mut self, big: bool) {
+    fn word_start(&mut self, big: bool) {
         loop {
             if self.previous().is_none() {
                 return;
@@ -990,11 +998,11 @@ impl<'a> Walk<'a> {
                 return;
             }
         }
-        self.to_edge(big, Self::previous);
+        self.edge(big, Self::previous);
     }
 
-    /// Goes on with `step` to the last character of the word it is in.
-    fn to_edge(&mut self, big: bool, step: impl Fn(&mut Self) -> Option<bool>) {
+    /// Goes on with `step` up to where the word it is in starts or ends.
+    fn edge(&mut self, big: bool, step: impl Fn(&mut Self) -> Option<bool>) {
         let class = self.class(big);
         loop {
             let at = self.at;

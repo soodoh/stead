@@ -56,7 +56,7 @@ use crate::render::folding::{Folds, has_ended};
 use crate::render::motion::Pulse;
 use crate::render::terminal::ClipboardWrite;
 use crate::text::one_line;
-pub(crate) use copy_mode::{Copied, Copying};
+pub(crate) use copy_mode::{CopySource, Copying};
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 pub(crate) use open_thread::TAIL;
@@ -1464,7 +1464,7 @@ impl App {
             return Vec::new();
         }
         if self.popup.is_none()
-            && self.is_typing_search()
+            && self.is_typing_in_copy_mode()
             && self.pending == Pending::default()
             && let (KeyCode::Char(_), KeyModifiers::NONE | KeyModifiers::SHIFT) =
                 (key.code, key.modifiers)

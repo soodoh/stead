@@ -13,101 +13,16 @@ use common::open_thread::{
     set_turn, started, text, tool, type_text, user, wheel,
 };
 use common::pty::Pty;
+use common::terminal_pane::*;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{KeyCode, MouseEventKind};
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
-use serde_json::json;
 use stead_cli::build;
 use stead_client::ClientEvent;
-use stead_protocol::layout::ThreadLayout;
-use stead_protocol::open_items::OpenItemsRecord;
-use stead_protocol::project::ProjectId;
-use stead_protocol::terminal::{
-    TerminalEndReason, TerminalId, TerminalKind, TerminalOnExit, TerminalRecord, TerminalSize,
-    TerminalState,
-};
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::terminal::TerminalEndReason;
 
 type Driver = AppDriver<SteadTui>;
-
-const PROJECT: &str = "stead";
-const CWD: &str = "/work/stead";
-const THREAD: &str = "fix";
-const PANE: &str = "trm_pane";
-
-fn pane() -> TerminalId {
-    TerminalId::new(PANE)
-}
-
-fn terminal_size(columns: u16, rows: u16) -> TerminalSize {
-    TerminalSize::new(columns, rows).unwrap()
-}
-
-/// The size of the Pane's View on a screen of each of [`SIZES`].
-fn view_size(screen: Size) -> TerminalSize {
-    match screen.width {
-        120 => terminal_size(86, 14),
-        80 => terminal_size(46, 7),
-        _ => terminal_size(60, 16),
-    }
-}
-
-/// A Steady with a Thread whose conversation Pane shows a Terminal with this on its screen.
-fn a_steady(screen: &str) -> FakeSteady {
-    a_steady_at(screen, FakeSteady::new())
-}
-
-fn a_steady_at(screen: &str, steady: FakeSteady) -> FakeSteady {
-    let thread = ThreadId::new(THREAD);
-    let project = json!({ "path": CWD, "title": PROJECT });
-    steady.upsert_index_record("project", PROJECT, project);
-    steady.append_thread_log(&thread, []);
-    let record = json!({
-        "cwd": CWD,
-        "title": "Fix the build",
-        "profile": "claude",
-        "state": "idle",
-        "project_id": PROJECT,
-        "updated_at": "2026-12-24T11:55:00.000Z",
-    });
-    steady.upsert_index_record("thread", THREAD, record);
-    steady.seed_terminal(&pane(), terminal_size(86, 14), screen);
-    let record = TerminalRecord {
-        id: pane(),
-        project_id: Some(ProjectId::new(PROJECT)),
-        thread_id: Some(thread.clone()),
-        kind: TerminalKind::Shell,
-        ephemeral: false,
-        on_exit: TerminalOnExit::Keep,
-        title: None,
-        cwd: CWD.to_owned(),
-        foreground_program: None,
-        size: terminal_size(86, 14),
-        state: TerminalState::Running,
-        attachable: true,
-        bell_count: 0,
-        output_count: 0,
-    };
-    let record = serde_json::to_value(record).unwrap();
-    steady.upsert_index_record("terminal", PANE, record);
-    show_pane(&steady, true);
-    steady
-}
-
-fn show_pane(steady: &FakeSteady, visible: bool) {
-    let layout: ThreadLayout = serde_json::from_value(json!({
-        "version": 1,
-        "revision": 1,
-        "conversation_pane": { "terminal": PANE, "visible": visible },
-        "tabs": [],
-    }))
-    .unwrap();
-    let mut open_items = OpenItemsRecord::empty(ProjectId::new(PROJECT));
-    open_items.layouts.insert(ThreadId::new(THREAD), layout);
-    let open_items = serde_json::to_value(open_items).unwrap();
-    steady.upsert_index_record("open_items", PROJECT, open_items);
-}
 
 /// `stead` with the Thread open, and the Pane attached and focused.
 fn in_pane(steady: &FakeSteady) -> Driver {
@@ -123,23 +38,13 @@ fn in_pane(steady: &FakeSteady) -> Driver {
     driver
 }
 
-fn write(steady: &FakeSteady, driver: &mut Driver, output: &str) {
-    steady.terminal_output(&pane(), output.as_bytes());
-    driver.wait_for(|event| matches!(event, ClientEvent::TerminalOutput { .. }));
-}
-
-fn resync(steady: &FakeSteady, driver: &mut Driver, size: TerminalSize, screen: &str) {
-    steady.terminal_resync(&pane(), size, screen);
-    driver.wait_for(|event| matches!(event, ClientEvent::TerminalResync { .. }));
-}
-
 fn copy_mode(driver: &mut Driver) {
     driver.key(control(' '));
     driver.key(KeyCode::Char('['));
 }
 
-/// What is on the screen in reverse video from its top: what is selected
-/// in the text's own colour, and what is found in yellow.
+/// What is on the screen in reverse video, from its top: what is selected in the default colour, and
+/// what is found in yellow.
 fn reversed(driver: &Driver, color: Color) -> Vec<String> {
     let buffer = driver.buffer();
     let rows = buffer.content.chunks(buffer.area.width.into());
@@ -254,6 +159,18 @@ fn copy_mode_stands_out_with_its_cursor_and_what_it_found() {
 }
 
 #[test]
+fn a_long_query_leaves_room_for_the_count() {
+    let long = "a very long line of output that has a great many words in it";
+    let steady = a_steady(long);
+    let mut driver = in_pane(&steady);
+    driver.resize(SIZES[2]);
+    copy_mode(&mut driver);
+    driver.key(KeyCode::Char('/'));
+    driver.paste(long);
+    assert_shows(&driver, "a great many words in it█  1 match ");
+}
+
+#[test]
 fn both_keys_start_it_in_both_presets_and_q_and_escape_leave() {
     let steady = a_steady("$ ");
     let mut driver = in_pane(&steady);
@@ -283,7 +200,7 @@ fn what_a_terminal_does_meanwhile_shows_once_copy_mode_is_left() {
     write(&steady, &mut driver, "\x1b[2J\x1b[Hdone");
     assert_shows(&driver, "$ make");
     // Neither does a new snapshot, or the end of the program, move anything.
-    resync(&steady, &mut driver, terminal_size(86, 14), "restored");
+    resync(&steady, &mut driver, size(86, 14), "restored");
     steady.end_terminal(&pane(), TerminalEndReason::Exited { code: 3 });
     driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
     assert_shows(&driver, "$ make");
@@ -435,8 +352,8 @@ fn copies_of_the_conversation_have_what_it_says_without_its_frames() {
     let paragraph = REPLY.lines().next().unwrap().replace('`', "");
     assert_eq!(copy("gg/The build\nV/workspace\ny"), paragraph);
     let whole = copy("ggVGy");
-    assert!(whole.starts_with("Why is the build red?"), "{whole}");
-    assert!(whole.contains(&paragraph), "{whole}");
+    let start = format!("Why is the build red?\n\nWorked ›\n\n{paragraph}\n\n•");
+    assert!(whole.starts_with(&start), "the blank lines stay: {whole}");
     assert!(whole.contains(code), "{whole}");
     assert!(
         whole.contains("See https://a.dev/docs for more."),
@@ -535,7 +452,7 @@ fn a_copy_reaches_the_outer_terminal_as_osc_52() {
     // From the composer, copy mode is on the conversation, which has nothing yet.
     pty.send("\0[");
     pty.wait_until_shown("There is nothing to copy yet");
-    // Over the conversation and the sidebar to the Pane. There it says `idle` no more.
+    // Over the conversation and the sidebar to the Pane.
     pty.send("\x1b[27u");
     pty.send("\x17w\x17w");
     pty.send("\0[");

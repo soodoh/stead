@@ -6,12 +6,11 @@ use ratatui::buffer::{CellDiffOption, CellWidth as _};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Span;
+use unicode_width::UnicodeWidthStr;
 
+use super::{match_style, matches_told, width_of};
 use crate::app::Copying;
-use crate::copy_mode::Search;
-
-/// How a match looks, like one that find has found.
-const MATCH: Style = Style::new().fg(Color::Yellow).reversed();
+use crate::text::truncate_start;
 
 /// How what is selected looks, whatever its own colours are.
 const SELECTED: Style = Style::new().fg(Color::Reset).bg(Color::Reset).reversed();
@@ -42,12 +41,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, copying: &Copying, area: Rect, has_cur
             }
         };
         for (columns, is_current) in mode.matches_on(index) {
-            let style = if is_current {
-                MATCH.bold().underlined()
-            } else {
-                MATCH
-            };
-            paint(columns, style);
+            paint(columns, match_style(is_current));
         }
         if let Some(columns) = mode.selected_on(index, &line) {
             // An empty line shows that it is selected too.
@@ -73,26 +67,25 @@ fn cursor(copying: &Copying, area: Rect) -> Position {
     }
 }
 
-/// That copy mode is on, what it searches for, and how far along its matches the cursor is.
-pub(super) fn status(copying: &Copying) -> Vec<Span<'static>> {
+/// That copy mode is on, what it searches for, and how far along its matches the cursor is, in at
+/// most `width` columns.
+pub(super) fn status(copying: &Copying, width: usize) -> Vec<Span<'static>> {
     let mut spans = vec!["copy mode".into()];
     let Some(search) = copying.mode.search() else {
         return spans;
     };
     let caret = if search.is_typing() { "█" } else { "" };
-    spans.extend([" · ".dim(), format!("{}{caret}", search.text()).into()]);
-    if !search.is_empty() {
-        let told = found(search, copying.mode.match_at_cursor());
-        spans.extend(["  ".into(), told.dim()]);
-    }
+    let told = if search.is_empty() {
+        String::new()
+    } else {
+        let at = copying.mode.match_at_cursor();
+        let at = at.filter(|_| !search.is_typing());
+        format!("  {}", matches_told(search.count(), at, false))
+    };
+    spans.push(" · ".dim());
+    let room = width.saturating_sub(width_of(&spans) + caret.width() + told.width());
+    // The end of a long query is what is being typed.
+    let query = truncate_start(&search.text(), room);
+    spans.extend([format!("{query}{caret}").into(), told.dim()]);
     spans
-}
-
-fn found(search: &Search, current: Option<usize>) -> String {
-    match (search.count(), current) {
-        (0, _) => "no matches".to_owned(),
-        (count, Some(at)) if !search.is_typing() => format!("{} of {count}", at + 1),
-        (1, _) => "1 match".to_owned(),
-        (count, _) => format!("{count} matches"),
-    }
 }

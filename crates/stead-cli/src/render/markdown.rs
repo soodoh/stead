@@ -532,7 +532,7 @@ impl Renderer {
         let mut rows = Vec::new();
         if !language.is_empty() {
             let label = cut(language, Style::new().dim(), width);
-            rows.push(label.after("│ ".dim()).frame());
+            rows.push(label.after("│ ".dim()).all_frame());
         }
         for line in highlight(language, code, self.colors) {
             let line = wrapped(&line, width).into_iter().enumerate();

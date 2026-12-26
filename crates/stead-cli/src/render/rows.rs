@@ -27,8 +27,8 @@ pub(crate) struct Row {
     /// What of it says something of its item, as opposed to marks, borders and labels, from the
     /// left. It is what find looks through.
     said: Vec<Said>,
-    /// The columns inside the frame around it, which are none if it is all frame. Copy mode leaves
-    /// frames out of what it copies.
+    /// The columns inside the frame around it, for copy mode, if it has one. If it is all frame, they
+    /// are empty.
     inside: Option<Range<usize>>,
 }
 
@@ -85,8 +85,8 @@ impl Row {
         self
     }
 
-    /// The row as a part of a frame.
-    pub(super) fn frame(mut self) -> Self {
+    /// The row as nothing but a part of a frame.
+    pub(super) fn all_frame(mut self) -> Self {
         self.inside = Some(0..0);
         self
     }
@@ -119,9 +119,10 @@ impl Row {
         };
         let is_rest = before.is_some_and(|before| goes_on(before, self).is_some());
         let wraps = after.and_then(|after| goes_on(self, after));
-        let width = self.line.width();
-        let mut inside = self.inside.clone().unwrap_or(0..width);
-        if let Some((columns, _)) = stretch {
+        let mut inside = self.inside.clone();
+        if let Some((columns, _)) = stretch.filter(|_| is_rest || wraps.is_some()) {
+            // Only the text goes on, without the indentation before it or the space after it.
+            let inside = inside.get_or_insert(0..self.line.width());
             if is_rest {
                 inside.start = columns.start;
             }
@@ -131,7 +132,7 @@ impl Row {
         }
         copy_mode::Line {
             wraps,
-            text: Some(inside),
+            inside,
             ..copy_mode::Line::new(self.cells())
         }
     }
@@ -584,7 +585,7 @@ pub(super) fn boxed(
     if width < 5 {
         return rows;
     }
-    let mut boxed = vec![top_border(title, label, border, width).frame()];
+    let mut boxed = vec![top_border(title, label, border, width).all_frame()];
     boxed.extend(rows.into_iter().map(|row| {
         let fill = (width - 4).saturating_sub(row.line.width());
         row.framed()
@@ -593,7 +594,7 @@ pub(super) fn boxed(
             .then(Span::styled(" │", border))
     }));
     let bottom = format!("╰{}╯", "─".repeat(width - 2));
-    boxed.push(Row::from(Line::from(Span::styled(bottom, border))).frame());
+    boxed.push(Row::from(Line::from(Span::styled(bottom, border))).all_frame());
     boxed
 }
 

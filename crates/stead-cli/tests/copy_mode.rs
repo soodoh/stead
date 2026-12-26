@@ -220,6 +220,20 @@ fn a_word_goes_on_where_its_line_wraps() {
 }
 
 #[test]
+fn a_blank_where_a_line_wraps_is_between_two_words() {
+    let text = "hello ↩\nworld\na world";
+    let mut copying = on(text);
+    assert_eq!(copying.go("w"), (1, 0));
+    assert_eq!(copying.go("e b"), (1, 0));
+    assert_eq!(copying.go("b"), (0, 0));
+    // A match can start in it.
+    assert_eq!(copying.go("/ Space world Enter"), (0, 5));
+    assert_eq!(copying.mode.match_at_cursor(), Some(0));
+    assert_eq!(copying.go("n"), (2, 1));
+    assert_eq!(copying.go("n"), (0, 5));
+}
+
+#[test]
 fn a_line_has_a_start_a_first_character_and_an_end() {
     let mut copying = on("  indented\nx\n    more here");
     assert_eq!(copying.go("$"), (0, 9));
@@ -268,6 +282,13 @@ fn a_line_wider_than_the_screen_scrolls_sideways_with_the_cursor() {
     assert_eq!(copying.mode.left(), 5);
     copying.go("j");
     assert_eq!(copying.mode.left(), 0);
+
+    // All of a wide character is on the screen.
+    let mut copying = on("0123456789012345678日本");
+    copying.go("$ h");
+    assert_eq!((copying.cursor(), copying.mode.left()), ((0, 19), 3));
+    copying.go("0 / 日 Enter");
+    assert_eq!((copying.cursor(), copying.mode.left()), ((0, 19), 1));
 }
 
 #[test]
@@ -338,8 +359,8 @@ fn copies_join_lines_that_wrapped_and_trim_blanks() {
 
 #[test]
 fn copies_leave_out_the_frame_around_a_text() {
-    let framed = |text: &str, own| Line {
-        text: Some(own),
+    let framed = |text: &str, inside| Line {
+        inside: Some(inside),
         ..line(text)
     };
     let source = || {
@@ -543,7 +564,12 @@ fn capital_y_copies_the_output_of_the_last_command_at_or_above_the_cursor() {
     let none = [Outcome::Tell("No marked command here or further up")];
     assert_eq!(in_terminal(&session()).press("gg Y"), none);
     assert_eq!(in_terminal("$ ls\r\na\r\n$ ").press("Y"), none);
-    // One that still runs has printed something too.
+    // One that still runs counts too, whether it has printed something or not.
+    let silent = format!(
+        "{}{PROMPT}sleep 9\r\n\x1b]133;C\x07",
+        command("ls", "a\r\n")
+    );
+    assert_eq!(in_terminal(&silent).press("Y"), nothing);
     let running = format!(
         "{}{}",
         command("ls", "a\r\n"),

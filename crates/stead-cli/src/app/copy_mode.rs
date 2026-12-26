@@ -13,7 +13,7 @@ use crate::render::conversation;
 
 /// What copy mode is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Copied {
+pub(crate) enum CopySource {
     Terminal(TerminalId),
     Conversation,
 }
@@ -21,7 +21,7 @@ pub(crate) enum Copied {
 /// Copy mode, and the lines it is on.
 #[derive(Debug)]
 pub(crate) struct Copying {
-    pub(crate) on: Copied,
+    pub(crate) on: CopySource,
     pub(crate) lines: Box<dyn LineSource>,
     pub(crate) mode: CopyMode,
     /// The region that gets the focus back.
@@ -35,7 +35,7 @@ impl<'a> ViewState<'a> {
     }
 
     /// Copy mode, if it is on this.
-    pub(crate) fn copying_on(&self, on: &Copied) -> Option<&'a Copying> {
+    pub(crate) fn copying_on(&self, on: &CopySource) -> Option<&'a Copying> {
         self.copying.filter(|copying| copying.on == *on)
     }
 }
@@ -55,13 +55,13 @@ impl App {
             self.set_focus(Focus::Conversation);
         }
         let on = match self.focused_terminal() {
-            Some(id) => Copied::Terminal(id.clone()),
-            None => Copied::Conversation,
+            Some(id) => CopySource::Terminal(id.clone()),
+            None => CopySource::Conversation,
         };
         let view = self.view();
         let size = render::copy_mode_size(&view, self.size, &on);
         let started: Option<Result<(Box<dyn LineSource>, _), _>> = match &on {
-            Copied::Terminal(id) => match view.pane_state(id) {
+            CopySource::Terminal(id) => match view.pane_state(id) {
                 PaneState::Running(mirror)
                 | PaneState::Ended {
                     mirror: Some(mirror),
@@ -72,7 +72,7 @@ impl App {
                 }
                 _ => None,
             },
-            Copied::Conversation => {
+            CopySource::Conversation => {
                 let (lines, start) = conversation::lines(&view, size);
                 (lines.line_count() > 0).then(|| Ok((Box::new(lines) as _, start)))
             }
@@ -96,7 +96,7 @@ impl App {
     }
 
     /// Whether what copy mode searches for is being typed.
-    pub(super) fn is_typing_search(&self) -> bool {
+    pub(super) fn is_typing_in_copy_mode(&self) -> bool {
         let search = self.copying.as_ref().and_then(|it| it.mode.search());
         search.is_some_and(Search::is_typing)
     }
@@ -149,8 +149,8 @@ impl App {
             return;
         };
         let is_there = match &copying.on {
-            Copied::Terminal(id) => self.focused_terminal() == Some(id),
-            Copied::Conversation => self.focus == Focus::Conversation && self.thread.is_some(),
+            CopySource::Terminal(id) => self.focused_terminal() == Some(id),
+            CopySource::Conversation => self.focus == Focus::Conversation && self.thread.is_some(),
         };
         let size = render::copy_mode_size(&self.view(), self.size, &copying.on);
         if !is_there {
