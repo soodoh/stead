@@ -333,7 +333,7 @@ fn at_the_edge_a_move_goes_to_the_next_tabs_nearest_pane() {
         &[
             (None, Pane::Conversation, Right, "nested:a"),
             (None, terminal("t"), Right, "nested:a"),
-            // It is six rows high, over a Pane of three.
+            // It is as high as both of them, and the conversation is the higher one.
             (tab, terminal("a"), Left, "conversation:conversation"),
             (tab, terminal("b"), Right, "one:e"),
             (tab, terminal("d"), Right, "one:e"),

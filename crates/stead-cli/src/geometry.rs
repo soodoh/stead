@@ -1,5 +1,5 @@
 //! Where the Panes of a Tab go, and which one is next to which. A layout document and the Tab's area
-//! go in, and rectangles and neighbours come out. Nothing here knows what a Pane shows.
+//! go in, and rectangles and neighbours come out. Nothing here draws a Pane.
 //!
 //! Every Terminal's Pane has a border of one row along its top, which is where its state shows. One
 //! that has another Pane at its left also has a border of one column there.
@@ -152,7 +152,6 @@ impl Geometry<'_> {
                     pane: next.pane.clone(),
                 })
             }
-            (TerminalEdge::Tab, Direction::Up | Direction::Down) => None,
             (TerminalEdge::Tab, _) => {
                 let tab = self.tab_beside(tab, towards)?;
                 let panes = self.unzoomed(tab);
@@ -165,14 +164,15 @@ impl Geometry<'_> {
         }
     }
 
-    /// The Tab to the left or right of this one, if there is one.
+    /// The Tab to the left or right of this one, if there is one. None is above or below.
     fn tab_beside(&self, tab: Option<&TabId>, towards: Direction) -> Option<Option<&TabId>> {
         let others = self.layout.tabs.iter().map(|tab| Some(&tab.id));
         let tabs: Vec<Option<&TabId>> = std::iter::once(None).chain(others).collect();
         let at = tabs.iter().position(|it| *it == tab)?;
         let to = match towards {
             Direction::Left => at.checked_sub(1)?,
-            _ => at + 1,
+            Direction::Right => at + 1,
+            Direction::Up | Direction::Down => return None,
         };
         tabs.get(to).copied()
     }
@@ -215,26 +215,14 @@ impl Geometry<'_> {
             Node::Split(direction, children) => (direction, children),
         };
         let weights: Vec<f64> = children.iter().map(|(weight, _)| *weight).collect();
-        let mut left = area;
         let length = match direction {
             SplitDirection::Beside => area.width,
             SplitDirection::Below => area.height,
         };
+        let mut rest = area;
         for ((_, child), share) in children.into_iter().zip(shares(length, &weights)) {
-            let part = match direction {
-                SplitDirection::Beside => Rect {
-                    width: share,
-                    ..left
-                },
-                SplitDirection::Below => Rect {
-                    height: share,
-                    ..left
-                },
-            };
-            match direction {
-                SplitDirection::Beside => left.x += share,
-                SplitDirection::Below => left.y += share,
-            }
+            let part;
+            (part, rest) = cut(rest, direction, share);
             self.place(child, part, panes);
         }
     }
@@ -281,6 +269,24 @@ impl From<&LayoutNode> for Node {
             }
         }
     }
+}
+
+/// The first `share` of the length of `area`, which `direction` runs along, and the rest of it.
+fn cut(area: Rect, direction: SplitDirection, share: u16) -> (Rect, Rect) {
+    let (mut part, mut rest) = (area, area);
+    match direction {
+        SplitDirection::Beside => {
+            part.width = share;
+            rest.x += share;
+            rest.width -= share;
+        }
+        SplitDirection::Below => {
+            part.height = share;
+            rest.y += share;
+            rest.height -= share;
+        }
+    }
+    (part, rest)
 }
 
 /// The Pane that is closest to `from` in this direction. Of several, it is the one that is next to

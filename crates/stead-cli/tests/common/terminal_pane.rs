@@ -1,8 +1,9 @@
 //! A Thread whose conversation shows a Terminal in its Pane, over a fake Steady, and what the
 //! Terminal does.
 
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
-use serde_json::json;
+use serde_json::{Value, json};
 use stead_client::ClientEvent;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OpenItemsRecord;
@@ -14,6 +15,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::app_driver::{AppDriver, SteadTui};
 use super::fake_steady::FakeSteady;
+use super::open_thread::control;
 
 pub const PROJECT: &str = "stead";
 pub const CWD: &str = "/work/stead";
@@ -67,16 +69,42 @@ pub fn put(steady: &FakeSteady, record: &TerminalRecord) {
     steady.upsert_index_record("terminal", record.id.as_str(), value);
 }
 
-/// Has the Thread's conversation Pane show, or hides it.
-pub fn show_pane(steady: &FakeSteady, visible: bool) {
-    let layout: ThreadLayout = serde_json::from_value(json!({
+/// The document with this revision and conversation Pane, and one other Tab.
+pub fn layout(revision: u64, conversation_pane: Value) -> ThreadLayout {
+    serde_json::from_value(json!({
         "version": 1,
-        "revision": 1,
-        "conversation_pane": { "terminal": PANE, "visible": visible },
+        "revision": revision,
+        "conversation_pane": conversation_pane,
         "tabs": [{ "id": TAB, "kind": "terminal", "name": null, "root": { "pane": IN_TAB } }],
     }))
-    .unwrap();
-    put_layout(steady, layout);
+    .unwrap()
+}
+
+/// Has the Thread's conversation Pane show, or hides it.
+pub fn show_pane(steady: &FakeSteady, visible: bool) {
+    put_layout(
+        steady,
+        layout(1, json!({ "terminal": PANE, "visible": visible })),
+    );
+}
+
+/// Goes from the Pane to the composer.
+pub fn leave_pane(driver: &mut AppDriver<SteadTui>) {
+    driver.key(control('\\'));
+    driver.key(control('n'));
+}
+
+pub fn alt(key: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)
+}
+
+pub fn is_attached(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::TerminalAttached { .. })
+}
+
+/// Whether the Environment index has told of a change.
+pub fn is_change(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::EnvironmentIndexChange { .. })
 }
 
 pub fn put_layout(steady: &FakeSteady, layout: ThreadLayout) {

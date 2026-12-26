@@ -16,7 +16,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::index::Index;
 use super::{App, Effect, Focus, Memory, ViewState};
-use crate::config::TerminalPanel;
+use crate::config::{TerminalPanel, ThreadPanes};
 use crate::geometry::Pane;
 use crate::keymap::Action;
 use crate::render;
@@ -130,7 +130,10 @@ impl Layouts {
                 }
             }
             Outcome::Result(ResponseBody::OpenItemsLayoutConflict { latest }) => {
-                edited.stored = *latest;
+                // An answer that was recorded before a reconnect may be older than the index.
+                if latest.revision > edited.stored.revision {
+                    edited.stored = *latest;
+                }
             }
             Outcome::Result(_) => {
                 edited.operations.drain(..sent.operations);
@@ -241,10 +244,14 @@ impl<'a> ViewState<'a> {
             })
     }
 
+    /// What this Device keeps of the open Thread's Panes, if there is anything.
+    fn thread_panes(&self) -> Option<&'a ThreadPanes> {
+        self.remembered.thread_panes.get(self.open_thread()?)
+    }
+
     /// The side that the user has chosen for the open Thread.
     fn chosen_side(&self) -> Option<SplitDirection> {
-        let panes = self.remembered.thread_panes.get(self.open_thread()?)?;
-        panes.conversation_side
+        self.thread_panes()?.conversation_side
     }
 
     /// Whether one Pane of the conversation Tab covers all of it, the one that has the focus. A
@@ -255,9 +262,7 @@ impl<'a> ViewState<'a> {
     }
 
     fn is_zoomed(&self) -> bool {
-        let panes = self.open_thread();
-        let panes = panes.and_then(|id| self.remembered.thread_panes.get(id));
-        let zoomed = panes.and_then(|panes| panes.zoomed.as_ref());
+        let zoomed = self.thread_panes().and_then(|panes| panes.zoomed.as_ref());
         zoomed.is_some_and(|zoomed| match zoomed {
             Pane::Conversation => true,
             Pane::Terminal(id) => self.conversation_pane() == Some(id),
@@ -268,10 +273,7 @@ impl<'a> ViewState<'a> {
     /// The Pane of the conversation Tab that has the focus, or had it last while something else,
     /// such as the sidebar, has it.
     pub(crate) fn focused_pane(&self) -> Pane {
-        let last = || {
-            let panes = self.remembered.thread_panes.get(self.open_thread()?)?;
-            panes.conversation.focused.as_ref()
-        };
+        let last = || self.thread_panes()?.conversation.focused.as_ref();
         let pane = self
             .conversation_pane()
             .map(|id| Pane::Terminal(id.clone()));
@@ -366,6 +368,12 @@ impl App {
         effects
     }
 
+    /// Whether a Thread's conversation has a Terminal, hidden or not.
+    fn has_conversation_pane(&self, id: &ThreadId) -> bool {
+        let layout = self.layouts.get(&self.index, id);
+        layout.is_some_and(|layout| layout.conversation_pane.is_some())
+    }
+
     /// Shows the conversation's terminal Pane and gives it the focus. The first time, that opens a
     /// shell in it, where the Thread runs.
     fn show_terminal_pane(&mut self) -> Vec<Effect> {
@@ -374,8 +382,7 @@ impl App {
             return Vec::new();
         };
         let thread_id = thread.id.clone();
-        let layout = self.layouts.get(&self.index, &thread_id);
-        if layout.is_some_and(|layout| layout.conversation_pane.is_some()) {
+        if self.has_conversation_pane(&thread_id) {
             let show = LayoutOp::ShowConversationPane { visible: true };
             let request = self.edit_layout(show);
             self.set_focus(Focus::Terminal);
@@ -395,8 +402,7 @@ impl App {
     /// Takes Steady's refusal to open a Terminal in the conversation's Pane.
     pub(super) fn pane_refused(&mut self, id: &ThreadId, error: RequestError) -> Vec<Effect> {
         let is_awaited = self.awaited_pane.as_ref() == Some(id);
-        let layout = self.layouts.get(&self.index, id);
-        let has_pane = layout.is_some_and(|layout| layout.conversation_pane.is_some());
+        let has_pane = self.has_conversation_pane(id);
         // Another Device has opened one meanwhile, which does as well.
         let is_taken = error.code == ErrorCode::InvalidPlacement;
         if is_taken && has_pane {

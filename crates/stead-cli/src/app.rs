@@ -46,6 +46,7 @@ use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
     TERMINAL_RECORD_KIND, TerminalId, TerminalOpenPlacement, TerminalPalette, TerminalSize,
 };
+use stead_protocol::thread::THREAD_RECORD_KIND;
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId,
 };
@@ -982,7 +983,7 @@ impl App {
                 });
                 let mut effects = Vec::new();
                 if let IndexChange::Delete { kind, key } = &change
-                    && kind == "thread"
+                    && kind == THREAD_RECORD_KIND
                     && let id = ThreadId::new(key)
                     && self.state.thread_panes.contains_key(&id)
                 {
@@ -1370,6 +1371,7 @@ impl App {
     /// Closes the open Thread's View, and puts the text in its composer aside.
     fn leave_thread(&mut self) -> Option<Effect> {
         let thread = self.thread.take()?;
+        self.awaited_pane = None;
         let composer = std::mem::take(&mut self.composer);
         if !composer.text().is_empty() {
             self.composers.insert(thread.id, composer);

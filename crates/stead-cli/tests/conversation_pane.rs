@@ -9,7 +9,7 @@ use common::app_driver::{AppDriver, SIZES, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{assert_hides, assert_shows, click_on, control, is_response};
 use common::terminal_pane::*;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use stead_cli::config::{ClientState, ThreadPanes};
 use stead_cli::geometry::Pane;
@@ -25,16 +25,8 @@ use stead_protocol::thread_log::ThreadId;
 
 type Driver = AppDriver<SteadTui>;
 
-fn is_attached(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::TerminalAttached { .. })
-}
-
 fn is_detached(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::Unsubscribed { .. })
-}
-
-fn is_change(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::EnvironmentIndexChange { .. })
 }
 
 fn is_thread_log(event: &ClientEvent) -> bool {
@@ -57,26 +49,6 @@ fn open(steady: &FakeSteady) -> Driver {
 fn prefix(driver: &mut Driver, key: char) {
     driver.key(control(' '));
     driver.key(KeyCode::Char(key));
-}
-
-fn alt(key: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)
-}
-
-fn leave_pane(driver: &mut Driver) {
-    driver.key(control('\\'));
-    driver.key(control('n'));
-}
-
-/// The document with this revision and conversation Pane, and one other Tab.
-fn layout(revision: u64, conversation_pane: Value) -> ThreadLayout {
-    serde_json::from_value(json!({
-        "version": 1,
-        "revision": revision,
-        "conversation_pane": conversation_pane,
-        "tabs": [{ "id": TAB, "kind": "terminal", "name": null, "root": { "pane": IN_TAB } }],
-    }))
-    .unwrap()
 }
 
 fn shown(revision: u64) -> ThreadLayout {
@@ -368,9 +340,8 @@ fn a_full_pane_stays_while_the_sidebar_has_the_focus() {
     assert_hides(&driver, "› x");
 }
 
-#[test]
-fn a_side_chosen_from_the_composer_is_remembered_for_the_thread() {
-    let steady = a_steady("$ here");
+/// Adds an older Thread to the Project.
+fn add_another_thread(steady: &FakeSteady) {
     steady.append_thread_log(&ThreadId::new("other"), []);
     let other = json!({
         "cwd": CWD,
@@ -381,6 +352,12 @@ fn a_side_chosen_from_the_composer_is_remembered_for_the_thread() {
         "updated_at": "2026-12-24T11:00:00.000Z",
     });
     steady.upsert_index_record("thread", "other", other);
+}
+
+#[test]
+fn a_side_chosen_from_the_composer_is_remembered_for_the_thread() {
+    let steady = a_steady("$ here");
+    add_another_thread(&steady);
     storing(&steady, hidden(1));
     let mut driver = open(&steady);
     driver.key(alt('v'));
@@ -542,6 +519,23 @@ fn the_index_may_tell_of_an_edit_before_its_answer() {
 }
 
 #[test]
+fn a_conflict_that_is_answered_late_does_not_bring_an_older_layout_back() {
+    let steady = a_steady("$ here");
+    let stored = storing(&steady, shown(1));
+    let mut driver = open(&steady);
+    driver.wait_for(is_attached);
+    // As after a reconnect: the index has told of later edits when the answer arrives, which is
+    // still the one from when the request was first made.
+    *stored.lock().unwrap() = hidden(2);
+    put_layout(&steady, hidden(2));
+    put_layout(&steady, shown(3));
+    prefix(&mut driver, 't');
+    driver.wait_for(is_response);
+    driver.wait_for(is_attached);
+    assert_shows(&driver, "$ here");
+}
+
+#[test]
 fn a_refused_edit_is_undone_and_explained() {
     let steady = a_steady("$ here");
     refuse(
@@ -648,6 +642,29 @@ fn a_terminal_that_opens_late_leaves_the_focus_where_it_went() {
     driver.key(KeyCode::Char('i'));
     driver.key(KeyCode::Char('x'));
     assert_shows(&driver, "› x");
+}
+
+#[test]
+fn a_terminal_that_opens_in_a_thread_that_was_left_never_takes_the_focus() {
+    let steady = a_steady("$ here");
+    add_another_thread(&steady);
+    put_layout(&steady, layout(1, Value::Null));
+    steady.respond_with(|body, _| {
+        let terminal_id = pane();
+        let opened = ResponseBody::TerminalOpened { terminal_id };
+        matches!(body, RequestBody::TerminalOpen(_)).then_some(Outcome::Result(opened))
+    });
+    let mut driver = open(&steady);
+    prefix(&mut driver, 't');
+    driver.key(alt('J'));
+    put_and_tell(&steady, &mut driver, shown(2));
+    driver.key(alt('K'));
+    driver.wait_for(is_attached);
+    // Something else changes while the user writes.
+    driver.key(KeyCode::Char('x'));
+    put_and_tell(&steady, &mut driver, renamed(shown(3)));
+    driver.key(KeyCode::Char('y'));
+    assert_shows(&driver, "› xy");
 }
 
 #[test]

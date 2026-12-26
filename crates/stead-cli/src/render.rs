@@ -288,7 +288,7 @@ pub(crate) fn shows_terminal_pane(view: &ViewState<'_>, size: Size) -> bool {
 /// The Terminals that show on a screen of this size, each with the size of its View.
 pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, TerminalSize)> {
     let pane = terminal_pane(view, size);
-    let shown = pane.and_then(|(id, area)| Some((id.clone(), pane::view_size(&area)?)));
+    let shown = pane.and_then(|(id, placed)| Some((id.clone(), pane::view_size(&placed)?)));
     shown.into_iter().collect()
 }
 
@@ -298,7 +298,7 @@ pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) 
         CopySource::Conversation => conversation_size(view, size),
         CopySource::Terminal(_) => {
             let pane = terminal_pane(view, size);
-            let area = pane.map(|(id, area)| pane::screen_area(view, id, &area));
+            let area = pane.map(|(id, placed)| pane::screen_area(view, id, &placed));
             area.unwrap_or_default().as_size()
         }
     }
@@ -312,7 +312,7 @@ pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
         return SetCursorStyle::SteadyBlock;
     }
     let pane = terminal_pane(view, size);
-    let cursor = pane.and_then(|(id, area)| pane::cursor(view, id, &area));
+    let cursor = pane.and_then(|(id, placed)| pane::cursor(view, id, &placed));
     cursor.map_or(SetCursorStyle::DefaultUserShape, |(_, style)| style)
 }
 
@@ -421,8 +421,8 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
                 Some(_) => draw_page(frame, view, body),
             }
         }
-        if let Some((id, area)) = view.conversation_pane().zip(main.pane.as_ref()) {
-            pane::draw(frame, view, id, area);
+        if let Some((id, placed)) = view.conversation_pane().zip(main.pane.as_ref()) {
+            pane::draw(frame, view, id, placed);
         }
     }
     if let Some(area) = shell.panel {
