@@ -11602,6 +11602,26 @@ fn a_kept_asked_summary_after_a_step_without_1x_completed_matches_1x() {
     }
 }
 
+/// Adds prompt `first`, an overflowed step ending at `time + 10`, a written overflow
+/// auto-compaction (`earlier`, `time + 11..time + 20`), and a `/compact` (`asked`, `time + 15`)
+/// sent while that overflow compaction ran.
+fn asked_during_overflow_home(layout: Layout, time: i64) -> (Home, NativeSessionId) {
+    let (home, main) = filled_home(Filled::Overflowed, layout, time);
+    end_in_1x(&home, "overflowed", time + 10);
+    let part = json!({"type": "compaction", "auto": true, "overflow": true});
+    send_part_in_1x(&home, &main, "earlier", time + 10, &part);
+    summarize_until_in_1x(
+        &home,
+        &main,
+        ("earlier_summary", "earlier"),
+        (time + 11, time + 20),
+        (Some("stop"), None),
+    );
+    maybe_add_compaction_to_2x(&home, &main, "earlier", time + 10, None, layout);
+    ask_for_compaction_in_1x(&home, &main, "asked", time + 15);
+    (home, main)
+}
+
 /// A kept `Continue`-parented summary of a `/compact` asked during an overflow auto-compaction
 /// ends the Turn as 1.x does without leaking summary text.
 #[test]
@@ -11611,18 +11631,7 @@ fn an_imported_asked_summary_during_an_overflow_compaction_matches_1x() {
         let outcome = in_turns_notation(&outcome);
         for layout in [Layout::V1, Layout::Imported] {
             let case = format!("{finish:?}, {error:?}, {layout:?}");
-            let (home, main) = filled_home(Filled::Overflowed, layout, time);
-            end_in_1x(&home, "overflowed", time + 10);
-            let part = json!({"type": "compaction", "auto": true, "overflow": true});
-            send_part_in_1x(&home, &main, "earlier", time + 10, &part);
-            summarize_until_in_1x(
-                &home,
-                &main,
-                ("earlier_summary", "earlier"),
-                (time + 11, time + 20),
-                (Some("stop"), None),
-            );
-            ask_for_compaction_in_1x(&home, &main, "asked", time + 15);
+            let (home, main) = asked_during_overflow_home(layout, time);
             add_synthetic_to_1x(&home, &main, "continue", time + 20, "Continue");
             summarize_until_in_1x(
                 &home,
@@ -11632,7 +11641,6 @@ fn an_imported_asked_summary_during_an_overflow_compaction_matches_1x() {
                 (finish, error),
             );
             if layout == Layout::Imported {
-                maybe_add_compaction_to_2x(&home, &main, "earlier", time + 10, None, layout);
                 add_synthetic_to_2x(&home, &main, "continue", time + 20, "Continue");
                 add_kept_summary_to_2x(
                     &home,
@@ -11675,18 +11683,7 @@ fn a_dropped_asked_summary_during_an_overflow_compaction_matches_1x() {
                         "{finish:?}, {error:?}, answered: {answered}, duplicate: {duplicate:?}, \
                          {layout:?}"
                     );
-                    let (home, main) = filled_home(Filled::Overflowed, layout, time);
-                    end_in_1x(&home, "overflowed", time + 10);
-                    let part = json!({"type": "compaction", "auto": true, "overflow": true});
-                    send_part_in_1x(&home, &main, "earlier", time + 10, &part);
-                    summarize_until_in_1x(
-                        &home,
-                        &main,
-                        ("earlier_summary", "earlier"),
-                        (time + 11, time + 20),
-                        (Some("stop"), None),
-                    );
-                    ask_for_compaction_in_1x(&home, &main, "asked", time + 15);
+                    let (home, main) = asked_during_overflow_home(layout, time);
                     summarize_until_in_1x(
                         &home,
                         &main,
@@ -11694,7 +11691,6 @@ fn a_dropped_asked_summary_during_an_overflow_compaction_matches_1x() {
                         (time + 21, time + 30),
                         (finish, error),
                     );
-                    maybe_add_compaction_to_2x(&home, &main, "earlier", time + 10, None, layout);
                     maybe_add_compaction_to_2x(&home, &main, "asked", time + 15, error, layout);
                     if let Some((dup_finish, dup_error)) = duplicate {
                         summarize_until_in_1x(

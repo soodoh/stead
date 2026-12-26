@@ -1158,7 +1158,6 @@ impl<'a> Database<'a> {
         #[derive(Clone, Copy)]
         struct PrecomputedPolicy {
             completes: bool,
-            may_end_run: bool,
             restore_unended: bool,
         }
         /// The step a non-restored automatic compaction attaches to.
@@ -1840,7 +1839,7 @@ impl<'a> Database<'a> {
                                 );
                             }
                         }
-                        Some(_) if policy.may_end_run => {
+                        Some(_) => {
                             asked_summaries.insert(
                                 message.id.clone(),
                                 AskedSummaryOutcome::CompactionEnd {
@@ -1852,7 +1851,6 @@ impl<'a> Database<'a> {
                             }
                             tracker.end_run(dropped_parent);
                         }
-                        Some(_) => {}
                         // Match `AskedSummary::read` -> `v1_body`: a summary with `finish` and
                         // no error (even `"unknown"` or `"tool-calls"`) doesn't stop the run;
                         // one without `completed` is `Body::Quiet` and skipped by `look_back`.
@@ -1872,15 +1870,13 @@ impl<'a> Database<'a> {
                                 asked_summaries
                                     .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
                                 tracker.record_summary_step(message, index, summary_updated);
-                            } else if policy.may_end_run {
-                                if message.ended.is_some() || policy.restore_unended {
-                                    asked_summaries
-                                        .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
-                                    dropped_summaries.push(message.as_dropped_row());
-                                    tracker.record_summary_step(message, index, summary_updated);
-                                } else {
-                                    tracker.end_run(dropped_parent);
-                                }
+                            } else if message.ended.is_some() || policy.restore_unended {
+                                asked_summaries
+                                    .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
+                                dropped_summaries.push(message.as_dropped_row());
+                                tracker.record_summary_step(message, index, summary_updated);
+                            } else {
+                                tracker.end_run(dropped_parent);
                             }
                         }
                     };
@@ -1900,7 +1896,6 @@ impl<'a> Database<'a> {
                             // still moves `seen` on, as in `open_turn_at_compaction`.
                             record_precomputed(PrecomputedPolicy {
                                 completes,
-                                may_end_run: true,
                                 restore_unended: false,
                             });
                         }
@@ -1940,7 +1935,6 @@ impl<'a> Database<'a> {
                             } else {
                                 record_precomputed(PrecomputedPolicy {
                                     completes: false,
-                                    may_end_run: true,
                                     restore_unended: true,
                                 });
                             }
