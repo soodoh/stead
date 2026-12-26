@@ -70,9 +70,10 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
             None => {
                 !is_answer(step)
                     || waiting.is_some()
-                    || messages[index + 1..]
-                        .iter()
-                        .any(|message| is_non_overflow_auto(&message.body))
+                    || is_live_answer(step)
+                        && messages[index + 1..]
+                            .iter()
+                            .any(|message| is_non_overflow_auto(&message.body))
             }
         },
         // Its run ended here, or at a compaction it did next, so only what came after it still
@@ -122,19 +123,28 @@ pub(super) fn open_turn_at_compaction(
         .filter(|_| !matches!(step.v1_end, Some(V1End::Unrecorded)));
     // A summary step after a prompt or report that came once the step had ended can be of the run
     // that one started, so it doesn't show that the step's run was still going.
+    let mut continued_auto = false;
     let summarized = after
         .iter()
         .take_while(|message| {
             !(awaits_answer(&message.body) && step_end.is_some_and(|end| message.created >= end))
         })
         .filter_map(|message| match message.body {
-            Body::SummaryInRun { ended_at, .. } => Some(ended_at),
+            Body::SummaryInRun {
+                ended_at,
+                non_overflow_auto,
+            } => {
+                continued_auto |= non_overflow_auto;
+                Some(ended_at)
+            }
             _ => None,
         })
         .max();
     // When the run was last seen going: at the end of its step, or of a later summary step.
     let seen = step_end.map(|end| summarized.unwrap_or(end).max(end));
-    let goes_on = step.goes_on_after_its_calls() || overflowed && step.ended_without_a_reason();
+    let goes_on = step.goes_on_after_its_calls()
+        || overflowed && step.ended_without_a_reason()
+        || continued_auto && is_live_answer(step);
     if goes_on && let Some(seen) = seen {
         let completes = waiting.is_none_or(|sent| sent < seen);
         return Some(OpenTurn::Unanswered { completes });
@@ -205,6 +215,12 @@ fn is_answer(step: &Assistant) -> bool {
             .finish
             .as_deref()
             .is_some_and(|finish| finish != "tool-calls")
+}
+
+/// Whether a step is an answer that did not end its run by failing, having a call turned down,
+/// or being cut off.
+fn is_live_answer(step: &Assistant) -> bool {
+    is_answer(step) && step.error.is_none() && step.turned_down_at.is_none() && !step.cut_off
 }
 
 /// When a step that stopped opencode ended: one that failed, whose call the user turned down, or
@@ -825,8 +841,7 @@ impl Teller<'_> {
             // an answer holds the Turn open the same way until the run's next step or until the
             // session stops being written. The summary step of a compaction the user asked
             // for ends the Turn itself where the run ended at it.
-            let after_live_answer =
-                last_step.is_some_and(|step| is_answer(step) && stopped_at(step).is_none());
+            let after_live_answer = last_step.is_some_and(is_live_answer);
             let continued_here =
                 open && ended.is_none() && after_live_answer && is_non_overflow_auto(&message.body);
             if continued_here {
@@ -894,7 +909,9 @@ impl Teller<'_> {
                                         joins_run(next, step, next_step.is_some())
                                     });
                                     !next_joins
-                                        && (died_before_next || run.is_some() && !next_unanswered)
+                                        && (died_before_next
+                                            || run.is_some() && !next_unanswered
+                                            || continued_by_summary && !next.by_v1)
                                         || run_end.is_some_and(|end| next.created >= end)
                                 }
                             }

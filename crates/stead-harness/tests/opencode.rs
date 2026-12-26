@@ -7690,6 +7690,201 @@ fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
     }
 }
 
+/// A 2.x follow-up prompt appended after a 1.x written non-overflow automatic compaction (directly
+/// or after an unanswered 1.x prompt) starts its own Turn instead of merging into Turn 1, in both
+/// full and incremental reads.
+#[test]
+fn a_2x_prompt_after_an_imported_written_auto_compaction_starts_its_own_turn() {
+    #[derive(Debug, Clone, Copy)]
+    enum FollowUp {
+        Interrupted,
+        Answered,
+        Live,
+    }
+
+    let time = now() - 1000;
+    for with_queued in [false, true] {
+        for follow_up in [FollowUp::Interrupted, FollowUp::Answered, FollowUp::Live] {
+            let case = format!("with_queued: {with_queued}, {follow_up:?}");
+            let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
+            let part = json!({"type": "compaction", "auto": true, "overflow": false});
+            send_part_in_1x(&home, &main, "compact", time + 10, &part);
+            add_1x_summary_row(
+                &home,
+                &main,
+                "summary",
+                Some("compact"),
+                (time + 11, Some(time + 12), time + 12),
+                (Some("stop"), None),
+                &[("prt_summary", json!({"type": "text", "text": "SUMMARY"}))],
+            );
+            maybe_add_compaction_to_2x(&home, &main, "compact", time + 10, None, Layout::Imported);
+            add_synthetic_to_1x(&home, &main, "continue", time + 13, "Continue");
+            add_synthetic_to_2x(&home, &main, "continue", time + 13, "Continue");
+            let anchor_id = if with_queued {
+                say(&home, &main, "queued", time + 20, Layout::Imported);
+                "msg_queued"
+            } else {
+                "msg_summary"
+            };
+
+            let first_turn = if with_queued {
+                "first queued: completed"
+            } else {
+                "first: completed"
+            };
+            say_in_2x(&home, &main, "later", time + 100);
+            let (expected_second, expected_listed) = match follow_up {
+                FollowUp::Interrupted => {
+                    let idle = json!({"outcome": "interrupted"});
+                    add_to_2x(&home, &main, "idle", "idle", time + 105, &idle);
+                    ("later: interrupted", Listed::Idle)
+                }
+                FollowUp::Answered => {
+                    let step = json!({
+                        "finish": "stop",
+                        "time": {"created": time + 101, "completed": time + 102},
+                        "content": [{"type": "text", "text": "done"}],
+                    });
+                    add_to_2x(&home, &main, "answer", "assistant", time + 101, &step);
+                    let idle = json!({"outcome": "succeeded"});
+                    add_to_2x(&home, &main, "idle", "idle", time + 105, &idle);
+                    ("later: completed", Listed::Idle)
+                }
+                FollowUp::Live => {
+                    home.execute(&format!(
+                        "UPDATE session_v2 SET time_busy = {}, time_idle = {} WHERE id = '{main}'",
+                        time + 100,
+                        time + 50,
+                    ));
+                    ("later: open", Listed::Written)
+                }
+            };
+
+            let events = check_session(&home.reader(), &main);
+            assert_eq!(
+                turns_from(&events, "first"),
+                format!("{first_turn} | {expected_second}"),
+                "{case}"
+            );
+            assert_eq!(listed_as(&home, &main), expected_listed, "{case}");
+            assert!(!texts(&events).contains(&"SUMMARY"), "{case}");
+
+            let tail = home
+                .reader()
+                .read(&main, Some(&Anchor::opencode_message_id(anchor_id)))
+                .unwrap();
+            assert!(
+                matches!(
+                    tail.first().map(|told| &told.event.kind),
+                    Some(EventKind::TurnStarted { .. })
+                ),
+                "incremental read from {anchor_id} must start a Turn, {case}: {tail:?}"
+            );
+        }
+    }
+}
+
+/// A user `/compact` requested while or after a written non-overflow automatic compaction runs
+/// after a 1.x answer ends Turn 1 where that `/compact` ends, in both `Layout::V1` and
+/// `Layout::Imported`, instead of leaving Turn 1 open or merging a follow-up prompt.
+#[test]
+fn a_compact_after_a_written_auto_compaction_after_an_answer_ends_the_turn() {
+    let time = now();
+    for layout in [Layout::V1, Layout::Imported] {
+        for (req_at, parent) in [(time + 12, "continue"), (time + 14, "asked")] {
+            for (finish, error, outcome) in [
+                (Some("stop"), None, "completed"),
+                (None, Some("MessageAbortedError"), "interrupted"),
+                (None, Some("APIError"), "failed"),
+                (None, None, "interrupted"),
+            ] {
+                for next in [
+                    AfterCompaction::Nothing,
+                    AfterCompaction::Unanswered,
+                    AfterCompaction::Answered,
+                ] {
+                    let case = format!(
+                        "{layout:?}, req_at +{}, parent: {parent}, {finish:?}, {error:?}, {next:?}",
+                        req_at - time
+                    );
+                    let (home, main) = stepped_home(LastStep::Answered, layout, time);
+                    let part = json!({"type": "compaction", "auto": true, "overflow": false});
+                    send_part_in_1x(&home, &main, "compact", time + 10, &part);
+                    add_1x_summary_row(
+                        &home,
+                        &main,
+                        "summary",
+                        Some("compact"),
+                        (time + 11, Some(time + 13), time + 13),
+                        (Some("stop"), None),
+                        &[("prt_summary", json!({"type": "text", "text": "SUMMARY"}))],
+                    );
+                    maybe_add_compaction_to_2x(&home, &main, "compact", time + 10, None, layout);
+                    ask_for_compaction_in_1x(&home, &main, "asked", req_at);
+                    add_synthetic_to_1x(&home, &main, "continue", time + 13, "Continue");
+                    if layout == Layout::Imported {
+                        add_synthetic_to_2x(&home, &main, "continue", time + 13, "Continue");
+                    }
+                    add_1x_summary_row(
+                        &home,
+                        &main,
+                        "asked_summary",
+                        Some(parent),
+                        (time + 15, Some(time + 16), time + 16),
+                        (finish, error),
+                        &[(
+                            "prt_asked_summary",
+                            json!({"type": "text", "text": "ASKED_SUMMARY"}),
+                        )],
+                    );
+                    if layout == Layout::Imported {
+                        if parent == "asked" {
+                            maybe_add_compaction_to_2x(
+                                &home, &main, "asked", req_at, error, layout,
+                            );
+                        } else {
+                            add_kept_summary_to_2x(
+                                &home,
+                                &main,
+                                "asked_summary",
+                                (time + 15, time + 40),
+                                (finish, error),
+                            );
+                        }
+                    }
+                    let (expected_turns, expected_listed) = match next {
+                        AfterCompaction::Nothing => (format!("first: {outcome}"), Listed::Idle),
+                        AfterCompaction::Unanswered => {
+                            say(&home, &main, "next", time + 20, layout);
+                            let listed = match layout {
+                                Layout::V1 => Listed::Written,
+                                Layout::Imported => Listed::Idle,
+                            };
+                            (format!("first: {outcome} | next: open"), listed)
+                        }
+                        AfterCompaction::Answered => {
+                            say(&home, &main, "next", time + 20, layout);
+                            answer(&home, &main, "answer", time + 21, layout);
+                            (format!("first: {outcome} | next: completed"), Listed::Idle)
+                        }
+                        _ => unreachable!(),
+                    };
+                    if layout == Layout::V1 {
+                        set_1x_updated(&home, time);
+                    }
+                    let events = check_session(&home.reader(), &main);
+                    assert_eq!(turns_from(&events, "first"), expected_turns, "{case}");
+                    assert_eq!(listed_as(&home, &main), expected_listed, "{case}");
+                    let seen = texts(&events);
+                    assert!(!seen.contains(&"SUMMARY"), "{case}");
+                    assert!(!seen.contains(&"ASKED_SUMMARY"), "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// Adds the 2.x `compaction` row that 2.6.7's import keeps for a compaction request whose paired
 /// summary step has `time.completed` and no `error` (including retry-wait stops with no `finish`).
 fn maybe_add_compaction_to_2x(
@@ -13253,7 +13448,7 @@ enum AfterCompaction {
     RedoneAnswered,
 }
 
-/// The Turns of a `COMPACTION_BOUNDARIES` history in 1.x's layout, and whether the reader tells them.
+/// The Turns of a `COMPACTION_BOUNDARIES` history in 1.x's layout.
 #[derive(Debug, Clone, Copy)]
 enum CompactionV1 {
     Right(&'static str, Listed),

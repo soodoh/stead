@@ -33,8 +33,9 @@
 //!   automatic compaction writes its summary after an answer, it keeps the Turn open until the
 //!   run's next step (or ends it as the answer did if opencode stopped writing). One that the user
 //!   asked for opens no Turn. It ends one at its summary step if
-//!   its run had not stopped (during or after a step that called a tool with none turned down, or
-//!   during or after a compaction for an overflowed step that wrote its summary), if the run took
+//!   its run had not stopped (during or after a step that called a tool with none turned down, a
+//!   compaction for an overflowed step that wrote its summary, or a non-overflow automatic
+//!   compaction after an answer that wrote its summary), if the run took
 //!   the request while an earlier compaction still ran, or if it leaves a prompt or report
 //!   unanswered, as when a run does a stopped compaction again. A written summary completes a Turn
 //!   whose run had not stopped and got no prompt or report once its step (or an earlier summary)
@@ -54,8 +55,9 @@
 //!   that wrote no summary, or a compaction that the user asked for, before its first step, an
 //!   imported session reads the summary step from 1.x's rows too, so that Turn ends (or stays open
 //!   if opencode died) as in 1.x. When the user asked for one during or after a step that called a
-//!   tool (and had none turned down) or a compaction after an overflowed step that wrote its
-//!   summary, or while a later compaction of its run ran, an imported session reads the summary
+//!   tool (and had none turned down), a compaction after an overflowed step that wrote its
+//!   summary, or a non-overflow automatic compaction after an answer that wrote its summary, or
+//!   while a later compaction of its run ran, an imported session reads the summary
 //!   step from 1.x's rows so the Turn ends (or stays open if opencode died) as in 1.x. Any 1.x
 //!   `summary: true` step that 2.x kept (such as a redone compaction's) is read from 1.x's rows
 //!   too, so none of its text or parts is told and a redone manual compaction ends its Turn as in

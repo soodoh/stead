@@ -105,13 +105,11 @@ enum CompactionKind {
 }
 
 impl CompactionKind {
-    fn from_flags(is_asked: bool, is_auto: bool, overflow: bool) -> Self {
-        if is_asked {
-            Self::Asked
-        } else if is_auto {
-            Self::Auto { overflow }
-        } else {
-            Self::Other
+    fn from_flags(auto: Option<bool>, overflow: bool) -> Self {
+        match auto {
+            Some(false) => Self::Asked,
+            Some(true) => Self::Auto { overflow },
+            None => Self::Other,
         }
     }
 }
@@ -130,8 +128,7 @@ impl V1Message {
             V1Kind::User {
                 request: request.map(|part| CompactionRequest {
                     kind: CompactionKind::from_flags(
-                        part.data["auto"] == false,
-                        part.data["auto"] == true,
+                        part.data["auto"].as_bool(),
                         part.data["overflow"] == true,
                     ),
                     tail_start: part.data["tail_start_id"].as_str().map(str::to_owned),
@@ -184,22 +181,6 @@ fn compaction_request<'a>(
         None => request_to_do(before, parent)?,
     };
     Some((requesting, requesting.request()?))
-}
-
-/// When the compaction that a 1.x summary step is of was asked for, if the user asked for it. Its
-/// run took the step on `parent`, which requests the compaction itself unless the run does it
-/// again, or had got another user message after the request. `before` is what the session holds
-/// before the step.
-fn asked_at(before: &[V1Message], parent: &str) -> Option<i64> {
-    let (requesting, request) = compaction_request(before, parent)?;
-    matches!(request.kind, CompactionKind::Asked).then_some(requesting.created)
-}
-
-/// Whether a 1.x summary step on `parent` is for a non-overflow automatic compaction.
-fn is_non_overflow_auto(before: &[V1Message], parent: &str) -> bool {
-    compaction_request(before, parent).is_some_and(|(_, request)| {
-        matches!(request.kind, CompactionKind::Auto { overflow: false })
-    })
 }
 
 /// The request that a 1.x run takes next when its last user message is `parent`, picked from what
@@ -1006,20 +987,15 @@ impl<'a> Database<'a> {
                 }
                 None if session.is_v1 => {
                     let message = V1Message::new(id.clone(), created, &data, &parts);
-                    let asked = message.summary_on().and_then(|parent| {
-                        Some((parent.to_owned(), asked_at(&v1_messages, parent)?))
+                    let request = message.summary_on().and_then(|parent| {
+                        let (requesting, request) = compaction_request(&v1_messages, parent)?;
+                        Some((parent, requesting.created, request.kind))
                     });
-                    let body = match asked {
-                        None => {
-                            let non_overflow_auto = message
-                                .summary_on()
-                                .is_some_and(|parent| is_non_overflow_auto(&v1_messages, parent));
-                            v1_body(data, parts, non_overflow_auto)
-                        }
-                        Some((parent, asked_at)) => {
+                    let body = match request {
+                        Some((parent, asked_at, CompactionKind::Asked)) => {
                             asked_summaries.push(AskedSummary {
                                 index: messages.len(),
-                                parent,
+                                parent: parent.to_owned(),
                                 asked_at,
                                 data,
                                 parts,
@@ -1027,6 +1003,10 @@ impl<'a> Database<'a> {
                             // Until it is read, below.
                             Body::Quiet
                         }
+                        Some((_, _, CompactionKind::Auto { overflow: false })) => {
+                            v1_body(data, parts, true)
+                        }
+                        _ => v1_body(data, parts, false),
                     };
                     v1_messages.push(message);
                     (i64::try_from(index).unwrap_or(i64::MAX), body)
@@ -1090,8 +1070,7 @@ impl<'a> Database<'a> {
         struct V1PartRow {
             message: String,
             kind: String,
-            is_auto: bool,
-            is_asked: bool,
+            auto: Option<bool>,
             overflow: bool,
             tail_start: Option<String>,
             is_prompt_text: bool,
@@ -1251,6 +1230,9 @@ impl<'a> Database<'a> {
                 /// waiting during the step, ended an answer step's run.
                 answer_run_ended: bool,
                 summarized_overflow: bool,
+                /// Whether a written non-overflow automatic compaction kept this answer's run
+                /// going past `ended`.
+                continued_by_summary: bool,
                 /// Whether it is a compaction's summary step, or ended as one did.
                 ended_by_summary: bool,
             },
@@ -1290,6 +1272,7 @@ impl<'a> Database<'a> {
                     waiting_after_end: false,
                     answer_run_ended: false,
                     summarized_overflow: false,
+                    continued_by_summary: false,
                     ended_by_summary: false,
                 };
             }
@@ -1351,6 +1334,17 @@ impl<'a> Database<'a> {
                 } = &mut self.state
                 {
                     *summarized_overflow = true;
+                }
+            }
+            fn mark_continued_by_summary(&mut self) {
+                if let RunState::AfterStep {
+                    kind: StepKind::Answer,
+                    answer_run_ended: false,
+                    continued_by_summary,
+                    ..
+                } = &mut self.state
+                {
+                    *continued_by_summary = true;
                 }
             }
             fn record_waiting(&mut self, created: i64, kind: WaitingKind) {
@@ -1440,6 +1434,7 @@ impl<'a> Database<'a> {
                         waiting_before_end,
                         waiting_after_end,
                         summarized_overflow,
+                        continued_by_summary,
                         ..
                     } => match (kind, summarized_overflow) {
                         (StepKind::ToolCalls, _) | (StepKind::CutOff, true) => {
@@ -1468,7 +1463,7 @@ impl<'a> Database<'a> {
                             }
                         }
                         (StepKind::Answer, _) => {
-                            if waiting_after_end {
+                            if waiting_after_end || continued_by_summary {
                                 AskedClassification::Unanswered
                             } else if waiting_before_end {
                                 AskedClassification::Answered
@@ -1515,8 +1510,7 @@ impl<'a> Database<'a> {
                     },
                 }
             }
-            /// Whether an unwritten auto compaction belongs directly to the current answer step's
-            /// run.
+            /// Whether an automatic compaction belongs directly to the current answer step's run.
             fn restores_answer_summary(&self) -> bool {
                 matches!(
                     self.state,
@@ -1585,8 +1579,7 @@ impl<'a> Database<'a> {
         for part in self.rows(
             "SELECT message_id, \
              COALESCE(CASE WHEN json_type(data, '$.type') = 'text' THEN data ->> '$.type' END, ''), \
-             json_type(data, '$.auto') IS 'true', \
-             json_type(data, '$.auto') IS 'false', \
+             CASE json_type(data, '$.auto') WHEN 'true' THEN 1 WHEN 'false' THEN 0 END, \
              data ->> '$.overflow' IS 1, \
              data ->> '$.tail_start_id', \
              (data ->> '$.type' = 'text' \
@@ -1634,16 +1627,15 @@ impl<'a> Database<'a> {
                 Ok(V1PartRow {
                     message: row.get(0)?,
                     kind: row.get(1)?,
-                    is_auto: row.get(2)?,
-                    is_asked: row.get(3)?,
-                    overflow: row.get(4)?,
-                    tail_start: row.get_ref(5)?.as_str().ok().map(str::to_owned),
-                    is_prompt_text: row.get(6)?,
-                    is_report_text: row.get(7)?,
-                    is_turned_down: row.get(8)?,
-                    is_cancelled_task: row.get(9)?,
-                    is_shell_tool: row.get(10)?,
-                    is_visible: row.get(11)?,
+                    auto: row.get(2)?,
+                    overflow: row.get(3)?,
+                    tail_start: row.get_ref(4)?.as_str().ok().map(str::to_owned),
+                    is_prompt_text: row.get(5)?,
+                    is_report_text: row.get(6)?,
+                    is_turned_down: row.get(7)?,
+                    is_cancelled_task: row.get(8)?,
+                    is_shell_tool: row.get(9)?,
+                    is_visible: row.get(10)?,
                 })
             },
         )? {
@@ -1663,14 +1655,10 @@ impl<'a> Database<'a> {
                         requests.entry(part.message.clone())
                     {
                         slot.insert(CompactionRequest {
-                            kind: CompactionKind::from_flags(
-                                part.is_asked,
-                                part.is_auto,
-                                part.overflow,
-                            ),
+                            kind: CompactionKind::from_flags(part.auto, part.overflow),
                             tail_start: part.tail_start,
                         });
-                        if part.is_auto {
+                        if part.auto == Some(true) {
                             auto_requests.insert(part.message, part.overflow);
                         }
                     }
@@ -1845,21 +1833,25 @@ impl<'a> Database<'a> {
                 let wrote_summary = message.finish.is_some() && !message.has_error;
                 let stops_at =
                     summary_end(message.finish.as_deref(), message.has_error, message.ended);
-                let asked_meta = message.summary_parent.as_deref().and_then(|parent| {
-                    let asked_at = asked_at(&v1_messages[..index], parent)?;
-                    Some(AskedSummaryMeta {
-                        v1_index: index,
-                        parent: parent.to_owned(),
-                        asked_at,
-                        stops_at,
-                    })
-                });
+                let (asked_meta, non_overflow_auto) =
+                    match message.summary_parent.as_deref().and_then(|parent| {
+                        let (requesting, request) =
+                            compaction_request(&v1_messages[..index], parent)?;
+                        Some((parent, requesting.created, request.kind))
+                    }) {
+                        Some((parent, asked_at, CompactionKind::Asked)) => (
+                            Some(AskedSummaryMeta {
+                                v1_index: index,
+                                parent: parent.to_owned(),
+                                asked_at,
+                                stops_at,
+                            }),
+                            false,
+                        ),
+                        Some((_, _, CompactionKind::Auto { overflow: false })) => (None, true),
+                        _ => (None, false),
+                    };
                 let asked = asked_meta.as_ref().map(|asked| asked.asked_at);
-                let non_overflow_auto = asked_meta.is_none()
-                    && message
-                        .summary_parent
-                        .as_deref()
-                        .is_some_and(|parent| is_non_overflow_auto(&v1_messages[..index], parent));
                 summaries.insert(
                     message.id.clone(),
                     V1Summary {
@@ -2011,11 +2003,13 @@ impl<'a> Database<'a> {
                         {
                             tracker.mark_summarized_overflow();
                         } else if non_overflow_auto
-                            && !is_kept
                             && message.ended.is_some()
                             && tracker.restores_answer_summary()
                         {
-                            dropped_summaries.push(message.as_dropped_row());
+                            if !is_kept {
+                                dropped_summaries.push(message.as_dropped_row());
+                            }
+                            tracker.mark_continued_by_summary();
                         }
                         tracker.advance_seen(message.ended);
                     } else if tracker.restores_answer_summary() {
@@ -2064,6 +2058,9 @@ impl<'a> Database<'a> {
                         tracker.record_summary_step(message, index, summary_updated);
                     }
                 } else if wrote_summary {
+                    if non_overflow_auto && message.ended.is_some() {
+                        tracker.mark_continued_by_summary();
+                    }
                     tracker.advance_seen(message.ended);
                 } else if is_kept {
                     tracker.record_summary_step(message, index, summary_updated);
