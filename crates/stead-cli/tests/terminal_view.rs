@@ -13,9 +13,7 @@ use common::pty::Pty;
 use common::terminal_pane::*;
 use common::{Scratch, wait_for};
 use ratatui::crossterm::cursor::SetCursorStyle;
-use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 use serde_json::{Value, json};
 use stead_cli::app::Mark;
@@ -31,14 +29,6 @@ use stead_protocol::terminal::{
 use stead_vt::ClipboardTarget;
 
 type Driver = AppDriver<SteadTui>;
-
-fn is_attached(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::TerminalAttached { .. })
-}
-
-fn is_change(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::EnvironmentIndexChange { .. })
-}
 
 /// `stead` with the Thread open, before the Terminal has been attached.
 fn attaching(steady: &FakeSteady) -> Driver {
@@ -84,11 +74,6 @@ fn go_to_pane(driver: &mut Driver) {
     driver.key(KeyCode::Esc);
     next_region(driver);
     next_region(driver);
-}
-
-fn leave_pane(driver: &mut Driver) {
-    driver.key(control('\\'));
-    driver.key(control('n'));
 }
 
 /// The bodies of the requests that match, so far.
@@ -660,10 +645,6 @@ fn sent(steady: &FakeSteady, driver: &mut Driver) -> Vec<String> {
         String::from_utf8(input.bytes).unwrap()
     });
     inputs.collect()
-}
-
-fn alt(key: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)
 }
 
 #[test]

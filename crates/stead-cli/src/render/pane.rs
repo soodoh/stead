@@ -1,4 +1,4 @@
-//! A Pane: its border, which says what state its Terminal is in, and the Terminal's View.
+//! A Pane: its borders, of which the top one says what state its Terminal is in, and the Terminal's View.
 
 use ratatui::Frame;
 use ratatui::crossterm::cursor::SetCursorStyle;
@@ -9,31 +9,22 @@ use ratatui::widgets::{Paragraph, Wrap};
 use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalSize};
 
 use super::terminal::TerminalView;
-use super::{border, copy_mode, horizontal, spread};
+use super::{border, copy_mode, draw_vertical, horizontal, spread};
 use crate::app::{CopySource, Focus, PaneState, ViewState};
+use crate::geometry::PlacedPane;
 use crate::keymap::{Action, Context};
 use crate::text::one_line;
 
-/// The border over a Pane in `area`, and where its Terminal goes.
-fn areas(area: Rect) -> (Rect, Rect) {
-    let [border, inner] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    (border, inner)
+/// The size of a View in a Pane, if there is room for one.
+pub(super) fn view_size(placed: &PlacedPane) -> Option<TerminalSize> {
+    TerminalSize::new(placed.inner.width, placed.inner.height)
 }
 
-/// The size of a View in a Pane in `area`, if there is room for one.
-pub(super) fn view_size(area: Rect) -> Option<TerminalSize> {
-    let (_, inner) = areas(area);
-    TerminalSize::new(inner.width, inner.height)
-}
-
-/// Where the screen of the Terminal in the Pane in `area` goes, over the line that says how it ended
-/// if it has.
-pub(super) fn screen_area(view: &ViewState<'_>, id: &TerminalId, area: Rect) -> Rect {
-    let (_, inner) = areas(area);
+/// Where the screen of the Terminal in a Pane goes, over the line that says how it ended if it has.
+pub(super) fn screen_area(view: &ViewState<'_>, id: &TerminalId, placed: &PlacedPane) -> Rect {
     match view.pane_state(id) {
-        PaneState::Ended { .. } => with_end(inner).0,
-        _ => inner,
+        PaneState::Ended { .. } => with_end(placed.inner).0,
+        _ => placed.inner,
     }
 }
 
@@ -43,12 +34,18 @@ fn with_end(inner: Rect) -> (Rect, Rect) {
     (screen, end)
 }
 
-/// Draws the Pane of this Terminal in `area`.
-pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, id: &TerminalId, area: Rect) {
-    let (edge, inner) = areas(area);
+/// Draws the Pane of this Terminal.
+pub(super) fn draw(
+    frame: &mut Frame<'_>,
+    view: &ViewState<'_>,
+    id: &TerminalId,
+    placed: &PlacedPane,
+) {
+    let (edge, inner) = (placed.top, placed.inner);
     let has_focus = view.focus == Focus::Terminal;
     let state = view.pane_state(id);
     frame.render_widget(horizontal(edge, has_focus), edge);
+    draw_vertical(frame, placed.left, has_focus);
     let copying = view.copying_on(&CopySource::Terminal(id.clone()));
     let label = match state {
         _ if let Some(copying) = copying => {
@@ -58,7 +55,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, id: &TerminalId,
         }
         PaneState::Ended { .. } => " ended ".into(),
         PaneState::NotAttachable(_) => " not attachable ".into(),
-        PaneState::Running(mirror) if Some(mirror.size()) != view_size(area) => {
+        PaneState::Running(mirror) if Some(mirror.size()) != view_size(placed) => {
             " sized by another View ".into()
         }
         PaneState::Running(_) | PaneState::Attaching => Line::default(),
@@ -69,7 +66,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, id: &TerminalId,
     frame.render_widget(label, Rect { width, ..place });
 
     if let Some(copying) = copying {
-        let screen = screen_area(view, id, area);
+        let screen = screen_area(view, id, placed);
         copy_mode::draw(frame, copying, screen, view.popup.is_none());
         // Its keys do something else now.
         if let PaneState::Ended { reason, .. } = state {
@@ -81,7 +78,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, id: &TerminalId,
         PaneState::Attaching => say(frame, "Attaching…", inner),
         PaneState::Running(mirror) => {
             frame.render_widget(TerminalView::new(mirror), inner);
-            if let Some((at, _)) = cursor(view, id, area) {
+            if let Some((at, _)) = cursor(view, id, placed) {
                 frame.set_cursor_position(at);
             }
         }
@@ -116,19 +113,19 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, id: &TerminalId,
     }
 }
 
-/// Where the cursor of the Terminal in the Pane in `area` shows, and its shape. Only a Pane that
+/// Where the cursor of the Terminal in a Pane shows, and its shape. Only a Pane that
 /// has the focus shows one.
 pub(super) fn cursor(
     view: &ViewState<'_>,
     id: &TerminalId,
-    area: Rect,
+    placed: &PlacedPane,
 ) -> Option<(Position, SetCursorStyle)> {
     // Under a popup, the cursor is the popup's.
     if view.focus != Focus::Terminal || view.popup.is_some() {
         return None;
     }
     match view.pane_state(id) {
-        PaneState::Running(mirror) => TerminalView::new(mirror).cursor(areas(area).1),
+        PaneState::Running(mirror) => TerminalView::new(mirror).cursor(placed.inner),
         _ => None,
     }
 }

@@ -12,9 +12,12 @@ use serde_json::json;
 use stead_cli::config::{
     ClientFiles, ClientState, ClientStateFile, Color, Config, ConfigError, ConfigFile, DiffLayout,
     Edit, EditError, Filters, LoadedConfig, PendingClick, ProjectKey, Segment, SegmentName,
-    UsageFigure, Value, View, schema,
+    ThreadPanes, UsageFigure, Value, View, schema,
 };
+use stead_cli::geometry::Pane;
 use stead_cli::keymap::Preset;
+use stead_protocol::layout::{SplitDirection, TabId};
+use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
 
 /// A directory that goes when the test ends.
@@ -85,6 +88,11 @@ show_palette = true
 [usage]
 show = "left"
 
+[terminal]
+panel = "bottom"
+edge = "tab"
+osc52 = "write"
+
 [harness]
 claude = { icon = "\uEC82", color = "#D97757" }
 pi = { icon = "π", color = "#7AA2F7" }
@@ -136,6 +144,8 @@ fn every_value_of_every_choice_is_accepted() {
         ("conversation.motion", "full reduced off"),
         ("diff.layout", "unified split"),
         ("usage.show", "left used"),
+        ("terminal.panel", "bottom right full"),
+        ("terminal.edge", "tab wrap"),
         ("terminal.osc52", "write off"),
         ("statusline.style", "chips powerline plain"),
         (
@@ -211,7 +221,7 @@ fn settings_that_stead_does_not_know_are_only_warned_about() {
     let loaded = load(
         "activity_filter = 'zen'\n\
          [usage]\nshow = 'used'\ncolour = 'red'\n\
-         [terminal]\npanel = 'right'\nedge = 'wrap'\n\
+         [terminal]\npanel = 'right'\nshell = 'fish'\n\
          [harness.claude]\nsize = 3\n\
          [chips.files]\nshape = 'round'\n\
          [statusline]\nlines = [['git', { segment = 'env', bold = true }]]",
@@ -223,8 +233,7 @@ fn settings_that_stead_does_not_know_are_only_warned_about() {
         [
             "unknown setting `activity_filter`",
             "unknown setting `usage.colour`",
-            "unknown setting `terminal.panel`",
-            "unknown setting `terminal.edge`",
+            "unknown setting `terminal.shell`",
             "unknown setting `harness.claude.size`",
             "unknown setting `chips.files.shape`",
             "unknown setting `statusline.lines.0.1.bold`",
@@ -490,7 +499,7 @@ const COMMENTED: &str = "\
 show = 'used'   # not left
 
 [terminal] # of a newer stead
-panel = 'right'
+shell = 'fish'
 
 # Keys
 [keys.sidebar]
@@ -929,6 +938,10 @@ fn an_edit_goes_through_a_link_and_keeps_the_mode() {
     assert_eq!(read(&dotfile), "[usage]\nshow = \"used\"\n");
 }
 
+fn terminal(id: &str) -> Pane {
+    Pane::Terminal(TerminalId::new(id))
+}
+
 fn client_state() -> ClientState {
     let environment_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
     let project = ProjectKey::One {
@@ -939,6 +952,14 @@ fn client_state() -> ClientState {
         environment_id,
         thread_id: ThreadId::new("thread-1"),
     };
+    let mut panes = ThreadPanes {
+        conversation_side: Some(SplitDirection::Beside),
+        ..ThreadPanes::default()
+    };
+    panes.focus(None, terminal("trm_1"));
+    panes.focus(Some(TabId::new("tab_1")), terminal("trm_2"));
+    panes.zoomed = Some(terminal("trm_2"));
+    panes.focus(Some(TabId::new("tab_1")), terminal("trm_3"));
     ClientState {
         folds: BTreeMap::from([("archived".to_owned(), false)]),
         page_tabs: BTreeMap::from([("usage".to_owned(), "cost_and_tokens".to_owned())]),
@@ -955,6 +976,7 @@ fn client_state() -> ClientState {
         last_project: Some(project.clone()),
         last_views: BTreeMap::from([(project, thread.clone()), (ProjectKey::All, View::NeedsYou)]),
         sidebar_hidden: true,
+        thread_panes: BTreeMap::from([(ThreadId::new("thread-1"), panes)]),
         hints_shown: BTreeSet::from(["option_as_alt".to_owned()]),
         welcome_done: true,
         pending_click: Some(PendingClick {
@@ -982,7 +1004,7 @@ fn the_client_state_keeps_what_another_stead_wrote() {
     let file = ClientStateFile::new(directory.join("client-state.json"));
     fs::write(
         file.path(),
-        // This one doesn't know the first View, and keeps its folds another way.
+        // This one doesn't know the first View or side, and keeps its folds another way.
         r#"{
             "panes": { "side": "right" },
             "welcome_done": true,
@@ -990,6 +1012,10 @@ fn the_client_state_keeps_what_another_stead_wrote() {
             "last_views": {
                 "01ARZ3NDEKTSV4RRFFQ69G5FAV/stead": { "kind": "terminal" },
                 "all": { "kind": "usage" }
+            },
+            "thread_panes": {
+                "thread-1": { "conversation_side": "above" },
+                "thread-2": { "conversation_side": "beside", "active_tab": "tab_1" }
             }
         }"#,
     )
@@ -1011,6 +1037,15 @@ fn the_client_state_keeps_what_another_stead_wrote() {
     assert_eq!(
         state.last_views,
         BTreeMap::from([(ProjectKey::All, View::Usage)])
+    );
+    let panes = ThreadPanes {
+        active_tab: Some(TabId::new("tab_1")),
+        conversation_side: Some(SplitDirection::Beside),
+        ..ThreadPanes::default()
+    };
+    assert_eq!(
+        state.thread_panes,
+        BTreeMap::from([(ThreadId::new("thread-2"), panes)])
     );
     assert_eq!(state.hints_shown.len(), 8);
     assert_eq!(state.other["panes"], json!({ "side": "right" }));

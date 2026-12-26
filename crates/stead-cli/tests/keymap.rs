@@ -192,7 +192,13 @@ fn both_presets_have_the_keys_of_stead_terminals_and_reserve_those_not_built_yet
     for (keymap, prefix) in [(vim(), "C-Space"), (emacs(), "C-z")] {
         for (key, action) in PANE_KEYS {
             assert_global(&keymap, &[(&format!("{prefix} {key}"), *action)]);
-            let is_built = *action == Action::CopyMode;
+            let is_built = matches!(
+                action,
+                Action::CopyMode
+                    | Action::ToggleTerminalPane
+                    | Action::SplitBeside
+                    | Action::SplitBelow
+            );
             assert_eq!(action.is_reserved(), !is_built, "{action:?}");
         }
     }
@@ -281,8 +287,9 @@ fn every_vim_alt_chord_has_a_prefix_form() {
             assert!(has_prefix_form, "{entry:?}");
         }
     }
-    // Those of Threads, Projects and the sidebar. The others are in the table above.
-    assert_eq!(chords, 18);
+    // Those of Threads, Projects, the sidebar and the conversation's Pane. The others are in the
+    // table above.
+    assert_eq!(chords, 20);
 }
 
 #[test]
