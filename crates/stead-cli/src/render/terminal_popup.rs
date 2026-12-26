@@ -72,10 +72,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Terminal
     let room = usize::from(area.width.saturating_sub(6));
     let mut said: Vec<Span<'static>> = Vec::new();
     // A narrow screen's bottom bar, which would say this, is covered.
-    let notice = view.notice.filter(|_| is_narrow(size)).map(|notice| {
-        let text = format!("  {}", one_line(&notice.text));
-        Span::styled(text, bars::notice_style(notice.kind))
-    });
+    let notice = view.notice.filter(|_| is_narrow(size));
+    let notice = notice.map(bars::notice_in_header);
     if view.connection != ConnectionState::Connected {
         said.push("  reconnecting".yellow());
     }

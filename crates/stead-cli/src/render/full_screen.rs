@@ -43,10 +43,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     let room = usize::from(header.width).saturating_sub(width_of(&right));
     // What follows the title.
     let mut said = Vec::new();
-    let notice = view.notice.map(|notice| {
-        let text = format!("  {}", one_line(&notice.text));
-        Span::styled(text, bars::notice_style(notice.kind))
-    });
+    let notice = view.notice.map(bars::notice_in_header);
     // The bottom bar, which would say this and the notice, is covered.
     if view.connection != ConnectionState::Connected {
         said.push("  reconnecting".yellow());

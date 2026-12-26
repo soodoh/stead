@@ -40,7 +40,7 @@ struct Surface {
     lead: [&'static str; 2],
 }
 
-/// Every caller of `copy_mode::status` and of `find_status` needs a row here. A new one does too.
+/// A row for each caller of `copy_mode::status` and of `find_status`: a new caller needs one too.
 const SURFACES: [Surface; 5] = [
     Surface {
         name: "conversation find",
@@ -58,8 +58,8 @@ const SURFACES: [Surface; 5] = [
         name: "copy mode on a Pane",
         go_to: go_to_pane,
         search: search_in_copy_mode,
-        // Its border leaves that to the bottom bar.
-        lead: ["copy mode · ", "copy mode · "],
+        // On its border, which leaves saying that to the bottom bar.
+        lead: ["━ copy mode · ", "━ copy mode · "],
     },
     Surface {
         name: "copy mode on a popup",
@@ -80,7 +80,7 @@ fn search_in_copy_mode(driver: &mut Driver) {
     driver.key(KeyCode::Char('/'));
 }
 
-/// Over the conversation and the sidebar.
+/// Moves the focus past the conversation and the sidebar to the Pane.
 fn go_to_pane(_: &FakeSteady, driver: &mut Driver) {
     driver.key(KeyCode::Esc);
     for _ in 0..2 {
@@ -200,8 +200,8 @@ fn check(surface: &Surface, screen: Size, is_connected: bool) {
         if !is_connected {
             assert_shows(&driver, "reconnecting");
         }
-        // While reconnecting, a narrow header has no room for both.
-        if is_connected {
+        // While reconnecting, the narrowest header has no room for both.
+        if is_connected || screen != SIZES[2] {
             raise_notice(&mut driver);
             assert_shows(&driver, NOTICE);
             assert_shows(&driver, &start);
