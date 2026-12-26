@@ -251,6 +251,7 @@ impl App {
         let held = self.type_held_keys();
         // What was under way behind it would take its keys.
         self.close_popup();
+        let closed = self.close_terminal_popup();
         self.close_find();
         self.page_state.is_searching = false;
         self.copying = None;
@@ -261,8 +262,7 @@ impl App {
             is_listed: false,
         });
         self.follow_full_screen();
-        self.changed = true;
-        held.into_iter().chain(self.sync_terminals()).collect()
+        self.after_call(held.into_iter().chain(closed).collect())
     }
 
     /// Closes the full-screen View once the index says that its Terminal has ended.
@@ -322,11 +322,13 @@ impl App {
     /// Attaches the Terminals that show now, and detaches those that no longer do.
     pub(super) fn sync_terminals(&mut self) -> Vec<Effect> {
         let mut effects: Vec<_> = self.follow_layout().into_iter().collect();
+        effects.extend(self.follow_terminal_popup());
         let view = self.view();
         let mut shown = render::terminals(&view, self.size);
         let mut seen: Vec<TerminalId> = shown.iter().map(|(id, _)| id.clone()).collect();
         // A terminal Tab that shows is seen whole, though a Pane that covers it hides the others.
-        if !shown.is_empty() && view.full_screen.is_none() && view.tab_id().is_some() {
+        let is_covered = view.full_screen.is_some() || view.terminal_popup.is_some();
+        if !shown.is_empty() && !is_covered && view.tab_id().is_some() {
             seen = view.terminals_of_tab().into_iter().cloned().collect();
         }
         for id in &seen {
@@ -424,12 +426,16 @@ impl App {
         };
         view.attachment = Attachment::Refused(error.message.clone());
         view.mirror = None;
-        let full = self.full_screen.as_ref();
         // It ended before the index could tell of it.
-        if error.code == ErrorCode::UnknownTerminal
-            && full.is_some_and(|full| full.terminal == *terminal)
-        {
-            self.close_full_screen();
+        if error.code == ErrorCode::UnknownTerminal {
+            let terminal = terminal.clone();
+            let full = self.full_screen.as_ref();
+            let popup = self.terminal_popup.as_ref();
+            if full.is_some_and(|full| full.terminal == terminal) {
+                self.close_full_screen();
+            } else if popup.and_then(|popup| popup.terminal()) == Some(&terminal) {
+                self.forget_terminal_popup();
+            }
         }
         true
     }
@@ -439,11 +445,15 @@ impl App {
         self.terminals.views.retain(|_, view| !view.is_refused());
     }
 
-    /// The Terminal that keys go to: the one over the whole screen, or else the one in the Pane that
-    /// has the focus, if one has.
+    /// The Terminal that keys go to: the one over the whole screen, or else the popup's, or else
+    /// the one in the Pane that has the focus, if one has.
     pub(super) fn focused_terminal(&self) -> Option<&TerminalId> {
         if let Some(full) = &self.full_screen {
             return Some(&full.terminal);
+        }
+        // Until it has one, keys go nowhere.
+        if let Some(popup) = &self.terminal_popup {
+            return popup.terminal();
         }
         // `view` asks for this, so it can't be asked.
         let thread = self.thread.as_ref();

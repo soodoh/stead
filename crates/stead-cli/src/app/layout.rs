@@ -375,7 +375,7 @@ impl App {
     }
 
     /// Whether a Thread's conversation has a Terminal, hidden or not.
-    fn has_conversation_pane(&self, id: &ThreadId) -> bool {
+    pub(super) fn has_conversation_pane(&self, id: &ThreadId) -> bool {
         let layout = self.layouts.get(&self.index, id);
         layout.is_some_and(|layout| layout.conversation_pane.is_some())
     }

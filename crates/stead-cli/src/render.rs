@@ -26,6 +26,7 @@ mod sidebar;
 mod streaming;
 mod subagents;
 pub mod terminal;
+mod terminal_popup;
 mod tool_calls;
 
 use ratatui::Frame;
@@ -283,7 +284,7 @@ pub(crate) fn conversation_size(view: &ViewState<'_>, size: Size) -> Size {
 pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
     let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
     let conversation = body.map(|body| ThreadAreas::new(view, body).conversation);
-    view.popup.is_none()
+    !view.is_overlaid()
         && view.full_screen.is_none()
         && view.open_thread().is_some()
         && view.open_subagent().is_none()
@@ -321,9 +322,17 @@ pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, Te
         let shown = full_screen::view_size(size).map(|size| (full.terminal.clone(), size));
         return shown.into_iter().collect();
     }
+    let popup = view.terminal_popup.and_then(|popup| popup.terminal());
+    let popup = popup
+        .zip(terminal_popup::view_size(size))
+        .map(|(id, size)| (id.clone(), size));
+    // On a narrow screen, it covers every other one.
+    if view.terminal_popup.is_some() && is_narrow(size) {
+        return popup.into_iter().collect();
+    }
     let panes = terminal_panes(view, size).into_iter();
     let shown = panes.filter_map(|(id, placed)| Some((id, pane::view_size(&placed)?)));
-    shown.collect()
+    shown.chain(popup).collect()
 }
 
 /// How much room copy mode has on a screen of this size.
@@ -333,10 +342,15 @@ pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) 
         CopySource::Terminal(_) if view.full_screen.is_some() => {
             full_screen::screen_area(size).as_size()
         }
+        CopySource::Terminal(on)
+            if view.terminal_popup.and_then(|popup| popup.terminal()) == Some(on) =>
+        {
+            terminal_popup::screen_area(view, on, size).as_size()
+        }
         CopySource::Terminal(on) => {
             let mut panes = terminal_panes(view, size).into_iter();
             let pane = panes.find(|(id, _)| id == on);
-            let area = pane.map(|(id, placed)| pane::screen_area(view, &id, &placed));
+            let area = pane.map(|(id, placed)| pane::screen_area(view, &id, placed.inner));
             area.unwrap_or_default().as_size()
         }
     }
@@ -351,6 +365,7 @@ pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
     }
     let cursor = match view.full_screen {
         Some(full) => full_screen::cursor(view, full, size),
+        None if view.terminal_popup.is_some() => terminal_popup::cursor(view, size),
         None => {
             let mut panes = terminal_panes(view, size).into_iter();
             panes.find_map(|(id, placed)| pane::cursor(view, &id, &placed))
@@ -369,6 +384,10 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     let shell = Shell::new(view, whole(size));
     if let Some(open) = view.popup {
         return Some(popup::hit(view, open, over_shell(whole(size)), at));
+    }
+    // A click outside it would kill its program if it closed it, and what it covers waits.
+    if view.terminal_popup.is_some() {
+        return None;
     }
     if view
         .tip
@@ -459,6 +478,11 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
     if let Some(tip) = view.tip {
         popup::draw_tip(frame, tip);
     }
+    if let Some(open) = view.terminal_popup
+        && view.full_screen.is_none()
+    {
+        terminal_popup::draw(frame, view, open);
+    }
     if let Some(open) = view.popup {
         popup::draw(frame, view, open, over_shell(frame.area()));
     }
@@ -522,7 +546,7 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         );
     }
     // Under a popup, the cursor is the popup's.
-    let has_cursor = has_focus && view.popup.is_none();
+    let has_cursor = has_focus && !view.is_overlaid();
     draw_composer(frame, view.composer, has_cursor, areas.composer);
     draw_status(frame, view, areas.status);
 }

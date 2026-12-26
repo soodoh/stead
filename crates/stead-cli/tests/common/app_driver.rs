@@ -18,7 +18,7 @@ use ratatui::layout::{Position, Size};
 use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
 use stead_cli::app::pages::route::{PageRoute, PageTab};
-use stead_cli::app::{App, AppInput, Effect, Exit, Mark};
+use stead_cli::app::{App, AppInput, Effect, Exit, Launch, Mark, PopupPlace};
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use stead_cli::{render, tui};
@@ -354,6 +354,18 @@ impl AppDriver<SteadTui> {
     pub fn open_full_screen_terminal(&mut self, terminal: &TerminalId, title: &str) {
         let app = &mut self.app.app;
         let effects = app.open_full_screen_terminal(terminal.clone(), title.to_owned());
+        self.app.carry_out(effects, self.connection.client());
+    }
+
+    /// Opens a one-shot Tab, as the file picker does.
+    pub fn open_one_shot_tab(&mut self, launch: Launch) {
+        let effects = self.app.app.open_one_shot_tab(launch);
+        self.app.carry_out(effects, self.connection.client());
+    }
+
+    /// Opens a popup, as a page does.
+    pub fn open_terminal_popup(&mut self, launch: Launch, place: PopupPlace) {
+        let effects = self.app.app.open_terminal_popup(launch, place);
         self.app.carry_out(effects, self.connection.client());
     }
 

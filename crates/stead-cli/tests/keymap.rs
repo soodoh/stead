@@ -200,7 +200,6 @@ fn both_presets_have_the_keys_of_stead_terminals_and_reserve_those_not_built_yet
                     | Action::CloseTab
                     | Action::ResizeMode
                     | Action::QuickSelect
-                    | Action::EditScrollback
                     | Action::LastPane
                     | Action::SwapPaneLeft
                     | Action::SwapPaneDown

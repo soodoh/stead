@@ -39,7 +39,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     let state = view.pane_state(id);
     let copying = view.copying_on(&CopySource::Terminal(id.clone()));
 
-    let right = right(view);
+    let right = right(view, "stop", true);
     let room = usize::from(header.width).saturating_sub(width_of(&right));
     // What follows the title.
     let mut said = Vec::new();
@@ -78,11 +78,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     }
 }
 
-/// What is at the right of the header: whether the prefix key was pressed, and the keys that stop
-/// the program.
-fn right(view: &ViewState<'_>) -> Vec<Span<'static>> {
+/// What is at the right of the header: whether the prefix key was pressed, unless something else
+/// shows that, and the keys that end the program, with what they are said to do.
+pub(super) fn right(view: &ViewState<'_>, does: &str, badge: bool) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    if view.after_prefix {
+    if badge && view.after_prefix {
         spans.extend(bars::prefix_badge());
     }
     let keys = view
@@ -92,7 +92,7 @@ fn right(view: &ViewState<'_>) -> Vec<Span<'static>> {
     // The ones after the prefix key, which every terminal can send.
     let keys = keys.iter().find(|it| it.contains(' ')).or(keys.first());
     if let Some(keys) = keys {
-        spans.push(format!("{keys} stop ").dim());
+        spans.push(format!("{keys} {does} ").dim());
     }
     spans
 }

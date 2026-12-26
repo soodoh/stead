@@ -354,15 +354,22 @@ impl App {
         placement: TerminalOpenPlacement,
         cwd: Option<String>,
     ) -> Option<Effect> {
+        self.open_in_thread(TerminalOpen {
+            cwd,
+            placement: Some(placement),
+            ..TerminalOpen::default()
+        })
+    }
+
+    /// Opens this Terminal in the open Thread. Its Pane then gets the focus.
+    pub(super) fn open_in_thread(&mut self, open: TerminalOpen) -> Option<Effect> {
         let Some(thread) = &self.thread else {
             self.inform("There is no Thread here for a Terminal".to_owned());
             return None;
         };
         let open = RequestBody::TerminalOpen(Box::new(TerminalOpen {
             thread_id: Some(thread.id.clone()),
-            cwd,
-            placement: Some(placement),
-            ..TerminalOpen::default()
+            ..open
         }));
         self.awaited_pane = Some(AwaitedPane::Opening(open.clone()));
         self.ask_once(open)
@@ -411,6 +418,11 @@ impl App {
         };
         let terminal = terminal.clone();
         let layout = self.view().layout();
+        let pane = layout.and_then(|layout| layout.conversation_pane.as_ref());
+        if pane.is_some_and(|pane| pane.visible && pane.terminal == terminal) {
+            self.focus_pane(None, Pane::Terminal(terminal));
+            return;
+        }
         let mut tabs = layout.into_iter().flat_map(|layout| &layout.tabs);
         let tab = tabs.find(|tab| terminals_in(tab).contains(&&terminal));
         if let Some(id) = tab.map(|tab| tab.id.clone()) {
