@@ -2093,6 +2093,19 @@ impl Adapter for AcpAdapter {
                 self.prompt(command_id, content);
             }
             CommandBody::Interrupt => {
+                // It is for the messages that still wait for the last interrupted Turn as well.
+                for waiting in std::mem::take(&mut self.waiting) {
+                    if let CommandBody::Prompt { content } | CommandBody::Steer { content } =
+                        waiting.body
+                    {
+                        let prompt = Prompt {
+                            command_id: waiting.id,
+                            content,
+                            starts_turn: true,
+                        };
+                        self.settle_untaken(prompt, TurnOutcome::Interrupted);
+                    }
+                }
                 self.interrupted = self.turn_active || !self.in_flight.is_empty();
                 self.cancel(command_id, &session_id);
                 self.withdraw_from(&None);

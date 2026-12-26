@@ -4,14 +4,16 @@
 //! Thread with nothing to do calls it in the same transaction, so a Steady that stops anywhere
 //! neither loses a message nor sends one twice.
 
+use std::cmp::Reverse;
+
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, FollowUp, Outcome, ResponseBody};
 use stead_protocol::thread::{QueuedMessage, ThreadQueue};
-use stead_protocol::thread_log::{ItemId, ThreadId};
+use stead_protocol::thread_log::{ItemId, ItemKind, ThreadId};
 
-use super::messages::{self, Delivery, Message, Route};
+use super::messages::{self, Delivery, Message, Path};
 use super::{fresh_id, index, refuse, unknown_thread};
-use crate::database::{WriteTx, harness_sessions, thread_queue, threads};
+use crate::database::{WriteTx, harness_sessions, thread_log, thread_queue, threads};
 use crate::mapper::MappingState;
 use crate::profile::Profiles;
 
@@ -120,17 +122,17 @@ pub fn send_now(
         Err(refusal) => return Ok(refusal),
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    let route = messages::route(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
+    let path = messages::path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
     // An interrupt ends the question along with its Turn.
-    if route != Route::Queue && mapping.has_blocking_question() {
+    if path != Path::Queue && mapping.has_blocking_question() {
         return Ok(messages::question_pending());
     }
     let QueuedMessage { id, text } = queue.messages.remove(at);
     save(tx, thread_id, &queue, now)?;
-    let delivery = match route {
-        Route::Prompt => Delivery::Prompt,
-        Route::Steer => Delivery::Steer,
-        Route::Queue => {
+    let delivery = match path {
+        Path::Harness(delivery) => delivery,
+        // The user asks for the interrupt here, so this doesn't fake a steer (ADR 0005).
+        Path::Queue => {
             messages::interrupt_turn(tx, thread_id, now)?;
             Delivery::Prompt
         }
@@ -179,6 +181,46 @@ pub fn hold(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusql
     }
     queue.held = true;
     save(tx, thread_id, &queue, now)
+}
+
+/// Puts messages that the agent never read back into a Thread's queue, ahead of all others and in the
+/// order they were sent, and holds it. The log has an end for each of these `items`, and they get
+/// new ones once they are sent.
+pub fn put_back(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    items: &[ItemId],
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut queue = thread_queue::get(tx, thread_id)?;
+    for item_id in last_sent_first(tx, thread_id, items)? {
+        let item = thread_log::item(tx, thread_id, &item_id)?;
+        if let Some(ItemKind::UserMessage { text, .. }) = item.map(|item| item.kind) {
+            let id = ItemId::new(fresh_id(now)?.to_string());
+            queue.messages.insert(0, QueuedMessage { id, text });
+        }
+    }
+    queue.held = true;
+    save(tx, thread_id, &queue, now)
+}
+
+/// These messages, the last one that was sent first. Their ids don't say so for ones that were sent
+/// within the same millisecond.
+pub(super) fn last_sent_first(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+    items: &[ItemId],
+) -> rusqlite::Result<Vec<ItemId>> {
+    let mut sent = Vec::new();
+    for item_id in items {
+        let seq = thread_log::created_seq(tx, thread_id, item_id)?;
+        sent.push((seq, item_id.clone()));
+    }
+    sent.sort_by_key(|(seq, _)| Reverse(*seq));
+    Ok(sent.into_iter().map(|(_, item_id)| item_id).collect())
 }
 
 /// Sets a Thread's queue going again if it is held.

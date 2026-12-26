@@ -19,11 +19,9 @@ use crate::settings::sections;
 
 /// Which way a message goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Route {
-    /// To the Harness, to start a Turn.
-    Prompt,
-    /// To the Harness, into the running Turn.
-    Steer,
+pub(super) enum Path {
+    /// To the Harness.
+    Harness(Delivery),
     /// Into the Thread's queue.
     Queue,
 }
@@ -48,30 +46,30 @@ pub(super) struct Message {
 ///
 /// A Harness whose process is to be replaced isn't steered. If the agent didn't read the message in
 /// time, the old process would start another Turn for it, with what the user has just changed.
-pub(super) fn route(
+pub(super) fn path(
     connection: &Connection,
     thread_id: &ThreadId,
     mapping: &MappingState,
     follow_up: FollowUp,
     profiles: &Profiles,
-) -> rusqlite::Result<Route> {
-    let route = if mapping.is_working() {
+) -> rusqlite::Result<Path> {
+    let path = if mapping.is_working() {
         let can_steer = follow_up == FollowUp::Steer
             && harness_sessions::current(connection, thread_id)?.supports(Capability::Steer)
             && replacement::agenda(connection, thread_id, profiles)?.replacement
                 == Replacement::NotNeeded;
         if can_steer {
-            Route::Steer
+            Path::Harness(Delivery::Steer)
         } else {
-            Route::Queue
+            Path::Queue
         }
     } else if follow_up == FollowUp::Queue && mapping.has_blocking_question() {
         // Something in the background asks between two Turns.
-        Route::Queue
+        Path::Queue
     } else {
-        Route::Prompt
+        Path::Harness(Delivery::Prompt)
     };
-    Ok(route)
+    Ok(path)
 }
 
 /// Answers a `thread_send` that passed [`check`](super::check). One that isn't queued is written
@@ -93,11 +91,10 @@ pub fn send(
         sections::FollowUp::Steer => FollowUp::Steer,
         sections::FollowUp::Queue => FollowUp::Queue,
     });
-    let delivery = match route(tx, thread_id, &mapping, follow_up, profiles)? {
-        Route::Queue => return queue::add(tx, thread_id, text, profiles, now),
+    let delivery = match path(tx, thread_id, &mapping, follow_up, profiles)? {
+        Path::Queue => return queue::add(tx, thread_id, text, profiles, now),
         _ if mapping.has_blocking_question() => return Ok(question_pending()),
-        Route::Prompt => Delivery::Prompt,
-        Route::Steer => Delivery::Steer,
+        Path::Harness(delivery) => delivery,
     };
     let id = ItemId::new(fresh_id(now)?.to_string());
     deliver(tx, thread_id, Message { id, text }, delivery, profiles, now)
@@ -106,7 +103,8 @@ pub fn send(
 /// Answers a `thread_interrupt_and_send` that passed [`check`](super::check).
 ///
 /// A steer that the agent hasn't read stays ahead of the message. The adapters see to that: pi's
-/// gets it back before it interrupts and sends it again, and Claude keeps it for the next Turn.
+/// gets it back before it interrupts and sends it again, and Claude keeps it for the next Turn. agy
+/// can't give one back, and doesn't say whether the agent has read it.
 pub fn interrupt_and_send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -239,17 +237,7 @@ pub fn withdraw(
         }
     };
     if outbox::take_back(tx, &command_id)? {
-        // The Harness never heard of it.
-        mapping.message_withdrawn(&command_id);
-        let entry = NewEntry {
-            timestamp: now,
-            turn_id: mapping.current_turn_id().cloned(),
-            body: EntryBody::Patch {
-                item_id: item_id.clone(),
-                patch: Patch::Withdraw,
-            },
-        };
-        thread_log::append(tx, thread_id, entry)?;
+        end_unsent(tx, thread_id, &mut mapping, &command_id, item_id, now)?;
         harness_sessions::set_mapping(tx, thread_id, &mapping)?;
         threads::set_state(tx, thread_id, mapping.thread_state())?;
         threads::touch_activity(tx, thread_id, now)?;
@@ -266,11 +254,70 @@ pub fn withdraw(
     outbox::push(
         tx,
         thread_id,
-        &Command::new(CommandId::new(fresh_id(now)?.to_string()), withdraw),
+        &Command::new(fresh_command_id(now)?, withdraw),
     )?;
     threads::touch_activity(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Withdrawal::Asked)
+}
+
+/// Records the end of a message that was taken out of the outbox before the Harness heard of it. The
+/// caller saves `mapping`.
+fn end_unsent(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    mapping: &mut MappingState,
+    command_id: &CommandId,
+    item_id: &ItemId,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    mapping.message_withdrawn(command_id);
+    let entry = NewEntry {
+        timestamp: now,
+        turn_id: mapping.current_turn_id().cloned(),
+        body: EntryBody::Patch {
+            item_id: item_id.clone(),
+            patch: Patch::Withdraw,
+        },
+    };
+    thread_log::append(tx, thread_id, entry)?;
+    Ok(())
+}
+
+/// Has the messages that the agent hasn't read go back into the Thread's queue, as far as the
+/// Harness gives them back. Otherwise it would start another Turn for them after an interrupt.
+/// Returns the mapper's state as it is saved then.
+pub(super) fn return_unread(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<MappingState> {
+    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+    let can_withdraw =
+        harness_sessions::current(tx, thread_id)?.supports(Capability::WithdrawSteer);
+    let unread: Vec<ItemId> = mapping.accepted_items().cloned().collect();
+    // The Harness gives them back one by one, and each goes to the front of the queue.
+    for item_id in queue::last_sent_first(tx, thread_id, &unread)? {
+        let Some(Unread::Sent(command_id)) = mapping.unread(&item_id) else {
+            continue;
+        };
+        let command_id = command_id.clone();
+        if outbox::take_back(tx, &command_id)? {
+            end_unsent(tx, thread_id, &mut mapping, &command_id, &item_id, now)?;
+            queue::put_back(tx, thread_id, &[item_id], now)?;
+        } else if can_withdraw {
+            mapping.withdraw_to_queue(command_id.clone());
+            let withdraw = CommandBody::WithdrawSteer { steer: command_id };
+            outbox::push(
+                tx,
+                thread_id,
+                &Command::new(fresh_command_id(now)?, withdraw),
+            )?;
+        }
+    }
+    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+    threads::set_state(tx, thread_id, mapping.thread_state())?;
+    Ok(mapping)
 }
 
 fn unsupported() -> Outcome {

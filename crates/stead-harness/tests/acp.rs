@@ -838,6 +838,30 @@ fn a_message_after_an_interrupt_waits_until_a_v1_agent_has_answered_for_the_turn
 }
 
 #[test]
+fn a_second_interrupt_is_for_the_message_that_still_waits_too() {
+    let mut adapter = ready(&v1_agent());
+    let first = prompt(&mut adapter, "cmd-1", "hello");
+    interrupt(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "instead"));
+    adapter.handle_command(Command::interrupt(CommandId::new("stop-2")));
+    feed(
+        &mut adapter,
+        &[result(&first, &json!({"stopReason": "cancelled"}))],
+    );
+    let drained = drain(&mut adapter);
+    let methods = drained.writes.iter().map(|(_, message)| &message["method"]);
+    assert_eq!(methods.collect::<Vec<_>>(), ["session/cancel"]);
+    assert!(
+        drained
+            .events
+            .contains(&user_message(Some("cmd-2"), "instead"))
+    );
+    let last = drained.events.last();
+    assert_eq!(last, Some(&turn_finished(TurnOutcome::Interrupted)));
+    assert_eq!(adapter.held_commands(), []);
+}
+
+#[test]
 fn commands_wait_for_the_session_and_go_out_in_order() {
     let mut adapter = adapter(new_session());
     let initialize = written(&mut adapter);

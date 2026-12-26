@@ -229,7 +229,7 @@ fn unknown_request() -> Outcome {
     })
 }
 
-/// What a request gets when the database failed. The connection drops before it is sent.
+/// What a request gets whose connection drops before it is sent, as when the database failed.
 fn unsent_outcome() -> Outcome {
     Outcome::Error(RequestError {
         code: ErrorCode::UnknownRequest,
@@ -632,8 +632,9 @@ fn withdraw(
             return Ok(outcome);
         }
         if !withdrawals.wait_past(settled_before) {
-            // The connection drops, and the client asks the next Steady.
-            return Err(rusqlite::Error::QueryReturnedNoRows);
+            // Steady closed every connection before it stopped the wait, so nobody gets this. The
+            // client asks the next Steady.
+            return Ok(unsent_outcome());
         }
     }
 }

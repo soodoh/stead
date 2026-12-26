@@ -17,7 +17,7 @@
 //! already has.
 //!
 //! Between batches it also has the process [replaced](super::replacement) when the Thread runs on
-//! something else now. It only ends the process: the supervisor starts another runner for the
+//! something else now, or ended because the user stopped the Thread. It only ends the process: the supervisor starts another runner for the
 //! messages that wait, and that launches the next one.
 
 use std::convert::Infallible;
@@ -444,17 +444,11 @@ impl Runner {
             }
             // What was just read may have ended the Turn, or started one.
             if replacement != Replacement::NotNeeded && process.ending.is_none() {
-                let thread_id = &self.thread_id;
-                match self.agenda()?.replacement {
-                    Replacement::NotNeeded | Replacement::AfterTurn => {}
-                    Replacement::Now => {
-                        tracing::info!(%thread_id, "replacing a Harness's process");
-                        process.end(writer, false, ProcessEnd::Replaced);
-                    }
-                    Replacement::Stopped => {
-                        tracing::info!(%thread_id, "ending a stopped Thread's Harness");
-                        process.end(writer, false, ProcessEnd::Replaced);
-                    }
+                let replacement = self.agenda()?.replacement;
+                if matches!(replacement, Replacement::Now | Replacement::Stopped) {
+                    let thread_id = &self.thread_id;
+                    tracing::info!(%thread_id, ?replacement, "ending a Harness's process");
+                    process.end(writer, false, ProcessEnd::Replaced);
                 }
             }
             process.end_overdue(writer);
@@ -529,14 +523,7 @@ impl Runner {
         let database = &self.context.database;
         let now = (self.context.clock)();
         let read = !records.is_empty();
-        let delivering_prompt = commands
-            .iter()
-            .any(|command| matches!(command.body, CommandBody::Prompt { .. }));
-        let messages: Vec<CommandId> = commands
-            .iter()
-            .filter(|command| is_message(command))
-            .map(|command| command.id.clone())
-            .collect();
+        let delivers = Delivers::of(&commands);
         let cursor_before = process.cursor;
         let state_before = only_if_changed
             .then(|| process.adapter.save_state())
@@ -559,8 +546,7 @@ impl Runner {
                 &thread_id,
                 &holder_id,
                 &current_profiles,
-                delivering_prompt,
-                &messages,
+                &delivers,
                 batch,
                 now,
             )
@@ -656,6 +642,26 @@ enum IngestTx {
     ProcessGone,
 }
 
+/// The messages to the agent among the commands of a batch.
+#[derive(Default)]
+struct Delivers {
+    messages: Vec<CommandId>,
+    /// Whether any of them starts a Turn.
+    a_prompt: bool,
+}
+
+impl Delivers {
+    fn of(commands: &[Command]) -> Self {
+        let messages = commands.iter().filter(|command| is_message(command));
+        Self {
+            messages: messages.map(|command| command.id.clone()).collect(),
+            a_prompt: commands
+                .iter()
+                .any(|command| matches!(command.body, CommandBody::Prompt { .. })),
+        }
+    }
+}
+
 /// Whether the command sends a message to the agent.
 fn is_message(command: &Command) -> bool {
     matches!(
@@ -664,24 +670,18 @@ fn is_message(command: &Command) -> bool {
     )
 }
 
-/// Commits `batch` in `tx`, or aborts when `delivering_prompt` is true and the current session
-/// process is no longer eligible to receive a prompt, or when one of the `messages` it gives the
-/// adapter was taken back.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "it is one step of `ingest`, split off to run without a holder in tests"
-)]
+/// Commits `batch` in `tx`, or aborts when it `delivers` a prompt and the current session process
+/// is no longer eligible to receive one, or when a message it delivers was taken back.
 fn apply_batch(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     holder_id: &HolderId,
     profiles: &Profiles,
-    delivering_prompt: bool,
-    messages: &[CommandId],
+    delivers: &Delivers,
     batch: Batch,
     now: Timestamp,
 ) -> rusqlite::Result<IngestTx> {
-    if !outbox::has_all(tx, messages)? {
+    if !outbox::has_all(tx, &delivers.messages)? {
         let session = harness_sessions::current_optional(tx, thread_id)?;
         return Ok(match session.and_then(|session| session.process) {
             Some(process) if process.holder_id == *holder_id => {
@@ -690,7 +690,7 @@ fn apply_batch(
             _ => IngestTx::ProcessGone,
         });
     }
-    if delivering_prompt {
+    if delivers.a_prompt {
         if threads::get(tx, thread_id)?.is_none() {
             return Ok(IngestTx::ProcessGone);
         }
@@ -1221,12 +1221,8 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                let messages = [prompt.id.clone()];
-                move |tx| {
-                    apply_batch(
-                        tx, &thread_id, &holder_id, &profiles, true, &messages, batch, now,
-                    )
-                }
+                let delivers = Delivers::of(std::slice::from_ref(&prompt));
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
@@ -1253,12 +1249,8 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                let messages = [prompt.id.clone()];
-                move |tx| {
-                    apply_batch(
-                        tx, &thread_id, &holder_id, &profiles, true, &messages, batch, now,
-                    )
-                }
+                let delivers = Delivers::of(std::slice::from_ref(&prompt));
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(_)));
@@ -1279,12 +1271,8 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                let messages = [prompt.id.clone()];
-                move |tx| {
-                    apply_batch(
-                        tx, &thread_id, &holder_id, &profiles, true, &messages, batch, now,
-                    )
-                }
+                let delivers = Delivers::of(std::slice::from_ref(&prompt));
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
@@ -1303,12 +1291,8 @@ mod tests {
                 let thread_id = thread_id.clone();
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
-                let messages = [prompt.id.clone()];
-                move |tx| {
-                    apply_batch(
-                        tx, &thread_id, &holder_id, &profiles, true, &messages, batch, now,
-                    )
-                }
+                let delivers = Delivers::of(std::slice::from_ref(&prompt));
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Committed(_)));
@@ -1612,8 +1596,7 @@ mod tests {
                     &thread_id,
                     &holder_id,
                     &profiles,
-                    false,
-                    &[],
+                    &Delivers::default(),
                     batch1,
                     now,
                 )?;
@@ -1722,8 +1705,7 @@ mod tests {
                     &thread_id,
                     &holder_id,
                     &profiles,
-                    false,
-                    &[],
+                    &Delivers::default(),
                     exit_batch,
                     now,
                 )?;

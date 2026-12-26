@@ -244,6 +244,22 @@ pub fn snapshot(
     Ok(Some((last_seq, items_at(connection, thread_id, last_seq)?)))
 }
 
+/// The seq of the entry that first created the item `item_id` in a Thread's log, if there is one.
+pub fn created_seq(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+) -> rusqlite::Result<Option<u64>> {
+    connection
+        .prepare_cached(
+            "SELECT min(seq) FROM thread_log
+             WHERE thread_id = ?1 AND entry ->> '$.body.item.id' = ?2",
+        )?
+        .query_row([thread_id.as_str(), item_id.as_str()], |row| {
+            row.get::<_, Option<i64>>(0).map(|seq| seq.map(from_sql))
+        })
+}
+
 /// The item `item_id` of a Thread's log as it is now, if there is one.
 pub fn item(
     connection: &Connection,

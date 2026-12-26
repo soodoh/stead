@@ -4,7 +4,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, Outcome, ResponseBody};
 use stead_protocol::thread_log::ThreadId;
 
-use super::{messages, queue, refuse, unknown_thread};
+use super::{index, messages, queue, refuse, unknown_thread};
 use crate::database::{WriteTx, harness_sessions, outbox, threads};
 use crate::harnesses;
 use crate::mapper::MappingState;
@@ -28,8 +28,11 @@ pub fn stop(
     let mut has_stopped = false;
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     if mapping.is_working() {
-        messages::interrupt_turn(tx, thread_id, now)?;
         queue::hold(tx, thread_id, now)?;
+        if messages::return_unread(tx, thread_id, now)?.is_working() {
+            messages::interrupt_turn(tx, thread_id, now)?;
+        }
+        index::publish(tx, thread_id, profiles, now)?;
         has_stopped = true;
     } else if mapping.has_background_work() {
         end_all(tx, thread_id, profiles, now)?;

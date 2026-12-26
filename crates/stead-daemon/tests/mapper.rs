@@ -613,6 +613,11 @@ fn a_steer_counts_as_read_when_the_turn_ends_if_the_harness_never_says_so() {
         let mut state = in_a_turn(reports_reads, &mut new_id);
         let turn_id = state.current_turn_id().unwrap().clone();
         let read = Patch::SetTurn { turn_id };
+        // The message that the Turn is for isn't a steer.
+        state.user_message_accepted(CommandId::new("a"), ItemId::new("opening"));
+        let opened = map_event(state, &echo("a"), &mut new_id);
+        assert_eq!(patches(&opened.entries), [("opening", &read)]);
+        let mut state = opened.state;
         state.user_message_accepted(CommandId::new("c"), ItemId::new("steer"));
 
         let echoed = map_event(state, &echo("c"), &mut new_id);

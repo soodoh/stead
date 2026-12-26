@@ -724,6 +724,47 @@ fn an_interrupt_ends_only_the_turn_and_a_stop_holds_the_queue_too() {
     assert_eq!(messages(&items), ["Start", "First", "Hello", "Second"]);
 }
 
+#[test]
+fn a_stop_puts_the_steers_that_the_agent_has_not_read_back_into_the_queue() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(held_turn("Never said"))
+        .with_turn(says("One"))
+        .with_turn(says("Two"))
+        .with_turn(says("Three"))
+        .with_turn(says("Four"));
+    let claude = FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    start_held(&thread);
+    enqueue(&thread, "Queued");
+    let (first, _) = send(&thread, "First steer", None);
+    send(&thread, "Second steer", None);
+    wait_for("the steers", || {
+        claude.was_sent("Second steer").then_some(())
+    });
+
+    stop(&thread);
+    let items = thread.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [INTERRUPTED]);
+    wait_for("the steers in the queue", || {
+        let queued = queued_texts(&home, &thread.thread_id);
+        (queued == ["First steer", "Second steer", "Queued"]).then_some(())
+    });
+    assert!(queue(&home, &thread.thread_id).unwrap().held);
+    assert_eq!(item(&thread.items(), &first).turn_id, None);
+    assert_eq!(thread.state(), ThreadState::Interrupted);
+
+    // Nothing ran meanwhile, and all of it goes out after the next message.
+    thread.send("Go on");
+    let items = thread.wait_for_turns(5);
+    let sent = messages(&items);
+    assert_eq!(
+        sent[3..],
+        ["Go on", "First steer", "Second steer", "Queued"]
+    );
+}
+
 /// A Claude with Background work of its own, which `stead-fake-harness` doesn't have: a command and
 /// a Subagent run after every Turn. A message with "hold" in it starts a Turn that goes on until it
 /// is interrupted. As the real one does, it starts a Turn when that Subagent is stopped by itself.

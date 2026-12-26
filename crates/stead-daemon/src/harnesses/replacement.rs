@@ -1,4 +1,5 @@
-//! Replacing a Harness's process, because the Thread runs on something else now.
+//! Replacing a Harness's process, because the Thread runs on something else now, or ending it
+//! because the user stopped the Thread.
 //!
 //! A process runs with what it was launched with, and with what its Harness could change since.
 //! When the Thread is to run on something else, its process is replaced: it ends, and the next
@@ -77,7 +78,7 @@ pub enum Replacement {
     /// It isn't.
     #[default]
     NotNeeded,
-    /// Once its Turn has ended. It gets no more messages.
+    /// Once its Turn has ended. It gets no more messages but the steers for that Turn.
     AfterTurn,
     /// Now.
     Now,

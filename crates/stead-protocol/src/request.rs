@@ -222,7 +222,9 @@ pub enum RequestBody {
     ///   the messages that its agent hasn't read.
     ///
     /// The queue of each Thread it stops is [held](crate::thread::ThreadQueue::held), so that no
-    /// queued message sets the agent to work again.
+    /// queued message sets the agent to work again. For the same reason, a message that the Thread's
+    /// own agent hasn't read is withdrawn, where the Harness can give it back, and goes to the front
+    /// of the queue under a new id.
     ThreadStop {
         /// The Thread.
         thread_id: ThreadId,

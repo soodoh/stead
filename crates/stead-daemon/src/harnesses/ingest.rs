@@ -267,6 +267,7 @@ fn apply_updates(
         // The next process mustn't get it.
         outbox::remove(tx, command_id)?;
     }
+    queue::put_back(tx, thread_id, &updates.requeued, now)?;
     if updates.withdrawal_settled {
         tx.withdrawal_settled();
     }

@@ -53,6 +53,10 @@ pub struct MappingState {
     session_index: u32,
     /// The running Turn.
     turn_id: Option<TurnId>,
+    /// Whether the message that started the running Turn is still to be echoed. Any other that is
+    /// echoed into it is a steer.
+    #[serde(skip_serializing_if = "is_false")]
+    awaits_opening: bool,
     /// Why the running Turn started, if one is running.
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_cause: Option<TurnCause>,
@@ -134,6 +138,8 @@ pub struct MappingState {
 enum WithdrawalState {
     /// The Harness hasn't said yet what came of it.
     Asked,
+    /// The same, for a message that goes back into the Thread's queue.
+    AskedToRequeue,
     /// The agent has read the message, whose echo is still to come.
     TooLate,
 }
@@ -446,6 +452,9 @@ pub struct StateUpdates {
     /// The messages that the Harness gave back unread, by the command that sent each.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub withdrawn: Vec<CommandId>,
+    /// The items of those that go back into the Thread's queue.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requeued: Vec<ItemId>,
     /// Whether it became known what came of taking a message back.
     #[serde(skip_serializing_if = "is_false")]
     pub withdrawal_settled: bool,
@@ -594,7 +603,9 @@ impl MappingState {
         if let Some((command_id, _)) = accepted.find(|(_, id)| *id == item_id) {
             return Some(match self.withdrawals.get(command_id) {
                 None => Unread::Sent(command_id),
-                Some(WithdrawalState::Asked) => Unread::Withdrawing,
+                Some(WithdrawalState::Asked | WithdrawalState::AskedToRequeue) => {
+                    Unread::Withdrawing
+                }
                 Some(WithdrawalState::TooLate) => Unread::TooLate,
             });
         }
@@ -607,10 +618,17 @@ impl MappingState {
         self.withdrawals.insert(command_id, WithdrawalState::Asked);
     }
 
+    /// Does what [`withdraw`](Self::withdraw) does for a message that goes back into the Thread's
+    /// queue.
+    pub fn withdraw_to_queue(&mut self, command_id: CommandId) {
+        let state = WithdrawalState::AskedToRequeue;
+        self.withdrawals.insert(command_id, state);
+    }
+
     /// The messages that Steady asked the Harness to give back, and that it hasn't answered about.
     pub fn withdrawing(&self) -> impl Iterator<Item = &CommandId> {
         let withdrawals = self.withdrawals.iter();
-        withdrawals.filter_map(|(id, state)| (*state == WithdrawalState::Asked).then_some(id))
+        withdrawals.filter_map(|(id, state)| (*state != WithdrawalState::TooLate).then_some(id))
     }
 
     /// Records that a message was taken back before the agent read it, and returns its item. It
@@ -1640,6 +1658,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
         self.state.turn_cause = Some(cause.clone());
         self.state.turn_id = Some(TurnId::new(self.id()));
+        self.state.awaits_opening = cause.is_message() && self.state.echoed.is_empty();
         self.create(ItemKind::TurnStarted { cause });
         for item_id in std::mem::take(&mut self.state.echoed) {
             self.set_turn(item_id);
@@ -1760,7 +1779,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
 
     /// Records that a message was taken back unread, if it was still waiting.
     fn end_withdrawn(&mut self, command_id: &CommandId) {
+        let state = self.state.withdrawals.get(command_id).copied();
         if let Some(item_id) = self.state.message_withdrawn(command_id) {
+            if state == Some(WithdrawalState::AskedToRequeue) {
+                self.updates.requeued.push(item_id.clone());
+            }
             self.patch(item_id, Patch::Withdraw);
             self.updates.withdrawn.push(command_id.clone());
         }
@@ -1781,7 +1804,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.state.echoed.push(item_id);
                 return;
             }
-            if self.state.hides_reads {
+            let is_opening = std::mem::take(&mut self.state.awaits_opening);
+            if self.state.hides_reads && !is_opening {
                 self.state.unconfirmed.push(item_id);
             } else {
                 self.set_turn(item_id);

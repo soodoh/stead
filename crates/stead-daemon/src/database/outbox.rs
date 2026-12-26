@@ -35,7 +35,8 @@ pub struct Input {
 /// Which commands outlive the process they were meant for, for the next one to take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
-    /// Every one, and the process doesn't count as one they were meant for: it was sent none.
+    /// Every one, and the process doesn't count as one they were meant for: it was sent none, or it
+    /// was stopped and they came after that.
     Everything,
     /// Every one the holder has no record of writing: the process exited without it.
     Unwritten,
@@ -165,7 +166,7 @@ pub fn take_back(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Resu
     Ok(removed > 0)
 }
 
-/// Whether the Thread's adapter can still be given every one of these commands.
+/// Whether every one of these commands is still in the outbox, so that nobody took it back.
 pub fn has_all(connection: &Connection, command_ids: &[CommandId]) -> rusqlite::Result<bool> {
     let mut find =
         connection.prepare_cached("SELECT EXISTS (SELECT 1 FROM outbox WHERE command_id = ?1)")?;
