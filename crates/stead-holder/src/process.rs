@@ -1,6 +1,8 @@
 //! What a running process is called and where it is, as far as a PTY holder's reports need it.
 
 use std::path::PathBuf;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 /// A process that is still running.
 pub(crate) struct Process {
@@ -23,13 +25,13 @@ pub(crate) fn in_group(group: libc::pid_t) -> Option<Process> {
 }
 
 /// The name of the program in `argv0`, the first of the arguments of a process that the system
-/// calls `system_name`.
+/// calls `system_name` and that runs in `directory`, if that is known.
 ///
 /// A program can overwrite its arguments with a title, such as `npm install @scope/pkg`,
 /// `nginx: master process /usr/sbin/nginx` or `[celeryd: worker@host] -active-`, which begins
 /// with the program's name.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn program_name(argv0: &[u8], system_name: &str) -> Option<String> {
+fn program_name(argv0: &[u8], system_name: &str, directory: Option<&Path>) -> Option<String> {
     let first_word = argv0.split(|&byte| byte == b' ').next()?;
     let titled = match first_word.strip_prefix(b"[") {
         Some(rest) => rest.split(|byte| b":]".contains(byte)).next()?,
@@ -39,7 +41,9 @@ fn program_name(argv0: &[u8], system_name: &str) -> Option<String> {
     let is_title = first_word.len() < argv0.len()
         && (!first_word.contains(&b'/')
             || is_title_with_path(argv0, titled_name, system_name.as_bytes()));
-    let name = if is_title {
+    let name = if let Some(file) = file_at_start(argv0, directory) {
+        file.rsplit(|&byte| byte == b'/').next()?
+    } else if is_title {
         titled_name
     } else {
         argv0.rsplit(|&byte| byte == b'/').next()?
@@ -49,9 +53,31 @@ fn program_name(argv0: &[u8], system_name: &str) -> Option<String> {
     (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
 }
 
+/// The path of an existing file that `argv0` is or begins with: all of it for
+/// `/opt/My App/bin/tool`, and `/usr/bin/rspec` for the title `/usr/bin/rspec spec/a_spec.rb`.
+/// Bundler sets such a title and leaves the system's name at `ruby`, so that name can't tell.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn file_at_start<'a>(argv0: &'a [u8], directory: Option<&Path>) -> Option<&'a [u8]> {
+    let before_spaces = (0..argv0.len())
+        .filter(|&at| argv0[at] == b' ')
+        .map(|at| &argv0[..at]);
+    std::iter::once(argv0)
+        .chain(before_spaces)
+        .map(|start| start.strip_suffix(b":").unwrap_or(start))
+        .filter(|start| start.contains(&b'/'))
+        .find(|start| {
+            let path = Path::new(OsStr::from_bytes(start));
+            match directory {
+                Some(directory) => directory.join(path).is_file(),
+                None => path.is_absolute() && path.is_file(),
+            }
+        })
+}
+
 /// Whether `argv0`, whose first word is a path to `titled_name`, is a title such as
-/// `./redis-server *:6379` and not a path with spaces in it such as `/opt/My App/bin/tool`. Only
-/// the system's name for the process can tell.
+/// `./redis-server *:6379` and not a path with spaces in it such as `/opt/My App/bin/tool`, going
+/// by the system's name for the process. That is all there is to go by when `file_at_start` finds
+/// no file, for example because the program has changed its directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_title_with_path(argv0: &[u8], titled_name: &[u8], system_name: &[u8]) -> bool {
     /// Linux cuts its names to this many bytes. macOS keeps more.
@@ -89,7 +115,7 @@ mod os {
         let argv0 = arguments.split(|&byte| byte == 0).next();
         Some(Process {
             name: argv0
-                .and_then(|argv0| program_name(argv0, name))
+                .and_then(|argv0| program_name(argv0, name, directory.as_deref()))
                 .unwrap_or_else(|| name.to_owned()),
             directory,
         })
@@ -131,9 +157,6 @@ mod os {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| text(&info.pbi_comm));
         let system_name = String::from_utf8_lossy(&system_name).into_owned();
-        let name = argv0(pid)
-            .and_then(|argv0| program_name(&argv0, &system_name))
-            .unwrap_or(system_name);
         // SAFETY: as above.
         let paths: Option<libc::proc_vnodepathinfo> =
             unsafe { pid_info(pid, libc::PROC_PIDVNODEPATHINFO) };
@@ -141,6 +164,9 @@ mod os {
             .map(|paths| text(paths.pvi_cdir.vip_path.as_flattened()))
             .filter(|path| !path.is_empty())
             .map(|path| PathBuf::from(OsString::from_vec(path)));
+        let name = argv0(pid)
+            .and_then(|argv0| program_name(&argv0, &system_name, directory.as_deref()))
+            .unwrap_or(system_name);
         Some(Process { name, directory })
     }
 
@@ -253,8 +279,11 @@ mod os {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
+    use std::fs;
+    use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::path::{Path, PathBuf};
+    use std::process::{self, Command, Stdio};
 
     use super::{in_group, program_name};
 
@@ -268,7 +297,7 @@ mod tests {
             ("", "tool", None),
         ] {
             assert_eq!(
-                program_name(argv0.as_bytes(), system_name).as_deref(),
+                program_name(argv0.as_bytes(), system_name, None).as_deref(),
                 name,
                 "{argv0}"
             );
@@ -292,7 +321,7 @@ mod tests {
             ("[celery beat] -A app", "celery", "celery"),
         ] {
             assert_eq!(
-                program_name(title.as_bytes(), system_name).as_deref(),
+                program_name(title.as_bytes(), system_name, None).as_deref(),
                 Some(name),
                 "{title}"
             );
@@ -325,7 +354,7 @@ mod tests {
             ("/usr/local/bin/server worker", "/usr/local/bin/", "server"),
         ] {
             assert_eq!(
-                program_name(title.as_bytes(), system_name).as_deref(),
+                program_name(title.as_bytes(), system_name, None).as_deref(),
                 Some(name),
                 "{title}"
             );
@@ -344,24 +373,100 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                program_name(path.as_bytes(), system_name).as_deref(),
+                program_name(path.as_bytes(), system_name, None).as_deref(),
                 Some(name),
                 "{path}"
             );
         }
     }
 
+    /// A new directory that holds empty `files`.
+    fn directory_with(name: &str, files: &[&str]) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("sh-process-{name}-{}", process::id()));
+        for file in files {
+            let file = directory.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        directory
+    }
+
     #[test]
-    fn a_running_process_is_named_by_its_title_and_the_systems_name() {
+    fn a_path_ends_where_it_names_a_file() {
+        let directory = directory_with(
+            "names",
+            &[
+                "bin/rspec",
+                "bin/rake",
+                "bin/tool",
+                "bin/tool now",
+                "server",
+                "My App/bin/node",
+                "My App/bin/rspec",
+            ],
+        );
+        let root = directory.to_str().unwrap();
+        let names = [
+            // Bundler's titles. Ruby leaves the system's name alone.
+            ("{root}/bin/rspec spec/a_spec.rb", "ruby", "rspec"),
+            ("{root}/bin/rake test", "ruby", "rake"),
+            ("{root}/My App/bin/rspec spec/a_spec.rb", "ruby", "rspec"),
+            ("{root}/bin/tool: worker /data/in.csv", "ruby", "tool"),
+            ("./server worker /data/in.csv", "ruby", "server"),
+            // Paths with spaces in them.
+            ("{root}/My App/bin/node", "node-MainThread", "node"),
+            ("My App/bin/node", "node-MainThread", "node"),
+            ("{root}/bin/tool now", "ruby", "tool now"),
+        ]
+        .map(|(argv0, system_name, name)| {
+            let argv0 = argv0.replace("{root}", root);
+            let named = program_name(argv0.as_bytes(), system_name, Some(&directory));
+            (argv0, named, name)
+        });
+        let without_directory =
+            program_name(format!("{root}/bin/rake test").as_bytes(), "ruby", None);
+        fs::remove_dir_all(&directory).unwrap();
+        for (argv0, named, name) in names {
+            assert_eq!(named.as_deref(), Some(name), "{argv0}");
+        }
+        assert_eq!(without_directory.as_deref(), Some("rake"));
+    }
+
+    /// What `cat` is called when it runs in `directory` with `title` as its first argument.
+    fn name_of_cat(title: &str, directory: &Path) -> String {
         let mut child = Command::new("/bin/cat")
-            .arg0("./cat *:6379")
+            .arg0(title)
+            .current_dir(directory)
             .process_group(0)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
+            .unwrap();
+        // Its arguments can still be missing when `spawn` returns, but not once it answers.
+        child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        let mut answer = [0];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut answer)
             .unwrap();
         let process = in_group(child.id().try_into().unwrap());
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(process.unwrap().name, "cat");
+        process.unwrap().name
+    }
+
+    #[test]
+    fn a_running_process_is_named_by_its_title_and_the_systems_name() {
+        assert_eq!(name_of_cat("./cat *:6379", Path::new("/")), "cat");
+    }
+
+    #[test]
+    fn a_running_process_is_named_by_the_file_its_title_begins_with() {
+        let directory = directory_with("running", &["server"]);
+        let name = name_of_cat("./server worker /data/in.csv", &directory);
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(name, "server");
     }
 }
