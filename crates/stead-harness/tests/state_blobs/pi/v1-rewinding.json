@@ -1,0 +1,71 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "pi",
+	"state_version": 1,
+	"payload": {
+		"launched": {
+			"type": "resume",
+			"session_id": "7d0c9f5e-3f0b-4c62-9d0e-5a1c8d2b7f11"
+		},
+		"session_id": "7d0c9f5e-3f0b-4c62-9d0e-5a1c8d2b7f11",
+		"session_started": true,
+		"harness_version": null,
+		"version_notice": {
+			"checked": true
+		},
+		"lines": {
+			"text": "",
+			"rest": []
+		},
+		"requests_sent": 1,
+		"requests": {
+			"c-rewind": "rewind"
+		},
+		"entry_requests": {},
+		"prompts": [],
+		"steering": [],
+		"follow_up": [],
+		"next_messages": [],
+		"exclusive": {
+			"rewind": {
+				"error": "no such entry"
+			}
+		},
+		"deferred": [
+			{
+				"id": "c-after",
+				"type": "prompt",
+				"content": [
+					{
+						"type": "text",
+						"text": "again"
+					}
+				]
+			}
+		],
+		"turn": null,
+		"usage": {
+			"model": null,
+			"input_tokens": 0,
+			"cache_read_tokens": 0,
+			"cache_write_tokens": 0,
+			"output_tokens": 0,
+			"cost_nanos": 0
+		},
+		"interrupting": false,
+		"message": null,
+		"held": null,
+		"calls_anchor": null,
+		"last_entry": null,
+		"open_calls": {},
+		"dialogs": [],
+		"outputs": [],
+		"withdrawals": [],
+		"returned": [],
+		"is_taking": false,
+		"interrupted": [],
+		"due_abort": null,
+		"answer_deadline": null,
+		"session_saved": false
+	}
+}
