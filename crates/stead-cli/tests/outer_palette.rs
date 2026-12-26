@@ -82,7 +82,7 @@ fn an_escape_read_on_its_own_after_a_report_starts_the_next_one() {
     assert_eq!(feed(b"\x1b"), b"\x1b");
     assert_eq!(feed(b"\x1b[?997;1n"), b"");
     assert_eq!(feed(b"\x1b"), b"");
-    assert_eq!(filter.give_up(), b"\x1b");
+    assert_eq!(filter.give_up(false), b"\x1b");
     assert_eq!(filter.split(b"\x1b", &mut Vec::new()), b"\x1b");
 }
 
@@ -96,24 +96,33 @@ fn what_crossterm_would_choke_on_is_dropped_and_its_own_answers_are_not() {
 }
 
 #[test]
-fn alt_with_a_bracket_is_still_a_key() {
-    for key in ["\x1b]", "\x1b["] {
+fn alt_with_what_starts_a_sequence_is_still_a_key() {
+    // crossterm would wait for the rest of the last two, and take the next key for that.
+    for (key, given) in [
+        ("\x1b]", "\x1b]"),
+        ("\x1b[", "\x1b[91;3u"),
+        ("\x1bO", "\x1b[79;4u"),
+    ] {
         let mut filter = Filter::default();
         assert_eq!(filter.split(key.as_bytes(), &mut Vec::new()), b"");
         assert!(filter.patience().unwrap() < Duration::from_millis(100));
-        assert_eq!(filter.give_up(), key.as_bytes());
+        assert_eq!(filter.give_up(false), given.as_bytes());
         assert_eq!(filter.patience(), None);
+        // With enhanced keys, the rest of a sequence is late.
+        filter.split(key.as_bytes(), &mut Vec::new());
+        assert_eq!(filter.give_up(true), key.as_bytes());
     }
     assert_eq!(split(&["\x1b]x"]).0, "\x1b]x");
+    assert_eq!(split(&["\x1bO", "A\x1bOB"]).0, "\x1bOA\x1bOB");
     // After a report it may start another, but not for long.
     let mut filter = Filter::default();
     assert_eq!(filter.split(b"\x1b[?997;1n\x1b", &mut Vec::new()), b"");
-    assert_eq!(filter.give_up(), b"\x1b");
+    assert_eq!(filter.give_up(false), b"\x1b");
 
     // The start of a report never reaches the composer.
     let mut filter = Filter::default();
     filter.split(b"\x1b]11;rgb:", &mut Vec::new());
-    assert_eq!(filter.give_up(), b"");
+    assert_eq!(filter.give_up(false), b"");
 }
 
 /// The grey for this entry of the palette.

@@ -30,6 +30,18 @@ const MODIFIERS: &[(&str, KeyModifiers)] = &[
     ("S-", KeyModifiers::SHIFT),
 ];
 
+/// The character of a chord with Ctrl. crossterm reads the bytes of C-\ C-] C-^ C-_ as C-4 to C-7,
+/// which send the same.
+pub(crate) fn control_character(typed: char) -> char {
+    match typed {
+        '4' => '\\',
+        '5' => ']',
+        '6' => '^',
+        '7' => '_',
+        typed => typed,
+    }
+}
+
 /// A key press in the one form that every way terminals report it comes down to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Key {
@@ -44,14 +56,8 @@ impl Key {
                 modifiers |= KeyModifiers::SHIFT;
                 KeyCode::Tab
             }
-            // crossterm reads the bytes of C-\ C-] C-^ C-_ as C-4 to C-7, which send the same.
-            KeyCode::Char(digit @ '4'..='7') if modifiers == KeyModifiers::CONTROL => {
-                KeyCode::Char(match digit {
-                    '4' => '\\',
-                    '5' => ']',
-                    '6' => '^',
-                    _ => '_',
-                })
+            KeyCode::Char(typed) if modifiers == KeyModifiers::CONTROL => {
+                KeyCode::Char(control_character(typed))
             }
             KeyCode::Char(typed) if modifiers.contains(KeyModifiers::SHIFT) => {
                 let mut upper = typed.to_uppercase();

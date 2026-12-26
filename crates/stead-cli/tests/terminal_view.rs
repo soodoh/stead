@@ -4,6 +4,7 @@
 mod common;
 
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
@@ -11,7 +12,9 @@ use common::open_thread::{assert_hides, assert_shows, click_on, control};
 use common::pty::Pty;
 use common::{Scratch, wait_for};
 use ratatui::crossterm::cursor::SetCursorStyle;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Position, Size};
 use serde_json::{Value, json};
 use stead_cli::app::Mark;
@@ -760,6 +763,293 @@ fn a_steady_that_does_not_know_palettes_is_no_error() {
     assert_eq!(driver.screen(), before);
 }
 
+/// What the program in the Pane has been sent so far, one string for each frame.
+fn sent(steady: &FakeSteady, driver: &mut Driver) -> Vec<String> {
+    // Steady gets what comes from one connection in order, so once it has this it has the rest.
+    let is_palette = |body: &RequestBody| matches!(body, RequestBody::TerminalPalette { .. });
+    let mut palette = a_palette(TerminalColourScheme::Dark);
+    palette.foreground.r = asked(steady, is_palette).len().try_into().unwrap();
+    let last = RequestBody::TerminalPalette {
+        palette: palette.clone(),
+    };
+    driver.palette(palette);
+    steady.wait_for_request(|body| *body == last);
+    let inputs = steady.terminal_inputs().into_iter().map(|input| {
+        assert_eq!(input.terminal_id, pane());
+        String::from_utf8(input.bytes).unwrap()
+    });
+    inputs.collect()
+}
+
+fn alt(key: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)
+}
+
+#[test]
+fn a_focused_terminal_gets_every_key_that_is_not_steads() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    driver.key(KeyCode::Char('h'));
+    assert_shows(&driver, "› h");
+    focus_pane(&mut driver);
+    for key in [
+        KeyCode::Char('l').into(),
+        KeyCode::Char('s').into(),
+        KeyCode::Enter.into(),
+        KeyCode::Esc.into(),
+        control('c'),
+        control('d'),
+        control('w'),
+        KeyCode::Tab.into(),
+        KeyCode::Up.into(),
+        KeyCode::PageUp.into(),
+        KeyCode::F(5).into(),
+        // The global layer has other Alt chords, but not these.
+        alt('f'),
+        alt('.'),
+    ] {
+        driver.key(key);
+    }
+    let expected = [
+        "l", "s", "\r", "\x1b", "\x03", "\x04", "\x17", "\t", "\x1b[A", "\x1b[5~", "\x1b[15~",
+        "\x1bf", "\x1b.",
+    ];
+    assert_eq!(sent(&steady, &mut driver), expected);
+    assert_eq!(focused(&driver), "Pane");
+    assert_shows(&driver, "› h");
+    assert_hides(&driver, "not built yet");
+
+    // These are the global layer's.
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Esc closes");
+    driver.key(KeyCode::Esc);
+    assert_hides(&driver, "Esc closes");
+    assert_eq!(sent(&steady, &mut driver), expected);
+    // The composer's keys are its own again.
+    leave_pane(&mut driver);
+    driver.key(KeyCode::Char('i'));
+    assert_shows(&driver, "› hi");
+    assert_eq!(sent(&steady, &mut driver), expected);
+}
+
+#[test]
+fn keys_follow_the_modes_that_the_program_sets() {
+    let steady = a_steady("$ \x1b[?1h");
+    let mut driver = open(&steady);
+    focus_pane(&mut driver);
+    driver.key(KeyCode::Up);
+    write(&steady, &mut driver, "\x1b[?1l");
+    driver.key(KeyCode::Up);
+    driver.key(control('c'));
+    write(&steady, &mut driver, "\x1b[>1u");
+    driver.key(control('c'));
+    driver.key(KeyCode::Esc);
+    // The snapshot has its modes too.
+    resync(&steady, &mut driver, size(86, 14), "$ ");
+    driver.key(KeyCode::Esc);
+    let expected = ["\x1bOA", "\x1b[A", "\x03", "\x1b[99;5u", "\x1b[27u", "\x1b"];
+    assert_eq!(sent(&steady, &mut driver), expected);
+}
+
+#[test]
+fn the_prefix_pressed_twice_reaches_the_program_once() {
+    for (preset, prefix, expected) in [("vim", ' ', "\0"), ("emacs", 'z', "\x1a")] {
+        let steady = a_steady("$ ");
+        let mut driver = open(&steady);
+        driver.save_config(&format!("[keys]\npreset = \"{preset}\"\n"));
+        focus_pane(&mut driver);
+        driver.key(control(prefix));
+        driver.key(control(prefix));
+        assert_eq!(sent(&steady, &mut driver), [expected], "{preset}");
+        // Alone it is Stead's, however long that takes.
+        driver.key(control(prefix));
+        driver.tick_at(10_000);
+        driver.key(KeyCode::Char('?'));
+        assert_eq!(sent(&steady, &mut driver), [expected], "{preset}");
+    }
+}
+
+#[test]
+fn a_backslash_chord_reaches_the_program_unless_c_n_follows_in_time() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    driver.key(KeyCode::Char('h'));
+    focus_pane(&mut driver);
+    // Followed by another key, both go at once.
+    driver.key(control('\\'));
+    assert!(sent(&steady, &mut driver).is_empty());
+    driver.key(KeyCode::Char('x'));
+    assert_eq!(sent(&steady, &mut driver), ["\x1cx"]);
+
+    // Followed by nothing, it goes after half a second.
+    driver.tick_at(1000);
+    driver.key(control('\\'));
+    assert!(driver.tick_after() <= Duration::from_millis(500));
+    driver.tick_at(1450);
+    assert_eq!(driver.tick_after(), Duration::from_millis(50));
+    driver.tick_at(1499);
+    assert_eq!(sent(&steady, &mut driver).len(), 1);
+    driver.tick_at(1500);
+    assert_eq!(sent(&steady, &mut driver)[1..], ["\x1c"]);
+    driver.key(control('n'));
+    assert_eq!(sent(&steady, &mut driver)[2..], ["\x0e"]);
+    assert_eq!(focused(&driver), "Pane");
+
+    // A click ends the wait too.
+    driver.key(control('\\'));
+    focus_pane(&mut driver);
+    assert_eq!(sent(&steady, &mut driver)[3..], ["\x1c"]);
+
+    // So does anything else that could come between.
+    driver.key(control('\\'));
+    driver.save_config("");
+    driver.key(KeyCode::Char('y'));
+    assert_eq!(sent(&steady, &mut driver)[4..], ["\x1c", "y"]);
+
+    // In time, it leaves for the composer, and the program gets neither.
+    driver.key(control('\\'));
+    driver.tick_at(1999);
+    driver.key(control('n'));
+    assert_eq!(focused(&driver), "composer");
+    driver.tick_at(5000);
+    driver.key(KeyCode::Char('i'));
+    assert_shows(&driver, "› hi");
+    assert_eq!(sent(&steady, &mut driver).len(), 6);
+}
+
+#[test]
+fn an_option_chord_that_arrives_as_a_character_is_typed_and_explained() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    focus_pane(&mut driver);
+    driver.key(KeyCode::Char('∆'));
+    assert_shows(&driver, "Your terminal typed `∆` for Option");
+    assert_eq!(sent(&steady, &mut driver), ["∆"]);
+}
+
+#[test]
+fn a_paste_goes_to_the_focused_terminal() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    focus_pane(&mut driver);
+    driver.paste("ls\npwd");
+    write(&steady, &mut driver, "\x1b[?2004h");
+    driver.paste("ls\npwd");
+    // What was pressed before it comes first.
+    driver.key(control('\\'));
+    driver.paste("x");
+    let expected = [
+        "ls\rpwd",
+        "\x1b[200~ls\npwd\x1b[201~",
+        "\x1c",
+        "\x1b[200~x\x1b[201~",
+    ];
+    assert_eq!(sent(&steady, &mut driver), expected);
+
+    // Not when something else has the keys.
+    driver.key(KeyCode::F(1));
+    driver.paste("in help");
+    driver.key(KeyCode::Esc);
+    leave_pane(&mut driver);
+    driver.paste("in the composer");
+    assert_shows(&driver, "› in the composer");
+    assert_eq!(sent(&steady, &mut driver), expected);
+}
+
+#[test]
+fn a_program_that_asks_is_told_when_its_pane_gains_and_loses_the_focus() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    focus_pane(&mut driver);
+    leave_pane(&mut driver);
+    assert!(sent(&steady, &mut driver).is_empty(), "it didn't ask");
+
+    write(&steady, &mut driver, "\x1b[?1004h");
+    focus_pane(&mut driver);
+    assert_eq!(sent(&steady, &mut driver), ["\x1b[I"]);
+    // A resync, and a click where the focus is already, change nothing.
+    resync(&steady, &mut driver, size(86, 14), "$ \x1b[?1004h");
+    focus_pane(&mut driver);
+    assert_eq!(sent(&steady, &mut driver).len(), 1);
+    leave_pane(&mut driver);
+    assert_eq!(sent(&steady, &mut driver)[1..], ["\x1b[O"]);
+
+    // While the outer terminal has no focus, neither has a Pane.
+    driver.focus(false);
+    focus_pane(&mut driver);
+    assert_eq!(sent(&steady, &mut driver).len(), 2);
+    driver.focus(true);
+    assert_eq!(sent(&steady, &mut driver)[2..], ["\x1b[I"]);
+    // What was pressed before comes first.
+    driver.key(control('\\'));
+    driver.focus(false);
+    assert_eq!(sent(&steady, &mut driver)[3..], ["\x1c", "\x1b[O"]);
+    leave_pane(&mut driver);
+    driver.focus(true);
+    assert_eq!(sent(&steady, &mut driver).len(), 5);
+}
+
+#[test]
+fn a_restarted_program_is_told_of_the_focus_only_if_it_asks() {
+    let steady = a_steady("$ \x1b[?1004h");
+    let mut driver = open(&steady);
+    focus_pane(&mut driver);
+    for (screen, expected) in [("$ ", 1), ("$ \x1b[?1004h", 2)] {
+        steady.end_terminal(&pane(), TerminalEndReason::Exited { code: 0 });
+        driver.wait_for(is_change);
+        // The last screen may come after the end.
+        resync(&steady, &mut driver, size(86, 14), "$ \x1b[?1004h");
+        change(&steady, &mut driver, &record(PANE));
+        assert_eq!(sent(&steady, &mut driver).len(), 1);
+        resync(&steady, &mut driver, size(86, 14), screen);
+        assert_eq!(sent(&steady, &mut driver), vec!["\x1b[I"; expected]);
+    }
+    driver.key(KeyCode::Char('a'));
+    assert_eq!(sent(&steady, &mut driver)[2..], ["a"]);
+}
+
+#[test]
+fn a_pane_that_goes_with_the_focus_is_told_before_it_is_detached() {
+    let steady = a_steady("$ \x1b[?1004h");
+    let mut driver = open(&steady);
+    // Here the Pane only shows while it has the focus.
+    driver.resize(SIZES[2]);
+    driver.wait_for(|event| matches!(event, ClientEvent::Unsubscribed { .. }));
+    go_to_pane(&mut driver);
+    assert!(sent(&steady, &mut driver).is_empty(), "nothing is attached");
+    driver.wait_for(is_attached);
+    assert_eq!(sent(&steady, &mut driver), ["\x1b[I"]);
+    leave_pane(&mut driver);
+    assert_eq!(sent(&steady, &mut driver), ["\x1b[I", "\x1b[O"]);
+}
+
+#[test]
+fn a_program_that_has_ended_is_sent_nothing() {
+    let steady = a_steady("$ \x1b[?1004h");
+    let mut driver = open(&steady);
+    focus_pane(&mut driver);
+    driver.key(control('\\'));
+    steady.end_terminal(&pane(), TerminalEndReason::Exited { code: 0 });
+    driver.wait_for(is_change);
+    driver.tick_at(5000);
+    driver.key(KeyCode::Char('a'));
+    driver.paste("b");
+    leave_pane(&mut driver);
+    assert_eq!(sent(&steady, &mut driver), ["\x1b[I"]);
+}
+
+#[test]
+fn what_is_typed_before_the_terminal_is_attached_goes_nowhere() {
+    let steady = a_steady("$ ");
+    let mut driver = attaching(&steady);
+    go_to_pane(&mut driver);
+    driver.key(KeyCode::Char('a'));
+    driver.paste("b");
+    driver.wait_for(is_attached);
+    driver.key(KeyCode::Char('c'));
+    assert_eq!(sent(&steady, &mut driver), ["c"]);
+}
+
 #[test]
 fn a_layout_this_stead_cannot_read_shows_no_pane() {
     let steady = a_steady("$ here");
@@ -800,4 +1090,48 @@ fn the_real_stead_passes_the_clipboard_and_the_cursors_shape_on_to_its_terminal(
     pty.send("\0d");
     assert_eq!(pty.wait().code(), Some(0));
     assert!(pty.has_written("\x1b[0 q"), "the user's shape is back");
+}
+
+#[test]
+fn the_real_stead_types_into_a_terminal() {
+    let scratch = Scratch::new("terminal-typing");
+    let steady = a_steady_at(
+        "$ ready \x1b[?1004h\x1b[?2004h",
+        FakeSteady::listen(scratch.socket(), build::current()),
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stead"));
+    command
+        .env("STEAD_HOME", scratch.home())
+        .current_dir(&scratch.root);
+    // Without enhanced keys, which is where some keys look like the start of others.
+    let mut pty = Pty::spawn(command, false);
+    pty.wait_until_shown("$ ready");
+    let typed = |expected: &str| {
+        steady.wait_for_terminal_input(|input| input.bytes == expected.as_bytes());
+    };
+    // A click on the Pane.
+    pty.send("\x1b[<0;41;18M\x1b[<0;41;18m");
+    typed("\x1b[I");
+    pty.send("a\x1b[A\x1bf\x1b[200~b\nc\x1b[201~");
+    for expected in ["a", "\x1b[A", "\x1bf", "\x1b[200~b\nc\x1b[201~"] {
+        typed(expected);
+    }
+    // Each of these starts a longer sequence, too.
+    for expected in ["\x1b[", "\x1bO"] {
+        pty.send(expected);
+        typed(expected);
+    }
+    // The outer terminal loses the focus.
+    pty.send("\x1b[O");
+    typed("\x1b[O");
+
+    let pressed = Instant::now();
+    pty.send("\x1c");
+    typed("\x1c");
+    assert!(pressed.elapsed() >= Duration::from_millis(480));
+    pty.send("\x1c\x0eto the composer");
+    pty.wait_until_shown("› to the composer");
+    let backslashes = steady.terminal_inputs().into_iter();
+    let backslashes = backslashes.filter(|input| input.bytes.contains(&0x1c));
+    assert_eq!(backslashes.count(), 1);
 }

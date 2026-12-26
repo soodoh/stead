@@ -205,6 +205,15 @@ impl<A: HeadlessApp> AppDriver<A> {
         self.handle(AppInput::Tty(Event::Paste(text.to_owned())));
     }
 
+    /// The outer terminal gains the focus, or loses it.
+    pub fn focus(&mut self, gained: bool) {
+        self.handle(AppInput::Tty(if gained {
+            Event::FocusGained
+        } else {
+            Event::FocusLost
+        }));
+    }
+
     pub fn mouse(&mut self, mouse: MouseEvent) {
         self.handle(AppInput::Tty(Event::Mouse(mouse)));
     }
