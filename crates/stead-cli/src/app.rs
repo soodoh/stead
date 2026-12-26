@@ -79,8 +79,8 @@ pub(crate) use quit::CancelStep;
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 use subagent_view::ComposerKey;
 pub use terminal::Mark;
-pub(crate) use terminal::PaneState;
 use terminal::Terminals;
+pub(crate) use terminal::{FullScreen, PaneState};
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -356,6 +356,8 @@ pub struct ViewState<'a> {
     /// The open View, once there is one.
     pub(crate) view: Option<&'a View>,
     pub(crate) focus: Focus,
+    /// The Terminal that covers everything else, if one does.
+    pub(crate) full_screen: Option<&'a FullScreen>,
     /// Where the focused region's keys are looked up.
     pub(crate) context: Context,
     /// What was selected in the sidebar, if anything was.
@@ -545,6 +547,7 @@ pub struct App {
     /// the focus moves before that.
     awaited_pane: Option<ThreadId>,
     terminals: Terminals,
+    full_screen: Option<FullScreen>,
     /// Copy mode, while it is on. What it is on has the focus.
     copying: Option<Copying>,
     /// The colours of the terminal that `stead` runs in, once it has told them.
@@ -629,6 +632,7 @@ impl App {
             layouts: Layouts::default(),
             awaited_pane: None,
             terminals: Terminals::default(),
+            full_screen: None,
             copying: None,
             palette: None,
             unanswered: BTreeMap::new(),
@@ -682,6 +686,7 @@ impl App {
             project: self.project.as_ref(),
             view: self.view.as_ref(),
             focus: self.focus,
+            full_screen: self.full_screen.as_ref(),
             context: self.context(),
             selection: self.selection.as_ref(),
             sidebar_hidden: self.state.sidebar_hidden,
@@ -1078,7 +1083,7 @@ impl App {
                 subscription_id,
                 error,
             } => {
-                if self.attach_refused(subscription_id, &error.message) {
+                if self.attach_refused(subscription_id, &error) {
                     return Vec::new();
                 }
                 if self.index_subscription == Some(subscription_id) {
@@ -1180,6 +1185,14 @@ impl App {
                 RequestBody::ThreadInterrupt { .. },
                 Outcome::Error(RequestError {
                     code: ErrorCode::ThreadNotWorking,
+                    ..
+                }),
+            ) => Vec::new(),
+            // So has a Terminal that the user wanted closed.
+            (
+                RequestBody::TerminalClose { .. },
+                Outcome::Error(RequestError {
+                    code: ErrorCode::UnknownTerminal,
                     ..
                 }),
             ) => Vec::new(),
@@ -1402,10 +1415,10 @@ impl App {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.copying.is_some() {
                     self.paste_in_copy_mode(&text);
+                } else if self.focused_terminal().is_some() {
+                    return self.paste_in_terminal(&text);
                 } else if self.focus == Focus::Composer {
                     self.composer_mut().insert(&text);
-                } else if self.focus == Focus::Terminal {
-                    return self.paste_in_terminal(&text);
                 }
             }
             Event::FocusGained => self.has_outer_focus = true,
@@ -1452,9 +1465,12 @@ impl App {
             }
             self.focus = focus;
             self.awaited_pane = None;
-            self.copying = None;
             self.page_state.is_searching = false;
-            self.pending = Pending::default();
+            // Under a full-screen View, copy mode and the keys pressed so far are that View's.
+            if self.full_screen.is_none() {
+                self.copying = None;
+                self.pending = Pending::default();
+            }
         }
     }
 
@@ -1517,6 +1533,9 @@ impl App {
         // Its other keys are its own.
         if self.copying.is_some() {
             return Context::Global;
+        }
+        if self.full_screen.is_some() {
+            return Context::Terminal;
         }
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
@@ -1635,6 +1654,9 @@ impl App {
     /// Carries out an action, where `asked` is the key that asked to be pressed again just
     /// before.
     fn act(&mut self, action: Action, asked: Option<Action>) -> Vec<Effect> {
+        if self.full_screen.is_some() {
+            return self.full_screen_action(action);
+        }
         match action {
             Action::ToggleSidebar => return self.toggle_sidebar(),
             Action::NextRegion => self.next_region(),

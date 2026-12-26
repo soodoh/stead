@@ -75,18 +75,9 @@ pub(super) fn draw(
         return;
     }
     match state {
-        PaneState::Attaching => say(frame, "Attaching…", inner),
-        PaneState::Running(mirror) => {
-            frame.render_widget(TerminalView::new(mirror), inner);
-            if let Some((at, _)) = cursor(view, id, placed) {
-                frame.set_cursor_position(at);
-            }
-        }
-        PaneState::Ended { reason, mirror } => {
+        PaneState::Ended { reason, .. } => {
             let (screen, end) = with_end(inner);
-            if let Some(mirror) = mirror {
-                frame.render_widget(TerminalView::new(mirror), screen);
-            }
+            draw_screen(frame, state, screen);
             let keys = [
                 (Action::RestartTerminal, "restart"),
                 (Action::CloseTerminal, "close"),
@@ -101,6 +92,25 @@ pub(super) fn draw(
             let line = spread(vec![ending(reason).bold()], vec![keys.dim()], end.width);
             frame.render_widget(line, end);
         }
+        _ => {
+            draw_screen(frame, state, inner);
+            if let Some((at, _)) = cursor(view, id, placed) {
+                frame.set_cursor_position(at);
+            }
+        }
+    }
+}
+
+/// Draws the screen of a Terminal, if it has one to show, or else says why not.
+pub(super) fn draw_screen(frame: &mut Frame<'_>, state: PaneState<'_>, area: Rect) {
+    match state {
+        PaneState::Attaching => say(frame, "Attaching…", area),
+        PaneState::Running(mirror)
+        | PaneState::Ended {
+            mirror: Some(mirror),
+            ..
+        } => frame.render_widget(TerminalView::new(mirror), area),
+        PaneState::Ended { mirror: None, .. } => {}
         PaneState::NotAttachable(why) => {
             let text = match why {
                 Some(why) => format!("This Terminal can't be shown: {}", one_line(why)),
@@ -108,7 +118,7 @@ pub(super) fn draw(
                          to its holder, which is from another version."
                     .to_owned(),
             };
-            say(frame, &text, inner);
+            say(frame, &text, area);
         }
     }
 }

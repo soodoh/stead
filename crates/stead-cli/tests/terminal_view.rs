@@ -23,8 +23,8 @@ use stead_protocol::layout::{TabId, ThreadLayout};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::Stream;
 use stead_protocol::terminal::{
-    TerminalColourScheme, TerminalEndReason, TerminalPalette, TerminalRecord, TerminalRgb,
-    TerminalSize,
+    TerminalColourScheme, TerminalEndReason, TerminalId, TerminalKind, TerminalOnExit,
+    TerminalPalette, TerminalRecord, TerminalRgb, TerminalSize, TerminalState,
 };
 use stead_vt::ClipboardTarget;
 
@@ -82,20 +82,22 @@ fn asked(steady: &FakeSteady, matches: impl Fn(&RequestBody) -> bool) -> Vec<Req
     requests.filter(matches).collect()
 }
 
-/// The sizes that Views of the Pane's Terminal were attached with, so far.
-fn attaches(steady: &FakeSteady) -> Vec<TerminalSize> {
+/// The sizes that Views of this Terminal were attached with, so far.
+fn attaches_of(steady: &FakeSteady, terminal: &TerminalId) -> Vec<TerminalSize> {
     let requests = steady.requests().into_iter();
     let sizes = requests.filter_map(|request| match request.body {
         RequestBody::Subscribe {
             stream: Stream::Terminal { terminal_id, size },
             ..
-        } => {
-            assert_eq!(terminal_id, pane(), "nothing else shows");
-            Some(size)
-        }
+        } if terminal_id == *terminal => Some(size),
         _ => None,
     });
     sizes.collect()
+}
+
+/// The same of the Pane's Terminal.
+fn attaches(steady: &FakeSteady) -> Vec<TerminalSize> {
+    attaches_of(steady, &pane())
 }
 
 fn detaches(steady: &FakeSteady) -> usize {
@@ -996,4 +998,271 @@ fn the_real_stead_types_into_a_terminal() {
     let backslashes = steady.terminal_inputs().into_iter();
     let backslashes = backslashes.filter(|input| input.bytes.contains(&0x1c));
     assert_eq!(backslashes.count(), 1);
+}
+
+/// The sign-in Terminal, which belongs to no Project or Thread.
+const SIGN_IN: &str = "trm_sign_in";
+
+const SIGN_IN_SCREEN: &str = "Welcome to Claude Code\r\n\r\n> /login\r\n";
+
+fn sign_in() -> TerminalId {
+    TerminalId::new(SIGN_IN)
+}
+
+fn sign_in_record() -> TerminalRecord {
+    TerminalRecord {
+        project_id: None,
+        thread_id: None,
+        kind: TerminalKind::SignIn,
+        ephemeral: true,
+        on_exit: TerminalOnExit::Close,
+        ..record(SIGN_IN)
+    }
+}
+
+/// Has Steady start the sign-in Terminal, and tell of it.
+fn start_sign_in(steady: &FakeSteady, driver: &mut Driver) {
+    steady.seed_terminal(&sign_in(), size(80, 24), SIGN_IN_SCREEN);
+    put(steady, &sign_in_record());
+    driver.wait_for(is_change);
+}
+
+/// `stead` with the sign-in Terminal over the whole screen, and its View attached.
+fn signing_in(steady: &FakeSteady) -> Driver {
+    let mut driver = open(steady);
+    start_sign_in(steady, &mut driver);
+    driver.open_full_screen_terminal(&sign_in(), "Sign in to claude");
+    driver.wait_for(is_attached);
+    driver
+}
+
+fn closes(steady: &FakeSteady) -> Vec<RequestBody> {
+    asked(steady, |it| matches!(it, RequestBody::TerminalClose { .. }))
+}
+
+/// Asserts what is left once the full-screen View has closed, at each of the supported sizes: the
+/// Thread, whose Pane is attached again.
+fn assert_uncovered(steady: &FakeSteady, driver: &mut Driver, name: &str) {
+    driver.wait_for(is_attached);
+    assert_eq!(attaches(steady).len(), 2);
+    for screen in SIZES {
+        driver.resize(screen);
+        // In the narrow one, the Pane doesn't show while the composer has the focus.
+        if screen.width >= 80 {
+            resync(steady, driver, view_size(screen), "$ ");
+        }
+        let suffix = format!("{}x{}", screen.width, screen.height);
+        insta::with_settings!({ snapshot_suffix => suffix, omit_expression => true }, {
+            insta::assert_snapshot!(name, driver.screen());
+        });
+    }
+}
+
+#[test]
+fn a_full_screen_terminal_view_covers_the_screen_and_takes_what_is_typed() {
+    let steady = a_steady("$ ");
+    let mut driver = signing_in(&steady);
+    // A View of the whole screen but for its header. The Pane it covers is detached.
+    assert_eq!(attaches_of(&steady, &sign_in()), [size(120, 39)]);
+    assert_eq!(detaches(&steady), 1);
+    for screen in SIZES {
+        driver.resize(screen);
+        let view = size(screen.width, screen.height - 1);
+        steady.terminal_resync(&sign_in(), view, SIGN_IN_SCREEN);
+        driver.wait_for(|event| matches!(event, ClientEvent::TerminalResync { .. }));
+        let suffix = format!("{}x{}", screen.width, screen.height);
+        insta::with_settings!({ snapshot_suffix => suffix, omit_expression => true }, {
+            insta::assert_snapshot!("sign_in_running", driver.screen());
+        });
+    }
+    // The cursor is the program's, below what it has written.
+    assert_eq!(driver.cursor().map(|(at, _)| at), Some(Position::new(0, 4)));
+
+    driver.key(KeyCode::Char('y'));
+    driver.key(KeyCode::Esc);
+    driver.key(control('c'));
+    driver.paste("code");
+    let typed = |steady: &FakeSteady| {
+        let inputs = steady.terminal_inputs().into_iter();
+        inputs.flat_map(|input| input.bytes).collect::<Vec<u8>>()
+    };
+    let typed_in_full = wait_for(|| (typed(&steady) == b"y\x1b\x03code").then_some(()));
+    assert!(typed_in_full.is_some(), "{:?}", typed(&steady));
+}
+
+#[test]
+fn prefix_x_stops_a_full_screen_terminal() {
+    let steady = a_steady("$ ");
+    answer(&steady);
+    let mut driver = signing_in(&steady);
+    driver.key(control(' '));
+    assert_shows(&driver, "PREFIX");
+    driver.key(KeyCode::Char('x'));
+    let close = RequestBody::TerminalClose {
+        terminal_id: sign_in(),
+    };
+    steady.wait_for_request(|body| *body == close);
+    assert_uncovered(&steady, &mut driver, "sign_in_stopped");
+    assert_eq!(closes(&steady), [close]);
+}
+
+#[test]
+fn a_full_screen_terminal_view_closes_when_its_terminal_ends() {
+    let steady = a_steady("$ ");
+    let mut driver = signing_in(&steady);
+    steady.end_terminal(&sign_in(), TerminalEndReason::Exited { code: 0 });
+    // Steady removes an ephemeral Terminal that has ended.
+    steady.delete_index_record("terminal", SIGN_IN);
+    driver.wait_for(is_change);
+    assert_uncovered(&steady, &mut driver, "sign_in_ended");
+    assert_eq!(closes(&steady), []);
+}
+
+/// What the header of the full-screen View shows while it is open.
+const FULL_SCREEN: &str = "Sign in to claude";
+
+#[test]
+fn a_full_screen_terminal_view_waits_for_the_record_of_its_terminal() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    steady.seed_terminal(&sign_in(), size(80, 24), SIGN_IN_SCREEN);
+    // Steady's answer may come before its index tells of the Terminal.
+    driver.open_full_screen_terminal(&sign_in(), FULL_SCREEN);
+    driver.wait_for(is_attached);
+    steady.upsert_index_record("thread", "other", json!({ "title": "Other" }));
+    driver.wait_for(is_change);
+    assert_shows(&driver, FULL_SCREEN);
+    put(&steady, &sign_in_record());
+    driver.wait_for(is_change);
+    steady.delete_index_record("terminal", SIGN_IN);
+    driver.wait_for(is_change);
+    assert_hides(&driver, FULL_SCREEN);
+}
+
+#[test]
+fn a_full_screen_terminal_that_has_ended_already_does_not_stay_open() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    // Steady has removed it before the index could tell of it.
+    driver.open_full_screen_terminal(&sign_in(), FULL_SCREEN);
+    driver.wait_for(|event| matches!(event, ClientEvent::SubscribeFailed { .. }));
+    assert_hides(&driver, FULL_SCREEN);
+
+    let mut ended = sign_in_record();
+    ended.state = TerminalState::Ended {
+        reason: TerminalEndReason::Exited { code: 1 },
+    };
+    put(&steady, &ended);
+    driver.wait_for(is_change);
+    driver.open_full_screen_terminal(&sign_in(), FULL_SCREEN);
+    assert_hides(&driver, FULL_SCREEN);
+}
+
+#[test]
+fn keys_do_not_act_on_what_a_full_screen_terminal_view_covers() {
+    let steady = a_steady("$ ");
+    let mut driver = signing_in(&steady);
+    // Hides the Pane, toggles the sidebar and opens a picker, anywhere else.
+    for key in ['t', 'b', 'w'] {
+        driver.key(control(' '));
+        driver.key(KeyCode::Char(key));
+    }
+    assert_shows(&driver, FULL_SCREEN);
+    assert_eq!(
+        asked(&steady, |it| matches!(
+            it,
+            RequestBody::OpenItemsLayoutEdit { .. }
+        )),
+        []
+    );
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Send the prefix key itself");
+    driver.key(KeyCode::Esc);
+    assert_hides(&driver, "Send the prefix key itself");
+}
+
+#[test]
+fn copy_mode_works_in_a_full_screen_terminal_view() {
+    let steady = a_steady("$ ");
+    let mut driver = signing_in(&steady);
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('['));
+    for key in ['k', 'V', 'y'] {
+        driver.key(KeyCode::Char(key));
+    }
+    assert_eq!(driver.copied(), ["> /login"]);
+    // The composer behind it still has the focus, and gets it once the program has ended.
+    steady.delete_index_record("terminal", SIGN_IN);
+    driver.wait_for(is_change);
+    driver.key(KeyCode::Char('h'));
+    assert_shows(&driver, "› h");
+}
+
+#[test]
+fn stopping_a_terminal_that_is_gone_already_says_nothing() {
+    let steady = a_steady("$ ");
+    steady.respond_with(|body, _| {
+        matches!(body, RequestBody::TerminalClose { .. }).then(|| {
+            Outcome::Error(RequestError {
+                code: ErrorCode::UnknownTerminal,
+                message: "there is no such Terminal".to_owned(),
+            })
+        })
+    });
+    let mut driver = signing_in(&steady);
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('x'));
+    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+    assert_hides(&driver, "no such Terminal");
+}
+
+#[test]
+fn what_changes_behind_a_full_screen_terminal_view_leaves_its_keys_alone() {
+    let steady = a_steady("$ ");
+    let mut driver = open(&steady);
+    // Once the program has ended, the focus goes back to the Pane.
+    focus_pane(&mut driver);
+    start_sign_in(&steady, &mut driver);
+    driver.open_full_screen_terminal(&sign_in(), FULL_SCREEN);
+    driver.wait_for(is_attached);
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('['));
+    // Another Device hides the Pane, so it can't keep the focus.
+    put_layout(&steady, layout(2, Value::Null));
+    driver.wait_for(is_change);
+    for key in ['k', 'V', 'y'] {
+        driver.key(KeyCode::Char(key));
+    }
+    assert_eq!(driver.copied(), ["> /login"]);
+    assert_eq!(steady.terminal_inputs(), []);
+}
+
+#[test]
+fn copy_modes_search_fits_in_the_header_of_a_narrow_full_screen_terminal_view() {
+    let steady = a_steady("$ ");
+    let mut driver = signing_in(&steady);
+    // Steady hasn't resized the Terminal, so the header has that to say too.
+    driver.resize(SIZES[2]);
+    assert_shows(&driver, "sized by another View");
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('['));
+    assert_shows(&driver, "Sign in to claude   copy mode");
+
+    let type_search = |driver: &mut Driver, query: &str| {
+        driver.key(KeyCode::Char('?'));
+        for typed in query.chars() {
+            driver.key(KeyCode::Char(typed));
+        }
+    };
+    type_search(&mut driver, "welcome");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "?welcome  1 of 1");
+    assert_shows(&driver, "C-Space x stop");
+
+    type_search(
+        &mut driver,
+        "a query too long for the header, up to its END",
+    );
+    assert_shows(&driver, "up to its END█  no matches");
+    assert_shows(&driver, "C-Space x stop");
 }

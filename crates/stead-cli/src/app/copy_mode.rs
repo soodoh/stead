@@ -47,7 +47,7 @@ impl App {
             return;
         }
         let back = self.focus;
-        if back != Focus::Terminal {
+        if back != Focus::Terminal && self.full_screen.is_none() {
             if self.thread.is_none() {
                 return self
                     .inform("There is no conversation or Terminal here to copy from".into());
@@ -114,12 +114,15 @@ impl App {
                     effects.push(Effect::Copy(text));
                     self.inform("Copied".to_owned());
                 }
-                Outcome::Paste(text) if self.focus == Focus::Terminal => {
+                Outcome::Paste(text) if self.focused_terminal().is_some() => {
                     effects.extend(self.paste_in_terminal(&text));
                 }
                 Outcome::Paste(text) => self.composer_mut().insert(&text),
                 Outcome::Leave => {
-                    if let Some(copying) = self.copying.take() {
+                    // A full-screen View didn't take the focus from what it covers.
+                    if let Some(copying) = self.copying.take()
+                        && self.full_screen.is_none()
+                    {
                         self.set_focus(copying.back);
                     }
                 }
