@@ -8,6 +8,7 @@ use common::fake_steady::FakeSteady;
 use common::open_thread::{assert_hides, assert_shows, click_on, control, find, is_response};
 use common::terminal_pane::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::Size;
 use ratatui::style::Color;
 use serde_json::{Value, json};
 use stead_cli::app::Mark;
@@ -1233,4 +1234,16 @@ fn the_tabs_table_of_config_toml_says_what_the_bar_calls_them() {
     // A change to the file shows at once.
     driver.save_config("[tabs]\nformat = '{process}:{icon}'\nicons = { nvim = 'V' }\n");
     assert!(bar(&driver).contains(" nvim:V "), "{}", bar(&driver));
+}
+
+#[test]
+fn a_long_title_of_the_open_tab_is_cut_before_a_message_takes_its_place() {
+    let steady = steady_with(with_tabs(1, &[one_pane()]));
+    let config = "[tabs]\nformat = '{index} a title of forty columns for this Tab'\n";
+    let mut driver = open_on(&steady, ClientState::default(), config);
+    driver.resize(Size::new(90, 24));
+    driver.key(alt('x'));
+    let bar = bar(&driver);
+    assert!(bar.contains(" 1 a title of forty"), "{bar}");
+    assert!(bar.contains("Closing the Thread: not built yet"), "{bar}");
 }

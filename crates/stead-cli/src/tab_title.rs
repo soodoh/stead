@@ -101,9 +101,7 @@ const ICONS: &[(&str, &[&str])] = &[
     // nf-md-language_python
     (
         "\u{f0320}",
-        &[
-            "python", "python3", "ipython", "uv", "uvx", "pip", "pip3", "poetry",
-        ],
+        &["python", "ipython", "uv", "uvx", "pip", "pip3", "poetry"],
     ),
     // nf-dev-bun
     ("\u{e76f}", &["bun", "bunx"]),
@@ -275,9 +273,12 @@ fn icon_of<'a>(tabs: &'a Tabs, program: &str) -> &'a str {
         return icon;
     }
     let mut name = program.trim_start_matches('-').to_lowercase();
-    // Such as `python3.12`.
+    // Such as `python3.12`, which is Python to the file's icons too.
     if name.starts_with("python") {
         name = "python".to_owned();
+    }
+    if let Some(icon) = tabs.icons.get(&name) {
+        return icon;
     }
     let built_in = ICONS
         .iter()

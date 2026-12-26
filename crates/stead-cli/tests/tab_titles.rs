@@ -226,3 +226,17 @@ fn control_characters_never_reach_a_title() {
     assert_eq!(titled(config, 2, tab), "one two /tmp/a");
     assert_eq!(icon_of("[tabs.icons]\nx = \"a\\u001b[31mb\"", "x"), "ab");
 }
+
+#[test]
+fn an_icon_for_python_is_the_icon_of_its_versions_too() {
+    let config = "[tabs.icons]\npython = 'P'\npython3 = 'T'";
+    for (program, icon) in [
+        ("python", "P"),
+        ("python3.12", "P"),
+        ("Python", "P"),
+        // Its own entry is closer.
+        ("python3", "T"),
+    ] {
+        assert_eq!(icon_of(config, program), icon, "{program}");
+    }
+}
