@@ -47,7 +47,7 @@ use crate::composer::Composer;
 use crate::config::View;
 use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
 use crate::keymap::{Action, Context};
-use crate::text::truncate;
+use crate::text::{truncate, truncate_start};
 
 /// The column that marks what a block of text is, and the space after it.
 const GUTTER: u16 = 2;
@@ -631,12 +631,11 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ConnectionState::Connected => Vec::new(),
         _ => vec![connection, " · ".dim()],
     };
-    let copying = view.copying_on(&CopySource::Conversation).map(|copying| {
-        let room = usize::from(area.width).saturating_sub(width_of(&unreached));
-        copy_mode::status(copying, room)
-    });
+    let room = usize::from(area.width).saturating_sub(width_of(&unreached));
+    let copying = view.copying_on(&CopySource::Conversation);
+    let copying = copying.map(|copying| copy_mode::status(copying, room));
     let has_own_keys = copying.is_some() || view.find.is_some();
-    let find = || Some(find_status(view, view.find?, area.width));
+    let find = || Some(find_status(view, view.find?, area.width, room));
     if let Some(status) = copying.or_else(find) {
         spans = unreached;
         spans.extend(status);
@@ -689,22 +688,26 @@ fn matches_told(count: usize, at: Option<usize>, more: bool) -> String {
     }
 }
 
-/// What is being looked for, and how far along its matches that is.
-fn find_status(view: &ViewState<'_>, find: &Find, width: u16) -> Vec<Span<'static>> {
+/// What is being looked for, and how far along its matches that is, in a conversation `width` wide.
+/// The query is cut so that it, the caret and the count go in at most `room` columns.
+fn find_status(view: &ViewState<'_>, find: &Find, width: u16, room: usize) -> Vec<Span<'static>> {
     // The status line is as wide as the conversation.
     let matches = conversation::matches(view, width, &find.query);
-    let cursor = if find.typing { "█" } else { "" };
-    let mut spans = vec![format!("/{}{cursor}", find.query).into()];
-    if find.query.is_empty() {
-        return spans;
-    }
-    // Counted from the newest.
-    let count = matches.len();
-    let at = find.place_in(&matches).map(|at| count - 1 - at);
-    // There may be more in what isn't loaded.
-    let told = matches_told(count, at, view.has_older);
-    spans.extend(["  ".into(), told.dim()]);
-    if !find.typing {
+    let caret = if find.typing { "█" } else { "" };
+    let told = if find.query.is_empty() {
+        String::new()
+    } else {
+        // Counted from the newest.
+        let count = matches.len();
+        let at = find.place_in(&matches).map(|at| count - 1 - at);
+        // There may be more in what isn't loaded.
+        format!("  {}", matches_told(count, at, view.has_older))
+    };
+    let query_room = room.saturating_sub("/".width() + caret.width() + told.width());
+    // The end of a long query is what is being typed.
+    let query = truncate_start(&find.query, query_room);
+    let mut spans = vec![format!("/{query}{caret}").into(), told.dim()];
+    if !find.typing && !find.query.is_empty() {
         let key_for = |action| view.loaded.keymap.key_for(Context::Conversation, action);
         let step = key_for(Action::FindNext).zip(key_for(Action::FindPrevious));
         if let Some((next, previous)) = step {
