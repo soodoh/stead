@@ -703,9 +703,9 @@ fn find_status(view: &ViewState<'_>, find: &Find, width: u16, room: usize) -> Ve
         // There may be more in what isn't loaded.
         format!("  {}", matches_told(count, at, view.has_older))
     };
-    let room = room.saturating_sub("/".width() + caret.width() + told.width());
+    let query_room = room.saturating_sub("/".width() + caret.width() + told.width());
     // The end of a long query is what is being typed.
-    let query = truncate_start(&find.query, room);
+    let query = truncate_start(&find.query, query_room);
     let mut spans = vec![format!("/{query}{caret}").into(), told.dim()];
     if !find.typing && !find.query.is_empty() {
         let key_for = |action| view.loaded.keymap.key_for(Context::Conversation, action);
