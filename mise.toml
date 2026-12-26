@@ -1,8 +1,9 @@
 # Toolchain pins for contributors, CI (jdx/mise-action) and the T3 worker.
 # `mise run check` runs everything Linux PR CI runs.
 [tools]
-# The musl target is for check:test-musl; Linux releases ship only musl (ADR 0016).
-rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt", targets = "x86_64-unknown-linux-musl" }
+# The musl target is for check:test-musl; Linux releases ship only musl (ADR 0016). The macOS target
+# is for check:lint.
+rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt", targets = "x86_64-unknown-linux-musl,aarch64-apple-darwin" }
 # The vendored libghostty-vt build needs Zig 0.17.x (ADR 0016). Zig is also the C compiler for musl
 # (.cargo/config.toml).
 zig = "0.17.1"
@@ -43,6 +44,18 @@ run = [
   # Workspace builds unify features, which turns stead-protocol's `test-support` on. A single-package
   # lib build resolves its features alone, so this lints the shape downstream crates and releases see.
   "cargo clippy -p stead-protocol --lib --locked -- -D warnings",
+  # Lints macOS-only code on Linux, without waiting for a macOS runner; macOS lints it above.
+  # Clippy only type-checks, so it needs no macOS SDK or linker. DOCS_RS makes libghostty-vt-sys
+  # skip its Zig build and use its checked-in bindings. Set it for this command alone: a native
+  # build must not reuse that skipped build.
+  '''
+if [ "$(uname -s)" != Darwin ]; then
+  # `mise install` adds the target, but `mise run` need not run it on a toolchain that predates it.
+  rustup target add aarch64-apple-darwin
+  DOCS_RS=1 CC_aarch64_apple_darwin="$PWD/scripts/zig-cc-aarch64-macos.sh" \
+    cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+fi
+''',
   # Fails on broken and private doc links, which neither clippy nor the doc tests report.
   'RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --keep-going',
   "cargo xtask check-deps",
