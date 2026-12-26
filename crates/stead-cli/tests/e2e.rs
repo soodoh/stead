@@ -144,16 +144,23 @@ fn wait_for_pid(path: &Path) -> i32 {
     pid.trim().parse().unwrap()
 }
 
-fn missing_binary_message(built: &[&str]) -> String {
-    let scratch = Scratch::new("e2e-missing");
-    for name in built {
-        write_script(&scratch.root.join(name), "#!/bin/sh\n");
+/// The message an [`E2e`] fails with on stub binaries: each of `stubs` is a name and the
+/// script under it.
+fn unusable_binaries_message(stubs: &[(&str, &str)]) -> String {
+    let scratch = Scratch::new("e2e-stubs");
+    for (name, script) in stubs {
+        write_script(&scratch.root.join(name), script);
     }
     let dir: PathBuf = scratch.root.clone();
     let panic = thread::spawn(move || drop(E2e::with_binaries_in(&dir, "e2e-never")))
         .join()
-        .expect_err("a missing binary fails the test");
+        .expect_err("unusable binaries fail the test");
     *panic.downcast::<String>().unwrap()
+}
+
+fn missing_binary_message(built: &[&str]) -> String {
+    let stubs: Vec<_> = built.iter().map(|name| (*name, "#!/bin/sh\n")).collect();
+    unusable_binaries_message(&stubs)
 }
 
 #[test]
@@ -168,6 +175,25 @@ fn a_binary_that_is_not_built_fails_the_test_by_name() {
     let message = missing_binary_message(&["stead", "steady"]);
     assert!(
         message.contains("`stead-fake-harness` is not built"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_steady_from_another_commit_fails_the_test_with_both_commits() {
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let steady = format!("#!/bin/sh\necho '{{\"version\":\"0.0.0\",\"git_sha\":\"{other}\"}}'\n");
+
+    let message = unusable_binaries_message(&[
+        ("stead", "#!/bin/sh\n"),
+        ("steady", &steady),
+        ("stead-fake-harness", "#!/bin/sh\n"),
+    ]);
+
+    assert!(message.contains(other), "{message}");
+    assert!(message.contains(env!("STEAD_GIT_SHA")), "{message}");
+    assert!(
+        message.contains("mise run test -- -p stead-cli"),
         "{message}"
     );
 }
