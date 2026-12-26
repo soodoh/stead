@@ -4,6 +4,7 @@
 //! Everything started through an [`E2e`] ends when it is dropped, detached processes such
 //! as Steady and its holders included.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -12,6 +13,7 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,7 @@ use stead_cli::connect::{
     Connections, LocalConnectConfig, StartOutput, StartSpawnError, SteadyLauncher,
 };
 use stead_fake_harness::{ENV_SCENARIO_JSON, ENV_SCENARIO_PATH, ENV_STDIN_LOG, Scenario};
+use stead_protocol::handshake::Build;
 
 use super::{PATIENCE, Scratch, wait_for};
 
@@ -32,7 +35,8 @@ struct Binaries {
 }
 
 impl Binaries {
-    /// The binaries in `dir`, or a message naming the first one that isn't built.
+    /// The binaries in `dir`, or a message naming the first one that isn't built, or saying
+    /// that `steady` is from another commit.
     fn beside(dir: &Path) -> Result<Self, String> {
         let find = |name: &str| {
             let path = dir.join(name);
@@ -40,17 +44,56 @@ impl Binaries {
                 return Ok(path);
             }
             Err(format!(
-                "`{name}` is not built: there is no {}. End-to-end tests run the real binaries; \
-                 build them and run these tests with `mise run test -- -p stead-cli`.",
+                "`{name}` is not built: there is no {}. {REBUILD}",
                 path.display()
             ))
         };
-        Ok(Self {
+        let binaries = Self {
             stead: find("stead")?,
             steady: find("steady")?,
             fake_harness: find("stead-fake-harness")?,
-        })
+        };
+        check_commit(&binaries.steady)?;
+        Ok(binaries)
     }
+}
+
+/// How to mend the binaries that [`Binaries::beside`] refuses.
+const REBUILD: &str = "End-to-end tests run the real binaries; build them and run these tests \
+                       with `mise run test -- -p stead-cli`.";
+
+/// Fails when `steady` was built from another commit than these tests. After a commit, testing
+/// `stead-cli` alone rebuilds `stead` but not `steady`, and the two refuse each other with
+/// `build mismatch`.
+///
+/// It can't see a `steady` that is stale only by uncommitted changes, which has the same commit.
+fn check_commit(steady: &Path) -> Result<(), String> {
+    // By path, so that one test's stub `steady` doesn't decide for the real one.
+    static CHECKED: Mutex<BTreeMap<PathBuf, Result<(), String>>> = Mutex::new(BTreeMap::new());
+    CHECKED
+        .lock()
+        .unwrap()
+        .entry(steady.to_owned())
+        .or_insert_with(|| {
+            let shown = steady.display();
+            let output = Command::new(steady)
+                .arg("--build")
+                .output()
+                .map_err(|error| format!("cannot run `{shown} --build`: {error}. {REBUILD}"))?;
+            let build: Build = serde_json::from_slice(&output.stdout).map_err(|_| {
+                format!("`{shown} --build` printed no build: {output:?}. {REBUILD}")
+            })?;
+            let ours = env!("STEAD_GIT_SHA");
+            if build.git_sha == ours {
+                return Ok(());
+            }
+            Err(format!(
+                "`steady` is stale: {shown} is built from commit {}, and these tests from commit \
+                 {ours}. {REBUILD}",
+                build.git_sha
+            ))
+        })
+        .clone()
 }
 
 /// The environment that isolates every process of one [`E2e`].
@@ -141,7 +184,8 @@ pub struct E2e {
 
 impl E2e {
     /// An Environment with no Steady running yet. It fails the test, naming the binary, when
-    /// `steady` or `stead-fake-harness` isn't built beside `stead`.
+    /// `steady` or `stead-fake-harness` isn't built beside `stead`, or when `steady` is from
+    /// another commit.
     pub fn new(name: &str) -> Self {
         let stead = Path::new(env!("CARGO_BIN_EXE_stead"));
         Self::with_binaries_in(stead.parent().unwrap(), name)
