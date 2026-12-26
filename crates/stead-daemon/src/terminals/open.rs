@@ -341,7 +341,7 @@ pub(super) fn sweep_stale_input_files(dir: &Path, active: &HashSet<PathBuf>) {
     }
 }
 
-fn invalid_placement(message: impl Into<String>) -> RequestError {
+pub(super) fn invalid_placement(message: impl Into<String>) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidPlacement,
         message: message.into(),
@@ -352,5 +352,22 @@ fn invalid_input_file(message: impl Into<String>) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidInputFile,
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_quoted_for_the_shell_that_reads_it() {
+        let path = r"/run/it's $HOME\n";
+        for (shell, quoted) in [
+            ("/bin/sh", r"'/run/it'\''s $HOME\n'"),
+            // A backslash escapes another one between fish's single quotes, unlike in POSIX.
+            ("/usr/bin/fish", r"'/run/it'\''s $HOME\\n'"),
+        ] {
+            assert_eq!(shell_quote(path, Path::new(shell)), quoted, "{shell}");
+        }
     }
 }

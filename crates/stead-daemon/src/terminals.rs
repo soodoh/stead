@@ -16,6 +16,9 @@
 //! sent to its Terminal's runner while `entries` is locked, and a runner that ends handles what is
 //! left in its inbox under that lock too. So nothing is lost while a Terminal passes from one
 //! runner to the next.
+//!
+//! A request first waits for an earlier copy of itself (`in_flight_requests`), then for its
+//! Terminal to have started (`starting`), and takes the locks above only after that.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -44,7 +47,7 @@ use crate::connections::{Clock, ConnectionId, ViewSink};
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::open_items::{self, TerminalPlacement};
 use crate::database::terminals::{self as db_terminals, StoredTerminal, TerminalCommand};
-use crate::database::{Database, dedupe, projects as db_projects, threads as db_threads};
+use crate::database::{Database, WriteTx, dedupe, projects as db_projects, threads as db_threads};
 use crate::paths::Paths;
 use crate::profile::{ProfileSource, expand_home};
 use crate::random;
@@ -1134,9 +1137,7 @@ impl Terminals {
                     )?
                 {
                     let req_err = error.into_request_error();
-                    if let Some((key, recorded_at)) = dedupe {
-                        dedupe::record(tx, &key, recorded_at, &Outcome::Error(req_err.clone()))?;
-                    }
+                    record_answer(tx, dedupe, &Outcome::Error(req_err.clone()))?;
                     return Ok(Err(req_err));
                 }
                 holders::insert(tx, &holder)?;
@@ -1281,14 +1282,7 @@ impl Terminals {
                         )?;
                         if let Err(error) = opened {
                             let req_err = error.into_request_error();
-                            if let Some((key, recorded_at)) = dedupe {
-                                dedupe::record(
-                                    tx,
-                                    &key,
-                                    recorded_at,
-                                    &Outcome::Error(req_err.clone()),
-                                )?;
-                            }
+                            record_answer(tx, dedupe, &Outcome::Error(req_err.clone()))?;
                             return Ok(Err(req_err));
                         }
                     }
@@ -1300,28 +1294,16 @@ impl Terminals {
                 }
                 holders::started(tx, &id, spawned.pid)?;
                 holders::answered(tx, &id, version)?;
-                if let Some((key, recorded_at)) = dedupe {
-                    dedupe::record(tx, &key, recorded_at, &opened_outcome)?;
-                }
+                record_answer(tx, dedupe, &opened_outcome)?;
                 Ok(Ok(()))
             },
         );
-        match committed {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                client.close();
-                self.inner.entries().remove(&terminal_id);
-                drop(input_file_guard);
-                self.abandon_holder(holder_id);
-                return Ok(Err(error));
-            }
-            Err(db_error) => {
-                client.close();
-                self.inner.entries().remove(&terminal_id);
-                drop(input_file_guard);
-                self.abandon_holder(holder_id);
-                return Err(db_error);
-            }
+        if !matches!(committed, Ok(Ok(()))) {
+            client.close();
+            self.inner.entries().remove(&terminal_id);
+            drop(input_file_guard);
+            self.abandon_holder(holder_id);
+            return committed.map(|refused| refused.map(|()| record));
         }
 
         let runner_input_file = input_file_guard.as_mut().and_then(InputFileGuard::disarm);
@@ -1354,10 +1336,7 @@ impl Terminals {
                 if !db_terminals::delete(tx, &id, now)? {
                     db_terminals::delete_index_record(tx, &id, now)?;
                 }
-                if let Some((key, recorded_at)) = dedupe {
-                    dedupe::record(tx, &key, recorded_at, &err_outcome)?;
-                }
-                Ok(())
+                record_answer(tx, dedupe, &err_outcome)
             });
             self.abandon_holder(holder_id);
             return Ok(Err(err));
@@ -1926,6 +1905,18 @@ impl Drop for Starting<'_> {
     }
 }
 
+/// Records the answer to the request that a Terminal is opened for, if it is for one.
+fn record_answer(
+    tx: &mut WriteTx<'_>,
+    request: Option<(DedupeKey, Timestamp)>,
+    outcome: &Outcome,
+) -> rusqlite::Result<()> {
+    match request {
+        Some((key, now)) => dedupe::record(tx, &key, now, outcome),
+        None => Ok(()),
+    }
+}
+
 fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), RequestError> {
     if !request.cwd.is_absolute() || !request.cwd.is_dir() {
         return Err(RequestError {
@@ -1939,15 +1930,14 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
         ));
     }
     if request.ephemeral && request.placement.is_some() {
-        return Err(spawn_failed(
-            "an ephemeral Terminal cannot be placed in Open items".to_owned(),
+        return Err(open::invalid_placement(
+            "an ephemeral Terminal cannot be placed in Open items",
         ));
     }
     if request.placement.is_some() && request.thread_id.is_none() {
-        return Err(RequestError {
-            code: ErrorCode::UnknownThread,
-            message: "placing a Terminal in a layout requires a Thread".to_owned(),
-        });
+        return Err(open::invalid_placement(
+            "placing a Terminal in a layout requires a Thread",
+        ));
     }
     if !request.ephemeral && request.project_id.is_none() {
         return Err(RequestError {

@@ -309,16 +309,6 @@ impl From<NewTabPosition> for TabPosition {
     }
 }
 
-impl From<TabPosition> for NewTabPosition {
-    fn from(position: TabPosition) -> Self {
-        match position {
-            TabPosition::AfterConversation => Self::AfterConversation,
-            TabPosition::After(tab_id) => Self::After { tab_id },
-            TabPosition::End => Self::End,
-        }
-    }
-}
-
 /// Where [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen) places a
 /// newly opened non-ephemeral Terminal in its Thread's layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

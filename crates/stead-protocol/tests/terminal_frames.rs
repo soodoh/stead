@@ -433,7 +433,7 @@ fn terminal_open_mutates_and_round_trips_all_placements_and_input_file() {
         }
     );
 
-    // NewTabPosition <-> TabPosition conversion.
+    // Each position is one of the layout's.
     for (wire, layout) in [
         (
             NewTabPosition::AfterConversation,
@@ -447,8 +447,7 @@ fn terminal_open_mutates_and_round_trips_all_placements_and_input_file() {
         ),
         (NewTabPosition::End, TabPosition::End),
     ] {
-        assert_eq!(TabPosition::from(wire.clone()), layout);
-        assert_eq!(NewTabPosition::from(layout), wire);
+        assert_eq!(TabPosition::from(wire), layout);
     }
 
     assert_golden(

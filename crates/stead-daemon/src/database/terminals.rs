@@ -118,8 +118,8 @@ impl StoredTerminal {
 
     /// Whether this non-ephemeral Terminal is currently running a program (either a running
     /// `command` Terminal, or a running `shell` Terminal whose foreground process is not its own
-    /// shell). Used by auto-archive's "Terminal running a program" rule.
-    pub fn is_running_program(&self) -> bool {
+    /// shell).
+    fn is_running_program(&self) -> bool {
         if !matches!(self.state, TerminalState::Running) {
             return false;
         }
@@ -215,24 +215,16 @@ pub fn all(connection: &Connection) -> rusqlite::Result<Vec<StoredTerminal>> {
         .collect()
 }
 
-/// Every persisted non-ephemeral Terminal belonging to `thread_id`, in creation order.
-pub fn by_thread(
-    connection: &Connection,
-    thread_id: &ThreadId,
-) -> rusqlite::Result<Vec<StoredTerminal>> {
-    connection
-        .prepare_cached(select!("WHERE thread_id = ?1 ORDER BY position"))?
-        .query_map([thread_id.as_str()], decode)?
-        .collect()
-}
-
-/// Whether `thread_id` has any non-ephemeral running Terminal that is currently running a program.
-/// Ephemeral Terminals are never stored in `terminals` and are always ignored by this rule.
+/// Whether a Terminal of `thread_id` is running a program, which holds off auto-archive. An
+/// ephemeral Terminal isn't stored, so it never counts.
 pub fn thread_has_running_program(
     connection: &Connection,
     thread_id: &ThreadId,
 ) -> rusqlite::Result<bool> {
-    let terminals = by_thread(connection, thread_id)?;
+    let terminals: Vec<StoredTerminal> = connection
+        .prepare_cached(select!("WHERE thread_id = ?1"))?
+        .query_map([thread_id.as_str()], decode)?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(terminals.iter().any(StoredTerminal::is_running_program))
 }
 

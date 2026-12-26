@@ -1,6 +1,6 @@
 //! Git operations for Projects: resolving any directory inside a repository or one of its
 //! worktrees to the main repository path, extracting and normalising remote URLs, parsing clone
-//! sources, and cloning repositories.
+//! sources, and cloning repositories. `run_cancellable` also runs other programs.
 
 use std::ffi::OsStr;
 use std::fmt;
