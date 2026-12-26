@@ -8,18 +8,19 @@
 //! Open items tables and the published Environment index record never diverge, and refusals are
 //! returned as typed [`OpenItemsError`] values rather than SQLite errors.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::{IndexRecord, MAX_RECORD_LEN};
 use stead_protocol::layout::{
-    ClientEditRefusal, LayoutOp, LayoutRefusal, LayoutViolation, SplitDirection, TabId,
-    TabPosition, ThreadLayout,
+    ClientEditRefusal, LayoutOp, LayoutRefusal, LayoutViolation, SplitDirection, Tab, TabId,
+    TabKind, TabPosition, ThreadLayout,
 };
 use stead_protocol::open_items::{MAX_LAYOUT_REVISION, OPEN_ITEMS_RECORD_KIND, OpenItemsRecord};
 use stead_protocol::project::ProjectId;
+use stead_protocol::request::{ErrorCode, RequestError};
 use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
 
@@ -93,6 +94,38 @@ impl fmt::Display for OpenItemsError {
 }
 
 impl std::error::Error for OpenItemsError {}
+
+impl OpenItemsError {
+    /// Maps an Open items refusal to its typed wire [`RequestError`].
+    ///
+    /// Callers handling `open_items_layout_edit` handle [`Self::RevisionConflict`] before calling
+    /// this so conflicts return `ResponseBody::OpenItemsLayoutConflict` carrying `latest`.
+    pub(crate) fn into_request_error(self) -> RequestError {
+        let code = match &self {
+            Self::UnknownProject(_) => ErrorCode::UnknownProject,
+            Self::UnknownThread(_) => ErrorCode::UnknownThread,
+            Self::ThreadNotOpen(_) => ErrorCode::ThreadNotOpen,
+            Self::UnknownTerminal(_) | Self::OpRefused(LayoutRefusal::UnknownTerminal(_)) => {
+                ErrorCode::UnknownTerminal
+            }
+            Self::PlacementRequiresThread | Self::OpRefused(_) => ErrorCode::InvalidPlacement,
+            Self::InvalidLayout(_) | Self::InvalidRevision(_) => ErrorCode::InvalidLayout,
+            Self::ClientEditRefused(_) => ErrorCode::NonTerminalTabEdit,
+            Self::RecordTooLarge => ErrorCode::LayoutTooLarge,
+            Self::RevisionConflict { .. } => {
+                debug_assert!(
+                    false,
+                    "RevisionConflict should be returned as ResponseBody::OpenItemsLayoutConflict"
+                );
+                ErrorCode::InvalidLayout
+            }
+        };
+        RequestError {
+            code,
+            message: self.to_string(),
+        }
+    }
+}
 
 /// Creates the persisted Open items record for a newly created Project and publishes it to the
 /// Environment index.
@@ -322,7 +355,20 @@ pub fn edit_layout(
     if let Err(refusal) = current.check_client_edit(&candidate) {
         return Ok(Err(OpenItemsError::ClientEditRefused(refusal)));
     }
+    // Copy the stored non-terminal Tabs verbatim into the accepted document so e.g. a stored float
+    // `1.0` that a JavaScript client serialized back as `1` keeps its exact stored JSON.
+    let stored_non_terminal: HashMap<&TabId, &Tab> = current
+        .tabs
+        .iter()
+        .filter(|tab| !matches!(tab.kind, TabKind::Terminal { .. }))
+        .map(|tab| (&tab.id, tab))
+        .collect();
     let mut next = candidate;
+    for tab in &mut next.tabs {
+        if let Some(stored_tab) = stored_non_terminal.get(&tab.id) {
+            *tab = (*stored_tab).clone();
+        }
+    }
     next.revision = next_revision;
     commit_thread_layout(tx, &mut record, thread_id, current.revision, next, now)
 }

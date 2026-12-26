@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -32,6 +32,7 @@ use crate::database::holders::{self, Holder, HolderState};
 use crate::database::terminals::{self as db_terminals, StoredTerminal};
 use crate::random;
 
+use super::open::remove_file_if_present;
 use super::parked::ParkedViews;
 use super::{Context, EPHEMERAL_IDLE_TIMEOUT, OnEnded, not_attachable, unknown_terminal};
 
@@ -178,6 +179,7 @@ pub(super) struct RunnerInit {
     pub(super) exit_seq: Option<Seq>,
     pub(super) record: TerminalRecord,
     pub(super) stored: Option<StoredTerminal>,
+    pub(super) input_file: Option<PathBuf>,
     pub(super) initial_views: Vec<AttachedView>,
     pub(super) detached_since: Option<Timestamp>,
     pub(super) on_ended: Option<OnEnded>,
@@ -218,6 +220,7 @@ pub(super) fn spawn_runner(
         input_ack_due: None,
         record: init.record,
         stored: init.stored,
+        input_file: init.input_file,
         holder_size,
         owed: None,
         last_request: 0,
@@ -293,6 +296,7 @@ struct PtyRunner {
     input_ack_due: Option<Instant>,
     record: TerminalRecord,
     stored: Option<StoredTerminal>,
+    input_file: Option<PathBuf>,
     holder_size: TerminalSize,
     /// The snapshot that the runner asked for and that is still to come. It asks for one at a
     /// time.
@@ -763,6 +767,7 @@ impl PtyRunner {
                 }
                 // Keep the holder alive (do NOT acknowledge `exit_seq`) so late attaches and
                 // Steady restarts still receive the program's last screen until Restart or close.
+                self.remove_input_file();
                 self.record.state = TerminalState::Ended {
                     reason: reason.clone(),
                 };
@@ -838,6 +843,7 @@ impl PtyRunner {
                 || (TerminalEndReason::HolderLost, Vec::new()),
                 |closing| (closing.reason, closing.done),
             );
+            self.remove_input_file();
             if self.remove_terminal(&reason) {
                 let ended = dropped == Dropped::Gone
                     || stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
@@ -851,6 +857,7 @@ impl PtyRunner {
         }
         let now = (self.context.clock)();
         let already_ended = matches!(self.record.state, TerminalState::Ended { .. });
+        self.remove_input_file();
         if !already_ended {
             self.record.state = TerminalState::Ended {
                 reason: TerminalEndReason::HolderLost,
@@ -973,6 +980,7 @@ impl PtyRunner {
     /// Removes a Terminal whose program has exited, and then lets its holder go. In that order,
     /// a crash in between leaves a holder without a Terminal, which the next Steady ends.
     fn end_holder_and_remove(&mut self, reason: TerminalEndReason, mut done: Vec<SyncSender<()>>) {
+        self.remove_input_file();
         if self.remove_terminal(&reason) {
             if let Some(exit_seq) = self.exit_seq {
                 let _ = self.writer.acknowledge(exit_seq);
@@ -1039,6 +1047,7 @@ impl PtyRunner {
 
     fn stop_ephemeral_on_shutdown(&mut self) {
         self.disconnect();
+        self.remove_input_file();
         let ended = stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
         let now = (self.context.clock)();
         let id = self.record.id.clone();
@@ -1078,6 +1087,16 @@ impl PtyRunner {
     fn fire_on_ended(&mut self, reason: TerminalEndReason) {
         if let Some(callback) = self.on_ended.take() {
             callback(reason);
+        }
+    }
+
+    /// Deletes any `{file}` input file created for this Terminal and clears it on `stored`.
+    fn remove_input_file(&mut self) {
+        if let Some(path) = self.input_file.take() {
+            remove_file_if_present(&path);
+        }
+        if let Some(stored) = &mut self.stored {
+            stored.input_file = None;
         }
     }
 

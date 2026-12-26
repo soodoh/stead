@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -33,14 +34,15 @@ use stead_protocol::project::ProjectId;
 use stead_protocol::request::{ErrorCode, Outcome, RequestError, ResponseBody};
 use stead_protocol::server::{DedupeKey, TerminalSnapshot, TerminalViewId};
 use stead_protocol::terminal::{
-    TerminalColourScheme, TerminalEndReason, TerminalId, TerminalKind, TerminalOnExit,
-    TerminalPalette, TerminalRecord, TerminalRgb, TerminalSize, TerminalState,
+    TerminalColourScheme, TerminalEndReason, TerminalId, TerminalInputFile, TerminalKind,
+    TerminalOnExit, TerminalOpen, TerminalPalette, TerminalRecord, TerminalRgb, TerminalSize,
+    TerminalState,
 };
 use stead_protocol::thread_log::ThreadId;
 
 use crate::connections::{Clock, ConnectionId, ViewSink};
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
-use crate::database::open_items::{self, OpenItemsError, TerminalPlacement};
+use crate::database::open_items::{self, TerminalPlacement};
 use crate::database::terminals::{self as db_terminals, StoredTerminal, TerminalCommand};
 use crate::database::{Database, dedupe, projects as db_projects, threads as db_threads};
 use crate::paths::Paths;
@@ -49,9 +51,15 @@ use crate::random;
 use crate::settings::sections::{Harness as HarnessSettings, Terminal as TerminalSettings};
 use crate::upgrade::Upgrader;
 
+mod open;
 mod parked;
+mod reprobe;
 mod runner;
 
+use open::{
+    InputFileGuard, prepare_open, remove_file_if_present, remove_input_files_for_terminal,
+    shell_quote, sweep_stale_input_files, write_input_file,
+};
 use parked::ParkedViews;
 use runner::{
     AttachedView, OnFinish, RunnerCommand, RunnerEvent, RunnerHandle, RunnerInit, RunnerOutcome,
@@ -135,6 +143,24 @@ pub struct SpawnWorktreeSetup {
     pub on_ended: Option<OnEnded>,
 }
 
+/// Parameters to spawn a sign-in Terminal for a Harness profile.
+///
+/// The Terminal is always ephemeral, belongs to no Project or Thread, never enters Open items,
+/// ends when its Harness TUI exits or after 10 minutes with no View attached (whichever comes
+/// first), and triggers Steady's Harness profile re-probe when it ends.
+pub struct SpawnSignIn {
+    /// The Harness profile slug to re-probe once the sign-in Terminal ends.
+    pub profile_slug: String,
+    /// Launch working directory (must be an existing absolute directory).
+    pub cwd: PathBuf,
+    /// How to launch the sign-in TUI.
+    pub command: TerminalCommand,
+    /// Initial PTY size. Defaults to 80x24 when `None`.
+    pub size: Option<TerminalSize>,
+    /// Optional callback invoked once the sign-in Terminal ends.
+    pub on_ended: Option<OnEnded>,
+}
+
 /// Events delivered asynchronously to the Terminals supervisor.
 enum SupervisorEvent {
     /// A persisted Terminal was deleted in SQLite (for example because its Project or Thread was
@@ -142,6 +168,8 @@ enum SupervisorEvent {
     TerminalDeleted(TerminalId),
     /// A holder was started, or may have been, but no Terminal uses it.
     HolderAbandoned(HolderId),
+    /// A sign-in Terminal of this Harness profile ended, so the profile is to be probed again.
+    ReprobeProfile(String),
     /// A runner thread exited; join it to reclaim OS resources.
     RunnerExited(JoinHandle<()>),
     /// Steady is shutting down.
@@ -287,12 +315,35 @@ struct Inner {
     palettes: Mutex<PaletteTracker>,
     starting: Mutex<HashSet<TerminalId>>,
     start_done: Condvar,
+    /// Mutating Terminal requests currently running on background threads, serialized per
+    /// [`DedupeKey`] so a re-sent request waits for the first attempt's dedupe outcome instead of
+    /// spawning or closing twice.
+    in_flight_requests: Mutex<HashSet<DedupeKey>>,
+    request_done: Condvar,
     /// Holders currently being stopped by a background cleanup thread, so concurrent cleanups
     /// never fight over a holder's single Steady connection.
     ending_holders: Mutex<HashSet<HolderId>>,
     /// Runner threads spawned while Steady runs, joined when their runner ends or on shutdown.
     runner_threads: Mutex<BTreeMap<u64, JoinHandle<()>>>,
     next_runner_id: Mutex<u64>,
+    /// Set once Steady shuts down, so that it doesn't wait for a re-probe.
+    stopping: AtomicBool,
+}
+
+struct InFlightRequest<'a> {
+    inner: &'a Inner,
+    key: DedupeKey,
+}
+
+impl Drop for InFlightRequest<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .in_flight_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+        self.inner.request_done.notify_all();
+    }
 }
 
 struct HolderCleanup<'a> {
@@ -311,6 +362,19 @@ impl Drop for HolderCleanup<'_> {
 }
 
 impl Inner {
+    fn begin_request(&self, key: DedupeKey) -> InFlightRequest<'_> {
+        let in_flight = self
+            .in_flight_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut in_flight = self
+            .request_done
+            .wait_while(in_flight, |set| set.contains(&key))
+            .unwrap_or_else(PoisonError::into_inner);
+        in_flight.insert(key);
+        InFlightRequest { inner: self, key }
+    }
+
     fn wait_while_starting(&self, terminal_id: &TerminalId) {
         let starting = self.starting.lock().unwrap_or_else(PoisonError::into_inner);
         let _starting = self
@@ -474,9 +538,12 @@ impl TerminalsRuntime {
             palettes: Mutex::new(PaletteTracker::default()),
             starting: Mutex::new(HashSet::new()),
             start_done: Condvar::new(),
+            in_flight_requests: Mutex::new(HashSet::new()),
+            request_done: Condvar::new(),
             ending_holders: Mutex::new(HashSet::new()),
             runner_threads: Mutex::new(BTreeMap::new()),
             next_runner_id: Mutex::new(0),
+            stopping: AtomicBool::new(false),
         });
 
         // Clean up any leftover ephemeral Terminal records from before a crash.
@@ -496,9 +563,11 @@ impl TerminalsRuntime {
             })
             .map_err(io::Error::other)?;
 
+        let mut active_input_files = HashSet::new();
         for stored in stored_terminals {
-            recover_one_terminal(&inner, stored)?;
+            recover_one_terminal(&inner, stored, &mut active_input_files)?;
         }
+        sweep_stale_input_files(&context.paths.terminal_inputs(), &active_input_files);
 
         let supervisor_inner = Arc::clone(&inner);
         let supervisor = thread::Builder::new()
@@ -520,6 +589,7 @@ impl TerminalsRuntime {
 
 impl Drop for TerminalsRuntime {
     fn drop(&mut self) {
+        self.inner.stopping.store(true, Ordering::Relaxed);
         self.inner.send_to_all(|| RunnerCommand::Stop);
         let threads: Vec<JoinHandle<()>> = std::mem::take(&mut *self.inner.runner_threads())
             .into_values()
@@ -558,6 +628,13 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                             tracing::error!(%holder_id, %error, "cannot load an abandoned holder");
                         }
                     }
+                });
+            }
+            SupervisorEvent::ReprobeProfile(slug) => {
+                spawn_cleanup(&inner, &mut cleanups, move |inner| {
+                    reprobe::reprobe(&inner.context, &slug, &|| {
+                        inner.stopping.load(Ordering::Relaxed)
+                    });
                 });
             }
             SupervisorEvent::RunnerExited(thread) => {
@@ -601,6 +678,7 @@ fn clean_up_deleted(inner: &Inner, terminal_id: &TerminalId) {
             let _ = rx.recv();
         }
     }
+    remove_input_files_for_terminal(&inner.context.paths.terminal_inputs(), terminal_id);
     let holders = inner
         .context
         .database
@@ -646,7 +724,11 @@ fn end_holders(inner: &Inner, holders: impl IntoIterator<Item = Holder>) {
     }
 }
 
-fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::Result<()> {
+fn recover_one_terminal(
+    inner: &Arc<Inner>,
+    mut stored: StoredTerminal,
+    active_input_files: &mut HashSet<PathBuf>,
+) -> io::Result<()> {
     let now = (inner.context.clock)();
     let holder = match &stored.holder_id {
         Some(holder_id) => inner
@@ -681,6 +763,13 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
                             | TerminalEndReason::Signaled { .. }
                     }
                 );
+            if already_exited {
+                if let Some(path) = stored.input_file.take() {
+                    remove_file_if_present(&path);
+                }
+            } else if let Some(path) = &stored.input_file {
+                active_input_files.insert(path.clone());
+            }
             let holder_id = holder.id.clone();
             // Another version of Steady may not have been able to speak to it.
             stored.attachable = true;
@@ -700,6 +789,7 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
 
             let terminal_id = stored.id.clone();
             let record = stored.to_record();
+            let input_file = stored.input_file.clone();
             let exit_seq = already_exited.then_some(holder.cursor);
             let acked_cursor = if already_exited {
                 holder.cursor.saturating_sub(1)
@@ -715,6 +805,7 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
                 exit_seq,
                 record,
                 stored: Some(stored),
+                input_file,
                 initial_views: Vec::new(),
                 detached_since: None,
                 on_ended: None,
@@ -726,7 +817,14 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
             // not attachable.
             let version = client.protocol_version();
             client.close();
-            mark_incompatible(inner, stored, &holder.id, Some(version), now)?;
+            mark_incompatible(
+                inner,
+                stored,
+                &holder.id,
+                Some(version),
+                now,
+                active_input_files,
+            )?;
         }
         Err(ClientError::Rejected {
             protocol_version,
@@ -739,7 +837,14 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
                 %reason,
                 "leaving incompatible Terminal holder running (marked not attachable)"
             );
-            mark_incompatible(inner, stored, &holder.id, Some(protocol_version), now)?;
+            mark_incompatible(
+                inner,
+                stored,
+                &holder.id,
+                Some(protocol_version),
+                now,
+                active_input_files,
+            )?;
         }
         Err(error) if is_gone(&error) => {
             tracing::info!(
@@ -759,7 +864,7 @@ fn recover_one_terminal(inner: &Arc<Inner>, mut stored: StoredTerminal) -> io::R
                 %error,
                 "cannot speak to Terminal holder; leaving it running as not attachable"
             );
-            mark_incompatible(inner, stored, &holder.id, None, now)?;
+            mark_incompatible(inner, stored, &holder.id, None, now, active_input_files)?;
         }
     }
     Ok(())
@@ -771,6 +876,9 @@ fn mark_ended_without_holder(
     lost_holder: Option<&Holder>,
     now: Timestamp,
 ) -> io::Result<()> {
+    if let Some(path) = stored.input_file.take() {
+        remove_file_if_present(&path);
+    }
     if matches!(stored.state, TerminalState::Running) {
         stored.state = TerminalState::Ended {
             reason: TerminalEndReason::HolderLost,
@@ -806,7 +914,15 @@ fn mark_incompatible(
     holder_id: &HolderId,
     protocol_version: Option<u32>,
     now: Timestamp,
+    active_input_files: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
+    if matches!(stored.state, TerminalState::Running) {
+        if let Some(path) = &stored.input_file {
+            active_input_files.insert(path.clone());
+        }
+    } else if let Some(path) = stored.input_file.take() {
+        remove_file_if_present(&path);
+    }
     stored.attachable = false;
     let holder_id = holder_id.clone();
     let stored_clone = stored.clone();
@@ -848,24 +964,140 @@ impl Terminals {
         })
     }
 
+    /// Spawns an ephemeral sign-in Terminal for a Harness profile, outside any Project or Thread
+    /// and never in Open items. When the Harness TUI exits or after 10 minutes with no View
+    /// attached (whichever comes first), Steady ends the Terminal and re-probes the Harness
+    /// profile.
+    pub fn spawn_sign_in(&self, request: SpawnSignIn) -> Result<TerminalRecord, RequestError> {
+        self.inner
+            .context
+            .profiles
+            .current()
+            .find(&request.profile_slug)
+            .map_err(RequestError::from)?;
+        let events = self.inner.events.clone();
+        let slug = request.profile_slug;
+        let caller_on_ended = request.on_ended;
+        let on_ended: OnEnded = Box::new(move |reason| {
+            let _ = events.send(SupervisorEvent::ReprobeProfile(slug));
+            if let Some(callback) = caller_on_ended {
+                callback(reason);
+            }
+        });
+        self.spawn(SpawnTerminal {
+            project_id: None,
+            thread_id: None,
+            cwd: request.cwd,
+            kind: TerminalKind::SignIn,
+            command: request.command,
+            ephemeral: true,
+            on_exit: TerminalOnExit::Close,
+            size: request.size,
+            placement: None,
+            on_ended: Some(on_ended),
+        })
+    }
+
+    /// Handles `RequestBody::TerminalOpen` with mutating request deduplication, `cwd` defaults
+    /// (Thread directory/Worktree, else Project root, else `$HOME`), optional mode-`0600` `{file}`
+    /// input file writing and cleanup, and atomic Open items layout placement.
+    pub fn open(
+        &self,
+        key: DedupeKey,
+        request: TerminalOpen,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        let _holding_off = self.inner.context.upgrader.hold_off();
+        let _in_flight = self.inner.begin_request(key);
+        if let Some(recorded) = self
+            .inner
+            .context
+            .database
+            .write(move |tx| dedupe::current(tx, &key, now))?
+        {
+            return Ok(recorded);
+        }
+        let (spawn_req, input_file) = match prepare_open(&self.inner.context, request)? {
+            Ok(prepared) => prepared,
+            Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
+        };
+        match self.spawn_inner(spawn_req, input_file, Some((key, now)))? {
+            Ok(record) => Ok(Outcome::Result(ResponseBody::TerminalOpened {
+                terminal_id: record.id,
+            })),
+            Err(error) => Ok(Outcome::Error(error)),
+        }
+    }
+
+    /// Handles `RequestBody::TerminalClose` with mutating request deduplication.
+    pub fn close_request(
+        &self,
+        key: DedupeKey,
+        terminal_id: &TerminalId,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        let _holding_off = self.inner.context.upgrader.hold_off();
+        let _in_flight = self.inner.begin_request(key);
+        if let Some(recorded) = self
+            .inner
+            .context
+            .database
+            .write(move |tx| dedupe::current(tx, &key, now))?
+        {
+            return Ok(recorded);
+        }
+        let outcome = match self.close(terminal_id) {
+            Ok(()) => Outcome::Result(ResponseBody::TerminalClosed),
+            Err(error) => Outcome::Error(error),
+        };
+        self.record_outcome(key, now, outcome)
+    }
+
     /// Spawns a new Terminal (persisted non-ephemeral or in-memory ephemeral) backed by a real
     /// PTY `steady hold` holder. When `request.placement` is set, the Terminal row, Open items
     /// entry, and Thread layout update commit atomically in one transaction.
     pub fn spawn(&self, request: SpawnTerminal) -> Result<TerminalRecord, RequestError> {
         validate_spawn(&self.inner.context.database, &request)?;
         let _holding_off = self.inner.context.upgrader.hold_off();
-        let now = (self.inner.context.clock)();
-        let terminal_id = TerminalId::new(
-            random::ulid(now)
-                .map_err(|error| spawn_failed(format!("cannot generate Terminal id: {error}")))?
-                .to_string(),
-        );
-        let holder_id = HolderId::new(
-            random::ulid(now)
-                .map_err(|error| spawn_failed(format!("cannot generate holder id: {error}")))?
-                .to_string(),
-        )
-        .map_err(|error| spawn_failed(format!("invalid holder id: {error}")))?;
+        self.spawn_inner(request, None, None)
+            .map_err(|error| spawn_failed(format!("cannot record spawned Terminal: {error}")))?
+    }
+
+    /// Shared implementation for [`Self::spawn`] and [`Self::open`]. When `dedupe` is `Some`,
+    /// every error or success outcome is recorded under that key atomically with the database
+    /// commit.
+    fn spawn_inner(
+        &self,
+        mut request: SpawnTerminal,
+        input_file: Option<TerminalInputFile>,
+        dedupe: Option<(DedupeKey, Timestamp)>,
+    ) -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
+        let now = dedupe.map_or_else(|| (self.inner.context.clock)(), |(_, ts)| ts);
+        let record_err =
+            |error: RequestError| -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
+                if let Some((key, recorded_at)) = dedupe {
+                    let _ = self.record_outcome(key, recorded_at, Outcome::Error(error.clone()))?;
+                }
+                Ok(Err(error))
+            };
+
+        let terminal_id = match random::ulid(now) {
+            Ok(ulid) => TerminalId::new(ulid.to_string()),
+            Err(error) => {
+                return record_err(spawn_failed(format!(
+                    "cannot generate Terminal id: {error}"
+                )));
+            }
+        };
+        let holder_id = match random::ulid(now).map(|u| HolderId::new(u.to_string())) {
+            Ok(Ok(id)) => id,
+            Ok(Err(error)) => {
+                return record_err(spawn_failed(format!("invalid holder id: {error}")));
+            }
+            Err(error) => {
+                return record_err(spawn_failed(format!("cannot generate holder id: {error}")));
+            }
+        };
         let paths = HolderPaths::from_dirs(
             &self.inner.context.paths.runtime,
             &self.inner.context.paths.state,
@@ -873,6 +1105,83 @@ impl Terminals {
         );
         let size = request.size.unwrap_or_else(default_terminal_size);
         let launch_cwd = request.cwd.to_string_lossy().into_owned();
+
+        let holder = spawning_holder(&holder_id, &terminal_id, &paths);
+        let preflight_project = (!request.ephemeral).then(|| {
+            request
+                .project_id
+                .clone()
+                .expect("validated non-ephemeral Terminal has a Project")
+        });
+        let preflight_thread = request.thread_id.clone();
+        let preflight_tid = terminal_id.clone();
+        let preflight_placement = request.placement.clone();
+        // Pre-flight Open items & placement validation before writing any input file or forking
+        // the holder, and register the holder row first so a crash mid-spawn leaves an owned
+        // holder for recovery to clean up. The Terminal row, Open items entry, layout edit, and
+        // dedupe outcome commit only AFTER the holder spawns, so a failed spawn never publishes a
+        // ghost Terminal or alters split weights.
+        let preflight = self.inner.context.database.write(
+            move |tx| -> rusqlite::Result<Result<(), RequestError>> {
+                if let Some(project_id) = &preflight_project
+                    && let Err(error) = open_items::check_terminal_open(
+                        tx,
+                        project_id,
+                        preflight_thread.as_ref(),
+                        &preflight_tid,
+                        preflight_placement,
+                        now,
+                    )?
+                {
+                    let req_err = error.into_request_error();
+                    if let Some((key, recorded_at)) = dedupe {
+                        dedupe::record(tx, &key, recorded_at, &Outcome::Error(req_err.clone()))?;
+                    }
+                    return Ok(Err(req_err));
+                }
+                holders::insert(tx, &holder)?;
+                Ok(Ok(()))
+            },
+        )?;
+        if let Err(error) = preflight {
+            return Ok(Err(error));
+        }
+
+        // Write the mode-0600 `{file}` input file inside Steady's runtime directory and substitute
+        // its shell-quoted path into `command` before launching the holder.
+        let mut input_file_guard = match input_file {
+            Some(file) => {
+                match write_input_file(
+                    &self.inner.context.paths.terminal_inputs(),
+                    &terminal_id,
+                    &file,
+                ) {
+                    Ok(guard) => {
+                        let settings = self.inner.context.profiles.settings.current();
+                        let shell = resolve_shell(
+                            settings.get::<TerminalSettings>(),
+                            &self.inner.context.profiles.variables,
+                        );
+                        let quoted = shell_quote(&guard.path().to_string_lossy(), &shell);
+                        if let TerminalCommand::ShellCommand { command } = &mut request.command {
+                            *command = command.replace("{file}", &quoted);
+                        }
+                        Some(guard)
+                    }
+                    Err(error) => {
+                        self.abandon_holder(holder_id);
+                        return record_err(spawn_failed(format!(
+                            "cannot write Terminal input file: {error}"
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
+        let input_file_path = input_file_guard
+            .as_ref()
+            .map(|guard| guard.path().to_path_buf());
+
         let initial_palette = self.inner.palettes().current();
         let spawn_spec = build_spawn_spec(
             &self.inner.context,
@@ -924,38 +1233,8 @@ impl Terminals {
             bell_count: 0,
             output_count: 0,
             holder_id: Some(holder_id.clone()),
+            input_file: input_file_path.clone(),
         });
-        let holder = spawning_holder(&holder_id, &terminal_id, &paths);
-        let preflight_project = stored.as_ref().map(|s| s.project_id.clone());
-        let preflight_thread = stored.as_ref().and_then(|s| s.thread_id.clone());
-        let preflight_tid = terminal_id.clone();
-        let preflight_placement = request.placement.clone();
-        // Pre-flight Open items & placement validation before forking the holder, and register the
-        // holder row first so a crash mid-spawn leaves an owned holder for recovery to clean up.
-        // The Terminal row, Open items entry, and layout edit commit only AFTER the holder spawns,
-        // so a failed spawn never publishes a ghost Terminal or alters split weights.
-        let preflight = self
-            .inner
-            .context
-            .database
-            .write(move |tx| -> rusqlite::Result<Result<(), RequestError>> {
-                if let Some(project_id) = &preflight_project
-                    && let Err(error) = open_items::check_terminal_open(
-                        tx,
-                        project_id,
-                        preflight_thread.as_ref(),
-                        &preflight_tid,
-                        preflight_placement,
-                        now,
-                    )?
-                {
-                    return Ok(Err(open_items_error_to_request_error(error)));
-                }
-                holders::insert(tx, &holder)?;
-                Ok(Ok(()))
-            })
-            .map_err(|error| spawn_failed(format!("cannot register Terminal holder: {error}")))?;
-        preflight?;
 
         let holder_request = HolderSpawnRequest::new(
             &self.inner.context.steady_binary,
@@ -966,8 +1245,9 @@ impl Terminals {
         let (client, spawned) = match HolderClient::spawn(&holder_request) {
             Ok(started) => started,
             Err(error) => {
+                drop(input_file_guard);
                 self.abandon_holder(holder_id);
-                return Err(spawn_failed(format!("cannot spawn PTY holder: {error}")));
+                return record_err(spawn_failed(format!("cannot spawn PTY holder: {error}")));
             }
         };
 
@@ -983,11 +1263,11 @@ impl Terminals {
         let to_create = stored.clone();
         let placement = request.placement;
         let ephemeral = request.ephemeral.then(|| record.clone());
-        let committed = self
-            .inner
-            .context
-            .database
-            .write(move |tx| -> rusqlite::Result<Result<(), RequestError>> {
+        let opened_outcome = Outcome::Result(ResponseBody::TerminalOpened {
+            terminal_id: terminal_id.clone(),
+        });
+        let committed = self.inner.context.database.write(
+            move |tx| -> rusqlite::Result<Result<(), RequestError>> {
                 match &to_create {
                     Some(stored) => {
                         let opened = open_items::open_terminal_atomically(
@@ -1000,7 +1280,16 @@ impl Terminals {
                             |tx| db_terminals::insert_and_publish(tx, stored, now),
                         )?;
                         if let Err(error) = opened {
-                            return Ok(Err(open_items_error_to_request_error(error)));
+                            let req_err = error.into_request_error();
+                            if let Some((key, recorded_at)) = dedupe {
+                                dedupe::record(
+                                    tx,
+                                    &key,
+                                    recorded_at,
+                                    &Outcome::Error(req_err.clone()),
+                                )?;
+                            }
+                            return Ok(Err(req_err));
                         }
                     }
                     None => {
@@ -1011,17 +1300,31 @@ impl Terminals {
                 }
                 holders::started(tx, &id, spawned.pid)?;
                 holders::answered(tx, &id, version)?;
+                if let Some((key, recorded_at)) = dedupe {
+                    dedupe::record(tx, &key, recorded_at, &opened_outcome)?;
+                }
                 Ok(Ok(()))
-            })
-            .map_err(|error| spawn_failed(format!("cannot record spawned Terminal: {error}")))
-            .and_then(|result| result);
-        if let Err(error) = committed {
-            client.close();
-            self.inner.entries().remove(&terminal_id);
-            self.abandon_holder(holder_id);
-            return Err(error);
+            },
+        );
+        match committed {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                client.close();
+                self.inner.entries().remove(&terminal_id);
+                drop(input_file_guard);
+                self.abandon_holder(holder_id);
+                return Ok(Err(error));
+            }
+            Err(db_error) => {
+                client.close();
+                self.inner.entries().remove(&terminal_id);
+                drop(input_file_guard);
+                self.abandon_holder(holder_id);
+                return Err(db_error);
+            }
         }
 
+        let runner_input_file = input_file_guard.as_mut().and_then(InputFileGuard::disarm);
         if let Err(error) =
             self.inner
                 .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
@@ -1033,20 +1336,33 @@ impl Terminals {
                     exit_seq: None,
                     record: record.clone(),
                     stored,
+                    input_file: runner_input_file.clone(),
                     initial_views,
                     detached_since: request.ephemeral.then_some(now),
                     on_ended: request.on_ended,
                     on_finish,
                 })
         {
+            if let Some(path) = &runner_input_file {
+                remove_file_if_present(path);
+            }
             self.inner.entries().remove(&terminal_id);
-            let _ = self.delete_closed(&terminal_id);
+            let err = spawn_failed(format!("cannot start Terminal runner: {error}"));
+            let id = terminal_id.clone();
+            let err_outcome = Outcome::Error(err.clone());
+            let _ = self.inner.context.database.write(move |tx| {
+                if !db_terminals::delete(tx, &id, now)? {
+                    db_terminals::delete_index_record(tx, &id, now)?;
+                }
+                if let Some((key, recorded_at)) = dedupe {
+                    dedupe::record(tx, &key, recorded_at, &err_outcome)?;
+                }
+                Ok(())
+            });
             self.abandon_holder(holder_id);
-            return Err(spawn_failed(format!(
-                "cannot start Terminal runner: {error}"
-            )));
+            return Ok(Err(err));
         }
-        Ok(record)
+        Ok(Ok(record))
     }
 
     /// Has a holder ended that no Terminal uses, which may not even have started.
@@ -1097,6 +1413,7 @@ impl Terminals {
     /// Deletes a Terminal that has no runner. The supervisor then ends any holder it still has,
     /// unless Steady can't speak to it.
     fn delete_closed(&self, terminal_id: &TerminalId) -> Result<(), RequestError> {
+        remove_input_files_for_terminal(&self.inner.context.paths.terminal_inputs(), terminal_id);
         let now = (self.inner.context.clock)();
         let id = terminal_id.clone();
         let deleted = self.inner.context.database.write(move |tx| {
@@ -1120,6 +1437,7 @@ impl Terminals {
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let _holding_off = self.inner.context.upgrader.hold_off();
+        let _in_flight = self.inner.begin_request(key);
         let _guard = self.begin_start(terminal_id.clone());
         if let Some(recorded) = self
             .inner
@@ -1307,6 +1625,7 @@ impl Terminals {
                     exit_seq: None,
                     record: restarted.to_record(),
                     stored: Some(restarted.clone()),
+                    input_file: None,
                     initial_views,
                     detached_since: None,
                     on_ended: None,
@@ -1671,29 +1990,6 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
         }
     }
     Ok(())
-}
-
-fn open_items_error_to_request_error(error: OpenItemsError) -> RequestError {
-    let code = match &error {
-        OpenItemsError::UnknownProject(_) => ErrorCode::UnknownProject,
-        OpenItemsError::UnknownThread(_)
-        | OpenItemsError::PlacementRequiresThread
-        | OpenItemsError::ThreadNotOpen(_) => ErrorCode::UnknownThread,
-        OpenItemsError::UnknownTerminal(_)
-        | OpenItemsError::OpRefused(stead_protocol::layout::LayoutRefusal::UnknownTerminal(_)) => {
-            ErrorCode::UnknownTerminal
-        }
-        OpenItemsError::RevisionConflict { .. }
-        | OpenItemsError::InvalidLayout(_)
-        | OpenItemsError::OpRefused(_)
-        | OpenItemsError::ClientEditRefused(_)
-        | OpenItemsError::InvalidRevision(_)
-        | OpenItemsError::RecordTooLarge => ErrorCode::TerminalSpawnFailed,
-    };
-    RequestError {
-        code,
-        message: error.to_string(),
-    }
 }
 
 struct SpawnLaunch<'a> {

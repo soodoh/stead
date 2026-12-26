@@ -404,6 +404,38 @@ describe("ClientSession (sans-IO core)", () => {
 		] satisfies RequestBody[]) {
 			expect(isMutatingRequest(body)).toBe(true);
 		}
+		const terminal_id = "01KCRT0000TERM000000000001";
+		for (const body of [
+			{
+				type: "terminal_open",
+				project_id,
+				thread_id,
+				on_exit: "keep",
+				ephemeral: false,
+				placement: { type: "conversation_pane" },
+			},
+			{
+				type: "terminal_open",
+				on_exit: "close",
+				ephemeral: true,
+			},
+			{ type: "terminal_close", terminal_id },
+			{ type: "terminal_restart", terminal_id },
+			{
+				type: "open_items_layout_edit",
+				project_id,
+				thread_id,
+				base_revision: 0,
+				layout: {
+					version: 1,
+					revision: 0,
+					conversation_pane: null,
+					tabs: [],
+				},
+			},
+		] satisfies RequestBody[]) {
+			expect(isMutatingRequest(body)).toBe(true);
+		}
 		expect(
 			isMutatingRequest({ type: "steady_restart", path: "/bin/steady" }),
 		).toBe(true);

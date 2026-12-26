@@ -5,6 +5,7 @@ use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
 
+use crate::layout::{SplitDirection, TabId, TabPosition};
 use crate::project::ProjectId;
 use crate::string_id::string_id;
 use crate::thread_log::ThreadId;
@@ -13,6 +14,13 @@ use crate::thread_log::ThreadId;
 /// Environment index. Its [key](crate::environment_index::IndexRecord::key) is the Terminal's
 /// [`TerminalId`], and its value has the shape of [`TerminalRecord`].
 pub const TERMINAL_RECORD_KIND: &str = "terminal";
+
+/// Maximum size in bytes of a [`TerminalInputFile`]: 8 MiB. Base64-encoded inside a JSON control
+/// frame this stays well within [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) (16 MiB).
+pub const MAX_INPUT_FILE_LEN: usize = 8 * 1024 * 1024;
+
+/// Maximum length in bytes of [`TerminalInputFile::name`]: 128 bytes.
+pub const MAX_INPUT_FILE_NAME_LEN: usize = 128;
 
 string_id!(
     /// A Steady-assigned Terminal id.
@@ -214,4 +222,140 @@ pub struct TerminalPalette {
     pub ansi: Vec<TerminalRgb>,
     /// Whether the outer terminal uses a dark or light colour scheme (`CSI ? 996 n`).
     pub scheme: TerminalColourScheme,
+}
+
+/// Parameters for [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct TerminalOpen {
+    /// The Project this Terminal belongs to. Optional when `thread_id` belongs to a Project
+    /// (inferred from the Thread) or when `ephemeral` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    /// The Thread this Terminal belongs to. Required when `placement` is set; optional for
+    /// ephemeral Terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    /// Working directory for the Terminal: an absolute path to a directory on this Environment.
+    /// Defaults to the Thread's directory/Worktree, else the Project's root, else `$HOME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Shell command string run via `terminal.shell -lc <command>`. When omitted, starts an
+    /// interactive `terminal.shell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// What happens when the Terminal's program exits (`keep` by default, or `close`).
+    #[serde(default)]
+    pub on_exit: TerminalOnExit,
+    /// Optional input file written with mode `0600` in Steady's runtime directory, substituted as
+    /// a shell-quoted path for `{file}` in `command`, and deleted when the Terminal ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_file: Option<TerminalInputFile>,
+    /// Whether this Terminal is ephemeral: never stored in Open items, ignored by auto-archive,
+    /// allowed to belong to no Project or Thread, and ended after 10 minutes with no View
+    /// attached.
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// Where to place the Terminal in the Thread's layout. Required for non-ephemeral Terminals
+    /// and forbidden for ephemeral Terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<TerminalOpenPlacement>,
+}
+
+/// An input file sent with [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen).
+///
+/// Steady writes it with mode `0600` in its runtime directory, substitutes its shell-quoted path
+/// for `{file}` in `command`, and deletes it when the Terminal ends. A Restart runs the same command
+/// again, but doesn't bring the file back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct TerminalInputFile {
+    /// Suggested basename (at most [`MAX_INPUT_FILE_NAME_LEN`] bytes, no path separators, NULs,
+    /// control characters, `.` or `..`), preserved as the temp file's suffix so editors and
+    /// pagers recognise the extension.
+    pub name: String,
+    /// Raw file contents, carried on the wire as canonical standard RFC 4648 base64 (with `=`
+    /// padding), at most [`MAX_INPUT_FILE_LEN`] bytes.
+    #[serde(with = "base64_bytes")]
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
+    pub bytes: Vec<u8>,
+}
+
+/// Where a new terminal Tab is inserted among a Thread's Tabs in
+/// [`TerminalOpenPlacement::NewTab`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NewTabPosition {
+    /// Right after the conversation Tab, before every other Tab.
+    AfterConversation,
+    /// Right after `tab_id`.
+    After {
+        /// The Tab to insert right after.
+        tab_id: TabId,
+    },
+    /// After every other Tab.
+    #[default]
+    End,
+}
+
+impl From<NewTabPosition> for TabPosition {
+    fn from(position: NewTabPosition) -> Self {
+        match position {
+            NewTabPosition::AfterConversation => Self::AfterConversation,
+            NewTabPosition::After { tab_id } => Self::After(tab_id),
+            NewTabPosition::End => Self::End,
+        }
+    }
+}
+
+impl From<TabPosition> for NewTabPosition {
+    fn from(position: TabPosition) -> Self {
+        match position {
+            TabPosition::AfterConversation => Self::AfterConversation,
+            TabPosition::After(tab_id) => Self::After { tab_id },
+            TabPosition::End => Self::End,
+        }
+    }
+}
+
+/// Where [`RequestBody::TerminalOpen`](crate::request::RequestBody::TerminalOpen) places a
+/// newly opened non-ephemeral Terminal in its Thread's layout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TerminalOpenPlacement {
+    /// In the conversation Tab's terminal Pane (and shows it).
+    ConversationPane,
+    /// In a new terminal Tab at `position`.
+    NewTab {
+        /// Where the new Tab goes among the Thread's Tabs. Defaults to [`NewTabPosition::End`].
+        #[serde(default)]
+        position: NewTabPosition,
+    },
+    /// Split from an existing Pane in a terminal Tab.
+    Split {
+        /// The Terminal whose Pane is split.
+        terminal_id: TerminalId,
+        /// Whether the new Pane goes beside or below `terminal_id`.
+        direction: SplitDirection,
+    },
+}
+
+/// Carries bytes as canonical, padded, standard base64 text.
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::de::{Deserialize, Deserializer, Error as _};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        STANDARD.decode(text).map_err(D::Error::custom)
+    }
 }

@@ -17,10 +17,11 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::layout::ThreadLayout;
 use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
-use crate::terminal::{TerminalId, TerminalPalette, TerminalSize};
+use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
 use crate::thread::{BackgroundWorkId, Thread, ThreadOptions};
 use crate::thread_log::{
     ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, SubagentId, ThreadId,
@@ -114,12 +115,42 @@ pub enum RequestBody {
         /// The outer terminal's palette.
         palette: TerminalPalette,
     },
+    /// Opens a new Terminal on this Environment, either persisted in a Thread's Open items layout
+    /// or ephemeral outside Open items. Steady spawns the PTY holder, writes any input file, and
+    /// applies the layout placement in one atomic step, answering [`ResponseBody::TerminalOpened`].
+    /// Boxed because `TerminalOpen` is larger than other request variants.
+    TerminalOpen(Box<TerminalOpen>),
+    /// Closes a Terminal (ephemeral or non-ephemeral), sending `SIGHUP` to its process group,
+    /// escalating to `SIGKILL` after 5 s, and removing it from Open items and its Thread's
+    /// layout. Steady answers [`ResponseBody::TerminalClosed`].
+    TerminalClose {
+        /// The Terminal to close.
+        terminal_id: TerminalId,
+    },
     /// Restarts an ended Terminal by re-running its command in its launch working directory in a
     /// fresh PTY holder, keeping the same Terminal id and resyncing any attached Views. Steady
     /// answers [`ResponseBody::TerminalRestarted`].
     TerminalRestart {
         /// The Terminal to restart.
         terminal_id: TerminalId,
+    },
+    /// Replaces a Thread's Tab and Pane layout document using revision compare-and-swap.
+    ///
+    /// Steady validates `layout` with [`ThreadLayout::validate`] and enforces
+    /// [`ThreadLayout::check_client_edit`] against the stored document so edits cannot add,
+    /// remove, or change any Tab that isn't a terminal Tab (moving one is allowed). Steady
+    /// answers [`ResponseBody::OpenItemsLayoutEdited`] with the bumped revision, or
+    /// [`ResponseBody::OpenItemsLayoutConflict`] carrying the latest stored document when
+    /// `base_revision` is stale.
+    OpenItemsLayoutEdit {
+        /// The Project that owns the Thread.
+        project_id: ProjectId,
+        /// The Thread whose layout is being edited.
+        thread_id: ThreadId,
+        /// The layout revision the client started from, for compare-and-swap.
+        base_revision: u64,
+        /// The new layout document.
+        layout: Box<ThreadLayout>,
     },
     /// Creates a Thread with an empty Thread log. Steady answers
     /// [`ResponseBody::ThreadCreated`], and starts no Harness until the Thread is sent a
@@ -467,7 +498,10 @@ impl RequestBody {
             | Self::ProjectMove { .. }
             | Self::ProjectRemove { .. }
             | Self::ProjectDelete { .. }
+            | Self::TerminalOpen(_)
+            | Self::TerminalClose { .. }
             | Self::TerminalRestart { .. }
+            | Self::OpenItemsLayoutEdit { .. }
             | Self::SteadyRestart { .. } => true,
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
@@ -617,8 +651,26 @@ pub enum ResponseBody {
     TerminalResized,
     /// The answer to [`RequestBody::TerminalPalette`].
     TerminalPaletteSet,
+    /// The answer to [`RequestBody::TerminalOpen`].
+    TerminalOpened {
+        /// The newly opened Terminal's id.
+        terminal_id: TerminalId,
+    },
+    /// The answer to [`RequestBody::TerminalClose`].
+    TerminalClosed,
     /// The answer to [`RequestBody::TerminalRestart`].
     TerminalRestarted,
+    /// The answer to [`RequestBody::OpenItemsLayoutEdit`] when the edit was applied.
+    OpenItemsLayoutEdited {
+        /// The Thread's new layout revision after the edit.
+        revision: u64,
+    },
+    /// The answer to [`RequestBody::OpenItemsLayoutEdit`] when the Thread's stored layout had
+    /// moved past `base_revision`. The client re-applies its operation to `latest` and retries.
+    OpenItemsLayoutConflict {
+        /// The latest stored layout document.
+        latest: Box<ThreadLayout>,
+    },
     /// The answer to [`RequestBody::ThreadCreate`].
     ThreadCreated {
         /// The new Thread.
@@ -878,4 +930,27 @@ pub enum ErrorCode {
     TerminalSpawnFailed,
     /// A `terminal_palette` carries more than 256 ANSI colour entries.
     InvalidPalette,
+    /// A `terminal_open` has a `command` that is blank.
+    InvalidCommand,
+    /// A `terminal_open` has an `input_file` with an invalid name, size over
+    /// [`MAX_INPUT_FILE_LEN`](crate::terminal::MAX_INPUT_FILE_LEN), or without a `command`.
+    InvalidInputFile,
+    /// A `terminal_open` has a `placement` that isn't allowed or doesn't apply to the Thread's
+    /// layout (such as a placement on an ephemeral Terminal, none on a non-ephemeral Terminal,
+    /// an occupied conversation Pane, splitting the conversation Pane, an unknown Tab, or split
+    /// depth exceeded).
+    InvalidPlacement,
+    /// An `open_items_layout_edit` carries a layout document that failed validation or a
+    /// revision above [`MAX_LAYOUT_REVISION`](crate::open_items::MAX_LAYOUT_REVISION).
+    InvalidLayout,
+    /// An `open_items_layout_edit` tried to add, remove, or change a Tab that isn't a terminal
+    /// Tab. Moving such a Tab is allowed.
+    NonTerminalTabEdit,
+    /// Applying the layout edit or opening the Terminal would push the Project's Open items
+    /// Environment index record over
+    /// [`MAX_RECORD_LEN`](crate::environment_index::MAX_RECORD_LEN).
+    LayoutTooLarge,
+    /// The request targets a Thread that exists in the Project but isn't currently open in Open
+    /// items.
+    ThreadNotOpen,
 }

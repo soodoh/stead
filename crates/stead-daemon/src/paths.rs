@@ -34,6 +34,8 @@ const SETTINGS_NAME: &str = "steady.toml";
 const SECRETS_NAME: &str = "secrets.json";
 /// Steady's log file name, in the state directory.
 const LOG_NAME: &str = "steady.log";
+/// Directory under runtime holding mode-`0600` `{file}` input files for running Terminals.
+const TERMINAL_INPUTS_DIR: &str = "terminal-inputs";
 
 /// The environment variables that place Steady's directories.
 pub const VARIABLES: [&str; 7] = [
@@ -165,18 +167,30 @@ impl Paths {
         self.state.join(LOG_NAME)
     }
 
+    /// Directory inside Steady's runtime directory for mode-`0600` `{file}` input files passed to
+    /// `terminal_open`.
+    pub fn terminal_inputs(&self) -> PathBuf {
+        self.runtime.join(TERMINAL_INPUTS_DIR)
+    }
+
     /// Creates the runtime, data and state directories that don't exist yet, each with
     /// mode 0700. The runtime directory must then be a real directory owned by this user,
     /// not a symlink, because under a shared `/tmp` another user could have made it first;
     /// its mode is reset to 0700. The config directory is made only when a client changes the
     /// settings.
     pub fn prepare(&self) -> io::Result<()> {
-        create_private_dir(&self.runtime)?;
-        check_private_dir(&self.runtime, effective_uid())?;
+        ensure_private_dir(&self.runtime)?;
         create_private_dir(&self.data)?;
         create_private_dir(&self.state)?;
         Ok(())
     }
+}
+
+/// Creates `dir` if needed, verifies it is a real directory (not a symlink) owned by this user,
+/// and tightens its mode to `0700`.
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    create_private_dir(dir)?;
+    check_private_dir(dir, effective_uid())
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -403,6 +417,7 @@ mod tests {
         assert_eq!(paths.settings(), PathBuf::from("/c/steady.toml"));
         assert_eq!(paths.secrets(), PathBuf::from("/d/secrets.json"));
         assert_eq!(paths.log(), PathBuf::from("/s/steady.log"));
+        assert_eq!(paths.terminal_inputs(), PathBuf::from("/r/terminal-inputs"));
     }
 
     fn scratch(name: &str) -> PathBuf {

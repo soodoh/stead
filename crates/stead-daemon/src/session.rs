@@ -24,6 +24,7 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
 use crate::connections::{Clock, ConnectionId, ViewSink};
+use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
 use crate::harnesses::catch_up;
 use crate::profile::{ProfileSource, Profiles};
@@ -155,6 +156,29 @@ impl Requests for SteadyRequests {
             RequestBody::BackgroundWorkStop { thread_id, work_id } => {
                 threads::stop_background_work(tx, &thread_id, &work_id, now)
             }
+            RequestBody::OpenItemsLayoutEdit {
+                project_id,
+                thread_id,
+                base_revision,
+                layout,
+            } => match open_items::edit_layout(
+                tx,
+                &project_id,
+                &thread_id,
+                base_revision,
+                *layout,
+                now,
+            )? {
+                Ok(updated) => Ok(Outcome::Result(ResponseBody::OpenItemsLayoutEdited {
+                    revision: updated.revision,
+                })),
+                Err(OpenItemsError::RevisionConflict { latest }) => {
+                    Ok(Outcome::Result(ResponseBody::OpenItemsLayoutConflict {
+                        latest,
+                    }))
+                }
+                Err(error) => Ok(Outcome::Error(error.into_request_error())),
+            },
             _ => Ok(unknown_request()),
         }
     }
@@ -338,19 +362,35 @@ impl RequestHandler for SteadyCore {
         if self.failure.happened() {
             return Some(body);
         }
-        if let RequestBody::TerminalRestart { terminal_id } = body {
-            let terminals = Arc::clone(&self.terminals);
-            self.begun
-                .begin(id, move || terminals.restart(key, &terminal_id, now));
-            return None;
+        match body {
+            RequestBody::TerminalOpen(request) => {
+                let terminals = Arc::clone(&self.terminals);
+                self.begun
+                    .begin(id, move || terminals.open(key, *request, now));
+                None
+            }
+            RequestBody::TerminalClose { terminal_id } => {
+                let terminals = Arc::clone(&self.terminals);
+                self.begun
+                    .begin(id, move || terminals.close_request(key, &terminal_id, now));
+                None
+            }
+            RequestBody::TerminalRestart { terminal_id } => {
+                let terminals = Arc::clone(&self.terminals);
+                self.begun
+                    .begin(id, move || terminals.restart(key, &terminal_id, now));
+                None
+            }
+            other => {
+                if !projects::is_slow(&other) {
+                    return Some(other);
+                }
+                let projects = self.projects.clone();
+                self.begun
+                    .begin(id, move || projects::handle(&projects, key, other, now));
+                None
+            }
         }
-        if !projects::is_slow(&body) {
-            return Some(body);
-        }
-        let projects = self.projects.clone();
-        self.begun
-            .begin(id, move || projects::handle(&projects, key, body, now));
-        None
     }
 
     fn handle_request(
