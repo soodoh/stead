@@ -25,7 +25,7 @@ use stead_cli::{render, tui};
 use stead_client::{Client, ClientEvent};
 use stead_protocol::Timestamp;
 use stead_protocol::layout::TabId;
-use stead_protocol::terminal::TerminalPalette;
+use stead_protocol::terminal::{TerminalId, TerminalPalette};
 use stead_vt::ClipboardTarget;
 
 use super::{PATIENCE, Scratch};
@@ -341,6 +341,13 @@ impl AppDriver<SteadTui> {
     /// Follows a link into a page.
     pub fn open_page(&mut self, route: PageRoute) {
         let effects = self.app.app.open_page(route);
+        self.app.carry_out(effects, self.connection.client());
+    }
+
+    /// Shows a Terminal over the whole screen, as sign-in does.
+    pub fn open_full_screen_terminal(&mut self, terminal: &TerminalId, title: &str) {
+        let app = &mut self.app.app;
+        let effects = app.open_full_screen_terminal(terminal.clone(), title.to_owned());
         self.app.carry_out(effects, self.connection.client());
     }
 

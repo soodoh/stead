@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
-use ratatui::style::Stylize;
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -150,6 +150,20 @@ pub(super) fn draw_details(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Re
     frame.render_widget(Paragraph::new(lines.to_vec()), area);
 }
 
+/// Says that the prefix key was pressed, and the space after that.
+pub(super) fn prefix_badge() -> [Span<'static>; 2] {
+    [" PREFIX ".black().on_yellow().bold(), " ".into()]
+}
+
+/// How a message of this kind looks.
+pub(super) fn notice_style(kind: NoticeKind) -> Style {
+    match kind {
+        NoticeKind::Error => Style::new().red(),
+        NoticeKind::Prompt => Style::new().yellow().bold(),
+        NoticeKind::Info => Style::new(),
+    }
+}
+
 /// A part of the bottom bar, and what a click on it does.
 struct Segment {
     spans: Vec<Span<'static>>,
@@ -174,10 +188,7 @@ impl Segment {
 fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     let mut right = Vec::new();
     if view.after_prefix {
-        right.push(Segment::new(vec![
-            " PREFIX ".black().on_yellow().bold(),
-            " ".into(),
-        ]));
+        right.push(Segment::new(prefix_badge().into()));
     }
     let needs_you = view.index.needs_you().len();
     if needs_you > 0 {
@@ -207,19 +218,14 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
 
     let notice = |kind| view.notice.filter(|notice| notice.kind == kind);
     let mut messages = Vec::new();
-    if let Some(notice) = notice(NoticeKind::Error) {
-        messages.push(one_line(&notice.text).red());
-    }
-    if let Some(notice) = notice(NoticeKind::Prompt) {
-        messages.push(one_line(&notice.text).yellow().bold());
-    }
+    let said = |kind| notice(kind).map(|it| Span::styled(one_line(&it.text), notice_style(kind)));
+    messages.extend(said(NoticeKind::Error));
+    messages.extend(said(NoticeKind::Prompt));
     if let Some(error) = view.config_error {
         messages.push(format!("config.toml: {}", one_line(error)).red());
     }
     let has_to_be_read = !messages.is_empty();
-    if let Some(notice) = notice(NoticeKind::Info) {
-        messages.push(one_line(&notice.text).into());
-    }
+    messages.extend(said(NoticeKind::Info));
 
     let used =
         |segments: &[Segment]| -> usize { segments.iter().map(|it| width_of(&it.spans)).sum() };

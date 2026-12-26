@@ -88,6 +88,8 @@ impl App {
             self.move_in_popup(if up { -1 } else { 1 });
         } else if self.copying.is_some() {
             self.scroll_copy_mode(lines);
+        } else if self.full_screen.is_some() {
+            // What it covers doesn't move.
         } else if self.shows_sheet() {
             self.scroll_sheet(lines);
         } else if self.focus == Focus::Page {

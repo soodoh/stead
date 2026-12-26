@@ -183,7 +183,7 @@ The **Threads** and **Terminals** a **Project** currently has open, and how each
 _Avoid_: layout
 
 **View**:
-What `stead` or the web UI shows of one **Steady** object or page: a **Thread**'s conversation, a **Subagent**, a **Terminal**, or a page such as **Needs you**. Closing it never stops the object, except a popup's: closing a popup closes its **Terminal**.
+What `stead` or the web UI shows of one **Steady** object or page: a **Thread**'s conversation, a **Subagent**, a **Terminal**, or a page such as **Needs you**. Closing it never stops the object, except that closing a popup, or stopping the full-screen View of a sign-in Terminal, closes its **Terminal**.
 _Avoid_: client, screen
 
 **Tab**:

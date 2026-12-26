@@ -11,6 +11,7 @@ pub(crate) mod conversation;
 mod copy_mode;
 mod filter_bar;
 pub(crate) mod folding;
+mod full_screen;
 mod highlight;
 mod hyperlink;
 pub(crate) mod item_text;
@@ -267,6 +268,7 @@ pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
     let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
     let conversation = body.map(|body| ThreadAreas::new(view, body).conversation);
     view.popup.is_none()
+        && view.full_screen.is_none()
         && view.open_thread().is_some()
         && view.open_subagent().is_none()
         && view.copying_on(&CopySource::Conversation).is_none()
@@ -287,6 +289,11 @@ pub(crate) fn shows_terminal_pane(view: &ViewState<'_>, size: Size) -> bool {
 
 /// The Terminals that show on a screen of this size, each with the size of its View.
 pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, TerminalSize)> {
+    // It covers every other one.
+    if let Some(full) = view.full_screen {
+        let shown = full_screen::view_size(size).map(|size| (full.terminal.clone(), size));
+        return shown.into_iter().collect();
+    }
     let pane = terminal_pane(view, size);
     let shown = pane.and_then(|(id, placed)| Some((id.clone(), pane::view_size(&placed)?)));
     shown.into_iter().collect()
@@ -296,6 +303,9 @@ pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, Te
 pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) -> Size {
     match on {
         CopySource::Conversation => conversation_size(view, size),
+        CopySource::Terminal(_) if view.full_screen.is_some() => {
+            full_screen::screen_area(size).as_size()
+        }
         CopySource::Terminal(_) => {
             let pane = terminal_pane(view, size);
             let area = pane.map(|(id, placed)| pane::screen_area(view, id, &placed));
@@ -311,8 +321,13 @@ pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
         // It is on the character that a selection ends with, not before it.
         return SetCursorStyle::SteadyBlock;
     }
-    let pane = terminal_pane(view, size);
-    let cursor = pane.and_then(|(id, placed)| pane::cursor(view, id, &placed));
+    let cursor = match view.full_screen {
+        Some(full) => full_screen::cursor(view, full, size),
+        None => {
+            let pane = terminal_pane(view, size);
+            pane.and_then(|(id, placed)| pane::cursor(view, id, &placed))
+        }
+    };
     cursor.map_or(SetCursorStyle::DefaultUserShape, |(_, style)| style)
 }
 
@@ -332,6 +347,9 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
         .is_some_and(|tip| popup::tip_area(tip, size).contains(at))
     {
         return Some(Hit::Tip);
+    }
+    if view.full_screen.is_some() {
+        return None;
     }
     if shell.bar.contains(at) {
         return bars::hit_bottom(view, shell.bar, at);
@@ -407,6 +425,19 @@ fn over_shell(area: Rect) -> Rect {
 
 /// Draws the whole screen.
 pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
+    match view.full_screen {
+        Some(full) => full_screen::draw(frame, view, full),
+        None => draw_shell(frame, view),
+    }
+    if let Some(tip) = view.tip {
+        popup::draw_tip(frame, tip);
+    }
+    if let Some(open) = view.popup {
+        popup::draw(frame, view, open, over_shell(frame.area()));
+    }
+}
+
+fn draw_shell(frame: &mut Frame<'_>, view: &ViewState<'_>) {
     let shell = Shell::new(view, frame.area());
     if let Some(area) = shell.sidebar {
         sidebar::draw(frame, view, area);
@@ -434,12 +465,6 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
         outline::draw_sheet(frame, &sheet, inner);
     }
     bars::draw_bottom(frame, view, shell.bar);
-    if let Some(tip) = view.tip {
-        popup::draw_tip(frame, tip);
-    }
-    if let Some(open) = view.popup {
-        popup::draw(frame, view, open, over_shell(frame.area()));
-    }
 }
 
 fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
