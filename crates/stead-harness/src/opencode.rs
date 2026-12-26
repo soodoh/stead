@@ -52,8 +52,8 @@
 //!   imported session reads the summary step from 1.x's rows too, so that Turn ends (or stays open
 //!   if opencode died) as in 1.x. When the user asked for one during or after a step that called a
 //!   tool (and had none turned down) or a compaction after an overflowed step that wrote its
-//!   summary, or while a later compaction of its run ran, and the summary step ended, an imported
-//!   session reads the summary step from 1.x's rows so the Turn ends there too. Any 1.x
+//!   summary, or while a later compaction of its run ran, an imported session reads the summary
+//!   step from 1.x's rows so the Turn ends (or stays open if opencode died) as in 1.x. Any 1.x
 //!   `summary: true` step that 2.x kept (such as a redone compaction's) is read from 1.x's rows
 //!   too, so none of its text or parts is told and a redone manual compaction ends its Turn as in
 //!   1.x. Once 2.x has imported the session, an answer's Turn reads as the answer left
