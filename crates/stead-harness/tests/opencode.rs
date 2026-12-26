@@ -7248,8 +7248,8 @@ fn an_imported_auto_compaction_whose_summary_never_ended_ends_its_turn() {
 }
 
 /// An unended user-requested compaction (`auto: false`) after the `tool-calls` step ended ends the
-/// Turn as interrupted in 1.x (it still merges in imported sessions due to #661), and an unended
-/// automatic compaction taken back by a staged or committed revert still ends no Turn.
+/// Turn as interrupted in both layouts, and an unended compaction (automatic or user-requested)
+/// taken back by a staged or committed revert still ends no Turn.
 #[test]
 fn an_unended_asked_or_reverted_compaction_after_a_tool_call_matches_1x() {
     let time = now() - 1000;
@@ -7257,24 +7257,115 @@ fn an_unended_asked_or_reverted_compaction_after_a_tool_call_matches_1x() {
         let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
         unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, false);
         let read = turns_after_compaction(&home, &main, time, true, layout);
-        let expected = match layout {
-            Layout::V1 => "first: interrupted | next: completed",
-            // 2.6.7 drops the unended summary step; restoring it is tracked in #661.
-            Layout::Imported => "first next: completed",
-        };
-        assert_eq!(read, expected, "auto: false, {layout:?}");
+        assert_eq!(
+            read, "first: interrupted | next: completed",
+            "auto: false, {layout:?}"
+        );
     }
 
-    for revert in [Revert::Staged, Revert::Committed] {
-        let (home, main) = stepped_home(LastStep::CalledTool, Layout::Imported, time);
-        say_in_both(&home, &main, "meanwhile", time + 2);
-        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, true);
-        let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
-        assert_eq!(
-            read,
-            with_the_next_turn("first: interrupted", revert),
-            "{revert:?}"
-        );
+    for is_auto in [true, false] {
+        for revert in [Revert::Staged, Revert::Committed] {
+            let (home, main) = stepped_home(LastStep::CalledTool, Layout::Imported, time);
+            say_in_both(&home, &main, "meanwhile", time + 2);
+            unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, is_auto);
+            let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
+            assert_eq!(
+                read,
+                with_the_next_turn("first: interrupted", revert),
+                "auto: {is_auto}, {revert:?}"
+            );
+        }
+    }
+}
+
+/// A dropped unended `/compact` summary (`auto: false`, no `time.completed`, `finish`, or `error`)
+/// after a `tool-calls` step or a written overflow compaction is restored as an unended step in
+/// imported sessions, so a kept redone or duplicate summary leaves Turn 1 open without leaking text
+/// and a later prompt ends Turn 1 as interrupted.
+#[test]
+fn a_dropped_unended_asked_summary_after_a_tool_call_or_overflow_compaction_matches_1x() {
+    #[derive(Debug, Clone, Copy)]
+    enum Base {
+        CalledTool,
+        Overflowed,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum FollowUp {
+        Redone,
+        Duplicate,
+        Prompted,
+    }
+
+    let time = now() - 1000;
+    for base in [Base::CalledTool, Base::Overflowed] {
+        for follow_up in [FollowUp::Redone, FollowUp::Duplicate, FollowUp::Prompted] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let case = format!("{base:?}, {follow_up:?}, {layout:?}");
+                let (home, main) = match base {
+                    Base::CalledTool => {
+                        let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+                        end_in_1x(&home, "last", time + 20);
+                        ask_for_compaction_in_1x(&home, &main, "asked", time + 15);
+                        (home, main)
+                    }
+                    Base::Overflowed => asked_during_overflow_home(layout, time),
+                };
+                let summary = json!({
+                    "role": "assistant", "parentID": "msg_asked", "summary": true,
+                    "time": {"created": time + 21},
+                });
+                say_in_1x(&home, &main, "s1", time + 21, &summary);
+                let (answered, expected) = match follow_up {
+                    FollowUp::Redone => {
+                        add_synthetic_to_1x(&home, &main, "move", time + 30, "Moved");
+                        summarize_until_in_1x(
+                            &home,
+                            &main,
+                            ("last_summary", "move"),
+                            (time + 31, time + 35),
+                            (Some("stop"), None),
+                        );
+                        if layout == Layout::Imported {
+                            add_synthetic_to_2x(&home, &main, "move", time + 30, "Moved");
+                            add_kept_summary_to_2x(
+                                &home,
+                                &main,
+                                "last_summary",
+                                (time + 31, time + 40),
+                                (Some("stop"), None),
+                            );
+                        }
+                        (false, "first: open")
+                    }
+                    FollowUp::Duplicate => {
+                        summarize_until_in_1x(
+                            &home,
+                            &main,
+                            ("last_summary", "asked"),
+                            (time + 31, time + 35),
+                            (Some("stop"), None),
+                        );
+                        if layout == Layout::Imported {
+                            add_kept_summary_to_2x(
+                                &home,
+                                &main,
+                                "last_summary",
+                                (time + 31, time + 40),
+                                (Some("stop"), None),
+                            );
+                        }
+                        (false, "first: open")
+                    }
+                    FollowUp::Prompted => (true, "first: interrupted | next: completed"),
+                };
+                let read = turns_after_compaction(&home, &main, time, answered, layout);
+                assert_eq!(read, expected, "{case}");
+                let events = check_session(&home.reader(), &main);
+                let session_texts = texts(&events);
+                assert!(!session_texts.contains(&"s1"), "{case}");
+                assert!(!session_texts.contains(&"last_summary"), "{case}");
+            }
+        }
     }
 }
 
@@ -12719,8 +12810,6 @@ enum V2Compaction {
 /// Why the reader gets a table row wrong. The row's test fails once it reads right.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum KnownDefect {
-    /// Open GitHub issue.
-    Issue(u32),
     /// Reproducible defect found by this table, not yet filed as an issue.
     Unfiled(&'static str),
 }
@@ -12736,9 +12825,6 @@ fn record_table_mismatch(
 ) {
     match defect {
         None if !is_right => wrong.push(format!("{case}:\n  {}", mismatch())),
-        Some(KnownDefect::Issue(issue)) if is_right => wrong.push(format!(
-            "{case}:\n  reads right now, so it is no known defect of #{issue}"
-        )),
         Some(KnownDefect::Unfiled(reason)) if is_right => wrong.push(format!(
             "{case}:\n  reads right now, so it is no longer an unfiled defect ({reason})"
         )),
@@ -13036,7 +13122,7 @@ const COMPACTION_BOUNDARIES: &[(
     use CompactedStep::*;
     use CompactionImport::{Impossible, Reads, ReadsWrong, Same, Wrong as ImportWrong};
     use CompactionV1::{Right, Wrong as V1Wrong};
-    use KnownDefect::{Issue, Unfiled};
+    use KnownDefect::Unfiled;
     use Listed::Idle;
     use Requested::*;
     use SummaryEnd::*;
@@ -13181,8 +13267,8 @@ const COMPACTION_BOUNDARIES: &[(
         (CalledTool, User, During, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, User, During, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, User, During, Died, After::Nothing, Right("first: open", Idle), Same),
-        (CalledTool, User, During, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(661))),
-        (CalledTool, User, During, Died, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), ImportWrong(Issue(661))),
+        (CalledTool, User, During, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), Same),
+        (CalledTool, User, During, Died, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), Same),
 
         // CalledTool + User + After: `/compact` sent at or after the tool call ended while the run
         // goes on cuts short and ends Turn 1, matching `CalledTool + User + During`.
@@ -13204,8 +13290,8 @@ const COMPACTION_BOUNDARIES: &[(
         (CalledTool, User, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, User, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, User, After, Died, After::Nothing, Right("first: open", Idle), Same),
-        (CalledTool, User, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(661))),
-        (CalledTool, User, After, Died, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), ImportWrong(Issue(661))),
+        (CalledTool, User, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), Same),
+        (CalledTool, User, After, Died, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), Same),
 
         // CalledTool + User + BeforeNextStep: `second` joined Turn 1, then `/compact` ended Turn 1.
         (CalledTool, User, BeforeNextStep, Written, After::Nothing, Right("first second: interrupted", Idle), Same),
@@ -13226,8 +13312,8 @@ const COMPACTION_BOUNDARIES: &[(
         (CalledTool, User, BeforeNextStep, Running, After::Nothing, Right("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, User, BeforeNextStep, Running, After::Unanswered, Right("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
         (CalledTool, User, BeforeNextStep, Died, After::Nothing, Right("first second: open", Idle), Same),
-        (CalledTool, User, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), ImportWrong(Issue(661))),
-        (CalledTool, User, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next: interrupted", Idle), ImportWrong(Issue(661))),
+        (CalledTool, User, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next: interrupted", Idle), Same),
 
         // CalledTool + Opencode + After: tool call filled context, opencode compacts and continues.
         (CalledTool, Opencode, After, Written, After::Nothing, Right("first: open", Listed::Written), Same),

@@ -1151,12 +1151,6 @@ impl<'a> Database<'a> {
             /// No open Turn (`open_turn_at_compaction` returns `None`).
             Quiet,
         }
-        /// Controls how `record_precomputed` records a precomputed asked-compaction summary.
-        #[derive(Clone, Copy)]
-        struct PrecomputedPolicy {
-            completes: bool,
-            restore_unended: bool,
-        }
         /// The step a non-restored automatic compaction attaches to.
         #[derive(Clone, Copy)]
         struct AutoStepTarget<'a> {
@@ -1720,12 +1714,12 @@ impl<'a> Database<'a> {
         // `seen_at` was advanced by an earlier written summary. 2.6.7 drops only the first summary
         // whose `parentID` is a compaction request; restore it as a synthetic `MessageRow` at its
         // original `(created, id)` position when such a dropped asked-compaction summary ends the
-        // run, when an automatic compaction's summary after a `tool-calls` step has no
-        // `time.completed`, when an automatic compaction stopped the run of a step that a prompt or
-        // report came after, when an automatic compaction's summary after an answer (with no call
-        // turned down and no later prompt, waking report, or asked compaction ending its run) wrote
-        // no summary, or when a later run runs an asked compaction or an unwritten automatic
-        // compaction before its first step. Every other summary stays in `session_message`, records
+        // run or is unwritten (including without `time.completed`), when an automatic compaction's
+        // summary after a `tool-calls` step has no `time.completed`, when an automatic compaction
+        // stopped the run of a step that a prompt or report came after, when an automatic
+        // compaction's summary after an answer (with no call turned down and no later prompt,
+        // waking report, or asked compaction ending its run) wrote no summary, or when a later run
+        // runs an asked compaction or an unwritten automatic compaction before its first step. Every other summary stays in `session_message`, records
         // its `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
         let mut asked_summaries = BTreeMap::new();
@@ -1823,7 +1817,7 @@ impl<'a> Database<'a> {
                     });
                     let classification =
                         tracker.classify_asked(parent, parent_is_waiting, asked, is_kept);
-                    let mut record_precomputed = |policy: PrecomputedPolicy| match stops_at {
+                    let mut record_precomputed = |completes: bool| match stops_at {
                         Some(at) if went_on_to_answer(&v1_messages, index, parent, at) => {
                             tracker.advance_seen(Some(at));
                             if is_kept {
@@ -1836,9 +1830,7 @@ impl<'a> Database<'a> {
                         Some(_) => {
                             asked_summaries.insert(
                                 message.id.clone(),
-                                AskedSummaryOutcome::CompactionEnd {
-                                    completes: policy.completes,
-                                },
+                                AskedSummaryOutcome::CompactionEnd { completes },
                             );
                             if !is_kept {
                                 dropped_summaries.push(message.as_dropped_row());
@@ -1860,28 +1852,17 @@ impl<'a> Database<'a> {
                             }
                         }
                         None => {
-                            if is_kept {
-                                asked_summaries
-                                    .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
-                                tracker.record_summary_step(message, index, summary_updated);
-                            } else if message.ended.is_some() || policy.restore_unended {
-                                asked_summaries
-                                    .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
+                            asked_summaries
+                                .insert(message.id.clone(), AskedSummaryOutcome::Unwritten);
+                            if !is_kept {
                                 dropped_summaries.push(message.as_dropped_row());
-                                tracker.record_summary_step(message, index, summary_updated);
-                            } else {
-                                tracker.end_run(dropped_parent);
                             }
+                            tracker.record_summary_step(message, index, summary_updated);
                         }
                     };
                     match classification {
                         AskedClassification::Continuing { completes } => {
-                            // A dropped unended summary is left to #661, but one that goes on
-                            // still moves `seen` on, as in `open_turn_at_compaction`.
-                            record_precomputed(PrecomputedPolicy {
-                                completes,
-                                restore_unended: false,
-                            });
+                            record_precomputed(completes);
                         }
                         AskedClassification::Unanswered => {
                             if !wrote_summary {
@@ -1917,10 +1898,7 @@ impl<'a> Database<'a> {
                                         .insert(message.id.clone(), AskedSummaryOutcome::Quiet);
                                 }
                             } else {
-                                record_precomputed(PrecomputedPolicy {
-                                    completes: false,
-                                    restore_unended: true,
-                                });
+                                record_precomputed(false);
                             }
                         }
                         AskedClassification::DuplicateOfDropped => {
