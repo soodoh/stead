@@ -125,6 +125,9 @@ actions! {
         SteerSubagent "steer_subagent" "Steer the Subagent",
 
         // Terminals
+        ToggleTerminalPane "toggle_terminal_pane" "Show or hide the conversation's terminal Pane",
+        SplitBeside "split_beside" "Open the terminal Pane beside",
+        SplitBelow "split_below" "Open the terminal Pane below",
         RestartTerminal "restart_terminal" "Restart the Terminal",
         CloseTerminal "close_terminal" "Close the Terminal",
         LeaveTerminal "leave_terminal" "Leave the Terminal for the composer",
@@ -137,8 +140,6 @@ actions! {
         FocusPaneRight "focus_pane_right" "To the Pane on the right",
         NextPane "next_pane" "Next Pane",
         LastPane "last_pane" "Back to the last Pane",
-        SplitBeside "split_beside" "Split the Pane, beside",
-        SplitBelow "split_below" "Split the Pane, below",
         ClosePane "close_pane" "Close the Pane",
         ZoomPane "zoom_pane" "Zoom the Pane",
         ResizeMode "resize_mode" "Resize Panes",
@@ -147,7 +148,6 @@ actions! {
         SwapPaneUp "swap_pane_up" "Swap with the Pane above",
         SwapPaneRight "swap_pane_right" "Swap with the Pane on the right",
         MovePaneToNewTab "move_pane_to_new_tab" "Move the Pane to a new Tab",
-        ToggleTerminalPane "toggle_terminal_pane" "Show or hide the conversation's terminal Pane",
         NewTab "new_tab" "New terminal Tab",
         NextTab "next_tab" "Next Tab",
         PreviousTab "previous_tab" "Previous Tab",
