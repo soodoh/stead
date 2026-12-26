@@ -82,7 +82,7 @@ fn an_escape_read_on_its_own_after_a_report_starts_the_next_one() {
     assert_eq!(feed(b"\x1b"), b"\x1b");
     assert_eq!(feed(b"\x1b[?997;1n"), b"");
     assert_eq!(feed(b"\x1b"), b"");
-    assert_eq!(filter.give_up(), b"\x1b");
+    assert_eq!(filter.give_up(false), b"\x1b");
     assert_eq!(filter.split(b"\x1b", &mut Vec::new()), b"\x1b");
 }
 
@@ -106,20 +106,23 @@ fn alt_with_what_starts_a_sequence_is_still_a_key() {
         let mut filter = Filter::default();
         assert_eq!(filter.split(key.as_bytes(), &mut Vec::new()), b"");
         assert!(filter.patience().unwrap() < Duration::from_millis(100));
-        assert_eq!(filter.give_up(), given.as_bytes());
+        assert_eq!(filter.give_up(false), given.as_bytes());
         assert_eq!(filter.patience(), None);
+        // With enhanced keys, the rest of a sequence is late.
+        filter.split(key.as_bytes(), &mut Vec::new());
+        assert_eq!(filter.give_up(true), key.as_bytes());
     }
     assert_eq!(split(&["\x1b]x"]).0, "\x1b]x");
     assert_eq!(split(&["\x1bO", "A\x1bOB"]).0, "\x1bOA\x1bOB");
     // After a report it may start another, but not for long.
     let mut filter = Filter::default();
     assert_eq!(filter.split(b"\x1b[?997;1n\x1b", &mut Vec::new()), b"");
-    assert_eq!(filter.give_up(), b"\x1b");
+    assert_eq!(filter.give_up(false), b"\x1b");
 
     // The start of a report never reaches the composer.
     let mut filter = Filter::default();
     filter.split(b"\x1b]11;rgb:", &mut Vec::new());
-    assert_eq!(filter.give_up(), b"");
+    assert_eq!(filter.give_up(false), b"");
 }
 
 /// The grey for this entry of the palette.

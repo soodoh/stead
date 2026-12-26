@@ -216,7 +216,7 @@ fn pass_on(
             return Ok(());
         }
         let input = if ready == 0 {
-            filter.give_up()
+            filter.give_up(KEYS_ENHANCED.load(Ordering::SeqCst))
         } else {
             let length = match terminal.read(&mut buffer) {
                 Ok(0) => return Ok(()),

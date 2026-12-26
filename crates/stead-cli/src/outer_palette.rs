@@ -99,14 +99,16 @@ impl Filter {
         }
     }
 
-    /// Returns what was held, if it is the user's after all: `Esc`, `A-]`, `A-[` or `A-O`.
-    pub fn give_up(&mut self) -> Vec<u8> {
+    /// Returns what was held, if it is the user's after all: `Esc`, `A-]`, `A-[` or `A-O`. A
+    /// terminal with enhanced keys reports those chords in another form, so from one it is the
+    /// start of a sequence whose rest is late.
+    pub fn give_up(&mut self, has_enhanced_keys: bool) -> Vec<u8> {
         self.after_report = false;
         let held = std::mem::take(&mut self.held);
         match &held[..] {
             // To crossterm these start a sequence, which the next key would become a part of.
-            b"\x1b[" => b"\x1b[91;3u".to_vec(),
-            b"\x1bO" => b"\x1b[79;4u".to_vec(),
+            b"\x1b[" if !has_enhanced_keys => b"\x1b[91;3u".to_vec(),
+            b"\x1bO" if !has_enhanced_keys => b"\x1b[79;4u".to_vec(),
             [_, _, _, ..] => Vec::new(),
             _ => held,
         }

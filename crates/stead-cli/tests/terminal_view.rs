@@ -1103,7 +1103,8 @@ fn the_real_stead_types_into_a_terminal() {
     command
         .env("STEAD_HOME", scratch.home())
         .current_dir(&scratch.root);
-    let mut pty = Pty::spawn(command, true);
+    // Without enhanced keys, which is where some keys look like the start of others.
+    let mut pty = Pty::spawn(command, false);
     pty.wait_until_shown("$ ready");
     let typed = |expected: &str| {
         steady.wait_for_terminal_input(|input| input.bytes == expected.as_bytes());

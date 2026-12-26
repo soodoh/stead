@@ -65,6 +65,8 @@ fn a_program_without_modes_gets_the_legacy_encoding() {
             (typed('c', CTRL), "\x03"),
             (typed('w', CTRL), "\x17"),
             (typed(' ', CTRL), "\0"),
+            (typed(' ', SHIFT), " "),
+            (typed('漢', SHIFT), "漢"),
             (typed('f', ALT), "\x1bf"),
             (typed('F', ALT | SHIFT), "\x1bF"),
             (typed('!', ALT), "\x1b!"),
@@ -90,6 +92,7 @@ fn a_program_without_modes_gets_the_legacy_encoding() {
             (KeyCode::F(5).into(), "\x1b[15~"),
             (KeyCode::F(12).into(), "\x1b[24~"),
             (KeyEvent::new(KeyCode::F(5), SHIFT), "\x1b[15;2~"),
+            (KeyCode::Menu.into(), "\x1b[29~"),
         ],
     );
 }
@@ -140,12 +143,17 @@ fn a_program_with_the_kitty_flags_can_tell_keys_apart() {
             (typed('f', ALT), "\x1b[102;3u"),
             (typed('F', ALT | SHIFT), "\x1b[102;4u"),
             (typed(' ', CTRL), "\x1b[32;5u"),
+            // Shift doesn't change what these type, so it would be lost in the text.
+            (typed(' ', SHIFT), "\x1b[32;2u"),
+            (typed('漢', SHIFT), "\x1b[28450;2u"),
             (KeyEvent::new(KeyCode::Enter, SHIFT), "\x1b[13;2u"),
             (KeyEvent::new(KeyCode::Up, CTRL), "\x1b[1;5A"),
             // A key is named by what it types without Shift.
             (typed('!', ALT), "\x1b[49;4u"),
             (typed('_', CTRL), "\x1b[45;6u"),
             (KeyCode::F(13).into(), "\x1b[57376u"),
+            (KeyCode::ScrollLock.into(), "\x1b[57359u"),
+            (KeyCode::PrintScreen.into(), "\x1b[57361u"),
             (KeyCode::Pause.into(), "\x1b[57362u"),
         ],
     );
@@ -170,6 +178,10 @@ fn what_the_outer_terminal_can_only_report_with_enhanced_keys_gets_its_legacy_fo
             (typed('1', ALT | SHIFT), "\x1b!"),
             (typed('-', CTRL | SHIFT), "\x1f"),
             (typed('\\', CTRL), "\x1c"),
+            // Ghostty tells these from Esc, Tab and Enter, whose bytes a plain terminal sends.
+            (typed('[', CTRL), "\x1b[91;5u"),
+            (typed('i', CTRL), "\x1b[105;5u"),
+            (typed('m', CTRL), "\x1b[109;5u"),
             // These have no legacy form of their own. Ghostty sends them like this.
             (typed('i', CTRL | SHIFT), "\x1b[105;6u"),
             (KeyEvent::new(KeyCode::Enter, CTRL), "\x1b[27;5;13~"),
@@ -229,7 +241,6 @@ fn a_key_that_no_program_could_be_told_of_sends_nothing() {
         for key in [
             KeyCode::Null.into(),
             KeyCode::F(30).into(),
-            KeyCode::Menu.into(),
             KeyCode::Media(MediaKeyCode::PlayPause).into(),
             KeyCode::Modifier(ModifierKeyCode::LeftShift).into(),
             // It isn't an `a`.
@@ -238,6 +249,11 @@ fn a_key_that_no_program_could_be_told_of_sends_nothing() {
         ] {
             assert_eq!(sent(modes, key), "", "{key:?} after {modes:?}");
         }
+    }
+    // Each of these has a form for only one kind of program.
+    assert_eq!(sent(DISAMBIGUATE, KeyCode::Menu), "");
+    for key in [KeyCode::ScrollLock, KeyCode::PrintScreen, KeyCode::Pause] {
+        assert_eq!(sent("", key), "", "{key:?}");
     }
 }
 

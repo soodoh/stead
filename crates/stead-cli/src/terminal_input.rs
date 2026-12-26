@@ -235,7 +235,7 @@ struct Character {
     unshifted: char,
     /// What it types with those that are held, except for Ctrl and Alt.
     text: char,
-    /// Shift, if it takes that to type this.
+    /// Shift, if it takes that to type this rather than what the key types without it.
     shift: Mods,
 }
 
@@ -253,7 +253,7 @@ impl Character {
                 key,
                 unshifted: plain,
                 text: if is_shifted { shifted } else { plain },
-                shift: shift(is_shifted),
+                shift: shift(is_shifted && plain != shifted),
             };
         }
         let lower = single(typed.to_lowercase()).unwrap_or(typed);
@@ -266,7 +266,7 @@ impl Character {
             key: letter.copied().unwrap_or(Key::Unidentified),
             unshifted: lower,
             text: if is_upper { upper } else { lower },
-            shift: shift(is_shifted),
+            shift: shift(is_shifted && lower != upper),
         }
     }
 }
@@ -346,11 +346,13 @@ fn named_key(code: KeyCode) -> Option<Key> {
         }
         KeyCode::Esc => Key::Escape,
         KeyCode::PrintScreen => Key::PrintScreen,
+        KeyCode::ScrollLock => Key::ScrollLock,
         KeyCode::Pause => Key::Pause,
+        KeyCode::Menu => Key::ContextMenu,
         KeyCode::KeypadBegin => Key::NumpadBegin,
-        // Ghostty tells no program of the media keys and the menu key. The lock keys and the
-        // modifiers alone are only reported by an outer terminal that is asked for every key,
-        // which `stead` doesn't.
+        // Ghostty tells no program of the media keys. Caps Lock, Num Lock and the modifiers alone
+        // are only reported by an outer terminal that is asked for every key, which `stead`
+        // doesn't.
         _ => return None,
     })
 }
