@@ -40,6 +40,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::connections::{Clock, ConnectionId, ViewSink};
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
+use crate::database::open_items::{self, OpenItemsError, TerminalPlacement};
 use crate::database::terminals::{self as db_terminals, StoredTerminal, TerminalCommand};
 use crate::database::{Database, dedupe, projects as db_projects, threads as db_threads};
 use crate::paths::Paths;
@@ -106,7 +107,31 @@ pub struct SpawnTerminal {
     pub on_exit: TerminalOnExit,
     /// Initial PTY size. Defaults to 80x24 when `None`.
     pub size: Option<TerminalSize>,
+    /// Optional placement in the Thread's Open items layout, applied atomically when the Terminal
+    /// is created. Refused for ephemeral Terminals or without a `thread_id`.
+    pub placement: Option<TerminalPlacement>,
     /// Optional callback invoked once the Terminal ends.
+    pub on_ended: Option<OnEnded>,
+}
+
+/// Parameters to spawn a Project's Worktree setup command as a Terminal opened in a new Tab in
+/// Open items.
+pub struct SpawnWorktreeSetup {
+    /// The Project this Worktree belongs to.
+    pub project_id: ProjectId,
+    /// The Thread whose Worktree is being set up.
+    pub thread_id: ThreadId,
+    /// The Worktree's absolute directory on disk.
+    pub cwd: PathBuf,
+    /// The `worktree.setup_command` shell string, run via `<shell> -lc <command>`.
+    pub command: String,
+    /// What happens when the setup command exits (`Keep` by default so output stays visible).
+    pub on_exit: TerminalOnExit,
+    /// Optional name for the setup Tab.
+    pub tab_name: Option<String>,
+    /// Initial PTY size. Defaults to 80x24 when `None`.
+    pub size: Option<TerminalSize>,
+    /// Optional callback invoked once the setup command ends.
     pub on_ended: Option<OnEnded>,
 }
 
@@ -801,8 +826,31 @@ fn mark_incompatible(
 }
 
 impl Terminals {
+    /// Spawns a Worktree setup command as a non-ephemeral Terminal and opens it as a new Tab in
+    /// its Thread's Open items layout atomically.
+    pub fn spawn_worktree_setup(
+        &self,
+        request: SpawnWorktreeSetup,
+    ) -> Result<TerminalRecord, RequestError> {
+        self.spawn(SpawnTerminal {
+            project_id: Some(request.project_id),
+            thread_id: Some(request.thread_id),
+            cwd: request.cwd,
+            kind: TerminalKind::Command,
+            command: TerminalCommand::ShellCommand {
+                command: request.command,
+            },
+            ephemeral: false,
+            on_exit: request.on_exit,
+            size: request.size,
+            placement: Some(TerminalPlacement::worktree_setup(request.tab_name)),
+            on_ended: request.on_ended,
+        })
+    }
+
     /// Spawns a new Terminal (persisted non-ephemeral or in-memory ephemeral) backed by a real
-    /// PTY `steady hold` holder.
+    /// PTY `steady hold` holder. When `request.placement` is set, the Terminal row, Open items
+    /// entry, and Thread layout update commit atomically in one transaction.
     pub fn spawn(&self, request: SpawnTerminal) -> Result<TerminalRecord, RequestError> {
         validate_spawn(&self.inner.context.database, &request)?;
         let _holding_off = self.inner.context.upgrader.hold_off();
@@ -878,27 +926,36 @@ impl Terminals {
             holder_id: Some(holder_id.clone()),
         });
         let holder = spawning_holder(&holder_id, &terminal_id, &paths);
-        let to_create = stored.clone();
-        // From here on clients know of it. One that attaches already waits until it has started.
-        let _guard = self.begin_start(terminal_id.clone());
-        self.inner.entries().insert(
-            terminal_id.clone(),
-            TerminalEntry::Starting(ParkedViews::new(size, Vec::new())),
-        );
-        self.inner
+        let preflight_project = stored.as_ref().map(|s| s.project_id.clone());
+        let preflight_thread = stored.as_ref().and_then(|s| s.thread_id.clone());
+        let preflight_tid = terminal_id.clone();
+        let preflight_placement = request.placement.clone();
+        // Pre-flight Open items & placement validation before forking the holder, and register the
+        // holder row first so a crash mid-spawn leaves an owned holder for recovery to clean up.
+        // The Terminal row, Open items entry, and layout edit commit only AFTER the holder spawns,
+        // so a failed spawn never publishes a ghost Terminal or alters split weights.
+        let preflight = self
+            .inner
             .context
             .database
-            .write(move |tx| {
-                holders::insert(tx, &holder)?;
-                match &to_create {
-                    Some(stored) => db_terminals::create(tx, stored, now),
-                    None => Ok(()),
+            .write(move |tx| -> rusqlite::Result<Result<(), RequestError>> {
+                if let Some(project_id) = &preflight_project
+                    && let Err(error) = open_items::check_terminal_open(
+                        tx,
+                        project_id,
+                        preflight_thread.as_ref(),
+                        &preflight_tid,
+                        preflight_placement,
+                        now,
+                    )?
+                {
+                    return Ok(Err(open_items_error_to_request_error(error)));
                 }
+                holders::insert(tx, &holder)?;
+                Ok(Ok(()))
             })
-            .map_err(|error| {
-                self.inner.entries().remove(&terminal_id);
-                spawn_failed(format!("cannot persist Terminal: {error}"))
-            })?;
+            .map_err(|error| spawn_failed(format!("cannot register Terminal holder: {error}")))?;
+        preflight?;
 
         let holder_request = HolderSpawnRequest::new(
             &self.inner.context.steady_binary,
@@ -906,55 +963,88 @@ impl Terminals {
             paths,
             spawn_spec,
         );
-        let started = HolderClient::spawn(&holder_request)
-            .map_err(|error| format!("cannot spawn PTY holder: {error}"))
-            .and_then(|(client, spawned)| {
-                let version = client.protocol_version();
-                let id = holder_id.clone();
-                let tid = terminal_id.clone();
-                let ephemeral = request.ephemeral.then(|| record.clone());
-                let still_exists = self
-                    .inner
-                    .context
-                    .database
-                    .write(move |tx| {
-                        if ephemeral.is_none() && db_terminals::get(tx, &tid)?.is_none() {
-                            return Ok(false);
+        let (client, spawned) = match HolderClient::spawn(&holder_request) {
+            Ok(started) => started,
+            Err(error) => {
+                self.abandon_holder(holder_id);
+                return Err(spawn_failed(format!("cannot spawn PTY holder: {error}")));
+            }
+        };
+
+        // From here on clients may learn of the Terminal from the Environment index. Any attach
+        // waits until `register_runner` finishes.
+        let _guard = self.begin_start(terminal_id.clone());
+        self.inner.entries().insert(
+            terminal_id.clone(),
+            TerminalEntry::Starting(ParkedViews::new(size, Vec::new())),
+        );
+        let version = client.protocol_version();
+        let id = holder_id.clone();
+        let to_create = stored.clone();
+        let placement = request.placement;
+        let ephemeral = request.ephemeral.then(|| record.clone());
+        let committed = self
+            .inner
+            .context
+            .database
+            .write(move |tx| -> rusqlite::Result<Result<(), RequestError>> {
+                match &to_create {
+                    Some(stored) => {
+                        let opened = open_items::open_terminal_atomically(
+                            tx,
+                            &stored.project_id,
+                            stored.thread_id.as_ref(),
+                            &stored.id,
+                            placement,
+                            now,
+                            |tx| db_terminals::insert_and_publish(tx, stored, now),
+                        )?;
+                        if let Err(error) = opened {
+                            return Ok(Err(open_items_error_to_request_error(error)));
                         }
-                        holders::started(tx, &id, spawned.pid)?;
-                        holders::answered(tx, &id, version)?;
+                    }
+                    None => {
                         if let Some(record) = &ephemeral {
                             db_terminals::publish_record(tx, record, now)?;
                         }
-                        Ok(true)
-                    })
-                    .map_err(|error| format!("cannot record spawned Terminal: {error}"))?;
-                if !still_exists {
-                    client.close();
-                    return Err("its Project or Thread was deleted".to_owned());
+                    }
                 }
-                self.inner
-                    .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
-                        context: Arc::clone(&self.inner.context),
-                        client,
-                        holder_id: holder_id.clone(),
-                        holder_paths: spawned.paths,
-                        acked_cursor: 0,
-                        exit_seq: None,
-                        record: record.clone(),
-                        stored,
-                        initial_views,
-                        detached_since: request.ephemeral.then_some(now),
-                        on_ended: request.on_ended,
-                        on_finish,
-                    })
-                    .map_err(|error| format!("cannot start Terminal runner: {error}"))
-            });
-        if let Err(message) = started {
+                holders::started(tx, &id, spawned.pid)?;
+                holders::answered(tx, &id, version)?;
+                Ok(Ok(()))
+            })
+            .map_err(|error| spawn_failed(format!("cannot record spawned Terminal: {error}")))
+            .and_then(|result| result);
+        if let Err(error) = committed {
+            client.close();
+            self.inner.entries().remove(&terminal_id);
+            self.abandon_holder(holder_id);
+            return Err(error);
+        }
+
+        if let Err(error) =
+            self.inner
+                .register_runner(terminal_id.clone(), |initial_views, on_finish| RunnerInit {
+                    context: Arc::clone(&self.inner.context),
+                    client,
+                    holder_id: holder_id.clone(),
+                    holder_paths: spawned.paths,
+                    acked_cursor: 0,
+                    exit_seq: None,
+                    record: record.clone(),
+                    stored,
+                    initial_views,
+                    detached_since: request.ephemeral.then_some(now),
+                    on_ended: request.on_ended,
+                    on_finish,
+                })
+        {
             self.inner.entries().remove(&terminal_id);
             let _ = self.delete_closed(&terminal_id);
             self.abandon_holder(holder_id);
-            return Err(spawn_failed(message));
+            return Err(spawn_failed(format!(
+                "cannot start Terminal runner: {error}"
+            )));
         }
         Ok(record)
     }
@@ -1529,6 +1619,17 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
             "a sign_in Terminal must be ephemeral".to_owned(),
         ));
     }
+    if request.ephemeral && request.placement.is_some() {
+        return Err(spawn_failed(
+            "an ephemeral Terminal cannot be placed in Open items".to_owned(),
+        ));
+    }
+    if request.placement.is_some() && request.thread_id.is_none() {
+        return Err(RequestError {
+            code: ErrorCode::UnknownThread,
+            message: "placing a Terminal in a layout requires a Thread".to_owned(),
+        });
+    }
     if !request.ephemeral && request.project_id.is_none() {
         return Err(RequestError {
             code: ErrorCode::UnknownProject,
@@ -1557,16 +1658,42 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
                 message: "there is no such Thread".to_owned(),
             });
         };
-        if let (Some(thread_project), Some(req_project)) = (&thread.project_id, &request.project_id)
-            && thread_project != req_project
+        if (!request.ephemeral && thread.project_id.as_ref() != request.project_id.as_ref())
+            || matches!(
+                (&thread.project_id, &request.project_id),
+                (Some(thread_project), Some(req_project)) if thread_project != req_project
+            )
         {
             return Err(RequestError {
                 code: ErrorCode::UnknownThread,
-                message: "the Thread belongs to another Project".to_owned(),
+                message: "the Thread does not belong to this Project".to_owned(),
             });
         }
     }
     Ok(())
+}
+
+fn open_items_error_to_request_error(error: OpenItemsError) -> RequestError {
+    let code = match &error {
+        OpenItemsError::UnknownProject(_) => ErrorCode::UnknownProject,
+        OpenItemsError::UnknownThread(_)
+        | OpenItemsError::PlacementRequiresThread
+        | OpenItemsError::ThreadNotOpen(_) => ErrorCode::UnknownThread,
+        OpenItemsError::UnknownTerminal(_)
+        | OpenItemsError::OpRefused(stead_protocol::layout::LayoutRefusal::UnknownTerminal(_)) => {
+            ErrorCode::UnknownTerminal
+        }
+        OpenItemsError::RevisionConflict { .. }
+        | OpenItemsError::InvalidLayout(_)
+        | OpenItemsError::OpRefused(_)
+        | OpenItemsError::ClientEditRefused(_)
+        | OpenItemsError::InvalidRevision(_)
+        | OpenItemsError::RecordTooLarge => ErrorCode::TerminalSpawnFailed,
+    };
+    RequestError {
+        code,
+        message: error.to_string(),
+    }
 }
 
 struct SpawnLaunch<'a> {

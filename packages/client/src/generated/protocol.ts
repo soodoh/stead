@@ -749,6 +749,27 @@ export type Nonce = string;
 export type NoticeLevel = "info" | "warning" | "error";
 
 /**
+ * A Project's Open items in the Environment index, under [`OPEN_ITEMS_RECORD_KIND`].
+ */
+export type OpenItemsRecord = { 
+/**
+ * The Project these Open items belong to.
+ */
+project_id: ProjectId, 
+/**
+ * Open Threads in this Project, in order.
+ */
+threads: Array<ThreadId>, 
+/**
+ * Open non-ephemeral Terminals in this Project, in order.
+ */
+terminals: Array<TerminalId>, 
+/**
+ * Each open Thread's Tab and Pane layout, keyed by Thread id.
+ */
+layouts: { [key in ThreadId]: ThreadLayout }, };
+
+/**
  * How an item reached the Thread log.
  */
 export type Origin = "live" | "external" | "migrated";

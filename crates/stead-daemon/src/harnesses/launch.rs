@@ -903,6 +903,7 @@ mod tests {
                         plan_mode: false,
                         parent: None,
                     },
+                    now,
                 )?;
                 harness_sessions::create_first(tx, &thread_id)?;
                 tx.execute(
@@ -1216,6 +1217,7 @@ mod tests {
                         plan_mode: false,
                         parent: None,
                     },
+                    now,
                 )?;
                 harness_sessions::create_first(tx, &thread_id)?;
                 tx.execute(
@@ -1668,6 +1670,7 @@ mod tests {
                         plan_mode: false,
                         parent: None,
                     },
+                    now,
                 )?;
                 harness_sessions::create_first(tx, &thread_id)?;
                 tx.execute(

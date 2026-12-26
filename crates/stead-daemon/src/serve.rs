@@ -184,12 +184,13 @@ pub fn start_in_process(
         .spawn(move || startup::run(&mut steady))
         .map_err(failed("start"))?;
     // The sender is dropped without a message when the start fails.
-    if let Ok((terminals, view_activity)) = listens.recv() {
+    if let Ok(handles) = listens.recv() {
         return Ok(RunningSteady {
             socket: paths.socket(),
             stopping,
-            terminals,
-            view_activity,
+            database: handles.database,
+            terminals: handles.terminals,
+            view_activity: handles.view_activity,
             thread: Some(thread),
         });
     }
@@ -207,12 +208,18 @@ pub fn start_in_process(
 pub struct RunningSteady {
     socket: PathBuf,
     stopping: Arc<AtomicBool>,
+    database: Arc<Database>,
     terminals: Arc<Terminals>,
     view_activity: Arc<ViewActivityTracker>,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl RunningSteady {
+    /// Handle to this Steady's [`Database`], for tests and in-process callers.
+    pub fn database(&self) -> &Arc<Database> {
+        &self.database
+    }
+
     /// Handle to this Steady's [`Terminals`] manager, for tests and in-process callers.
     pub fn terminals(&self) -> &Arc<Terminals> {
         &self.terminals
@@ -234,6 +241,13 @@ impl Drop for RunningSteady {
             let _ = thread.join();
         }
     }
+}
+
+/// Handles handed back once [`start_in_process`] is accepting connections.
+struct StartedHandles {
+    database: Arc<Database>,
+    terminals: Arc<Terminals>,
+    view_activity: Arc<ViewActivityTracker>,
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
@@ -264,7 +278,7 @@ struct Steady {
     paths: Paths,
     options: Options,
     /// Told once connections are accepted.
-    listening: Option<Sender<(Arc<Terminals>, Arc<ViewActivityTracker>)>>,
+    listening: Option<Sender<StartedHandles>>,
     stopping: Arc<AtomicBool>,
     /// Changes the log's level, if this Steady has the log. Taken by the settings.
     log_level: Option<LevelHandle>,
@@ -449,7 +463,10 @@ impl Recovery for Steady {
         let profiles = self.profiles().current();
         let now = (self.options.clock)();
         database
-            .write(move |tx| crate::threads::index::publish_all(tx, &profiles, now))
+            .write(move |tx| {
+                crate::threads::index::publish_all(tx, &profiles, now)?;
+                crate::database::open_items::publish_all(tx, now)
+            })
             .map_err(io::Error::other)
     }
 
@@ -499,7 +516,11 @@ impl Recovery for Steady {
         let listener = self.upgrader.listen(listener);
         tracing::info!(socket = %socket.display(), inherited = is_inherited, "listening");
         if let Some(listening) = self.listening.take() {
-            let _ = listening.send((terminals, Arc::clone(&self.view_activity)));
+            let _ = listening.send(StartedHandles {
+                database: Arc::clone(database),
+                terminals,
+                view_activity: Arc::clone(&self.view_activity),
+            });
         }
         listener::serve(listener, &self.upgrader, effective_uid(), &mut handler)
     }

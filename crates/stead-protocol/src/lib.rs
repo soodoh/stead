@@ -18,6 +18,7 @@
 //! through, [`environment_index`] holds the Environment index's records, [`settings`] holds the
 //! one about Steady's settings and what changes them, [`project`] holds a Project's metadata,
 //! [`git_status`] holds a Project's or Thread directory's live git status,
+//! [`open_items`] holds a Project's open Threads, open Terminals, and per-Thread layouts,
 //! [`thread`] holds a Thread's metadata, [`terminal`] holds what names and measures a Terminal,
 //! and [`server`] holds the server session, the sans-IO state machine that Steady core runs for
 //! each connection. [`client`] holds its counterpart, the client session core that `stead-client`
@@ -42,6 +43,7 @@ pub mod git_status;
 pub mod handshake;
 pub mod keepalive;
 pub mod layout;
+pub mod open_items;
 pub mod project;
 pub mod request;
 pub mod server;
