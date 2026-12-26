@@ -150,6 +150,12 @@ fn prompt_marks_on_soft_wrapped_lines_survive() {
         format!("{PROMPT}$ {INPUT}12345\u{6f22}\r\n{OUTPUT}src"),
         // Output that wraps into a prompt.
         format!("123456789{PROMPT}$ {INPUT}ls"),
+        // Unmarked output that wraps onto a row where a prompt starts without moving, over a
+        // narrow character and over a wide one.
+        "abc%       \r \r\x1b]133;P;k=i\x07$ ".to_owned(),
+        "abc%       \r \r\x1b]133;P;k=i\x07\u{6f22} ".to_owned(),
+        "abcdefg\x1b]133;P;k=i\x07\u{6f22}$ ".to_owned(),
+        "abc%       \r \r\x1b]133;P;k=i\x07$ \x1b[4h".to_owned(),
     ] {
         assert_marks_replay(8, 4, &bytes, "\r\nmore");
     }
@@ -199,6 +205,8 @@ fn output_after_a_replay_is_marked_as_it_would_have_been() {
         // With half a sequence still to come.
         format!("{PROMPT}$ {INPUT}ec\x1b]133;C"),
         format!("{PROMPT}$ {INPUT}ec\x1b]2;title"),
+        // With a long sequence still to come.
+        format!("{PROMPT}$ {INPUT}ec\x1b]52;c;{}", "A".repeat(900 * 1024)),
         // On the alternate screen.
         format!("\x1b[?1049h{PROMPT}$ {INPUT}"),
     ] {

@@ -1,8 +1,9 @@
 //! The `OSC 133` marks of a snapshot. libghostty-vt's formatter writes none, so
 //! [`Emulator::snapshot`] writes them between the text it formats.
 //!
-//! These sequences move nothing: `P` starts prompt text and marks the cursor's row, `B` starts
-//! input, `I` starts input that ends at the next newline or wrap, and `D` starts output. `A` isn't
+//! These sequences don't move the cursor: `P` starts prompt text and marks the cursor's row, `B`
+//! starts input, `I` starts input that the next newline ends, and `D` starts output. `C` also
+//! starts output, and takes the row's mark off when the cursor is in the first column. `A` isn't
 //! used, because it can move to a new line.
 
 use libghostty_vt::mode::Mode;
@@ -20,7 +21,8 @@ enum Semantic {
     Output,
     Prompt,
     Input,
-    /// Input that the next newline or wrap turns into output, without marking the row it goes to.
+    /// Input that the next newline turns into output. Neither that newline nor a wrap marks the row
+    /// it goes to.
     InputToEndOfLine,
 }
 
@@ -79,11 +81,10 @@ impl Pen {
                 continue;
             }
             // The replay prints neither the second half of a wide character nor a blank, and it
-            // erases a cell that only has a background colour, whatever the content.
+            // erases a cell that only has a background colour, whatever the content. Such a cell
+            // has no text either.
             if matches!(cell.wide()?, CellWide::SpacerHead | CellWide::SpacerTail)
-                || cell.content_tag()? != CellContentTag::Codepoint
-                    && cell.content_tag()? != CellContentTag::CodepointGrapheme
-                || cell.content_tag()? == CellContentTag::Codepoint && !cell.has_text()?
+                || !cell.has_text()?
             {
                 continue;
             }
@@ -92,7 +93,15 @@ impl Pen {
             if wraps && mark.is_none() && wanted == Semantic::Input {
                 wanted = Semantic::InputToEndOfLine;
             }
-            if !self.content.prints_as(wanted) {
+            if wraps && wanted == Semantic::Prompt && previous.is_none() {
+                // `P` would mark the row before, which has no mark. So wrap onto this row as
+                // output, and write its first cell again as prompt text.
+                rows.write_rows_before(row, continued)?;
+                self.set(&mut rows.replay, Semantic::Output, None);
+                rows.wrap_onto(row)?;
+                self.set(&mut rows.replay, wanted, mark);
+                self.row_mark = Some(mark.unwrap_or(LineMark::PromptContinuation));
+            } else if !self.content.prints_as(wanted) {
                 match emulator.last_printed_before(x, row)? {
                     Some(column) => rows.write_through(row, column)?,
                     None => rows.write_rows_before(row, continued)?,
@@ -132,7 +141,7 @@ impl Pen {
         }
     }
 
-    /// Ends the output of a row whose newline comes next, which would otherwise mark the next row.
+    /// Starts output before the newline that ends a row, which would otherwise mark the next row.
     pub(crate) fn end_line(&mut self, replay: &mut Vec<u8>) {
         self.set(replay, Semantic::Output, None);
     }
@@ -236,8 +245,8 @@ impl Emulator {
     /// What the program's next text would be. libghostty-vt doesn't tell, so a copy of the terminal
     /// prints some and is asked what it got.
     fn cursor_semantic(&self) -> Result<Semantic, Error> {
-        // On the primary screen it says whether the cursor's row is marked or the content isn't
-        // output, which spares the copy.
+        // On the primary screen, a cursor that isn't at a prompt prints output, which spares the
+        // copy.
         if self.terminal.active_screen()? == Screen::Primary
             && !self.terminal.is_cursor_at_prompt()?
         {

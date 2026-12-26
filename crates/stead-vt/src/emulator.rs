@@ -161,10 +161,12 @@ impl Emulator {
     /// emoji may change width in a row where the program turned grapheme clustering on or off
     /// midway.
     ///
-    /// `OSC 133` marks and the content of each cell are replayed, except where a program moved the
-    /// cursor about to draw a prompt. A row that holds prompt text without a mark can come back
-    /// marked as a continuation, as can the cursor's row while the program is still writing a
-    /// prompt. Inside an unfinished sequence over 1 MiB, the text that follows counts as output.
+    /// `OSC 133` marks and the content of each cell are replayed, with these exceptions:
+    /// - a row without a mark can come back marked as a continuation when it holds prompt text, or
+    ///   when the cursor is on it and would print prompt text. A program gets there by moving the
+    ///   cursor while it writes a prompt;
+    /// - the blank that a wide character leaves when it wraps can change its content;
+    /// - inside an unfinished sequence over 1 MiB, the text that follows counts as output.
     ///
     /// Reading the scrollback decompresses it, so call [`Self::compress_step`] again once idle.
     pub fn snapshot(&mut self) -> Result<Vec<u8>, Error> {
@@ -200,6 +202,8 @@ impl Emulator {
     fn format_screen(&mut self, marks: bool) -> Result<Vec<u8>, Error> {
         // The formatter restores modes before text, so some would change how the text replays.
         let mut overrides = vec![
+            // `Rows::wrap_onto` writes a cell twice, which would otherwise push the text along.
+            (Mode::INSERT, false),
             // With autowrap off, every soft-wrapped line would be cut at the right margin.
             (Mode::WRAPAROUND, true),
             // `format_rows` turns this on for the rows that need it.
@@ -227,6 +231,9 @@ impl Emulator {
             self.terminal.set_mode(mode, !value)?;
         }
         let mut formatted = formatted?;
+        if overridden.contains(&Mode::INSERT) {
+            formatted.extend_from_slice(b"\x1b[4h");
+        }
         if overridden.contains(&Mode::WRAPAROUND) {
             formatted.extend_from_slice(b"\x1b[?7l");
         }
@@ -566,6 +573,18 @@ impl Rows<'_> {
                 line: row,
                 column: column + 1,
             }
+        };
+        Ok(())
+    }
+
+    /// Writes the first cell of `row`, which the row before wraps onto, and goes back to write
+    /// `row` from its start.
+    pub(crate) fn wrap_onto(&mut self, row: u32) -> Result<(), Error> {
+        self.write_through(row, 0)?;
+        self.replay.push(b'\r');
+        self.start = Position {
+            line: row,
+            column: 0,
         };
         Ok(())
     }
