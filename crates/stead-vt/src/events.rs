@@ -4,8 +4,9 @@ use libghostty_vt::Terminal;
 use libghostty_vt::effect::{
     ClipboardWrite, ClipboardWriteError, ConformanceLevel, DeviceAttributeFeature,
     DeviceAttributes, DeviceType, OnBell, OnClipboardWrite, OnColorScheme, OnDeviceAttributes,
-    OnPtyWrite, OnPwdChanged, OnReset, OnSize, OnTitleChanged, PrimaryDeviceAttributes, Replied,
-    SecondaryDeviceAttributes, TertiaryDeviceAttributes,
+    OnPtyWrite, OnPwdChanged, OnReset, OnSemanticPrompt, OnSize, OnTitleChanged,
+    PrimaryDeviceAttributes, Replied, SecondaryDeviceAttributes, SemanticPrompt,
+    TertiaryDeviceAttributes,
 };
 use libghostty_vt::report::{ColorScheme, SizeReportSize};
 
@@ -83,6 +84,9 @@ pub(crate) struct Effects {
     replying: bool,
     replies: Vec<u8>,
     scheme: ColourScheme,
+    /// Whether the program ever sent an `OSC 133` mark. A snapshot of one that didn't has none to
+    /// write.
+    pub(crate) sent_prompt_marks: bool,
 }
 
 impl Effects {
@@ -98,7 +102,8 @@ impl Effects {
             .with_on_pty_write()?
             .with_on_device_attributes()?
             .with_on_color_scheme()?
-            .with_on_size()?;
+            .with_on_size()?
+            .with_on_semantic_prompt()?;
         Ok(())
     }
 
@@ -141,6 +146,12 @@ impl OnReset for Effects {
         // A reset clears these two without reporting that they changed.
         self.events.push(Event::Title(String::new()));
         self.events.push(Event::WorkingDirectory(String::new()));
+    }
+}
+
+impl OnSemanticPrompt for Effects {
+    fn on_semantic_prompt<'t>(&mut self, _terminal: &'t Terminal<'_>, _event: SemanticPrompt<'t>) {
+        self.sent_prompt_marks = true;
     }
 }
 
