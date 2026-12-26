@@ -48,13 +48,12 @@ fn look_back(messages: &[Message]) -> (Option<(usize, &Body)>, Option<i64>) {
     (None, waiting)
 }
 
-/// Whether a message is a written non-overflow automatic compaction summary, whose run goes on
-/// past a preceding answer step.
-fn continues_answer(body: &Body) -> bool {
+/// Whether a message is a written non-overflow automatic compaction summary.
+fn is_non_overflow_auto(body: &Body) -> bool {
     matches!(
         body,
         Body::SummaryInRun {
-            continues_answer: true,
+            non_overflow_auto: true,
             ..
         }
     )
@@ -73,7 +72,7 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
                     || waiting.is_some()
                     || messages[index + 1..]
                         .iter()
-                        .any(|message| continues_answer(&message.body))
+                        .any(|message| is_non_overflow_auto(&message.body))
             }
         },
         // Its run ended here, or at a compaction it did next, so only what came after it still
@@ -826,18 +825,17 @@ impl Teller<'_> {
             // an answer holds the Turn open the same way until the run's next step or until the
             // session stops being written. The summary step of a compaction the user asked
             // for ends the Turn itself where the run ended at it.
-            let continued_here = open
-                && continues_answer(&message.body)
-                && last_step.is_some_and(|step| is_answer(step) && stopped_at(step).is_none());
+            let after_live_answer =
+                last_step.is_some_and(|step| is_answer(step) && stopped_at(step).is_none());
+            let continued_here =
+                open && ended.is_none() && after_live_answer && is_non_overflow_auto(&message.body);
             if continued_here {
                 continued_by_summary = true;
             }
             if open && ended.is_none() && (is_in_turn(&message.body) || continued_here) {
-                let include_summary =
-                    last_step.is_some_and(|step| is_answer(step) && stopped_at(step).is_none());
                 let mut later = messages[index + 1..].iter().filter(|message| {
                     turn_part(message).is_some()
-                        || include_summary && continues_answer(&message.body)
+                        || after_live_answer && is_non_overflow_auto(&message.body)
                 });
                 let answer = match &message.body {
                     Body::Assistant(step) if is_answer(step) => Some(step),

@@ -94,22 +94,33 @@ enum V1Kind {
     },
 }
 
+#[derive(Clone, Copy)]
+enum CompactionKind {
+    Asked,
+    Auto {
+        overflow: bool,
+    },
+    /// Missing or non-boolean `auto` field.
+    Other,
+}
+
+impl CompactionKind {
+    fn from_flags(is_asked: bool, is_auto: bool, overflow: bool) -> Self {
+        if is_asked {
+            Self::Asked
+        } else if is_auto {
+            Self::Auto { overflow }
+        } else {
+            Self::Other
+        }
+    }
+}
+
 struct CompactionRequest {
-    /// Whether the user asked for it, rather than opencode, which then goes on with its run.
-    is_asked: bool,
-    /// Whether opencode started it itself (`auto: true`).
-    is_auto: bool,
-    /// Whether it was for a context overflow (`overflow: true`).
-    overflow: bool,
+    kind: CompactionKind,
     /// The first message of those that 1.x keeps after the summary. 1.x saves it even if the
     /// summary step failed, but not if the user stopped it.
     tail_start: Option<String>,
-}
-
-impl CompactionRequest {
-    fn is_non_overflow_auto(&self) -> bool {
-        self.is_auto && !self.overflow
-    }
 }
 
 impl V1Message {
@@ -118,9 +129,11 @@ impl V1Message {
             let request = parts.iter().find(|part| part.data["type"] == "compaction");
             V1Kind::User {
                 request: request.map(|part| CompactionRequest {
-                    is_asked: part.data["auto"] == false,
-                    is_auto: part.data["auto"] == true,
-                    overflow: part.data["overflow"] == true,
+                    kind: CompactionKind::from_flags(
+                        part.data["auto"] == false,
+                        part.data["auto"] == true,
+                        part.data["overflow"] == true,
+                    ),
                     tail_start: part.data["tail_start_id"].as_str().map(str::to_owned),
                 }),
             }
@@ -179,12 +192,14 @@ fn compaction_request<'a>(
 /// before the step.
 fn asked_at(before: &[V1Message], parent: &str) -> Option<i64> {
     let (requesting, request) = compaction_request(before, parent)?;
-    request.is_asked.then_some(requesting.created)
+    matches!(request.kind, CompactionKind::Asked).then_some(requesting.created)
 }
 
 /// Whether a 1.x summary step on `parent` is for a non-overflow automatic compaction.
 fn is_non_overflow_auto(before: &[V1Message], parent: &str) -> bool {
-    compaction_request(before, parent).is_some_and(|(_, request)| request.is_non_overflow_auto())
+    compaction_request(before, parent).is_some_and(|(_, request)| {
+        matches!(request.kind, CompactionKind::Auto { overflow: false })
+    })
 }
 
 /// The request that a 1.x run takes next when its last user message is `parent`, picked from what
@@ -280,7 +295,7 @@ fn read_asked_summary(
         {
             Body::SummaryInRun {
                 ended_at,
-                continues_answer: false,
+                non_overflow_auto: false,
             }
         }
         Some(_) => Body::CompactionEnd { completes },
@@ -378,11 +393,11 @@ pub(super) enum Body {
     },
     /// A summary step of a 1.x compaction that wrote its summary inside a run: one that opencode
     /// started itself, or one that the user asked for after which the run went on. It has no
-    /// event, and shows that the run was still going when it ended. `continues_answer` is set for
-    /// a non-overflow automatic compaction, whose run goes on past a preceding answer step.
+    /// event, and shows that the run was still going when it ended. `non_overflow_auto` is set for
+    /// a non-overflow automatic compaction.
     SummaryInRun {
         ended_at: i64,
-        continues_answer: bool,
+        non_overflow_auto: bool,
     },
     /// One step of the model's answer.
     Assistant(Assistant),
@@ -493,7 +508,7 @@ struct V1Summary {
     wrote_summary: bool,
     /// Whether its compaction request is a non-overflow automatic compaction (`auto: true`,
     /// `overflow != true`).
-    continues_answer: bool,
+    non_overflow_auto: bool,
     /// 1.x's `finish` and `error`, used when decoding an unwritten summary directly from 1.x.
     finish: Option<String>,
     error: Option<Failure>,
@@ -917,7 +932,7 @@ impl<'a> Database<'a> {
                             }
                             AskedSummaryOutcome::SummaryInRun { ended_at } => Body::SummaryInRun {
                                 ended_at: *ended_at,
-                                continues_answer: false,
+                                non_overflow_auto: false,
                             },
                             AskedSummaryOutcome::Quiet | AskedSummaryOutcome::DuplicateSummary => {
                                 Body::Quiet
@@ -996,10 +1011,10 @@ impl<'a> Database<'a> {
                     });
                     let body = match asked {
                         None => {
-                            let continues_answer = message
+                            let non_overflow_auto = message
                                 .summary_on()
                                 .is_some_and(|parent| is_non_overflow_auto(&v1_messages, parent));
-                            v1_body(data, parts, continues_answer)
+                            v1_body(data, parts, non_overflow_auto)
                         }
                         Some((parent, asked_at)) => {
                             asked_summaries.push(AskedSummary {
@@ -1648,9 +1663,11 @@ impl<'a> Database<'a> {
                         requests.entry(part.message.clone())
                     {
                         slot.insert(CompactionRequest {
-                            is_asked: part.is_asked,
-                            is_auto: part.is_auto,
-                            overflow: part.overflow,
+                            kind: CompactionKind::from_flags(
+                                part.is_asked,
+                                part.is_auto,
+                                part.overflow,
+                            ),
                             tail_start: part.tail_start,
                         });
                         if part.is_auto {
@@ -1838,7 +1855,7 @@ impl<'a> Database<'a> {
                     })
                 });
                 let asked = asked_meta.as_ref().map(|asked| asked.asked_at);
-                let continues_answer = asked_meta.is_none()
+                let non_overflow_auto = asked_meta.is_none()
                     && message
                         .summary_parent
                         .as_deref()
@@ -1847,7 +1864,7 @@ impl<'a> Database<'a> {
                     message.id.clone(),
                     V1Summary {
                         wrote_summary,
-                        continues_answer,
+                        non_overflow_auto,
                         finish: message.finish.clone(),
                         error: message.error.clone(),
                         asked: asked_meta,
@@ -1993,7 +2010,7 @@ impl<'a> Database<'a> {
                             && mark_overflow_explained(&mut after_step, target.id)
                         {
                             tracker.mark_summarized_overflow();
-                        } else if !overflow
+                        } else if non_overflow_auto
                             && !is_kept
                             && message.ended.is_some()
                             && tracker.restores_answer_summary()
@@ -2459,7 +2476,7 @@ fn imported_summary_body(v1_row: &V1Row, summary: &V1Summary) -> Body {
             .ended
             .map_or(Body::Quiet, |ended_at| Body::SummaryInRun {
                 ended_at,
-                continues_answer: summary.continues_answer,
+                non_overflow_auto: summary.non_overflow_auto,
             });
     }
     let mut step = Assistant {
@@ -2704,7 +2721,7 @@ impl From<V1Error> for Failure {
     }
 }
 
-fn v1_body(data: Value, parts: Vec<PartRow<Value>>, continues_answer: bool) -> Body {
+fn v1_body(data: Value, parts: Vec<PartRow<Value>>, non_overflow_auto: bool) -> Body {
     #[derive(Deserialize)]
     struct Step {
         finish: Option<String>,
@@ -2754,7 +2771,7 @@ fn v1_body(data: Value, parts: Vec<PartRow<Value>>, continues_answer: bool) -> B
                 error: None,
             }) => completed_at(&data).map_or(Body::Quiet, |ended_at| Body::SummaryInRun {
                 ended_at,
-                continues_answer,
+                non_overflow_auto,
             }),
             Ok(step) => {
                 // A summary step without one is a step of the Turn all the same: it says how the

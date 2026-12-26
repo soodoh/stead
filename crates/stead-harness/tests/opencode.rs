@@ -7487,6 +7487,23 @@ fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
             add_synthetic_to_2x(home, session, cont, at + 3, "Continue");
         }
     };
+    let assert_case = |home: &Home,
+                       main: &NativeSessionId,
+                       layout: Layout,
+                       time: i64,
+                       expected_turns: &str,
+                       expected_listed: Option<Listed>,
+                       label: &str| {
+        if layout == Layout::V1 {
+            set_1x_updated(home, time);
+        }
+        let events = check_session(&home.reader(), main);
+        assert_eq!(turns_from(&events, "first"), expected_turns, "{label}");
+        if let Some(listed) = expected_listed {
+            assert_eq!(listed_as(home, main), listed, "{label}");
+        }
+        assert!(!texts(&events).contains(&"SUMMARY"), "{label}");
+    };
 
     // 1. V1 outside the writing window closes the Turn as the answer did.
     for (with_next, expected) in [(false, "first: completed"), (true, "first next: completed")] {
@@ -7502,21 +7519,14 @@ fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
         if with_next {
             say(&home, &main, "next", time + 20, Layout::V1);
         }
-        set_1x_updated(&home, time);
-        let events = check_session(&home.reader(), &main);
-        assert_eq!(
-            turns_from(&events, "first"),
+        assert_case(
+            &home,
+            &main,
+            Layout::V1,
+            time,
             expected,
-            "with_next: {with_next}"
-        );
-        assert_eq!(
-            listed_as(&home, &main),
-            Listed::Idle,
-            "with_next: {with_next}"
-        );
-        assert!(
-            !texts(&events).contains(&"SUMMARY"),
-            "with_next: {with_next}"
+            Some(Listed::Idle),
+            &format!("with_next: {with_next}"),
         );
     }
 
@@ -7539,18 +7549,14 @@ fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
         );
         say(&home, &main, "next", time + 20, layout);
         answer(&home, &main, "answer", time + 21, layout);
-        if layout == Layout::V1 {
-            set_1x_updated(&home, time);
-        }
-        let events = check_session(&home.reader(), &main);
-        assert_eq!(
-            turns_from(&events, "first"),
+        assert_case(
+            &home,
+            &main,
+            layout,
+            time,
             "first: completed | next: completed",
-            "waking report, {layout:?}"
-        );
-        assert!(
-            !texts(&events).contains(&"SUMMARY"),
-            "waking report, {layout:?}"
+            None,
+            &format!("waking report, {layout:?}"),
         );
 
         // 3. An in-step prompt keeps the post-answer report and compaction in Turn 1.
@@ -7565,27 +7571,18 @@ fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
             layout,
         );
         say(&home, &main, "next", time + 20, layout);
-        if layout == Layout::V1 {
-            set_1x_updated(&home, time);
-        }
-        let events = check_session(&home.reader(), &main);
-        let (expected_turns, expected_listed) = match layout {
-            Layout::V1 => ("first meanwhile next: open", Listed::Written),
-            Layout::Imported => ("first meanwhile next: completed", Listed::Idle),
+        let expected_turns = match layout {
+            Layout::V1 => "first meanwhile next: open",
+            Layout::Imported => "first meanwhile next: completed",
         };
-        assert_eq!(
-            turns_from(&events, "first"),
+        assert_case(
+            &home,
+            &main,
+            layout,
+            time,
             expected_turns,
-            "in-step + report, {layout:?}"
-        );
-        assert_eq!(
-            listed_as(&home, &main),
-            expected_listed,
-            "in-step + report, {layout:?}"
-        );
-        assert!(
-            !texts(&events).contains(&"SUMMARY"),
-            "in-step + report, {layout:?}"
+            Some(open_listed),
+            &format!("in-step + report, {layout:?}"),
         );
 
         // 4. A report after the summary's Continue does not split Turn 1.
@@ -7602,29 +7599,20 @@ fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
             if with_next {
                 say(&home, &main, "next", time + 20, layout);
             }
-            if layout == Layout::V1 {
-                set_1x_updated(&home, time);
-            }
-            let events = check_session(&home.reader(), &main);
             let expected_turns = match (layout, with_next) {
                 (Layout::V1, false) => "first: open",
                 (Layout::V1, true) => "first next: open",
                 (Layout::Imported, false) => "first: completed",
                 (Layout::Imported, true) => "first next: completed",
             };
-            assert_eq!(
-                turns_from(&events, "first"),
+            assert_case(
+                &home,
+                &main,
+                layout,
+                time,
                 expected_turns,
-                "post-summary report, with_next: {with_next}, {layout:?}"
-            );
-            assert_eq!(
-                listed_as(&home, &main),
-                open_listed,
-                "post-summary report, with_next: {with_next}, {layout:?}"
-            );
-            assert!(
-                !texts(&events).contains(&"SUMMARY"),
-                "post-summary report, with_next: {with_next}, {layout:?}"
+                Some(open_listed),
+                &format!("post-summary report, with_next: {with_next}, {layout:?}"),
             );
         }
 
@@ -7646,21 +7634,19 @@ fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
             time + 30,
             layout,
         );
-        if layout == Layout::V1 {
-            set_1x_updated(&home, time);
-        }
-        let events = check_session(&home.reader(), &main);
         let expected_turns = match layout {
             Layout::V1 => "first next: open",
             Layout::Imported => "first next: completed",
         };
-        assert_eq!(
-            turns_from(&events, "first"),
+        assert_case(
+            &home,
+            &main,
+            layout,
+            time,
             expected_turns,
-            "chained, {layout:?}"
+            Some(open_listed),
+            &format!("chained, {layout:?}"),
         );
-        assert_eq!(listed_as(&home, &main), open_listed, "chained, {layout:?}");
-        assert!(!texts(&events).contains(&"SUMMARY"), "chained, {layout:?}");
     }
 
     // 6. A later 2.x idle marker after an imported written auto compaction preserves Completed.
@@ -7674,14 +7660,15 @@ fn a_written_auto_compaction_after_an_answer_edge_cases_match_1x() {
     );
     let marker = json!({"outcome": "interrupted"});
     add_to_2x(&home, &main, "idle", "idle", time + 100, &marker);
-    let events = check_session(&home.reader(), &main);
-    assert_eq!(
-        turns_from(&events, "first"),
+    assert_case(
+        &home,
+        &main,
+        Layout::Imported,
+        time,
         "first: completed",
-        "2x idle marker"
+        Some(Listed::Idle),
+        "2x idle marker",
     );
-    assert_eq!(listed_as(&home, &main), Listed::Idle, "2x idle marker");
-    assert!(!texts(&events).contains(&"SUMMARY"), "2x idle marker");
 
     // 7. Staged and committed reverts starting at `meanwhile` drop the later compaction.
     for revert in [Revert::Staged, Revert::Committed] {
