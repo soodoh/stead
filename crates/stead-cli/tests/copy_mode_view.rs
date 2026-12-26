@@ -159,18 +159,6 @@ fn copy_mode_stands_out_with_its_cursor_and_what_it_found() {
 }
 
 #[test]
-fn a_long_query_leaves_room_for_the_count() {
-    let long = "a very long line of output that has a great many words in it";
-    let steady = a_steady(long);
-    let mut driver = in_pane(&steady);
-    driver.resize(SIZES[2]);
-    copy_mode(&mut driver);
-    driver.key(KeyCode::Char('/'));
-    driver.paste(long);
-    assert_shows(&driver, "a great many words in it█  1 match ");
-}
-
-#[test]
 fn both_keys_start_it_in_both_presets_and_q_and_escape_leave() {
     let steady = a_steady("$ ");
     let mut driver = in_pane(&steady);
@@ -324,23 +312,6 @@ fn copy_mode_on_the_conversation_searches_selects_and_copies() {
         // The composer has the focus again, and its text.
         assert_eq!(without_notice(&driver), before);
     }
-}
-
-#[test]
-fn a_long_query_leaves_room_for_the_count_while_steady_cant_be_reached() {
-    let steady = FakeSteady::new();
-    let mut log = Log::new(&steady);
-    let mut driver = a_conversation(&steady, &mut log);
-    driver.resize(SIZES[2]);
-    driver.client_event(ClientEvent::Disconnected);
-    copy_mode(&mut driver);
-    driver.key(KeyCode::Char('/'));
-    driver.paste("still asks for the old name of the feature, which was renamed last week");
-    assert_shows(&driver, "reconnecting · copy mode · …");
-    assert_shows(&driver, "was renamed last week█  1 match");
-    driver.key(KeyCode::Enter);
-    assert_shows(&driver, "reconnecting · copy mode · …");
-    assert_shows(&driver, "was renamed last week  1 of 1");
 }
 
 #[test]

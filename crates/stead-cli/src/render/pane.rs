@@ -51,7 +51,7 @@ pub(super) fn draw(
     let label = match state {
         _ if let Some(copying) = copying => {
             // Two columns of the edge show at each end, and a space around it.
-            let status = copy_mode::status(copying, edge.width.saturating_sub(6).into());
+            let status = copy_mode::status(copying, edge.width.saturating_sub(6).into(), 0);
             Line::from([vec![" ".into()], status, vec![" ".into()]].concat())
         }
         PaneState::Ended { .. } => " ended ".into(),

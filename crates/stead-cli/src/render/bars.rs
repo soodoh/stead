@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{ACCENT, Shell, width_of};
-use crate::app::{ConnectionState, Hit, Mark, NoticeKind, Toggle, ViewState};
+use crate::app::{ConnectionState, Hit, Mark, Notice, NoticeKind, Toggle, ViewState};
 use crate::keymap::Action;
 use crate::text::{one_line, truncate};
 
@@ -165,6 +165,12 @@ pub(super) fn notice_style(kind: NoticeKind) -> Style {
         NoticeKind::Prompt => Style::new().yellow().bold(),
         NoticeKind::Info => Style::new(),
     }
+}
+
+/// A notice as it goes after what else a header says, where the bottom bar is covered.
+pub(super) fn notice_in_header(notice: &Notice) -> Span<'static> {
+    let text = format!("  {}", one_line(&notice.text));
+    Span::styled(text, notice_style(notice.kind))
 }
 
 /// A part of the bottom bar, and what a click on it does.
