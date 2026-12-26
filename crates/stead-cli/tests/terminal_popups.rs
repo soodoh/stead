@@ -352,6 +352,26 @@ fn a_full_screen_terminal_covers_a_popup_and_leaves_its_program_running() {
 }
 
 #[test]
+fn a_popup_that_ends_under_a_full_screen_terminal_leaves_its_copy_mode_on() {
+    let steady = a_steady_opening("in the popup");
+    let sign_in = TerminalId::new("trm_sign_in");
+    steady.seed_terminal(&sign_in, size(120, 39), "sign in");
+    let mut driver = in_pane(&steady, COMMANDS);
+    prefix(&mut driver, 'g');
+    wait_for_popup(&steady, &mut driver);
+    driver.open_full_screen_terminal(&sign_in, "Sign in");
+    driver.wait_for(is_attached);
+    prefix(&mut driver, '[');
+    steady.delete_index_record("terminal", NEW);
+    driver.wait_for(is_change);
+    // Its keys still select and copy.
+    for key in ['V', 'y'] {
+        driver.key(KeyCode::Char(key));
+    }
+    assert_eq!(driver.copied(), ["sign in"]);
+}
+
+#[test]
 fn a_popup_that_keeps_stays_with_its_output_once_its_program_exits() {
     let steady = a_steady_opening("1 error");
     let mut driver = in_pane(&steady, COMMANDS);
@@ -368,11 +388,22 @@ fn a_popup_that_keeps_stays_with_its_output_once_its_program_exits() {
     // Its keys don't reach the composer.
     driver.key(KeyCode::Char('q'));
     assert_hides(&driver, "› q");
-    driver.key(KeyCode::Char('R'));
-    let restart = RequestBody::TerminalRestart { terminal_id: new() };
-    assert!(steady.wait_for_request(|body| *body == restart).body == restart);
-    driver.key(KeyCode::Char('x'));
+    // Steady can't restart an ephemeral Terminal, so nothing offers it.
+    assert_shows(&driver, "x close");
+    assert_hides(&driver, "restart");
+    // The help starts with the keys of an ended Terminal.
+    prefix(&mut driver, '?');
+    assert_shows(&driver, "Close the Terminal");
+    assert_hides(&driver, "Restart the Terminal");
+    driver.key(KeyCode::Esc);
+    for key in [KeyCode::Char('R'), KeyCode::Enter, KeyCode::Char('x')] {
+        driver.key(key);
+    }
     assert_eq!(asked_until(&steady, 2)[1], close(NEW));
+    // Requests arrive in order, so one to restart would be here by now.
+    let restart = RequestBody::TerminalRestart { terminal_id: new() };
+    let mut requests = steady.requests().into_iter();
+    assert!(!requests.any(|request| request.body == restart));
     assert_hides(&driver, "1 error");
 }
 
@@ -498,6 +529,15 @@ fn a_popup_with_no_thread_and_no_project_names_neither() {
     assert_eq!(asked_until(&steady, 1), [open(bare)]);
     wait_for_popup(&steady, &mut driver);
     assert_at_each_size(&steady, &mut driver, "no_project", "in the popup", POPUP);
+
+    // Nor does a command's, which falls back to `$HOME` in the same way.
+    prefix(&mut driver, 'x');
+    prefix(&mut driver, 'g');
+    let bare = TerminalOpen {
+        thread_id: None,
+        ..popup("lazygit", TerminalOnExit::Close)
+    };
+    assert_eq!(asked_until(&steady, 3)[2], open(bare));
 }
 
 #[test]

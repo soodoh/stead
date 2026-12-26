@@ -92,12 +92,12 @@ pub(super) fn draw_inside(
         PaneState::Ended { reason, .. } => {
             let (screen, end) = with_end(inner);
             draw_screen(frame, state, screen);
-            let keys = [
-                (Action::RestartTerminal, "restart"),
-                (Action::CloseTerminal, "close"),
-            ]
-            .into_iter()
-            .filter_map(|(action, name)| {
+            // Steady can't restart an ephemeral Terminal, which a popup's is.
+            let is_of_popup = view.terminal_popup.and_then(|popup| popup.terminal()) == Some(id);
+            let restart = (!is_of_popup).then_some((Action::RestartTerminal, "restart"));
+            let offered = restart.into_iter();
+            let offered = offered.chain([(Action::CloseTerminal, "close")]);
+            let keys = offered.filter_map(|(action, name)| {
                 let keymap = &view.loaded.keymap;
                 let keys = keymap.keys_for(Context::EndedTerminal, action);
                 (!keys.is_empty()).then(|| format!("{} {name}", keys.join("/")))

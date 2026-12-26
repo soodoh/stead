@@ -202,9 +202,11 @@ impl App {
     /// Takes the popup from the screen.
     pub(super) fn forget_terminal_popup(&mut self) -> Option<TerminalPopup> {
         let popup = self.terminal_popup.take()?;
-        // What was under way was for it.
-        self.copying = None;
-        self.pending = Default::default();
+        // What was under way was for it, unless a full-screen Terminal covers it.
+        if self.full_screen.is_none() {
+            self.copying = None;
+            self.pending = Default::default();
+        }
         Some(popup)
     }
 
@@ -236,17 +238,14 @@ impl App {
             Action::ClosePane | Action::CloseTerminal => {
                 return self.close_terminal_popup().into_iter().collect();
             }
-            Action::RestartTerminal => {
-                let restart = |terminal_id| RequestBody::TerminalRestart { terminal_id };
-                return self.ask_of_terminal(restart).into_iter().collect();
-            }
             Action::Quit => return vec![Effect::Exit(Exit::Quit)],
             Action::Help => self.toggle_help(),
             Action::CopyMode => self.start_copy_mode(),
             Action::EditScrollback => {
                 self.inform("A popup's scrollback can't open in a Tab under it".to_owned());
             }
-            // The others act on what it covers.
+            // The others act on what it covers, or restart its Terminal, which Steady can't do
+            // for an ephemeral one.
             _ => {}
         }
         Vec::new()

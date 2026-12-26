@@ -199,8 +199,16 @@ pub(super) fn help_max_scroll(view: &ViewState<'_>, of: Context, area: Rect) -> 
 
 /// The keys that work in `of`, as lines `width` wide.
 fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
+    // Steady can't restart an ephemeral Terminal, which a popup's is.
+    let restart = view
+        .terminal_popup
+        .map(|_| Action::RestartTerminal.description());
     let groups = view.loaded.keymap.help(of).into_iter();
-    let groups = groups.map(|group| (group.context.to_string(), group.entries));
+    let groups = groups.map(|mut group| {
+        let entries = &mut group.entries;
+        entries.retain(|entry| Some(&entry.description) != restart.as_ref());
+        (group.context.to_string(), group.entries)
+    });
     let copy_mode = ("copy mode".to_owned(), copy_mode::help());
     let own = view.is_copying().then_some(copy_mode);
     let groups: Vec<_> = own.into_iter().chain(groups).collect();
