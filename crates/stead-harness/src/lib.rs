@@ -25,6 +25,7 @@
 //! - [`agy`]: The Antigravity [`AgyAdapter`] (layered on ACP v1) and the [`AgyReader`], which
 //!   reads Antigravity's Harness sessions.
 //! - [`codex`]: The [`CodexReader`] of Codex's rollout files, for Migration.
+//! - [`gemini`]: The read-only [`GeminiReader`] of Gemini CLI's chat files, for Migration.
 //! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
@@ -42,6 +43,7 @@ pub mod command;
 pub mod copilot;
 pub mod driver;
 pub mod event;
+pub mod gemini;
 mod id;
 mod jsonl;
 pub mod launch;
@@ -77,6 +79,7 @@ pub use event::{
     NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
     TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
+pub use gemini::GeminiReader;
 pub use launch::{
     AgyAuth, HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile,
     LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
