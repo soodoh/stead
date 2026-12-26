@@ -347,10 +347,13 @@ pub trait Adapter: Sized {
     ///
     /// - backward-compatible deserialization, such as `#[serde(default)]` on a new field, or
     ///   `#[serde(alias)]` on a renamed one; or
-    /// - a higher version, with a [`restore_state`](Self::restore_state) that still reads the
-    ///   older ones, and a new frozen state of the new version.
+    /// - a higher version, with a new frozen state of it. Steady ends the processes of each older
+    ///   version that [`restore_state`](Self::restore_state) no longer reads.
     ///
-    /// `tests/adapters.rs` checks both against the frozen states in `tests/state_blobs/`.
+    /// `tests/adapters.rs` checks this against the frozen states in `tests/state_blobs/`. It also
+    /// fails when a restored state saves an old value another way, such as under the new name of a
+    /// renamed field, until its entry's `migrate` says that this is meant. Delete the frozen
+    /// states of a version only when `restore_state` is meant to stop reading it.
     const STATE_VERSION: u32;
 
     /// Capabilities statically implemented by this adapter.

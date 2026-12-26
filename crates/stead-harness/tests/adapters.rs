@@ -4,8 +4,8 @@
 //! `state_blobs/<adapter id>/` holds [frozen states](Frozen), which earlier builds saved and this
 //! one has to restore. Never edit or regenerate one for a change to pass. A new one is named
 //! `v<state version>.json`, or `v<state version>-<what it is>.json`, and holds what
-//! [`Adapter::save_state`] returns in the middle of a session, with requests open and work and
-//! commands waiting.
+//! [`Adapter::save_state`] returns in the middle of a session. Together, an adapter's states
+//! have requests open, work running and commands waiting.
 
 mod impl_scan;
 
@@ -200,6 +200,11 @@ fn pi() -> String {
                 open_requests: &[],
                 held_commands: &["c-queued", "c-stop", "c-withdraw"],
             },
+            Frozen {
+                file: "v1-rewinding.json",
+                open_requests: &[],
+                held_commands: &["c-after"],
+            },
         ],
         migrate: |_| {},
     })
@@ -217,7 +222,8 @@ struct Entry<'a, A> {
     /// Every file in the adapter's directory of `state_blobs`.
     frozen: &'a [Frozen],
     /// Rewrites the payload of a frozen state into what this build saves for it, where a
-    /// backward-compatible change saves something in another form.
+    /// backward-compatible change saves something in another form. It gets every state, so it
+    /// leaves one that has the new form as it is.
     migrate: fn(&mut Value),
 }
 
