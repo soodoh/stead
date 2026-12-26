@@ -294,7 +294,7 @@ agy speaks ACP v1 only.
 
 ## Gemini CLI
 
-Read in the published packages. The versions are the ones that were read, not the first to behave like this.
+Read in the published packages or tested, as each line is marked. The versions are the ones that were read or tested, not the first to behave like this.
 
 - **Sessions:** versions before 0.65.0 log a changed history as `$set.messages`, a list of every message. 0.65.0 and newer log a `$patch` or `$rewindTo` instead, and never write a list. **[docs]** 0.62.0, 0.65.0, 0.70.0, 0.74.1
 - **Sessions:** a newer version that resumes a `.json` session goes on in a `.jsonl` beside it and leaves the `.json` there. **[docs]** 0.65.0, 0.74.1
@@ -308,6 +308,8 @@ Read in the published packages. The versions are the ones that were read, not th
 - **Sessions:** a compression removes everything but `<session_context>`, and logs a user message with the summary, the reply "Got it. Thanks for the additional context!" and copies of the latest messages under new ids. **[tested]** 0.65.0, 0.74.1
 - **Sessions:** `/rewind` logs a `$rewindTo` for the chosen message and then removes `<session_context>`. **[tested]** 0.65.0, 0.74.1. When nothing else is left, that is a second `$rewindTo`. **[tested]** 0.74.1
 - **Sessions:** loading a checkpoint (`/resume resume <tag>`, `/restore`) logs the history that it holds under new ids, and removes all that was there, also when the checkpoint is of another session. **[tested]** 0.65.0, 0.74.1 for `/resume`; **[docs]** 0.74.1 for `/restore`
+- **Sessions:** `<session_context>` has the id `d04923d38bb0f6017037e74183378ef4`, a hash of `environment-context`, also after a compression. A loaded checkpoint writes it under a new id, and a checkpoint saved after a `/rewind` can hold none. **[docs]** 0.65.0, 0.70.0, 0.74.1
+- **Sessions:** a reply of the model that has text, thoughts or a call names the model. One that was written from a history, such as a loaded checkpoint, doesn't. **[docs]** 0.65.0, 0.74.1
 - **Sessions:** an `AfterAgent` hook that clears the context starts a second log with the same session id. **[tested]** 0.74.1; **[docs]** 0.65.0
 - **Sessions:** a reply is logged without HTML comments, invisible characters and the space around it. Its copies and updates have them. **[tested]** 0.74.1
 - **Sessions:** a slash command's tool call has the id `<tool>-<ms>-<random hex>`. It is added to the last message if that is a reply, and otherwise gets an empty reply of its own, such as after a notice. **[docs]** 0.65.0, 0.74.1

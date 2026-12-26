@@ -28,6 +28,7 @@ struct Found<'a> {
     lineage: Lineage,
     /// The directory under `chats/` that holds it, for a Subagent's log.
     parent_dir: Option<&'a str>,
+    is_loaded_checkpoint: bool,
 }
 
 pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredSession> {
@@ -42,6 +43,7 @@ pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredS
             discovered,
             lineage: session.chat.as_ref().map(Chat::lineage).unwrap_or_default(),
             parent_dir: session.file.parent_dir.as_deref(),
+            is_loaded_checkpoint: chat::is_loaded_checkpoint(&session.chat),
         };
         sessions.insert(id, found);
     }
@@ -55,6 +57,7 @@ pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredS
     for id in taken_back(&sessions, &owners) {
         sessions.remove(id);
     }
+    flag_subagents_of_loaded_checkpoints(&mut sessions, &owners);
     // The session whose call names each Subagent.
     let spawners: HashMap<String, &str> = sessions
         .iter()
@@ -91,6 +94,32 @@ pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredS
         .into_values()
         .map(|found| found.discovered)
         .collect()
+}
+
+/// Flags the Subagents of each main session that a checkpoint was loaded into, as
+/// [`chat::find`] does where one of them is read.
+fn flag_subagents_of_loaded_checkpoints(
+    sessions: &mut BTreeMap<&str, Found<'_>>,
+    owners: &HashMap<String, &str>,
+) {
+    let dirs: Vec<&str> = owners
+        .iter()
+        .filter(|(_, owner)| {
+            sessions
+                .get(*owner)
+                .is_some_and(|it| it.is_loaded_checkpoint)
+        })
+        .map(|(dir, _)| dir.as_str())
+        .collect();
+    for session in sessions.values_mut() {
+        if session.parent_dir.is_some_and(|dir| dirs.contains(&dir)) {
+            let discovered = &mut session.discovered;
+            discovered.flagged = Some(chat::loaded_checkpoint());
+            discovered.title = None;
+            discovered.created_at = None;
+            discovered.updated_at = None;
+        }
+    }
 }
 
 /// The Subagents that Gemini CLI took back.

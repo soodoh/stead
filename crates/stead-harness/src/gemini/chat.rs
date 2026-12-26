@@ -42,7 +42,12 @@ impl ChatFile {
 }
 
 /// Why a session that a version before 0.65.0 wrote, or a part of it, isn't read.
-const UNSUPPORTED: &str = "a Gemini CLI older than 0.65.0 wrote it, which isn't supported";
+const OLDER_VERSION: &str = "a Gemini CLI older than 0.65.0 wrote it, and only 0.65.0 and newer \
+                             are supported";
+
+/// Why a session into which a checkpoint was loaded isn't read.
+const LOADED_CHECKPOINT: &str = "a saved checkpoint was loaded into it, as with `/resume resume`, \
+                                 and such sessions of Gemini CLI 0.65.0 and newer aren't supported";
 
 /// From the first message that Gemini CLI took back to the next one that it logged, if any.
 pub(super) struct Span {
@@ -118,10 +123,12 @@ pub(super) fn load(path: &Path) -> Result<Chat, ReaderError> {
             chat.apply(record);
         }
     }
-    if chat.metadata.get("sessionId").is_some_and(Value::is_string) {
-        Ok(chat)
-    } else {
+    if !chat.metadata.get("sessionId").is_some_and(Value::is_string) {
         Err(undecodable("it names no session"))
+    } else if chat.has_loaded_checkpoint() {
+        Err(ReaderError::Flagged(loaded_checkpoint()))
+    } else {
+        Ok(chat)
     }
 }
 
@@ -129,6 +136,18 @@ fn text_of(path: &Path) -> Result<String, ReaderError> {
     let bytes = fs::read(path).map_err(|source| ReaderError::io(path, source))?;
     // A write that was cut off can end inside a character, which costs only its line.
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Why a session into which a checkpoint was loaded is flagged, with its Subagents.
+pub(super) fn loaded_checkpoint() -> FlagReason {
+    FlagReason::Unsupported {
+        detail: LOADED_CHECKPOINT.to_owned(),
+    }
+}
+
+/// Whether `chat` is refused because a checkpoint was loaded into it.
+pub(super) fn is_loaded_checkpoint(chat: &Result<Chat, ReaderError>) -> bool {
+    matches!(chat, Err(ReaderError::Flagged(reason)) if *reason == loaded_checkpoint())
 }
 
 fn undecodable(detail: &str) -> ReaderError {
@@ -272,7 +291,8 @@ pub(super) struct Session<'a> {
 /// starts a new one. They are read as one.
 ///
 /// A main session and its Subagents are one to Gemini CLI, so if a version that isn't supported
-/// wrote any part of them, none is read.
+/// wrote any part of them, none is read. Where a checkpoint was loaded into the main session, the
+/// Subagents' logs don't say which of them it kept, so the caller has to refuse them too.
 pub(super) fn sessions(projects: &[Project]) -> impl Iterator<Item = (&str, Session<'_>)> {
     let mut copies: BTreeMap<&str, Vec<(&Project, &ChatFile)>> = BTreeMap::new();
     let mut unsupported = HashSet::new();
@@ -309,7 +329,19 @@ pub(super) fn find<'a>(
         let dir = copy.subagents_dir();
         files().any(|(_, file)| file.subagents_dir() == dir && is_older(file))
     };
-    choose(&copies, is_unsupported).ok_or_else(|| ReaderError::SessionNotFound(session.clone()))
+    let mut found = choose(&copies, is_unsupported)
+        .ok_or_else(|| ReaderError::SessionNotFound(session.clone()))?;
+    if let Some(dir) = &found.file.parent_dir
+        && found.chat.is_ok()
+        && files().any(|(_, file)| {
+            file.parent_dir.is_none()
+                && file.subagents_dir() == *dir
+                && is_loaded_checkpoint(&load(&file.path))
+        })
+    {
+        found.chat = Err(ReaderError::Flagged(loaded_checkpoint()));
+    }
+    Ok(found)
 }
 
 fn choose<'a>(
@@ -319,7 +351,9 @@ fn choose<'a>(
     let is_unsupported = copies.iter().any(|(_, file)| is_unsupported(file));
     let load = |file: &ChatFile| {
         if is_unsupported {
-            return Err(undecodable(UNSUPPORTED));
+            return Err(ReaderError::Flagged(FlagReason::Unsupported {
+                detail: OLDER_VERSION.to_owned(),
+            }));
         }
         load(&file.path)
     };
@@ -332,7 +366,12 @@ fn choose<'a>(
         let updated = chat.as_ref().ok().and_then(Chat::updated_at);
         (chat.is_ok(), updated, project.root.is_some())
     })?;
+    // A checkpoint that any copy shows was loaded into the session.
+    let is_loaded = loaded.iter().any(|(_, _, chat)| is_loaded_checkpoint(chat));
     let (project, file, mut chat) = loaded.swap_remove(latest);
+    if is_loaded {
+        chat = Err(ReaderError::Flagged(loaded_checkpoint()));
+    }
     if let Ok(chat) = &mut chat {
         // Other logs beside it that hold other messages are earlier parts of the session.
         let beside = loaded

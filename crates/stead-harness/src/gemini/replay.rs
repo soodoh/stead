@@ -6,6 +6,10 @@
 //! something is no longer part of the conversation. So a [`Chat`] keeps every message as it was
 //! first logged, and beside it the history as Gemini CLI has it, which says what each later
 //! record is about.
+//!
+//! A checkpoint that the user loads writes another history under new ids. What it kept or
+//! removed isn't worked out. A [`Chat`] only notes that one was loaded, or that the log can't be
+//! told from one with a loaded checkpoint.
 
 use std::collections::{HashMap, HashSet};
 use std::iter;
@@ -29,6 +33,10 @@ const FILE: &str = "\u{fffc}";
 /// How the message starts that tells the model about the environment. Gemini CLI writes it anew
 /// whenever it starts.
 const SESSION_CONTEXT: &str = "<session_context>";
+
+/// The id under which Gemini CLI starts every history of a main session with that message,
+/// also after it compressed the history. It derives it from the name `environment-context`.
+const ENVIRONMENT_ID: &str = "d04923d38bb0f6017037e74183378ef4";
 
 /// Whether a logged message is part of the conversation.
 #[derive(PartialEq, Eq)]
@@ -80,6 +88,12 @@ pub(super) struct Chat {
     history: Vec<Held>,
     /// The ids of the tool calls that were logged.
     calls: HashSet<String>,
+    /// Whether the history was written again as only loading a checkpoint writes it.
+    is_rewritten: bool,
+    /// Whether a rewind came, and not yet the `$patch` with which Gemini CLI can follow it.
+    is_after_rewind: bool,
+    /// Whether a rewind left nothing to send the model, and no reply came since.
+    is_emptied: bool,
 }
 
 impl Chat {
@@ -97,6 +111,18 @@ impl Chat {
         self.log()
             .filter(|(_, is_taken_back)| !is_taken_back)
             .map(|(message, _)| message)
+    }
+
+    /// Whether the user loaded a checkpoint, or the log can't be told from one where they did.
+    pub(super) fn has_loaded_checkpoint(&self) -> bool {
+        // Only a history that is written again holds the environment message under a new id.
+        let is_copy = |(id, entry): (&String, &Entry)| {
+            id != ENVIRONMENT_ID
+                && entry.place != Place::Own
+                && entry.message["type"] == "user"
+                && self.is_session_context(id)
+        };
+        self.is_rewritten || self.entries.iter().any(is_copy)
     }
 
     pub(super) fn lineage(&self) -> Lineage {
@@ -189,11 +215,28 @@ impl Chat {
     }
 
     /// Adds a message, or replaces the one with its id, which keeps its place. One that was taken
-    /// back is added again at the end.
+    /// back is added again at the end. Of a summary or a copy only new calls are kept, and what a
+    /// `$patch` changed stays as it was logged.
     fn upsert(&mut self, mut message: Value) {
         let Some(id) = message["id"].as_str().map(str::to_owned) else {
             return;
         };
+        // After a rewind, Gemini CLI logs no message but results of calls before it follows up.
+        let is_new = !self.entries.contains_key(&id);
+        if id == ENVIRONMENT_ID || is_new && events::responses(&message["content"]).is_empty() {
+            self.is_after_rewind = false;
+        }
+        if id == ENVIRONMENT_ID {
+            self.is_emptied = false;
+        } else if self.is_emptied && message["type"] == "gemini" {
+            // Gemini CLI names the model of a reply that says anything. One without is from a
+            // history that was written where there was none, as a loaded checkpoint does.
+            let text = events::text(&message["content"]);
+            let says = !text.is_empty() && text != events::INTERRUPTED
+                || !events::calls(&message).is_empty();
+            self.is_rewritten |= says && message["model"].is_null();
+            self.is_emptied = false;
+        }
         match self.entries.get_mut(&id) {
             Some(entry) if entry.place == Place::Own => {
                 self.hand_over_calls(&id, &message);
@@ -265,31 +308,38 @@ impl Chat {
     fn rewind_to(&mut self, id: &str) {
         if let Some(at) = self.history.iter().position(|held| held.id == id) {
             let gone = self.history.split_off(at);
-            self.take_back(&gone, self.order.len());
-            return;
+            self.take_back(&gone);
+        } else {
+            let known = self.entries.get(id);
+            let known = known.filter(|entry| entry.place != Place::TakenBack);
+            let from = known.and_then(|_| self.position(id));
+            self.history.clear();
+            self.take_back_from(from.unwrap_or_default());
         }
-        let known = self.entries.get(id);
-        let known = known.filter(|entry| entry.place != Place::TakenBack);
-        let from = known.and_then(|_| self.position(id));
-        self.history.clear();
-        self.take_back_range(from.unwrap_or_default()..self.order.len());
+        self.is_after_rewind = true;
+        self.note_whether_emptied();
+    }
+
+    fn note_whether_emptied(&mut self) {
+        self.is_emptied = !self.history.iter().any(|held| self.is_sent(held));
     }
 
     /// Takes back what the messages `gone`, which ended the history, stand for, and all that was
-    /// logged after that and before `until`.
-    fn take_back(&mut self, gone: &[Held], until: usize) {
-        // The first can be what was only shown to the user before the message that goes, or a
-        // reply that Gemini CLI left out because it holds nothing.
-        let mut said = gone
+    /// logged after that.
+    fn take_back(&mut self, gone: &[Held]) {
+        // What was only shown to the user before the message that goes, or a reply that Gemini
+        // CLI left out because it holds nothing, says nothing about where to start. A summary
+        // can stand before copies of what was said earlier, which go with it.
+        let said = gone
             .iter()
             .filter(|held| self.is_sent(held) && !self.said(held).is_empty());
-        if let Some(from) = said.find_map(|held| self.start_of(held)) {
-            self.take_back_range(from..until);
+        if let Some(from) = said.filter_map(|held| self.start_of(held)).min() {
+            self.take_back_from(from);
         }
     }
 
-    fn take_back_range(&mut self, range: Range<usize>) {
-        for id in self.order.get(range).unwrap_or_default() {
+    fn take_back_from(&mut self, from: usize) {
+        for id in self.order.get(from..).unwrap_or_default() {
             if let Some(entry) = self.entries.get_mut(id)
                 && entry.place == Place::Told
             {
@@ -349,11 +399,15 @@ impl Chat {
             }
         }
         let removed: HashSet<&str> = list("removeIds").filter_map(Value::as_str).collect();
+        let follows_rewind = std::mem::take(&mut self.is_after_rewind);
         if !self.compress_in_place(&contents, &removed) {
             self.update(&contents, &removed);
-            if !self.write_again(&removed) {
+            if !self.write_again(&removed, follows_rewind) {
                 self.remove(&removed);
             }
+        }
+        if follows_rewind {
+            self.note_whether_emptied();
         }
         let named: Vec<&str> = list("orderIds").filter_map(Value::as_str).collect();
         if !named.is_empty() {
@@ -476,94 +530,55 @@ impl Chat {
     }
 
     /// Follows Gemini CLI writing its history again under new ids, if it did, in place of the
-    /// messages `removed`.
+    /// messages `removed`, and notes where only a loaded checkpoint writes it so.
     ///
     /// - A compression writes a summary, its answer and copies of the latest messages. What it
     ///   summarized stays part of the conversation.
     /// - Gemini CLI also writes copies of the whole history, to shorten what tools returned.
-    /// - Loading a checkpoint writes the history that it holds. What was said since is taken back,
-    ///   and so is everything if the checkpoint is of another conversation.
-    fn write_again(&mut self, removed: &HashSet<&str>) -> bool {
+    /// - Loading a checkpoint writes the history that it holds.
+    fn write_again(&mut self, removed: &HashSet<&str>, follows_rewind: bool) -> bool {
         let is_removed = |held: &Held| removed.contains(held.id.as_str());
-        let last = self
-            .history
-            .iter()
-            .rposition(|held| self.is_sent(held) && is_removed(held));
-        let (old, new) = self.history.split_at(last.map_or(0, |last| last + 1));
-        let old: Vec<&Held> = old.iter().filter(|held| self.is_sent(held)).collect();
-        let new: Vec<&Held> = new.iter().filter(|held| self.is_sent(held)).collect();
-        if old.is_empty() || new.is_empty() {
+        let sent: Vec<&Held> = self.history.iter().filter(|it| self.is_sent(it)).collect();
+        let Some(last) = sent.iter().rposition(|held| is_removed(held)) else {
             return false;
-        }
-        let copies: Vec<Said> = new.iter().map(|held| self.said(held)).collect();
-        let mut originals = Originals::new(self, old.iter().copied());
-        // A copy of a history that was compressed before has an answer too. It isn't a compression
-        // when its summary is the old one and something follows.
-        let is_old = |summary: usize| {
-            copies[summary + 2..].iter().any(|said| !said.is_empty())
-                && originals.find(&copies[summary]).is_some()
         };
-        let answer = (1..new.len()).find(|&at| {
-            copies[at].is_summary_answer() && new[at].of == [new[at].id.as_str()] && !is_old(at - 1)
-        });
-        // What Gemini CLI removes on its own is what it leaves out when it resumes a session.
-        let is_replaced = |said: &Said| !said.is_empty() && !said.is_left_out_on_resume();
-        let is_all_gone =
-            old.iter().all(|held| is_removed(held)) && originals.said.iter().any(is_replaced);
-        if answer.is_none() && !is_all_gone {
+        let (old, new) = sent.split_at(last + 1);
+        if new.is_empty() {
             return false;
         }
-        if answer.is_none()
-            && let Some(copy) = copies.iter().rfind(|said| !said.is_empty())
-            && originals.find(copy).is_none()
-        {
-            // A checkpoint can be older than a compression, which removed what it holds.
-            let ids: HashSet<&str> = new.iter().map(|held| held.id.as_str()).collect();
-            let is_told =
-                |id: &&String| self.entries[*id].place == Place::Told && !ids.contains(id.as_str());
-            let told = self.order.iter().filter(is_told);
-            let told: Vec<Held> = told.map(|id| Held::new(id)).collect();
-            let told = Originals::new(self, told.iter());
-            if told.find(copy).is_some() {
-                originals = told;
-            }
-        }
-
-        let until = new.iter().filter_map(|held| self.position(&held.id)).min();
-        let until = until.unwrap_or(self.order.len());
-        // The copies end the history, so their originals are looked up from its end.
-        let mut gone = Vec::new();
-        let mut is_kept = false;
-        let mut written: HashMap<String, Vec<String>> = HashMap::new();
-        for (at, held) in new.iter().enumerate().rev() {
-            let of = match answer {
-                // The summary and its answer.
-                Some(answer) if at == answer || at + 1 == answer => Vec::new(),
-                Some(answer) if at < answer => continue,
-                _ => match originals.take(&copies[at]) {
-                    Some((of, after)) => {
-                        if !is_kept {
-                            gone = after;
-                        }
-                        is_kept = true;
-                        of
-                    }
-                    // Nothing in this log says it, so the checkpoint is of something else.
-                    None if answer.is_none() && !is_kept && !copies[at].is_empty() => continue,
-                    None => Vec::new(),
-                },
+        let written = if let Some(answer) = self.compression_answer(new, removed) {
+            // The summary and its answer stand for nothing that was said.
+            let mut originals = Originals::new(self, old.iter().copied());
+            let copies = new[answer + 1..].iter().rev();
+            let copies = copies.map(|held| {
+                let of = originals.take(&self.said(held)).map(|(of, _)| of);
+                (held.id.clone(), of.unwrap_or_default())
+            });
+            let own = new[answer - 1..=answer].iter();
+            let own = own.map(|held| (held.id.clone(), Vec::new()));
+            copies.chain(own).collect::<HashMap<_, _>>()
+        } else {
+            // Only writing the history again removes all that was there. It also removes the
+            // environment message, which otherwise only goes after a rewind.
+            let is_replaced = |held: &&Held| {
+                let said = self.said(held);
+                !said.is_empty() && !said.is_left_out_on_resume()
             };
-            written.insert(held.id.clone(), of);
-        }
-        if answer.is_some() {
-            gone.clear();
-        } else if !is_kept {
-            gone = originals.held;
-        }
+            let is_all_gone =
+                old.iter().all(|held| is_removed(held)) && old.iter().any(is_replaced);
+            if !is_all_gone && (follows_rewind || !removed.contains(ENVIRONMENT_ID)) {
+                return false;
+            }
+            let Some(written) = self.shortened_copy(old, new) else {
+                self.is_rewritten = true;
+                return false;
+            };
+            written
+        };
 
-        self.take_back(&gone, until);
         self.history
             .retain(|held| !removed.contains(held.id.as_str()));
+        let mut written = written;
         for held in &mut self.history {
             if let Some(of) = written.remove(&held.id)
                 && let Some(entry) = self.entries.get_mut(&held.id)
@@ -573,6 +588,70 @@ impl Chat {
             }
         }
         true
+    }
+
+    /// Where in `new` the answer to the summary of a compression is, if this is one. A
+    /// compression keeps the environment message under its id, or writes it again under that,
+    /// right before the summary. A loaded checkpoint of a compressed chat has none there.
+    fn compression_answer(&self, new: &[&Held], removed: &HashSet<&str>) -> Option<usize> {
+        let is_left = |held: &&Held| self.is_sent(held) && !removed.contains(held.id.as_str());
+        let left: Vec<&Held> = self.history.iter().filter(is_left).collect();
+        let is_new = |held: &Held| held.of == [held.id.as_str()];
+        let answer = left.windows(3).find_map(|three| {
+            let [context, summary, answer] = three else {
+                return None;
+            };
+            (context.id == ENVIRONMENT_ID
+                && is_new(summary)
+                && is_new(answer)
+                && self.said(answer).is_summary_answer())
+            .then_some(&answer.id)
+        })?;
+        let at = new.iter().position(|held| held.id == *answer)?;
+        (at > 0).then_some(at)
+    }
+
+    /// What each of `new` stands for, if together they are a copy of all of `old` in which what
+    /// tools returned was shortened. Gemini CLI writes one to save memory. A copy that shortens
+    /// nothing is also what loading a checkpoint of the conversation as it is writes.
+    fn shortened_copy(&self, old: &[&Held], new: &[&Held]) -> Option<HashMap<String, Vec<String>>> {
+        let says_nothing = |held: &Held| self.said(held).is_empty();
+        let mut originals = Originals::new(self, old.iter().copied());
+        let mut written = HashMap::new();
+        for held in new.iter().rev() {
+            let said = self.said(held);
+            let of = if said.is_empty() {
+                Vec::new()
+            } else {
+                let (of, after) = originals.take(&said)?;
+                if !after.iter().all(says_nothing) {
+                    return None;
+                }
+                of
+            };
+            written.insert(held.id.clone(), of);
+        }
+        let before = self.returned(old);
+        let is_shorter = self
+            .returned(new)
+            .iter()
+            .any(|(call, length)| before.get(call).is_some_and(|it| length < it));
+        (originals.held.iter().all(says_nothing) && is_shorter).then_some(written)
+    }
+
+    /// The length of what each call returned, as Gemini CLI has it in `held`.
+    fn returned(&self, held: &[&Held]) -> HashMap<String, usize> {
+        let contents = held.iter().map(|held| {
+            let logged = &self.entries[&held.id].message["content"];
+            held.content.as_ref().unwrap_or(logged)
+        });
+        contents
+            .flat_map(events::responses)
+            .filter_map(|response| {
+                let call = response["id"].as_str()?.to_owned();
+                Some((call, response["response"].to_string().len()))
+            })
+            .collect()
     }
 
     /// Removes the messages `ids` from the history. Gemini CLI takes messages back from the end of
@@ -586,7 +665,7 @@ impl Chat {
             .rposition(|held| self.is_sent(held) && !is_removed(held));
         let end = &self.history[kept.map_or(0, |kept| kept + 1)..];
         let gone: Vec<Held> = end.iter().filter(|it| is_removed(it)).cloned().collect();
-        self.take_back(&gone, self.order.len());
+        self.take_back(&gone);
         self.history.retain(|held| !is_removed(held));
     }
 
