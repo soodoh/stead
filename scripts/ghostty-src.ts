@@ -39,11 +39,11 @@ export const fetchSource = async (
 	url: string,
 ): Promise<string> => {
 	const unpackedName = `libghostty-vt-${version}`;
-	const final = join(cache, `ghostty-${version}-${sha256}`);
-	const source = join(final, unpackedName);
+	const releaseDir = join(cache, `ghostty-${version}-${sha256}`);
+	const source = join(releaseDir, unpackedName);
 	if (existsSync(source)) return source;
 
-	// Everything happens beside the final directory and is renamed into place, so nobody sees a
+	// Everything happens beside the release's directory and is renamed into place, so nobody sees a
 	// partial copy.
 	mkdirSync(cache, { recursive: true });
 	const temporary = mkdtempSync(join(cache, ".ghostty-"));
@@ -74,7 +74,7 @@ export const fetchSource = async (
 			throw new Error(`${url} holds no ${unpackedName}/build.zig`);
 		}
 		try {
-			renameSync(unpacked, final);
+			renameSync(unpacked, releaseDir);
 		} catch (error) {
 			// Another run may have put its copy there first.
 			if (!existsSync(source)) throw error;

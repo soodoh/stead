@@ -98,4 +98,4 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 Not a harness, but its source is just as hard to find. [`stead-vt`'s `Cargo.toml`](../../crates/stead-vt/Cargo.toml) pins a commit of `libghostty-rs`.
 
 - **Rust bindings:** `cargo fetch`, then `~/.cargo/git/checkouts/libghostty-rs-*/<short commit>/crates/`.
-- **Zig source:** `mise run ghostty-src` prints the directory of the Ghostty release that the build uses, such as for `src/input/key_encode.zig`. It needs no build. The first run on a machine downloads the release and checks its SHA-256. Every worktree shares that copy, so only read it.
+- **Zig source:** `mise run ghostty-src` prints the directory of the Ghostty release that the build uses, which holds files such as `src/input/key_encode.zig`. It needs no build. The first run on a machine downloads the release and checks its SHA-256. Every worktree shares that copy, so only read it.
