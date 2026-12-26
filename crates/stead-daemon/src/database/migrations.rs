@@ -386,6 +386,46 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (thread_id, request_id)
     ) STRICT;
 ",
+    "
+    -- Non-ephemeral Terminals. Ephemeral Terminals (popups and sign-in Terminals) live only in
+    -- memory and are never persisted here or added to Open items. Only their holders are in
+    -- `holders`.
+    CREATE TABLE terminals (
+        -- Counts up in the order the Terminals were created in.
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        -- Every non-ephemeral Terminal belongs to a Project, and optionally to one Thread.
+        project_id TEXT NOT NULL REFERENCES projects (id),
+        thread_id TEXT REFERENCES threads (id),
+        -- `shell` or `command`, as JSON.
+        kind TEXT NOT NULL,
+        -- `keep` or `close`, as JSON.
+        on_exit TEXT NOT NULL,
+        -- Working directory used when launching and restarting the Terminal.
+        launch_cwd TEXT NOT NULL,
+        -- How to launch or restart the Terminal's program, as JSON (`TerminalCommand`).
+        command TEXT NOT NULL,
+        -- Last title reported via OSC 0/2, if any.
+        title TEXT,
+        -- Current working directory (OSC 7, else foreground process cwd, else `launch_cwd`).
+        cwd TEXT NOT NULL,
+        -- Last reported foreground program (`ForegroundProgram`), as JSON, if known.
+        foreground_program TEXT,
+        -- Current size in character cells.
+        columns INTEGER NOT NULL,
+        rows INTEGER NOT NULL,
+        -- `running` or `ended` with reason (`TerminalState`), as JSON.
+        state TEXT NOT NULL,
+        -- Whether clients can attach (0 when an incompatible M2 holder was left running).
+        attachable INTEGER NOT NULL DEFAULT 1,
+        bell_count INTEGER NOT NULL DEFAULT 0,
+        output_count INTEGER NOT NULL DEFAULT 0,
+        -- The current PTY holder in `holders`, if one was started.
+        holder_id TEXT REFERENCES holders (id)
+    ) STRICT;
+    CREATE INDEX terminals_by_project ON terminals (project_id);
+    CREATE INDEX terminals_by_thread ON terminals (thread_id);
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

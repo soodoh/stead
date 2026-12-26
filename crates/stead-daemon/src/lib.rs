@@ -11,6 +11,9 @@
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`settings`]: `steady.toml`, its schema, its hot reload and its edits, and the secret store;
 //! - [`threads`]: the requests on Threads;
+//! - [`terminals`]: Terminals, PTY holders, sizing, palette propagation and Restart;
+//! - [`view_activity`]: in-memory tracking of open Views across connected clients;
+//! - [`git_status`]: live git status Environment index records and fetch-while-viewed;
 //! - [`projects`]: Projects, git repository resolution and remote URLs;
 //! - [`profile`]: the Harness profiles;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
@@ -29,6 +32,7 @@
 pub mod build;
 pub mod connections;
 pub mod database;
+pub mod git_status;
 pub mod handoff;
 pub mod harnesses;
 pub mod hold;
@@ -47,5 +51,7 @@ pub mod settings;
 pub mod start;
 pub mod startup;
 pub mod t3_store;
+pub mod terminals;
 pub mod threads;
 pub mod upgrade;
+pub mod view_activity;

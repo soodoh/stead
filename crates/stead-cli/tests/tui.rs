@@ -296,11 +296,11 @@ fn a_change_above_a_scrolled_conversation_does_not_move_it() {
     let mut driver = open(&steady);
     driver.resize(Size::new(41, 11));
     driver.mouse(wheel(MouseEventKind::ScrollUp));
-    assert_shows(&driver, "5.");
-    assert_hides(&driver, "6.");
+    assert_shows(&driver, "7.");
+    assert_hides(&driver, "8.");
     log.stream(&mut driver, [set_status("t1", "completed")]);
-    assert_shows(&driver, "5.");
-    assert_hides(&driver, "6.");
+    assert_shows(&driver, "7.");
+    assert_hides(&driver, "8.");
 }
 
 #[test]
@@ -413,15 +413,15 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
     ]);
     let mut driver = open(&steady);
     driver.resize(Size::new(41, 16));
-    // The header and its rule, ten lines of conversation, then the composer with its border, the
-    // status and the bottom bar.
+    // The header and its rule, ten lines of conversation (eight lines of text above the blank row
+    // and Working footer), then the composer with its border, the status and the bottom bar.
     assert_shows(&driver, "line 50.");
-    assert_shows(&driver, "line 41.");
-    assert_hides(&driver, "line 40.");
+    assert_shows(&driver, "line 43.");
+    assert_hides(&driver, "line 42.");
 
     driver.mouse(wheel(MouseEventKind::ScrollUp));
-    assert_shows(&driver, "line 38.");
-    assert_hides(&driver, "line 48.");
+    assert_shows(&driver, "line 40.");
+    assert_hides(&driver, "line 50.");
     assert_shows(&driver, "more below");
     log.stream(
         &mut driver,
@@ -430,8 +430,8 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
             completed("f1"),
         ],
     );
-    assert_shows(&driver, "line 38.");
-    assert_hides(&driver, "line 48.");
+    assert_shows(&driver, "line 40.");
+    assert_hides(&driver, "line 50.");
 
     for _ in 0..10 {
         driver.key(KeyCode::PageUp);

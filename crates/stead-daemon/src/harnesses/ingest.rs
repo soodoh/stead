@@ -451,7 +451,7 @@ mod tests {
 
     use super::*;
     use crate::database::harness_sessions::SessionProcess;
-    use crate::database::holders::{Holder, HolderKind};
+    use crate::database::holders::{Holder, HolderKind, HolderOwner};
     use crate::database::{Database, MIGRATIONS, environment_index};
     use crate::harnesses::adapter::HarnessAdapter;
     use crate::mapper::SessionUpdate;
@@ -709,7 +709,7 @@ mod tests {
             let holder = Holder {
                 id: holder_id.clone(),
                 kind: HolderKind::Pipe,
-                thread_id: thread_id.clone(),
+                owner: HolderOwner::Thread(thread_id.clone()),
                 paths,
                 pid: None,
                 protocol_version: None,

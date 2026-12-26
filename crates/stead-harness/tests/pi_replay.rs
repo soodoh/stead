@@ -318,8 +318,9 @@ fn each_scenario_shows_what_it_was_recorded_for() {
             }
             "sessions" => {
                 assert_eq!(switches(&events), [SwitchCause::FreshSession], "{name}");
-                // The compaction succeeded and the retry went through.
-                assert_eq!(notices(&events), [] as [&str; 0], "{name}");
+                // The compaction succeeded, and one answer took a retry.
+                let retried = "The model is overloaded · retrying";
+                assert_eq!(notices(&events), [retried], "{name}");
                 assert_eq!(outcomes(&events).len(), 4, "{name}");
                 assert_eq!(failures, 1, "{name}");
             }

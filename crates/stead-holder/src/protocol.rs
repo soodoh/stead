@@ -37,8 +37,8 @@
 //! | 4 | `Signal` | signal (u8: `1` interrupt, `2` terminate, `3` kill, `4` hangup) |
 //! | 5 | `LinkFrame` | the frame (the rest) |
 //! | 6 | `LinkReply` | link id (u64), the frame (the rest) |
-//! | 7 | `Attach` | empty |
-//! | 8 | `Resize` | columns (u16), rows (u16), neither of them 0 |
+//! | 7 | `Attach` | request (u64) |
+//! | 8 | `Resize` | columns (u16), rows (u16), neither of them 0, request (u64) |
 //! | 9 | `SetPalette` | scheme (u8: `0` dark, `1` light), foreground, background, whether the cursor has a colour of its own (u8: `0` or `1`), that colour, then the 256 colours of the table, each colour as red, green and blue (u8 each) |
 //!
 //! From the holder ([`HolderMessage`]):
@@ -51,7 +51,7 @@
 //! | 3 | `CursorOutOfRange` | cursor (u64), acknowledged seq (u64), last seq (u64) |
 //! | 4 | `LinkQueued` | empty |
 //! | 5 | `LinkReply` | the frame (the rest) |
-//! | 6 | `Snapshot` | columns (u16), rows (u16), resync (u8: `0` or `1`), whether another part follows (u8: `0` or `1`), the bytes (the rest) |
+//! | 6 | `Snapshot` | columns (u16), rows (u16), resync (u8: `0` or `1`), whether another part follows (u8: `0` or `1`), the request it answers (u64), the bytes (the rest) |
 //! | 7 | `TerminalOutput` | the bytes (the rest) |
 //! | 8 | `TerminalReport` | kind (u8), then what that kind has: `1` the title (UTF-8, the rest), `2` the working directory (the rest), `3` the number of bells (u64), `4` whether it is the shell (u8: `0` or `1`) and the program's name (UTF-8, the rest) |
 //!
@@ -80,8 +80,11 @@
 //!   Steady read too slowly and the holder dropped output rather than wait. The last kind comes
 //!   without being asked for. Without `resync`, a View that already has the output before the
 //!   snapshot can ignore it.
-//! - Any snapshot is a good answer to every `Attach` sent before Steady reads it, so the holder
-//!   may answer several with one.
+//! - Steady numbers its `Attach` and `Resize` requests from 1 up, each higher than the one before
+//!   it on the connection. A snapshot says which was the newest that it was taken after, so it
+//!   answers that one and every one before it. One that names an older request than the last came
+//!   without being asked for, and the answer is still to come. A snapshot can be of another size
+//!   than its `Resize` asked for: a size the emulator has no memory for changes nothing.
 //! - A large snapshot comes in parts, one right after the other.
 //!
 //! A `SetPalette` sets the colours the emulator answers the program's queries with. Until
@@ -245,11 +248,16 @@ pub enum ClientMessage {
         bytes: Vec<u8>,
     },
     /// Asks a PTY holder for a [`HolderMessage::Snapshot`], and for the output that follows it.
-    Attach,
+    Attach {
+        /// The request's number, higher than that of any request before it on the connection.
+        request: u64,
+    },
     /// Resizes the PTY, then does what [`Attach`](Self::Attach) does, as one step.
     Resize {
         /// The new size.
         size: PtySize,
+        /// The request's number, as in [`Attach`](Self::Attach).
+        request: u64,
     },
     /// Sets the colours a PTY holder answers the program's queries with.
     SetPalette {
@@ -303,6 +311,9 @@ pub enum HolderMessage {
         ///
         /// [`HolderReader`]: crate::client::HolderReader
         more: bool,
+        /// The number of the newest [`ClientMessage::Attach`] or [`ClientMessage::Resize`] it was
+        /// taken after.
+        answers: u64,
         /// Bytes that give a fresh terminal emulator of the same size the same screen and
         /// scrollback.
         bytes: Vec<u8>,
@@ -498,10 +509,14 @@ impl sealed::Wire for ClientMessage {
                 out.extend_from_slice(&link.to_be_bytes());
                 out.extend_from_slice(bytes);
             }
-            Self::Attach => out.push(ATTACH),
-            Self::Resize { size } => {
+            Self::Attach { request } => {
+                out.push(ATTACH);
+                out.extend_from_slice(&request.to_be_bytes());
+            }
+            Self::Resize { size, request } => {
                 out.push(RESIZE);
                 encode_size(*size, out);
+                out.extend_from_slice(&request.to_be_bytes());
             }
             Self::SetPalette { palette } => {
                 out.push(SET_PALETTE);
@@ -547,8 +562,13 @@ impl sealed::Wire for ClientMessage {
                 link: body.u64()?,
                 bytes: body.rest().to_vec(),
             },
-            ATTACH => Self::Attach,
-            RESIZE => Self::Resize { size: body.size()? },
+            ATTACH => Self::Attach {
+                request: body.u64()?,
+            },
+            RESIZE => Self::Resize {
+                size: body.size()?,
+                request: body.u64()?,
+            },
             SET_PALETTE => Self::SetPalette {
                 palette: Box::new(body.palette()?),
             },
@@ -599,12 +619,14 @@ impl sealed::Wire for HolderMessage {
                 size,
                 resync,
                 more,
+                answers,
                 bytes,
             } => {
                 out.push(SNAPSHOT);
                 encode_size(*size, out);
                 out.push(u8::from(*resync));
                 out.push(u8::from(*more));
+                out.extend_from_slice(&answers.to_be_bytes());
                 out.extend_from_slice(bytes);
             }
             Self::TerminalOutput { bytes } => {
@@ -655,6 +677,7 @@ impl sealed::Wire for HolderMessage {
                 size: body.size()?,
                 resync: body.bool()?,
                 more: body.bool()?,
+                answers: body.u64()?,
                 bytes: body.rest().to_vec(),
             },
             TERMINAL_OUTPUT => Self::TerminalOutput {

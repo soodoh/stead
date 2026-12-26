@@ -26,9 +26,9 @@ source: crates/stead-cli/tests/conversation.rs
  │ ○ Fix it                                                │
  ╰─────────────────────────────────────────────────────────╯
 
- ● Review the diff  Waiting for Review the tests
-   ● Review the tests  Waiting for Run the tests
-     ● Run the tests  Writing its reply
+ ⠋ Review the diff  Waiting for Review the tests
+   ⠋ Review the tests  Waiting for Run the tests
+     ⠋ Run the tests  Writing its reply
  ⇢ Delegated to Review the diff
 ~~~ next page ~~~
  ± Changes of this Turn

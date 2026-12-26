@@ -63,6 +63,7 @@ jobs:
             crates/stead-client/tests/keepalive.rs
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database/identity.rs
+            crates/stead-daemon/src/git_status.rs
             crates/stead-daemon/src/harnesses/runner.rs
             crates/stead-daemon/src/hold.rs
             crates/stead-daemon/src/listener.rs
@@ -76,12 +77,15 @@ jobs:
             crates/stead-daemon/src/settings/secrets.rs
             crates/stead-daemon/src/settings/watch.rs
             crates/stead-daemon/src/start.rs
+            crates/stead-daemon/src/terminals
+            crates/stead-daemon/src/terminals.rs
             crates/stead-daemon/src/upgrade
             crates/stead-daemon/src/upgrade.rs
             crates/stead-daemon/tests/approvals_and_subagents.rs
             crates/stead-daemon/tests/catch_up.rs
             crates/stead-daemon/tests/common/process.rs
             crates/stead-daemon/tests/durability.rs
+            crates/stead-daemon/tests/git_status.rs
             crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
             crates/stead-daemon/tests/profiles.rs
@@ -92,6 +96,7 @@ jobs:
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
+            crates/stead-daemon/tests/terminals.rs
             crates/stead-daemon/tests/upgrade.rs
             crates/stead-fake-harness/src/mcp.rs
             crates/stead-fake-harness/tests/acp_wire.rs

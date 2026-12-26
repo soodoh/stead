@@ -181,6 +181,11 @@ pub fn set_status(id: &str, status: &str) -> Value {
     patch(id, json!({ "type": "set_status", "status": status }))
 }
 
+pub fn notice(id: &str, level: &str, text: &str) -> Value {
+    let kind = json!({ "type": "notice", "level": level, "text": text });
+    create(id, kind)
+}
+
 pub fn is_snapshot(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::ThreadLogSnapshot { .. })
 }

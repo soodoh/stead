@@ -5,6 +5,7 @@
 //! it to [`App::list`].
 
 pub mod route;
+pub mod schema_form;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::request::{Page, RequestBody, ViewedObject};

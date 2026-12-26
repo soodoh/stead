@@ -241,6 +241,7 @@ impl E2e {
             consumed: 0,
             snapshot_parts: Vec::new(),
             inputs: 0,
+            requests: 0,
         }
     }
 
@@ -382,6 +383,8 @@ pub struct PtyHolder {
     consumed: usize,
     snapshot_parts: Vec<u8>,
     inputs: u64,
+    /// The number of the last `Attach` or `Resize`.
+    requests: u64,
 }
 
 impl PtyHolder {
@@ -391,14 +394,17 @@ impl PtyHolder {
 
     /// Asks the holder for a screen snapshot followed by live output.
     pub fn attach(&mut self) {
-        send_holder_frame(&mut self.stream, TAG_ATTACH, &[]);
+        self.requests += 1;
+        send_holder_frame(&mut self.stream, TAG_ATTACH, &self.requests.to_be_bytes());
     }
 
     /// Resizes the PTY and requests a fresh snapshot at the new size.
     pub fn resize(&mut self, columns: u16, rows: u16) {
-        let mut body = Vec::with_capacity(4);
+        self.requests += 1;
+        let mut body = Vec::with_capacity(12);
         body.extend_from_slice(&columns.to_be_bytes());
         body.extend_from_slice(&rows.to_be_bytes());
+        body.extend_from_slice(&self.requests.to_be_bytes());
         send_holder_frame(&mut self.stream, TAG_RESIZE, &body);
     }
 
@@ -513,7 +519,7 @@ impl PtyHolder {
             }
             TAG_SNAPSHOT => {
                 let (header, bytes) = body
-                    .split_first_chunk::<6>()
+                    .split_first_chunk::<14>()
                     .expect("snapshot frame carries header");
                 let columns = u16::from_be_bytes([header[0], header[1]]);
                 let rows = u16::from_be_bytes([header[2], header[3]]);

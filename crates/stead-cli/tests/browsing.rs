@@ -538,7 +538,7 @@ fn o_peeks_at_what_a_subagent_did_last() {
     assert_app_snapshots!(driver, "peek");
     // It follows along.
     log.stream(&mut driver, [inside(tool("s5", "ls third", "in_progress"))]);
-    assert_shows(&driver, "│ ● $ ls third");
+    assert_shows(&driver, "│ ⠋ $ ls third");
     press(&mut driver, "o");
     assert_hides(&driver, "Line one");
     // `z` folds it too.
@@ -843,7 +843,7 @@ fn older_items_load_until_every_subagent_that_shows_has_its_start() {
     // Nothing of the Thread's own is in the window, and the Turn still runs.
     assert_shows(&driver, "working");
     driver.wait_for(is_page);
-    assert_shows(&driver, "● Look around");
+    assert_shows(&driver, "⠋ Look around");
     assert_hides(&driver, "Ran 1 command");
     assert_eq!(pages_asked(&steady).len(), 1);
 }

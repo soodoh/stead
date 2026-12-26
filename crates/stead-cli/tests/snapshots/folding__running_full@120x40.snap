@@ -36,8 +36,6 @@ source: crates/stead-cli/tests/folding.rs
 
                                                                        ╭───────────────────────────────────────────────╮
 ~~~ next page ~~~
-   It lives in archive.rs.
-
    Worked for 12s
 
                                                                         ╭──────────────────────────────────────────────╮
@@ -67,6 +65,8 @@ source: crates/stead-cli/tests/folding.rs
                                                                        │ Also have the change reviewed, and commit it. │
                                                                        ╰───────────────────────────────────────────────╯
 
- ● Review the change  Waiting for Check the tests                                              claude-haiku-5-5 · 8m 21s
-   ● Check the tests  $ cargo test archive                                                     claude-haiku-5-5 · 8m 19s
- ● $ cargo clippy
+ ⠋ Review the change  Waiting for Check the tests                                              claude-haiku-5-5 · 8m 21s
+   ⠋ Check the tests  $ cargo test archive                                                     claude-haiku-5-5 · 8m 19s
+ ⠋ $ cargo clippy
+
+ ⠋ Working · 9m 00s

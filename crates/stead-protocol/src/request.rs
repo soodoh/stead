@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
-use crate::terminal::TerminalSize;
+use crate::terminal::{TerminalId, TerminalPalette, TerminalSize};
 use crate::thread::{BackgroundWorkId, Thread, ThreadOptions};
 use crate::thread_log::{
     ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, SubagentId, ThreadId,
@@ -103,6 +103,23 @@ pub enum RequestBody {
         subscription_id: SubscriptionId,
         /// The View's new size.
         size: TerminalSize,
+    },
+    /// Tells Steady the colours of this client's outer terminal so PTY holders answer colour and
+    /// colour-scheme queries with the palette of the client that had the most recent input.
+    /// Steady answers [`ResponseBody::TerminalPaletteSet`].
+    ///
+    /// It holds for this connection only. The client sends it anew on the next one, so it doesn't
+    /// count as mutating.
+    TerminalPalette {
+        /// The outer terminal's palette.
+        palette: TerminalPalette,
+    },
+    /// Restarts an ended Terminal by re-running its command in its launch working directory in a
+    /// fresh PTY holder, keeping the same Terminal id and resyncing any attached Views. Steady
+    /// answers [`ResponseBody::TerminalRestarted`].
+    TerminalRestart {
+        /// The Terminal to restart.
+        terminal_id: TerminalId,
     },
     /// Creates a Thread with an empty Thread log. Steady answers
     /// [`ResponseBody::ThreadCreated`], and starts no Harness until the Thread is sent a
@@ -345,7 +362,8 @@ pub enum RequestBody {
         /// The repository's new absolute path on the Environment.
         path: String,
     },
-    /// Removes a Project from Steady without touching its repository on disk. Refused with
+    /// Removes a Project from Steady without touching its repository on disk, and closes its
+    /// Terminals. Refused with
     /// [`ErrorCode::ProjectHasThreads`] while Threads belong to it unless `force` is set.
     /// Steady answers [`ResponseBody::ProjectRemoved`].
     ProjectRemove {
@@ -355,8 +373,8 @@ pub enum RequestBody {
         #[serde(default)]
         force: bool,
     },
-    /// Removes a Project and permanently deletes all of its Threads without touching the
-    /// repository on disk. Refused with [`ErrorCode::ConfirmationRequired`] unless `confirm`
+    /// Removes a Project, closes its Terminals and permanently deletes all of its Threads, without
+    /// touching the repository on disk. Refused with [`ErrorCode::ConfirmationRequired`] unless `confirm`
     /// is `true`. Steady answers [`ResponseBody::ProjectDeleted`].
     ProjectDelete {
         /// The Project.
@@ -376,6 +394,14 @@ pub enum RequestBody {
         focused: bool,
         /// When the user last pressed a key or used the mouse in the client.
         last_input: Timestamp,
+    },
+    /// Tells Steady that a View of `object` on this connection has closed. Steady answers
+    /// [`ResponseBody::ViewClosed`].
+    ///
+    /// It holds for this connection only, so it doesn't count as mutating.
+    ViewClose {
+        /// What the closed View showed.
+        object: ViewedObject,
     },
     /// Replaces the running Steady with the `steady` at a path, in place: Steady keeps its
     /// process, its socket and every running Harness, and only the connections drop.
@@ -408,6 +434,7 @@ impl RequestBody {
             | Self::Unsubscribe { .. }
             | Self::ThreadLogPage { .. }
             | Self::TerminalResize { .. }
+            | Self::TerminalPalette { .. }
             | Self::ThreadList
             | Self::SettingsSchema
             | Self::SettingsText
@@ -415,6 +442,7 @@ impl RequestBody {
             | Self::ProjectList
             | Self::ProjectResolve { .. }
             | Self::ViewActivity { .. }
+            | Self::ViewClose { .. }
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
@@ -439,6 +467,7 @@ impl RequestBody {
             | Self::ProjectMove { .. }
             | Self::ProjectRemove { .. }
             | Self::ProjectDelete { .. }
+            | Self::TerminalRestart { .. }
             | Self::SteadyRestart { .. } => true,
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
@@ -446,10 +475,10 @@ impl RequestBody {
     }
 }
 
-/// What a View shows, in a [`RequestBody::ViewActivity`].
+/// What a View shows, in a [`RequestBody::ViewActivity`] or [`RequestBody::ViewClose`].
 ///
 /// Later work may add more, so matches outside this crate need a wildcard arm.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -458,6 +487,16 @@ pub enum ViewedObject {
     Page {
         /// The page.
         page: Page,
+    },
+    /// A Thread's View.
+    Thread {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// A Project's View.
+    Project {
+        /// The Project.
+        project_id: ProjectId,
     },
     /// An object of a kind, or a page, that this build doesn't know. It still decodes, so that
     /// the request doesn't close the connection.
@@ -473,6 +512,12 @@ impl<'de> Deserialize<'de> for ViewedObject {
             Page {
                 page: Value,
             },
+            Thread {
+                thread_id: ThreadId,
+            },
+            Project {
+                project_id: ProjectId,
+            },
             #[serde(other)]
             Unsupported,
         }
@@ -481,6 +526,8 @@ impl<'de> Deserialize<'de> for ViewedObject {
             Wire::Page { page } => {
                 Page::deserialize(page).map_or(Self::Unsupported, |page| Self::Page { page })
             }
+            Wire::Thread { thread_id } => Self::Thread { thread_id },
+            Wire::Project { project_id } => Self::Project { project_id },
             Wire::Unsupported => Self::Unsupported,
         })
     }
@@ -568,6 +615,10 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::TerminalResize`].
     TerminalResized,
+    /// The answer to [`RequestBody::TerminalPalette`].
+    TerminalPaletteSet,
+    /// The answer to [`RequestBody::TerminalRestart`].
+    TerminalRestarted,
     /// The answer to [`RequestBody::ThreadCreate`].
     ThreadCreated {
         /// The new Thread.
@@ -683,6 +734,8 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ViewActivity`].
     ViewActivityNoted,
+    /// The answer to [`RequestBody::ViewClose`].
+    ViewClosed,
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
     SteadyRestarted,
     /// The answer to `test_increment`, with the counter's new value. It exists only with
@@ -816,4 +869,13 @@ pub enum ErrorCode {
     UnknownSubagent,
     /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
     UnknownBackgroundWork,
+    /// Steady can't speak to a Terminal's holder, as during M2 to one of an incompatible version,
+    /// so the Terminal can't be attached to or restarted.
+    TerminalNotAttachable,
+    /// A `terminal_restart` names a Terminal that is still running.
+    TerminalRunning,
+    /// Steady could not start a PTY holder or child process for a Terminal.
+    TerminalSpawnFailed,
+    /// A `terminal_palette` carries more than 256 ANSI colour entries.
+    InvalidPalette,
 }

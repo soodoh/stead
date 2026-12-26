@@ -7,7 +7,7 @@
 //! committed snapshot per size in [`SIZES`].
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use ratatui::backend::TestBackend;
@@ -22,6 +22,7 @@ use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use stead_cli::{render, tui};
 use stead_client::{Client, ClientEvent};
+use stead_protocol::Timestamp;
 
 use super::{PATIENCE, Scratch};
 
@@ -30,6 +31,12 @@ pub const SIZES: [Size; 3] = [Size::new(120, 40), Size::new(80, 24), Size::new(6
 
 /// The time it is in every test.
 pub const NOW: &str = "2026-12-24T12:00:00.000Z";
+
+/// The time this many milliseconds after [`NOW`].
+pub fn after_now(millis: i64) -> Timestamp {
+    let now: Timestamp = NOW.parse().unwrap();
+    Timestamp::from_unix_millis(now.unix_millis() + millis).unwrap()
+}
 
 /// What the driver needs from an app.
 ///
@@ -47,7 +54,7 @@ pub trait HeadlessApp {
 pub struct SteadTui {
     app: App,
     client_state: ClientStateFile,
-    config: ConfigFile,
+    config: RefCell<ConfigFile>,
     /// Holds both files.
     _directory: Scratch,
     /// The web addresses it opened in the browser.
@@ -73,7 +80,7 @@ impl SteadTui {
         Self {
             app: App::new(cwd.to_owned(), client_state.load().unwrap()),
             client_state,
-            config: ConfigFile::open(directory.root.join("config.toml")),
+            config: RefCell::new(ConfigFile::open(directory.root.join("config.toml"))),
             _directory: directory,
             opened: RefCell::default(),
             copied: RefCell::default(),
@@ -86,6 +93,7 @@ impl SteadTui {
         let outside = tui::Outside {
             client,
             client_state: &self.client_state,
+            config: &self.config,
             open_url: &|url| match &self.no_browser {
                 Some(reason) => Err(io::Error::other(reason.clone())),
                 None => {
@@ -153,6 +161,8 @@ pub struct AppDriver<A> {
     app: A,
     connection: AppConnection,
     size: Size,
+    /// How many milliseconds after [`NOW`] the next tick is.
+    next_tick: i64,
 }
 
 impl<A: HeadlessApp> AppDriver<A> {
@@ -161,6 +171,7 @@ impl<A: HeadlessApp> AppDriver<A> {
             app,
             connection: connection.into(),
             size: SIZES[0],
+            next_tick: 0,
         };
         driver.resize(SIZES[0]);
         driver
@@ -191,9 +202,15 @@ impl<A: HeadlessApp> AppDriver<A> {
         self.handle(AppInput::Tty(Event::Resize(size.width, size.height)));
     }
 
-    /// Lets time pass. It is always [`NOW`].
+    /// Lets a tenth of a second pass. The first time it is [`NOW`].
     pub fn tick(&mut self) {
-        self.handle(AppInput::Tick(NOW.parse().unwrap()));
+        self.tick_at(self.next_tick);
+    }
+
+    /// Lets time pass until this many milliseconds after [`NOW`].
+    pub fn tick_at(&mut self, millis: i64) {
+        self.handle(AppInput::Tick(after_now(millis)));
+        self.next_tick = millis + 100;
     }
 
     /// Feeds the app a client state event its Steady didn't send, for states that are
@@ -323,11 +340,30 @@ impl AppDriver<SteadTui> {
 
     /// Saves `text` as the `config.toml`, and has the app take it over.
     pub fn save_config(&mut self, text: &str) {
-        let config = &mut self.app.config;
+        let mut config = self.app.config.borrow_mut();
         fs::write(config.path(), text).unwrap();
         assert!(config.reload());
-        let input = tui::config_input(config);
+        let input = tui::config_input(&config);
+        drop(config);
         self.handle(input);
+    }
+
+    /// What is in the `config.toml`.
+    pub fn saved_config(&self) -> String {
+        fs::read_to_string(self.app.config.borrow().path()).unwrap()
+    }
+
+    /// How long after the last tick the next one is due.
+    pub fn tick_after(&self) -> Duration {
+        self.app.app.tick_after()
+    }
+
+    /// Draws what shows with `draw` if it may have changed since the last time.
+    pub fn draw_changes(&mut self, draw: impl FnOnce(&SteadTui)) {
+        if self.app.app.needs_draw() {
+            draw(&self.app);
+            self.app.app.drawn();
+        }
     }
 }
 

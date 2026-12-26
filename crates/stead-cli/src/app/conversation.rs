@@ -9,10 +9,14 @@ use stead_protocol::thread_log::{ItemKind, Items};
 
 use super::pointer::WHEEL_LINES;
 use super::{App, Effect, Focus};
+use crate::config::Edit;
 use crate::render;
 use crate::render::conversation::{self, Placed};
 use crate::render::folding::{BlockId, Level};
-use crate::text::printable;
+use crate::text::{counted, printable};
+
+/// The most lines of output that a key sets. `config.toml` can have more.
+const MOST_OUTPUT_LINES: u16 = 50;
 
 /// The blocks on the screen, and one or more around them, in rows from the end of the conversation.
 struct Screen {
@@ -57,7 +61,7 @@ impl App {
         let view = self.view();
         let height = usize::from(size.height);
         let end = view.scroll.saturating_add(height);
-        let (blocks, total) = conversation::placed(&view, size.width, end);
+        let (blocks, total) = conversation::placed(&view, size, end);
         Screen {
             blocks,
             top: end.min(total),
@@ -138,7 +142,7 @@ impl App {
         let size = self.conversation_size();
         let view = self.view();
         let end = view.scroll.saturating_add(size.height.into());
-        conversation::height(&view, size.width, end.saturating_add(1)) <= end
+        conversation::height(&view, size, end.saturating_add(1)) <= end
     }
 
     /// Moves the cursor to the top of the screen if the block that had it isn't on it any more,
@@ -180,7 +184,7 @@ impl App {
         let size = self.conversation_size();
         let height = usize::from(size.height);
         let enough = view.scroll.saturating_add(height);
-        let rows = conversation::height(&view, size.width, enough);
+        let rows = conversation::height(&view, size, enough);
         let scroll = view.scroll.min(rows.saturating_sub(height));
         if let Some(thread) = &mut self.thread {
             thread.reading_mut().scroll = scroll;
@@ -201,7 +205,9 @@ impl App {
         };
         self.set_cursor(Some(next.id.clone()));
         let starts_at_top = next.start.saturating_sub(screen.height);
-        self.scroll_to(screen.scroll.min(next.end.max(starts_at_top)));
+        // What comes after the last one shows with it.
+        let end = if at == 1 { 0 } else { next.end };
+        self.scroll_to(screen.scroll.min(end.max(starts_at_top)));
     }
 
     /// Moves the cursor up. What doesn't fit on the screen scrolls first.
@@ -296,7 +302,7 @@ impl App {
         }
         let view = self.view();
         let size = self.conversation_size();
-        let is_there = |id| conversation::start_of(&view, size.width, id).is_some();
+        let is_there = |id| conversation::start_of(&view, size, id).is_some();
         let cursor = kept.iter().map(|(id, _)| id).find(|id| is_there(id));
         let cursor = cursor.cloned();
         self.set_cursor(cursor);
@@ -313,6 +319,23 @@ impl App {
         }
         let peek = !self.view().folds.is_peeked(&block.id.item);
         self.set_peek(block.id, peek);
+    }
+
+    /// Changes how many lines of output commands show, by one.
+    pub(super) fn step_output_lines(&mut self, more: bool) -> Option<Effect> {
+        let lines = self.loaded.config.conversation.output_lines;
+        // With none, there would be no output at all, which is another setting's to say.
+        let next = match more {
+            true => (lines < MOST_OUTPUT_LINES).then(|| lines + 1),
+            false => (lines > 1).then(|| lines - 1),
+        };
+        self.inform(format!(
+            "{} of output",
+            counted(next.unwrap_or(lines).into(), "line")
+        ));
+        let next = next?;
+        let setting = ["conversation", "output_lines"];
+        Some(Effect::Configure(Edit::set(setting, i64::from(next))))
     }
 
     fn set_peek(&mut self, block: BlockId, peek: bool) {
@@ -368,15 +391,21 @@ impl App {
             change(self);
             return self.keep_open();
         }
+        let rows = self.rows_on_screen();
+        change(self);
+        self.keep_open();
+        self.keep(&rows);
+        self.hold();
+    }
+
+    /// The blocks on the screen and the row of each, from the one to go by to stay in place.
+    fn rows_on_screen(&self) -> Vec<(BlockId, isize)> {
         let screen = self.screen();
         let shown = screen.blocks.iter().rev().filter(|it| screen.shows(it));
         let rows = shown.map(|block| (block.id.clone(), screen.row_of(block)));
         // What starts above the screen may change there.
         let (starts_here, starts_above): (Vec<_>, Vec<_>) = rows.partition(|(_, row)| *row >= 0);
-        change(self);
-        self.keep_open();
-        self.keep(&[starts_here, starts_above].concat());
-        self.hold();
+        [starts_here, starts_above].concat()
     }
 
     /// Notes which blocks are open, so that they stay open when what is in them changes.
@@ -395,7 +424,7 @@ impl App {
         let size = self.conversation_size();
         let view = self.view();
         let mut starts = rows.iter().filter_map(|(block, row)| {
-            let start = conversation::start_of(&view, size.width, block)?;
+            let start = conversation::start_of(&view, size, block)?;
             Some(start.saturating_add_signed(*row))
         });
         if let Some(top) = starts.next() {
@@ -406,7 +435,13 @@ impl App {
     /// Holds what is on the screen in its form while the user reads back, with what they have opened
     /// or scrolled to since, and lets go of it once they are at the end again.
     pub(super) fn hold_or_let_go(&mut self) {
-        if self.view().scroll > 0 {
+        let view = self.view();
+        if view.scroll > 0 && view.folds.held.is_none() {
+            // All of a held thought shows, also what was still to come.
+            let rows = self.rows_on_screen();
+            self.hold();
+            self.keep(&rows);
+        } else if view.scroll > 0 {
             self.hold();
         } else if let Some(thread) = &mut self.thread {
             thread.reading_mut().folds.held = None;

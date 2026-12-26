@@ -293,7 +293,46 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette";
+
+/**
+ * The program currently in a Terminal's PTY foreground process group.
+ */
+export type ForegroundProgram = { 
+/**
+ * The foreground process's name.
+ */
+name: string, 
+/**
+ * Whether it is the Terminal's own shell (the process the holder started).
+ */
+is_shell: boolean, };
+
+/**
+ * Live git status for a Project's repository or a Thread's directory, published to the
+ * Environment index under [`GIT_STATUS_RECORD_KIND`].
+ */
+export type GitStatusRecord = { 
+/**
+ * Current branch name, or `None` when `HEAD` is detached.
+ */
+branch?: string | null, 
+/**
+ * Number of dirty working tree entries (staged, unstaged, conflicted, or untracked).
+ */
+dirty_count: number, 
+/**
+ * Commits on `HEAD` ahead of its upstream tracking branch, or `None` without an upstream.
+ */
+ahead?: number | null, 
+/**
+ * Commits on the upstream tracking branch ahead of `HEAD`, or `None` without an upstream.
+ */
+behind?: number | null, 
+/**
+ * Optional pull request badge populated by the forge.
+ */
+pull_request?: PullRequestBadge | null, };
 
 /**
  * Why a Handoff was needed.
@@ -870,6 +909,26 @@ choices: Array<ChoiceId>, };
 export type PromptId = string;
 
 /**
+ * The pull request badge slot on a [`GitStatusRecord`], populated by the forge.
+ */
+export type PullRequestBadge = { 
+/**
+ * The pull request number.
+ */
+number: number, 
+/**
+ * The pull request's state.
+ */
+state: PullRequestState, };
+
+/**
+ * Where a pull request stands, for the badge on a [`GitStatusRecord`].
+ *
+ * Later work may add states, so matches outside this crate need a wildcard arm.
+ */
+export type PullRequestState = "open" | "draft" | "merged" | "closed";
+
+/**
  * The answer to an [`ItemKind::Question`].
  */
 export type QuestionAnswer = { "type": "answered", 
@@ -1017,7 +1076,15 @@ subscription_id: number,
 /**
  * The View's new size.
  */
-size: TerminalSize, } | { "type": "thread_create", 
+size: TerminalSize, } | { "type": "terminal_palette", 
+/**
+ * The outer terminal's palette.
+ */
+palette: TerminalPalette, } | { "type": "terminal_restart", 
+/**
+ * The Terminal to restart.
+ */
+terminal_id: TerminalId, } | { "type": "thread_create", 
 /**
  * The directory the Thread's Harness runs in: an absolute path to a directory on
  * the Environment.
@@ -1240,7 +1307,11 @@ focused: boolean,
 /**
  * When the user last pressed a key or used the mouse in the client.
  */
-last_input: Timestamp, } | { "type": "steady_restart", 
+last_input: Timestamp, } | { "type": "view_close", 
+/**
+ * What the closed View showed.
+ */
+object: ViewedObject, } | { "type": "steady_restart", 
 /**
  * The `steady` to run: an absolute path on the Environment.
  */
@@ -1314,7 +1385,7 @@ items: Array<Item>,
 /**
  * Whether the log has items before these.
  */
-has_older: boolean, } | { "type": "terminal_resized" } | { "type": "thread_created", 
+has_older: boolean, } | { "type": "terminal_resized" } | { "type": "terminal_palette_set" } | { "type": "terminal_restarted" } | { "type": "thread_created", 
 /**
  * The new Thread.
  */
@@ -1385,7 +1456,7 @@ project: Project, } | { "type": "project_removed" } | { "type": "project_deleted
 /**
  * How many Threads were permanently deleted along with the Project.
  */
-deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "steady_restarted" };
+deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view_closed" } | { "type": "steady_restarted" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
@@ -1601,14 +1672,146 @@ root: LayoutNode, } | { kind: string, [key: string]: JsonValue, });
 export type TabId = string;
 
 /**
+ * Whether a [`TerminalPalette`] has light text on a dark background or the other way round.
+ */
+export type TerminalColourScheme = "dark" | "light";
+
+/**
+ * Why a Terminal ended.
+ *
+ * Later work may add reasons, so matches outside this crate need a wildcard arm.
+ */
+export type TerminalEndReason = { "type": "exited", 
+/**
+ * The exit status code.
+ */
+code: number, } | { "type": "signaled", 
+/**
+ * The signal number.
+ */
+signal: number, } | { "type": "spawn_failed", 
+/**
+ * Why it failed, for people rather than programs.
+ */
+message: string, } | { "type": "holder_lost" } | { "type": "idle_timeout" } | { "type": "closed" };
+
+/**
  * A Steady-assigned Terminal id.
  */
 export type TerminalId = string;
 
 /**
- * The View starts over from a fresh snapshot, whose bytes follow in binary frames. Either the
- * Terminal's size changed, or the client fell behind and the server dropped output, in which
- * case the size can be the same as before.
+ * What sort of Terminal it is.
+ *
+ * Later work may add kinds, so matches outside this crate need a wildcard arm.
+ */
+export type TerminalKind = "shell" | "command" | "sign_in";
+
+/**
+ * What happens to a Terminal when its program exits.
+ */
+export type TerminalOnExit = "keep" | "close";
+
+/**
+ * The outer terminal's colours, sent with
+ * [`RequestBody::TerminalPalette`](crate::request::RequestBody::TerminalPalette) so PTY holders
+ * answer colour (`OSC 4`, `10`, `11`, `12`) and colour-scheme (`CSI ? 996 n`) queries with the
+ * colours of the client that had the most recent input.
+ */
+export type TerminalPalette = { 
+/**
+ * Default text colour (`OSC 10`).
+ */
+foreground: TerminalRgb, 
+/**
+ * Default background colour (`OSC 11`).
+ */
+background: TerminalRgb, 
+/**
+ * Optional cursor colour (`OSC 12`). When omitted, holders fall back to `foreground`.
+ */
+cursor?: TerminalRgb | null, 
+/**
+ * ANSI palette overrides starting at index 0 (typically the 16 ANSI colours, at most 256).
+ * Omitted entries keep the holder's default palette colours.
+ */
+ansi?: Array<TerminalRgb>, 
+/**
+ * Whether the outer terminal uses a dark or light colour scheme (`CSI ? 996 n`).
+ */
+scheme: TerminalColourScheme, };
+
+/**
+ * A Terminal's metadata in the Environment index, under [`TERMINAL_RECORD_KIND`].
+ */
+export type TerminalRecord = { 
+/**
+ * The Terminal's id.
+ */
+id: TerminalId, 
+/**
+ * The Project this Terminal belongs to, if any. Non-ephemeral Terminals always have one;
+ * ephemeral Terminals may belong to none.
+ */
+project_id?: ProjectId | null, 
+/**
+ * The Thread this Terminal belongs to, if any.
+ */
+thread_id?: ThreadId | null, 
+/**
+ * What sort of Terminal it is.
+ */
+kind: TerminalKind, 
+/**
+ * Whether the Terminal is ephemeral (never in Open items, ends after 10 minutes with no
+ * View attached).
+ */
+ephemeral: boolean, 
+/**
+ * What happens when the Terminal's program exits.
+ */
+on_exit: TerminalOnExit, 
+/**
+ * The title the program set via OSC 0 or OSC 2, if any.
+ */
+title?: string | null, 
+/**
+ * The Terminal's current working directory (OSC 7, else foreground process cwd, else its
+ * launch cwd).
+ */
+cwd: string, 
+/**
+ * The program currently in the PTY's foreground process group, if known.
+ */
+foreground_program?: ForegroundProgram | null, 
+/**
+ * The Terminal's current size in character cells.
+ */
+size: TerminalSize, 
+/**
+ * Whether the Terminal is running or has ended, and why.
+ */
+state: TerminalState, 
+/**
+ * Whether clients can attach to this Terminal. They can't when Steady can't speak to its
+ * holder, as during M2 to one of an incompatible version, which it leaves running.
+ */
+attachable: boolean, 
+/**
+ * How many times the program has rung the bell since the current process started.
+ */
+bell_count: number, 
+/**
+ * How much output Steady has seen from the current process, in bytes. The first output after
+ * a pause is counted at once, and more that follows within 10 seconds or so. A Restart starts
+ * it from 0 again.
+ */
+output_count: number, };
+
+/**
+ * The View starts over from a fresh snapshot, whose bytes follow in binary frames. The
+ * Terminal's size changed, it was restarted, or output was lost on the way, for example because
+ * the client fell behind. The size can be the same as before.
  */
 export type TerminalResync = { 
 /**
@@ -1625,6 +1828,23 @@ size: TerminalSize,
 snapshot_len: number, };
 
 /**
+ * An 8-bit RGB colour in a [`TerminalPalette`].
+ */
+export type TerminalRgb = { 
+/**
+ * Red channel (0–255).
+ */
+r: number, 
+/**
+ * Green channel (0–255).
+ */
+g: number, 
+/**
+ * Blue channel (0–255).
+ */
+b: number, };
+
+/**
  * A size in character cells: a Terminal's, or that of a View of one.
  */
 export type TerminalSize = { 
@@ -1636,6 +1856,17 @@ columns: number,
  * How many rows high it is.
  */
 rows: number, };
+
+/**
+ * Whether a Terminal is still running or has ended.
+ *
+ * Later work may add states, so matches outside this crate need a wildcard arm.
+ */
+export type TerminalState = { "type": "running" } | { "type": "ended", 
+/**
+ * Why it ended.
+ */
+reason: TerminalEndReason, };
 
 /**
  * A Thread's metadata.
@@ -1908,7 +2139,7 @@ export type Upgrade = "client" | "server" | "either";
 export type UuidV7 = string;
 
 /**
- * What a View shows, in a [`RequestBody::ViewActivity`].
+ * What a View shows, in a [`RequestBody::ViewActivity`] or [`RequestBody::ViewClose`].
  *
  * Later work may add more, so matches outside this crate need a wildcard arm.
  */
@@ -1916,7 +2147,15 @@ export type ViewedObject = { "type": "page",
 /**
  * The page.
  */
-page: Page, } | { "type": "unsupported" };
+page: Page, } | { "type": "thread", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "project", 
+/**
+ * The Project.
+ */
+project_id: ProjectId, } | { "type": "unsupported" };
 
 /**
  * A [`SplitChild`]'s weight: a finite number. [`ThreadLayout::validate`] checks that it is

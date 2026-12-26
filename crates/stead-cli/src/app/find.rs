@@ -195,8 +195,8 @@ impl App {
                 thread.reading_mut().folds.set(&block, &inside, true);
             }
         }
-        let width = self.conversation_size().width;
-        let found = conversation::match_of(&self.view(), width, &item, &query, nth);
+        let size = self.conversation_size();
+        let found = conversation::match_of(&self.view(), size, &item, &query, nth);
         let Some(Match { placed, row, nth }) = found else {
             return;
         };

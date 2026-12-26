@@ -158,6 +158,8 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Conversation], "N", Action::FindPrevious),
     (&[Context::Conversation], "O", Action::OpenAll),
     (&[Context::Conversation], "o", Action::Peek),
+    (&[Context::Conversation], "+", Action::MoreOutputLines),
+    (&[Context::Conversation], "-", Action::FewerOutputLines),
     (&[Context::Conversation], "h", Action::LeaveSubagent),
     (&[Context::Conversation], "x", Action::StopSubagent),
     (&[Context::Conversation], "b", Action::BackgroundSubagent),

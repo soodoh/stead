@@ -547,9 +547,11 @@ fn terminal_and_layout_requests_are_recorded_with_their_full_json_payloads() {
     let expected_bodies = vec![
         json!({
             "type": "terminal_palette",
-            "foreground": "#ffffff",
-            "background": "#282c34",
-            "scheme": "dark",
+            "palette": {
+                "foreground": { "r": 255, "g": 255, "b": 255 },
+                "background": { "r": 40, "g": 44, "b": 52 },
+                "scheme": "dark",
+            },
         }),
         json!({
             "type": "terminal_open",

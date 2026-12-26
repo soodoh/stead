@@ -60,6 +60,8 @@ r                       Rewind to the item
 Space y                 Implement the plan
 O                       Open or fold every finished Turn
 o                       Peek at a Subagent
++                       More lines of live output
+-                       Fewer lines of live output
 h                       Leave the Subagent View
 x                       Stop the Subagent
 b                       Move the Subagent to the background

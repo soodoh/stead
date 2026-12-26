@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use stead_protocol::ControlFrame;
+use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
     ErrorCode, Outcome, Page, Request, RequestBody, RequestError, Response, ResponseBody,
     ViewedObject,
@@ -10,6 +11,7 @@ use stead_protocol::request::{
 use stead_protocol::settings::{
     SecretText, SettingsEdit, SettingsRevision, SettingsScope, SettingsStatus,
 };
+use stead_protocol::thread_log::ThreadId;
 
 /// Asserts that `frame` is exactly `golden` on the wire, both ways.
 fn assert_golden(frame: ControlFrame, golden: Value) {
@@ -336,6 +338,75 @@ fn a_view_activity_names_the_object_that_a_view_shows() {
         let object: ViewedObject = serde_json::from_value(object).unwrap();
         assert_eq!(object, ViewedObject::Unsupported);
     }
+}
+
+#[test]
+fn view_activity_and_view_close_carry_threads_and_projects() {
+    let thread_id = ThreadId::new("01HF7YAT00TESTTHREAD000000");
+    let project_id = ProjectId::new("01HF7YAT00TESTPROJECT00000");
+    for (object, golden_object) in [
+        (
+            ViewedObject::Thread {
+                thread_id: thread_id.clone(),
+            },
+            json!({ "type": "thread", "thread_id": "01HF7YAT00TESTTHREAD000000" }),
+        ),
+        (
+            ViewedObject::Project {
+                project_id: project_id.clone(),
+            },
+            json!({ "type": "project", "project_id": "01HF7YAT00TESTPROJECT00000" }),
+        ),
+    ] {
+        let activity = RequestBody::ViewActivity {
+            object: object.clone(),
+            focused: false,
+            last_input: "2026-12-24T12:00:00.000Z".parse().unwrap(),
+        };
+        assert!(!activity.mutates());
+        assert_golden(
+            ControlFrame::Request(Request {
+                id: 8,
+                client_request_id: None,
+                body: activity,
+            }),
+            json!({
+                "type": "request",
+                "id": 8,
+                "body": {
+                    "type": "view_activity",
+                    "object": golden_object,
+                    "focused": false,
+                    "last_input": "2026-12-24T12:00:00.000Z",
+                },
+            }),
+        );
+
+        let close = RequestBody::ViewClose { object };
+        assert!(!close.mutates());
+        assert_golden(
+            ControlFrame::Request(Request {
+                id: 9,
+                client_request_id: None,
+                body: close,
+            }),
+            json!({
+                "type": "request",
+                "id": 9,
+                "body": {
+                    "type": "view_close",
+                    "object": golden_object,
+                },
+            }),
+        );
+    }
+    assert_golden(
+        ControlFrame::Response(Response {
+            id: 9,
+            outcome: Outcome::Result(ResponseBody::ViewClosed),
+        }),
+        json!({ "type": "response", "id": 9, "result": { "type": "view_closed" } }),
+    );
 }
 
 #[test]

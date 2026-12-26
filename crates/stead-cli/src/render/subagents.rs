@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::GUTTER;
 use super::folding::{Layout, between, created, is_done, is_request};
 use super::hyperlink::{self, Link};
+use super::motion::Pulse;
 use super::rows::{Row, boxed, cut, cut_linked};
 use super::tool_calls::{Call, more, rail, status_mark};
 use crate::config::{Conversation as Settings, Thinking};
@@ -100,7 +101,7 @@ impl Subagent {
     }
 
     /// It on one row.
-    pub(super) fn row(&self, width: usize) -> Row {
+    pub(super) fn row(&self, pulse: Pulse, width: usize) -> Row {
         let width = width.saturating_sub(GUTTER.into());
         let gap = |text: &str| if text.is_empty() { 0 } else { 2 };
         let beside = |aside: &str| width.saturating_sub(aside.width() + gap(aside));
@@ -123,11 +124,11 @@ impl Subagent {
         let fill = width.saturating_sub(row.line.width() + aside.width());
         row.then(" ".repeat(fill).into())
             .then(aside.dim())
-            .after(status_mark(self.status))
+            .after(status_mark(self.status, pulse))
     }
 
     /// It in a box.
-    pub(super) fn card(&self, width: usize) -> Vec<Row> {
+    pub(super) fn card(&self, pulse: Pulse, width: usize) -> Vec<Row> {
         /// What the border needs around the name and what is at its right.
         const AROUND: usize = 8;
         let room = |aside: &str| width.saturating_sub(aside.width() + AROUND);
@@ -144,6 +145,13 @@ impl Subagent {
         let mut rows = boxed(name, label, vec![activity.label()], border, width);
         // The name is after the corner and a dash.
         if let Some(top) = rows.first_mut() {
+            if self.status == ItemStatus::InProgress
+                && let Some(dash) = top.line.spans.get_mut(1)
+            {
+                // Without a name, it is the whole line that starts there.
+                let rest = dash.content.strip_prefix('─').unwrap_or_default();
+                *dash = format!("{}{rest}", pulse.spinner()).fg(Color::Yellow);
+            }
             *top = std::mem::take(top).saying(2);
         }
         rows
@@ -157,6 +165,7 @@ pub(super) fn peek_at(
     items: &[Item],
     layout: &Layout<'_>,
     settings: &Settings,
+    pulse: Pulse,
     width: usize,
 ) -> Vec<Row> {
     let ItemKind::SubagentStarted { subagent_id, .. } = &item.kind else {
@@ -175,7 +184,7 @@ pub(super) fn peek_at(
             ItemKind::ToolCall { status, .. } => {
                 let call = Call::of(item);
                 let row = call.map(|call| {
-                    let mark = status_mark(*status);
+                    let mark = status_mark(*status, pulse);
                     call.summary(room.saturating_sub(mark.width())).after(mark)
                 });
                 lines.extend(row);
@@ -191,7 +200,7 @@ pub(super) fn peek_at(
                 status,
                 ..
             } => {
-                let mark = status_mark(*status);
+                let mark = status_mark(*status, pulse);
                 let room = room.saturating_sub(mark.width());
                 lines.push(cut(description.trim(), Style::new(), room).after(mark));
             }
@@ -250,6 +259,7 @@ fn result(item: &Item) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::motion::STILL_PULSE;
 
     fn reviewer(activity: &str) -> Subagent {
         Subagent {
@@ -265,7 +275,7 @@ mod tests {
     /// Asserts what is on the row at this width, whatever the space before its right end.
     #[track_caller]
     fn assert_row(subagent: &Subagent, width: usize, expected: &str) {
-        let row = subagent.row(width).line;
+        let row = subagent.row(STILL_PULSE, width).line;
         assert_eq!(row.width(), width);
         let row = row.to_string();
         let parts = row.split("  ").map(str::trim).filter(|it| !it.is_empty());
@@ -297,7 +307,7 @@ mod tests {
     fn a_card_gives_up_the_model_before_the_name() {
         let subagent = reviewer("The change is right.");
         let card = |width| {
-            let rows = subagent.card(width).into_iter();
+            let rows = subagent.card(STILL_PULSE, width).into_iter();
             let rows = rows.map(|row| row.line.to_string());
             rows.collect::<Vec<_>>().join("\n")
         };
@@ -319,5 +329,25 @@ mod tests {
              │ The change is right. │\n\
              ╰──────────────────────╯"
         );
+    }
+
+    #[test]
+    fn the_border_of_a_running_card_is_as_wide_as_the_card() {
+        for name in ["Review the change", "", "日本語のテスト"] {
+            let subagent = Subagent {
+                name: name.to_owned(),
+                status: ItemStatus::InProgress,
+                ..reviewer("Reading")
+            };
+            for width in 5..=80 {
+                let rows = subagent.card(STILL_PULSE, width);
+                let widths = rows.iter().map(|row| row.line.width());
+                assert_eq!(widths.collect::<Vec<_>>(), [width; 3], "{name:?}");
+                assert!(
+                    rows[0].line.to_string().starts_with("╭●"),
+                    "{name:?} {width}"
+                );
+            }
+        }
     }
 }

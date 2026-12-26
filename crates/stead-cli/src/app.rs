@@ -17,6 +17,7 @@ mod navigation;
 mod needs_you;
 mod open_thread;
 pub mod outline;
+mod pace;
 pub mod pages;
 mod pointer;
 mod popup;
@@ -26,6 +27,7 @@ mod startup;
 mod subagent_view;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Size;
@@ -39,17 +41,20 @@ use stead_protocol::thread_log::{
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::composer::Composer;
-use crate::config::{ClientState, Filters, LoadedConfig, ProjectKey, View};
+use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
 use crate::render;
-use crate::render::folding::Folds;
+use crate::render::conversation::Moving;
+use crate::render::folding::{Folds, has_ended};
+use crate::render::motion::Pulse;
 use crate::text::one_line;
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
-use open_thread::OpenThread;
 pub(crate) use open_thread::TAIL;
+use open_thread::{OpenThread, is_text};
 use outline::{Group, Move};
+use pace::Pace;
 use pages::PageState;
 use pages::route::{PageRoute, PageTab};
 pub(crate) use pointer::Hit;
@@ -61,8 +66,16 @@ use subagent_view::ComposerKey;
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
 
-/// How many ticks the hint stays, which is 20 seconds.
-const TIP_TICKS: usize = 200;
+/// How long the hint stays.
+const TIP_TIME: Duration = Duration::from_secs(20);
+
+/// The time between ticks while nothing moves.
+const IDLE_TICK: Duration = Duration::from_millis(100);
+
+/// The same while something moves: text, a shimmer, or only a slow spinner and timers.
+const TEXT_TICK: Duration = Duration::from_millis(33);
+const SHIMMER_TICK: Duration = Duration::from_millis(66);
+const SLOW_TICK: Duration = Duration::from_millis(200);
 
 /// The message that has the agent carry out the plan it proposed.
 const IMPLEMENT: &str = "Implement the plan.";
@@ -89,7 +102,7 @@ pub enum AppInput {
 }
 
 /// Something the app wants done.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Effect {
     /// Send this request, then tell the app its id with [`App::requested`].
     Request(RequestBody),
@@ -102,6 +115,8 @@ pub enum Effect {
     Unsubscribe(SubscriptionId),
     /// Make this change to the client state on disk.
     Remember(Memory),
+    /// Make this change to `config.toml`.
+    Configure(Edit),
     /// Open this web address in the user's browser.
     OpenUrl(String),
     /// Put this on the user's clipboard.
@@ -255,7 +270,7 @@ pub(crate) enum NoticeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Tip {
     text: String,
-    ticks_left: usize,
+    time_left: Duration,
 }
 
 /// Everything there is to draw, which [`render::draw`] takes.
@@ -294,6 +309,8 @@ pub struct ViewState<'a> {
     pub(crate) panel: bool,
     pub(crate) status: ThreadStatus,
     pub(crate) items: &'a Items,
+    /// How much shows of the text that streams in.
+    pub(crate) pace: &'a Pace,
     /// How many lines the conversation is scrolled up from its end.
     pub(crate) scroll: usize,
     pub(crate) folds: &'a Folds,
@@ -317,8 +334,6 @@ pub struct ViewState<'a> {
     /// Whether the prefix key was pressed.
     pub(crate) after_prefix: bool,
     pub(crate) now: Option<Timestamp>,
-    /// Counts up as time passes.
-    pub(crate) ticks: usize,
 }
 
 impl ViewState<'_> {
@@ -331,6 +346,15 @@ impl ViewState<'_> {
             self.archived_folded,
             |id, thread| self.is_draft(id, thread),
         )
+    }
+
+    /// How much moves in the conversation, and where it is in that now.
+    pub(crate) fn pulse(&self) -> Pulse {
+        let now = self.now.map_or(0, |now| now.unix_millis());
+        Pulse {
+            motion: self.loaded.config.conversation.motion,
+            millis: now.unsigned_abs(),
+        }
     }
 
     /// The open Thread's id.
@@ -497,9 +521,11 @@ pub struct App {
     kept: Composer,
     notice: Option<Notice>,
     now: Option<Timestamp>,
-    ticks: usize,
+    /// Whether what shows may have changed since it was last drawn.
+    changed: bool,
     /// What a View that isn't a Thread has for items.
     no_items: Items,
+    no_pace: Pace,
     no_folds: Folds,
 }
 
@@ -547,8 +573,9 @@ impl App {
             kept: Composer::default(),
             notice: None,
             now: None,
-            ticks: 0,
+            changed: true,
             no_items: Items::new(),
+            no_pace: Pace::default(),
             no_folds: Folds::default(),
         }
     }
@@ -579,6 +606,7 @@ impl App {
             panel: self.panel,
             status: self.status(),
             items: thread.map_or(&self.no_items, |thread| &thread.items),
+            pace: thread.map_or(&self.no_pace, |thread| &thread.pace),
             scroll: thread.map_or(0, |thread| thread.reading().scroll),
             folds: thread.map_or(&self.no_folds, |thread| &thread.reading().folds),
             loading_older: thread.is_some_and(|thread| thread.older.loading),
@@ -595,12 +623,57 @@ impl App {
             notice: self.notice.as_ref(),
             after_prefix: self.pending.after_prefix(),
             now: self.now,
-            ticks: self.ticks,
         }
+    }
+
+    /// Whether what shows may have changed since [`drawn`](Self::drawn).
+    pub fn needs_draw(&self) -> bool {
+        self.changed
+    }
+
+    /// Tells the app that its view has been drawn.
+    pub fn drawn(&mut self) {
+        self.changed = false;
+    }
+
+    /// How long after a tick the next one is due.
+    pub fn tick_after(&self) -> Duration {
+        match (self.moving(), self.motion()) {
+            (None, _) => IDLE_TICK,
+            (Some(Moving::Text), Motion::Full) => TEXT_TICK,
+            (_, Motion::Full) | (Some(Moving::Text), Motion::Reduced) => SHIMMER_TICK,
+            (_, Motion::Reduced | Motion::Off) => SLOW_TICK,
+        }
+    }
+
+    fn motion(&self) -> Motion {
+        self.loaded.config.conversation.motion
+    }
+
+    /// What changes on the screen of the open Thread with time alone, if anything does.
+    fn moving(&self) -> Option<Moving> {
+        let thread = self.thread.as_ref()?;
+        let view = self.view();
+        let runs = match view.open_subagent() {
+            Some(subagent) => !has_ended(subagent.status),
+            None => matches!(
+                view.status,
+                ThreadStatus::Working | ThreadStatus::Interrupting
+            ),
+        };
+        // Most of the time the rest can't move, and then nothing has to be laid out.
+        let may_move = thread.pace.any_behind()
+            || !runs
+                && (thread.pace.any_moves() || thread.lingers() || thread.has_running_subagent());
+        let shown = may_move
+            .then(|| render::conversation::moving(&view, self.conversation_size()))
+            .flatten();
+        shown.or(runs.then_some(Moving::Work))
     }
 
     /// Handles one input, and returns what to do about it, in order.
     pub fn handle(&mut self, input: AppInput) -> Vec<Effect> {
+        self.changed |= self.may_show(&input);
         let mut effects = match input {
             AppInput::Environment(event) => {
                 self.environment = event.environment;
@@ -622,22 +695,18 @@ impl App {
                 // was asked for.
                 self.pending = Pending::default();
                 self.withdraw_quit_question();
-                self.in_place(|app| app.loaded = *loaded);
+                self.in_place(|app| {
+                    app.loaded = *loaded;
+                    if !app.view().pulse().is_smooth()
+                        && let Some(thread) = &mut app.thread
+                    {
+                        thread.pace.catch_up();
+                    }
+                });
                 self.config_error = error;
                 Vec::new()
             }
-            AppInput::Tick(now) => {
-                self.now = Some(now);
-                self.ticks = self.ticks.wrapping_add(1);
-                // Behind a popup it can't be read, so its time waits.
-                if let Some(tip) = self.tip.as_mut().filter(|_| self.popup.is_none()) {
-                    tip.ticks_left = tip.ticks_left.saturating_sub(1);
-                    if tip.ticks_left == 0 {
-                        self.tip = None;
-                    }
-                }
-                self.mark_read().into_iter().collect()
-            }
+            AppInput::Tick(now) => self.tick(now).into_iter().collect(),
         };
         self.check_quit_question();
         // First, since nothing after an exit is carried out.
@@ -645,14 +714,72 @@ impl App {
         effects
     }
 
+    /// Whether what shows may be different after this input.
+    fn may_show(&self, input: &AppInput) -> bool {
+        match input {
+            AppInput::Environment(event) => match &event.event {
+                ClientEvent::Response { request_id, .. } => {
+                    // Their answers say nothing.
+                    let body = self.unanswered.get(request_id);
+                    !matches!(
+                        body,
+                        Some(RequestBody::ViewActivity { .. } | RequestBody::ThreadMarkRead { .. })
+                    )
+                }
+                // What it does to the screen is known once it is there.
+                ClientEvent::ThreadLogEntry { entry, .. } => {
+                    let is_text =
+                        matches!(&entry.body, EntryBody::Patch { patch, .. } if is_text(patch));
+                    !is_text || self.now.is_none()
+                }
+                _ => true,
+            },
+            AppInput::Tick(now) => self.moving().is_some() || self.ages_change(*now),
+            AppInput::Tty(_) | AppInput::Config { .. } => true,
+        }
+    }
+
+    /// Whether how long ago something was shows differently from `now` on.
+    fn ages_change(&self, now: Timestamp) -> bool {
+        let is_same =
+            |then| render::age(Some(then), self.now) == render::age(Some(then), Some(now));
+        !self.index.times().all(is_same)
+    }
+
+    /// Lets time pass until `now`.
+    fn tick(&mut self, now: Timestamp) -> Option<Effect> {
+        let before = self.now.replace(now).unwrap_or(now);
+        // A clock may have been set back.
+        let passed = now.unix_millis() - before.unix_millis();
+        let passed = Duration::from_millis(u64::try_from(passed).unwrap_or_default());
+        // Behind a popup it can't be read, so its time waits.
+        if let Some(tip) = self.tip.as_mut().filter(|_| self.popup.is_none()) {
+            tip.time_left = tip.time_left.saturating_sub(passed);
+            if tip.time_left.is_zero() {
+                self.tip = None;
+                self.changed = true;
+            }
+        }
+        let thread = self.thread.as_ref();
+        if thread.is_some_and(|it| it.pace.any_moves() || it.lingers()) {
+            self.in_place(|app| {
+                if let Some(thread) = &mut app.thread {
+                    thread.pace.pass(passed);
+                    thread.drop_lingering(now);
+                }
+            });
+        }
+        self.mark_read(passed)
+    }
+
     /// Marks the open Thread as read, once the head of its log has been on the screen for a
     /// moment, so that it reads as read on every Device.
-    fn mark_read(&mut self) -> Option<Effect> {
+    fn mark_read(&mut self, passed: Duration) -> Option<Effect> {
         // A request made now would only be sent later.
         let is_connected = self.connection == ConnectionState::Connected;
         let shows_head = is_connected && render::shows_head(&self.view(), self.size);
         let thread = self.thread.as_mut()?;
-        let seq = thread.tick_read(shows_head)?;
+        let seq = thread.tick_read(passed, shows_head)?;
         Some(Effect::Request(RequestBody::ThreadMarkRead {
             thread_id: thread.id.clone(),
             seq,
@@ -684,6 +811,11 @@ impl App {
     /// Tells the app that an [`Effect::Remember`] couldn't be carried out, for this reason.
     pub fn not_remembered(&mut self, reason: &str) {
         self.fail(format!("client-state.json can't be written: {reason}"));
+    }
+
+    /// Tells the app that an [`Effect::Configure`] couldn't be carried out, for this reason.
+    pub fn not_configured(&mut self, reason: &str) {
+        self.fail(format!("config.toml wasn't changed: {reason}"));
     }
 
     /// Tells the app that an [`Effect::Copy`] couldn't be carried out, for this reason.
@@ -784,12 +916,15 @@ impl App {
                     // text streams in too fast to look on every entry.
                     let is_scoped =
                         matches!(&entry.body, EntryBody::Create { item } if item.scope.is_some());
+                    let smooth = self.view().pulse().is_smooth();
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
                             thread.head = cursor.seq;
-                            thread.fold(&entry);
+                            thread.fold(&entry, app.now, smooth);
                         }
                     });
+                    // Smooth text shows with the next tick, at its own pace.
+                    self.changed |= !smooth && self.moving().is_some();
                     if is_scoped {
                         return self.load_missing_starts().into_iter().collect();
                     }
@@ -959,6 +1094,8 @@ impl App {
             self.quit_asked = None;
         }
         self.notice = Some(Notice { text, kind });
+        // An effect that fails says so after the input that asked for it.
+        self.changed = true;
     }
 
     /// Opens a Project once the Threads are known, and afterwards leaves what is gone.
@@ -1289,7 +1426,7 @@ impl App {
                  your terminal to send Option as Alt (Meta): \"Use Option as Meta Key\" in \
                  Terminal.app, \"Esc+\" in iTerm2, `macos-option-as-alt` in Ghostty."
             ),
-            ticks_left: TIP_TICKS,
+            time_left: TIP_TIME,
         });
         Some(self.remember(Memory::HintShown(OPTION_HINT.to_owned())))
     }
@@ -1346,6 +1483,8 @@ impl App {
             Action::FindPrevious => return self.step_find(false).into_iter().collect(),
             Action::OpenAll => self.open_or_fold_turns(),
             Action::Peek => self.peek(),
+            Action::MoreOutputLines => return self.step_output_lines(true).into_iter().collect(),
+            Action::FewerOutputLines => return self.step_output_lines(false).into_iter().collect(),
             Action::LeaveSubagent => self.leave_subagent(),
             Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
                 return self.control_subagent(action).into_iter().collect();
