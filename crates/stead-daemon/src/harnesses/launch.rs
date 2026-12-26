@@ -1,13 +1,21 @@
 //! Launching a Thread's Harness in a holder.
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
+use serde_json::{Map, Value};
+use stead_harness::agy::{self, AgyReader};
 use stead_harness::catalogue::Harness;
-use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, StateFile};
+use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, HomeFile, StateFile};
+use stead_harness::reader::{FlagReason, ReaderError};
 use stead_harness::{
-    Anchor, Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec, NativeSessionId,
+    Anchor, AnchorKind, Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec,
+    NativeSessionId,
 };
 use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -21,6 +29,7 @@ use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, Se
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::{outbox, thread_log, threads, untested_notices};
 use crate::profile::{ContinuationKey, Profiles};
+use crate::settings::atomic;
 use crate::{handoff, random};
 
 /// How many times `launch` immediately re-prepares when concurrent catch-up or a Handoff changes
@@ -76,7 +85,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             let id = CommandId::new(random::ulid(now)?.to_string());
             opening.push(Command::new(id, body));
         }
-        let opening = process.digest(Vec::new(), opening, now)?;
+        let opening = process.digest(Vec::new(), opening, now, None)?;
         let holder = Holder {
             id: holder_id.clone(),
             kind: HolderKind::Pipe,
@@ -280,6 +289,71 @@ fn prepare(
         (Some(_), true) => session.pending_rewind.clone(),
         _ => None,
     };
+    let agy_cursors = if profile.harness.id == "agy"
+        && session.resumable
+        && let Some(native_id) = session.native_id.as_ref()
+    {
+        let last_anchor = session
+            .last_anchor
+            .clone()
+            .filter(|anchor| anchor.kind == AnchorKind::AgyStepIndex);
+        let session_index = session.index;
+        let (parent_from_log, mut children, known_subagents, subagent_parents) =
+            context.database.read(|connection| {
+                let mapping = harness_sessions::mapping(connection, thread_id)?;
+                let scopes: BTreeMap<_, _> = mapping
+                    .subagent_scopes()
+                    .map(|(id, scope)| (id.clone(), NativeSessionId::new(scope.as_str())))
+                    .collect();
+                let known_subagents: Vec<NativeSessionId> = scopes.values().cloned().collect();
+                let subagent_parents: Vec<(NativeSessionId, NativeSessionId)> = mapping
+                    .subagent_parents()
+                    .map(|(child, parent)| {
+                        (
+                            NativeSessionId::new(child.as_str()),
+                            NativeSessionId::new(parent.as_str()),
+                        )
+                    })
+                    .collect();
+                let (parent_from_log, children) =
+                    thread_log::agy_step_cursors(connection, thread_id, session_index, &scopes)?;
+                Ok((parent_from_log, children, known_subagents, subagent_parents))
+            })?;
+        // External-writer catch-up has already run before launch, and the previous process ran
+        // its final child poll on exit and settled any open subagents. Advancing `parent_cursor`
+        // and each known child's cursor to at least the transcript's current last step on disk
+        // keeps the resumed process from re-scanning historical `send_message` steps, suppressed
+        // pre-kill `SubagentFinished` steps, or trailing unanchored `SubagentFinished` steps.
+        let reader = AgyReader::new(continuation_key.home_dir.join(agy::DATA_DIR));
+        let disk_last_step =
+            |conversation: &NativeSessionId| match reader.last_step_anchor(conversation) {
+                Ok(anchor) => anchor,
+                Err(
+                    ReaderError::SessionNotFound(_)
+                    | ReaderError::Flagged(FlagReason::MissingTranscript),
+                ) => None,
+                Err(error) => {
+                    tracing::debug!(
+                        %thread_id,
+                        %conversation,
+                        %error,
+                        "cannot read agy transcript last step on resume"
+                    );
+                    None
+                }
+            };
+        let parent_cursor =
+            max_agy_step_anchor([last_anchor, parent_from_log, disk_last_step(native_id)]);
+        for child_id in &known_subagents {
+            let log_cursor = children.remove(child_id);
+            if let Some(cursor) = max_agy_step_anchor([log_cursor, disk_last_step(child_id)]) {
+                children.insert(child_id.clone(), cursor);
+            }
+        }
+        Some((parent_cursor, children, known_subagents, subagent_parents))
+    } else {
+        None
+    };
     let session = match session.native_id {
         Some(session_id) if session.resumable => HeadlessSession::Resume { session_id },
         // The Harness may have kept the id of a session it never started a Turn in, and
@@ -291,10 +365,20 @@ fn prepare(
     let build = || -> Result<(HarnessAdapter, SpawnSpec, Vec<CommandBody>), Error> {
         let cwd = PathBuf::from(&thread.cwd);
         let access_level = adapter::access_level(thread.access_level);
-        let mut adapter =
-            HarnessAdapter::new(protocol, &cwd, &session)?.for_process(holder_id, access_level);
+        let mut adapter = HarnessAdapter::new(profile.harness, &cwd, &session)?
+            .for_process(holder_id, access_level);
         if let Some(anchor) = pending_rewind {
             adapter = adapter.with_pending_rewind(anchor);
+        }
+        if let Some((parent_cursor, subagent_cursors, known_subagents, subagent_parents)) =
+            agy_cursors
+        {
+            adapter = adapter.with_agy_cursors(
+                parent_cursor,
+                subagent_cursors,
+                known_subagents,
+                subagent_parents,
+            );
         }
         let capabilities = adapter.static_capabilities();
         let at_launch = adapter.launch_settings();
@@ -325,6 +409,7 @@ fn prepare(
             profile: profiles.resolve(&profile)?,
             ..HeadlessLaunchRequest::new_session(cwd)
         };
+        let home_dir = request.profile.home_dir.clone();
         let mut launch = adapter.headless_launch_spec(&request)?;
         for file in std::mem::take(&mut launch.state_files) {
             stage(&context.paths.state, &file)?;
@@ -335,7 +420,7 @@ fn prepare(
             .current()
             .get::<crate::settings::sections::Harness>()
             .oom_score_adj;
-        let mut spawn = spawn_spec(launch)?;
+        let mut spawn = spawn_spec(launch, home_dir.as_deref())?;
         if oom_score_adj > 0 {
             spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
         }
@@ -352,6 +437,16 @@ fn prepare(
         harness: profile.harness,
         expected_session,
     }))
+}
+
+fn max_agy_step_anchor(anchors: impl IntoIterator<Item = Option<Anchor>>) -> Option<Anchor> {
+    anchors
+        .into_iter()
+        .flatten()
+        .filter(|anchor| anchor.kind == AnchorKind::AgyStepIndex)
+        .filter_map(|anchor| anchor.value.parse::<u64>().ok().map(|step| (step, anchor)))
+        .max_by_key(|(step, _)| *step)
+        .map(|(_, anchor)| anchor)
 }
 
 /// Whether a process launched with this Continuation key can go on with the session. It can't
@@ -388,8 +483,9 @@ fn stage(state_dir: &Path, file: &StateFile) -> io::Result<()> {
     fs::rename(&unfinished, &path)
 }
 
-/// The holder's form of an adapter's launch spec.
-fn spawn_spec(launch: LaunchSpec) -> Result<SpawnSpec, LaunchError> {
+/// The holder's form of an adapter's launch spec. Writes any `home_files` atomically into
+/// `home_dir` before returning so the Harness starts with the settings it expects.
+fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, LaunchError> {
     let LaunchSpec {
         binary,
         args,
@@ -400,21 +496,148 @@ fn spawn_spec(launch: LaunchSpec) -> Result<SpawnSpec, LaunchError> {
         state_files: _,
     } = launch;
     if !home_files.is_empty() {
-        // No adapter asks for any yet, and leaving them out would start a Harness that is
-        // set up wrong.
-        return Err(LaunchError::Unsupported(
-            "writing files into the profile's home directory".to_owned(),
-        ));
+        let Some(home_dir) = home_dir else {
+            return Err(LaunchError::InvalidRequest(
+                "launch spec has home_files but profile has no home_dir".to_owned(),
+            ));
+        };
+        write_home_files(home_dir, &home_files)?;
     }
     let mut spawn = SpawnSpec::new(binary, cwd).args(args);
     spawn.env = env;
     Ok(spawn)
 }
 
+/// Serializes `write_home_files` in-process so concurrent launches for the same profile cannot
+/// lose keys during read-modify-write JSON merges.
+static HOME_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Validates and atomically writes `files` into `home_dir`.
+///
+/// For JSON files whose target already exists, object fields are deep-merged so unrelated user
+/// preferences (such as themes or model defaults) are preserved.
+fn write_home_files(home_dir: &Path, files: &[HomeFile]) -> Result<(), LaunchError> {
+    let _guard = HOME_FILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for file in files {
+        let mut components = file.relative_path.components();
+        if components.clone().next().is_none()
+            || !components.all(|component| matches!(component, Component::Normal(_)))
+        {
+            return Err(LaunchError::InvalidRequest(format!(
+                "refusing non-normal home file path {:?}",
+                file.relative_path
+            )));
+        }
+        let joined = home_dir.join(&file.relative_path);
+        // Follow symlinks (including dangling ones) and create missing parent directories via
+        // `settings::atomic::follow`, matching Steady's own config writes.
+        let target = atomic::follow(&joined)
+            .map_err(|err| LaunchError::InvalidRequest(format!("resolve {joined:?}: {err}")))?;
+        let bytes = merged_home_file_bytes(&target, file)?;
+        let expected_mode = file.mode.map(|mode| mode & 0o777);
+        let unchanged = match fs::metadata(&target) {
+            Ok(metadata) => {
+                let mode_matches =
+                    expected_mode.is_none_or(|mode| metadata.permissions().mode() & 0o777 == mode);
+                mode_matches && fs::read(&target).is_ok_and(|current| current == bytes)
+            }
+            Err(_) => false,
+        };
+        if unchanged {
+            continue;
+        }
+        let access = expected_mode.map_or(atomic::Access::Unchanged, atomic::Access::Mode);
+        atomic::prepare(&target, &bytes, access)
+            .and_then(atomic::Replacement::put_in_place)
+            .map_err(|err| LaunchError::InvalidRequest(format!("write {target:?}: {err}")))?;
+    }
+    Ok(())
+}
+
+fn merged_home_file_bytes(target: &Path, file: &HomeFile) -> Result<Vec<u8>, LaunchError> {
+    if file.relative_path.extension() != Some(OsStr::new("json")) {
+        return Ok(file.contents.clone());
+    }
+    let incoming: Value = serde_json::from_slice(&file.contents).map_err(|err| {
+        LaunchError::InvalidRequest(format!("parse incoming {:?}: {err}", file.relative_path))
+    })?;
+    let existing_bytes = match fs::read(target) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut created = incoming;
+            if let Value::Object(map) = &mut created {
+                strip_null_values(map);
+                let mut text = serde_json::to_string_pretty(&created)
+                    .map_err(|err| LaunchError::InvalidRequest(err.to_string()))?;
+                text.push('\n');
+                return Ok(text.into_bytes());
+            }
+            return Ok(file.contents.clone());
+        }
+        Err(err) => {
+            return Err(LaunchError::InvalidRequest(format!(
+                "read {target:?}: {err}"
+            )));
+        }
+    };
+    let mut existing: Value = serde_json::from_slice(&existing_bytes)
+        .map_err(|err| LaunchError::InvalidRequest(format!("parse {target:?}: {err}")))?;
+    match (&mut existing, incoming) {
+        (Value::Object(existing_map), Value::Object(incoming_map)) => {
+            merge_json_object(existing_map, incoming_map);
+            let mut text = serde_json::to_string_pretty(&existing)
+                .map_err(|err| LaunchError::InvalidRequest(err.to_string()))?;
+            text.push('\n');
+            Ok(text.into_bytes())
+        }
+        _ => Err(LaunchError::InvalidRequest(format!(
+            "expected JSON objects when merging {target:?}"
+        ))),
+    }
+}
+
+/// RFC 7396 JSON Merge Patch for objects: `Value::Null` removes a key, and nested objects that
+/// become empty after key removal are pruned so cleared sections leave no stale wrapper behind.
+fn merge_json_object(target: &mut Map<String, Value>, incoming: Map<String, Value>) {
+    for (key, value) in incoming {
+        match (target.get_mut(&key), value) {
+            (_, Value::Null) => {
+                target.remove(&key);
+            }
+            (Some(Value::Object(existing_child)), Value::Object(incoming_child)) => {
+                merge_json_object(existing_child, incoming_child);
+                if existing_child.is_empty() {
+                    target.remove(&key);
+                }
+            }
+            (_, Value::Object(mut incoming_child)) => {
+                strip_null_values(&mut incoming_child);
+                if !incoming_child.is_empty() {
+                    target.insert(key, Value::Object(incoming_child));
+                }
+            }
+            (_, new_value) => {
+                target.insert(key, new_value);
+            }
+        }
+    }
+}
+
+fn strip_null_values(map: &mut Map<String, Value>) {
+    map.retain(|_, value| match value {
+        Value::Null => false,
+        Value::Object(child) => {
+            strip_null_values(child);
+            !child.is_empty()
+        }
+        _ => true,
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use stead_harness::HomeFile;
-
     use super::*;
 
     #[test]
@@ -425,7 +648,7 @@ mod tests {
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), "/home/claude".to_owned());
         assert_eq!(
-            spawn_spec(launch),
+            spawn_spec(launch, None),
             Ok(SpawnSpec::new("claude", "/repo")
                 .args(["-p", "--verbose"])
                 .env("CLAUDE_CONFIG_DIR", "/home/claude"))
@@ -457,11 +680,1129 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_that_needs_files_written_is_refused_rather_than_started_without_them() {
-        let mut launch = LaunchSpec::new("agy", "/repo");
-        launch
+    fn home_files_require_a_home_dir_and_reject_non_normal_paths() {
+        let home =
+            std::env::temp_dir().join(format!("stead-home-files-{}", random::uuid().unwrap()));
+        let mut missing_home = LaunchSpec::new("agy", "/repo");
+        missing_home
             .home_files
-            .push(HomeFile::utf8("settings.json", "{}"));
-        assert!(spawn_spec(launch).is_err());
+            .push(HomeFile::utf8("antigravity-cli/settings.json", "{}"));
+        assert!(spawn_spec(missing_home, None).is_err());
+
+        for bad in [
+            "../escape.json",
+            "/abs/settings.json",
+            "./settings.json",
+            "",
+        ] {
+            let mut spec = LaunchSpec::new("agy", "/repo");
+            spec.home_files.push(HomeFile::utf8(bad, "{}"));
+            assert!(
+                spawn_spec(spec, Some(&home)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn home_files_write_with_mode_and_deep_merge_existing_json() {
+        let home =
+            std::env::temp_dir().join(format!("stead-home-merge-{}", random::uuid().unwrap()));
+        let target = home.join("antigravity-cli/settings.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(
+            &target,
+            r#"{"theme":"dark","auth":{"type":"oauth-personal","keep":true}}"#,
+        )
+        .unwrap();
+
+        let mut spec = LaunchSpec::new("agy", "/repo");
+        spec.home_files.push(
+            HomeFile::utf8(
+                "antigravity-cli/settings.json",
+                r#"{"auth":{"type":"agent-platform"},"gcp":{"project":"p1"}}"#,
+            )
+            .with_mode(0o600),
+        );
+        spawn_spec(spec.clone(), Some(&home)).unwrap();
+        let merged: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "theme": "dark",
+                "auth": { "type": "agent-platform", "keep": true },
+                "gcp": { "project": "p1" }
+            })
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Malformed existing JSON fails instead of clobbering user settings.
+        fs::write(&target, "{not json").unwrap();
+        assert!(spawn_spec(spec, Some(&home)).is_err());
+
+        // Switching auth mode with null merge-patch keys clears stale modelProvider and emptied gcp.
+        fs::write(
+            &target,
+            r#"{"theme":"dark","modelProvider":"gemini","auth":{"type":"gemini-api-key","keep":true},"gcp":{"project":"old","location":"us"}}"#,
+        )
+        .unwrap();
+        let mut switched = LaunchSpec::new("agy", "/repo");
+        switched.home_files.push(
+            HomeFile::utf8(
+                "antigravity-cli/settings.json",
+                r#"{"modelProvider":null,"auth":{"type":"oauth-personal"},"gcp":{"project":null,"location":null}}"#,
+            )
+            .with_mode(0o600),
+        );
+        spawn_spec(switched.clone(), Some(&home)).unwrap();
+        let cleared: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(
+            cleared,
+            serde_json::json!({
+                "theme": "dark",
+                "auth": { "type": "oauth-personal", "keep": true }
+            })
+        );
+
+        // Creating a new file strips nulls cleanly.
+        let fresh_home =
+            std::env::temp_dir().join(format!("stead-home-fresh-{}", random::uuid().unwrap()));
+        spawn_spec(switched.clone(), Some(&fresh_home)).unwrap();
+        let fresh: Value = serde_json::from_str(
+            &fs::read_to_string(fresh_home.join("antigravity-cli/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fresh,
+            serde_json::json!({ "auth": { "type": "oauth-personal" } })
+        );
+
+        // Dangling symlink target is written through while preserving the symlink.
+        let linked_home =
+            std::env::temp_dir().join(format!("stead-home-link-{}", random::uuid().unwrap()));
+        let link_path = linked_home.join("antigravity-cli/settings.json");
+        let real_target = linked_home.join("real/settings.json");
+        fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+        spawn_spec(switched, Some(&linked_home)).unwrap();
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(real_target.exists());
+
+        fs::remove_dir_all(&home).unwrap();
+        fs::remove_dir_all(&fresh_home).unwrap();
+        fs::remove_dir_all(&linked_home).unwrap();
+    }
+
+    #[test]
+    fn agy_resume_seeds_unanchored_subagents_and_nested_parents_from_mapping() {
+        use std::sync::Arc;
+
+        use stead_harness::{Adapter, Event, EventKind, OutputStream, SubagentScope};
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::{Database, MIGRATIONS};
+        use crate::mapper::{self, MappingState};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir =
+            std::env::temp_dir().join(format!("stead-agy-resume-seed-{}", random::uuid().unwrap()));
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_agy = bin_dir.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            stead_protocol::Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(move |name| match name {
+                "HOME" => Some("/home/dev".into()),
+                "PATH" => Some(bin_dir.clone().into_os_string()),
+                _ => None,
+            }),
+        };
+        let profiles = profile_source.current();
+        let agy_profile = profiles.find("agy").unwrap();
+        let continuation_key = profiles.continuation_key(&agy_profile);
+        let thread_id = ThreadId::new("t-agy-seed");
+        let parent_id = "00000000-0000-4000-8000-000000000060";
+        let child_id = "00000000-0000-4000-8000-000000000062";
+        let grandchild_id = "00000000-0000-4000-8000-000000000061";
+
+        let now = stead_protocol::Timestamp::from_unix_millis(10).unwrap();
+        let mut mapping = MappingState::new(0);
+        for event in [
+            Event::new(EventKind::SubagentStarted {
+                subagent: SubagentScope::new(child_id),
+                call_id: None,
+                description: "Child".to_owned(),
+                agent_type: None,
+                prompt: None,
+            }),
+            Event {
+                scope: Some(SubagentScope::new(child_id)),
+                anchor: None,
+                kind: EventKind::SubagentStarted {
+                    subagent: SubagentScope::new(grandchild_id),
+                    call_id: None,
+                    description: "Grandchild".to_owned(),
+                    agent_type: None,
+                    prompt: None,
+                },
+            },
+        ] {
+            mapping = mapper::map_event(mapping, &event, || random::ulid(now).unwrap()).state;
+        }
+        let parent_pairs: Vec<(&str, &str)> = mapping
+            .subagent_parents()
+            .map(|(child, parent)| (child.as_str(), parent.as_str()))
+            .collect();
+        assert_eq!(parent_pairs, [(grandchild_id, child_id)]);
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let mapping = mapping.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/work".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "agy".to_owned(),
+                        model: None,
+                        effort: None,
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                tx.execute(
+                    "UPDATE harness_sessions SET native_id = ?2, resumable = 1, continuation_key = ?3 WHERE thread_id = ?1",
+                    rusqlite::params![
+                        thread_id.as_str(),
+                        parent_id,
+                        serde_json::to_string(&continuation_key).unwrap()
+                    ],
+                )?;
+                harness_sessions::set_mapping(tx, &thread_id, &mapping)
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Context {
+            database: Arc::new(db),
+            profiles: profile_source,
+            paths,
+            steady_binary: PathBuf::from("steady"),
+            clock: Arc::new(move || now),
+            upgrader: Arc::new(crate::upgrade::Upgrader::new(lock)),
+        };
+        let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
+        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+            panic!("expected Agy adapter");
+        };
+        assert_eq!(
+            adapter.tracked_subagents(),
+            vec![
+                NativeSessionId::new(grandchild_id),
+                NativeSessionId::new(child_id),
+            ],
+            "unanchored subagents from MappingState must be seeded on resume"
+        );
+
+        // Sending `send_message` to the unanchored child right after resume and killing it
+        // immediately emits `Stopped` even before any discovery poll runs.
+        while adapter.poll_output().is_some() {}
+        for line in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "sessionCapabilities": { "resume": {} } },
+                    "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                    "authMethods": []
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {}
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "send-unanchored",
+                        "name": "send_message",
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": "Send",
+                        "rawInput": { "Recipient": child_id, "Message": "Go" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "send-unanchored",
+                        "status": "completed",
+                        "rawOutput": { "output": "Sent." }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "kill-unanchored",
+                        "name": "manage_subagents",
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": "Kill",
+                        "rawInput": { "Action": "kill", "ConversationIds": [child_id] }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": parent_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "kill-unanchored",
+                        "status": "completed",
+                        "rawOutput": { "output": "Killed." }
+                    }
+                }
+            }),
+        ] {
+            adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+        }
+        let mut saw_stopped = false;
+        while let Some(output) = adapter.poll_output() {
+            if let stead_harness::AdapterOutput::Event { event } = output
+                && matches!(
+                    &event.kind,
+                    EventKind::SubagentFinished {
+                        subagent,
+                        outcome: stead_harness::SubagentOutcome::Stopped,
+                        ..
+                    } if subagent.as_str() == child_id
+                )
+            {
+                saw_stopped = true;
+            }
+        }
+        assert!(
+            saw_stopped,
+            "resumed unanchored subagent must emit Stopped when killed after send_message"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_resume_advances_parent_cursor_to_disk_last_step_when_last_anchor_is_none() {
+        use std::sync::Arc;
+
+        use stead_harness::{
+            Adapter, Event, EventKind, OutputStream, SubagentOutcome, SubagentScope,
+        };
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::{Database, MIGRATIONS};
+        use crate::mapper::{self, MappingState};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-agy-resume-disk-cursor-{}",
+            random::uuid().unwrap()
+        ));
+        let user_home = dir.join("home");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_agy = bin_dir.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let parent_id = "00000000-0000-4000-8000-0000000000b0";
+        let child_id = "00000000-0000-4000-8000-0000000000b1";
+        let agy_data = user_home.join(".gemini").join(agy::DATA_DIR);
+        let parent_transcript = agy_data
+            .join("brain")
+            .join(parent_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(parent_transcript.parent().unwrap()).unwrap();
+        let append_parent = |lines: &[serde_json::Value]| {
+            let mut text = fs::read_to_string(&parent_transcript).unwrap_or_default();
+            for line in lines {
+                text.push_str(&format!("{line}\n"));
+            }
+            fs::write(&parent_transcript, text).unwrap();
+        };
+
+        // Process 1 ran invoke_subagent, send_message, a pre-kill Completed suppressed by
+        // Process 1, and manage_subagents(kill) without ever emitting an agent_message_chunk,
+        // leaving `harness_sessions.last_anchor == None` and `resumable == 1`.
+        append_parent(&[
+            serde_json::json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "W", "Prompt": "Go" } }]
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": format!("Started {{\"conversationId\":\"{child_id}\"}} successfully.")
+            }),
+            serde_json::json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "send_message", "args": { "Recipient": child_id, "Message": "P1" } }]
+            }),
+            serde_json::json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Sent."
+            }),
+            serde_json::json!({
+                "step_index": 4,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={child_id} content=P1 suppressed</SYSTEM_MESSAGE>")
+            }),
+            serde_json::json!({
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill", "ConversationIds": [child_id] } }]
+            }),
+            serde_json::json!({
+                "step_index": 6,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Killed."
+            }),
+        ]);
+
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            stead_protocol::Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new({
+                let user_home = user_home.clone();
+                move |name| match name {
+                    "HOME" => Some(user_home.clone().into_os_string()),
+                    "PATH" => Some(bin_dir.clone().into_os_string()),
+                    _ => None,
+                }
+            }),
+        };
+        let profiles = profile_source.current();
+        let agy_profile = profiles.find("agy").unwrap();
+        let continuation_key = profiles.continuation_key(&agy_profile);
+        let thread_id = ThreadId::new("t-agy-disk-cursor");
+        let now = stead_protocol::Timestamp::from_unix_millis(10).unwrap();
+
+        let mut mapping = MappingState::new(0);
+        mapping = mapper::map_event(
+            mapping,
+            &Event::new(EventKind::SubagentStarted {
+                subagent: SubagentScope::new(child_id),
+                call_id: None,
+                description: "W".to_owned(),
+                agent_type: None,
+                prompt: None,
+            }),
+            || random::ulid(now).unwrap(),
+        )
+        .state;
+        mapping = mapper::map_event(
+            mapping,
+            &Event::new(EventKind::SubagentFinished {
+                subagent: SubagentScope::new(child_id),
+                outcome: SubagentOutcome::Stopped,
+                result: None,
+            }),
+            || random::ulid(now).unwrap(),
+        )
+        .state;
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let mapping = mapping.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/work".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "agy".to_owned(),
+                        model: None,
+                        effort: None,
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                tx.execute(
+                    "UPDATE harness_sessions SET native_id = ?2, resumable = 1, last_anchor = NULL, continuation_key = ?3 WHERE thread_id = ?1",
+                    rusqlite::params![
+                        thread_id.as_str(),
+                        parent_id,
+                        serde_json::to_string(&continuation_key).unwrap()
+                    ],
+                )?;
+                harness_sessions::set_mapping(tx, &thread_id, &mapping)
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Context {
+            database: Arc::new(db),
+            profiles: profile_source,
+            paths,
+            steady_binary: PathBuf::from("steady"),
+            clock: Arc::new(move || now),
+            upgrader: Arc::new(crate::upgrade::Upgrader::new(lock)),
+        };
+        let holder_id = HolderId::new("01JFQ0000000000000000000AG").unwrap();
+        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+            panic!("expected Agy adapter");
+        };
+        while adapter.poll_output().is_some() {}
+        for line in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "sessionCapabilities": { "resume": {} } },
+                    "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                    "authMethods": []
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {}
+            }),
+        ] {
+            adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+        }
+        while adapter.poll_output().is_some() {}
+
+        let reader = AgyReader::new(&agy_data);
+        // Process 2's first poll must NOT re-emit Process 1's suppressed Completed or push a
+        // phantom DiskAheadSend from Process 1's historical send_message.
+        let initial_poll = adapter.poll_child_work(&reader).unwrap();
+        assert!(
+            initial_poll.is_empty(),
+            "Process 2 must not re-scan Process 1 parent steps: {initial_poll:?}"
+        );
+
+        let feed_live_tool = |adapter: &mut stead_harness::agy::AgyAdapter,
+                              id: &str,
+                              name: &str,
+                              input: serde_json::Value,
+                              output: &str| {
+            for line in [
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": parent_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": id,
+                            "name": name,
+                            "kind": "other",
+                            "status": "in_progress",
+                            "title": name,
+                            "rawInput": input
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": parent_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": id,
+                            "status": "completed",
+                            "rawOutput": { "output": output }
+                        }
+                    }
+                }),
+            ] {
+                adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+            }
+        };
+
+        // Turn 2: send_message(child) completes cleanly on disk.
+        feed_live_tool(
+            &mut adapter,
+            "p2-t2-send",
+            "send_message",
+            serde_json::json!({ "Recipient": child_id, "Message": "T2" }),
+            "Sent.",
+        );
+        while adapter.poll_output().is_some() {}
+        append_parent(&[
+            serde_json::json!({
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{ "name": "send_message", "args": { "Recipient": child_id, "Message": "T2" } }]
+            }),
+            serde_json::json!({
+                "step_index": 8,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Sent."
+            }),
+            serde_json::json!({
+                "step_index": 9,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={child_id} content=T2 done</SYSTEM_MESSAGE>")
+            }),
+        ]);
+        let t2_polled = adapter.poll_child_work(&reader).unwrap();
+        assert!(t2_polled.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::SubagentFinished { subagent, outcome: SubagentOutcome::Completed, .. }
+                if subagent.as_str() == child_id
+        )));
+
+        // Turn 3: live send_message(child) followed by live kill([child]) must still pair cleanly
+        // (not shifted off-by-1 by a phantom DiskAheadSend from Process 1) and emit Stopped.
+        feed_live_tool(
+            &mut adapter,
+            "p2-t3-send",
+            "send_message",
+            serde_json::json!({ "Recipient": child_id, "Message": "T3" }),
+            "Sent.",
+        );
+        while adapter.poll_output().is_some() {}
+        feed_live_tool(
+            &mut adapter,
+            "p2-t3-kill",
+            "manage_subagents",
+            serde_json::json!({ "Action": "kill", "ConversationIds": [child_id] }),
+            "Killed.",
+        );
+        let mut saw_t3_stopped = false;
+        while let Some(output) = adapter.poll_output() {
+            if let stead_harness::AdapterOutput::Event { event } = output
+                && matches!(
+                    &event.kind,
+                    EventKind::SubagentFinished {
+                        subagent,
+                        outcome: SubagentOutcome::Stopped,
+                        ..
+                    } if subagent.as_str() == child_id
+                )
+            {
+                saw_t3_stopped = true;
+            }
+        }
+        assert!(
+            saw_t3_stopped,
+            "Turn 3 live send_message + kill after resume must emit Stopped"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_resume_floors_child_cursors_to_disk_last_step() {
+        use std::sync::Arc;
+
+        use stead_harness::{
+            Adapter, Anchor, Event, EventKind, OutputStream, SubagentOutcome, SubagentScope,
+        };
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::{Database, MIGRATIONS};
+        use crate::mapper::{self, MappingState};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-agy-resume-child-cursor-{}",
+            random::uuid().unwrap()
+        ));
+        let user_home = dir.join("home");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_agy = bin_dir.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let parent_id = "00000000-0000-4000-8000-0000000000c0";
+        let child_killed = "00000000-0000-4000-8000-0000000000c1";
+        let gc_killed = "00000000-0000-4000-8000-0000000000c2";
+        let child_completed = "00000000-0000-4000-8000-0000000000c3";
+        let gc_completed = "00000000-0000-4000-8000-0000000000c4";
+        let child_log_ahead = "00000000-0000-4000-8000-0000000000c5";
+
+        let agy_data = user_home.join(".gemini").join(agy::DATA_DIR);
+        let write_transcript = |conv: &str, lines: &[serde_json::Value]| {
+            let path = agy_data
+                .join("brain")
+                .join(conv)
+                .join(".system_generated/logs/transcript_full.jsonl");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            fs::write(path, text).unwrap();
+        };
+        let append_transcript = |conv: &str, lines: &[serde_json::Value]| {
+            let path = agy_data
+                .join("brain")
+                .join(conv)
+                .join(".system_generated/logs/transcript_full.jsonl");
+            let mut text = fs::read_to_string(&path).unwrap_or_default();
+            for line in lines {
+                text.push_str(&format!("{line}\n"));
+            }
+            fs::write(path, text).unwrap();
+        };
+
+        write_transcript(
+            parent_id,
+            &[serde_json::json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "Start"
+            })],
+        );
+        // Case 1: Process 1 polled step 2 (`SubagentStarted(gc_killed)`, anchor "2" persisted in
+        // thread_log), parent killed `child_killed` live (`gc_killed` became Stopped), and
+        // `child_killed` flushed pre-kill step 3 (`SubagentFinished(gc_killed, Completed)`) which
+        // Process 1 suppressed before exiting (so nothing at anchor 3 is in thread_log).
+        write_transcript(
+            child_killed,
+            &[
+                serde_json::json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": format!("<SYSTEM_MESSAGE>[Message] sender={parent_id} content=Go</SYSTEM_MESSAGE>")
+                }),
+                serde_json::json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "GC", "Prompt": "Work" } }]
+                }),
+                serde_json::json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": format!("Started {{\"conversationId\":\"{gc_killed}\"}} successfully.")
+                }),
+                serde_json::json!({
+                    "step_index": 3,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": format!("<SYSTEM_MESSAGE>[Message] sender={gc_killed} content=Pre-kill stale report</SYSTEM_MESSAGE>")
+                }),
+            ],
+        );
+        // Case 2: Process 1 polled step 2 (`SubagentStarted(gc_completed)`, anchor "2" in
+        // thread_log) and unsuppressed trailing step 3 (`SubagentFinished(gc_completed, Completed)`,
+        // mapped via Patch::SetStatus without persisting anchor "3" in thread_log) and exited.
+        write_transcript(
+            child_completed,
+            &[
+                serde_json::json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": format!("<SYSTEM_MESSAGE>[Message] sender={parent_id} content=Go</SYSTEM_MESSAGE>")
+                }),
+                serde_json::json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "GC2", "Prompt": "Work" } }]
+                }),
+                serde_json::json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": format!("Started {{\"conversationId\":\"{gc_completed}\"}} successfully.")
+                }),
+                serde_json::json!({
+                    "step_index": 3,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": format!("<SYSTEM_MESSAGE>[Message] sender={gc_completed} content=Already completed</SYSTEM_MESSAGE>")
+                }),
+            ],
+        );
+        // Case 3: Numeric max keeps thread_log cursor "10" over a smaller disk step "9" (and
+        // verifies missing transcripts for `gc_killed`/`gc_completed` do not fail `prepare`).
+        write_transcript(
+            child_log_ahead,
+            &[serde_json::json!({
+                "step_index": 9,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={parent_id} content=Hi</SYSTEM_MESSAGE>")
+            })],
+        );
+
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            stead_protocol::Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new({
+                let user_home = user_home.clone();
+                move |name| match name {
+                    "HOME" => Some(user_home.clone().into_os_string()),
+                    "PATH" => Some(bin_dir.clone().into_os_string()),
+                    _ => None,
+                }
+            }),
+        };
+        let profiles = profile_source.current();
+        let agy_profile = profiles.find("agy").unwrap();
+        let continuation_key = profiles.continuation_key(&agy_profile);
+        let thread_id = ThreadId::new("t-agy-child-disk-cursor");
+        let now = stead_protocol::Timestamp::from_unix_millis(10).unwrap();
+
+        let mut mapping = MappingState::new(0);
+        let mut entries = Vec::new();
+        for event in [
+            Event::new(EventKind::SubagentStarted {
+                subagent: SubagentScope::new(child_killed),
+                call_id: None,
+                description: "ChildKilled".to_owned(),
+                agent_type: None,
+                prompt: None,
+            }),
+            Event {
+                scope: Some(SubagentScope::new(child_killed)),
+                anchor: Some(Anchor::agy_step_index("2")),
+                kind: EventKind::SubagentStarted {
+                    subagent: SubagentScope::new(gc_killed),
+                    call_id: None,
+                    description: "GCKilled".to_owned(),
+                    agent_type: None,
+                    prompt: None,
+                },
+            },
+            Event::new(EventKind::SubagentFinished {
+                subagent: SubagentScope::new(gc_killed),
+                outcome: SubagentOutcome::Stopped,
+                result: None,
+            }),
+            Event::new(EventKind::SubagentFinished {
+                subagent: SubagentScope::new(child_killed),
+                outcome: SubagentOutcome::Stopped,
+                result: None,
+            }),
+            Event::new(EventKind::SubagentStarted {
+                subagent: SubagentScope::new(child_completed),
+                call_id: None,
+                description: "ChildCompleted".to_owned(),
+                agent_type: None,
+                prompt: None,
+            }),
+            Event {
+                scope: Some(SubagentScope::new(child_completed)),
+                anchor: Some(Anchor::agy_step_index("2")),
+                kind: EventKind::SubagentStarted {
+                    subagent: SubagentScope::new(gc_completed),
+                    call_id: None,
+                    description: "GCCompleted".to_owned(),
+                    agent_type: None,
+                    prompt: None,
+                },
+            },
+            Event {
+                scope: Some(SubagentScope::new(child_completed)),
+                anchor: Some(Anchor::agy_step_index("3")),
+                kind: EventKind::SubagentFinished {
+                    subagent: SubagentScope::new(gc_completed),
+                    outcome: SubagentOutcome::Completed,
+                    result: Some("Already completed".to_owned()),
+                },
+            },
+            Event::new(EventKind::SubagentStarted {
+                subagent: SubagentScope::new(child_log_ahead),
+                call_id: None,
+                description: "ChildLogAhead".to_owned(),
+                agent_type: None,
+                prompt: None,
+            }),
+            Event {
+                scope: Some(SubagentScope::new(child_log_ahead)),
+                anchor: Some(Anchor::agy_step_index("10")),
+                kind: EventKind::AssistantMessageStarted {
+                    message_id: stead_harness::MessageId::new("m-ahead"),
+                },
+            },
+        ] {
+            let mapped = mapper::map_event(mapping, &event, || random::ulid(now).unwrap());
+            mapping = mapped.state;
+            entries.extend(mapped.entries);
+        }
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let mapping = mapping.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/work".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "agy".to_owned(),
+                        model: None,
+                        effort: None,
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                tx.execute(
+                    "UPDATE harness_sessions SET native_id = ?2, resumable = 1, continuation_key = ?3 WHERE thread_id = ?1",
+                    rusqlite::params![
+                        thread_id.as_str(),
+                        parent_id,
+                        serde_json::to_string(&continuation_key).unwrap()
+                    ],
+                )?;
+                for entry in entries {
+                    thread_log::append(
+                        tx,
+                        &thread_id,
+                        thread_log::NewEntry {
+                            timestamp: now,
+                            turn_id: entry.turn_id,
+                            body: entry.body,
+                        },
+                    )?;
+                }
+                harness_sessions::set_mapping(tx, &thread_id, &mapping)
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Context {
+            database: Arc::new(db),
+            profiles: profile_source,
+            paths,
+            steady_binary: PathBuf::from("steady"),
+            clock: Arc::new(move || now),
+            upgrader: Arc::new(crate::upgrade::Upgrader::new(lock)),
+        };
+        let holder_id = HolderId::new("01JFQ0000000000000000000AH").unwrap();
+        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+            panic!("expected Agy adapter");
+        };
+        assert_eq!(
+            adapter.subagent_cursor(&NativeSessionId::new(child_killed)),
+            Some(&Anchor::agy_step_index("3")),
+            "suppressed pre-kill child step must advance child cursor to disk last step"
+        );
+        assert_eq!(
+            adapter.subagent_cursor(&NativeSessionId::new(child_completed)),
+            Some(&Anchor::agy_step_index("3")),
+            "trailing unanchored SubagentFinished must advance child cursor to disk last step"
+        );
+        assert_eq!(
+            adapter.subagent_cursor(&NativeSessionId::new(child_log_ahead)),
+            Some(&Anchor::agy_step_index("10")),
+            "numeric max must keep higher thread_log cursor over smaller disk step"
+        );
+        assert_eq!(
+            adapter.subagent_cursor(&NativeSessionId::new(gc_killed)),
+            None,
+            "missing transcript child remains unanchored"
+        );
+
+        while adapter.poll_output().is_some() {}
+        for line in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "sessionCapabilities": { "resume": {} } },
+                    "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                    "authMethods": []
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {}
+            }),
+        ] {
+            adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+        }
+        while adapter.poll_output().is_some() {}
+
+        let reader = AgyReader::new(&agy_data);
+        // Process 2's first poll must NOT re-emit gc_killed's suppressed pre-kill Completed
+        // or gc_completed's trailing unanchored Completed. child_log_ahead's cursor (10) is past
+        // its last step on disk (9), which the reader rejects as AnchorNotFound, so append the
+        // already recorded step 10 before polling.
+        append_transcript(
+            child_log_ahead,
+            &[serde_json::json!({
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Already recorded"
+            })],
+        );
+        let initial_poll = adapter.poll_child_work(&reader).unwrap();
+        assert!(
+            initial_poll.is_empty(),
+            "Process 2 must not re-emit suppressed pre-kill or trailing unanchored child SubagentFinished: {initial_poll:?}"
+        );
+
+        // New work written to `child_completed` after resume is still polled normally.
+        append_transcript(
+            child_completed,
+            &[serde_json::json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Fresh Process 2 reply"
+            })],
+        );
+        let resumed_poll = adapter.poll_child_work(&reader).unwrap();
+        assert!(
+            resumed_poll.iter().any(|event| {
+                event.scope == Some(SubagentScope::new(child_completed))
+                    && matches!(
+                        &event.kind,
+                        EventKind::AssistantTextDelta { delta, .. }
+                            if delta == "Fresh Process 2 reply"
+                    )
+            }),
+            "new post-resume child steps must still be polled: {resumed_poll:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -71,15 +71,27 @@ use crate::request::{AnswerError, OptionId, QuestionAnswer, RequestId};
 use cursors::{Cursors, Entity};
 use modes::{Action, ConfigChange, SessionConfig, Setting};
 use plans::Plans;
-use requests::{Pending, PendingKind};
+use requests::{FormFlavor, Pending, PendingKind};
 use rpc::{Connection, Incoming};
 use subagents::{Activity, SubagentPatch, Subagents};
-use transcript::{CallSummary, Transcript};
+use transcript::{AnchorMode, CallSummary, Transcript};
 use usage::{Meter, TokenUsage};
 use wire::{
     Agent, Background, Change, Opened, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Subject,
     Update, Work,
 };
+
+/// Which Harness-specific rules [`AcpAdapter`] applies on top of generic ACP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Flavor {
+    #[default]
+    Generic,
+    /// Antigravity (`agy acp`), which speaks ACP v1 with second-prompt steering, `qN`/`qN_other`
+    /// forms, step-index anchors, `_meta.antigravity.systemPrompt.append`, and promptless Turns
+    /// that end at the next `usage_update`.
+    Agy,
+}
 
 /// Drives one process of a Harness that speaks ACP over stdio.
 ///
@@ -87,6 +99,12 @@ use wire::{
 /// opens with the `initialize` request, ready to be written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpAdapter {
+    #[serde(default)]
+    flavor: Flavor,
+    /// Whether this adapter started as `Flavor::Agy` and fell back to generic ACP, so live
+    /// capabilities never widen past `AgyAdapter::static_capabilities()`.
+    #[serde(default)]
+    fell_back_from_agy: bool,
     cwd: PathBuf,
     /// The access level to start with, until it is set.
     #[serde(default)]
@@ -106,6 +124,18 @@ pub struct AcpAdapter {
     early: Vec<Value>,
     /// Messages the agent has been sent but not taken yet, in order.
     in_flight: Vec<Prompt>,
+    /// Prompts sent whose JSON-RPC response has not arrived yet (used by agy steering so an
+    /// early `end_turn` on the first prompt does not close the Turn while a steer is still open).
+    #[serde(default)]
+    open_prompts: Vec<CommandId>,
+    /// How agy's Turn ended while a prompt was still open, by an earlier prompt's `end_turn` or a
+    /// Harness Turn's `usage_update`; used to close the Turn if the open prompt is refused.
+    #[serde(default)]
+    deferred_turn_outcome: Option<TurnOutcome>,
+    /// Whether the active Turn was started by agy activity with no prompt open, so it ends at
+    /// the next `usage_update`.
+    #[serde(default)]
+    harness_turn_active: bool,
     /// The ids of user messages that have been reported.
     reported: BTreeSet<String>,
     /// User messages the agent reported while it still had prompts to answer, which will tell
@@ -244,6 +274,29 @@ impl AcpAdapter {
     ///
     /// The Harness chooses the id of a new session, so the caller can't.
     pub fn new(cwd: impl Into<PathBuf>, session: HeadlessSession) -> Result<Self, LaunchError> {
+        Self::with_flavor(Flavor::Generic, cwd, session)
+    }
+
+    /// Creates an ACP adapter configured with Antigravity's flavor rules.
+    pub(crate) fn new_agy(
+        cwd: impl Into<PathBuf>,
+        session: HeadlessSession,
+    ) -> Result<Self, LaunchError> {
+        if let HeadlessSession::Fork { at: Some(_), .. } = &session {
+            return Err(LaunchError::Unsupported(
+                "forking an agy session at an earlier Turn; agy only supports session/fork at \
+                 the latest Turn"
+                    .to_owned(),
+            ));
+        }
+        Self::with_flavor(Flavor::Agy, cwd, session)
+    }
+
+    fn with_flavor(
+        flavor: Flavor,
+        cwd: impl Into<PathBuf>,
+        session: HeadlessSession,
+    ) -> Result<Self, LaunchError> {
         let cwd = cwd.into();
         if !cwd.is_absolute() || cwd.to_str().is_none() {
             return Err(LaunchError::InvalidRequest(format!(
@@ -276,7 +329,13 @@ impl AcpAdapter {
                 (None, Some(Fork { parent, at }))
             }
         };
+        let initial_protocol = match flavor {
+            Flavor::Agy => Protocol::V1,
+            Flavor::Generic => Protocol::V2,
+        };
         let mut adapter = Self {
+            flavor,
+            fell_back_from_agy: false,
             cwd,
             first_access: None,
             meter: Meter::new(session_id.is_none() && fork.is_none()),
@@ -285,10 +344,13 @@ impl AcpAdapter {
             phase: Phase::Negotiating,
             connection: Connection::new(),
             agent: Agent::default(),
-            protocol: Protocol::V2,
+            protocol: initial_protocol,
             waiting: VecDeque::new(),
             early: Vec::new(),
             in_flight: Vec::new(),
+            open_prompts: Vec::new(),
+            deferred_turn_outcome: None,
+            harness_turn_active: false,
             reported: BTreeSet::new(),
             unmatched: Vec::new(),
             turn_active: false,
@@ -311,8 +373,52 @@ impl AcpAdapter {
             capabilities: Capabilities::empty(),
             outputs: VecDeque::new(),
         };
-        adapter.request(Protocol::V2.initialize(), Request::Initialize);
+        adapter.request(initial_protocol.initialize(), Request::Initialize);
         Ok(adapter)
+    }
+
+    pub(crate) fn session_id(&self) -> Option<&NativeSessionId> {
+        self.session_id.as_ref()
+    }
+
+    pub(crate) fn cwd(&self) -> &PathBuf {
+        &self.cwd
+    }
+
+    pub(crate) fn fork_info(&self) -> Option<(&NativeSessionId, Option<&Anchor>)> {
+        self.fork
+            .as_ref()
+            .map(|fork| (&fork.parent, fork.at.as_ref()))
+    }
+
+    pub(crate) fn agy_static_capabilities() -> Capabilities {
+        let mut caps = generic_static_capabilities();
+        caps.insert(Capability::Steer);
+        caps.insert(Capability::StopEndsBackgroundWork);
+        caps.remove(Capability::Rewind);
+        caps
+    }
+
+    fn flavor_capabilities(&self) -> Capabilities {
+        match self.flavor {
+            Flavor::Generic => generic_static_capabilities(),
+            Flavor::Agy => Self::agy_static_capabilities(),
+        }
+    }
+
+    fn form_flavor(&self) -> FormFlavor {
+        match self.flavor {
+            Flavor::Generic => FormFlavor::Generic,
+            Flavor::Agy => FormFlavor::Agy,
+        }
+    }
+
+    fn anchor_mode(&self) -> AnchorMode {
+        match (self.flavor, self.protocol) {
+            (Flavor::Agy, _) => AnchorMode::AgyStepIndex,
+            (Flavor::Generic, Protocol::V2) => AnchorMode::AcpMessageId,
+            (Flavor::Generic, Protocol::V1) => AnchorMode::None,
+        }
     }
 
     /// Sets the access level that the session starts with. Without one, the agent starts in the
@@ -558,7 +664,8 @@ impl AcpAdapter {
             return self.answer(id, Err(Error::invalid_params()));
         }
         let form = if self.phase == Phase::Ready {
-            requests::form(params).map_err(|problem| format!("a form with {problem}"))
+            requests::form(params, self.form_flavor())
+                .map_err(|problem| format!("a form with {problem}"))
         } else {
             Err("a form before its session was open".to_owned())
         };
@@ -769,6 +876,16 @@ impl AcpAdapter {
                     Ok((protocol, agent)) => {
                         self.protocol = protocol;
                         self.agent = agent;
+                        if self.flavor == Flavor::Agy && protocol != Protocol::V1 {
+                            self.flavor = Flavor::Generic;
+                            self.fell_back_from_agy = true;
+                            let text = format!(
+                                "{} negotiated ACP {protocol:?} instead of v1; falling back to \
+                                 generic ACP behavior.",
+                                self.name()
+                            );
+                            self.notice(NoticeLevel::Warning, text);
+                        }
                         self.open_session();
                     }
                     // An older agent may answer an offer it doesn't understand with anything.
@@ -1079,9 +1196,16 @@ impl AcpAdapter {
     }
 
     fn live_capabilities(&self) -> Capabilities {
-        let mut live = self.static_capabilities();
+        let mut live = self.flavor_capabilities();
+        if self.fell_back_from_agy {
+            live = Self::agy_static_capabilities().narrow(&live);
+        }
         let takes = self.agent.takes;
         let config = &self.config;
+        let takes_instructions = match self.flavor {
+            Flavor::Generic => self.agent.takes_instructions,
+            Flavor::Agy => self.agent.takes_agy_instructions,
+        };
         let optional = [
             (Capability::Resume, self.agent.reopens.is_some()),
             (
@@ -1090,7 +1214,7 @@ impl AcpAdapter {
             ),
             (Capability::Fork, self.agent.forks),
             (Capability::Rename, self.agent.renames),
-            (Capability::SystemPrompt, self.agent.takes_instructions),
+            (Capability::SystemPrompt, takes_instructions),
             (Capability::Rewind, self.cursors.can_rewind()),
             (Capability::StopSubagent, self.subagents.can_cancel_any()),
             (Capability::PlanMode, config.has_plan_mode()),
@@ -1168,6 +1292,7 @@ impl AcpAdapter {
         match message {
             Ok(message) => {
                 self.in_flight.push(prompt);
+                self.open_prompts.push(command_id.clone());
                 let request = Request::Prompt {
                     command_id: command_id.clone(),
                 };
@@ -1227,6 +1352,9 @@ impl AcpAdapter {
             .iter()
             .position(|prompt| prompt.command_id == *command_id)
             .map(|index| self.in_flight.remove(index));
+        if let Some(index) = self.open_prompts.iter().position(|id| id == command_id) {
+            self.open_prompts.remove(index);
+        }
         let answer = match result {
             Ok(answer) => self
                 .protocol
@@ -1239,6 +1367,7 @@ impl AcpAdapter {
                 }),
             Err(error) => PromptAnswer::Refused(self.refusal(&error)),
         };
+        let keep_turn_open = self.flavor == Flavor::Agy && !self.open_prompts.is_empty();
         match (answer, self.protocol) {
             (PromptAnswer::Accepted { message_id }, _) => {
                 self.unmatched.retain(|message| message.id != message_id);
@@ -1251,14 +1380,73 @@ impl AcpAdapter {
                 self.reported.insert(message_id);
             }
             (PromptAnswer::TurnFinished { outcome, usage }, _) => {
-                self.finish_prompt(unreported, outcome, usage);
+                if keep_turn_open {
+                    // On agy, sending a steer makes agy answer the first `session/prompt` with
+                    // `end_turn` immediately while its running command continues.
+                    if !self.turn_active {
+                        self.start_turn();
+                    }
+                    if let Some(prompt) = unreported {
+                        self.report_prompt(prompt, None);
+                    }
+                    if let Some(usage) = usage {
+                        self.meter.report(usage);
+                    }
+                    if self.deferred_turn_outcome.is_none() || outcome == TurnOutcome::Interrupted {
+                        self.deferred_turn_outcome = Some(outcome);
+                    }
+                } else if self.flavor == Flavor::Agy {
+                    if !self.turn_active {
+                        self.start_turn();
+                    }
+                    // Sum with any earlier prompt's usage when a steer kept the Turn open.
+                    if let Some(usage) = usage {
+                        self.meter.report(usage);
+                    }
+                    let outcome = if self.interrupted {
+                        TurnOutcome::Interrupted
+                    } else {
+                        outcome
+                    };
+                    self.finish_prompt(unreported, outcome, None);
+                } else {
+                    self.finish_prompt(unreported, outcome, usage);
+                }
             }
             (PromptAnswer::Refused(outcome), protocol) => {
                 self.cursors.name_prompt(command_id.as_str(), None);
+                let refused_interrupted = self.interrupted || outcome == TurnOutcome::Interrupted;
                 match unreported {
                     // The agent did nothing about it, so a running Turn is another prompt's.
-                    Some(prompt) => self.settle_untaken(prompt, outcome),
-                    None if protocol == Protocol::V1 => self.finish_prompt(None, outcome, None),
+                    Some(prompt) => {
+                        self.settle_untaken(prompt, outcome);
+                        if !keep_turn_open && let Some(deferred) = self.deferred_turn_outcome.take()
+                        {
+                            let final_outcome = if refused_interrupted {
+                                TurnOutcome::Interrupted
+                            } else {
+                                deferred
+                            };
+                            self.finish_prompt(None, final_outcome, None);
+                        }
+                    }
+                    None if protocol == Protocol::V1 && !keep_turn_open => {
+                        let deferred = self.deferred_turn_outcome.take();
+                        let final_outcome =
+                            if refused_interrupted || deferred == Some(TurnOutcome::Interrupted) {
+                                TurnOutcome::Interrupted
+                            } else {
+                                deferred.unwrap_or(outcome)
+                            };
+                        self.finish_prompt(None, final_outcome, None);
+                    }
+                    None if protocol == Protocol::V1
+                        && keep_turn_open
+                        && (self.deferred_turn_outcome.is_none()
+                            || outcome == TurnOutcome::Interrupted) =>
+                    {
+                        self.deferred_turn_outcome = Some(outcome);
+                    }
                     None => {}
                 }
             }
@@ -1302,13 +1490,15 @@ impl AcpAdapter {
     }
 
     fn start_turn(&mut self) {
+        self.start_turn_with(TurnCause::Message);
+    }
+
+    fn start_turn_with(&mut self, cause: TurnCause) {
         self.transcribe(Transcript::close_text);
         self.meter.start_turn();
         self.turn_active = true;
         self.session_saved = true;
-        self.emit(Event::new(EventKind::TurnStarted {
-            cause: TurnCause::Message,
-        }));
+        self.emit(Event::new(EventKind::TurnStarted { cause }));
     }
 
     fn finish_turn(&mut self, ending: Ending) {
@@ -1318,6 +1508,9 @@ impl AcpAdapter {
             self.emit(Event::new(usage));
         }
         self.turn_active = false;
+        self.harness_turn_active = false;
+        self.deferred_turn_outcome = None;
+        self.open_prompts.clear();
         self.interrupted = false;
         self.emit(Event::new(EventKind::TurnFinished {
             outcome: ending.outcome,
@@ -1398,10 +1591,10 @@ impl AcpAdapter {
     /// Reports that the agent works on something that the session or a Subagent is to do.
     fn begin_work(&mut self, scope: &Scope) {
         match scope {
-            None => self.start_prompted_turn(),
+            None => self.begin_activity(),
             Some(subagent) if self.subagents.infers_start(subagent) => {
                 // Nothing but the prompt could have made it start.
-                self.start_prompted_turn();
+                self.begin_activity();
                 self.with_subagents(|subagents, events| subagents.start(subagent, events));
             }
             Some(_) => {}
@@ -1431,12 +1624,12 @@ impl AcpAdapter {
                 rest,
             } => {
                 self.begin_work(scope);
-                let is_anchor = self.protocol == Protocol::V2;
+                let anchor_mode = self.anchor_mode();
                 // Nothing else would finish a whole message that comes between Turns.
                 let is_done =
                     matches!(change, Change::Replace(_)) && scope.is_none() && !self.turn_active;
                 self.transcribe_in(scope, |transcript, events| {
-                    transcript.text(kind, message_id, change, is_anchor, events);
+                    transcript.text(kind, message_id, change, anchor_mode, events);
                     if is_done {
                         transcript.close_text(events);
                     }
@@ -1531,7 +1724,7 @@ impl AcpAdapter {
             activity.background = activity.outcome.as_ref().and_then(background_after);
         }
         if activity.outcome.is_none() && !self.subagents.is_running(subagent) {
-            self.start_prompted_turn();
+            self.begin_activity();
         }
         let is_stopped = self.with_subagents(|subagents, events| {
             subagents.take_activity(subagent, activity, events)
@@ -1608,6 +1801,23 @@ impl AcpAdapter {
                         window_tokens: self.context_size,
                     }));
                 }
+                if self.flavor == Flavor::Agy
+                    && self.harness_turn_active
+                    && self.requests.is_empty()
+                {
+                    let outcome = if self.interrupted {
+                        TurnOutcome::Interrupted
+                    } else {
+                        TurnOutcome::Completed
+                    };
+                    if self.open_prompts.is_empty() && self.in_flight.is_empty() {
+                        self.finish_turn(Ending::unspecified(outcome, None));
+                    } else {
+                        // The answer to the open prompt ends the Turn. If agy refuses that
+                        // prompt, no other `usage_update` may come.
+                        self.deferred_turn_outcome.get_or_insert(outcome);
+                    }
+                }
             }
             Update::TokenUsage(usage) => {
                 self.start_prompted_turn();
@@ -1652,6 +1862,20 @@ impl AcpAdapter {
             self.start_turn();
             let prompt = self.in_flight.remove(0);
             self.report_prompt(prompt, None);
+        }
+    }
+
+    /// Starts a v1 Turn for agent activity. On agy, activity with no prompt open starts a
+    /// Harness-cause Turn that ends at the next `usage_update`.
+    fn begin_activity(&mut self) {
+        if self.protocol != Protocol::V1 || self.turn_active {
+            return;
+        }
+        if !self.in_flight.is_empty() {
+            self.start_prompted_turn();
+        } else if self.flavor == Flavor::Agy && self.open_prompts.is_empty() {
+            self.harness_turn_active = true;
+            self.start_turn_with(TurnCause::Harness);
         }
     }
 
@@ -1705,33 +1929,37 @@ fn update_type(update: &str) -> String {
     format!("{}/{update}", CLIENT_METHOD_NAMES.session_update)
 }
 
+fn generic_static_capabilities() -> Capabilities {
+    Capabilities::from_iter([
+        Capability::Streaming,
+        Capability::Reasoning,
+        Capability::Interrupt,
+        Capability::Resume,
+        Capability::PathAttachments,
+        Capability::NativeAttachments,
+        Capability::Approvals,
+        Capability::Questions,
+        Capability::SupervisedAccess,
+        Capability::AutoAcceptEditsAccess,
+        Capability::AutoAccess,
+        Capability::FullAccess,
+        Capability::PlanMode,
+        Capability::SetModel,
+        Capability::SetEffort,
+        Capability::Rename,
+        Capability::StopSubagent,
+        Capability::Rewind,
+        Capability::Fork,
+        Capability::SystemPrompt,
+    ])
+}
+
 impl Adapter for AcpAdapter {
     const ID: &'static str = "acp";
     const STATE_VERSION: u32 = 1;
 
     fn static_capabilities(&self) -> Capabilities {
-        Capabilities::from_iter([
-            Capability::Streaming,
-            Capability::Reasoning,
-            Capability::Interrupt,
-            Capability::Resume,
-            Capability::PathAttachments,
-            Capability::NativeAttachments,
-            Capability::Approvals,
-            Capability::Questions,
-            Capability::SupervisedAccess,
-            Capability::AutoAcceptEditsAccess,
-            Capability::AutoAccess,
-            Capability::FullAccess,
-            Capability::PlanMode,
-            Capability::SetModel,
-            Capability::SetEffort,
-            Capability::Rename,
-            Capability::StopSubagent,
-            Capability::Rewind,
-            Capability::Fork,
-            Capability::SystemPrompt,
-        ])
+        self.flavor_capabilities()
     }
 
     fn tested_versions(&self) -> TestedVersionRange {
@@ -1836,6 +2064,9 @@ impl Adapter for AcpAdapter {
         let command_id = command.id;
         match command.body {
             CommandBody::Prompt { content } => self.prompt(command_id, content),
+            CommandBody::Steer { content } if self.flavor == Flavor::Agy => {
+                self.prompt(command_id, content);
+            }
             CommandBody::Interrupt => {
                 self.interrupted = self.turn_active || !self.in_flight.is_empty();
                 self.cancel(command_id, &session_id);

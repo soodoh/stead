@@ -64,6 +64,7 @@ jobs:
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database/identity.rs
             crates/stead-daemon/src/git_status.rs
+            crates/stead-daemon/src/harnesses/launch.rs
             crates/stead-daemon/src/harnesses/runner.rs
             crates/stead-daemon/src/hold.rs
             crates/stead-daemon/src/listener.rs

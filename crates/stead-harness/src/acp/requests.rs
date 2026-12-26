@@ -61,11 +61,23 @@ pub(super) fn form_declined() -> Value {
     json!({"action": "decline"})
 }
 
+/// How a form's fields map onto [`Question`]s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum FormFlavor {
+    #[default]
+    Generic,
+    /// Antigravity pairs each `q<N>` with its `q<N>_other` text field and orders them by `N`.
+    Agy,
+}
+
 /// A field of a form. Its name is also the id of its question.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Field {
     name: String,
     kind: FieldKind,
+    /// Companion free-text field (such as agy's `q1_other`) folded into this question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,7 +179,7 @@ pub(super) struct Form {
 ///
 /// It must be shown exactly or not at all: a rule that Stead left out would let the user send
 /// something that the agent can't take.
-pub(super) fn form(params: &Value) -> Result<Form, String> {
+pub(super) fn form(params: &Value, flavor: FormFlavor) -> Result<Form, String> {
     let mut params = params.clone();
     // It can be left out in v1.
     if let Some(schema) = params["requestedSchema"].as_object_mut() {
@@ -206,18 +218,88 @@ pub(super) fn form(params: &Value) -> Result<Form, String> {
     {
         return Err(format!("the required field \"{name}\", which it lacks"));
     }
-    let mut questions: Vec<Question> = Vec::new();
-    let mut fields = Vec::new();
+    struct Entry {
+        sort_key: Option<(u64, bool)>,
+        question: Question,
+        field: Field,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut other_fields = std::collections::BTreeMap::new();
+    let mut parsed = Vec::new();
     for (name, property) in schema.properties {
         let raw = &raw["properties"][&name];
         let is_required = required.contains(&name);
-        let (mut question, kind) = question(&name, property, raw, is_required)
+        let (question, kind) = question(&name, property, raw, is_required)
             .map_err(|problem| format!("{problem} in its field \"{name}\""))?;
-        if questions.is_empty() {
-            introduce(&mut question, &request.message);
+        if flavor == FormFlavor::Agy
+            && let Some(number) = agy_other_index(&name)
+            && !is_required
+            && question.default.is_none()
+            && matches!(
+                kind,
+                FieldKind::Text {
+                    min_length: None,
+                    max_length: None,
+                    format: None,
+                }
+            )
+        {
+            other_fields.insert(number, (name, question, kind));
+        } else {
+            parsed.push((name, question, kind));
         }
-        questions.push(question);
-        fields.push(Field { name, kind });
+    }
+    for (name, mut question, kind) in parsed {
+        let mut other_name = None;
+        let sort_key = if flavor == FormFlavor::Agy {
+            if let Some(number) = agy_question_index(&name) {
+                if !question.required
+                    && matches!(kind, FieldKind::Choice { .. } | FieldKind::Choices { .. })
+                    && let Some((companion, _, _)) = other_fields.remove(&number)
+                {
+                    question.free_text = true;
+                    other_name = Some(companion);
+                }
+                Some((number, false))
+            } else {
+                agy_other_index(&name).map(|number| (number, true))
+            }
+        } else {
+            None
+        };
+        entries.push(Entry {
+            sort_key,
+            question,
+            field: Field {
+                name,
+                kind,
+                other_name,
+            },
+        });
+    }
+    // Any `qN_other` without a matching `qN` stays as a standalone field rather than vanishing.
+    for (number, (name, question, kind)) in other_fields {
+        entries.push(Entry {
+            sort_key: Some((number, true)),
+            question,
+            field: Field {
+                name,
+                kind,
+                other_name: None,
+            },
+        });
+    }
+    if flavor == FormFlavor::Agy {
+        entries.sort_by_key(|entry| (entry.sort_key.is_none(), entry.sort_key));
+    }
+    let mut questions = Vec::with_capacity(entries.len());
+    let mut fields = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        if questions.is_empty() {
+            introduce(&mut entry.question, &request.message);
+        }
+        questions.push(entry.question);
+        fields.push(entry.field);
     }
     Ok(Form {
         session_id,
@@ -225,6 +307,18 @@ pub(super) fn form(params: &Value) -> Result<Form, String> {
         questions,
         fields,
     })
+}
+
+/// The numeric index `N` of an agy question field named `q<N>`.
+fn agy_question_index(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('q')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())?
+}
+
+/// The numeric index `N` of an agy companion text field named `q<N>_other`.
+fn agy_other_index(name: &str) -> Option<u64> {
+    agy_question_index(name.strip_suffix("_other")?)
 }
 
 /// Puts the message of a form above its first question, as nothing else has a place for it.
@@ -491,6 +585,11 @@ pub(super) fn contents(
         })?;
         if let Some(value) = value {
             contents.insert(field.name.clone(), value);
+        }
+        if let Some(other_name) = &field.other_name
+            && let Some(text) = answer.text.as_deref().filter(|text| !text.is_empty())
+        {
+            contents.insert(other_name.clone(), Value::String(text.to_owned()));
         }
     }
     Ok(contents)

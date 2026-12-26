@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-mod atomic;
+pub(crate) mod atomic;
 mod edit;
 pub mod files;
 mod load;

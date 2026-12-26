@@ -32,7 +32,7 @@ fn probe(
     let profiles = context.profiles.current();
     let profile = profiles.find(slug).map_err(|error| error.to_string())?;
     let adapter = HarnessAdapter::new(
-        profile.harness.protocol,
+        profile.harness,
         Path::new("/"),
         &HeadlessSession::New { session_id: None },
     )

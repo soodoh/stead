@@ -64,6 +64,9 @@ pub(super) struct Agent {
     /// Whether a session can be given instructions of the client's.
     #[serde(default)]
     pub(super) takes_instructions: bool,
+    /// Whether an Antigravity session advertises `_meta.antigravity.systemPrompt.append`.
+    #[serde(default)]
+    pub(super) takes_agy_instructions: bool,
 }
 
 /// How an agent opens an existing session.

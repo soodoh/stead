@@ -22,7 +22,8 @@
 //! - [`copilot`]: The [`CopilotReader`] of Copilot CLI's session files, for Migration.
 //! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension, and
 //!   the [`PiReader`] over pi's session tree.
-//! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
+//! - [`agy`]: The Antigravity [`AgyAdapter`] (layered on ACP v1) and the [`AgyReader`], which
+//!   reads Antigravity's Harness sessions.
 //! - [`codex`]: The [`CodexReader`] of Codex's rollout files, for Migration.
 //! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
@@ -59,7 +60,7 @@ pub use adapter::{
     Adapter, AdapterOutput, ClockTick, ExitRequest, LaunchSettings, OutputStream,
     STATE_BLOB_ENVELOPE_VERSION, StateBlob, StateError, WriteBytes,
 };
-pub use agy::AgyReader;
+pub use agy::{AgyAdapter, AgyReader};
 pub use capabilities::{
     AccessLevel, Capabilities, Capability, HarnessVersion, InvalidVersionRangeError,
     NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
@@ -77,8 +78,8 @@ pub use event::{
     TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 pub use launch::{
-    HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    AgyAuth, HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile,
+    LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
     SignInLaunchRequest, StateFile, UsageWindow,
 };
 pub use opencode::OpencodeReader;

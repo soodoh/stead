@@ -48,6 +48,28 @@ pub(super) fn summaries(
     summaries.map_err(|source| io_error(index, source))
 }
 
+/// Lists direct child conversations whose `parent_conversation_id` is `parent`.
+pub(super) fn children(
+    index: &Path,
+    parent: &NativeSessionId,
+) -> Result<Vec<NativeSessionId>, ReaderError> {
+    if !index.exists() {
+        return Ok(Vec::new());
+    }
+    let children = sqlite::read(index, |database| {
+        let mut statement = database.prepare(
+            "SELECT conversation_id FROM conversation_summaries \
+             WHERE parent_conversation_id = ?1 \
+             ORDER BY conversation_id",
+        )?;
+        let rows = statement.query_map([parent.as_str()], |row| {
+            row.get::<_, String>(0).map(NativeSessionId::new)
+        })?;
+        rows.collect()
+    });
+    children.map_err(|source| io_error(index, source))
+}
+
 fn summary(row: &Row<'_>) -> rusqlite::Result<(String, Summary)> {
     // Agy stores an empty string for what it doesn't know.
     let text = |column| -> rusqlite::Result<Option<String>> {
