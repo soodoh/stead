@@ -386,6 +386,28 @@ fn copies_join_lines_that_wrapped_and_trim_blanks() {
 }
 
 #[test]
+fn a_row_without_text_is_no_frame_where_a_line_wraps() {
+    let row = |text: &str, wraps| Line {
+        inside: Some(2..text.chars().count()),
+        wraps,
+        ..Line::new(cells(text))
+    };
+    let source = || {
+        Lines(vec![
+            row("│ a", None),
+            row("│ ", Some(Wrap::AtBlanks("    ".into()))),
+            row("│ ^ here", Some(Wrap::Direct)),
+            row("│ ", None),
+            row("│ b", None),
+        ])
+    };
+    let copy = |keys| Copying::new(source()).copy(keys);
+    assert_eq!(copy("V G y"), "a\n    ^ here\nb");
+    assert_eq!(copy("j V j y"), "    ^ here");
+    assert_eq!(copy("v G $ y"), "a\n    ^ here\nb");
+}
+
+#[test]
 fn copies_leave_out_the_frame_around_a_text() {
     let framed = |text: &str, inside| Line {
         inside: Some(inside),

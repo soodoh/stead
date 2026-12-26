@@ -1005,6 +1005,27 @@ fn a_match_that_wraps_is_brought_on_the_screen_and_highlighted() {
 }
 
 #[test]
+fn a_match_has_every_space_that_a_line_wraps_at() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let code = format!("{}read    watermark", "aaaa ".repeat(22));
+    let mut driver = open_on(
+        &steady,
+        &mut log,
+        vec![text(
+            "a",
+            "assistant_message",
+            &format!("```text\n{code}\n```"),
+        )],
+    );
+
+    find_on_screen(&mut driver, "read    watermark", 1);
+    assert_eq!(highlighted(&driver), ["read", "watermark"]);
+    // Those spaces show nowhere, so find has nothing to go to there.
+    find_on_screen(&mut driver, "    ", 0);
+}
+
+#[test]
 fn a_match_that_wraps_in_a_cell_of_a_table_is_found() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);

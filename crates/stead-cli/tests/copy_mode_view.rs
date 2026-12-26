@@ -367,16 +367,21 @@ fn copies_of_a_wrapped_line_have_every_space_of_it() {
     let code = "let x = 1;                    // a long trailing comment";
     let command = "echo 'one two three                    four five six seven'";
     let output = "NAME                           STATUS     AGE of the thing";
+    // Indented by more than a row, so that the first row is blank.
+    let code_caret = format!("{}^ here", " ".repeat(60));
+    let output_caret = format!("{}^ there", " ".repeat(60));
+    // The wide space at its end gets a row of its own where the rest fills one.
+    let full = "x".repeat(40);
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
     log.append([
         started(),
         tool("t1", command, "completed"),
-        append_output("t1", output),
+        append_output("t1", &format!("{output}\n{output_caret}\nDone")),
         text(
             "a1",
             "assistant_message",
-            &format!("```rust\n{code}\n```\n\nThe end."),
+            &format!("```rust\n{code}\n{code_caret}\n{full}\u{3000}\n}}\n```\n\nThe end."),
         ),
     ]);
     let mut driver = open_thread::open(&steady);
@@ -392,8 +397,10 @@ fn copies_of_a_wrapped_line_have_every_space_of_it() {
         copy_mode(&mut driver);
         type_text(&mut driver, "ggVGy");
         let copied = driver.copied().pop().unwrap();
-        for line in [code, command, output] {
-            assert!(copied.contains(line), "{width}: {copied}");
+        let code = format!("{code}\n{code_caret}\n{full}\n}}\n");
+        let output = format!("{output}\n{output_caret}\nDone\n");
+        for lines in [&code, command, &output] {
+            assert!(copied.contains(lines), "{width}: {copied}");
         }
         // It is found as it is written, too.
         copy_mode(&mut driver);

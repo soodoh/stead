@@ -502,7 +502,7 @@ pub(super) fn cut_linked(text: &str, links: Vec<Link>, style: Style, width: usiz
 pub(super) type Part = (usize, Range<usize>);
 
 /// The matches for `query` in what `rows` say, as the parts that each has. A match can go on where
-/// a line wraps.
+/// a line wraps, but one that is only the blanks there shows nowhere and doesn't count.
 pub(super) fn matches_in(rows: &[Row], query: &str) -> Vec<Vec<Part>> {
     /// A line as it was before it wrapped.
     struct Whole {
@@ -529,8 +529,10 @@ pub(super) fn matches_in(rows: &[Row], query: &str) -> Vec<Vec<Part>> {
                 lines.len() - 1
             });
             let line = &mut lines[line];
-            if matches!(said.after, Break::Blanks(_)) && goes_on.is_some() {
-                line.text.push(' ');
+            if let Break::Blanks(blanks) = &said.after
+                && goes_on.is_some()
+            {
+                line.text.push_str(blanks);
             }
             line.parts.push((line.text.len(), (at, said.bytes.clone())));
             line.text.push_str(&shown[said.bytes.clone()]);
@@ -544,10 +546,10 @@ pub(super) fn matches_in(rows: &[Row], query: &str) -> Vec<Vec<Part>> {
                 let within = |at: usize| bytes.start + at - start;
                 (from < to).then(|| (*row, within(from)..within(to)))
             });
-            parts.collect()
+            parts.collect::<Vec<_>>()
         })
     });
-    matches.collect()
+    matches.filter(|parts| !parts.is_empty()).collect()
 }
 
 /// `mark` as wide as the gutter.

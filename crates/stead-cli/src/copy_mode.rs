@@ -62,8 +62,9 @@ pub struct Line {
     /// How its text goes on in the next line, if it does because it didn't fit (a soft wrap).
     pub wraps: Option<Wrap>,
     /// The columns inside the frame around it, such as a box or a gutter, if it has one. In a line
-    /// that is all frame they are empty. Characters and lines are copied without their frames, unless
-    /// there is nothing else to them. A block is copied as it shows.
+    /// that is all frame they are empty, and in a part of a wrapped line without text of its own.
+    /// Characters and lines are copied without their frames, unless there is nothing else to them. A
+    /// block is copied as it shows.
     pub inside: Option<Range<usize>>,
     /// What a shell with `OSC 133` marks said about it. A command's output is the lines without a
     /// mark that follow those of its prompt.
@@ -857,11 +858,15 @@ fn joined(
 ) -> String {
     let trim = |text: &mut String| text.truncate(text.trim_end_matches(' ').len());
     let mut text = String::new();
+    let mut goes_on = false;
     for index in lines {
         let line = source.line(index);
+        // Where a line wraps, a row can have no text of its own, such as one of only indentation.
+        let is_part = goes_on || line.wraps.is_some();
+        goes_on = line.wraps.is_some();
         let mut columns = columns(index, &line);
         if let Some(inside) = line.inside.as_ref().filter(|_| without_frames) {
-            if inside.is_empty() {
+            if inside.is_empty() && !is_part {
                 continue;
             }
             columns = columns.start.max(inside.start)..columns.end.min(inside.end);
