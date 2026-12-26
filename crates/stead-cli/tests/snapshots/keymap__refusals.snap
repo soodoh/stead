@@ -25,7 +25,7 @@ expression: "refusals.join(\"\\n\")"
      |
    1 | [keys.side_bar]
      |       ^^^^^^^^
-   unknown field `side_bar`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `command`
+   unknown field `side_bar`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `ended_terminal`, `command`
 
 keys.preset = 'nano'
 => TOML parse error at line 1, column 15

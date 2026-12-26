@@ -33,8 +33,8 @@ pub use look::{
     SegmentName, Statusline, StatuslineStyle,
 };
 pub use settings::{
-    CommandOutput, Config, Conversation, Diff, DiffLayout, FinishedTurns, Messages, Motion,
-    Sidebar, SidebarGroup, Subagents, Thinking, ToolCalls, Usage, UsageFigure,
+    CommandOutput, Config, Conversation, Diff, DiffLayout, FinishedTurns, Messages, Motion, Osc52,
+    Sidebar, SidebarGroup, Subagents, Terminal, Thinking, ToolCalls, Usage, UsageFigure,
 };
 /// A TOML value, for [`Edit::set`].
 pub use toml_edit::Value;

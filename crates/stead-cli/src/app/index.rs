@@ -13,11 +13,14 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::{IndexChange, IndexRecords};
+use stead_protocol::layout::ThreadLayout;
+use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
+use stead_protocol::terminal::{TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId};
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
 
@@ -152,6 +155,68 @@ pub(crate) enum PullRequestState {
     Unknown,
 }
 
+/// What the shell shows of a `terminal` record, whose key is the Terminal's id.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub(crate) struct TerminalRecord {
+    pub(crate) state: TerminalState,
+    /// Whether Steady can speak to its holder.
+    pub(crate) attachable: bool,
+    pub(crate) bell_count: u64,
+    pub(crate) output_count: u64,
+}
+
+impl Default for TerminalRecord {
+    fn default() -> Self {
+        Self {
+            state: TerminalState::default(),
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+        }
+    }
+}
+
+/// Whether a Terminal's program still runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "Value")]
+pub(crate) enum TerminalState {
+    #[default]
+    Running,
+    /// It has ended, for this reason if this `stead` knows it.
+    Ended(Option<TerminalEndReason>),
+}
+
+impl From<Value> for TerminalState {
+    fn from(state: Value) -> Self {
+        if state["type"] == "ended" {
+            Self::Ended(read(&state["reason"]))
+        } else {
+            Self::Running
+        }
+    }
+}
+
+/// What the shell shows of an `open_items` record, whose key is a Project's id.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct OpenItemsRecord {
+    /// By their Threads.
+    #[serde(deserialize_with = "readable_layouts")]
+    layouts: BTreeMap<ThreadId, ThreadLayout>,
+}
+
+/// The layouts that this `stead` can read. One that it can't doesn't keep it from the others.
+fn readable_layouts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<ThreadId, ThreadLayout>, D::Error> {
+    let layouts = BTreeMap::<ThreadId, Value>::deserialize(deserializer)?;
+    let layouts = layouts.into_iter();
+    Ok(layouts
+        .filter_map(|(id, layout)| Some((id, layout.try_into().ok()?)))
+        .collect())
+}
+
 /// The records of an Environment that the shell shows.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Index {
@@ -159,6 +224,9 @@ pub(crate) struct Index {
     projects: BTreeMap<String, ProjectRecord>,
     needs_you: BTreeMap<String, NeedsYouRecord>,
     git_status: BTreeMap<String, GitStatusRecord>,
+    terminals: BTreeMap<TerminalId, TerminalRecord>,
+    /// By the ids of their Projects.
+    open_items: BTreeMap<String, OpenItemsRecord>,
     /// Whether the Environment index has said anything of Threads or Projects.
     is_live: bool,
 }
@@ -181,6 +249,8 @@ impl Index {
         self.projects = all(records, "project", str::to_owned);
         self.needs_you = all(records, "needs_you", str::to_owned);
         self.git_status = all(records, "git_status", str::to_owned);
+        self.terminals = all(records, TERMINAL_RECORD_KIND, |id| TerminalId::new(id));
+        self.open_items = all(records, OPEN_ITEMS_RECORD_KIND, str::to_owned);
         self.is_live = !threads.is_empty() || !self.projects.is_empty();
         if self.is_live {
             self.threads = threads;
@@ -221,6 +291,8 @@ impl Index {
             "project" => set(&mut self.projects, key.clone(), value),
             "needs_you" => set(&mut self.needs_you, key.clone(), value),
             "git_status" => set(&mut self.git_status, key.clone(), value),
+            TERMINAL_RECORD_KIND => set(&mut self.terminals, TerminalId::new(key), value),
+            OPEN_ITEMS_RECORD_KIND => set(&mut self.open_items, key.clone(), value),
             _ => {}
         }
     }
@@ -291,6 +363,27 @@ impl Index {
 
     pub(crate) fn thread(&self, id: &ThreadId) -> Option<&ThreadRecord> {
         self.threads.get(id)
+    }
+
+    pub(crate) fn terminal(&self, id: &TerminalId) -> Option<&TerminalRecord> {
+        self.terminals.get(id)
+    }
+
+    /// Every Terminal, with its id.
+    pub(crate) fn terminals(&self) -> impl Iterator<Item = (&TerminalId, &TerminalRecord)> {
+        self.terminals.iter()
+    }
+
+    /// How a Thread arranges its Terminals, if it has any.
+    pub(crate) fn layout(&self, id: &ThreadId) -> Option<&ThreadLayout> {
+        let mut projects = self.open_items.values();
+        projects.find_map(|project| project.layouts.get(id))
+    }
+
+    /// The Terminal in the conversation Pane of a Thread, if it has one and shows it.
+    pub(crate) fn conversation_pane(&self, id: &ThreadId) -> Option<&TerminalId> {
+        let pane = self.layout(id)?.conversation_pane.as_ref();
+        pane.filter(|pane| pane.visible).map(|pane| &pane.terminal)
     }
 
     /// The times whose age shows somewhere.

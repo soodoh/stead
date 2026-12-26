@@ -24,6 +24,8 @@ pub struct Config {
     pub sidebar: Sidebar,
     /// Usage figures.
     pub usage: Usage,
+    /// Terminals.
+    pub terminal: Terminal,
     /// How each Harness looks, by its name.
     #[serde(deserialize_with = "look::harnesses")]
     pub harness: BTreeMap<String, HarnessLook>,
@@ -45,6 +47,7 @@ impl Default for Config {
             diff: Diff::default(),
             sidebar: Sidebar::default(),
             usage: Usage::default(),
+            terminal: Terminal::default(),
             harness: look::default_harnesses(),
             statusline: Statusline::default(),
             mode_indicator: ModeIndicator::default(),
@@ -198,6 +201,14 @@ choices! {
         /// How much is used.
         Used,
     }
+
+    /// What happens when a program in a Terminal copies with OSC 52.
+    Osc52 {
+        /// The text goes to your clipboard.
+        Write,
+        /// Nothing.
+        Off,
+    }
 }
 
 /// `[diff]`: the diff View.
@@ -269,4 +280,13 @@ pub enum SidebarGroup {
 pub struct Usage {
     /// Which figure shows, in the statusline and on the Usage page.
     pub show: UsageFigure,
+}
+
+/// `[terminal]`: Terminals.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Terminal {
+    /// Whether a program can write to your clipboard with OSC 52. It can never read it, and what
+    /// you copy in Stead itself always gets there.
+    pub osc52: Osc52,
 }

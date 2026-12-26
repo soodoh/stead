@@ -1,0 +1,382 @@
+//! The Terminals on the screen: each has a View attached, with a mirror to draw it from.
+//!
+//! What shows follows from the state, as [`render::terminals`] lays it out. After each input the
+//! app attaches a View to every Terminal that shows now, detaches the ones that no longer do, and
+//! tells Steady their sizes. A Terminal that doesn't show is only known by its record in the
+//! Environment index, which is also where its Tab's marks come from.
+
+use std::collections::BTreeMap;
+
+use stead_protocol::layout::{TabId, TabKind};
+use stead_protocol::request::RequestBody;
+use stead_protocol::stream::SubscriptionId;
+use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalPalette, TerminalSize};
+
+use super::index::{Index, TerminalRecord, TerminalState};
+use super::{App, ConnectionState, Effect, Focus, Topic, ViewState};
+use crate::config::Osc52;
+use crate::render;
+use crate::render::terminal::Mirror;
+
+/// What a Tab has to say about a Terminal of its that doesn't show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mark {
+    /// It has new output.
+    Activity,
+    /// It has rung the bell, which it may have done along with other output.
+    Bell,
+}
+
+/// What shows of a Terminal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PaneState<'a> {
+    /// Its snapshot is on its way.
+    Attaching,
+    Running(&'a Mirror),
+    /// Its program has ended, for this reason if it is known. Its last screen may be gone.
+    Ended {
+        reason: Option<&'a TerminalEndReason>,
+        mirror: Option<&'a Mirror>,
+    },
+    /// No View can be attached, for the reason that Steady gave, if it gave one.
+    NotAttachable(Option<&'a str>),
+}
+
+/// The Views attached to Terminals, and what the others have done meanwhile.
+#[derive(Debug, Default)]
+pub(crate) struct Terminals {
+    views: BTreeMap<TerminalId, AttachedView>,
+    seen: BTreeMap<TerminalId, Seen>,
+}
+
+/// A View of a Terminal that shows.
+#[derive(Debug)]
+struct AttachedView {
+    attachment: Attachment,
+    /// There is none until the snapshot has arrived.
+    mirror: Option<Mirror>,
+}
+
+#[derive(Debug)]
+enum Attachment {
+    /// It is about to be asked for.
+    Due,
+    Subscribed(SubscriptionId, TerminalSize),
+    /// Steady refused, and said why.
+    Refused(String),
+}
+
+/// What a Terminal has done, and whether that was seen.
+#[derive(Debug)]
+struct Seen {
+    bells: Count,
+    /// In bytes.
+    output: Count,
+    mark: Option<Mark>,
+}
+
+/// How often a Terminal has done something.
+///
+/// Its record says that a while after it happened: up to 10 seconds, for output. So what a View has
+/// received is counted too, or it would be taken for new once the Terminal no longer shows. What
+/// was in the View's snapshot can't be, so that much may still be.
+#[derive(Debug)]
+struct Count {
+    /// What the record said last.
+    recorded: u64,
+    /// The least that it has come to.
+    seen: u64,
+}
+
+impl Terminals {
+    /// Takes over what the index says now. What a Terminal did before it was first heard of doesn't
+    /// count as new.
+    fn index_changed(&mut self, index: &Index) {
+        self.seen.retain(|id, _| index.terminal(id).is_some());
+        for (id, record) in index.terminals() {
+            match self.seen.get_mut(id) {
+                Some(seen) => seen.note(record),
+                None => {
+                    self.seen.insert(id.clone(), Seen::new(record));
+                }
+            }
+        }
+    }
+
+    /// Has the Terminal attached again, if Steady refused that: its record has changed.
+    fn try_again(&mut self, id: &TerminalId) {
+        self.views.retain(|it, view| it != id || !view.is_refused());
+    }
+
+    fn by_subscription(&mut self, id: SubscriptionId) -> Option<(&TerminalId, &mut AttachedView)> {
+        self.views
+            .iter_mut()
+            .find(|(_, view)| view.subscription() == Some(id))
+    }
+}
+
+impl AttachedView {
+    fn subscription(&self) -> Option<SubscriptionId> {
+        match self.attachment {
+            Attachment::Subscribed(id, _) => Some(id),
+            Attachment::Due | Attachment::Refused(_) => None,
+        }
+    }
+
+    fn is_refused(&self) -> bool {
+        matches!(self.attachment, Attachment::Refused(_))
+    }
+}
+
+impl Seen {
+    fn new(record: &TerminalRecord) -> Self {
+        Self {
+            bells: Count::new(record.bell_count),
+            output: Count::new(record.output_count),
+            mark: None,
+        }
+    }
+
+    /// Takes over what its record says now, and marks what is new.
+    fn note(&mut self, record: &TerminalRecord) {
+        let wrote = self.output.record(record.output_count);
+        let rang = self.bells.record(record.bell_count);
+        let marks = [wrote.then_some(Mark::Activity), rang.then_some(Mark::Bell)];
+        self.mark = marks.into_iter().fold(self.mark, Option::max);
+    }
+}
+
+impl Count {
+    fn new(recorded: u64) -> Self {
+        Self {
+            recorded,
+            seen: recorded,
+        }
+    }
+
+    /// Takes over what the record says now, and returns whether that is more than was seen.
+    fn record(&mut self, now: u64) -> bool {
+        if now < self.recorded {
+            // A Restart, which starts it from 0 again.
+            self.seen = 0;
+        }
+        self.recorded = now;
+        let is_new = now > self.seen;
+        self.seen = self.seen.max(now);
+        is_new
+    }
+
+    /// Counts what a View has received.
+    fn receive(&mut self, more: usize) {
+        self.seen = self.seen.saturating_add(more as u64);
+    }
+}
+
+impl<'a> ViewState<'a> {
+    /// The Terminal in the conversation's Pane, if the open Thread has one and shows it.
+    pub(crate) fn conversation_pane(&self) -> Option<&'a TerminalId> {
+        self.index.conversation_pane(self.open_thread()?)
+    }
+
+    /// What shows of a Terminal.
+    pub(crate) fn pane_state(&self, id: &TerminalId) -> PaneState<'a> {
+        let view = self.terminals.views.get(id);
+        let mirror = view.and_then(|view| view.mirror.as_ref());
+        let record = self.index.terminal(id);
+        if let Some(TerminalState::Ended(reason)) = record.map(|record| &record.state) {
+            let reason = reason.as_ref();
+            return PaneState::Ended { reason, mirror };
+        }
+        if record.is_some_and(|record| !record.attachable) {
+            return PaneState::NotAttachable(None);
+        }
+        match (view.map(|view| &view.attachment), mirror) {
+            (Some(Attachment::Refused(why)), _) => PaneState::NotAttachable(Some(why)),
+            (_, Some(mirror)) => PaneState::Running(mirror),
+            (_, None) => PaneState::Attaching,
+        }
+    }
+
+    /// What the conversation Tab, or else this one, has to say about its Terminals that don't show.
+    pub(crate) fn tab_mark(&self, tab: Option<&TabId>) -> Option<Mark> {
+        let layout = self.index.layout(self.open_thread()?)?;
+        let terminals: Vec<&TerminalId> = match tab {
+            None => {
+                let pane = layout.conversation_pane.iter();
+                pane.map(|pane| &pane.terminal).collect()
+            }
+            Some(id) => match &layout.tabs.iter().find(|it| it.id == *id)?.kind {
+                TabKind::Terminal { root, .. } => {
+                    root.panes().into_iter().map(|pane| &pane.pane).collect()
+                }
+                TabKind::Unknown { .. } => Vec::new(),
+            },
+        };
+        let seen = terminals.iter().map(|id| self.terminals.seen.get(id));
+        seen.filter_map(|seen| seen?.mark).max()
+    }
+}
+
+impl App {
+    /// What the open Thread's conversation Tab, or else this Tab of its, is marked with: something
+    /// that one of its Terminals did since it last showed.
+    pub fn tab_mark(&self, tab: Option<&TabId>) -> Option<Mark> {
+        self.view().tab_mark(tab)
+    }
+
+    /// Takes over what the index says of Terminals, of which this one has changed, or all may have.
+    pub(super) fn terminals_changed(&mut self, id: Option<TerminalId>) {
+        self.terminals.index_changed(&self.index);
+        if let Some(id) = id {
+            self.terminals.try_again(&id);
+        }
+    }
+
+    /// Attaches the Terminals that show now, and detaches those that no longer do.
+    pub(super) fn sync_terminals(&mut self) -> Vec<Effect> {
+        if self.focus == Focus::Terminal && self.view().conversation_pane().is_none() {
+            self.set_focus(self.main_region());
+        }
+        let mut shown = render::terminals(&self.view(), self.size);
+        for (id, _) in &shown {
+            if let Some(seen) = self.terminals.seen.get_mut(id) {
+                seen.mark = None;
+            }
+        }
+        // Steady would only refuse to attach those.
+        shown.retain(|(id, _)| self.index.terminal(id).is_none_or(|it| it.attachable));
+        let mut effects = Vec::new();
+        self.terminals.views.retain(|id, view| {
+            let is_shown = shown.iter().any(|(it, _)| it == id);
+            // One that is due gets its subscription first, so that it can be ended.
+            if is_shown || matches!(view.attachment, Attachment::Due) {
+                return true;
+            }
+            effects.extend(view.subscription().map(Effect::Unsubscribe));
+            false
+        });
+        for (id, size) in shown {
+            if let Some(view) = self.terminals.views.get_mut(&id) {
+                if let Attachment::Subscribed(subscription_id, its_size) = &mut view.attachment
+                    && *its_size != size
+                {
+                    *its_size = size;
+                    effects.push(Effect::ResizeTerminal(*subscription_id, size));
+                }
+                continue;
+            }
+            let view = AttachedView {
+                attachment: Attachment::Due,
+                mirror: None,
+            };
+            self.terminals.views.insert(id.clone(), view);
+            effects.push(Effect::Subscribe(Topic::Terminal(id, size)));
+        }
+        effects
+    }
+
+    /// Records the subscription of the View that was asked for.
+    pub(super) fn attached(
+        &mut self,
+        terminal: &TerminalId,
+        size: TerminalSize,
+        id: SubscriptionId,
+    ) {
+        if let Some(view) = self.terminals.views.get_mut(terminal) {
+            view.attachment = Attachment::Subscribed(id, size);
+        }
+    }
+
+    /// Makes a View's mirror, or makes it anew, from the Terminal's snapshot.
+    pub(super) fn mirror(&mut self, id: SubscriptionId, size: TerminalSize, snapshot: &[u8]) {
+        if let Some((_, view)) = self.terminals.by_subscription(id) {
+            match Mirror::new(size, snapshot) {
+                Ok(mirror) => view.mirror = Some(mirror),
+                Err(error) => {
+                    view.mirror = None;
+                    self.fail(error.to_string());
+                }
+            }
+        }
+    }
+
+    /// Feeds a mirror, and hands on what the program wrote to the clipboard.
+    pub(super) fn terminal_output(&mut self, id: SubscriptionId, output: &[u8]) -> Vec<Effect> {
+        let Some((terminal, view)) = self.terminals.by_subscription(id) else {
+            return Vec::new();
+        };
+        let Some(mirror) = &mut view.mirror else {
+            return Vec::new();
+        };
+        let fed = mirror.feed(output);
+        let terminal = terminal.clone();
+        if let Some(seen) = self.terminals.seen.get_mut(&terminal) {
+            seen.output.receive(output.len());
+            seen.bells.receive(fed.bells);
+        }
+        match self.loaded.config.terminal.osc52 {
+            Osc52::Write => {
+                let copies = fed.copies.into_iter();
+                copies.map(Effect::CopyForProgram).collect()
+            }
+            Osc52::Off => Vec::new(),
+        }
+    }
+
+    /// Takes Steady's refusal to attach a View, if it is about one.
+    pub(super) fn attach_refused(&mut self, id: SubscriptionId, why: &str) -> bool {
+        let view = self.terminals.by_subscription(id).map(|(_, view)| view);
+        let is_view = view.is_some();
+        if let Some(view) = view {
+            view.attachment = Attachment::Refused(why.to_owned());
+            view.mirror = None;
+        }
+        is_view
+    }
+
+    /// Has what was refused tried again: another Steady may answer now.
+    pub(super) fn forget_refusals(&mut self) {
+        self.terminals.views.retain(|_, view| !view.is_refused());
+    }
+
+    /// The Terminal in the conversation's Pane, if that has the focus.
+    fn focused_terminal(&self) -> Option<&TerminalId> {
+        let thread = self.thread.as_ref();
+        let thread = thread.filter(|_| self.focus == Focus::Terminal)?;
+        self.index.conversation_pane(&thread.id)
+    }
+
+    /// Whether the focused Terminal's program has ended.
+    pub(super) fn is_on_ended_terminal(&self) -> bool {
+        let record = self
+            .focused_terminal()
+            .and_then(|id| self.index.terminal(id));
+        record.is_some_and(|record| matches!(record.state, TerminalState::Ended(_)))
+    }
+
+    /// Restarts the focused Terminal, or closes it, unless Steady was asked to already.
+    pub(super) fn ask_of_terminal(
+        &self,
+        request: impl FnOnce(TerminalId) -> RequestBody,
+    ) -> Option<Effect> {
+        if !self.is_on_ended_terminal() {
+            return None;
+        }
+        let request = request(self.focused_terminal()?.clone());
+        let is_asked = self.unanswered.values().any(|body| *body == request);
+        (!is_asked).then_some(Effect::Request(request))
+    }
+
+    /// Takes the outer terminal's colours, for Steady to answer programs with.
+    pub(super) fn palette(&mut self, palette: TerminalPalette) -> Option<Effect> {
+        self.palette = Some(palette);
+        self.send_palette()
+    }
+
+    /// Tells Steady the outer terminal's colours, which it forgets with the connection.
+    pub(super) fn send_palette(&self) -> Option<Effect> {
+        let palette = self.palette.clone()?;
+        (self.connection == ConnectionState::Connected)
+            .then_some(Effect::Request(RequestBody::TerminalPalette { palette }))
+    }
+}

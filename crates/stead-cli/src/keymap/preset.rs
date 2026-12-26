@@ -119,6 +119,7 @@ const PAGES: Contexts = &[
 const COMPOSER: Contexts = &[INSERT, NORMAL, EMACS];
 const WRITING: Contexts = &[INSERT, EMACS];
 const THREAD: Contexts = &[Context::Conversation, INSERT, NORMAL, EMACS];
+const TERMINALS: Contexts = &[Context::Terminal, Context::EndedTerminal];
 const VIM_REGIONS: Contexts = &[
     Context::Sidebar,
     Context::Conversation,
@@ -176,7 +177,10 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (COMPOSER, "C-d", Action::QuitIfEmpty),
     (&[INSERT], "Esc", Action::NormalMode),
     (&[NORMAL], "Esc", Action::FocusConversation),
-    (&[Context::Terminal], "C-\\ C-n", Action::LeaveTerminal),
+    (TERMINALS, "C-\\ C-n", Action::LeaveTerminal),
+    (&[Context::EndedTerminal], "R", Action::RestartTerminal),
+    (&[Context::EndedTerminal], "Enter", Action::RestartTerminal),
+    (&[Context::EndedTerminal], "x", Action::CloseTerminal),
 ];
 
 /// `C-w w` is vim's own key for the next window. In INSERT, `C-w` is for editing.

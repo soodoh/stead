@@ -2,8 +2,8 @@
 //! of the [`ViewState`] and the size.
 //!
 //! The focus shows where it is, in the line at the edge of the region that has it: the sidebar's
-//! border, the conversation's or the page's gutter, the composer's top border or the right
-//! panel's edge. That line is heavy and coloured, so it also shows without colours.
+//! border, the conversation's or the page's gutter, the composer's or the terminal Pane's top
+//! border or the right panel's edge. That line is heavy and coloured, so it also shows without colours.
 
 mod bars;
 mod cards;
@@ -17,19 +17,23 @@ mod markdown;
 pub(crate) mod motion;
 pub mod outline;
 mod output_box;
+mod pane;
 mod popup;
 mod rows;
 mod sidebar;
 mod streaming;
 mod subagents;
+pub mod terminal;
 mod tool_calls;
 
 use ratatui::Frame;
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect, Size};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::Timestamp;
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{CancelStep, ConnectionState, Find, Focus, Hit, ThreadStatus, ViewState};
@@ -74,8 +78,10 @@ struct MainColumn {
     /// The line under the header.
     rule: Rect,
     details: Rect,
-    /// The View, unless the panel is over it.
+    /// The View, unless the panel or the terminal Pane is over it.
     body: Option<Rect>,
+    /// The conversation's terminal Pane, if it shows.
+    pane: Option<Rect>,
 }
 
 impl Shell {
@@ -93,7 +99,11 @@ impl Shell {
                 sidebar: sidebar_has_focus.then_some(area),
                 main: main.then(|| {
                     let (column, body) = MainColumn::new(view, area);
-                    column.with_body(Some(body))
+                    if view.focus == Focus::Terminal && view.conversation_pane().is_some() {
+                        column.with_body(None, Some(body))
+                    } else {
+                        column.with_body(Some(body), None)
+                    }
                 }),
                 panel: panel_has_focus.then_some(area),
                 sheet: has_sheet.then_some(area),
@@ -116,9 +126,17 @@ impl Shell {
         } else {
             (Some(below), None)
         };
+        let (body, pane) = match body {
+            Some(body) if view.conversation_pane().is_some() => {
+                let parts = [Constraint::Percentage(60), Constraint::Percentage(40)];
+                let [body, pane] = Layout::vertical(parts).areas(body);
+                (Some(body), Some(pane))
+            }
+            body => (body, None),
+        };
         Self {
             sidebar: shows_sidebar.then_some(sidebar),
-            main: Some(main.with_body(body)),
+            main: Some(main.with_body(body, pane)),
             panel,
             sheet: None,
             bar,
@@ -146,12 +164,13 @@ impl MainColumn {
             rule,
             details,
             body: None,
+            pane: None,
         };
         (column, below)
     }
 
-    fn with_body(self, body: Option<Rect>) -> Self {
-        Self { body, ..self }
+    fn with_body(self, body: Option<Rect>, pane: Option<Rect>) -> Self {
+        Self { body, pane, ..self }
     }
 }
 
@@ -238,6 +257,26 @@ pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
         && conversation.is_some_and(|area| !area.is_empty())
 }
 
+/// The conversation's terminal Pane on a screen of this size, if it shows.
+fn terminal_pane<'a>(view: &ViewState<'a>, size: Size) -> Option<(&'a TerminalId, Rect)> {
+    let id = view.conversation_pane()?;
+    Some((id, Shell::new(view, whole(size)).main?.pane?))
+}
+
+/// The Terminals that show on a screen of this size, each with the size of its View.
+pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, TerminalSize)> {
+    let pane = terminal_pane(view, size);
+    let shown = pane.and_then(|(id, area)| Some((id.clone(), pane::view_size(area)?)));
+    shown.into_iter().collect()
+}
+
+/// The shape of the cursor on a screen of this size: a focused Terminal's own, or else the user's.
+pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
+    let pane = terminal_pane(view, size);
+    let cursor = pane.and_then(|(id, area)| pane::cursor(view, id, area));
+    cursor.map_or(SetCursorStyle::DefaultUserShape, |(_, style)| style)
+}
+
 /// Whether the right panel shows on a screen of this size.
 pub(crate) fn shows_panel(view: &ViewState<'_>, size: Size) -> bool {
     Shell::new(view, whole(size)).panel.is_some()
@@ -268,6 +307,9 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     let main = shell.main.as_ref()?;
     if main.header.contains(at) {
         return bars::hit_header(view, &shell, main.header, at);
+    }
+    if main.pane.is_some_and(|pane| pane.contains(at)) {
+        return Some(Hit::Terminal);
     }
     let body = main.body.filter(|body| body.contains(at))?;
     match view.view {
@@ -336,6 +378,9 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
                 None | Some(View::Thread { .. }) => draw_thread(frame, view, body),
                 Some(_) => draw_page(frame, view, body),
             }
+        }
+        if let Some((id, area)) = view.conversation_pane().zip(main.pane) {
+            pane::draw(frame, view, id, area);
         }
     }
     if let Some(area) = shell.panel {

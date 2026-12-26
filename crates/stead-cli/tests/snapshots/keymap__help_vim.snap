@@ -97,6 +97,14 @@ Up                      Up
 Enter                   Open or choose
 Esc                     Close
 
+[terminal]
+C-\ C-n                 Leave the Terminal for the composer
+
+[ended_terminal]
+R, Enter                Restart the Terminal
+x                       Close the Terminal
+C-\ C-n                 Leave the Terminal for the composer
+
 [composer.insert]
 C-o                     Thread options
 Enter                   Send the message

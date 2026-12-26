@@ -12,6 +12,7 @@
 //! - [`tui`]: runs the TUI in a terminal;
 //! - [`opener`]: opens web addresses in the user's browser;
 //! - [`terminal_io`]: sets the terminal up for the TUI and puts it back;
+//! - [`outer_palette`]: asks that terminal for its colours, which Steady answers programs with;
 //! - [`connect`]: local Environment socket resolution, auto-start and restart of Steady,
 //!   build-mismatch diagnostics, and per-Environment client state event streams.
 #![deny(missing_docs)]
@@ -25,6 +26,7 @@ pub mod connect;
 pub mod editor;
 pub mod keymap;
 pub mod opener;
+pub mod outer_palette;
 pub mod render;
 pub mod terminal_io;
 mod text;

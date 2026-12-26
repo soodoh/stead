@@ -19,7 +19,7 @@ const PAGES: [Context; 4] = [
     Context::OnPage(Page::Usage),
 ];
 
-const CONTEXTS: [Context; 13] = [
+const CONTEXTS: [Context; 14] = [
     Context::Global,
     Context::Sidebar,
     Context::Conversation,
@@ -33,6 +33,7 @@ const CONTEXTS: [Context; 13] = [
     PAGES[3],
     Context::Popup,
     Context::Terminal,
+    Context::EndedTerminal,
 ];
 
 fn keymap(config_toml: &str) -> Keymap {
@@ -193,10 +194,6 @@ fn the_keys_of_stead_terminals_are_reserved_in_both_presets() {
             assert_global(&keymap, &[(&format!("{prefix} {key}"), *action)]);
             assert!(action.is_reserved(), "{action:?}");
         }
-        assert_eq!(
-            resolve(&keymap, Context::Terminal, "C-\\ C-n"),
-            Resolution::Action(Action::LeaveTerminal)
-        );
     }
     assert_global(
         &vim(),
@@ -214,6 +211,28 @@ fn the_keys_of_stead_terminals_are_reserved_in_both_presets() {
             ("A-o", Action::MoveTabRight),
         ],
     );
+}
+
+#[test]
+fn a_terminal_can_be_left_and_an_ended_one_restarted_or_closed() {
+    for keymap in [vim(), emacs()] {
+        let action = |focus, keys| match resolve(&keymap, focus, keys) {
+            Resolution::Action(action) => action,
+            other => panic!("{keys} came to {other:?}"),
+        };
+        for focus in [Context::Terminal, Context::EndedTerminal] {
+            assert_eq!(action(focus, "C-\\ C-n"), Action::LeaveTerminal);
+        }
+        assert_eq!(action(Context::EndedTerminal, "R"), Action::RestartTerminal);
+        assert_eq!(
+            action(Context::EndedTerminal, "Enter"),
+            Action::RestartTerminal
+        );
+        assert_eq!(action(Context::EndedTerminal, "x"), Action::CloseTerminal);
+        for key in ["R", "Enter", "x"] {
+            assert_eq!(resolve(&keymap, Context::Terminal, key), passed(key));
+        }
+    }
 }
 
 #[test]
@@ -623,6 +642,8 @@ fn the_help_lists_what_each_focus_can_do() {
             Context::Page,
             PAGES[3],
             Context::Popup,
+            Context::Terminal,
+            Context::EndedTerminal,
         ];
         for focus in regions.iter().chain(composers) {
             let help = help(&keymap, *focus);
@@ -736,6 +757,7 @@ fn the_schema_describes_the_keys() {
         "page",
         "popup",
         "terminal",
+        "ended_terminal",
         "command",
     ] {
         assert!(schema["properties"][table].is_object(), "{table}");

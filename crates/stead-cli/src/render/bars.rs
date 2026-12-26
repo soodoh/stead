@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{ACCENT, Shell, width_of};
-use crate::app::{ConnectionState, Hit, NoticeKind, Toggle, ViewState};
+use crate::app::{ConnectionState, Hit, Mark, NoticeKind, Toggle, ViewState};
 use crate::keymap::Action;
 use crate::text::{one_line, truncate};
 
@@ -25,6 +25,9 @@ const SIDEBAR_BUTTON: &str = " ≡ ";
 
 /// nf-md-message_text_outline: the conversation Tab.
 const CONVERSATION_TAB: &str = "\u{f036a}";
+
+/// nf-md-bell: a Terminal of the Tab has rung the bell.
+const BELL: &str = "\u{f009a}";
 
 /// The header's toggles, with what each says and where it is.
 pub(super) fn toggles(view: &ViewState<'_>, shell: &Shell) -> Vec<(Toggle, &'static str, Rect)> {
@@ -113,8 +116,7 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
     for (toggle, label, area) in toggles {
         let is_on = match toggle {
             Toggle::Details => view.details,
-            // It comes with Terminals (#261).
-            Toggle::Terminal => false,
+            Toggle::Terminal => shell.main.as_ref().is_some_and(|main| main.pane.is_some()),
             Toggle::Diff => shell.panel.is_some(),
         };
         let label = if is_on {
@@ -200,7 +202,7 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
         let position =
             position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]);
         segments.push(Segment::new(position));
-        segments.push(Segment::new(tabs()));
+        segments.push(Segment::new(tabs(view)));
     }
 
     let notice = |kind| view.notice.filter(|notice| notice.kind == kind);
@@ -285,10 +287,17 @@ fn environment(view: &ViewState<'_>) -> Vec<Span<'static>> {
     }
 }
 
-/// The open Thread's Tabs. The conversation is the only one until there are Terminals (#130).
-fn tabs() -> Vec<Span<'static>> {
+/// The open Thread's Tabs. The conversation is the only one that can be opened until #262.
+fn tabs(view: &ViewState<'_>) -> Vec<Span<'static>> {
+    let mark = match view.tab_mark(None) {
+        Some(Mark::Bell) => format!("{BELL} "),
+        Some(Mark::Activity) => "• ".to_owned(),
+        None => String::new(),
+    };
     vec![
         "  ".into(),
-        format!(" 1 {CONVERSATION_TAB} ").fg(ACCENT).reversed(),
+        format!(" 1 {CONVERSATION_TAB} {mark}")
+            .fg(ACCENT)
+            .reversed(),
     ]
 }
