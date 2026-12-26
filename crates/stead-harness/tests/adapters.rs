@@ -1,9 +1,17 @@
 //! Every Harness adapter has to run through the shared checks here. [`ADAPTERS`] runs them on
 //! each adapter, and `src` is scanned for the adapters, so one that isn't listed there fails.
+//!
+//! `state_blobs/<adapter id>/` holds [frozen states](Frozen), which earlier builds saved and this
+//! one has to restore. Never edit or regenerate one for a change to pass. A new one is named
+//! `v<state version>.json`, or `v<state version>-<what it is>.json`, and holds what
+//! [`Adapter::save_state`] returns in the middle of a session, with requests open and work and
+//! commands waiting.
 
 mod impl_scan;
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
 
 use serde_json::{Value, json};
 use stead_harness::acp::AcpAdapter;
@@ -11,6 +19,7 @@ use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
 use stead_harness::agy::AgyAdapter;
 use stead_harness::capabilities::{AccessLevel, Capability};
 use stead_harness::claude::ClaudeAdapter;
+use stead_harness::command::CommandId;
 use stead_harness::event::{Event, EventKind, NativeSessionId};
 use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
 use stead_harness::pi::PiAdapter;
@@ -68,6 +77,19 @@ fn agy() -> String {
             (Capability::Approvals, vec![init, opened, approval]),
             (Capability::Questions, vec![question]),
         ],
+        frozen: &[
+            Frozen {
+                file: "v1.json",
+                open_requests: &["process-1-1", "process-1-2"],
+                held_commands: &[],
+            },
+            Frozen {
+                file: "v1-opening.json",
+                open_requests: &[],
+                held_commands: &["c-wait"],
+            },
+        ],
+        migrate: |_| {},
     })
 }
 
@@ -112,6 +134,19 @@ fn acp() -> String {
             (Capability::Approvals, vec![init, opened, approval]),
             (Capability::Questions, vec![question]),
         ],
+        frozen: &[
+            Frozen {
+                file: "v1.json",
+                open_requests: &["process-1-1", "process-1-2", "process-1-3"],
+                held_commands: &[],
+            },
+            Frozen {
+                file: "v1-opening.json",
+                open_requests: &[],
+                held_commands: &["c-wait", "c-wait-model"],
+            },
+        ],
+        migrate: |_| {},
     })
 }
 
@@ -138,6 +173,12 @@ fn claude() -> String {
             (Capability::Approvals, vec![approval]),
             (Capability::Questions, vec![question]),
         ],
+        frozen: &[Frozen {
+            file: "v1.json",
+            open_requests: &["r-approval", "r-question"],
+            held_commands: &["c-held-prompt", "c-held-model"],
+        }],
+        migrate: |_| {},
     })
 }
 
@@ -148,6 +189,19 @@ fn pi() -> String {
         adapter: PiAdapter::new(launch.session.clone()),
         launch,
         opening: &[(Capability::Questions, vec![question("d1"), question("d2")])],
+        frozen: &[
+            Frozen {
+                file: "v1.json",
+                open_requests: &["d-tool", "d-select", "d-confirm", "d-input", "d-editor"],
+                held_commands: &["c-held-steer", "c-compact", "c-rename"],
+            },
+            Frozen {
+                file: "v1-interrupting.json",
+                open_requests: &[],
+                held_commands: &["c-queued", "c-stop", "c-withdraw"],
+            },
+        ],
+        migrate: |_| {},
     })
 }
 
@@ -160,6 +214,19 @@ struct Entry<'a, A> {
     /// For each of [`Capability::Approvals`] and [`Capability::Questions`] that the adapter
     /// declares, lines of Harness stdout that open a request of that kind.
     opening: &'a [(Capability, Vec<Value>)],
+    /// Every file in the adapter's directory of `state_blobs`.
+    frozen: &'a [Frozen],
+    /// Rewrites the payload of a frozen state into what this build saves for it, where a
+    /// backward-compatible change saves something in another form.
+    migrate: fn(&mut Value),
+}
+
+/// A committed state of an adapter, and what it has to hold once restored.
+struct Frozen {
+    file: &'static str,
+    /// The ids of its open requests, oldest first.
+    open_requests: &'static [&'static str],
+    held_commands: &'static [&'static str],
 }
 
 /// Runs the shared checks, and returns the adapter's name.
@@ -167,6 +234,7 @@ fn check_adapter<A: Adapter>(entry: Entry<'_, A>) -> String {
     let name = name_of::<A>();
     check_access_levels(&name, &entry.adapter, &entry.launch);
     check_launch_settings(&name, &entry.adapter, &entry.launch);
+    check_frozen_states::<A>(&name, entry.frozen, entry.migrate);
     check_open_requests(&name, entry.adapter, entry.opening);
     name
 }
@@ -261,6 +329,101 @@ fn check_open_requests<A: Adapter>(
         asked,
         "{name}: open_requests after a restart"
     );
+}
+
+/// A Harness process can outlive the Steady that started it, so what an earlier build saved has
+/// to restore without losing anything.
+fn check_frozen_states<A: Adapter>(name: &str, frozen: &[Frozen], migrate: fn(&mut Value)) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/state_blobs")
+        .join(A::ID);
+    let listed: BTreeSet<String> = frozen.iter().map(|state| state.file.to_owned()).collect();
+    let committed: BTreeSet<String> = fs::read_dir(&dir)
+        .unwrap_or_else(|err| panic!("{name} needs a frozen state in {}: {err}", dir.display()))
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        committed,
+        listed,
+        "{name}: the files in {} and the `frozen` of its entry differ",
+        dir.display()
+    );
+
+    let mut versions = BTreeSet::new();
+    for state in frozen {
+        let file = format!("{}/{}", A::ID, state.file);
+        let bytes = fs::read(dir.join(state.file)).unwrap();
+        let blob = StateBlob::from_bytes(&bytes).unwrap_or_else(|err| panic!("{file}: {err}"));
+        let version = format!("v{}", blob.state_version);
+        assert!(
+            state
+                .file
+                .strip_prefix(&version)
+                .is_some_and(|rest| rest.starts_with(['.', '-'])),
+            "{file} holds state version {}",
+            blob.state_version
+        );
+        versions.insert(blob.state_version);
+
+        let restored = A::restore_state(&blob).unwrap_or_else(|err| {
+            panic!(
+                "{name} can't restore {file}: {err}. See `Adapter::STATE_VERSION`. Delete the \
+                 file only if this build is meant to drop states of that version"
+            )
+        });
+        let open: Vec<String> = restored
+            .open_requests()
+            .into_iter()
+            .map(|event| match event.kind {
+                EventKind::ApprovalRequested { request_id, .. }
+                | EventKind::QuestionAsked { request_id, .. } => request_id.to_string(),
+                other => panic!("{file}: an open request is {other:?}"),
+            })
+            .collect();
+        assert_eq!(open, state.open_requests, "{file}: open_requests");
+        let held = restored.held_commands();
+        let held: Vec<&str> = held.iter().map(CommandId::as_str).collect();
+        assert_eq!(held, state.held_commands, "{file}: held_commands");
+
+        // What restores as a default, such as a renamed field with `#[serde(default)]`, is lost
+        // when the state is saved again.
+        let mut expected = blob.payload.clone();
+        migrate(&mut expected);
+        let saved = restored.save_state().unwrap().payload;
+        if let Some(path) = first_loss(&expected, &saved, "") {
+            panic!(
+                "{name} restores {file} without keeping {path}: read the old form, and if it is \
+                 now saved another way, say so in the entry's `migrate`"
+            );
+        }
+    }
+    assert!(
+        versions.contains(&A::STATE_VERSION),
+        "{name}: add a frozen state of version {} to {}",
+        A::STATE_VERSION,
+        dir.display()
+    );
+}
+
+/// The JSON pointer of the first value in `frozen` that `saved` lacks or has changed. A field
+/// that only `saved` has is one that was added since.
+fn first_loss(frozen: &Value, saved: &Value, at: &str) -> Option<String> {
+    match (frozen, saved) {
+        (Value::Object(frozen), Value::Object(saved)) => frozen.iter().find_map(|(key, value)| {
+            let at = format!("{at}/{key}");
+            match saved.get(key) {
+                Some(saved) => first_loss(value, saved, &at),
+                None => Some(at),
+            }
+        }),
+        (Value::Array(frozen), Value::Array(saved)) if frozen.len() == saved.len() => {
+            let mut pairs = frozen.iter().zip(saved).enumerate();
+            pairs.find_map(|(index, (frozen, saved))| {
+                first_loss(frozen, saved, &format!("{at}/{index}"))
+            })
+        }
+        _ => (frozen != saved).then(|| at.to_owned()),
+    }
 }
 
 /// The event that opens a request, with the kind of request it opens.

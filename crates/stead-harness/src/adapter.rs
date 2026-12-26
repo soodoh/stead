@@ -341,6 +341,16 @@ pub trait Adapter: Sized {
     const ID: &'static str;
 
     /// Current state schema version emitted by [`save_state`](Self::save_state).
+    ///
+    /// A Harness process can outlive the Steady that started it, and Steady ends one whose state
+    /// it can't restore. So a change to the saved shape of any persisted field needs one of:
+    ///
+    /// - backward-compatible deserialization, such as `#[serde(default)]` on a new field, or
+    ///   `#[serde(alias)]` on a renamed one; or
+    /// - a higher version, with a [`restore_state`](Self::restore_state) that still reads the
+    ///   older ones, and a new frozen state of the new version.
+    ///
+    /// `tests/adapters.rs` checks both against the frozen states in `tests/state_blobs/`.
     const STATE_VERSION: u32;
 
     /// Capabilities statically implemented by this adapter.
