@@ -11,6 +11,7 @@
 //! - [`geometry`]: where the Panes of a Tab go;
 //! - [`editor`]: reusable local `$EDITOR` compare-and-swap edit flow;
 //! - [`render`]: draws the TUI;
+//! - [`tab_title`]: what a Tab is called, from `[tabs]`;
 //! - [`tui`]: runs the TUI in a terminal;
 //! - [`opener`]: opens web addresses in the user's browser;
 //! - [`terminal_io`]: sets the terminal up for the TUI and puts it back;
@@ -33,6 +34,7 @@ pub mod keymap;
 pub mod opener;
 pub mod outer_palette;
 pub mod render;
+pub mod tab_title;
 pub mod terminal_input;
 pub mod terminal_io;
 mod text;

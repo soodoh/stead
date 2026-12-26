@@ -20,17 +20,14 @@ const ROOM_FOR_NAMES: u16 = 64;
 /// How much of the bottom bar an error gets at least.
 const ROOM_FOR_ERROR: usize = 24;
 
+/// The columns of its title that the open Tab keeps beside a message that would take more.
+const OPEN_TITLE_LEAST: usize = 16;
+
 /// The button that shows or hides the sidebar, at the header's left.
 const SIDEBAR_BUTTON: &str = " ≡ ";
 
-/// The most that the bottom bar shows of a Tab's title.
-const TAB_TITLE_WIDTH: usize = 16;
-
-/// nf-md-message_text_outline: the conversation Tab.
-const CONVERSATION_TAB: &str = "\u{f036a}";
-
 /// nf-md-bell: a Terminal of the Tab has rung the bell.
-const BELL: &str = "\u{f009a}";
+const BELL_MARK: &str = "\u{f009a} ";
 
 /// The header's toggles, with what each says and where it is.
 pub(super) fn toggles(view: &ViewState<'_>, shell: &Shell) -> Vec<(Toggle, &'static str, Rect)> {
@@ -214,15 +211,18 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
         project = Segment::chip(spans, Hit::ProjectPill);
     }
     let mut segments = vec![project, Segment::new(environment(view))];
-    let mut has_tabs = false;
+    // The Tabs, and which of the segments is theirs.
+    let mut tabs = None;
     if let Some(id) = view.open_thread() {
         let position = view.sidebar().position(id);
         let position =
             position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]);
         segments.push(Segment::new(position));
-        segments.push(Segment::new(tabs(view)));
-        // There can be many, so they give way to any message that doesn't fit beside them.
-        has_tabs = view.layout().is_some_and(|layout| !layout.tabs.is_empty());
+        let strip = TabStrip::new(view);
+        // Until the messages have their place, only the open one is sure of its own.
+        let least = strip.spans_within(strip.least_width());
+        tabs = Some((segments.len(), strip));
+        segments.push(Segment::new(least));
     }
 
     let notice = |kind| view.notice.filter(|notice| notice.kind == kind);
@@ -243,11 +243,19 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     // Where it is tight, the segments give way to what has to be read, the last first.
     while has_to_be_read && segments.len() > 1 && room(&segments) < ROOM_FOR_ERROR {
         segments.pop();
-        has_tabs = false;
     }
     let wanted: usize = messages.iter().map(|it| 2 + it.width()).sum();
-    if has_tabs && room(&segments) < wanted {
-        segments.pop();
+    if let Some((at, strip)) = tabs.filter(|(at, _)| *at < segments.len()) {
+        // There can be many, so they give way to any message that doesn't fit beside them.
+        if strip.chips.len() > 1 && room(&segments) < wanted {
+            segments.pop();
+        } else {
+            // They get what the messages leave.
+            segments[at].spans.clear();
+            let free = room(&segments);
+            let least = strip.least_width().min(free);
+            segments[at].spans = strip.spans_within(free.saturating_sub(wanted).max(least));
+        }
     }
     // Each message gets what the ones before it leave.
     let mut room = room(&segments);
@@ -307,25 +315,108 @@ fn environment(view: &ViewState<'_>) -> Vec<Span<'static>> {
     }
 }
 
-/// The open Thread's Tabs, each by its number and title, with the open one marked.
-fn tabs(view: &ViewState<'_>) -> Vec<Span<'static>> {
-    let others = view.layout().into_iter().flat_map(|layout| &layout.tabs);
-    let others = others.map(|tab| (Some(&tab.id), one_line(&view.tab_title(tab))));
-    let tabs = std::iter::once((None, CONVERSATION_TAB.to_owned())).chain(others);
-    let mut spans = vec!["  ".into()];
-    spans.extend(tabs.enumerate().map(|(at, (id, title))| {
-        let mark = match view.tab_mark(id) {
-            Some(Mark::Bell) => format!("{BELL} "),
-            Some(Mark::Activity) => "• ".to_owned(),
-            None => String::new(),
-        };
-        let title = truncate(&title, TAB_TITLE_WIDTH);
-        let tab = format!(" {} {title} {mark}", at + 1);
-        if id == view.tab_id() {
-            tab.fg(ACCENT).reversed()
-        } else {
-            tab.dim()
+/// The open Thread's Tabs, as the bottom bar has them: each by its title and mark.
+struct TabStrip {
+    chips: Vec<TabChip>,
+    /// Where the open one is.
+    open: usize,
+}
+
+/// A Tab in the bottom bar.
+struct TabChip {
+    title: String,
+    mark: &'static str,
+}
+
+impl TabChip {
+    fn title_width(&self) -> usize {
+        Span::raw(self.title.as_str()).width()
+    }
+
+    /// The columns around its title: a space at each end, and its mark.
+    fn padding_width(&self) -> usize {
+        2 + Span::raw(self.mark).width()
+    }
+}
+
+/// What sets the Tabs apart from what is before them.
+const TABS_GAP: &str = "  ";
+
+impl TabStrip {
+    fn new(view: &ViewState<'_>) -> Self {
+        let others = view.layout().into_iter().flat_map(|layout| &layout.tabs);
+        let tabs = std::iter::once(None).chain(others.map(Some));
+        let mut open = 0;
+        let chips = tabs.enumerate().map(|(at, tab)| {
+            let id = tab.map(|tab| &tab.id);
+            if id == view.tab_id() {
+                open = at;
+            }
+            let mark = match view.tab_mark(id) {
+                Some(Mark::Bell) => BELL_MARK,
+                Some(Mark::Activity) => "• ",
+                None => "",
+            };
+            let title = view.tab_title(at + 1, tab);
+            TabChip { title, mark }
+        });
+        let chips = chips.collect();
+        Self { chips, open }
+    }
+
+    /// The columns that the Tabs from `from` to `to` take, with a sign at each end that others are
+    /// beyond.
+    fn width_of_range(&self, from: usize, to: usize) -> usize {
+        let chips = self.chips.get(from..=to).unwrap_or_default();
+        let chips = chips
+            .iter()
+            .map(|chip| chip.title_width() + chip.padding_width());
+        let signs = usize::from(from > 0) + usize::from(to + 1 < self.chips.len());
+        TABS_GAP.len() + chips.sum::<usize>() + signs
+    }
+
+    /// The columns that the open one needs when no other shows, with a long title cut.
+    fn least_width(&self) -> usize {
+        let title = self.chips.get(self.open).map_or(0, TabChip::title_width);
+        let cut = title.saturating_sub(OPEN_TITLE_LEAST);
+        self.width_of_range(self.open, self.open) - cut
+    }
+
+    /// As many Tabs around the open one as `room` columns have place for. The open one always
+    /// shows, its title cut if it has to be.
+    fn spans_within(&self, room: usize) -> Vec<Span<'static>> {
+        let (mut from, mut to) = (self.open, self.open);
+        loop {
+            let before = (from, to);
+            if to + 1 < self.chips.len() && self.width_of_range(from, to + 1) <= room {
+                to += 1;
+            }
+            if from > 0 && self.width_of_range(from - 1, to) <= room {
+                from -= 1;
+            }
+            if (from, to) == before {
+                break;
+            }
         }
-    }));
-    spans
+        // Only the open one can be too wide by now.
+        let excess = self.width_of_range(from, to).saturating_sub(room);
+        let mut spans = vec![TABS_GAP.into()];
+        if from > 0 {
+            spans.push("‹".dim());
+        }
+        let shown = self.chips.iter().enumerate().take(to + 1).skip(from);
+        spans.extend(shown.map(|(at, chip)| {
+            let width = chip.title_width().saturating_sub(excess);
+            let text = format!(" {} {}", truncate(&chip.title, width), chip.mark);
+            if at == self.open {
+                text.fg(ACCENT).reversed()
+            } else {
+                text.dim()
+            }
+        }));
+        if to + 1 < self.chips.len() {
+            spans.push("›".dim());
+        }
+        spans
+    }
 }

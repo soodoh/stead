@@ -357,6 +357,8 @@ struct Tip {
 /// Everything there is to draw, which [`render::draw`] takes.
 #[derive(Clone, Copy, Debug)]
 pub struct ViewState<'a> {
+    /// The user's home directory, if it is known.
+    home: Option<&'a str>,
     pub(crate) connection: ConnectionState,
     pub(crate) environment: &'a EnvironmentName,
     pub(crate) environment_id: Option<Ulid>,
@@ -548,6 +550,7 @@ impl ViewState<'_> {
 #[derive(Debug)]
 pub struct App {
     cwd: String,
+    home: Option<String>,
     size: Size,
     environment: EnvironmentName,
     environment_id: Option<Ulid>,
@@ -640,6 +643,7 @@ impl App {
     pub fn new(cwd: String, state: ClientState) -> Self {
         Self {
             cwd,
+            home: None,
             size: Size::default(),
             environment: EnvironmentName::Local,
             environment_id: None,
@@ -694,10 +698,17 @@ impl App {
         }
     }
 
+    /// Has `home`, the user's home directory, show as `~`.
+    pub fn with_home(mut self, home: Option<String>) -> Self {
+        self.home = home;
+        self
+    }
+
     /// What to draw now.
     pub fn view(&self) -> ViewState<'_> {
         let thread = self.thread.as_ref();
         ViewState {
+            home: self.home.as_deref(),
             connection: self.connection,
             environment: &self.environment,
             environment_id: self.environment_id,

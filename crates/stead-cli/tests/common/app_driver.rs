@@ -96,6 +96,12 @@ impl SteadTui {
         }
     }
 
+    /// The same, for a user whose home directory is `home`.
+    pub fn with_home(mut self, home: &str) -> Self {
+        self.app = self.app.with_home(Some(home.to_owned()));
+        self
+    }
+
     fn carry_out(&mut self, effects: Vec<Effect>, client: &Client) {
         let outside = tui::Outside {
             client,
