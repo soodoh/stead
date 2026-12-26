@@ -22,10 +22,19 @@ pub(crate) fn in_group(group: libc::pid_t) -> Option<Process> {
     })
 }
 
-/// The name of the program in `argv0`, the first argument a process was started with.
+/// The name of the program in `argv0`, the first of a process's arguments.
+///
+/// A program can overwrite its arguments with a title, such as `npm install @scope/pkg` or
+/// `nginx: master process /usr/sbin/nginx`. That begins with the program's name, where a path
+/// with spaces in it, such as `/opt/My App/bin/tool`, has a `/` in its first word already.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn program_name(argv0: &[u8]) -> Option<String> {
-    let name = argv0.rsplit(|&byte| byte == b'/').next()?;
+    let first_word = argv0.split(|&byte| byte == b' ').next()?;
+    let name = if first_word.len() < argv0.len() && !first_word.contains(&b'/') {
+        first_word.strip_suffix(b":").unwrap_or(first_word)
+    } else {
+        argv0.rsplit(|&byte| byte == b'/').next()?
+    };
     // A login shell is started as `-zsh`.
     let name = name.strip_prefix(b"-").unwrap_or(name);
     (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
@@ -234,6 +243,34 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(program_name(argv0.as_bytes()).as_deref(), name, "{argv0}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_set_a_process_title_is_named_by_its_first_word() {
+        for (title, name) in [
+            ("npm install @scope/pkg", "npm"),
+            ("npm run dev", "npm"),
+            ("npm exec @scope/tool", "npm"),
+            ("puma 6.4.2 (tcp://localhost:3000) [myapp]", "puma"),
+            ("nginx: master process /usr/sbin/nginx", "nginx"),
+        ] {
+            assert_eq!(
+                program_name(title.as_bytes()).as_deref(),
+                Some(name),
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_with_spaces_is_not_taken_for_a_process_title() {
+        for path in ["/opt/My App/bin/tool", "./My App/bin/tool"] {
+            assert_eq!(
+                program_name(path.as_bytes()).as_deref(),
+                Some("tool"),
+                "{path}"
+            );
         }
     }
 }

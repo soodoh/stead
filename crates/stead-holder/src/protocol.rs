@@ -196,7 +196,8 @@ pub enum TerminalReport {
     },
     /// The program in the PTY's foreground changed.
     ForegroundProgram {
-        /// Its name as it was started: the basename of its `argv[0]`.
+        /// Its name as it was started: the basename of its `argv[0]`, or the first word of a
+        /// title it put there.
         name: String,
         /// Whether it is the program the holder started: the Terminal's own shell.
         is_shell: bool,
