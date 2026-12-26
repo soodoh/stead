@@ -235,7 +235,8 @@ struct Character {
     unshifted: char,
     /// What it types with those that are held, except for Ctrl and Alt.
     text: char,
-    /// Shift, if it takes that to type this rather than what the key types without it.
+    /// Shift, if it takes that to type this rather than what the key types without it. Also for any
+    /// capital, since crossterm adds Shift to each, even to one without a small letter.
     shift: Mods,
 }
 
@@ -266,7 +267,7 @@ impl Character {
             key: letter.copied().unwrap_or(Key::Unidentified),
             unshifted: lower,
             text: if is_upper { upper } else { lower },
-            shift: shift(is_shifted && lower != upper),
+            shift: shift(is_shifted && (lower != upper || typed.is_uppercase())),
         }
     }
 }

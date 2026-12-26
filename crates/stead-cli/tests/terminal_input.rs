@@ -67,6 +67,8 @@ fn a_program_without_modes_gets_the_legacy_encoding() {
             (typed(' ', CTRL), "\0"),
             (typed(' ', SHIFT), " "),
             (typed('漢', SHIFT), "漢"),
+            (typed('İ', SHIFT), "İ"),
+            (typed('ℝ', SHIFT), "ℝ"),
             (typed('f', ALT), "\x1bf"),
             (typed('F', ALT | SHIFT), "\x1bF"),
             (typed('!', ALT), "\x1b!"),
@@ -136,6 +138,9 @@ fn a_program_with_the_kitty_flags_can_tell_keys_apart() {
         &[
             (typed('a', NONE), "a"),
             (typed('A', SHIFT), "A"),
+            // crossterm adds Shift to these, though they have no small letter of one character.
+            (typed('İ', SHIFT), "İ"),
+            (typed('ℝ', SHIFT), "ℝ"),
             (KeyCode::Enter.into(), "\r"),
             (KeyCode::Esc.into(), "\x1b[27u"),
             (typed('i', CTRL), "\x1b[105;5u"),
@@ -178,13 +183,22 @@ fn what_the_outer_terminal_can_only_report_with_enhanced_keys_gets_its_legacy_fo
             (typed('1', ALT | SHIFT), "\x1b!"),
             (typed('-', CTRL | SHIFT), "\x1f"),
             (typed('\\', CTRL), "\x1c"),
-            // Ghostty tells these from Esc, Tab and Enter, whose bytes a plain terminal sends.
-            (typed('[', CTRL), "\x1b[91;5u"),
-            (typed('i', CTRL), "\x1b[105;5u"),
-            (typed('m', CTRL), "\x1b[109;5u"),
             // These have no legacy form of their own. Ghostty sends them like this.
             (typed('i', CTRL | SHIFT), "\x1b[105;6u"),
             (KeyEvent::new(KeyCode::Enter, CTRL), "\x1b[27;5;13~"),
+        ],
+    );
+}
+
+#[test]
+fn chords_with_the_bytes_of_esc_tab_and_enter_are_told_from_those_keys() {
+    // A plain outer terminal sends those bytes. Ghostty does this even without the kitty flags.
+    assert_sent(
+        "",
+        &[
+            (typed('[', CTRL), "\x1b[91;5u"),
+            (typed('i', CTRL), "\x1b[105;5u"),
+            (typed('m', CTRL), "\x1b[109;5u"),
         ],
     );
 }
@@ -250,7 +264,11 @@ fn a_key_that_no_program_could_be_told_of_sends_nothing() {
             assert_eq!(sent(modes, key), "", "{key:?} after {modes:?}");
         }
     }
-    // Each of these has a form for only one kind of program.
+}
+
+#[test]
+fn a_key_without_a_form_for_the_program_sends_nothing() {
+    // Each of these has a form for the other kind of program.
     assert_eq!(sent(DISAMBIGUATE, KeyCode::Menu), "");
     for key in [KeyCode::ScrollLock, KeyCode::PrintScreen, KeyCode::Pause] {
         assert_eq!(sent("", key), "", "{key:?}");
