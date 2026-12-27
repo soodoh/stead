@@ -362,6 +362,12 @@ fn a_double_click_copies_a_word_and_a_triple_click_a_line() {
     click(&mut driver, rest);
     assert_eq!(copied(&driver, &mut seen), [long_line()]);
 
+    // A press whose button never came up is no click.
+    driver.tick_at(5_000);
+    press(&mut driver, at);
+    press(&mut driver, at);
+    release(&mut driver, at);
+
     // Clicks that are slow, or at two places, are each one.
     driver.tick_at(10_000);
     click(&mut driver, at);

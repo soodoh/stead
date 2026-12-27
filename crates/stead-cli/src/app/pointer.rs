@@ -117,6 +117,8 @@ pub(super) struct Click {
     at: Position,
     time: Option<Timestamp>,
     unit: Unit,
+    /// Whether the button has come up again, which makes it a click that another can follow.
+    is_released: bool,
 }
 
 /// The buttons of the mouse whose presses went to the program in this Terminal, which gets their
@@ -150,6 +152,11 @@ impl App {
                 }
             }
             MouseEventKind::Up(button) => {
+                if button == MouseButton::Left
+                    && let Some(click) = &mut self.last_click
+                {
+                    click.is_released = true;
+                }
                 if let Some(terminal) = self.pressed_in_program(button) {
                     if let Some(press) = &mut self.program_press {
                         press.buttons.retain(|it| *it != button);
@@ -246,7 +253,9 @@ impl App {
                 (Some(then), Some(now)) => now.unix_millis() - then.unix_millis(),
                 _ => 0,
             };
-            before.at == at && u128::try_from(passed).is_ok_and(|it| it <= CLICK_TIME.as_millis())
+            before.is_released
+                && before.at == at
+                && u128::try_from(passed).is_ok_and(|it| it <= CLICK_TIME.as_millis())
         });
         // A row that opens or folds does that with every click.
         let unit = match again.map(|before| before.unit) {
@@ -259,6 +268,7 @@ impl App {
             at,
             time: self.now,
             unit,
+            is_released: false,
         });
         let mut selecting = Selecting {
             on,
