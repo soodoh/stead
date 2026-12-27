@@ -1016,29 +1016,36 @@ fn promptless_activity_opens_harness_turn_and_ends_at_next_usage_update() {
 }
 
 #[test]
-fn a_message_after_an_interrupted_wake_turn_goes_out_at_once_and_ends_it() {
+fn a_message_after_an_interrupted_wake_turn_goes_out_at_once_in_its_own_turn() {
     let content = vec![ContentBlock::text("Instead")];
-    for body in [
-        CommandBody::Prompt {
-            content: content.clone(),
-        },
-        CommandBody::Steer { content },
+    let prompt = CommandBody::Prompt {
+        content: content.clone(),
+    };
+    let steer = CommandBody::Steer { content };
+    let update = |update: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "s1", "update": update }
+        })
+    };
+    let interrupted = EventKind::TurnFinished {
+        outcome: TurnOutcome::Interrupted,
+    };
+    for (body, late_usage) in [
+        (prompt.clone(), false),
+        (prompt, true),
+        (steer.clone(), false),
+        (steer, true),
     ] {
         let (mut adapter, _) = open_session("1.6.4", None, "s1");
         feed_json(
             &mut adapter,
-            &json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "s1",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Task done" },
-                        "messageId": "step-5"
-                    }
-                }
-            }),
+            &update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Task done" },
+                "messageId": "step-5"
+            })),
         );
         adapter.handle_command(Command::interrupt(CommandId::new("i1")));
         drain_events(&mut adapter);
@@ -1047,25 +1054,55 @@ fn a_message_after_an_interrupted_wake_turn_goes_out_at_once_and_ends_it() {
         // nothing was used, so the message can't wait for either.
         adapter.handle_command(Command::new(CommandId::new("c1"), body));
         assert_eq!(adapter.held_commands(), []);
-        let sent = drain_writes(&mut adapter);
-        assert_eq!(sent[0]["method"], "session/prompt");
+        let mut outputs = Vec::new();
+        while let Some(output) = adapter.poll_output() {
+            outputs.push(output);
+        }
+        let ended = outputs.iter().position(
+            |output| matches!(output, AdapterOutput::Event { event } if event.kind == interrupted),
+        );
+        let sent = outputs
+            .iter()
+            .position(|output| matches!(output, AdapterOutput::WriteBytes(_)));
+        assert!(ended.is_some() && ended < sent, "{outputs:?}");
+        let Some(AdapterOutput::WriteBytes(write)) = sent.map(|at| &outputs[at]) else {
+            panic!("the message wasn't sent: {outputs:?}");
+        };
+        let sent: Value = serde_json::from_slice(&write.bytes).unwrap();
+        assert_eq!(sent["method"], "session/prompt");
+
+        if late_usage {
+            let usage = json!({ "sessionUpdate": "usage_update", "used": 90, "size": 100000 });
+            feed_json(&mut adapter, &update(usage));
+        }
         feed_json(
             &mut adapter,
             &json!({
                 "jsonrpc": "2.0",
-                "id": sent[0]["id"],
+                "id": sent["id"],
                 "result": { "stopReason": "end_turn" }
             }),
         );
-        let events = drain_events(&mut adapter);
-        assert!(events.iter().any(|event| matches!(
-            &event.kind,
-            EventKind::UserMessage { command_id: Some(id), .. } if id.as_str() == "c1"
-        )));
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event.kind, EventKind::TurnFinished { .. }))
+        let events = drain_events(&mut adapter).into_iter();
+        let kinds: Vec<_> = events
+            .map(|event| event.kind)
+            .filter(|kind| !matches!(kind, EventKind::ContextUsage { .. }))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                EventKind::TurnStarted {
+                    cause: TurnCause::Message
+                },
+                EventKind::UserMessage {
+                    command_id: Some(CommandId::new("c1")),
+                    content: vec![ContentBlock::text("Instead")],
+                },
+                EventKind::TurnFinished {
+                    outcome: TurnOutcome::Completed
+                },
+            ],
+            "late usage: {late_usage}"
         );
     }
 }

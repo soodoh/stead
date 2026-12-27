@@ -874,11 +874,18 @@ fn a_second_interrupt_leaves_the_message_that_still_waits_to_go_out() {
         &[result(&first, &json!({"stopReason": "cancelled"}))],
     );
     let drained = drain(&mut adapter);
-    let sent = drained.writes.iter().filter_map(|(id, message)| {
-        let is_prompt = message["method"] == "session/prompt";
-        is_prompt.then(|| id.as_ref().unwrap().as_str())
-    });
-    assert_eq!(sent.collect::<Vec<_>>(), ["cmd-2", "cmd-3"]);
+    let prompts = |writes: &[(Option<CommandId>, Value)]| -> Vec<(String, Value)> {
+        let prompts = writes
+            .iter()
+            .filter(|(_, message)| message["method"] == "session/prompt");
+        prompts
+            .map(|(id, message)| (id.as_ref().unwrap().to_string(), message.clone()))
+            .collect()
+    };
+    // Gemini CLI drops the prompt it has when another comes, so they go out one by one.
+    let [(id, second)] = prompts(&drained.writes).try_into().unwrap();
+    assert_eq!(id, "cmd-2");
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-3")]);
     // Neither is read in the Turn that was interrupted.
     assert!(
         !drained
@@ -888,6 +895,40 @@ fn a_second_interrupt_leaves_the_message_that_still_waits_to_go_out() {
     );
     let last = drained.events.last();
     assert_eq!(last, Some(&turn_finished(TurnOutcome::Interrupted)));
+
+    let mut adapter = round_trip(&adapter);
+    feed(&mut adapter, &[chunk("agent_message_chunk", "Hi")]);
+    assert_eq!(drain(&mut adapter).writes, []);
+    // An interrupt still waits for the answer, although the agent has begun with the prompt.
+    interrupt(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-4"), "at last"));
+    assert_eq!(drain(&mut adapter).writes, []);
+    feed(
+        &mut adapter,
+        &[result(&second, &json!({"stopReason": "cancelled"}))],
+    );
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.events.last(),
+        Some(&turn_finished(TurnOutcome::Interrupted))
+    );
+    let [(id, third)] = prompts(&drained.writes).try_into().unwrap();
+    assert_eq!(id, "cmd-3");
+    feed(
+        &mut adapter,
+        &[result(&third, &json!({"stopReason": "end_turn"}))],
+    );
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.events,
+        [
+            turn_started(),
+            user_message(Some("cmd-3"), "and then"),
+            turn_finished(TurnOutcome::Completed),
+        ]
+    );
+    let [(id, _)] = prompts(&drained.writes).try_into().unwrap();
+    assert_eq!(id, "cmd-4");
     assert_eq!(adapter.held_commands(), []);
 }
 
@@ -1181,35 +1222,45 @@ fn a_v2_prompt_refused_after_an_interrupt_still_says_why() {
 }
 
 #[test]
-fn a_v1_prompt_refused_during_another_ones_turn_does_not_end_it() {
+fn a_v1_prompt_during_another_ones_turn_waits_for_its_own() {
     let mut adapter = ready(&v1_agent());
     let first = prompt(&mut adapter, "cmd-1", "hello");
     feed(&mut adapter, &[chunk("agent_message_chunk", "Hi")]);
     events(&mut adapter);
-    let second = prompt(&mut adapter, "cmd-2", "more");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "more"));
+    assert_eq!(drain(&mut adapter).writes, []);
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-2")]);
+
     feed(
         &mut adapter,
         &[
-            error(&second, -32603, "busy"),
             chunk("agent_message_chunk", " there"),
             result(&first, &json!({"stopReason": "end_turn"})),
         ],
     );
+    let drained = drain(&mut adapter);
     let message_id = MessageId::new("message-1");
     assert_eq!(
-        events(&mut adapter),
+        drained.events,
         [
-            user_message(Some("cmd-2"), "more"),
-            Event::new(EventKind::Notice {
-                level: NoticeLevel::Error,
-                text: "busy".to_owned(),
-            }),
             Event::new(EventKind::AssistantTextDelta {
                 message_id: message_id.clone(),
                 delta: " there".to_owned(),
             }),
             Event::new(EventKind::AssistantMessageFinished { message_id }),
             turn_finished(TurnOutcome::Completed),
+        ]
+    );
+    let [(_, second)] = drained.writes.as_slice() else {
+        panic!("expected the message, got {:?}", drained.writes);
+    };
+    feed(&mut adapter, &[error(second, -32603, "busy")]);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            turn_started(),
+            user_message(Some("cmd-2"), "more"),
+            turn_finished(failed("busy")),
         ]
     );
 }

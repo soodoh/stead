@@ -320,6 +320,7 @@ Read in the published packages or tested, as each line is marked. The versions a
 - **Sessions:** no lock is taken, and each record is appended to a file that is then closed. **[docs]** 0.74.1
 - **Sessions:** under the macOS sandbox, they are kept under `~/.cache/.gemini`. **[docs]** 0.74.1
 - **Sessions:** an `AfterAgent` hook that blocks makes Gemini CLI go on with a user message that shows (`displayContent`) what the request before it did. **[docs]** 0.74.1
+- **Turns:** as an ACP agent, it aborts the prompt it has when another `session/prompt` comes, and answers the first as `cancelled`. Of two prompts sent right behind each other, the first never reaches the model. **[docs]** 0.74.1
 - **Subagents:** one that failed, or ran out of time or turns, can be recorded as a successful call. What the call displays says what happened (`state`, `terminateReason`). **[docs]** 0.74.1
 - **Sessions:** a slash command's tool call has the id `<tool>-<ms>-<random hex>`. It is added to the last message if that is a reply, and otherwise gets an empty reply of its own, such as after a notice. **[docs]** 0.65.0, 0.74.1
 - **Sessions:** a reply is checked before it is logged, so no error follows the text of one that was cut off. **[docs]** 0.65.0, 0.74.1

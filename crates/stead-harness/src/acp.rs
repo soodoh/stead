@@ -118,8 +118,8 @@ pub struct AcpAdapter {
     connection: Connection<Request>,
     agent: Agent,
     protocol: Protocol,
-    /// Commands from before the session was open, and the messages that come while a v1 agent still
-    /// stops what the user interrupted.
+    /// Commands from before the session was open, and the messages that a v1 agent can't take
+    /// [yet](Self::holds_messages).
     waiting: VecDeque<Command>,
     /// Updates from before the session was open.
     early: Vec<Value>,
@@ -1245,20 +1245,37 @@ impl AcpAdapter {
             .push_back(AdapterOutput::request_exit(error, false));
     }
 
-    /// Whether a v1 agent still has to answer for the Turn that the user interrupted. It would take
-    /// a message sent now for a part of that Turn, or answer it as cancelled too. A Turn that agy
-    /// started by itself owes no answer.
-    fn awaits_cancelled_turn(&self) -> bool {
-        let owes_answer = !self.open_prompts.is_empty() || !self.in_flight.is_empty();
-        self.protocol == Protocol::V1 && self.interrupted && owes_answer
+    /// Whether a message has to wait until a v1 agent has answered the prompt it has.
+    ///
+    /// Some agents, such as Gemini CLI, drop that prompt when another comes. agy takes the other
+    /// into the running Turn, but not once the user has interrupted that Turn: it could answer both
+    /// as cancelled.
+    fn holds_messages(&self) -> bool {
+        let can_add = self.flavor == Flavor::Agy && !self.interrupted;
+        self.protocol == Protocol::V1 && self.owes_answer() && !can_add
     }
 
-    /// Sends the messages that waited for an interrupted Turn to end.
+    /// Whether the agent has a prompt that it hasn't answered. A Turn that agy started by itself
+    /// has none.
+    fn owes_answer(&self) -> bool {
+        !self.open_prompts.is_empty() || !self.in_flight.is_empty()
+    }
+
+    /// Sends the messages that waited, as far as the agent can take them now.
     fn release_waiting(&mut self) {
-        if self.phase == Phase::Ready && !self.awaits_cancelled_turn() {
-            for command in std::mem::take(&mut self.waiting) {
-                self.handle_command(command);
-            }
+        while self.phase == Phase::Ready
+            && !self.holds_messages()
+            && let Some(command) = self.waiting.pop_front()
+        {
+            self.handle_command(command);
+        }
+    }
+
+    /// Ends the Turn that agy started by itself if the user has interrupted it, so that the next
+    /// message gets its own. agy doesn't always report that end.
+    fn end_interrupted_harness_turn(&mut self) {
+        if self.harness_turn_active && self.interrupted && !self.owes_answer() {
+            self.finish_turn(Ending::unspecified(TurnOutcome::Interrupted, None));
         }
     }
 
@@ -2107,13 +2124,14 @@ impl Adapter for AcpAdapter {
             }
             _ => return self.waiting.push_back(command),
         };
-        if self.awaits_cancelled_turn()
-            && matches!(
-                command.body,
-                CommandBody::Prompt { .. } | CommandBody::Steer { .. }
-            )
-        {
-            return self.waiting.push_back(command);
+        if matches!(
+            command.body,
+            CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+        ) {
+            if self.holds_messages() {
+                return self.waiting.push_back(command);
+            }
+            self.end_interrupted_harness_turn();
         }
         let command_id = command.id;
         match command.body {
@@ -2121,8 +2139,8 @@ impl Adapter for AcpAdapter {
             CommandBody::Steer { content } if self.flavor == Flavor::Agy => {
                 self.prompt(command_id, content);
             }
-            // It leaves the messages that still wait for the last interrupted Turn: the agent has
-            // never had them, so they are no part of what is interrupted.
+            // It leaves the messages that still wait: the agent has never had them, so they are no
+            // part of what is interrupted.
             CommandBody::Interrupt => {
                 self.interrupted = self.turn_active || !self.in_flight.is_empty();
                 self.cancel(command_id, &session_id);
@@ -2195,7 +2213,7 @@ impl Adapter for AcpAdapter {
         }
     }
 
-    /// The commands that wait for the session to open or for an interrupted Turn to end.
+    /// The commands that wait for the session to open or for the answer to another prompt.
     fn held_commands(&self) -> Vec<CommandId> {
         let waiting = self.waiting.iter();
         waiting.map(|command| command.id.clone()).collect()

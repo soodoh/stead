@@ -712,11 +712,17 @@ done
 }
 
 /// An ACP v1 agent that works on "Start" until it is interrupted, and doesn't answer for that
-/// before the returned file is there.
+/// before the returned file is there. Another message during the next Turn would cancel that.
 fn slow_to_cancel(home: &Home) -> (Follower, PathBuf, PathBuf) {
     let scenario = Scenario::acp_v1()
         .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
-        .with_turn(says("One"))
+        .with_turn(
+            TurnSpec::new()
+                .with_action(Action::WaitForInterrupt {
+                    timeout_ms: Some(300),
+                })
+                .with_action(Action::text(["One"])),
+        )
         .with_turn(says("Two"))
         .with_turn(says("Three"));
     let (agent, thread) = follower_on_acp(home, &scenario);
@@ -763,6 +769,24 @@ fn a_second_message_sent_now_does_not_drop_the_first() {
     let turns = turns(&items);
     assert_eq!(item(&items, &first).turn_id.as_ref(), Some(&turns[1]));
     assert_eq!(item(&items, &second).turn_id.as_ref(), Some(&turns[2]));
+}
+
+#[test]
+fn a_message_that_the_adapter_still_holds_can_be_withdrawn() {
+    let home = Home::new();
+    let _steady = home.start(options(&home));
+    let (thread, release, stdin) = slow_to_cancel(&home);
+    let held = enqueue(&thread, "Held");
+    send_now(&thread, &held);
+    wait_for_cancels(&stdin, 1);
+
+    // ACP can't take a message back, but the agent was never given this one.
+    assert_eq!(withdraw(&thread, &held), Ok(WithdrawalOutcome::Withdrawn));
+    fs::write(release, "").unwrap();
+    let items = thread.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [INTERRUPTED]);
+    assert_eq!(item(&items, &held).turn_id, None);
+    assert!(!fs::read_to_string(&stdin).unwrap().contains("Held"));
 }
 
 #[test]

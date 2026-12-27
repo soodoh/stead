@@ -252,7 +252,7 @@ pub fn withdraw(
         index::publish(tx, thread_id, profiles, now)?;
         return settled(WithdrawalOutcome::Withdrawn);
     }
-    if !harness_sessions::current(tx, thread_id)?.supports(Capability::WithdrawSteer) {
+    if !can_ask_back(tx, thread_id, &command_id)? {
         return Ok(Withdrawal::Settled(unsupported()));
     }
     mapping.withdraw(command_id.clone());
@@ -268,8 +268,21 @@ pub fn withdraw(
     Ok(Withdrawal::Asked)
 }
 
-/// Records the end of a message that was taken out of the outbox before the Harness heard of it. The
-/// caller saves `mapping`.
+/// Whether a message that the Thread's adapter was given can be asked back. An adapter gives back
+/// what it holds, even where its Harness can't.
+fn can_ask_back(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+    command_id: &CommandId,
+) -> rusqlite::Result<bool> {
+    Ok(
+        harness_sessions::current(tx, thread_id)?.supports(Capability::WithdrawSteer)
+            || outbox::is_held(tx, command_id)?,
+    )
+}
+
+/// Records the end of a message that the Harness never heard of. The caller saves `mapping`, and
+/// sees to it that the message doesn't go out any more.
 fn end_unsent(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -323,8 +336,6 @@ pub(super) fn return_unread(
     now: Timestamp,
 ) -> rusqlite::Result<MappingState> {
     let mut mapping = harness_sessions::mapping(tx, thread_id)?;
-    let can_withdraw =
-        harness_sessions::current(tx, thread_id)?.supports(Capability::WithdrawSteer);
     let unread: Vec<ItemId> = mapping.accepted_items().cloned().collect();
     // The Harness gives them back one by one, and each goes to the front of the queue.
     for item_id in queue::last_sent_first(tx, thread_id, &unread)? {
@@ -335,8 +346,7 @@ pub(super) fn return_unread(
         if outbox::take_back(tx, &command_id)? {
             end_unsent(tx, thread_id, &mut mapping, &command_id, &item_id, now)?;
             queue::put_back(tx, thread_id, &[item_id], now)?;
-        } else if can_withdraw || outbox::is_held(tx, &command_id)? {
-            // An adapter gives back what it holds, even where its Harness can't.
+        } else if can_ask_back(tx, thread_id, &command_id)? {
             mapping.withdraw_to_queue(command_id.clone());
             let withdraw = CommandBody::WithdrawSteer { steer: command_id };
             outbox::push(
