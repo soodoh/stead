@@ -85,7 +85,15 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 
 - **Source:** none is public. `google-antigravity/antigravity-cli` on GitHub holds the changelog, a README and examples, and `agy changelog` prints the changes.
 - **Record:** there is no automated recorder. `1.6.1/` session fixtures are [made up](../../crates/stead-harness/fixtures/agy/README.md); `1.6.4/` ACP wire fixtures are recorded offline against a local fake Gemini SSE server with no account or credentials.
-- **No login** (1.5.31, 1.6.4): copy the `agy` binary first, since it updates itself in place. In a throwaway `HOME`, write `{"modelProvider":"gemini","auth":{"type":"gemini-api-key"}}` to `.gemini/antigravity-cli/settings.json`, set any `GEMINI_API_KEY`, and point `GOOGLE_GEMINI_BASE_URL` at a local server that answers `streamGenerateContent` with SSE. A request without `tools` only asks for a title.
+- **Run** (1.6.4): `agy` updates its binary in place, so run a copy of it, even just for `--help` or a flag check. Set `AGY_CLI_DISABLE_AUTO_UPDATE=true` in the command's own environment, since `env -i` drops the machine's setting. Cite the version that the binary you ran prints for `--version`, not the one in the mise path or pin. For example:
+
+  ```sh
+  dir=$(mktemp -d)
+  cp "$(mise which agy)" "$dir/agy"
+  (cd "$dir" && env -i PATH="$PATH" HOME="$(mktemp -d)" AGY_CLI_DISABLE_AUTO_UPDATE=true ./agy --version)
+  ```
+
+- **No login** (1.5.31, 1.6.4): in a throwaway `HOME`, write `{"modelProvider":"gemini","auth":{"type":"gemini-api-key"}}` to `.gemini/antigravity-cli/settings.json`, set any `GEMINI_API_KEY`, and point `GOOGLE_GEMINI_BASE_URL` at a local server that answers `streamGenerateContent` with SSE. A request without `tools` only asks for a title.
 
 ## ACP
 

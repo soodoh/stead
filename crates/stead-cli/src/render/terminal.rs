@@ -18,7 +18,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::widgets::Widget;
 use stead_protocol::terminal::TerminalSize;
 use stead_vt::{
-    CellWidth, ClipboardTarget, Colour, Cursor, CursorShape, Emulator, Error, Event, Line,
+    CellWidth, ClipboardTarget, Colour, Cursor, CursorShape, Emulator, Error, Event, Line, Modes,
     Underline,
 };
 
@@ -61,6 +61,18 @@ struct Screen {
     /// Every row, as ratatui draws it.
     rows: Vec<Vec<Cell>>,
     cursor: Cursor,
+    hidden: Hidden,
+}
+
+/// How far a scrolled back View is into the rows that it is too short to show at the top of the
+/// program's screen. It goes through those before the emulator scrolls into the scrollback. Both
+/// are 0 while it isn't scrolled back.
+#[derive(Clone, Copy, Debug, Default)]
+struct Hidden {
+    /// How many rows were hidden when it was scrolled back from the program's screen.
+    bottom: u16,
+    /// The first of the emulator's rows that shows, which is 0 once the emulator is scrolled.
+    first: u16,
 }
 
 impl Mirror {
@@ -77,6 +89,7 @@ impl Mirror {
                 emulator,
                 rows: Vec::new(),
                 cursor: Cursor::default(),
+                hidden: Hidden::default(),
             }),
         })
     }
@@ -88,8 +101,9 @@ impl Mirror {
 
     /// Takes live output, and returns what it did besides changing the screen.
     pub fn feed(&mut self, output: &[u8]) -> Fed {
-        let emulator = &mut self.screen.get_mut().emulator;
-        emulator.feed(output);
+        let screen = self.screen.get_mut();
+        screen.feed(output);
+        let emulator = &mut screen.emulator;
         let mut fed = Fed::default();
         for event in emulator.take_events() {
             match event {
@@ -104,37 +118,79 @@ impl Mirror {
         fed
     }
 
+    /// Scrolls what a View of this height shows back by a negative number of lines, over the rows
+    /// that it hides and then into the scrollback, or on towards the program's screen. Scrolled
+    /// back, it stays on the same lines as output arrives.
+    pub(crate) fn scroll(&mut self, lines: isize, height: u16) -> Result<(), Error> {
+        self.screen.get_mut().read();
+        self.screen.get_mut().scroll(lines, height)
+    }
+
+    /// How many lines back from the program's screen what it shows is.
+    pub(crate) fn scrolled(&self) -> u32 {
+        self.screen.borrow().scrolled()
+    }
+
+    /// The modes that the program has set.
+    pub(crate) fn modes(&self) -> Result<Modes, Error> {
+        self.screen.borrow().emulator.modes()
+    }
+
     /// The emulator, to encode input for the program's modes with.
     pub(crate) fn emulator(&mut self) -> &mut Emulator {
         &mut self.screen.get_mut().emulator
     }
 
-    /// The first of its rows that shows in a View of this height.
+    /// The first of the emulator's rows that shows in a View of this height.
     pub(crate) fn first_row(&self, height: u16) -> u16 {
         self.screen().first_row(height)
     }
 
     /// All of its lines as they are now, for copy mode to start on in a View of this height, with
-    /// the program's cursor.
+    /// the program's cursor. Where the View is scrolled back past that, the cursor is on the last
+    /// line that shows.
     pub fn lines(&self, height: u16) -> Result<(TerminalLines, Start), Error> {
+        self.lines_around(height, u32::MAX)
+    }
+
+    /// The same with only the lines that show and up to `margin` before and after them, which take
+    /// less time than a long scrollback.
+    pub(crate) fn lines_around(
+        &self,
+        height: u16,
+        margin: u32,
+    ) -> Result<(TerminalLines, Start), Error> {
         let screen = self.screen();
         let emulator = &screen.emulator;
         let scrollback = emulator.scrollback_len()?;
+        let total = emulator.line_count()?;
+        // The line at the top of the View.
+        let shown =
+            scrollback.saturating_sub(emulator.scrolled()?) + u32::from(screen.first_row(height));
+        let from = shown.saturating_sub(margin);
+        let to = shown.saturating_add(height.into()).saturating_add(margin);
         let mut lines = Vec::new();
-        for index in 0..emulator.line_count()? {
+        for index in from..to.min(total) {
             lines.extend(emulator.line(index)?.map(|line| copy_line(&line)));
         }
-        let at = |row: u16| scrollback as usize + usize::from(row);
-        let cursor = LinePosition {
+        let top = (shown - from) as usize;
+        let at = |row: u16| (scrollback - from) as usize + usize::from(row);
+        let mut cursor = LinePosition {
             line: at(screen.cursor.row),
             column: screen.cursor.column.into(),
         };
+        let bottom = top + usize::from(height.max(1)) - 1;
+        if screen.scrolled() > 0 && !(top..=bottom).contains(&cursor.line) {
+            cursor = LinePosition {
+                line: cursor.line.clamp(top, bottom),
+                column: 0,
+            };
+        }
         // The rest of the screen, which the program hasn't got to.
         let is_empty = |line: &copy_mode::Line| line.cells.is_empty() && line.mark.is_none();
         while lines.len() > cursor.line + 1 && lines.last().is_some_and(is_empty) {
             lines.pop();
         }
-        let top = at(screen.first_row(height));
         Ok((TerminalLines(lines), Start { top, cursor }))
     }
 
@@ -172,10 +228,83 @@ impl Screen {
         self.cursor = screen.cursor;
     }
 
-    /// The first row that shows in an area of this height: the top one, unless the cursor would be
+    /// The first of the emulator's rows that shows in an area of this height. Scrolled back, that
+    /// stays where it was scrolled to. Otherwise it is the top one, unless the cursor would be
     /// below the area.
     fn first_row(&self, height: u16) -> u16 {
-        self.cursor.row.saturating_sub(height.saturating_sub(1))
+        if self.scrolled() > 0 {
+            self.hidden.first
+        } else {
+            self.cursor.row.saturating_sub(height.saturating_sub(1))
+        }
+    }
+
+    /// How many lines the emulator is scrolled into the scrollback.
+    fn in_scrollback(&self) -> u32 {
+        // It fails only for lack of memory, and then there's nothing to scroll back from.
+        self.emulator.scrolled().unwrap_or(0)
+    }
+
+    fn scrolled(&self) -> u32 {
+        let Hidden { bottom, first } = self.hidden;
+        self.in_scrollback() + u32::from(bottom.saturating_sub(first))
+    }
+
+    fn scroll(&mut self, lines: isize, height: u16) -> Result<(), Error> {
+        if self.scrolled() == 0 {
+            let first = self.first_row(height);
+            self.hidden = Hidden {
+                bottom: first,
+                first,
+            };
+        }
+        let count = u32::try_from(lines.unsigned_abs()).unwrap_or(u32::MAX);
+        let Hidden { bottom, first } = &mut self.hidden;
+        if lines < 0 {
+            let hidden = count.min(u32::from(*first));
+            *first -= u16::try_from(hidden).unwrap_or(*first);
+            let rest = isize::try_from(count - hidden).unwrap_or(isize::MAX);
+            self.emulator.scroll(-rest)?;
+        } else {
+            let back = self.emulator.scrolled()?;
+            self.emulator.scroll(lines)?;
+            let rest = u16::try_from(count.saturating_sub(back)).unwrap_or(u16::MAX);
+            *first = first.saturating_add(rest).min(*bottom);
+        }
+        if self.scrolled() == 0 {
+            self.hidden = Hidden::default();
+        }
+        Ok(())
+    }
+
+    /// Feeds the emulator, and keeps what is read among the hidden rows on its lines.
+    fn feed(&mut self, output: &[u8]) {
+        // The emulator does the latter itself once it is scrolled.
+        if self.hidden.bottom == 0 {
+            return self.emulator.feed(output);
+        }
+        let is_alternate = |emulator: &Emulator| {
+            let modes = emulator.modes();
+            modes.is_ok_and(|modes| modes.alternate_screen)
+        };
+        let was_alternate = is_alternate(&self.emulator);
+        let in_hidden = self.scrolled() > 0 && self.in_scrollback() == 0;
+        let before = self.emulator.scrollback_len().unwrap_or(0);
+        self.emulator.feed(output);
+        if is_alternate(&self.emulator) != was_alternate {
+            // The rows of the other screen are other rows.
+            self.hidden = Hidden::default();
+        } else if in_hidden {
+            let after = self.emulator.scrollback_len().unwrap_or(0);
+            let pushed = after.saturating_sub(before);
+            let first = u32::from(self.hidden.first);
+            self.hidden.first = u16::try_from(first.saturating_sub(pushed)).unwrap_or(0);
+            if pushed > first {
+                let past = isize::try_from(pushed - first).unwrap_or(isize::MAX);
+                // It fails only for lack of memory, and then what shows moves.
+                let _ = self.emulator.scroll(-past);
+            }
+        }
     }
 }
 
@@ -237,7 +366,11 @@ impl<'a> TerminalView<'a> {
     pub fn cursor(self, area: Rect) -> Option<(Position, SetCursorStyle)> {
         let screen = self.mirror.screen();
         let cursor = screen.cursor;
-        let row = cursor.row.checked_sub(screen.first_row(area.height))?;
+        // Scrolled into the scrollback, the program's screen is further down.
+        let row = u16::try_from(screen.in_scrollback())
+            .ok()
+            .and_then(|scrolled| cursor.row.checked_add(scrolled))?;
+        let row = row.checked_sub(screen.first_row(area.height))?;
         let is_there = cursor.visible && cursor.column < area.width && row < area.height;
         let style = match (cursor.shape, cursor.blinking) {
             (CursorShape::Block, true) => SetCursorStyle::BlinkingBlock,
