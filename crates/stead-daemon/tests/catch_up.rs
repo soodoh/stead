@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, session_after, shape};
-use common::{Home, PATIENCE, wait_for, write_script};
+use common::pi::{FakePi, pi_scenario};
+use common::{Home, PATIENCE, wait_for};
 use serde_json::{Value, json};
 use stead_daemon::database::{Database, MIGRATIONS};
 use stead_daemon::serve::Options;
@@ -258,66 +259,6 @@ fn wait_for_empty_outbox(home: &Home, thread_id: &ThreadId) {
             .ok()?;
         (count == 0).then_some(())
     });
-}
-
-/// Installs `stead-fake-harness` as `pi` in `home`, logging every launch's args.
-struct FakePi {
-    dir: PathBuf,
-}
-
-impl FakePi {
-    fn install(home: &Home, scenario: &Scenario) -> Self {
-        let steady = Path::new(env!("CARGO_BIN_EXE_steady"));
-        let binary = steady.with_file_name("stead-fake-harness");
-        assert!(
-            binary.is_file(),
-            "`stead-fake-harness` is not built; run with `mise run test -- -p stead-daemon`"
-        );
-        let dir = home.claude().with_file_name("fake-pi");
-        fs::create_dir_all(&dir).unwrap();
-        let pi_path = home.claude().with_file_name("pi");
-        write_script(
-            &pi_path,
-            &format!(
-                r#"echo "$PPID $*" >> "{dir}/launches"
-exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
-                dir = dir.display(),
-                binary = binary.display(),
-            ),
-        );
-        let pi = Self { dir };
-        pi.script(scenario);
-        pi
-    }
-
-    fn script(&self, scenario: &Scenario) {
-        let mut scenario = scenario.clone();
-        if scenario.state_file.is_none() {
-            scenario.state_file = Some(self.dir.join("state.json"));
-        }
-        scenario
-            .write_to_file(&self.dir.join("scenario.json"))
-            .unwrap();
-    }
-
-    fn launches(&self) -> Vec<(i32, String)> {
-        let launches = fs::read_to_string(self.dir.join("launches")).unwrap_or_default();
-        launches
-            .lines()
-            .map(|line| {
-                let (pid, args) = line.split_once(' ').unwrap();
-                (pid.parse().unwrap(), args.to_owned())
-            })
-            .collect()
-    }
-}
-
-fn pi_scenario(turns: &[&str]) -> Scenario {
-    let mut scenario = Scenario::pi();
-    for text in turns {
-        scenario = scenario.with_turn(says(text));
-    }
-    scenario
 }
 
 #[test]

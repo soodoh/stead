@@ -442,6 +442,16 @@ impl Default for SignInSpec {
     }
 }
 
+/// A compaction that an extension asks an idle pi for. pi refuses prompts while it lasts, and the one
+/// that starts it crosses with its start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiExtensionCompaction {
+    /// How many scripted Turns the process has run before the prompt that it starts with.
+    pub after_turns: usize,
+    /// The file whose existence ends it. An `abort` ends it too.
+    pub until_exists: PathBuf,
+}
+
 /// Protocol-specific defaults for [`WireProtocol::Pi`] scenarios.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PiConfigSpec {
@@ -490,6 +500,9 @@ pub struct PiConfigSpec {
     /// When set, `compact` fails with this error message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_error: Option<String>,
+    /// A compaction that an extension asks for, once per process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_compaction: Option<PiExtensionCompaction>,
     /// Optional delay in milliseconds before acknowledging an incoming `prompt`.
     #[serde(default)]
     pub prompt_ack_delay_ms: u64,
@@ -513,6 +526,7 @@ impl Default for PiConfigSpec {
             rewind_delay_ms: 0,
             compact_summary: default_compact_summary(),
             compact_error: None,
+            extension_compaction: None,
             prompt_ack_delay_ms: 0,
         }
     }

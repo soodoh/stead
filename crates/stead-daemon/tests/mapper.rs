@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stead_daemon::mapper::{
-    MappingState, ModeUpdate, ModelUpdate, StateUpdates, map_event, map_external_events,
+    MappingState, ModeUpdate, ModelUpdate, Resent, StateUpdates, map_event, map_external_events,
     process_ended,
 };
 use stead_harness::{
@@ -26,7 +26,7 @@ use stead_protocol::thread::{self as wire, BackgroundWorkReport, ThreadState};
 use stead_protocol::thread_log::limit::CUT_MARKER;
 use stead_protocol::thread_log::{
     Entry, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus, Items,
-    Origin, Patch, TurnCause as LogTurnCause, TurnOutcome, fold,
+    MessageSender, Origin, Patch, TurnCause as LogTurnCause, TurnOutcome, fold,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -1136,6 +1136,7 @@ fn external_events_prepend_a_catch_up_divider_and_mark_items_external() {
             text: "Outside Stead".to_owned(),
             attachments: Vec::new(),
             withdrawn: false,
+            sender: None,
         }
     );
     assert_eq!(list[2].anchor, Some(HarnessAnchor::new("u-ext")));
@@ -1247,6 +1248,7 @@ fn external_catch_up_handles_pi_edge_cases_open_turns_and_preserves_waiting_stat
             text: "Continue".to_owned(),
             attachments: Vec::new(),
             withdrawn: false,
+            sender: None,
         }
     );
     assert!(matches!(
@@ -1381,4 +1383,162 @@ fn overlapping_external_turn_started_closes_previous_turn_without_stamping_new_a
             outcome: TurnOutcome::Completed,
         }
     );
+}
+
+fn completed() -> Event {
+    Event::new(EventKind::TurnFinished {
+        outcome: HarnessOutcome::Completed,
+    })
+}
+
+fn turn_started() -> Event {
+    Event::new(EventKind::TurnStarted {
+        cause: TurnCause::Message,
+    })
+}
+
+/// Whether any of `events` counts as the user's activity, and the state after them.
+fn owner_activity(
+    mut state: MappingState,
+    events: &[Event],
+    new_id: &mut impl FnMut() -> Ulid,
+) -> (bool, MappingState) {
+    let mut is_active = false;
+    for event in events {
+        let mapped = map_event(state, event, &mut *new_id);
+        is_active |= mapped.updates.owner_activity;
+        state = mapped.state;
+    }
+    (is_active, state)
+}
+
+#[test]
+fn a_turn_for_a_message_from_stead_is_not_the_users_activity_but_a_steer_into_it_is() {
+    // A Harness echoes a message before its Turn, or in it.
+    for events in [
+        [turn_started(), echo("s"), completed()],
+        [echo("s"), turn_started(), completed()],
+    ] {
+        let mut new_id = sequential_ids();
+        let mut state = MappingState::new(0);
+        state.stead_message_accepted(CommandId::new("s"), ItemId::new("from-stead"));
+        let (is_active, mut state) = owner_activity(state, &events[..2], &mut new_id);
+        assert!(!is_active);
+        state.user_message_accepted(CommandId::new("u"), ItemId::new("steer"));
+        let (is_active, state) = owner_activity(state, &[echo("u")], &mut new_id);
+        assert!(is_active);
+        let (is_active, mut state) = owner_activity(state, &events[2..], &mut new_id);
+        assert!(!is_active);
+
+        state.user_message_accepted(CommandId::new("v"), ItemId::new("next"));
+        let (is_active, _) = owner_activity(state, &[turn_started()], &mut new_id);
+        assert!(is_active);
+    }
+}
+
+#[test]
+fn a_message_from_stead_that_is_lost_with_the_process_is_not_the_users_activity() {
+    let mut state = MappingState::new(0);
+    state.stead_message_accepted(CommandId::new("s"), ItemId::new("from-stead"));
+    let kept = BTreeSet::new();
+    let ended = process_ended(state, TurnOutcome::Failed, &kept, None, sequential_ids());
+    assert!(!ended.updates.owner_activity);
+    assert!(!ended.state.is_working());
+}
+
+#[test]
+fn a_refused_message_keeps_its_item_and_goes_out_as_another_command() {
+    let mut state = MappingState::new(0);
+    state.user_message_accepted(CommandId::new("a"), ItemId::new("message"));
+    let command = Command::prompt_text(CommandId::new("a"), "Hi");
+    let refused = Event::new(EventKind::MessageRefused {
+        command: command.clone(),
+    });
+    let mut new_id = sequential_ids();
+    let mapped = map_event(state, &refused, &mut new_id);
+    assert_eq!(mapped.entries, []);
+    assert_eq!(mapped.state.thread_state(), ThreadState::Working);
+    let [
+        Resent {
+            refused,
+            command: again,
+        },
+    ] = &mapped.updates.resent[..]
+    else {
+        panic!("not sent again: {:?}", mapped.updates);
+    };
+    assert_eq!(*refused, command.id);
+    assert_ne!(again.id, command.id);
+    assert_eq!(again.body, command.body);
+
+    let echoed = map_event(mapped.state, &turn_started(), &mut new_id);
+    let turn_id = echoed.state.current_turn_id().unwrap().clone();
+    let echoed = map_event(echoed.state, &echo(again.id.as_str()), &mut new_id);
+    let read = Patch::SetTurn { turn_id };
+    assert_eq!(patches(&echoed.entries), [("message", &read)]);
+}
+
+#[test]
+fn a_refused_message_that_the_user_takes_back_is_over() {
+    let mut state = MappingState::new(0);
+    state.user_message_accepted(CommandId::new("a"), ItemId::new("message"));
+    state.withdraw(CommandId::new("a"));
+    let command = Command::prompt_text(CommandId::new("a"), "Hi");
+    let refused = Event::new(EventKind::MessageRefused { command });
+    let mapped = map_event(state, &refused, sequential_ids());
+    assert_eq!(patches(&mapped.entries), [("message", &Patch::Withdraw)]);
+    assert_eq!(mapped.updates.resent, []);
+    assert!(mapped.updates.withdrawal_settled);
+    assert!(!mapped.state.is_working());
+}
+
+/// The next process would start a Turn for it. What is the user's is over, like all else that the
+/// agent hasn't read then, but nobody can send a message from Stead again.
+#[test]
+fn a_message_refused_after_a_stop_is_not_sent_again_and_only_steads_waits_again() {
+    for is_from_stead in [false, true] {
+        let mut state = MappingState::new(0);
+        let (id, item_id) = (CommandId::new("a"), ItemId::new("message"));
+        if is_from_stead {
+            state.stead_message_accepted(id.clone(), item_id.clone());
+        } else {
+            state.user_message_accepted(id.clone(), item_id.clone());
+        }
+        state.stop();
+        let command = Command::prompt_text(id, "Hi");
+        let refused = Event::new(EventKind::MessageRefused { command });
+        let mapped = map_event(state, &refused, sequential_ids());
+        assert_eq!(patches(&mapped.entries), [("message", &Patch::Withdraw)]);
+        assert_eq!(mapped.updates.resent, []);
+        let requeued = if is_from_stead { vec![item_id] } else { vec![] };
+        assert_eq!(mapped.updates.requeued, requeued);
+        assert!(!mapped.state.is_working());
+    }
+}
+
+/// Steady can lose track of a message that the Harness session has, such as in a crash.
+#[test]
+fn a_message_from_stead_that_is_only_in_the_harness_session_is_still_not_the_users() {
+    let message = |text: &str| {
+        let kind = EventKind::UserMessage {
+            command_id: None,
+            content: vec![ContentBlock::text(text)],
+        };
+        session_event(None, Event::new(kind))
+    };
+    let events = [
+        message("[Stead] This is an automatic message, not from the user.\n\nGo on."),
+        message("Is this [Stead] of yours any good?"),
+    ];
+    let now = Timestamp::from_unix_millis(0).unwrap();
+    let mapped = map_external_events(MappingState::new(0), &events, now, sequential_ids());
+    let senders: Vec<Option<MessageSender>> = fold_external(&mapped.entries)
+        .into_iter()
+        .filter_map(|item| match item.kind {
+            ItemKind::UserMessage { sender, .. } => Some(sender),
+            _ => None,
+        })
+        .collect();
+    let reasons = Vec::new();
+    assert_eq!(senders, [Some(MessageSender::Stead { reasons }), None]);
 }

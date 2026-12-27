@@ -629,7 +629,11 @@ attachments: Array<Attachment>,
 /**
  * Whether it was taken back before the agent read it, so the agent never will.
  */
-withdrawn?: boolean | null, } | { "type": "assistant_message", 
+withdrawn?: boolean | null, 
+/**
+ * Who sent it, if not the user. Absent means the user, as in every older entry.
+ */
+sender?: MessageSender | null, } | { "type": "assistant_message", 
 /**
  * The text so far.
  */
@@ -866,6 +870,16 @@ export type LayoutVersion = 1;
  * Later work may add more, so matches outside this crate need a wildcard arm.
  */
 export type Mergeability = "mergeable" | "conflicting" | "unknown";
+
+/**
+ * Who sent an [`ItemKind::UserMessage`] that the user didn't.
+ */
+export type MessageSender = { "type": "stead", 
+/**
+ * Why Stead sent it: one reason for each thing the message tells the agent, in the
+ * message's order. Empty when Steady only recognized the message in a Harness session.
+ */
+reasons: Array<SteadReason>, };
 
 /**
  * Where a new terminal Tab is inserted among a Thread's Tabs in
@@ -1982,6 +1996,25 @@ split: SplitDirection,
 children: Array<SplitChild>, };
 
 /**
+ * One reason for a message from [Stead](MessageSender::Stead).
+ */
+export type SteadReason = { 
+/**
+ * What happened.
+ */
+type: SteadReasonKind, 
+/**
+ * The other Threads it is about, if there are any.
+ */
+threads?: Array<ThreadId> | null, };
+
+/**
+ * What a [`SteadReason`] is about. A name this build doesn't know decodes as
+ * [`SteadReasonKind::Unknown`], which keeps it.
+ */
+export type SteadReasonKind = "interrupted_turn" | "lost_background_work" | string;
+
+/**
  * What a client subscribes to.
  *
  * Later work may add more, so matches outside this crate need a wildcard arm.
@@ -2526,6 +2559,9 @@ step: string, };
  * - **sent, but unread:** it is a [`UserMessage`](crate::thread_log::ItemKind::UserMessage) item
  *   without a Turn;
  * - **read:** that item has its Turn.
+ *
+ * What waits [from Stead](crate::thread_log::MessageSender::Stead) isn't in here. It goes out after
+ * all of these.
  */
 export type ThreadQueue = { 
 /**

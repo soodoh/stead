@@ -328,6 +328,39 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.respond_ok(id, "compact", Some(result))
     }
 
+    /// Compacts for an extension until `until_exists` does, and refuses the prompt that came first and
+    /// any later one.
+    fn compact_for_extension(
+        &mut self,
+        prompt_id: &str,
+        until_exists: &Path,
+    ) -> Result<(), RunError> {
+        self.compacting = true;
+        self.write_json(&json!({ "type": "compaction_start", "reason": "manual" }))?;
+        self.refuse_prompt(prompt_id)?;
+        let flow = self.wait_for_file(until_exists)?;
+        self.compacting = false;
+        self.write_json(&json!({
+            "type": "compaction_end",
+            "reason": "manual",
+            "aborted": matches!(flow, PiFlow::Aborted(_)),
+            "willRetry": false,
+        }))?;
+        if let PiFlow::Aborted(PiAbort {
+            request_id: Some(id),
+        }) = flow
+        {
+            self.respond_ok(&id, "abort", None)?;
+        }
+        Ok(())
+    }
+
+    fn refuse_prompt(&mut self, id: &str) -> Result<(), RunError> {
+        let error = "Cannot submit a prompt while compaction is in progress. Wait for compaction \
+                     to finish and retry.";
+        self.respond_err(id, "prompt", error)
+    }
+
     fn handle_new_session(&mut self, id: &str) -> Result<(), RunError> {
         self.seq += 1;
         self.session_id = format!("00000000-0000-4000-8000-f{:011x}", self.seq);
@@ -473,6 +506,10 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 };
                 if let Some(target) = text.strip_prefix("/stead-rewind ") {
                     self.handle_rewind(&id, target.trim())?;
+                    return Ok(PiFlow::Continue);
+                }
+                if self.compacting {
+                    self.refuse_prompt(&id)?;
                     return Ok(PiFlow::Continue);
                 }
                 if is_steer {
@@ -1388,6 +1425,8 @@ where
         pending_aborts: Vec::new(),
     };
 
+    let scripted = turns.len();
+    let mut extension_compaction = scenario.pi.extension_compaction.as_ref();
     while let Ok(event) = ctx.rx.recv() {
         match event {
             InboundEvent::Eof => break,
@@ -1421,6 +1460,12 @@ where
                             thread::sleep(Duration::from_millis(
                                 ctx.scenario.pi.prompt_ack_delay_ms,
                             ));
+                        }
+                        if let Some(spec) = extension_compaction
+                            .take_if(|spec| spec.after_turns == scripted - turns.len())
+                        {
+                            ctx.compact_for_extension(&id, &spec.until_exists)?;
+                            continue;
                         }
                         let Some((turn_idx, turn_spec)) = turns.pop_front() else {
                             let scripted_turns = if ctx.using_resume_turns {

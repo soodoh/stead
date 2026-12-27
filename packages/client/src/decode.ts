@@ -13,6 +13,7 @@ import type {
 	Item,
 	ItemStatus,
 	JsonValue,
+	MessageSender,
 	NoticeLevel,
 	Origin,
 	Patch,
@@ -21,6 +22,7 @@ import type {
 	QuestionChoice,
 	QuestionPrompt,
 	Resolution,
+	SteadReason,
 	ThreadRelation,
 	Todo,
 	TodoStatus,
@@ -207,6 +209,33 @@ function decodeAttachment(value: unknown): Attachment | undefined {
 		default:
 			return undefined;
 	}
+}
+
+/** Keeps a reason of an unknown type: only a newer build knows what to call it. */
+function decodeSteadReason(value: unknown): SteadReason | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return undefined;
+	}
+	const threads = decodeOptional(value.threads, (raw) =>
+		decodeArray(raw, decodeString),
+	);
+	if (!threads.ok) {
+		return undefined;
+	}
+	return {
+		type: value.type,
+		...(threads.value !== undefined && threads.value.length > 0
+			? { threads: threads.value }
+			: {}),
+	};
+}
+
+function decodeMessageSender(value: unknown): MessageSender | undefined {
+	if (!isRecord(value) || value.type !== "stead") {
+		return undefined;
+	}
+	const reasons = decodeArray(value.reasons, decodeSteadReason);
+	return reasons !== undefined ? { type: "stead", reasons } : undefined;
 }
 
 function decodeTurnOutcome(value: unknown): TurnOutcome | undefined {
@@ -513,10 +542,12 @@ export function decodeItem(value: unknown): Item | undefined {
 		}
 		case "user_message": {
 			const { withdrawn = false } = value;
+			const sender = decodeOptional(value.sender, decodeMessageSender);
 			if (
 				typeof value.text !== "string" ||
 				!Array.isArray(value.attachments) ||
-				typeof withdrawn !== "boolean"
+				typeof withdrawn !== "boolean" ||
+				!sender.ok
 			) {
 				return undefined;
 			}
@@ -534,6 +565,7 @@ export function decodeItem(value: unknown): Item | undefined {
 				text: value.text,
 				attachments,
 				...(withdrawn ? { withdrawn } : {}),
+				...(sender.value !== undefined ? { sender: sender.value } : {}),
 			};
 		}
 		case "assistant_message":

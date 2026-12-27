@@ -18,7 +18,7 @@ use crate::database::outbox::{self, Input, Keep};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, threads};
 use crate::mapper::{
-    self, MappedEntry, MappingState, ModeUpdate, ModelUpdate, RequestChange, StateUpdates,
+    self, MappedEntry, MappingState, ModeUpdate, ModelUpdate, RequestChange, Resent, StateUpdates,
 };
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
@@ -267,6 +267,12 @@ fn apply_updates(
         // The next process mustn't get it.
         outbox::remove(tx, command_id)?;
     }
+    for Resent { refused, command } in &updates.resent {
+        // The holder may not have said yet that it wrote the first one, which must not go to another
+        // process as well.
+        outbox::remove(tx, refused)?;
+        outbox::push(tx, thread_id, command)?;
+    }
     queue::put_back(tx, thread_id, &updates.requeued, now)?;
     if updates.withdrawal_settled {
         tx.withdrawal_settled();
@@ -377,7 +383,10 @@ fn settle(
     let lost = TurnOutcome::Interrupted {
         reason: InterruptReason::HolderLost,
     };
-    let state = harness_sessions::mapping(tx, thread_id)?;
+    let mut state = harness_sessions::mapping(tx, thread_id)?;
+    if end == ProcessEnd::NeverStarted {
+        state.keep_stead_message();
+    }
     let (holder_state, keep, outcome) = match end {
         ProcessEnd::Exited => (HolderState::Exited, Keep::Unwritten, TurnOutcome::Failed),
         ProcessEnd::Replaced => (HolderState::Exited, Keep::Everything, TurnOutcome::Failed),
