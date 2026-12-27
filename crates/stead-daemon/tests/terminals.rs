@@ -1313,7 +1313,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
         format!("P=unset;T=unset;ID={};TP=stead", popup.id.as_str())
     );
 
-    // An ephemeral Terminal can't be restarted: to Restart there is no such Terminal.
+    // An ephemeral Terminal can't be restarted: Steady answers that there is no such Terminal.
     let restart = client.request(RequestBody::TerminalRestart {
         terminal_id: popup.id.clone(),
     });

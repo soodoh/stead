@@ -856,8 +856,9 @@ impl FakeSteady {
     /// Answers every request that `respond` returns an outcome for. Responses are tried in
     /// the order they were added, and a request none answers fails with `unknown_request`.
     ///
-    /// The session answers `ping`, `subscribe` and `unsubscribe` itself. `respond` must not
-    /// call back into this fake Steady.
+    /// The session answers `ping`, `subscribe` and `unsubscribe` itself, and a
+    /// `terminal_restart` that real Steady would refuse is refused before `respond` sees it.
+    /// `respond` must not call back into this fake Steady.
     pub fn respond_with(
         &self,
         respond: impl FnMut(&RequestBody, &IndexRecords) -> Option<Outcome> + Send + 'static,
