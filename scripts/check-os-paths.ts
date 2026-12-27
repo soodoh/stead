@@ -4,8 +4,8 @@
 //   1. Every listed path is a file, or a directory that holds one.
 //   2. Every .rs file under crates/ that matches an OS-dependency marker is listed, or is under a
 //      listed directory, or is in EXEMPTIONS.
-// The files are those git tracks and the untracked ones it doesn't ignore, so that a new file is
-// checked before it is staged.
+// The files are those in the working tree that git tracks or doesn't ignore, so that a new, deleted
+// or moved file is checked before the change is staged.
 // The markers can't see every dependency on the OS. List such a file by hand.
 // Usage: bun scripts/check-os-paths.ts [repo-root]
 import { existsSync, readFileSync } from "node:fs";
@@ -122,7 +122,11 @@ const listFiles = (root: string): string[] => {
 	if (!git.success) {
 		throw new Error(`git ls-files failed: ${git.stderr.toString()}`);
 	}
-	return git.stdout.toString().split("\0").filter(Boolean);
+	// `--cached` still lists a file that is deleted but whose deletion isn't staged.
+	return git.stdout
+		.toString()
+		.split("\0")
+		.filter((file) => file !== "" && existsSync(join(root, file)));
 };
 
 if (import.meta.main) {
@@ -130,11 +134,7 @@ if (import.meta.main) {
 	const errors = checkOsPaths({
 		ciYml: readFileSync(join(root, WORKFLOW), "utf8"),
 		files: listFiles(root),
-		// A file deleted but not yet staged is still listed.
-		read: (file) =>
-			existsSync(join(root, file))
-				? readFileSync(join(root, file), "utf8")
-				: "",
+		read: (file) => readFileSync(join(root, file), "utf8"),
 		exemptions: EXEMPTIONS,
 	});
 	for (const error of errors) {
