@@ -410,8 +410,14 @@ fn top_level(dir: &Path, upgrader: Option<&Upgrader>) -> Result<Option<PathBuf>,
 /// Reads the repository's normalised remote URL, preferring `upstream` and falling back to
 /// `origin`. Returns `None` when neither remote is configured.
 pub fn remote_url(repo: &Path) -> Option<String> {
+    remote_url_with_upgrader(repo, None)
+}
+
+/// Like [`remote_url`], holding `upgrader.hold_off()` strictly around each `Command::spawn()`
+/// call so in-place upgrades cannot leak descriptors into `git`.
+pub fn remote_url_with_upgrader(repo: &Path, upgrader: Option<&Upgrader>) -> Option<String> {
     for remote in ["upstream", "origin"] {
-        if let Some(raw) = read_remote_config(repo, remote)
+        if let Some(raw) = read_remote_config(repo, remote, upgrader)
             && let Some(normalised) = normalize_remote_url(&raw)
         {
             return Some(normalised);
@@ -483,14 +489,11 @@ pub fn branch_remotes(
 
 /// Reads `remote.<name>.url` directly from git config so machine-local `url.*.insteadOf` rules
 /// don't skew cross-Environment remote matching.
-fn read_remote_config(repo: &Path, remote: &str) -> Option<String> {
+fn read_remote_config(repo: &Path, remote: &str, upgrader: Option<&Upgrader>) -> Option<String> {
     let key = format!("remote.{remote}.url");
-    let output = git_command(None)
-        .arg("-C")
-        .arg(repo)
-        .args(["config", "--get", &key])
-        .output()
-        .ok()?;
+    let mut command = git_command(None);
+    command.arg("-C").arg(repo).args(["config", "--get", &key]);
+    let output = output_guarded(&mut command, upgrader).ok()?;
     if !output.status.success() {
         return None;
     }

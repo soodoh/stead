@@ -108,7 +108,7 @@ impl Upgrader {
     }
 
     /// Holds off an upgrade until the guard is dropped, after waiting for the one under way,
-    /// if there is one. Whatever accepts a connection, starts a Harness, writes `steady.toml` or
+    /// if there is one. Whatever accepts a connection, starts a process, writes `steady.toml` or
     /// clones a repository holds this.
     ///
     /// Until then, the caller may use the database, but must not call this again.
@@ -222,6 +222,12 @@ impl Upgrader {
                 Err(TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
             }
         }
+    }
+
+    /// What an upgrade holds while it is under way, for tests of what has to wait for one.
+    #[cfg(test)]
+    pub(crate) fn as_if_under_way(&self) -> RwLockWriteGuard<'_, ()> {
+        self.begin().expect("nothing holds an upgrade off")
     }
 
     /// Takes the steps of an upgrade into `target`, which must be of the `expected` build if

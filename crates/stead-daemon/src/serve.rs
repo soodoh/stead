@@ -419,7 +419,7 @@ impl Recovery for Steady {
     fn load_settings(&mut self) -> io::Result<()> {
         let database = Arc::clone(self.database.as_ref().expect("the database is open"));
         let clock = Arc::clone(&self.options.clock);
-        projects::reconcile(&database, clock()).map_err(io::Error::other)?;
+        projects::reconcile(&database, clock(), &self.upgrader).map_err(io::Error::other)?;
         let project_paths = database
             .read(db_projects::paths)
             .map_err(io::Error::other)?;
@@ -443,6 +443,7 @@ impl Recovery for Steady {
             self.profiles(),
             reloader,
             Arc::clone(&self.clones),
+            Arc::clone(&self.upgrader),
         )?);
         let git_status_notifications = self
             .git_status_notifications

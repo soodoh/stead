@@ -188,14 +188,19 @@ pub fn handles(body: &RequestBody) -> bool {
 }
 
 /// Answers a non-mutating Project request (`project_list` or `project_resolve`).
-pub fn answer(database: &Database, body: RequestBody, now: Timestamp) -> rusqlite::Result<Outcome> {
+pub fn answer(
+    database: &Database,
+    body: RequestBody,
+    now: Timestamp,
+    upgrader: &Upgrader,
+) -> rusqlite::Result<Outcome> {
     match body {
         RequestBody::ProjectList => {
-            reconcile(database, now)?;
+            reconcile(database, now, upgrader)?;
             let projects = database.read(db_projects::all)?;
             Ok(Outcome::Result(ResponseBody::ProjectList { projects }))
         }
-        RequestBody::ProjectResolve { cwd } => resolve(database, &cwd, now),
+        RequestBody::ProjectResolve { cwd } => resolve(database, &cwd, now, upgrader),
         _ => unreachable!("only a request that `answers` accepts gets here"),
     }
 }
@@ -240,14 +245,17 @@ pub fn handle(
 /// Checks every persisted Project against disk and transitions any vanished or returned
 /// directory between missing and present, publishing updated Environment index records.
 /// Performs no write transaction when nothing changed.
-pub fn reconcile(database: &Database, now: Timestamp) -> rusqlite::Result<()> {
+pub fn reconcile(database: &Database, now: Timestamp, upgrader: &Upgrader) -> rusqlite::Result<()> {
     let projects = database.read(db_projects::all)?;
     let mut changed = Vec::new();
     for project in projects {
         let now_missing = !Path::new(&project.path).is_dir();
         if now_missing != project.missing {
             let remote = if !now_missing {
-                Some(git::remote_url(Path::new(&project.path)))
+                Some(git::remote_url_with_upgrader(
+                    Path::new(&project.path),
+                    Some(upgrader),
+                ))
             } else {
                 None
             };
@@ -278,13 +286,17 @@ pub fn reconcile(database: &Database, now: Timestamp) -> rusqlite::Result<()> {
 
 /// Reads the remote URL of every Project that is present again, since its remotes can have changed
 /// since it was added.
-fn refresh_remotes(database: &Database, now: Timestamp) -> rusqlite::Result<()> {
+fn refresh_remotes(
+    database: &Database,
+    now: Timestamp,
+    upgrader: &Upgrader,
+) -> rusqlite::Result<()> {
     for project in database.read(db_projects::all)? {
         let path = Path::new(&project.path);
         if !path.is_dir() {
             continue;
         }
-        let remote = git::remote_url(path);
+        let remote = git::remote_url_with_upgrader(path, Some(upgrader));
         if remote != project.remote_url {
             database.write(move |tx| {
                 let remote = RemoteUpdate::Replace(remote.as_deref());
@@ -326,6 +338,7 @@ impl Monitor {
         profiles: ProfileSource,
         settings_reloader: SettingsReloader,
         clones: Arc<Clones>,
+        upgrader: Arc<Upgrader>,
     ) -> io::Result<Self> {
         Self::start_with_watcher(
             database,
@@ -333,6 +346,7 @@ impl Monitor {
             profiles,
             settings_reloader,
             clones,
+            upgrader,
             notify::recommended_watcher,
         )
     }
@@ -344,6 +358,7 @@ impl Monitor {
         profiles: ProfileSource,
         settings_reloader: SettingsReloader,
         clones: Arc<Clones>,
+        upgrader: Arc<Upgrader>,
         make_watcher: F,
     ) -> io::Result<Self>
     where
@@ -402,6 +417,7 @@ impl Monitor {
             profiles,
             settings_reloader,
             clones,
+            Arc::clone(&upgrader),
         );
         if let Err(error) = root_state.sync(false, &BTreeSet::new()) {
             tracing::warn!(%error, "cannot scan Project roots at startup");
@@ -411,12 +427,13 @@ impl Monitor {
             .name("steady-projects".to_owned())
             .spawn(move || {
                 // What can have changed while no Steady ran.
-                let caught_up = refresh_remotes(&database, clock())
-                    .and_then(|()| link_threads(&database, &link_profiles, clock()));
+                let caught_up = refresh_remotes(&database, clock(), &upgrader).and_then(|()| {
+                    link_threads(&database, &link_profiles, clock(), Some(&upgrader))
+                });
                 if let Err(error) = caught_up {
                     tracing::warn!(%error, "cannot catch up with the Projects' repositories");
                 }
-                run_monitor_loop(rx, &database, &clock, &mut root_state);
+                run_monitor_loop(rx, &database, &clock, &mut root_state, &upgrader);
             })?;
         Ok(Self {
             stop: Some(tx),
@@ -466,6 +483,7 @@ impl LoopTimers {
         database: &Database,
         clock: &Clock,
         rebuild: bool,
+        upgrader: &Upgrader,
     ) {
         self.debounce_until = None;
         self.debounce_max = None;
@@ -473,7 +491,7 @@ impl LoopTimers {
         if let Err(error) = root_state.sync(rebuild, &stale) {
             tracing::warn!(%error, "cannot scan Project roots");
         }
-        if let Err(error) = reconcile(database, clock()) {
+        if let Err(error) = reconcile(database, clock(), upgrader) {
             tracing::warn!(%error, "cannot reconcile Project directories");
         }
         let after = Instant::now();
@@ -489,6 +507,7 @@ fn run_monitor_loop<W: notify::Watcher>(
     database: &Database,
     clock: &Clock,
     root_state: &mut roots::WatchState<W>,
+    upgrader: &Upgrader,
 ) {
     let mut timers = LoopTimers::new(root_state.has_unready());
 
@@ -534,14 +553,14 @@ fn run_monitor_loop<W: notify::Watcher>(
                         root_state.clear_watch_limit_saturation();
                         root_state.clear_failed_watches();
                     }
-                    timers.flush_sync(root_state, database, clock, rebuild_watches);
+                    timers.flush_sync(root_state, database, clock, rebuild_watches, upgrader);
                 } else if saw_watch_event {
                     let event_at = Instant::now();
                     let max_at = *timers
                         .debounce_max
                         .get_or_insert(event_at + MAX_WATCH_DEBOUNCE);
                     if event_at >= max_at {
-                        timers.flush_sync(root_state, database, clock, false);
+                        timers.flush_sync(root_state, database, clock, false, upgrader);
                     } else {
                         timers.debounce_until = Some((event_at + WATCH_DEBOUNCE).min(max_at));
                     }
@@ -550,7 +569,7 @@ fn run_monitor_loop<W: notify::Watcher>(
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
                 if timers.debounce_until.is_some_and(|at| now >= at) {
-                    timers.flush_sync(root_state, database, clock, false);
+                    timers.flush_sync(root_state, database, clock, false, upgrader);
                 } else if timers.next_unready_retry.is_some_and(|at| now >= at) {
                     if let Err(error) = root_state.retry_unready() {
                         tracing::warn!(%error, "cannot retry Project root candidates");
@@ -561,9 +580,9 @@ fn run_monitor_loop<W: notify::Watcher>(
                 } else if now >= timers.next_reconcile {
                     if root_state.has_unwatched_existing_root() {
                         root_state.clear_watch_limit_saturation();
-                        timers.flush_sync(root_state, database, clock, false);
+                        timers.flush_sync(root_state, database, clock, false, upgrader);
                     } else {
-                        if let Err(error) = reconcile(database, clock()) {
+                        if let Err(error) = reconcile(database, clock(), upgrader) {
                             tracing::warn!(%error, "cannot reconcile Project directories");
                         }
                         timers.next_reconcile = Instant::now() + MONITOR_INTERVAL;
@@ -585,7 +604,12 @@ impl Drop for Monitor {
     }
 }
 
-fn resolve(database: &Database, cwd: &str, now: Timestamp) -> rusqlite::Result<Outcome> {
+fn resolve(
+    database: &Database,
+    cwd: &str,
+    now: Timestamp,
+    upgrader: &Upgrader,
+) -> rusqlite::Result<Outcome> {
     let path = Path::new(cwd);
     if !path.is_absolute() || !path.is_dir() {
         return Ok(refuse(
@@ -593,7 +617,7 @@ fn resolve(database: &Database, cwd: &str, now: Timestamp) -> rusqlite::Result<O
             "the cwd isn't an absolute path to a directory",
         ));
     }
-    let Ok(repo_path) = git::resolve_repo(path) else {
+    let Ok(repo_path) = git::resolve_repo_with_upgrader(path, Some(upgrader)) else {
         return Ok(Outcome::Result(ResponseBody::ProjectResolved {
             project: None,
         }));
@@ -601,7 +625,7 @@ fn resolve(database: &Database, cwd: &str, now: Timestamp) -> rusqlite::Result<O
     let project = database.read(|connection| db_projects::by_path(connection, &repo_path))?;
     let project = match project {
         Some(project) if project.missing => {
-            let remote = git::remote_url(Path::new(&repo_path));
+            let remote = git::remote_url_with_upgrader(Path::new(&repo_path), Some(upgrader));
             let id = project.id.clone();
             let path = project.path.clone();
             database.write(move |tx| {
@@ -625,7 +649,12 @@ struct PreparedRepo {
     remote_url: Option<String>,
 }
 
-fn prepare_existing_repo(path: &str) -> Result<PreparedRepo, RequestError> {
+/// Reads the repository that `path` is in. `upgrader` is `None` when the caller already holds off
+/// an upgrade, which it must not do twice.
+fn prepare_existing_repo(
+    path: &str,
+    upgrader: Option<&Upgrader>,
+) -> Result<PreparedRepo, RequestError> {
     let dir = Path::new(path);
     if !dir.is_absolute() || !dir.is_dir() {
         return Err(RequestError {
@@ -633,8 +662,8 @@ fn prepare_existing_repo(path: &str) -> Result<PreparedRepo, RequestError> {
             message: "the path isn't an absolute path to an existing directory".to_owned(),
         });
     }
-    let repo_path = git::resolve_repo(dir).map_err(resolve_error)?;
-    let remote_url = git::remote_url(Path::new(&repo_path));
+    let repo_path = git::resolve_repo_with_upgrader(dir, upgrader).map_err(resolve_error)?;
+    let remote_url = git::remote_url_with_upgrader(Path::new(&repo_path), upgrader);
     Ok(PreparedRepo {
         path: repo_path,
         remote_url,
@@ -666,11 +695,13 @@ fn insert_project(
 
 /// Links every Thread that is in no Project to the one its directory is in, if there is one,
 /// and republishes each linked Thread's Environment index record. A Thread that is created from
-/// now on finds its Project itself.
+/// now on finds its Project itself. `upgrader` is `None` when the caller already holds off an
+/// upgrade, which it must not do twice.
 pub(crate) fn link_threads(
     database: &Database,
     profiles: &ProfileSource,
     now: Timestamp,
+    upgrader: Option<&Upgrader>,
 ) -> rusqlite::Result<()> {
     let (paths, unlinked) = database.read(|connection| {
         Ok((
@@ -687,7 +718,10 @@ pub(crate) fn link_threads(
     for (thread_id, cwd) in unlinked {
         let repo = repos.entry(cwd).or_insert_with_key(|cwd| {
             let dir = Path::new(cwd);
-            let repo = dir.is_dir().then(|| git::resolve_repo(dir).ok()).flatten();
+            let repo = dir
+                .is_dir()
+                .then(|| git::resolve_repo_with_upgrader(dir, upgrader).ok())
+                .flatten();
             repo.filter(|repo| paths.contains(repo))
         });
         if let Some(repo) = repo {
@@ -715,8 +749,8 @@ fn add(
     title: Option<String>,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let prepared =
-        check_optional_title(title.as_deref()).and_then(|()| prepare_existing_repo(&path));
+    let prepared = check_optional_title(title.as_deref())
+        .and_then(|()| prepare_existing_repo(&path, Some(&ctx.upgrader)));
     let outcome = ctx.database.write(move |tx| {
         dedupe::once(tx, &key, now, |tx| {
             let prepared = match prepared {
@@ -731,7 +765,7 @@ fn add(
     })?;
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectAdded { .. })) {
         refresh_live_settings(ctx);
-        link_threads(&ctx.database, &ctx.profiles, now)?;
+        link_threads(&ctx.database, &ctx.profiles, now, Some(&ctx.upgrader))?;
     }
     Ok(outcome)
 }
@@ -776,7 +810,7 @@ fn clone_project(
                 &is_stopping,
             )
             .map_err(|reason| refusal(ErrorCode::CloneFailed, reason))?;
-            prepare_existing_repo(&target.to_string_lossy())
+            prepare_existing_repo(&target.to_string_lossy(), None)
         });
     if let Err(error) = &cloned
         && ctx.clones.is_stopping()
@@ -923,7 +957,7 @@ fn move_project(
         return record_outcome(&ctx.database, key, now, unknown_project());
     };
 
-    let prepared = match prepare_existing_repo(&path) {
+    let prepared = match prepare_existing_repo(&path, None) {
         Ok(prepared) => prepared,
         Err(error) => return record_outcome(&ctx.database, key, now, Outcome::Error(error)),
     };
@@ -1001,7 +1035,7 @@ fn move_project(
 
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectMoved { .. })) {
         refresh_live_settings(ctx);
-        link_threads(&ctx.database, &ctx.profiles, now)?;
+        link_threads(&ctx.database, &ctx.profiles, now, None)?;
     }
     Ok(outcome)
 }
@@ -1254,4 +1288,261 @@ fn project_exists(path: &str) -> Outcome {
         ErrorCode::ProjectExists,
         &format!("a Project already exists at `{path}`"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::sync::atomic::AtomicUsize;
+
+    use stead_protocol::Ulid;
+    use stead_protocol::UuidV7;
+    use stead_protocol::server::Principal;
+    use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+    use stead_protocol::thread_log::ThreadId;
+
+    use super::*;
+    use crate::lock::InstanceLock;
+    use crate::settings::watch::Watcher as SettingsWatcher;
+
+    fn now() -> Timestamp {
+        Timestamp::from_unix_millis(1_700_000_000_000).unwrap()
+    }
+
+    /// A database, a repository with an `origin`, and the `steady.toml` that names its directory
+    /// as a Project root.
+    struct World {
+        dir: PathBuf,
+        repo: String,
+        database: Arc<Database>,
+        settings: Arc<SettingsFiles>,
+        profiles: ProfileSource,
+        watcher: SettingsWatcher,
+        upgrader: Arc<Upgrader>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "sr-upgrade-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("root/repo")).unwrap();
+            let dir = fs::canonicalize(&dir).unwrap();
+            let repo = dir.join("root/repo");
+            for args in [
+                &["init"][..],
+                &["remote", "add", "origin", "git@github.com:soodoh/stead.git"],
+            ] {
+                let status = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?}");
+            }
+            fs::write(
+                dir.join("steady.toml"),
+                format!("[[projects.roots]]\npath = {:?}\n", dir.join("root")),
+            )
+            .unwrap();
+            let settings = Arc::new(SettingsFiles::new(
+                dir.join("steady.toml"),
+                dir.join("secrets.toml"),
+                crate::settings::registry(),
+            ));
+            let watcher = SettingsWatcher::start(Arc::clone(&settings), |_| ()).unwrap();
+            let profiles = ProfileSource {
+                settings: watcher.settings().clone(),
+                files: Arc::clone(&settings),
+                variables: Arc::new(|_| None),
+            };
+            let database = Database::open(
+                &dir.join("db.sqlite"),
+                &dir.join("progress"),
+                crate::database::MIGRATIONS,
+                now(),
+                |_| (),
+            )
+            .unwrap();
+            let lock = InstanceLock::acquire(&dir.join("lock")).unwrap();
+            Self {
+                repo: repo.to_str().unwrap().to_owned(),
+                dir,
+                database: Arc::new(database),
+                settings,
+                profiles,
+                watcher,
+                upgrader: Arc::new(Upgrader::new(lock)),
+            }
+        }
+
+        /// Adds the repository as a Project that was last seen `missing` or not, without a remote
+        /// URL.
+        fn add_project(&self, missing: bool) {
+            let project = Project {
+                id: ProjectId::new("01HF7YAT00PROJECT000000001"),
+                path: self.repo.clone(),
+                title: None,
+                found_by_root: false,
+                missing,
+                remote_url: None,
+            };
+            self.database
+                .write(move |tx| db_projects::create(tx, &project, now()))
+                .unwrap();
+        }
+
+        fn project(&self) -> Option<Project> {
+            self.database
+                .read(|connection| db_projects::by_path(connection, &self.repo))
+                .unwrap()
+        }
+
+        /// Runs `work` while an upgrade is under way, asserts that it can't finish until the
+        /// upgrade is over, which is when it may start git, and returns what it then returns.
+        fn during_an_upgrade<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+            let under_way = self.upgrader.as_if_under_way();
+            thread::scope(|scope| {
+                let work = scope.spawn(work);
+                thread::sleep(Duration::from_millis(300));
+                assert!(!work.is_finished(), "it didn't wait for the upgrade");
+                drop(under_way);
+                work.join().unwrap()
+            })
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn project_resolve_starts_no_git_during_an_upgrade() {
+        let world = World::new();
+        world.add_project(false);
+        let body = RequestBody::ProjectResolve {
+            cwd: world.repo.clone(),
+        };
+        let outcome =
+            world.during_an_upgrade(|| answer(&world.database, body, now(), &world.upgrader));
+        assert_eq!(
+            outcome.unwrap(),
+            Outcome::Result(ResponseBody::ProjectResolved {
+                project: world.project()
+            })
+        );
+    }
+
+    #[test]
+    fn a_returned_projects_remote_is_not_read_during_an_upgrade() {
+        let world = World::new();
+        world.add_project(true);
+        world
+            .during_an_upgrade(|| reconcile(&world.database, now(), &world.upgrader))
+            .unwrap();
+        let project = world.project().unwrap();
+        assert_eq!(
+            project.remote_url.as_deref(),
+            Some("github.com/soodoh/stead")
+        );
+    }
+
+    #[test]
+    fn remotes_are_not_refreshed_during_an_upgrade() {
+        let world = World::new();
+        world.add_project(false);
+        world
+            .during_an_upgrade(|| refresh_remotes(&world.database, now(), &world.upgrader))
+            .unwrap();
+        let project = world.project().unwrap();
+        assert_eq!(
+            project.remote_url.as_deref(),
+            Some("github.com/soodoh/stead")
+        );
+    }
+
+    #[test]
+    fn project_add_starts_no_git_during_an_upgrade() {
+        let world = World::new();
+        let ctx = ProjectContext {
+            database: Arc::clone(&world.database),
+            settings: Arc::clone(&world.settings),
+            profiles: world.profiles.clone(),
+            settings_reloader: world.watcher.reloader(),
+            clones: Arc::default(),
+            upgrader: Arc::clone(&world.upgrader),
+        };
+        let key = DedupeKey {
+            principal: Principal::Local,
+            client_request_id: UuidV7::from_u128(0x7000_8000_0000_0000_0000).unwrap(),
+        };
+        let body = RequestBody::ProjectAdd {
+            path: world.repo.clone(),
+            title: None,
+        };
+        let outcome = world.during_an_upgrade(|| handle(&ctx, key, body, now()));
+        assert!(matches!(
+            outcome.unwrap(),
+            Outcome::Result(ResponseBody::ProjectAdded { .. })
+        ));
+    }
+
+    #[test]
+    fn threads_are_not_linked_during_an_upgrade() {
+        let world = World::new();
+        world.add_project(false);
+        let thread = Thread {
+            id: ThreadId::new(Ulid::from_u128(1).to_string()),
+            project_id: None,
+            cwd: world.repo.clone(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: None,
+        };
+        world
+            .database
+            .write(move |tx| db_threads::create(tx, &thread, now()))
+            .unwrap();
+        world
+            .during_an_upgrade(|| {
+                let upgrader = Some(&*world.upgrader);
+                link_threads(&world.database, &world.profiles, now(), upgrader)
+            })
+            .unwrap();
+        let unlinked = world.database.read(db_threads::unlinked).unwrap();
+        assert_eq!(unlinked, []);
+    }
+
+    #[test]
+    fn project_roots_are_not_read_during_an_upgrade() {
+        let world = World::new();
+        let _monitor = world.during_an_upgrade(|| {
+            Monitor::start(
+                Arc::clone(&world.database),
+                Arc::new(now),
+                world.profiles.clone(),
+                world.watcher.reloader(),
+                Arc::default(),
+                Arc::clone(&world.upgrader),
+            )
+            .unwrap()
+        });
+        let project = world.project().unwrap();
+        assert_eq!(
+            project.remote_url.as_deref(),
+            Some("github.com/soodoh/stead")
+        );
+    }
 }
