@@ -205,6 +205,8 @@ fn answered_nothing(steady: &FakeSteady) -> bool {
             RequestBody::ViewActivity { .. }
                 | RequestBody::ThreadMarkRead { .. }
                 | RequestBody::Unsubscribe { .. }
+                | RequestBody::SettingsSchema
+                | RequestBody::SettingsText
         )
     })
 }
