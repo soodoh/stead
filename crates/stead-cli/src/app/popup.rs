@@ -1,8 +1,9 @@
 //! What opens over the shell: the help, the Thread and Project pickers, the Command Palette, a
-//! page's filters and the question before a Pane closes. A popup takes every key but the global
-//! layer's, and a click outside it closes it.
+//! page's filters, a Tab's new name and the question before a Pane or a Tab closes. A popup takes
+//! every key but the global layer's, and a click outside it closes it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use stead_protocol::layout::{LayoutOp, TabId};
 use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
 
@@ -32,6 +33,10 @@ pub(crate) enum Popup {
     Filters { at: usize },
     /// Whether to close the Pane of this Terminal, in which a program runs.
     ClosePane(TerminalId),
+    /// The new name of this Tab, as far as it is typed.
+    RenameTab { tab: TabId, name: String },
+    /// Whether to close this Tab, in which a program runs.
+    CloseTab(TabId),
 }
 
 /// What a picker lists.
@@ -183,7 +188,7 @@ impl App {
     }
 
     /// Takes a key that isn't bound while a popup is open.
-    pub(super) fn popup_key(&mut self, key: KeyEvent) -> Option<Effect> {
+    pub(super) fn popup_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let control = key.modifiers == KeyModifiers::CONTROL;
         let typed = match key.code {
             KeyCode::Char(typed)
@@ -224,38 +229,63 @@ impl App {
                 (_, Some('k')) => self.move_in_popup(-1),
                 (_, Some(' ')) => {
                     let at = *at;
-                    return self.toggle_filter(at);
+                    return self.toggle_filter(at).into_iter().collect();
                 }
                 _ => {}
             },
-            Some(Popup::ClosePane(_)) => match (key.code, typed) {
+            Some(Popup::ClosePane(_) | Popup::CloseTab(_)) => match (key.code, typed) {
                 (KeyCode::Char('c'), _) if control => self.close_popup(),
                 (_, Some('y' | 'Y')) => return self.confirm_close(),
                 (_, Some('n' | 'N')) => self.close_popup(),
                 _ => {}
             },
+            Some(Popup::RenameTab { name, .. }) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (KeyCode::Char('u'), _) if control => name.clear(),
+                (KeyCode::Backspace, _) => {
+                    name.pop();
+                }
+                (_, Some(typed)) => name.push(typed),
+                _ => {}
+            },
             None => {}
         }
-        None
+        Vec::new()
     }
 
-    /// Closes the Pane that the popup asks about.
-    fn confirm_close(&mut self) -> Option<Effect> {
-        let Some(Popup::ClosePane(terminal)) = self.popup.take() else {
-            return None;
+    /// Closes the Pane or the Tab that the popup asks about.
+    fn confirm_close(&mut self) -> Vec<Effect> {
+        let popup = self.popup.take();
+        self.close_popup();
+        match popup {
+            Some(Popup::ClosePane(terminal)) => self.close_terminal(terminal).into_iter().collect(),
+            Some(Popup::CloseTab(tab)) => self.close_terminals_of(&tab),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Gives the Tab the name that was typed, or takes its name away if nothing was.
+    fn confirm_name(&mut self) -> Vec<Effect> {
+        let Some(Popup::RenameTab { tab, name }) = self.popup.take() else {
+            return Vec::new();
         };
         self.close_popup();
-        self.close_terminal(terminal)
+        let name = Some(name.trim().to_owned()).filter(|name| !name.is_empty());
+        let rename = LayoutOp::RenameTab { tab, name };
+        self.edit_layout(rename).into_iter().collect()
     }
 
     /// Adds pasted text to a picker's query.
     pub(super) fn paste_in_popup(&mut self, text: &str) {
-        if let Some(Popup::Picker {
-            query, selected, ..
-        }) = &mut self.popup
-        {
-            query.push_str(one_line(text).trim());
-            *selected = None;
+        match &mut self.popup {
+            Some(Popup::Picker {
+                query, selected, ..
+            }) => {
+                query.push_str(one_line(text).trim());
+                *selected = None;
+            }
+            Some(Popup::RenameTab { name, .. }) => name.push_str(one_line(text).trim()),
+            _ => {}
         }
     }
 
@@ -287,15 +317,18 @@ impl App {
                 let at = moved(*at, last);
                 self.popup = Some(Popup::Filters { at });
             }
-            Some(Popup::ClosePane(_)) | None => {}
+            Some(Popup::ClosePane(_) | Popup::RenameTab { .. } | Popup::CloseTab(_)) | None => {}
         }
     }
 
     /// Opens the selected row of a picker, toggles the selected filter or says yes to a question. The
     /// help has none, so Enter closes it.
     fn choose_selected(&mut self) -> Vec<Effect> {
-        if let Some(Popup::ClosePane(_)) = self.popup {
-            return self.confirm_close().into_iter().collect();
+        if let Some(Popup::ClosePane(_) | Popup::CloseTab(_)) = self.popup {
+            return self.confirm_close();
+        }
+        if let Some(Popup::RenameTab { .. }) = self.popup {
+            return self.confirm_name();
         }
         if let Some(Popup::Filters { at }) = self.popup {
             return self.toggle_filter(at).into_iter().collect();

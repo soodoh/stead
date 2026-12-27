@@ -12,9 +12,9 @@ macro_rules! actions {
             $(#[doc = $own_text] $own,)+
             /// Go to the Thread at this place in the list, from 1 to 9
             OpenThread(u8),
-            $(#[doc = $reserved_text] $reserved,)+
             /// Go to the Tab with this number, from 1 to 9
             ShowTab(u8),
+            $(#[doc = $reserved_text] $reserved,)+
         }
 
         impl Action {
@@ -23,8 +23,8 @@ macro_rules! actions {
                 [$(Self::$own),+]
                     .into_iter()
                     .chain((1..=9).map(Self::OpenThread))
-                    .chain([$(Self::$reserved),+])
                     .chain((1..=9).map(Self::ShowTab))
+                    .chain([$(Self::$reserved),+])
             }
 
             /// Its name in `config.toml`.
@@ -32,8 +32,8 @@ macro_rules! actions {
                 match self {
                     $(Self::$own => $own_name.to_owned(),)+
                     Self::OpenThread(number) => format!("open_thread_{number}"),
-                    $(Self::$reserved => $reserved_name.to_owned(),)+
                     Self::ShowTab(number) => format!("show_tab_{number}"),
+                    $(Self::$reserved => $reserved_name.to_owned(),)+
                 }
             }
 
@@ -42,8 +42,8 @@ macro_rules! actions {
                 match self {
                     $(Self::$own => $own_text.to_owned(),)+
                     Self::OpenThread(number) => format!("Go to Thread {number}"),
-                    $(Self::$reserved => $reserved_text.to_owned(),)+
                     Self::ShowTab(number) => format!("Go to Tab {number}"),
+                    $(Self::$reserved => $reserved_text.to_owned(),)+
                 }
             }
 
@@ -51,7 +51,7 @@ macro_rules! actions {
             /// out yet. It resolves and can be remapped like any other action, but the help
             /// leaves it out. Whoever builds it moves it out of the table's `reserved` part.
             pub fn is_reserved(self) -> bool {
-                matches!(self, $(Self::$reserved)|+ | Self::ShowTab(_))
+                matches!(self, $(Self::$reserved)|+)
             }
         }
     };
@@ -144,11 +144,8 @@ actions! {
         LeaveTerminal "leave_terminal" "Leave the Terminal for the composer",
         CopyMode "copy_mode" "Copy mode, in a Terminal or the conversation",
         EditScrollback "edit_scrollback" "Open the scrollback in $EDITOR",
-    }
-    reserved: {
         NextPane "next_pane" "Next Pane",
         LastPane "last_pane" "Back to the last Pane",
-        ResizeMode "resize_mode" "Resize Panes",
         SwapPaneLeft "swap_pane_left" "Swap with the Pane on the left",
         SwapPaneDown "swap_pane_down" "Swap with the Pane below",
         SwapPaneUp "swap_pane_up" "Swap with the Pane above",
@@ -156,6 +153,18 @@ actions! {
         MovePaneToNewTab "move_pane_to_new_tab" "Move the Pane to a new Tab",
         RenameTab "rename_tab" "Rename the Tab",
         CloseTab "close_tab" "Close the Tab",
+        ResizeMode "resize_mode" "Resize Panes",
+        ResizeLeft "resize_left" "Move the border left",
+        ResizeDown "resize_down" "Move the border down",
+        ResizeUp "resize_up" "Move the border up",
+        ResizeRight "resize_right" "Move the border right",
+        ResizeLeftBy5 "resize_left_by_5" "Move the border 5 cells left",
+        ResizeDownBy5 "resize_down_by_5" "Move the border 5 cells down",
+        ResizeUpBy5 "resize_up_by_5" "Move the border 5 cells up",
+        ResizeRightBy5 "resize_right_by_5" "Move the border 5 cells right",
+        LeaveResizeMode "leave_resize_mode" "Leave resize mode",
+    }
+    reserved: {
         QuickSelect "quick_select" "Quick select",
     }
 }

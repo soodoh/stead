@@ -6,6 +6,7 @@ use ratatui::layout::{Margin, Position, Rect, Size};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use stead_protocol::layout::TabId;
 use stead_protocol::terminal::TerminalId;
 use unicode_width::UnicodeWidthStr;
 
@@ -15,7 +16,7 @@ use crate::app::{Choice, Hit, PickerKind, Popup, ViewState};
 use crate::config::ProjectKey;
 use crate::copy_mode;
 use crate::keymap::{Action, Context};
-use crate::text::{one_line, truncate, wrap};
+use crate::text::{one_line, truncate, truncate_start, wrap};
 
 const WIDTH: u16 = 76;
 const TIP_WIDTH: u16 = 64;
@@ -118,12 +119,45 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
         }
         Popup::ClosePane(terminal) => {
             let lines = close_question(view, terminal);
-            let outer = frame_of(area, lines.len());
-            let footer = footer(view, "closes it", "keeps it");
-            draw_frame(frame, outer, "Close the Pane?", &footer);
-            frame.render_widget(Paragraph::new(lines), inside(outer));
+            draw_question(frame, view, area, "Close the Pane?", lines);
+        }
+        Popup::CloseTab(tab) => {
+            let lines = close_tab_question(view, tab);
+            draw_question(frame, view, area, "Close the Tab?", lines);
+        }
+        Popup::RenameTab { name, .. } => {
+            let outer = frame_of(area, 1);
+            let footer = footer(view, "renames it", "keeps it");
+            draw_frame(frame, outer, "Rename the Tab", &footer);
+            let inner = inside(outer);
+            // The end of a long name is what is being typed.
+            let room = usize::from(inner.width).saturating_sub(3);
+            let name = truncate_start(name, room);
+            let line = Line::from(vec![gutter("›").fg(ACCENT), name.clone().into()]);
+            frame.render_widget(Paragraph::new(line), inner);
+            if !inner.is_empty() {
+                let column = u16::try_from(name.width()).unwrap_or(u16::MAX);
+                frame.set_cursor_position(Position {
+                    x: inner.x.saturating_add(2).saturating_add(column),
+                    y: inner.y,
+                });
+            }
         }
     }
+}
+
+/// Draws a question that is answered with yes or no.
+fn draw_question(
+    frame: &mut Frame<'_>,
+    view: &ViewState<'_>,
+    area: Rect,
+    title: &str,
+    lines: Vec<Line<'static>>,
+) {
+    let outer = frame_of(area, lines.len());
+    let footer = footer(view, "closes it", "keeps it");
+    draw_frame(frame, outer, title, &footer);
+    frame.render_widget(Paragraph::new(lines), inside(outer));
 }
 
 /// The keys that choose in a popup and that close it, each with what that does there.
@@ -138,16 +172,37 @@ fn footer(view: &ViewState<'_>, open: &str, close: &str) -> String {
 
 /// What ends if the Pane of this Terminal closes.
 fn close_question(view: &ViewState<'_>, terminal: &TerminalId) -> Vec<Line<'static>> {
+    vec![
+        running(view, terminal),
+        Line::from(" Closing the Pane ends it."),
+    ]
+}
+
+/// What ends if this Tab closes.
+fn close_tab_question(view: &ViewState<'_>, tab: &TabId) -> Vec<Line<'static>> {
+    match view.running_in(tab)[..] {
+        [terminal] => vec![
+            running(view, terminal),
+            Line::from(" Closing the Tab ends it."),
+        ],
+        // They may have ended since it was asked.
+        [] => vec![Line::from(" Closing the Tab ends its Terminals.")],
+        ref programs => vec![
+            Line::from(format!(" {} programs are running in it.", programs.len())),
+            Line::from(" Closing the Tab ends them."),
+        ],
+    }
+}
+
+/// Says which program runs in a Terminal.
+fn running(view: &ViewState<'_>, terminal: &TerminalId) -> Line<'static> {
     let record = view.index.terminal(terminal);
     let program = record.and_then(|record| record.foreground_program.as_ref());
     // A command's program can pass for its shell.
     let name = program.filter(|program| !program.is_shell);
     let name = name.map_or("A program".to_owned(), |program| one_line(&program.name));
     let name = truncate(&name, 40);
-    vec![
-        Line::from(vec![" ".into(), name.bold(), " is running in it.".into()]),
-        Line::from(" Closing the Pane ends it."),
-    ]
+    Line::from(vec![" ".into(), name.bold(), " is running in it.".into()])
 }
 
 /// What a click at `at` is on, with `popup` open over `area`.
@@ -183,6 +238,8 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             filters.outer
         }
         Popup::ClosePane(terminal) => frame_of(area, close_question(view, terminal).len()),
+        Popup::CloseTab(tab) => frame_of(area, close_tab_question(view, tab).len()),
+        Popup::RenameTab { .. } => frame_of(area, 1),
     };
     if outer.contains(at) {
         Hit::Popup

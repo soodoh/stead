@@ -304,10 +304,15 @@ fn terminal_panes(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, PlacedPa
     panes.collect()
 }
 
+/// Where the Panes of the open Tab go on a screen of this size, without a zoom.
+pub(crate) fn tab_geometry<'a>(view: &ViewState<'a>, size: Size) -> Option<Geometry<'a>> {
+    let area = Shell::new(view, whole(size)).main?.tab?;
+    geometry(view, area, None)
+}
+
 /// The Pane that a move from the focused one goes to, on a screen of this size.
 pub(crate) fn neighbour(view: &ViewState<'_>, size: Size, towards: Direction) -> Option<Neighbour> {
-    let area = Shell::new(view, whole(size)).main?.tab?;
-    geometry(view, area, None)?.neighbour(view.tab_id(), &view.focused_pane(), towards)
+    tab_geometry(view, size)?.neighbour(view.tab_id(), &view.focused_pane(), towards)
 }
 
 /// Whether the conversation's terminal Pane shows on a screen of this size.
@@ -413,7 +418,14 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
         return bars::hit_header(view, &shell, main.header, at);
     }
     if let Some(placed) = main.panes.iter().find(|placed| placed.area.contains(at)) {
-        return Some(Hit::Pane(placed.pane.clone()));
+        // A Pane that covers its Tab has no border to another.
+        let border = tab_geometry(view, size)
+            .filter(|_| !view.shows_one_pane(is_narrow(size)))
+            .and_then(|geometry| geometry.border_at(view.tab_id(), at));
+        return Some(match border {
+            Some(border) => Hit::Border(border, placed.pane.clone()),
+            None => Hit::Pane(placed.pane.clone()),
+        });
     }
     let body = main.body.filter(|body| body.contains(at))?;
     match view.view {

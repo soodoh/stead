@@ -254,6 +254,7 @@ impl App {
         self.close_find();
         self.page_state.is_searching = false;
         self.copying = None;
+        self.resizing = false;
         self.notice = None;
         self.full_screen = Some(FullScreen {
             terminal,

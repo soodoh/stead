@@ -9,7 +9,7 @@ use super::popup::{Choice, PickerKind};
 use super::sidebar::Entry;
 use super::{App, Effect, Focus, Toggle};
 use crate::config::View;
-use crate::geometry::Pane;
+use crate::geometry::{Border, Pane};
 use crate::render;
 use crate::render::folding::BlockId;
 
@@ -47,6 +47,8 @@ pub(crate) enum Hit {
     Composer,
     /// A Pane of the open Tab, other than the conversation.
     Pane(Pane),
+    /// A border between Panes that can be dragged, which is part of this one.
+    Border(Border, Pane),
     /// A part of the outline page.
     Page(super::outline::Part),
     /// The line that closes a page's sheet.
@@ -69,13 +71,25 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
                 self.quit_asked = None;
+                self.resizing = false;
+                self.drag = None;
                 let at = Position::new(mouse.column, mouse.row);
                 let hit = render::hit(&self.view(), self.size, at);
                 // Only now, since what is under the search moves up when that goes.
                 self.page_state.is_searching = false;
-                if let Some(hit) = hit {
-                    return self.click(hit);
+                match hit {
+                    Some(Hit::Border(border, pane)) => self.grab_border(border, pane, at),
+                    Some(hit) => return self.click(hit),
+                    None => {}
                 }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let at = Position::new(mouse.column, mouse.row);
+                return self.drag_border(at).into_iter().collect();
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let at = Position::new(mouse.column, mouse.row);
+                return self.drop_border(at).into_iter().collect();
             }
             _ => {}
         }
@@ -127,7 +141,7 @@ impl App {
             }
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
-            Hit::Pane(pane) => self.focus_pane_here(pane),
+            Hit::Pane(pane) | Hit::Border(_, pane) => self.focus_pane_here(pane),
             Hit::Page(part) => return self.click_page(part),
             Hit::CloseSheet => self.page_state.sheet = None,
             Hit::Choice(choice) => return self.choose(choice),
