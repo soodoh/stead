@@ -9,6 +9,7 @@ use stead_protocol::layout::{LayoutOp, SplitDirection};
 
 use super::{App, Effect, NEEDS_NEWER};
 use crate::geometry::{Border, Direction, Pane};
+use crate::keymap::Action;
 use crate::render;
 
 /// A press of the left button on a border, which drags it until the button is up again.
@@ -22,6 +23,21 @@ pub(crate) struct BorderDrag {
     has_moved: bool,
 }
 
+/// Which way an action moves a border, and by how many columns or rows, if it moves one.
+pub(super) fn resize_of(action: Action) -> Option<(Direction, u16)> {
+    Some(match action {
+        Action::ResizeLeft => (Direction::Left, 1),
+        Action::ResizeDown => (Direction::Down, 1),
+        Action::ResizeUp => (Direction::Up, 1),
+        Action::ResizeRight => (Direction::Right, 1),
+        Action::ResizeLeftBy5 => (Direction::Left, 5),
+        Action::ResizeDownBy5 => (Direction::Down, 5),
+        Action::ResizeUpBy5 => (Direction::Up, 5),
+        Action::ResizeRightBy5 => (Direction::Right, 5),
+        _ => return None,
+    })
+}
+
 impl App {
     /// Turns resize mode on, if the open Tab has a border that can move.
     pub(super) fn start_resize_mode(&mut self) {
@@ -30,6 +46,8 @@ impl App {
         }
         // From the sidebar, the keys are the Tab's again.
         self.set_focus(self.last_region());
+        // Its keys would come first.
+        self.copying = None;
         self.resizing = true;
     }
 
@@ -58,12 +76,13 @@ impl App {
     }
 
     /// Moves a border of the focused Pane by this many columns or rows.
-    pub(super) fn resize_pane(&mut self, towards: Direction, cells: i32) -> Option<Effect> {
+    pub(super) fn resize_pane(&mut self, towards: Direction, cells: u16) -> Option<Effect> {
         // A key may be bound that resizes outside resize mode.
         if let Some(why_not) = self.why_not_resize() {
             self.inform(why_not.to_owned());
             return None;
         }
+        let cells = i32::from(cells);
         let (split, by) = match towards {
             Direction::Left => (SplitDirection::Beside, -cells),
             Direction::Right => (SplitDirection::Beside, cells),
@@ -102,7 +121,7 @@ impl App {
             return None;
         }
         let border = drag.border.clone();
-        let resize = self.moved_to(&border, at)?;
+        let resize = self.drag_edit(&border, at)?;
         self.edit_layout(resize)
     }
 
@@ -117,7 +136,8 @@ impl App {
         effect
     }
 
-    fn moved_to(&self, border: &Border, at: Position) -> Option<LayoutOp> {
+    /// The edit that has this border follow the mouse to `at`.
+    fn drag_edit(&self, border: &Border, at: Position) -> Option<LayoutOp> {
         let view = self.view();
         let geometry = render::tab_geometry(&view, self.size)?;
         geometry.drag_border(view.tab_id(), border, at)

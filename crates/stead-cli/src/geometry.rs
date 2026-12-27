@@ -1,5 +1,6 @@
 //! Where the Panes of a Tab go, and which one is next to which. A layout document and the Tab's area
-//! go in, and rectangles and neighbours come out. Nothing here draws a Pane.
+//! go in, and rectangles and neighbours come out, as do the edits that move the borders between
+//! Panes. Nothing here draws a Pane.
 //!
 //! Every Terminal's Pane has a border of one row along its top, which is where its state shows. One
 //! that has another Pane at its left also has a border of one column there.
@@ -227,23 +228,35 @@ impl Geometry<'_> {
 
     /// The border that is at this place of a terminal Tab, if one is that can be moved.
     pub fn border_at(&self, tab: Option<&TabId>, at: Position) -> Option<Border> {
-        let root = self.root(Some(tab?))?;
-        // Where the borders of two splits cross, the outer one's is drawn.
-        self.splits(&root).into_iter().find_map(|placed| {
-            let whole = placed.parts.iter().map(|(.., area)| *area);
+        let tab = Some(tab?);
+        // The one that the Pane there draws. Where a column crosses a row, that is the column.
+        let panes = self.unzoomed(tab);
+        let pane = panes.iter().find(|it| it.area.contains(at))?;
+        let direction = if pane.left.contains(at) {
+            SplitDirection::Beside
+        } else if pane.top.contains(at) {
+            SplitDirection::Below
+        } else {
+            return None;
+        };
+        let root = self.root(tab)?;
+        let splits = self.splits(&root).into_iter();
+        let mut splits = splits.filter(|split| split.direction == direction);
+        splits.find_map(|split| {
+            let whole = split.parts.iter().map(|(.., area)| *area);
             let whole = whole.reduce(Rect::union)?;
-            placed.parts.windows(2).find_map(|pair| {
+            split.parts.windows(2).find_map(|pair| {
                 let [(_, before, _), (_, after, area)] = pair else {
                     return None;
                 };
                 let is_on = whole.contains(at)
-                    && match placed.direction {
+                    && match direction {
                         SplitDirection::Beside => at.x == area.x,
                         SplitDirection::Below => at.y == area.y,
                     };
                 is_on.then(|| {
                     Some(Border {
-                        split: placed.direction,
+                        split: direction,
                         before: before.first_terminal()?.clone(),
                         after: after.first_terminal()?.clone(),
                     })
@@ -427,6 +440,7 @@ impl Node {
         }
     }
 
+    /// The Terminal of its first Pane, if that shows one.
     fn first_terminal(&self) -> Option<&TerminalId> {
         match self {
             Self::Pane(Pane::Terminal(id)) => Some(id),

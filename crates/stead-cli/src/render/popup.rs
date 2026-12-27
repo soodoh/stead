@@ -173,7 +173,7 @@ fn footer(view: &ViewState<'_>, open: &str, close: &str) -> String {
 /// What ends if the Pane of this Terminal closes.
 fn close_question(view: &ViewState<'_>, terminal: &TerminalId) -> Vec<Line<'static>> {
     vec![
-        running(view, terminal),
+        running_line(view, terminal),
         Line::from(" Closing the Pane ends it."),
     ]
 }
@@ -182,7 +182,7 @@ fn close_question(view: &ViewState<'_>, terminal: &TerminalId) -> Vec<Line<'stat
 fn close_tab_question(view: &ViewState<'_>, tab: &TabId) -> Vec<Line<'static>> {
     match view.running_in(tab)[..] {
         [terminal] => vec![
-            running(view, terminal),
+            running_line(view, terminal),
             Line::from(" Closing the Tab ends it."),
         ],
         // They may have ended since it was asked.
@@ -195,7 +195,7 @@ fn close_tab_question(view: &ViewState<'_>, tab: &TabId) -> Vec<Line<'static>> {
 }
 
 /// Says which program runs in a Terminal.
-fn running(view: &ViewState<'_>, terminal: &TerminalId) -> Line<'static> {
+fn running_line(view: &ViewState<'_>, terminal: &TerminalId) -> Line<'static> {
     let record = view.index.terminal(terminal);
     let program = record.and_then(|record| record.foreground_program.as_ref());
     // A command's program can pass for its shell.

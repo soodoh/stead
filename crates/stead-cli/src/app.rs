@@ -81,7 +81,7 @@ use pages::route::{PageRoute, PageTab};
 pub(crate) use pointer::Hit;
 pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
-use resize::BorderDrag;
+use resize::{BorderDrag, resize_of};
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 use subagent_view::ComposerKey;
 use tabs::AwaitedPane;
@@ -1785,20 +1785,12 @@ impl App {
         }
         // What isn't about resizing ends resize mode, and is carried out. The keys can be looked
         // up meanwhile.
-        if !matches!(
-            action,
-            Action::ResizeMode
-                | Action::ResizeLeft
-                | Action::ResizeDown
-                | Action::ResizeUp
-                | Action::ResizeRight
-                | Action::ResizeLeftBy5
-                | Action::ResizeDownBy5
-                | Action::ResizeUpBy5
-                | Action::ResizeRightBy5
-                | Action::Help
-        ) {
+        let resize = resize_of(action);
+        if resize.is_none() && !matches!(action, Action::ResizeMode | Action::Help) {
             self.resizing = false;
+        }
+        if let Some((towards, cells)) = resize {
+            return self.resize_pane(towards, cells).into_iter().collect();
         }
         match action {
             Action::ToggleSidebar => return self.toggle_sidebar(),
@@ -1893,29 +1885,7 @@ impl App {
             }
             Action::MovePaneToNewTab => return self.move_pane_to_new_tab(),
             Action::ResizeMode => self.start_resize_mode(),
-            Action::ResizeLeft => {
-                return self.resize_pane(Direction::Left, 1).into_iter().collect();
-            }
-            Action::ResizeDown => {
-                return self.resize_pane(Direction::Down, 1).into_iter().collect();
-            }
-            Action::ResizeUp => return self.resize_pane(Direction::Up, 1).into_iter().collect(),
-            Action::ResizeRight => {
-                return self.resize_pane(Direction::Right, 1).into_iter().collect();
-            }
-            Action::ResizeLeftBy5 => {
-                return self.resize_pane(Direction::Left, 5).into_iter().collect();
-            }
-            Action::ResizeDownBy5 => {
-                return self.resize_pane(Direction::Down, 5).into_iter().collect();
-            }
-            Action::ResizeUpBy5 => {
-                return self.resize_pane(Direction::Up, 5).into_iter().collect();
-            }
-            Action::ResizeRightBy5 => {
-                return self.resize_pane(Direction::Right, 5).into_iter().collect();
-            }
-            // The arm above has ended it.
+            // That it isn't a resize has ended the mode already.
             Action::LeaveResizeMode => {}
             Action::LeaveTerminal => self.set_focus(self.main_region()),
             Action::RestartTerminal => {

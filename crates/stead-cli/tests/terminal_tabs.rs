@@ -1252,20 +1252,34 @@ fn a_long_title_of_the_open_tab_is_cut_before_a_message_takes_its_place() {
 
 #[test]
 fn prefix_and_a_number_go_to_that_tab_of_which_the_conversation_is_the_first() {
-    let steady = steady_with(with_tabs(1, &[one_pane(), logs()]));
-    let mut driver = open_on(&steady, ClientState::default(), "");
-    prefix(&mut driver, '3');
-    attach(&mut driver, 1);
-    assert_eq!(typed_into(&steady, &mut driver), LOGS);
-    prefix(&mut driver, '2');
-    attach(&mut driver, 1);
-    assert_eq!(typed_into(&steady, &mut driver), IN_TAB);
-    // There is no such Tab.
-    prefix(&mut driver, '9');
-    assert_shows(&driver, "There is no Tab 9");
-    assert_eq!(active(&driver), at(TAB, IN_TAB));
-    prefix(&mut driver, '1');
-    assert_eq!(active(&driver), on_the_conversation());
+    for (config, prefix) in PRESETS {
+        let tabs: Vec<Value> = (2..=9)
+            .map(|number| {
+                let pane = json!({ "pane": format!("trm_{number}") });
+                a_tab(&format!("tab_{number}"), &pane)
+            })
+            .collect();
+        let steady = steady_with(with_tabs(1, &tabs[..7]));
+        let mut driver = open_on(&steady, ClientState::default(), config);
+        // Emacs has the keys of Tabs 2 and 3 for its splits.
+        let first = if config.is_empty() { 2 } else { 4 };
+        for number in first..=8 {
+            let key = char::from_digit(number, 10).unwrap();
+            press(&mut driver, prefix, KeyCode::Char(key));
+            let tab = Some(format!("tab_{number}"));
+            assert_eq!(active(&driver).0, tab, "{config}{number}");
+        }
+        // There is no such Tab.
+        press(&mut driver, prefix, KeyCode::Char('9'));
+        assert_shows(&driver, "There is no Tab 9");
+        assert_eq!(active(&driver).0, Some("tab_8".to_owned()));
+        press(&mut driver, prefix, KeyCode::Char('1'));
+        assert_eq!(active(&driver), on_the_conversation());
+        // And the ninth, once there is one.
+        put_and_tell(&steady, &mut driver, with_tabs(2, &tabs));
+        press(&mut driver, prefix, KeyCode::Char('9'));
+        assert_eq!(active(&driver).0, Some("tab_9".to_owned()));
+    }
 }
 
 /// The document with these weights in the split of [`nested`], and in the split at its right.
@@ -1395,16 +1409,18 @@ fn swapping_changes_places_with_the_neighbour_and_the_focus_stays_with_the_termi
 
 #[test]
 fn the_conversation_cannot_be_swapped() {
-    let pane = json!({ "terminal": PANE, "visible": true });
-    let steady = steady_with(with_tabs_and_pane(1, &[], pane));
-    let mut driver = open_on(&steady, ClientState::default(), "");
-    attach(&mut driver, 1);
-    prefix(&mut driver, 'K');
-    assert_shows(&driver, "The conversation can't be swapped");
-    click_on(&mut driver, "$ pane");
-    prefix(&mut driver, 'K');
-    assert_shows(&driver, "The conversation can't be swapped");
-    assert_eq!(asked(&steady), []);
+    for (config, prefix) in PRESETS {
+        let pane = json!({ "terminal": PANE, "visible": true });
+        let steady = steady_with(with_tabs_and_pane(1, &[], pane));
+        let mut driver = open_on(&steady, ClientState::default(), config);
+        attach(&mut driver, 1);
+        press(&mut driver, prefix, KeyCode::Char('K'));
+        assert_shows(&driver, "The conversation can't be swapped");
+        click_on(&mut driver, "$ pane");
+        press(&mut driver, prefix, KeyCode::Char('K'));
+        assert_shows(&driver, "The conversation can't be swapped");
+        assert_eq!(asked(&steady), []);
+    }
 }
 
 #[test]
@@ -1440,23 +1456,27 @@ fn a_pane_moves_to_a_tab_of_its_own_after_the_one_it_was_in() {
 
 #[test]
 fn the_conversations_terminal_pane_moves_to_a_tab() {
-    let pane = json!({ "terminal": PANE, "visible": true });
-    let steady = steady_with(with_tabs_and_pane(1, &[logs()], pane));
-    let mut driver = open_on(&steady, ClientState::default(), "");
-    attach(&mut driver, 1);
-    driver.key(alt('T'));
-    assert_shows(&driver, "The conversation can't move to a Tab");
-    click_on(&mut driver, "$ pane");
-    // What the split key says to do.
-    driver.key(alt('s'));
-    assert_shows(&driver, "Can't split here: A-T moves it to a Tab");
-    driver.key(alt('T'));
-    let own = a_tab("tab_trm_pane", &json!({ "pane": PANE }));
-    assert_eq!(
-        asked_until(&steady, 1),
-        [edit(with_tabs(1, &[own, logs()]))]
-    );
-    assert_eq!(active(&driver), at("tab_trm_pane", PANE));
+    for (config, prefix) in PRESETS {
+        let pane = json!({ "terminal": PANE, "visible": true });
+        let steady = steady_with(with_tabs_and_pane(1, &[logs()], pane));
+        let mut driver = open_on(&steady, ClientState::default(), config);
+        attach(&mut driver, 1);
+        press(&mut driver, prefix, KeyCode::Char('!'));
+        assert_shows(&driver, "The conversation can't move to a Tab");
+        click_on(&mut driver, "$ pane");
+        // What the split key says to do. Only vim has that key.
+        if config.is_empty() {
+            driver.key(alt('s'));
+            assert_shows(&driver, "Can't split here: A-T moves it to a Tab");
+        }
+        press(&mut driver, prefix, KeyCode::Char('!'));
+        let own = a_tab("tab_trm_pane", &json!({ "pane": PANE }));
+        assert_eq!(
+            asked_until(&steady, 1),
+            [edit(with_tabs(1, &[own, logs()]))]
+        );
+        assert_eq!(active(&driver), at("tab_trm_pane", PANE));
+    }
 }
 
 /// The document with one Tab of this name.
@@ -1856,4 +1876,35 @@ fn both_presets_move_open_split_zoom_and_close_by_the_prefix_table() {
         expected.push(open_in(conversation, None));
         assert_eq!(asked_until(&steady, expected.len()), expected);
     }
+}
+
+#[test]
+fn resize_mode_takes_over_from_copy_mode() {
+    let steady = steady_with(with_tabs(1, &[nested()]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    assert_told(&steady, ROOMY);
+    prefix(&mut driver, '[');
+    prefix(&mut driver, 'r');
+    driver.key(KeyCode::Char('l'));
+    assert_told(&steady, [(44, 36), (41, 18), (41, 17)]);
+    driver.key(KeyCode::Esc);
+    assert_eq!(typed_into(&steady, &mut driver), IN_TAB);
+}
+
+#[test]
+fn where_two_borders_cross_the_one_that_is_drawn_is_dragged() {
+    let lower = split(
+        "beside",
+        &[json!({ "pane": TOP }), json!({ "pane": BELOW })],
+    );
+    let tab = a_tab(TAB, &split("below", &[json!({ "pane": IN_TAB }), lower]));
+    let steady = steady_with(with_tabs(1, &[tab]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    let widths = [(86, 18), (43, 17), (42, 17)];
+    assert_told(&steady, widths);
+    // The column between the two at the bottom runs through their row of borders.
+    let at = find(&driver, "$ echo trm_below");
+    let crossing = (at.x - 1, at.y - 1);
+    drag(&mut driver, crossing, (crossing.0 + 4, crossing.1 - 4));
+    assert_told(&steady, [(86, 18), (47, 17), (38, 17)]);
 }

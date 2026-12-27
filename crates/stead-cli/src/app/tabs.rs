@@ -99,17 +99,19 @@ impl<'a> ViewState<'a> {
     pub(super) fn terminals_of_tab(&self) -> Vec<&'a TerminalId> {
         match self.tab_id() {
             None => self.conversation_pane().into_iter().collect(),
-            Some(id) => {
-                let tab = self.layout().and_then(|layout| find(layout, id));
-                tab.map(terminals_in).unwrap_or_default()
-            }
+            Some(id) => self.terminals_in_tab(id),
         }
+    }
+
+    /// The Terminals of this terminal Tab, if there is such a Tab.
+    fn terminals_in_tab(&self, id: &TabId) -> Vec<&'a TerminalId> {
+        let tab = self.layout().and_then(|layout| find(layout, id));
+        tab.map(terminals_in).unwrap_or_default()
     }
 
     /// The Terminals of this Tab in which a program runs that closing it would end.
     pub(crate) fn running_in(&self, tab: &TabId) -> Vec<&'a TerminalId> {
-        let tab = self.layout().and_then(|layout| find(layout, tab));
-        let terminals = tab.map(terminals_in).unwrap_or_default();
+        let terminals = self.terminals_in_tab(tab);
         let index = self.index;
         let is_running = |id: &&TerminalId| {
             let record = index.terminal(id);
@@ -476,11 +478,7 @@ impl App {
 
     /// Closes every Terminal of a Tab, which takes it out of the layout.
     pub(super) fn close_terminals_of(&self, tab: &TabId) -> Vec<Effect> {
-        let layout = self.view().layout();
-        let terminals = layout
-            .and_then(|layout| find(layout, tab))
-            .map(terminals_in);
-        let terminals = terminals.into_iter().flatten().cloned();
+        let terminals = self.view().terminals_in_tab(tab).into_iter().cloned();
         terminals.filter_map(|id| self.close_terminal(id)).collect()
     }
 
