@@ -289,6 +289,7 @@ impl Subscriber {
         self.thread.client.request(RequestBody::ThreadSend {
             thread_id: self.thread.thread_id.clone(),
             text: text.to_owned(),
+            follow_up: None,
         })
     }
 

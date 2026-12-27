@@ -3,6 +3,18 @@
 
 use stead_protocol::thread_log::{Entry, EntryBody, ItemId, ItemKind, Patch, TurnId, TurnOutcome};
 
+/// What came of a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Fate {
+    /// A Turn took it, and ended.
+    Turn {
+        turn_id: TurnId,
+        outcome: TurnOutcome,
+    },
+    /// It was taken back before the agent read it.
+    Withdrawn,
+}
+
 /// Watches for the end of the Turn that takes one message.
 #[derive(Debug)]
 pub(super) struct TurnWatch {
@@ -20,8 +32,8 @@ impl TurnWatch {
         }
     }
 
-    /// Takes the next entry, and returns how the message's Turn ended if this ends it.
-    pub fn observe(&mut self, entry: &Entry) -> Option<(TurnId, TurnOutcome)> {
+    /// Takes the next entry, and returns what came of the message if this decides it.
+    pub fn observe(&mut self, entry: &Entry) -> Option<Fate> {
         match &entry.body {
             EntryBody::Patch {
                 item_id,
@@ -30,12 +42,17 @@ impl TurnWatch {
                 self.turn = Some(turn_id.clone());
                 None
             }
+            EntryBody::Patch {
+                item_id,
+                patch: Patch::Withdraw,
+            } if *item_id == self.message => Some(Fate::Withdrawn),
             EntryBody::Create { item } => {
                 let ItemKind::TurnFinished { outcome } = item.kind else {
                     return None;
                 };
                 let turn_id = self.turn.clone()?;
-                (entry.turn_id.as_ref() == Some(&turn_id)).then_some((turn_id, outcome))
+                (entry.turn_id.as_ref() == Some(&turn_id))
+                    .then_some(Fate::Turn { turn_id, outcome })
             }
             EntryBody::Patch { .. } => None,
         }

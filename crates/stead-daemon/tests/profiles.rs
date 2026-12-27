@@ -310,19 +310,19 @@ fn a_switch_within_the_continuation_key_resumes_the_session_after_the_turn() {
     thread.wait_for_text("Working");
     claude.script(&turns(&["Loud", "Quiet"]));
     assert_eq!(thread.set(on_profile("loud")).profile, "loud");
-    // The message is for the next process, and the interrupt for the Turn of this one.
+    // The message waits for the next process, and the interrupt is for the Turn of this one.
     thread.send("Next");
     thread.interrupt();
     let items = thread.wait_for_turns(2);
     assert_eq!(outcomes(&items), [BY_USER, TurnOutcome::Completed]);
     let said = shape(&items);
     assert_eq!(
-        said[3..5],
-        ["profile: claude to loud (Native)", "user: Next"]
-    );
-    assert_eq!(
-        said[7..],
+        said[3..],
         [
+            "profile: claude to loud (Native)",
+            "context: 10/None",
+            "interrupted: User",
+            "user: Next",
             "started",
             "assistant: Loud",
             "context: 10/None",
@@ -375,9 +375,9 @@ fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
             "started",
             "assistant: Working",
             "profile: claude to work (Handoff)",
-            "user: Next",
             "context: 10/None",
             "interrupted: User",
+            "user: Next",
             "started",
             "assistant: Elsewhere",
             "context: 10/None",
@@ -385,7 +385,7 @@ fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
         ]
     );
     // The Turn that ran goes on in the old session.
-    assert_eq!(sessions(&items), [0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1]);
+    assert_eq!(sessions(&items), [0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1]);
     let launches = claude.launches();
     let session = |launch: usize| session_after(&launches[launch].1, "--session-id");
     assert!(session(1).is_some() && session(1) != session(0));
@@ -424,11 +424,12 @@ fn a_switch_and_back_during_a_turn_keeps_the_session() {
     let items = thread.wait_for_turns(2);
     let said = shape(&items);
     assert_eq!(
-        said[3..6],
+        said[3..7],
         [
             "profile: claude to work (Handoff)",
-            "user: Next",
-            "profile: work to claude (Native)"
+            "profile: work to claude (Native)",
+            "context: 10/None",
+            "interrupted: User"
         ]
     );
     assert_eq!(said.last().unwrap(), "completed");

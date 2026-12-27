@@ -6,8 +6,8 @@
 //! declares [`ControlFrame`] and every type it reaches, so a new wire type is generated as
 //! soon as a control frame can carry it. It also declares the shapes of a resolution's
 //! `answer` and of Environment index records (such as [`SettingsStatus`], [`OpenItemsRecord`],
-//! and [`TerminalRecord`]), which control frames carry as plain JSON. CI fails when the committed
-//! copy is stale.
+//! [`TerminalRecord`] and [`ThreadQueue`]), which control frames carry as plain JSON. CI fails
+//! when the committed copy is stale.
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashSet};
@@ -19,7 +19,7 @@ use stead_protocol::git_status::GitStatusRecord;
 use stead_protocol::open_items::OpenItemsRecord;
 use stead_protocol::settings::SettingsStatus;
 use stead_protocol::terminal::TerminalRecord;
-use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand};
+use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand, ThreadQueue};
 use stead_protocol::thread_log::{ApprovalAnswer, QuestionAnswer};
 use ts_rs::{Config, TS, TypeVisitor};
 
@@ -49,6 +49,7 @@ pub fn render() -> String {
     declarations.visit::<SettingsStatus>();
     declarations.visit::<TerminalRecord>();
     declarations.visit::<ThreadLinksRecord>();
+    declarations.visit::<ThreadQueue>();
     let mut module = HEADER.to_owned();
     for declaration in declarations.by_name.values() {
         module.push('\n');

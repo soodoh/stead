@@ -849,7 +849,9 @@ impl<'a> Conversation<'a> {
                 let label = format!("Turn {}", outcome_name(*outcome));
                 vec![divider(&label, color, width)]
             }
-            ItemKind::UserMessage { text, attachments } => cards::bubble(text, attachments, width),
+            ItemKind::UserMessage {
+                text, attachments, ..
+            } => cards::bubble(text, attachments, width),
             ItemKind::AssistantMessage { text } => {
                 let (text, grows) = self.so_far(item, text, all);
                 in_gutter("".into(), markdown::render(text, grows, colors, text_width))

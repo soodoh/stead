@@ -413,10 +413,12 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                         "content": [{ "type": "text", "text": text }],
                     }))?;
                     self.respond_result(&req_id, json!({ "messageId": msg_id }))?;
+                    Ok(AcpFlow::Continue)
                 } else {
+                    // Gemini CLI drops the prompt it has when another comes.
                     self.queued_prompts.push_back((req_id, text));
+                    Ok(AcpFlow::Cancelled)
                 }
-                Ok(AcpFlow::Continue)
             }
             Some(
                 method @ ("session/set_mode" | "session/set_model" | "session/set_config_option"),

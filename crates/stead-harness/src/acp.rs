@@ -63,7 +63,7 @@ use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
     Event, EventKind, HarnessCommand, NativeSessionId, NoticeLevel, SubagentScope, SwitchCause,
-    ToolCallId, ToolKind, TurnCause, TurnOutcome,
+    ToolCallId, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
 use crate::request::{AnswerError, OptionId, QuestionAnswer, RequestId};
@@ -89,7 +89,7 @@ pub(crate) enum Flavor {
     Generic,
     /// Antigravity (`agy acp`), which speaks ACP v1 with second-prompt steering, `qN`/`qN_other`
     /// forms, step-index anchors, `_meta.antigravity.systemPrompt.append`, and promptless Turns
-    /// that end at the next `usage_update`.
+    /// that end at the next `usage_update` or when the user interrupts them.
     Agy,
 }
 
@@ -118,14 +118,17 @@ pub struct AcpAdapter {
     connection: Connection<Request>,
     agent: Agent,
     protocol: Protocol,
-    /// Commands from before the session was open.
+    /// Commands from before the session was open, and the messages that a v1 agent can't take
+    /// [yet](Self::holds_messages).
     waiting: VecDeque<Command>,
     /// Updates from before the session was open.
     early: Vec<Value>,
     /// Messages the agent has been sent but not taken yet, in order.
     in_flight: Vec<Prompt>,
-    /// Prompts sent whose JSON-RPC response has not arrived yet (used by agy steering so an
-    /// early `end_turn` on the first prompt does not close the Turn while a steer is still open).
+    /// Prompts sent whose JSON-RPC response has not arrived yet. While there are any, a v1 agent
+    /// may have to be [spared](Self::holds_messages) another message, and withdrawing one of them
+    /// comes too late. On agy they also keep the Turn open, as it answers the first prompt with an
+    /// early `end_turn` when it is steered.
     #[serde(default)]
     open_prompts: Vec<CommandId>,
     /// How agy's Turn ended while a prompt was still open, by an earlier prompt's `end_turn` or a
@@ -133,9 +136,15 @@ pub struct AcpAdapter {
     #[serde(default)]
     deferred_turn_outcome: Option<TurnOutcome>,
     /// Whether the active Turn was started by agy activity with no prompt open, so it ends at
-    /// the next `usage_update`.
+    /// the next `usage_update`, or [at once](Self::end_interrupted_harness_turn) when the user
+    /// interrupts it.
     #[serde(default)]
     harness_turn_active: bool,
+    /// Whether the user has interrupted agy and sent it no message since. That ends all it does,
+    /// even daemon commands, so whatever it still reports or asks is left over. It starts no Turn,
+    /// which nothing would end, and the user isn't asked.
+    #[serde(default)]
+    is_cancelled: bool,
     /// The ids of user messages that have been reported.
     reported: BTreeSet<String>,
     /// User messages the agent reported while it still had prompts to answer, which will tell
@@ -351,6 +360,7 @@ impl AcpAdapter {
             open_prompts: Vec::new(),
             deferred_turn_outcome: None,
             harness_turn_active: false,
+            is_cancelled: false,
             reported: BTreeSet::new(),
             unmatched: Vec::new(),
             turn_active: false,
@@ -611,6 +621,9 @@ impl AcpAdapter {
         let Some(scope) = self.scope_of(&permission.session_id) else {
             return self.answer(id, Err(Error::invalid_params()));
         };
+        if self.is_cancelled {
+            return self.answer(id, cancelled());
+        }
         self.begin_work(&scope);
         let mut call_title = None;
         let (call_id, terminal_id, input) = match permission.subject {
@@ -688,6 +701,12 @@ impl AcpAdapter {
                 None => return self.answer(id, Err(Error::invalid_params())),
             },
         };
+        if self.is_cancelled {
+            let form = PendingKind::Form {
+                fields: form.fields,
+            };
+            return self.answer(id, Ok(form.cancelled()));
+        }
         self.begin_work(&scope);
         self.start_waiting(&scope, form.call_id.as_ref());
         let request_id = self.next_request_id();
@@ -1244,6 +1263,61 @@ impl AcpAdapter {
             .push_back(AdapterOutput::request_exit(error, false));
     }
 
+    /// Whether a message has to wait until a v1 agent has answered the prompt it has.
+    ///
+    /// Some agents, such as Gemini CLI, drop that prompt when another comes. agy takes the other
+    /// into the running Turn, but not once the user has interrupted that Turn: it could answer both
+    /// as cancelled.
+    fn holds_messages(&self) -> bool {
+        let can_add = self.flavor == Flavor::Agy && !self.interrupted;
+        self.protocol == Protocol::V1 && self.owes_answer() && !can_add
+    }
+
+    /// Whether the agent has a prompt that it hasn't answered. A Turn that agy started by itself
+    /// has none.
+    fn owes_answer(&self) -> bool {
+        !self.open_prompts.is_empty() || !self.in_flight.is_empty()
+    }
+
+    /// Sends the messages that waited, as far as the agent can take them now.
+    fn release_waiting(&mut self) {
+        while self.phase == Phase::Ready
+            && !self.holds_messages()
+            && let Some(command) = self.waiting.pop_front()
+        {
+            self.handle_command(command);
+        }
+    }
+
+    /// Ends the Turn that agy started by itself if the user has interrupted it and no prompt is
+    /// open whose answer would end it. agy doesn't always report that end.
+    fn end_interrupted_harness_turn(&mut self) {
+        if self.harness_turn_active && self.interrupted && !self.owes_answer() {
+            self.finish_turn(Ending::unspecified(TurnOutcome::Interrupted, None));
+        }
+    }
+
+    /// Answers the withdrawal of a message that the adapter still holds, which it can give back
+    /// although the agent can't, or of one that it has sent meanwhile. Returns whether the message
+    /// is either.
+    fn withdraw_held(&mut self, steer: &CommandId) -> bool {
+        let held = self.waiting.iter().position(|command| command.id == *steer);
+        let outcome = match held {
+            Some(index) => {
+                self.waiting.remove(index);
+                WithdrawalOutcome::Withdrawn
+            }
+            None if self.open_prompts.contains(steer) => WithdrawalOutcome::AlreadyRead,
+            None => return false,
+        };
+        let steer = steer.clone();
+        self.emit(Event::new(EventKind::SteerWithdrawalFinished {
+            steer,
+            outcome,
+        }));
+        true
+    }
+
     /// Stops the work of the session or of a Subagent's.
     fn cancel(&mut self, command_id: CommandId, session_id: &NativeSessionId) {
         let cancel = self.protocol.cancel(session_id);
@@ -1291,6 +1365,7 @@ impl AcpAdapter {
             .prompt(session_id, &command_id, &prompt.content, allowed);
         match message {
             Ok(message) => {
+                self.is_cancelled = false;
                 self.in_flight.push(prompt);
                 self.open_prompts.push(command_id.clone());
                 let request = Request::Prompt {
@@ -1457,6 +1532,7 @@ impl AcpAdapter {
         {
             self.finish_turn(ending);
         }
+        self.end_interrupted_harness_turn();
     }
 
     /// Ends the v1 Turn that a prompt was.
@@ -1810,12 +1886,12 @@ impl AcpAdapter {
                     } else {
                         TurnOutcome::Completed
                     };
-                    if self.open_prompts.is_empty() && self.in_flight.is_empty() {
-                        self.finish_turn(Ending::unspecified(outcome, None));
-                    } else {
+                    if self.owes_answer() {
                         // The answer to the open prompt ends the Turn. If agy refuses that
                         // prompt, no other `usage_update` may come.
                         self.deferred_turn_outcome.get_or_insert(outcome);
+                    } else {
+                        self.finish_turn(Ending::unspecified(outcome, None));
                     }
                 }
             }
@@ -1866,14 +1942,15 @@ impl AcpAdapter {
     }
 
     /// Starts a v1 Turn for agent activity. On agy, activity with no prompt open starts a
-    /// Harness-cause Turn that ends at the next `usage_update`.
+    /// Harness-cause Turn that ends at the next `usage_update`, unless it is left over from what
+    /// the user interrupted.
     fn begin_activity(&mut self) {
         if self.protocol != Protocol::V1 || self.turn_active {
             return;
         }
         if !self.in_flight.is_empty() {
             self.start_prompted_turn();
-        } else if self.flavor == Flavor::Agy && self.open_prompts.is_empty() {
+        } else if self.flavor == Flavor::Agy && self.open_prompts.is_empty() && !self.is_cancelled {
             self.harness_turn_active = true;
             self.start_turn_with(TurnCause::Harness);
         }
@@ -2037,6 +2114,7 @@ impl Adapter for AcpAdapter {
             for message in self.connection.receive(bytes) {
                 self.handle_message(message);
             }
+            self.release_waiting();
         }
     }
 
@@ -2044,6 +2122,12 @@ impl Adapter for AcpAdapter {
     fn handle_command(&mut self, command: Command) {
         self.process_id
             .get_or_insert_with(|| command.id.to_string());
+        // Before the session opens too, or the message would go out ahead of its withdrawal.
+        if let CommandBody::WithdrawSteer { steer } = &command.body
+            && self.withdraw_held(steer)
+        {
+            return;
+        }
         let session_id = match (&self.phase, self.session_id.clone()) {
             (Phase::Ready, Some(session_id)) => session_id,
             (Phase::Failed { error }, _) => {
@@ -2061,16 +2145,27 @@ impl Adapter for AcpAdapter {
             }
             _ => return self.waiting.push_back(command),
         };
+        if matches!(
+            command.body,
+            CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+        ) && self.holds_messages()
+        {
+            return self.waiting.push_back(command);
+        }
         let command_id = command.id;
         match command.body {
             CommandBody::Prompt { content } => self.prompt(command_id, content),
             CommandBody::Steer { content } if self.flavor == Flavor::Agy => {
                 self.prompt(command_id, content);
             }
+            // It leaves the messages that still wait: the agent has never had them, so they are no
+            // part of what is interrupted.
             CommandBody::Interrupt => {
                 self.interrupted = self.turn_active || !self.in_flight.is_empty();
                 self.cancel(command_id, &session_id);
                 self.withdraw_from(&None);
+                self.is_cancelled |= self.flavor == Flavor::Agy && self.interrupted;
+                self.end_interrupted_harness_turn();
             }
             CommandBody::AnswerApproval {
                 request_id,
@@ -2139,7 +2234,7 @@ impl Adapter for AcpAdapter {
         }
     }
 
-    /// The commands that came before the session was open.
+    /// The commands that wait for the session to open or for the answer to another prompt.
     fn held_commands(&self) -> Vec<CommandId> {
         let waiting = self.waiting.iter();
         waiting.map(|command| command.id.clone()).collect()

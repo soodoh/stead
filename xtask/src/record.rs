@@ -562,6 +562,28 @@ const SCENARIOS: &[Scenario] = &[
         ]],
         ..BASIC
     },
+    // An interrupted Turn whose Subagent goes on, and starts a Turn when it ends.
+    Scenario {
+        name: "background_interrupt_agent",
+        tools: "Agent,Bash",
+        processes: &[&[
+            Turn {
+                interrupt: true,
+                background: Some(Background::Leave),
+                ..turn(
+                    "Use the Agent tool once with run_in_background true and the description \
+                     'slow agent'. Tell the subagent to run the bash command `sleep 20` and then \
+                     reply with the word: done. Don't wait for it: right after launching it, count \
+                     from 1 to 400 in words, one number per line, without using tools.",
+                )
+            },
+            Turn {
+                background: Some(Background::Finish),
+                ..turn("Never mind the counting. Reply with the single word: ok")
+            },
+        ]],
+        ..BASIC
+    },
     // A command stopped between Turns, which starts none, and a Subagent, which does.
     Scenario {
         name: "background_stop",

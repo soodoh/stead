@@ -1,5 +1,5 @@
 {"launch":{"session_id":"00000000-0000-4000-8000-000000000001","resume":false}}
-{"stdin":{"request":{"subtype":"initialize"},"request_id":"stead-1","type":"control_request"}}
+{"stdin":{"request":{"perTaskStopAffordance":true,"subtype":"initialize"},"request_id":"stead-1","type":"control_request"}}
 {"stdin":{"request":{"settings":{"autoContinueAtUsageLimit":false},"subtype":"apply_flag_settings"},"request_id":"stead-2","type":"control_request"}}
 {"stdin":{"request":{"subtype":"get_usage"},"request_id":"stead-3","type":"control_request"}}
 {"command":{"id":"cmd-1","type":"prompt","content":[{"type":"text","text":"Use the Agent tool once with run_in_background true and the description 'make file'. Tell the subagent to run the bash command `sleep 5`, then the bash command `touch one.txt`, and then to reply with the word: done. After launching it, reply at once with the single word: started. When you are told that it finished, reply with the single word: noticed"}]}}

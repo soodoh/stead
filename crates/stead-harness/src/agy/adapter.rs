@@ -8,7 +8,8 @@
 //! - Question forms pair each `q<N>` with its `q<N>_other` text field as one question with free
 //!   text, sorted numerically by `N`.
 //! - Activity with no prompt open starts a Turn with [`TurnCause::Harness`](crate::event::TurnCause::Harness),
-//!   ended at the next `usage_update`.
+//!   ended at the next `usage_update`, or at once when the user interrupts it. What `agy` still
+//!   reports after an interrupt starts no Turn.
 //! - Live `agent_message_chunk` and `agent_thought_chunk` `messageId` values (`step-<N>`) produce
 //!   [`AnchorKind::AgyStepIndex`](crate::event::AnchorKind::AgyStepIndex) anchors.
 //! - Background work is not reported for daemon tasks, non-daemon work keeps `session/prompt`

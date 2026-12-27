@@ -253,12 +253,14 @@ impl ClaudeAdapter {
             identity: Identity::default(),
             version_notice: SessionVersionNotice::default(),
             sent_messages: BTreeMap::new(),
-            background: Background::default(),
+            background: Background::spared_by_interrupts(),
             held_commands: Vec::new(),
             held_messages: BTreeSet::new(),
             session_saved: false,
         };
-        let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
+        // Without this, an interrupt would end the background Subagents along with the Turn.
+        let initialize = json!({"perTaskStopAffordance": true});
+        let initialize = adapter.control_request(ControlRequest::Initialize, initialize);
         adapter.write_protocol(initialize);
         let settings = json!({"settings": {"autoContinueAtUsageLimit": false}});
         let settings = adapter.control_request(ControlRequest::ApplyFixedSettings, settings);

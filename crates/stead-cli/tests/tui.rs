@@ -13,6 +13,7 @@ use stead_cli::app::Exit;
 use stead_client::ClientEvent;
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
+use stead_protocol::thread_log::ItemId;
 
 #[test]
 fn it_opens_the_newest_thread_of_the_current_directory() {
@@ -124,6 +125,30 @@ fn turn_boundaries_say_how_the_turn_ended() {
     ]);
     let mut driver = open(&steady);
     assert_app_snapshots!(driver, "turn_boundaries");
+}
+
+#[test]
+fn a_queued_message_is_noted_and_a_withdrawn_one_leaves_the_conversation() {
+    let steady = FakeSteady::new();
+    let queued = ResponseBody::ThreadSent {
+        item_id: ItemId::new("queued"),
+        queued: true,
+    };
+    steady.respond(send("Later"), Outcome::Result(queued));
+    let mut log = Log::new(&steady);
+    log.append([started(), user("m1", "Never mind this")]);
+    let mut driver = open(&steady);
+    assert_shows(&driver, "Never mind this");
+    log.stream(&mut driver, [patch("m1", json!({ "type": "withdraw" }))]);
+    assert_hides(&driver, "Never mind this");
+    // Without a Turn that runs, the message leaves nothing to wait for.
+    log.stream(&mut driver, [completed("f1")]);
+    assert_shows(&driver, "connected · idle");
+
+    type_text(&mut driver, "Later");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert_shows(&driver, "Queued until the Turn ends");
 }
 
 #[test]

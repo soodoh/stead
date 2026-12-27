@@ -9,16 +9,17 @@ use std::path::Path;
 
 use clap::Subcommand;
 use clap::builder::NonEmptyStringValueParser;
+use serde::Deserialize;
 use serde_json::json;
 use stead_client::ClientEvent;
 use stead_protocol::request::{RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread::Thread;
+use stead_protocol::thread::{THREAD_QUEUE_RECORD_KIND, Thread, ThreadQueue};
 use stead_protocol::thread_log::{ItemId, Items, ThreadId, TurnOutcome, changed_item, fold};
 
 use super::link::{Failure, Link, report_outcome, unexpected_response, write_line};
 use super::output::{Transcript, thread_line};
-use super::turn::TurnWatch;
+use super::turn::{Fate, TurnWatch};
 use super::{Cli, ExitStatus};
 use crate::text::outcome_name;
 
@@ -169,20 +170,26 @@ impl<W: Write> Invocation<'_, '_, W> {
         let body = RequestBody::ThreadSend {
             thread_id: thread_id.clone(),
             text,
+            follow_up: None,
         };
         let response = self.link.call(body, |event| early.push(event))?;
-        let ResponseBody::ThreadSent { item_id } = response else {
+        let ResponseBody::ThreadSent { item_id, queued } = response else {
             return Err(unexpected_response());
         };
         if !wait {
-            let sent = json!({ "thread_id": thread_id, "item_id": item_id });
-            self.report(&sent, "sent")?;
+            let mut sent = json!({ "thread_id": thread_id, "item_id": item_id });
+            if queued {
+                sent["queued"] = true.into();
+            }
+            self.report(&sent, if queued { "queued" } else { "sent" })?;
             return Ok(ExitStatus::Ok);
         }
 
         let mut watch = TurnWatch::new(item_id.clone());
+        // One that leaves the queue without being sent never gets into the log.
+        let mut queue = queued.then(|| QueueWatch::new(self.link, &thread_id, &item_id));
         let mut early = early.into_iter();
-        let (turn_id, outcome) = loop {
+        let fate = loop {
             let event = match early.next() {
                 Some(event) => event,
                 None => self.link.next_event()?,
@@ -193,13 +200,45 @@ impl<W: Write> Invocation<'_, '_, W> {
                         break ended;
                     }
                 }
+                ClientEvent::ThreadLogSnapshot {
+                    subscription_id,
+                    items,
+                    ..
+                } if queue
+                    .as_ref()
+                    .is_some_and(|queue| queue.log == Some(subscription_id)) =>
+                {
+                    if items.get(&item_id).is_none() {
+                        break Fate::Withdrawn;
+                    }
+                    self.link.client().unsubscribe(subscription_id);
+                    queue = None;
+                }
                 ClientEvent::ThreadLogSnapshot { .. } => {
                     return Err(Failure::request(
                         "Steady replaced the Thread log, so how the Turn ended is unknown",
                     ));
                 }
+                ClientEvent::EnvironmentIndexSnapshot { .. }
+                | ClientEvent::EnvironmentIndexChange { .. } => {
+                    if let Some(queue) = &mut queue {
+                        queue.look(self.link);
+                    }
+                }
                 _ => {}
             }
+        };
+        let Fate::Turn { turn_id, outcome } = fate else {
+            let withdrawn = json!({
+                "thread_id": thread_id,
+                "item_id": item_id,
+                "withdrawn": true,
+            });
+            let reported = self.report(&withdrawn, "withdrawn");
+            return match reported {
+                Err(failure) if failure.status != ExitStatus::Ok => Err(failure),
+                _ => Ok(ExitStatus::NegativeAnswer),
+            };
         };
         let finished = json!({
             "thread_id": thread_id,
@@ -352,6 +391,44 @@ impl<W: Write> Invocation<'_, '_, W> {
             .write_all(text.as_bytes())
             .and_then(|()| self.stdout.flush())
             .map_err(|error| Failure::output(&error))
+    }
+}
+
+/// Watches a message in a Thread's queue, to tell whether it was sent or cancelled once it is no
+/// longer there.
+struct QueueWatch {
+    thread_id: ThreadId,
+    message: ItemId,
+    index: SubscriptionId,
+    /// The subscription that brings the Thread log as of after the message left the queue. Steady
+    /// writes a message that it sends to the log in the same step.
+    log: Option<SubscriptionId>,
+}
+
+impl QueueWatch {
+    fn new(link: &Link<'_>, thread_id: &ThreadId, message: &ItemId) -> Self {
+        Self {
+            thread_id: thread_id.clone(),
+            message: message.clone(),
+            index: link.client().subscribe_environment_index(),
+            log: None,
+        }
+    }
+
+    /// Asks for the log once the message has left the queue.
+    fn look(&mut self, link: &Link<'_>) {
+        let Some((Some(_), records)) = link.client().environment_index(self.index) else {
+            return;
+        };
+        let queue = records.get(THREAD_QUEUE_RECORD_KIND, self.thread_id.as_str());
+        let queue = queue.and_then(|queue| ThreadQueue::deserialize(queue).ok());
+        let mut queued = queue.iter().flat_map(|queue| &queue.messages);
+        if self.log.is_none() && !queued.any(|queued| queued.id == self.message) {
+            let log = link
+                .client()
+                .subscribe_thread_log(self.thread_id.clone(), None);
+            self.log = Some(log);
+        }
     }
 }
 

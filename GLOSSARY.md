@@ -119,7 +119,7 @@ Text written in a **Thread**'s composer but not yet sent, kept per Thread. A new
 _Avoid_: unsent message, pending prompt
 
 **Pending message**:
-A message sent while a **Turn** runs that the agent hasn't read yet, whether **Steady** still holds it or the **Harness** has it.
+A message sent while a **Turn** runs, or queued while the agent waits for the answer to a question, that the agent hasn't read yet, whether **Steady** still holds it or the **Harness** has it.
 _Avoid_: queued message (when the **Harness** already has it)
 
 **Attachment**:

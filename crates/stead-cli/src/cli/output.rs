@@ -50,10 +50,22 @@ impl Transcript {
             ItemKind::TurnFinished { outcome } => {
                 self.once(&mut out, item, &format!("turn: {}", outcome_name(*outcome)));
             }
-            ItemKind::UserMessage { text, .. } => {
+            ItemKind::UserMessage {
+                text, withdrawn, ..
+            } => {
                 self.stream(&mut out, item, "user", text);
                 // A message arrives whole, so its line ends now.
                 out.push_str(self.finish());
+                let status = withdrawn.then_some(ItemStatus::Stopped);
+                let shown = self.shown.entry(item.id.clone()).or_default();
+                if status.is_some() && shown.status.replace(ItemStatus::Stopped) != status {
+                    self.line(
+                        &mut out,
+                        &item.id,
+                        "withdrawn: the agent never read that message",
+                    );
+                    out.push_str(self.finish());
+                }
             }
             ItemKind::AssistantMessage { text } => {
                 self.stream(&mut out, item, "assistant", text);

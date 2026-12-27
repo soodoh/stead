@@ -79,6 +79,7 @@ fn send_request(thread_id: &ThreadId, text: &str) -> RequestBody {
     RequestBody::ThreadSend {
         thread_id: thread_id.clone(),
         text: text.to_owned(),
+        follow_up: None,
     }
 }
 
@@ -92,7 +93,7 @@ fn send(client: &Client, thread_id: &ThreadId, text: &str) -> ItemId {
 
 fn sent(outcome: Outcome) -> ItemId {
     match outcome {
-        Outcome::Result(ResponseBody::ThreadSent { item_id }) => item_id,
+        Outcome::Result(ResponseBody::ThreadSent { item_id, .. }) => item_id,
         other => panic!("the message wasn't accepted: {other:?}"),
     }
 }
@@ -117,6 +118,7 @@ fn accepted_message(id: ItemId, text: &str) -> Item {
         kind: ItemKind::UserMessage {
             text: text.to_owned(),
             attachments: Vec::new(),
+            withdrawn: false,
         },
     }
 }
@@ -294,8 +296,8 @@ fn a_message_sent_again_under_its_id_is_accepted_once() {
         [accepted_message(item_id.clone(), "Hello")]
     );
     // What is sent once more would come before this.
-    send(&client, &thread_id, "Goodbye");
-    assert_eq!(received(&home, 2), ["Hello", "Goodbye"]);
+    result(&client, interrupt_request(&thread_id));
+    assert_eq!(received(&home, 2), ["Hello", "interrupt"]);
 }
 
 /// Creates a Thread with each kind of parent, whatever it is asked. No request does yet.
@@ -423,8 +425,8 @@ fn a_message_the_database_fails_leaves_no_half_of_itself_behind() {
         logged(&home, &thread_id),
         [accepted_message(item_id.clone(), "Hello")]
     );
-    send(&client, &thread_id, "Goodbye");
-    assert_eq!(received(&home, 2), ["Hello", "Goodbye"]);
+    result(&client, interrupt_request(&thread_id));
+    assert_eq!(received(&home, 2), ["Hello", "interrupt"]);
 }
 
 #[test]
@@ -478,8 +480,15 @@ fn an_interrupt_follows_the_message_it_interrupts() {
     // The Turn hasn't ended yet: the Harness says when it has.
     assert_eq!(list(&client)[0].state, ThreadState::Working);
     assert_eq!(logged(&home, &thread_id).len(), 1);
-    send(&client, &thread_id, "Goodbye");
-    assert_eq!(received(&home, 3), ["Hello", "interrupt", "Goodbye"]);
+    let instead = RequestBody::ThreadInterruptAndSend {
+        thread_id,
+        text: "Goodbye".to_owned(),
+    };
+    result(&client, instead);
+    assert_eq!(
+        received(&home, 4),
+        ["Hello", "interrupt", "interrupt", "Goodbye"]
+    );
 }
 
 #[test]
@@ -548,8 +557,8 @@ fn a_message_from_before_steady_ran_harnesses_is_sent_once_it_does() {
     let _steady = home.start(options(&home));
     assert_eq!(received(&home, 1), ["Old"]);
     let (client, _) = home.connect();
-    send(&client, &thread_id, "New");
-    assert_eq!(received(&home, 2), ["Old", "New"]);
+    result(&client, interrupt_request(&thread_id));
+    assert_eq!(received(&home, 2), ["Old", "interrupt"]);
 }
 
 /// The body of a Thread log entry that creates an item with these kind-specific fields.

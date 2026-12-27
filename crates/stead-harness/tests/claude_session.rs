@@ -1037,7 +1037,10 @@ fn used_by(model: &str, tokens: [u64; 4], cost_nanos: Option<u64>) -> EventKind 
 fn a_new_adapter_turns_off_automatic_continue_and_asks_the_cost_so_far() {
     let [initialize, settings, usage] = startup(&mut common::adapter());
 
-    assert_eq!(initialize["request"], json!({"subtype": "initialize"}));
+    assert_eq!(
+        initialize["request"],
+        json!({"subtype": "initialize", "perTaskStopAffordance": true})
+    );
     assert_eq!(
         settings["request"],
         json!({"subtype": "apply_flag_settings",

@@ -21,7 +21,7 @@ use stead_protocol::server::{
 use stead_protocol::settings::SettingsEdit;
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::{Entry, Items, ThreadId};
+use stead_protocol::thread_log::{Entry, ItemId, Items, ThreadId};
 
 use crate::connections::{Clock, ConnectionId, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
@@ -33,7 +33,8 @@ use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
 use crate::terminals::Terminals;
-use crate::threads;
+use crate::threads::withdrawals::Withdrawals;
+use crate::threads::{self, Withdrawal};
 use crate::upgrade::{self, Upgrader};
 use crate::view_activity::ViewActivityTracker;
 use crate::worktrees::{self, Placement, Worktrees};
@@ -124,10 +125,32 @@ impl Requests for SteadyRequests {
             RequestBody::ThreadSetupContinue { thread_id } => {
                 worktrees::continue_anyway(tx, &thread_id, profiles, now)
             }
-            RequestBody::ThreadSend { thread_id, text } => {
-                threads::send(tx, &thread_id, text, profiles, now)
-            }
+            RequestBody::ThreadSend {
+                thread_id,
+                text,
+                follow_up,
+            } => threads::send(tx, &thread_id, text, follow_up, profiles, now),
             RequestBody::ThreadInterrupt { thread_id } => threads::interrupt(tx, &thread_id, now),
+            RequestBody::ThreadInterruptAndSend { thread_id, text } => {
+                threads::interrupt_and_send(tx, &thread_id, text, profiles, now)
+            }
+            RequestBody::ThreadStop { thread_id } => threads::stop(tx, &thread_id, profiles, now),
+            RequestBody::ThreadQueueEdit {
+                thread_id,
+                item_id,
+                text,
+            } => threads::queue::edit(tx, &thread_id, &item_id, text, now),
+            RequestBody::ThreadQueueCancel { thread_id, item_id } => {
+                threads::queue::cancel(tx, &thread_id, &item_id, now)
+            }
+            RequestBody::ThreadQueueMove {
+                thread_id,
+                item_id,
+                before,
+            } => threads::queue::move_message(tx, &thread_id, &item_id, before.as_ref(), now),
+            RequestBody::ThreadQueueSendNow { thread_id, item_id } => {
+                threads::queue::send_now(tx, &thread_id, &item_id, profiles, now)
+            }
             RequestBody::ThreadMarkRead { thread_id, seq } => {
                 threads::mark_read(tx, &thread_id, seq)
             }
@@ -217,7 +240,7 @@ fn unknown_request() -> Outcome {
     })
 }
 
-/// What a request gets when the database failed. The connection drops before it is sent.
+/// What a request gets whose connection drops before it is sent, as when the database failed.
 fn unsent_outcome() -> Outcome {
     Outcome::Error(RequestError {
         code: ErrorCode::UnknownRequest,
@@ -441,6 +464,8 @@ pub struct SteadyCore {
     pub view_sink: ViewSink,
     /// The requests that the session doesn't wait for.
     pub begun: BegunRequests,
+    /// Says when a Harness has answered about a message that is to be taken back.
+    pub withdrawals: Arc<Withdrawals>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// Set once the database has failed.
@@ -517,6 +542,23 @@ impl RequestHandler for SteadyCore {
                 let terminals = Arc::clone(&self.terminals);
                 self.begun
                     .begin(id, move || terminals.restart(key, &terminal_id, now));
+                None
+            }
+            RequestBody::ThreadMessageWithdraw { thread_id, item_id } => {
+                let database = Arc::clone(&self.database);
+                let withdrawals = Arc::clone(&self.withdrawals);
+                let profiles = self.profiles.clone();
+                self.begun.begin(id, move || {
+                    withdraw(
+                        &database,
+                        &withdrawals,
+                        &profiles,
+                        key,
+                        &thread_id,
+                        &item_id,
+                        now,
+                    )
+                });
                 None
             }
             other => {
@@ -601,7 +643,9 @@ impl RequestHandler for SteadyCore {
         // Check for external writes before accepting a Turn so imported external Turns precede the
         // new user message in the Thread log and any stale headless process is replaced first.
         if refusal.is_none()
-            && let RequestBody::ThreadSend { thread_id, .. } = &body
+            && let RequestBody::ThreadSend { thread_id, .. }
+            | RequestBody::ThreadInterruptAndSend { thread_id, .. }
+            | RequestBody::ThreadQueueSendNow { thread_id, .. } = &body
             && self
                 .failure
                 .check(catch_up::check_thread(
@@ -677,6 +721,45 @@ impl SteadyCore {
         Cursor {
             epoch: self.database.epoch(),
             seq,
+        }
+    }
+}
+
+/// Carries out a `thread_message_withdraw`, and waits until it is settled. Only then is the outcome
+/// recorded for dedupe: a client that sends the request again before that, such as to the next
+/// Steady, waits for the same withdrawal.
+fn withdraw(
+    database: &Database,
+    withdrawals: &Withdrawals,
+    profiles: &ProfileSource,
+    key: DedupeKey,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    loop {
+        let settled_before = withdrawals.count();
+        let (thread_id, item_id) = (thread_id.clone(), item_id.clone());
+        let profiles = profiles.current();
+        let settled = database.write(move |tx| {
+            if let Some(outcome) = dedupe::current(tx, &key, now)? {
+                return Ok(Some(outcome));
+            }
+            match threads::withdraw(tx, &thread_id, &item_id, &profiles, now)? {
+                Withdrawal::Settled(outcome) => {
+                    dedupe::record(tx, &key, now, &outcome)?;
+                    Ok(Some(outcome))
+                }
+                Withdrawal::Asked => Ok(None),
+            }
+        })?;
+        if let Some(outcome) = settled {
+            return Ok(outcome);
+        }
+        if !withdrawals.wait_past(settled_before) {
+            // Steady closed every connection before it stopped the wait, so nobody gets this. The
+            // client asks the next Steady.
+            return Ok(unsent_outcome());
         }
     }
 }
