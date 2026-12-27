@@ -475,15 +475,16 @@ fn a_sign_in_gets_the_settings_that_its_harness_reads_from_its_home() {
     let agy_home = home.paths().data.join("agy-home");
     let settings = agy_home.join("antigravity-cli/settings.json");
     let args = home.paths().data.join("args");
-    install(
-        &home,
-        "agy",
-        &format!(
-            "cp '{}' '{args}.json'; echo \"$*\" > '{args}.part'; mv '{args}.part' '{args}'",
-            settings.display(),
-            args = args.display()
-        ),
+    // It exits at once, so Steady soon asks it for its version, which must not count as the TUI.
+    let script = format!(
+        r#"[ "$*" = --version ] && echo 1.6.4 && exit
+        cp '{}' '{args}.json'
+        echo "$*" > '{args}.part'
+        mv '{args}.part' '{args}'"#,
+        settings.display(),
+        args = args.display()
     );
+    install(&home, "agy", &script);
     set_up(
         &home,
         &format!(
