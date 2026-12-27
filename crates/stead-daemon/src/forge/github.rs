@@ -219,6 +219,9 @@ impl GitHub {
 
     /// The login, once it is clear that `api` can be asked.
     fn ready(&self, api: Api) -> Result<Token, ForgeError> {
+        if self.is_stopping.load(Ordering::SeqCst) {
+            return Err(ForgeError::Failed("Steady is stopping".to_owned()));
+        }
         let until = lock(&self.limits).get(&api).copied();
         if let Some(until) = until.filter(|&until| (self.clock)() < until) {
             return Err(ForgeError::RateLimited { until });
@@ -477,10 +480,7 @@ impl Forge for GitHub {
         let found: RestPullRequest =
             self.get(&format!("/repos/{repository}/pulls/{number}"), &[])?;
         let mut found = found.into_pull_request();
-        if matches!(
-            found.state,
-            PullRequestState::Open | PullRequestState::Draft
-        ) {
+        if found.is_open() {
             // Where it stands is worth having without this.
             found.readiness = self
                 .readiness(repository, number)

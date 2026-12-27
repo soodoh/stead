@@ -159,6 +159,13 @@ pub struct PullRequest {
     pub readiness: Option<Readiness>,
 }
 
+impl PullRequest {
+    /// Whether it can still merge.
+    pub fn is_open(&self) -> bool {
+        matches!(self.state, PullRequestState::Open | PullRequestState::Draft)
+    }
+}
+
 /// How far an open pull request is from being merged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Readiness {
@@ -191,6 +198,8 @@ pub enum Item {
     PullRequest(PullRequest),
     /// It is an issue.
     Issue(Issue),
+    /// There is nothing there, or this Environment's login can't see it.
+    Missing,
 }
 
 /// What Steady asks of a forge. Each method blocks until there is an answer.
@@ -235,6 +244,14 @@ pub enum ForgeError {
     },
     /// It couldn't be reached, or its answer made no sense.
     Failed(String),
+}
+
+impl ForgeError {
+    /// Whether what was asked about isn't there for this Environment's login, rather than the
+    /// forge being out of reach for now.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Refused { status, .. } if matches!(status, 403 | 404 | 410))
+    }
 }
 
 impl fmt::Display for ForgeError {

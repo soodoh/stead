@@ -457,7 +457,11 @@ pub fn branch_remotes(
         .split('\0')
         .filter_map(|entry| entry.split_once('\n'))
         .collect();
-    let url = |remote: &str| normalize_remote_url(config.get(&*format!("remote.{remote}.url"))?);
+    // A branch can name a URL instead of a remote, as `gh pr checkout` has it do for a fork.
+    let url = |remote: &str| {
+        let named = config.get(&*format!("remote.{remote}.url"));
+        normalize_remote_url(named.copied().unwrap_or(remote))
+    };
     let tracked = config.get(&*format!("branch.{branch}.remote")).copied();
     let pushed_to = [
         config.get(&*format!("branch.{branch}.pushremote")).copied(),

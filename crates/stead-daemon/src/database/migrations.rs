@@ -515,11 +515,12 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX needs_you_by_owner ON needs_you (owner);
 ",
     "
-    -- The pull requests and issues that each Thread is linked to. `forge::links` says when a link
-    -- comes and goes.
+    -- The pull requests and issues that each Thread is linked to. `database::links` says when a
+    -- link comes and goes.
     CREATE TABLE thread_links (
-        -- Counts up in the order the links were made in.
-        id INTEGER PRIMARY KEY,
+        -- Counts up in the order the links were made in, and never comes again: a higher one is how
+        -- the forge monitor knows a new link.
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         thread_id TEXT NOT NULL REFERENCES threads (id),
         -- `owner/name` on GitHub, in lowercase.
         repository TEXT NOT NULL,

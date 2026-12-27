@@ -51,7 +51,8 @@ pub struct StoredLink {
     pub owned_since: Option<Timestamp>,
     /// What the forge last said about it, once it has.
     pub item: Option<Item>,
-    /// Whether it closed, and [`settle`] is still to look at the Thread's others.
+    /// Whether it closed, and [`check_last_closed`] is still to look at the Thread's
+    /// others.
     is_newly_closed: bool,
 }
 
@@ -63,11 +64,6 @@ impl StoredLink {
             _ => None,
         }
     }
-}
-
-/// Whether a pull request in this state can still merge.
-fn is_open(state: PullRequestState) -> bool {
-    matches!(state, PullRequestState::Open | PullRequestState::Draft)
 }
 
 /// Links `reference` to a Thread, or notes that `by` has linked it too.
@@ -92,6 +88,14 @@ pub fn link(
         to_sql(reference.number),
         is_owned.then(|| now.unix_millis()),
     ])?;
+    let is_closed = |link: &StoredLink| link.pull_request().is_some_and(|it| !it.is_open());
+    if is_owned
+        && !of_thread(tx, thread_id)?
+            .iter()
+            .any(|link| link.reference == *reference && is_closed(link))
+    {
+        threads::pull_requests_reopened(tx, thread_id)?;
+    }
     publish(tx, thread_id, now)
 }
 
@@ -153,7 +157,7 @@ pub fn record(
             set_item(tx, link, item)?;
         }
     }
-    settle(tx, thread_id, archives_on_close, now)?;
+    check_last_closed(tx, thread_id, archives_on_close, now)?;
     publish(tx, thread_id, now)
 }
 
@@ -203,10 +207,14 @@ fn set_on_branch(
 
 /// Records what the forge says about what `link` leads to.
 fn set_item(tx: &mut WriteTx<'_>, link: &StoredLink, mut item: Item) -> rusqlite::Result<()> {
+    // What it was when the login could still see it is better than nothing.
+    if item == Item::Missing && link.item.is_some() {
+        return Ok(());
+    }
     let mut is_newly_closed = link.is_newly_closed;
     if let Item::PullRequest(pull_request) = &mut item {
         let before = link.pull_request();
-        if is_open(pull_request.state) {
+        if pull_request.is_open() {
             is_newly_closed = false;
             // What it last was is better than nothing.
             if pull_request.readiness.is_none() {
@@ -214,7 +222,7 @@ fn set_item(tx: &mut WriteTx<'_>, link: &StoredLink, mut item: Item) -> rusqlite
             }
         } else if let Some(owned_since) = link.owned_since {
             is_newly_closed |= match before {
-                Some(before) => is_open(before.state),
+                Some(before) => before.is_open(),
                 // It can have opened and closed between two looks.
                 None => pull_request.closed_at.is_some_and(|at| at >= owned_since),
             };
@@ -226,7 +234,7 @@ fn set_item(tx: &mut WriteTx<'_>, link: &StoredLink, mut item: Item) -> rusqlite
 }
 
 /// Looks whether a pull request that newly closed was the last open one that the Thread owns.
-fn settle(
+fn check_last_closed(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     archives_on_close: bool,
@@ -234,10 +242,8 @@ fn settle(
 ) -> rusqlite::Result<()> {
     let mut owned = of_thread(tx, thread_id)?;
     owned.retain(|link| link.owned_since.is_some());
-    if owned.iter().any(|link| {
-        link.pull_request()
-            .is_some_and(|pull_request| is_open(pull_request.state))
-    }) {
+    let is_open = |link: &StoredLink| link.pull_request().is_some_and(PullRequest::is_open);
+    if owned.iter().any(is_open) {
         threads::pull_requests_reopened(tx, thread_id)?;
     } else if owned.iter().any(|link| link.item.is_none()) {
         // It may be open, so this waits until the forge has said.
@@ -323,7 +329,7 @@ fn badge(links: &[StoredLink]) -> Option<PullRequestBadge> {
         .iter()
         .filter(|link| link.is_on_branch || link.owned_since.is_some())
         .filter_map(|link| Some((link, link.pull_request()?)))
-        .max_by_key(|(link, found)| (link.is_on_branch, is_open(found.state), link.id))
+        .max_by_key(|(link, found)| (link.is_on_branch, found.is_open(), link.id))
         .map(|(_, found)| PullRequestBadge {
             number: found.number,
             state: found.state,
@@ -375,7 +381,7 @@ pub fn targets(connection: &Connection) -> rusqlite::Result<Vec<Target>> {
                          AND ifnull(max(thread_links.kind = ?3), 0)
                          AND NOT max(thread_links.kind = ?3 AND (
                              thread_links.item IS NULL
-                             OR thread_links.item -> '$.state' IN (?4, ?5)
+                             OR ifnull(thread_links.item -> '$.state', '') IN (?4, ?5)
                          )),
                      ifnull(max(thread_links.id), 0) AS newest_link
                  FROM threads

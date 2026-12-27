@@ -21,7 +21,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use stead_protocol::Timestamp;
-use stead_protocol::git_status::PullRequestState;
 use stead_protocol::thread_log::ThreadId;
 
 use super::github::GitHub;
@@ -326,10 +325,8 @@ impl State {
             let key = (base.clone(), owner, branch.clone());
             let found = self.branches.get(key, now, |(base, owner, branch)| {
                 let found = forge.pull_requests_from(base, owner, branch)?;
-                let is_open =
-                    |state| matches!(state, PullRequestState::Open | PullRequestState::Draft);
                 // A branch that got its name again has old pull requests that aren't its own.
-                let mut kept: Vec<_> = found.iter().filter(|it| is_open(it.state)).collect();
+                let mut kept: Vec<_> = found.iter().filter(|it| it.is_open()).collect();
                 if kept.is_empty() {
                     let is_recent = |at: Timestamp| after(at, RECENT) > now;
                     kept.extend(
@@ -360,11 +357,15 @@ impl State {
                 kind,
                 number,
             } = reference;
-            match kind {
+            let item = match kind {
                 LinkKind::PullRequest => forge
                     .pull_request(repository, *number)
                     .map(Item::PullRequest),
                 LinkKind::Issue => forge.issue(repository, *number).map(Item::Issue),
+            };
+            match item {
+                Err(error) if error.is_missing() => Ok(Item::Missing),
+                item => item,
             }
         });
         self.heard(item)

@@ -317,7 +317,8 @@ pub fn pull_requests_closed(
     Ok(())
 }
 
-/// Takes back [`pull_requests_closed`], because the Thread owns an open pull request again.
+/// Takes back [`pull_requests_closed`], because the Thread owns a pull request again that is open,
+/// or may be.
 pub fn pull_requests_reopened(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     tx.prepare_cached("UPDATE threads SET pull_requests_closed_at = NULL WHERE id = ?1")?
         .execute([thread_id.as_str()])?;

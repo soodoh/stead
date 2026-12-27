@@ -103,10 +103,14 @@ impl World {
     }
 
     fn start(&self) -> Running<'_> {
+        self.start_with(self.home.options())
+    }
+
+    fn start_with(&self, options: Options) -> Running<'_> {
         let steady = self.home.start(Options {
             requests: Arc::new(SteadyRequests),
             github_api: self.github.url.clone(),
-            ..self.home.options()
+            ..options
         });
         let (client, _) = self.home.connect();
         let index = client.subscribe_environment_index();
@@ -626,6 +630,8 @@ fn a_thread_is_archived_only_for_the_last_open_pull_request_that_it_owns() {
     steady.card_in(&thread, 1, PullRequestState::Merged);
     assert_eq!(steady.to_archive(&thread), None);
 
+    // One that isn't there can't be open, so it holds nothing back.
+    steady.link_by_hand(&thread, &url(404));
     // Closing without merging counts too.
     let closed = json!({ "state": "closed", "closed_at": LATER });
     world.github.change(REPO, 2, closed);
@@ -634,7 +640,17 @@ fn a_thread_is_archived_only_for_the_last_open_pull_request_that_it_owns() {
     let closed_at = Some(at("2023-11-14T22:30:00.000Z"));
     assert_eq!(steady.to_archive(&thread), closed_at);
 
-    // Opening it again takes that back.
+    // Another one that the owner links takes that back, until it closes too.
+    world.github.open(REPO, 3, "stranger:three");
+    steady.link_by_hand(&thread, &url(3));
+    assert_eq!(steady.to_archive(&thread), None);
+    steady.card_in(&thread, 3, PullRequestState::Open);
+    world.github.merge(REPO, 3, LATER);
+    steady.pass(1);
+    steady.card_in(&thread, 3, PullRequestState::Merged);
+    assert_eq!(steady.to_archive(&thread), closed_at);
+
+    // So does opening one again.
     let reopened = json!({ "state": "open", "closed_at": null });
     world.github.change(REPO, 2, reopened);
     steady.pass(1);
@@ -780,6 +796,31 @@ fn a_pull_request_from_a_fork_is_found_in_the_upstream_repository() {
     let card = steady.card_in(&thread, 12, PullRequestState::Open);
     assert_eq!(card.repository, "up/stead");
     assert!(card.owned);
+}
+
+#[test]
+fn a_checkout_of_a_forks_pull_request_is_found_with_the_token_in_the_environment() {
+    let world = World::without_login();
+    world.github.open(REPO, 21, "stranger:fix/typo");
+    let variables = world.home.variables();
+    let steady = world.start_with(Options {
+        variables: Arc::new(move |name| match name {
+            "GH_TOKEN" => Some(TOKEN.into()),
+            _ => variables(name),
+        }),
+        ..world.home.options()
+    });
+    steady.add_project();
+    let thread = steady.create(WorkspaceStrategy::NewWorktree {
+        base: None,
+        branch: None,
+    });
+    // As `gh pr checkout` leaves it.
+    let worktree = Path::new(&thread.cwd);
+    let fork = "https://github.com/stranger/stead.git";
+    git(worktree, &["config", "branch.fix/typo.remote", fork]);
+    git(worktree, &["checkout", "-q", "-b", "fix/typo"]);
+    assert!(steady.card_in(&thread, 21, PullRequestState::Open).owned);
 }
 
 #[test]
