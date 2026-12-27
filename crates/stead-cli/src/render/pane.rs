@@ -13,7 +13,7 @@ use super::{border, copy_mode, draw_vertical, horizontal, spread};
 use crate::app::{CopySource, PaneState, ViewState};
 use crate::geometry::PlacedPane;
 use crate::keymap::{Action, Context};
-use crate::text::one_line;
+use crate::text::{counted, one_line};
 
 /// The size of a View in a Pane, if there is room for one.
 pub(super) fn view_size(placed: &PlacedPane) -> Option<TerminalSize> {
@@ -35,6 +35,17 @@ fn with_end(inner: Rect) -> (Rect, Rect) {
     (screen, end)
 }
 
+/// That what shows of a Terminal is scrolled back, and how far, if it is.
+pub(super) fn scrolled_back(state: PaneState<'_>) -> Option<String> {
+    let mirror = match state {
+        PaneState::Running(mirror) => mirror,
+        PaneState::Ended { mirror, .. } => mirror?,
+        PaneState::Attaching | PaneState::NotAttachable(_) => return None,
+    };
+    let lines = mirror.scrolled() as usize;
+    (lines > 0).then(|| format!("scrolled up {}", counted(lines, "line")))
+}
+
 /// Draws the Pane of this Terminal.
 pub(super) fn draw(
     frame: &mut Frame<'_>,
@@ -54,6 +65,7 @@ pub(super) fn draw(
             let status = copy_mode::status(copying, edge.width.saturating_sub(6).into(), 0);
             Line::from([vec![" ".into()], status, vec![" ".into()]].concat())
         }
+        state if let Some(scrolled) = scrolled_back(state) => format!(" {scrolled} ").into(),
         PaneState::Ended { .. } => " ended ".into(),
         PaneState::NotAttachable(_) => " not attachable ".into(),
         PaneState::Running(mirror) if Some(mirror.size()) != view_size(placed) => {

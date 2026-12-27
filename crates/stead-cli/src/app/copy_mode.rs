@@ -7,7 +7,7 @@ use ratatui::crossterm::event::KeyEvent;
 use stead_protocol::terminal::TerminalId;
 
 use super::{App, Effect, Focus, PaneState, ViewState};
-use crate::copy_mode::{CopyMode, LineSource, Outcome, Search};
+use crate::copy_mode::{CopyMode, LineSource, Outcome, Position, Search};
 use crate::render;
 use crate::render::conversation;
 
@@ -68,6 +68,21 @@ impl App {
             }
             None => CopySource::Conversation,
         };
+        if !self.enter_copy_mode(on, back, None) {
+            self.set_focus(back);
+            self.inform("There is nothing to copy yet".to_owned());
+        }
+    }
+
+    /// Starts copy mode on the lines of `on`, and returns false if there are none. For the mouse,
+    /// a Terminal gives only the lines that show and up to `reach` around them, and the cursor
+    /// starts at the left, so that nothing moves sideways under the mouse.
+    pub(super) fn enter_copy_mode(
+        &mut self,
+        on: CopySource,
+        back: Focus,
+        reach: Option<u32>,
+    ) -> bool {
         let view = self.view();
         let size = render::copy_mode_size(&view, self.size, &on);
         let started: Option<Result<(Box<dyn LineSource>, _), _>> = match &on {
@@ -77,7 +92,7 @@ impl App {
                     mirror: Some(mirror),
                     ..
                 } => {
-                    let lines = mirror.lines(size.height);
+                    let lines = mirror.lines_around(size.height, reach.unwrap_or(u32::MAX));
                     Some(lines.map(|(lines, start)| (Box::new(lines) as _, start)))
                 }
                 _ => None,
@@ -88,7 +103,13 @@ impl App {
             }
         };
         match started {
-            Some(Ok((lines, start))) => {
+            Some(Ok((lines, mut start))) => {
+                if reach.is_some() {
+                    start.cursor = Position {
+                        line: start.top,
+                        column: 0,
+                    };
+                }
                 let mode = CopyMode::new(&*lines, size, start);
                 self.copying = Some(Copying {
                     on,
@@ -96,12 +117,13 @@ impl App {
                     mode,
                     back,
                 });
+                true
             }
-            Some(Err(error)) => self.fail(error.to_string()),
-            None => {
-                self.set_focus(back);
-                self.inform("There is nothing to copy yet".to_owned());
+            Some(Err(error)) => {
+                self.fail(error.to_string());
+                true
             }
+            None => false,
         }
     }
 
@@ -117,6 +139,11 @@ impl App {
             return Vec::new();
         };
         let outcomes = copying.mode.key(&*copying.lines, key);
+        self.carry_out_copy_mode(outcomes)
+    }
+
+    /// Carries out what copy mode wants done.
+    pub(super) fn carry_out_copy_mode(&mut self, outcomes: Vec<Outcome>) -> Vec<Effect> {
         let mut effects = Vec::new();
         for outcome in outcomes {
             match outcome {

@@ -79,6 +79,7 @@ use pace::Pace;
 use pages::PageState;
 use pages::route::{PageRoute, PageTab};
 pub(crate) use pointer::Hit;
+use pointer::{Click, ProgramPress, Selecting};
 pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
 use resize::{BorderDrag, resize_of};
@@ -585,6 +586,12 @@ pub struct App {
     resizing: bool,
     /// The border that the mouse holds.
     drag: Option<BorderDrag>,
+    /// The buttons of the mouse that a program has.
+    program_press: Option<ProgramPress>,
+    /// The left button, while it is held on what can be selected.
+    selecting: Option<Selecting>,
+    /// The last press on what can be selected, which another one may make a double click.
+    last_click: Option<Click>,
     /// The colours of the terminal that `stead` runs in, once it has told them.
     palette: Option<TerminalPalette>,
     /// The requests Steady hasn't answered.
@@ -678,6 +685,9 @@ impl App {
             copying: None,
             resizing: false,
             drag: None,
+            program_press: None,
+            selecting: None,
+            last_click: None,
             palette: None,
             unanswered: BTreeMap::new(),
             project: None,
@@ -1468,6 +1478,8 @@ impl App {
         self.awaited_pane = None;
         self.resizing = false;
         self.drag = None;
+        self.program_press = None;
+        self.selecting = None;
         self.tab = OpenTab::default();
         self.tabs.clear();
         let composer = std::mem::take(&mut self.composer);
