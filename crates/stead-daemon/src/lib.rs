@@ -11,6 +11,7 @@
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`settings`]: `steady.toml`, its schema, its hot reload and its edits, and the secret store;
 //! - [`threads`]: the requests on Threads;
+//! - [`needs_you`]: what waits on the user, and its Environment index records;
 //! - [`terminals`]: Terminals, PTY holders, sizing, palette propagation and Restart;
 //! - [`view_activity`]: in-memory tracking of open Views across connected clients;
 //! - [`worktrees`]: where new Threads work, and making, setting up and naming Worktrees;
@@ -41,6 +42,7 @@ pub mod listener;
 pub mod lock;
 pub mod logging;
 pub mod mapper;
+pub mod needs_you;
 pub mod paths;
 pub mod prices;
 pub mod profile;
