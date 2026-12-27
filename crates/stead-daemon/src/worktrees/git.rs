@@ -1,6 +1,7 @@
 //! What Steady has git do for Worktrees. Each error is a message for the user.
 
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +26,15 @@ pub struct Git<'a> {
     pub home: Option<&'a OsStr>,
     /// Whether Steady is stopping, which cuts git short.
     pub is_stopping: &'a dyn Fn() -> bool,
+}
+
+/// What a Worktree is on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Head {
+    /// This branch.
+    Branch(String),
+    /// This commit, without a branch, as in the middle of a rebase.
+    Commit(String),
 }
 
 /// Where a new Worktree starts.
@@ -195,44 +205,55 @@ impl Git<'_> {
         self.run(self.repo, &args, CHECKOUT_TIMEOUT).map(drop)
     }
 
-    /// Makes the missing Worktree at `path` again, on `branch`.
-    pub fn add_again(&self, path: &Path, branch: &str) -> Result<(), String> {
-        let path = utf8(path)?;
+    /// Makes the missing Worktree at `path` again, on `head`. What an earlier try left there goes.
+    pub fn add_again(&self, path: &Path, head: &Head) -> Result<(), String> {
         // Git still has the missing one on record, and would refuse to make another. Pruning would
         // forget every other missing Worktree too, and which branch it was on.
-        let _ = self.query(&["worktree", "remove", "--force", "--", path]);
-        let args = ["worktree", "add", "--", path, branch];
+        let _ = self.remove(path);
+        let path = utf8(path)?;
+        let args = match head {
+            Head::Branch(branch) => vec!["worktree", "add", "--", path, branch],
+            Head::Commit(commit) => vec!["worktree", "add", "--detach", "--", path, commit],
+        };
+        self.run(self.repo, &args, CHECKOUT_TIMEOUT).map(drop)
+    }
+
+    /// Removes a Worktree that nobody works in, whatever is in it.
+    pub fn remove(&self, path: &Path) -> Result<(), String> {
+        // Twice, because git keeps one locked that it was stopped from making.
+        let args = ["worktree", "remove", "-f", "-f", "--", utf8(path)?];
         self.run(self.repo, &args, CHECKOUT_TIMEOUT).map(drop)
     }
 
     /// Removes a Worktree that nobody has used, with its branch.
     pub fn discard(&self, path: &Path, branch: &str) -> Result<(), String> {
-        let args = ["worktree", "remove", "--force", "--", utf8(path)?];
-        let removed = self.run(self.repo, &args, CHECKOUT_TIMEOUT);
+        if self.remove(path).is_err() && path.exists() {
+            // Git was stopped before it had it on record.
+            fs::remove_dir_all(path)
+                .map_err(|error| format!("cannot remove `{}`: {error}", path.display()))?;
+            let _ = self.remove(path);
+        }
         if self.has_branch(branch) {
             self.run(self.repo, &["branch", "-D", "--", branch], QUERY_TIMEOUT)?;
         }
-        // Git may have failed before it had made any of it.
-        if path.exists() {
-            removed.map(drop)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
-    /// The branch that the Worktree at `path` is on, which git remembers even when the directory is
-    /// missing. There is none in the middle of a rebase, or on a commit without a branch.
-    pub fn branch_at(&self, path: &Path) -> Option<String> {
+    /// What the Worktree at `path` is on, which git remembers even when the directory is missing.
+    pub fn head_at(&self, path: &Path) -> Option<Head> {
         let list = self.query(&["worktree", "list", "--porcelain"])?;
         let path = path.to_str()?;
-        list.split("\n\n")
-            .find(|entry| {
-                let found = entry.lines().next();
-                found.and_then(|line| line.strip_prefix("worktree ")) == Some(path)
-            })?
-            .lines()
-            .find_map(|line| line.strip_prefix("branch refs/heads/"))
-            .map(str::to_owned)
+        let entry = list.split("\n\n").find(|entry| {
+            let first = entry.lines().next();
+            first.and_then(|line| line.strip_prefix("worktree ")) == Some(path)
+        })?;
+        let field = |name: &str| entry.lines().find_map(|line| line.strip_prefix(name));
+        if let Some(branch) = field("branch refs/heads/") {
+            return Some(Head::Branch(branch.to_owned()));
+        }
+        // Git writes zeros at first for one that it is making.
+        let commit = field("HEAD ").filter(|commit| commit.bytes().any(|byte| byte != b'0'));
+        commit.map(|commit| Head::Commit(commit.to_owned()))
     }
 
     /// Renames a branch, in the Worktree that is on it too.

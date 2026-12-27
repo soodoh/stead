@@ -984,6 +984,7 @@ fn terminal_placement_worktree_setup_on_exit_close_and_explicit_close_mutate_lay
         .spawn_worktree_setup(SpawnWorktreeSetup {
             project_id: project_id.clone(),
             thread_id: Some(thread_id.clone()),
+            worktree_id: None,
             cwd: repo.clone(),
             command: "echo setup-done; exit 0".to_owned(),
             on_exit: TerminalOnExit::Keep,

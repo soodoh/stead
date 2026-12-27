@@ -37,12 +37,13 @@ use crate::paths::Paths;
 use crate::profile::{ProfileSource, Profiles, expand_home};
 use crate::projects::{Clones, git as project_git};
 use crate::random;
+use crate::settings::Settings;
 use crate::settings::sections::{self, NewWorkspace};
 use crate::terminals::{SpawnWorktreeSetup, Terminals};
 use crate::threads::{self, index, refuse};
 use crate::upgrade::Upgrader;
 
-use git::Git;
+use git::{Git, Head};
 
 /// The longest part of a branch's name that comes from a title or a caller, in characters.
 const MAX_SLUG_LEN: usize = 40;
@@ -276,7 +277,7 @@ impl Worktrees {
         let free = self.with_git(&new.repo, |git| {
             (0..NAME_ATTEMPTS).find_map(|_| {
                 let branch = branch_name(&settings.branch_prefix, named.as_deref())?;
-                let path = parent.join(slug_of_branch(&branch));
+                let path = parent.join(hyphenated(&branch));
                 (!git.has_branch(&branch) && !path.exists()).then_some((branch, path))
             })
         });
@@ -341,18 +342,22 @@ impl Worktrees {
         }
     }
 
-    /// Removes a Worktree that nobody has used, and forgets it unless it can't be removed.
+    /// Removes a Worktree that nobody has used, and forgets it once it is gone. What can't be removed
+    /// now, the next Steady tries again.
     fn discard(&self, id: i64, unused: &StoredWorktree) -> rusqlite::Result<()> {
         let path = Path::new(&unused.path);
         let discarded = self.with_git(&unused.repo, |git| git.discard(path, &unused.branch));
+        // Git does nothing any more once Steady is stopping, and says nothing true either.
+        if self.requests().is_stopping() {
+            return Ok(());
+        }
         if let Err(reason) = discarded {
             tracing::warn!(
                 path = unused.path,
                 reason,
                 "cannot remove an unused Worktree"
             );
-            // The next Steady tries again, unless there is nothing left to remove.
-            if path.exists() && Path::new(&unused.repo).exists() {
+            if Path::new(&unused.repo).exists() {
                 return Ok(());
             }
         }
@@ -418,72 +423,146 @@ impl Worktrees {
         })
     }
 
-    /// Makes the Worktree again that `dir` is in, if both are gone. `thread_id` is the Thread that
-    /// is to work there. Its setup command then runs again too, since it is as empty as a new one.
-    /// The error is why there is no Worktree, for the user.
+    /// Makes the Worktree again that `dir` is in, if its directory is gone, or a Steady was stopped
+    /// while it did so. `thread_id` is the Thread that is to work there. The setup command then runs
+    /// again too, since the Worktree is as empty as a new one. The error is why there is no Worktree,
+    /// for the user, unless Steady is stopping: then the next one goes on with it.
     ///
     /// The caller holds off an upgrade meanwhile.
     pub fn bring_back(&self, thread_id: Option<&ThreadId>, dir: &Path) -> Result<(), String> {
-        if dir.is_dir() {
-            return Ok(());
+        // Looked at before the stage, which changes before git makes any directory.
+        let is_there = dir.is_dir();
+        let find = |connection: &_| db_worktrees::containing(connection, dir);
+        let whole = |worktree: &StoredWorktree| worktree.stage != Stage::BringingBack;
+        match self.context.database.read(find).map_err(database_failed)? {
+            None => return Ok(()),
+            Some(worktree) if is_there && whole(&worktree) => return Ok(()),
+            Some(_) => {}
         }
-        let database = &self.context.database;
-        let failed = |error: rusqlite::Error| format!("the database failed: {error}");
         let _bringing_back = self
             .bringing_back
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let worktree = database
-            .read(|connection| db_worktrees::containing(connection, dir))
-            .map_err(failed)?;
-        let Some(worktree) = worktree else {
-            return Ok(());
-        };
-        let path = PathBuf::from(&worktree.path);
-        if path.exists() {
-            return Ok(());
+        // Someone else may have done it meanwhile.
+        match self.context.database.read(find).map_err(database_failed)? {
+            Some(worktree) if !whole(&worktree) || !Path::new(&worktree.path).exists() => {
+                self.make_again(thread_id, worktree)
+            }
+            _ => Ok(()),
         }
-        let branch = self.with_git(&worktree.repo, |git| {
-            // The agent can have changed to another one.
-            let branch = git.branch_at(&path).unwrap_or(worktree.branch.clone());
-            git.add_again(&path, &branch)
-                .map(|()| branch)
-                .map_err(|reason| {
-                    format!(
-                        "the Worktree at `{}` is gone, and can't be made again: {reason}",
-                        worktree.path
-                    )
-                })
-        })?;
-        tracing::info!(
-            path = worktree.path,
-            branch,
-            "made a missing Worktree again"
-        );
-        let stage = self.first_stage(&worktree.repo);
-        let (now, profiles) = ((self.context.clock)(), self.context.profiles.current());
-        let thread_id = thread_id.cloned();
-        database
-            .write(move |tx| {
-                let is_named = worktree.is_named || branch != worktree.branch;
-                db_worktrees::set_branch(tx, worktree.id, &branch, is_named)?;
-                let setup_thread = thread_id.or(worktree.setup_thread_id);
-                db_worktrees::set_setup_thread(tx, worktree.id, setup_thread.as_ref())?;
-                for thread_id in db_worktrees::threads_in(tx, worktree.id)? {
+    }
+
+    /// Goes on with a Worktree that a Steady was stopped from making again, unless someone is at it.
+    fn go_on_bringing_back(&self, worktree: &StoredWorktree) {
+        let _holding_off = self.context.upgrader.hold_off();
+        let Ok(_bringing_back) = self.bringing_back.try_lock() else {
+            // Whoever holds it has the supervisor look again afterwards.
+            return;
+        };
+        let id = worktree.id;
+        let find = |connection: &_| db_worktrees::get(connection, id);
+        let result = match self.context.database.read(find) {
+            Ok(Some(worktree)) if worktree.stage == Stage::BringingBack => {
+                self.make_again(None, worktree)
+            }
+            Ok(_) => Ok(()),
+            Err(error) => Err(database_failed(error)),
+        };
+        if let Err(reason) = result {
+            // The next Turn or Terminal there tries again, and tells the user.
+            tracing::warn!(path = worktree.path, reason, "cannot make a Worktree again");
+        }
+    }
+
+    /// Has git make a missing Worktree again, for the one that holds `bringing_back`.
+    fn make_again(
+        &self,
+        thread_id: Option<&ThreadId>,
+        worktree: StoredWorktree,
+    ) -> Result<(), String> {
+        let StoredWorktree { id, stage, .. } = worktree;
+        let path = PathBuf::from(&worktree.path);
+        let database = &self.context.database;
+        let settle = |stage: Stage| {
+            let (now, profiles) = ((self.context.clock)(), self.context.profiles.current());
+            database.write(move |tx| {
+                db_worktrees::set_detached_at(tx, id, None)?;
+                set_stage(tx, id, stage, &profiles, now)
+            })
+        };
+        let before = if stage == Stage::BringingBack {
+            Stage::Ready
+        } else {
+            let (now, profiles) = ((self.context.clock)(), self.context.profiles.current());
+            let setup_thread = thread_id.cloned().or(worktree.setup_thread_id);
+            let started = database.write(move |tx| {
+                db_worktrees::set_setup_thread(tx, id, setup_thread.as_ref())?;
+                for thread_id in db_worktrees::threads_in(tx, id)? {
                     // It still runs in the directory that was removed.
                     harness_sessions::mark_process_stale(tx, &thread_id)?;
                 }
-                set_stage(tx, worktree.id, stage, &profiles, now)
-            })
-            .map_err(failed)
-    }
+                set_stage(tx, id, Stage::BringingBack, &profiles, now)
+            });
+            started.map_err(database_failed)?;
+            stage
+        };
 
-    /// Where a Worktree of the repository at `repo` starts out, once it is there.
-    fn first_stage(&self, repo: &str) -> Stage {
-        match setup_command(&self.context.profiles.settings.current(), repo) {
-            Some(_) => Stage::SetupDue,
-            None => Stage::Ready,
+        // The agent can have changed to another branch, or to none. This is recorded first, because
+        // git forgets it below.
+        let known = self.with_git(&worktree.repo, |git| git.head_at(&path));
+        let stopping = || self.requests().is_stopping();
+        if stopping() {
+            return Err("Steady is stopping".to_owned());
         }
+        let head = known.unwrap_or_else(|| match &worktree.detached_at {
+            Some(commit) => Head::Commit(commit.clone()),
+            None => Head::Branch(worktree.branch.clone()),
+        });
+        let (branch, detached_at) = match &head {
+            Head::Branch(branch) => (branch.clone(), None),
+            Head::Commit(commit) => (worktree.branch.clone(), Some(commit.clone())),
+        };
+        let is_named = worktree.is_named || branch != worktree.branch;
+        let recorded = database.write(move |tx| {
+            db_worktrees::set_branch(tx, id, &branch, is_named)?;
+            db_worktrees::set_detached_at(tx, id, detached_at.as_deref())
+        });
+        recorded.map_err(database_failed)?;
+
+        let added = self.with_git(&worktree.repo, |git| {
+            git.add_again(&path, &head).inspect_err(|_| {
+                if path.exists() && !stopping() {
+                    let _ = git.remove(&path);
+                }
+            })
+        });
+        match added {
+            Ok(()) => {
+                tracing::info!(path = worktree.path, ?head, "made a missing Worktree again");
+                let settings = self.context.profiles.settings.current();
+                settle(first_stage(&settings, &worktree.repo)).map_err(database_failed)
+            }
+            Err(reason) if stopping() => Err(reason),
+            Err(reason) => {
+                settle(before).map_err(database_failed)?;
+                Err(format!(
+                    "the Worktree at `{}` is gone, and can't be made again: {reason}",
+                    worktree.path
+                ))
+            }
+        }
+    }
+}
+
+fn database_failed(error: rusqlite::Error) -> String {
+    format!("the database failed: {error}")
+}
+
+/// Where a Worktree of the repository at `repo` starts out, once its directory is there.
+fn first_stage(settings: &Settings, repo: &str) -> Stage {
+    match setup_command(settings, repo) {
+        Some(_) => Stage::SetupDue,
+        None => Stage::Ready,
     }
 }
 
@@ -500,10 +579,7 @@ pub fn adopt(
     if let (Some(thread_id), Some(stale_base)) = (thread_id, &made.stale_base) {
         threads::add_notice(tx, thread_id, NoticeLevel::Warning, stale_base, now)?;
     }
-    let stage = match setup_command(profiles.settings(), &made.repo) {
-        Some(_) => Stage::SetupDue,
-        None => Stage::Ready,
-    };
+    let stage = first_stage(profiles.settings(), &made.repo);
     set_stage(tx, made.id, stage, profiles, now)
 }
 
@@ -535,15 +611,8 @@ pub fn retry_setup(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let worktree = match failed_setup(tx, thread_id)? {
-        Ok(worktree) => worktree,
-        Err(refusal) => return Ok(refusal),
-    };
-    db_worktrees::set_setup_thread(tx, worktree.id, Some(thread_id))?;
-    set_stage(tx, worktree.id, Stage::SetupDue, profiles, now)?;
-    db_threads::touch_activity(tx, thread_id, now)?;
-    index::publish(tx, thread_id, profiles, now)?;
-    Ok(Outcome::Result(ResponseBody::ThreadSetupRetried))
+    let retried = ResponseBody::ThreadSetupRetried;
+    leave_failed_setup(tx, thread_id, Stage::SetupDue, retried, profiles, now)
 }
 
 /// Answers `thread_setup_continue`.
@@ -553,35 +622,36 @@ pub fn continue_anyway(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let worktree = match failed_setup(tx, thread_id)? {
-        Ok(worktree) => worktree,
-        Err(refusal) => return Ok(refusal),
-    };
-    set_stage(tx, worktree.id, Stage::Ready, profiles, now)?;
-    db_threads::touch_activity(tx, thread_id, now)?;
-    index::publish(tx, thread_id, profiles, now)?;
-    Ok(Outcome::Result(ResponseBody::ThreadSetupContinued))
+    let continued = ResponseBody::ThreadSetupContinued;
+    leave_failed_setup(tx, thread_id, Stage::Ready, continued, profiles, now)
 }
 
-/// The Worktree of a Thread, if its setup has failed, or the refusal that says it hasn't.
-fn failed_setup(
-    tx: &WriteTx<'_>,
+/// Has the Worktree of a Thread go on to `stage`, if its setup has failed, and gives the `answer`.
+fn leave_failed_setup(
+    tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-) -> rusqlite::Result<Result<StoredWorktree, Outcome>> {
+    stage: Stage,
+    answer: ResponseBody,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
     if db_threads::state(tx, thread_id)?.is_none() {
         let message = "there is no such Thread";
-        return Ok(Err(refuse(ErrorCode::UnknownThread, message)));
+        return Ok(refuse(ErrorCode::UnknownThread, message));
     }
     let worktree = db_worktrees::of_thread(tx, thread_id)?;
-    let failed = worktree.filter(|worktree| worktree.stage == Stage::SetupFailed);
-    Ok(failed.ok_or_else(|| {
+    let Some(worktree) = worktree.filter(|worktree| worktree.stage == Stage::SetupFailed) else {
         let message = "the setup of the Thread's Worktree hasn't failed";
-        refuse(ErrorCode::SetupNotFailed, message)
-    }))
+        return Ok(refuse(ErrorCode::SetupNotFailed, message));
+    };
+    db_worktrees::set_setup_thread(tx, worktree.id, Some(thread_id))?;
+    db_threads::touch_activity(tx, thread_id, now)?;
+    set_stage(tx, worktree.id, stage, profiles, now)?;
+    Ok(Outcome::Result(answer))
 }
 
 /// The command that sets up the Worktrees of the repository at `repo`, if it has one.
-fn setup_command(settings: &crate::settings::Settings, repo: &str) -> Option<String> {
+fn setup_command(settings: &Settings, repo: &str) -> Option<String> {
     let settings = settings.for_project::<sections::Worktree>(repo);
     let command = settings.setup_command.as_ref();
     command
@@ -603,7 +673,7 @@ fn branch_name(prefix: &str, named: Option<&str>) -> Option<String> {
 
 /// The part of a branch's name that `text` comes to, if it has any letter or digit for one.
 fn slug(text: &str) -> Option<String> {
-    let mut slug = slug_of_branch(text);
+    let mut slug = hyphenated(text);
     if slug.len() > MAX_SLUG_LEN {
         // At the end of a word, if there is one.
         let cut = slug[..=MAX_SLUG_LEN].rfind('-').unwrap_or(MAX_SLUG_LEN);
@@ -612,10 +682,10 @@ fn slug(text: &str) -> Option<String> {
     (!slug.is_empty()).then_some(slug)
 }
 
-/// `branch` as the name of a directory: its letters and digits, in lowercase, with a `-` between
-/// its words.
-fn slug_of_branch(branch: &str) -> String {
-    let words = branch.split(|character: char| !character.is_ascii_alphanumeric());
+/// The letters and digits of `text`, in lowercase, with a `-` between its words. A branch's name
+/// becomes the name of its directory like this.
+fn hyphenated(text: &str) -> String {
+    let words = text.split(|character: char| !character.is_ascii_alphanumeric());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
     words.join("-").to_ascii_lowercase()
 }
@@ -734,12 +804,19 @@ impl Work {
     /// Does everything that is due.
     fn look(&self) -> rusqlite::Result<()> {
         let database = &self.worktrees.context.database;
-        for mut worktree in database.read(db_worktrees::all)? {
-            if worktree.stage == Stage::SetupDue {
-                self.set_up(&mut worktree)?;
+        for worktree in database.read(db_worktrees::all)? {
+            if self.worktrees.requests().is_stopping() {
+                return Ok(());
             }
-            // The Terminal may have ended before anyone knew what it was for.
-            if matches!(worktree.stage, Stage::SettingUp | Stage::SetupFailed) {
+            if worktree.stage == Stage::BringingBack {
+                self.worktrees.go_on_bringing_back(&worktree);
+                // The commit that ends it has the supervisor look again.
+                continue;
+            }
+            if worktree.stage == Stage::SetupDue {
+                self.set_up(&worktree)?;
+            }
+            if worktree.stage == Stage::SettingUp {
                 self.check_setup(&worktree)?;
             }
             if !worktree.is_named && worktree.stage != Stage::Making {
@@ -750,7 +827,7 @@ impl Work {
     }
 
     /// Starts the setup command.
-    fn set_up(&self, worktree: &mut StoredWorktree) -> rusqlite::Result<()> {
+    fn set_up(&self, worktree: &StoredWorktree) -> rusqlite::Result<()> {
         let context = &self.worktrees.context;
         let settings = context.profiles.settings.current();
         let Some(command) = setup_command(&settings, &worktree.repo) else {
@@ -775,6 +852,7 @@ impl Work {
         let spawned = self.terminals.spawn_worktree_setup(SpawnWorktreeSetup {
             project_id: project.id,
             thread_id,
+            worktree_id: Some(worktree.id),
             cwd: PathBuf::from(&worktree.path),
             command,
             on_exit: TerminalOnExit::Keep,
@@ -783,21 +861,12 @@ impl Work {
             on_ended: None,
         });
         match spawned {
-            Ok(terminal) => {
-                let id = worktree.id;
-                worktree.stage = Stage::SettingUp;
-                worktree.setup_terminal_id = Some(terminal.id.clone());
-                context.database.write(move |tx| {
-                    db_worktrees::set_setup_terminal(tx, id, &terminal.id)?;
-                    db_worktrees::set_stage(tx, id, Stage::SettingUp)
-                })
-            }
+            Ok(_) => Ok(()),
             Err(error) => self.settle(worktree, Err(error.message)),
         }
     }
 
-    /// Goes on once the setup command has ended. One that the user ran again by hand after it had
-    /// failed counts when it succeeds.
+    /// Goes on once the setup command has ended.
     fn check_setup(&self, worktree: &StoredWorktree) -> rusqlite::Result<()> {
         let Some(terminal_id) = &worktree.setup_terminal_id else {
             return Ok(());
@@ -808,7 +877,6 @@ impl Work {
             Some(TerminalState::Ended {
                 reason: TerminalEndReason::Exited { code: 0 },
             }) => Ok(()),
-            _ if worktree.stage == Stage::SetupFailed => return Ok(()),
             Some(TerminalState::Ended { reason }) => Err(describe(&reason)),
             Some(_) => return Ok(()),
             None => Err("its Terminal was closed".to_owned()),
@@ -824,10 +892,15 @@ impl Work {
     ) -> rusqlite::Result<()> {
         let context = &self.worktrees.context;
         let (now, profiles) = ((context.clock)(), context.profiles.current());
-        let id = worktree.id;
+        let (id, stage) = (worktree.id, worktree.stage);
+        let terminal_id = worktree.setup_terminal_id.clone();
         context.database.write(move |tx| {
-            // The user can have said meanwhile to go on without it.
-            if db_worktrees::get(tx, id)?.is_none_or(|it| it.stage == Stage::Ready) {
+            // Its directory can have gone meanwhile, and have been made again. Then this is about the
+            // setup of the one before.
+            let is_current = db_worktrees::get(tx, id)?.is_some_and(|current| {
+                (current.stage, current.setup_terminal_id) == (stage, terminal_id)
+            });
+            if !is_current {
                 return Ok(());
             }
             let Err(reason) = result else {
@@ -857,7 +930,9 @@ impl Work {
         let branch = {
             let _holding_off = context.upgrader.hold_off();
             self.worktrees.with_git(&worktree.repo, |git| {
-                let current = git.branch_at(Path::new(&worktree.path))?;
+                let Head::Branch(current) = git.head_at(Path::new(&worktree.path))? else {
+                    return None;
+                };
                 // The agent chose another one, or others know it by this name.
                 if current != *old || git.is_pushed(old) {
                     return Some(current);

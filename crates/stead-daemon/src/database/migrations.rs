@@ -480,6 +480,8 @@ pub const MIGRATIONS: &[&str] = &[
         path TEXT NOT NULL UNIQUE,
         -- The branch that Steady last knew it to be on.
         branch TEXT NOT NULL,
+        -- The commit that it was on without a branch, while it is made again.
+        detached_at TEXT,
         -- 0 until the branch is named after its Thread's title, unless it got a name at first.
         is_named INTEGER NOT NULL,
         -- How far it is with its setup command (`Stage`), as JSON.

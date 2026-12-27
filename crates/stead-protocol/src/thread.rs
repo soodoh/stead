@@ -239,10 +239,11 @@ pub enum WorkspaceStrategy {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
     },
-    /// In a Worktree that is there already. One that Steady made may be missing from the disk:
-    /// Steady makes it again from its branch.
+    /// In a git worktree of the Project's repository that is there already, whether or not Steady
+    /// made it. A Worktree that Steady made may be missing from the disk: Steady makes it again from
+    /// its branch.
     ExistingWorktree {
-        /// The Worktree's directory: an absolute path on the Environment.
+        /// The worktree's directory: an absolute path on the Environment.
         path: String,
     },
 }

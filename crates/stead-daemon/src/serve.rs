@@ -262,8 +262,8 @@ struct StartedHandles {
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
     // Fields drop in order, so the git status monitor, settings' watcher, the Projects monitor,
-    // the Worktrees supervisor, the Harnesses and the Terminals stop before the database closes, and that before the lock
-    // is released.
+    // the Worktrees supervisor, the Harnesses and the Terminals stop before the database closes,
+    // and that before the lock is released.
     git_status: Option<git_status::Monitor>,
     projects: Option<projects::Monitor>,
     clones: Arc<projects::Clones>,

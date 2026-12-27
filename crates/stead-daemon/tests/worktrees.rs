@@ -124,6 +124,22 @@ impl World {
         self.root.join("data/worktrees/stead")
     }
 
+    /// Has every checkout from now on stop part way for as long as the file that this returns is
+    /// there.
+    fn slow_down_checkouts(&self) -> PathBuf {
+        let gate = self.root.join("slow");
+        fs::write(self.repo.join(".gitattributes"), "slow.txt filter=slow\n").unwrap();
+        fs::write(self.repo.join("slow.txt"), "slow\n").unwrap();
+        fs::write(self.repo.join("z-last.txt"), "last\n").unwrap();
+        git(&self.repo, &["add", "."]);
+        commit(&self.repo, "slow to check out");
+        git(&self.repo, &["push", "-q", "origin", "main"]);
+        let filter = format!("cat; while [ -e '{}' ]; do sleep 0.02; done", utf8(&gate));
+        git(&self.repo, &["config", "filter.slow.smudge", &filter]);
+        fs::write(&gate, "").unwrap();
+        gate
+    }
+
     /// The git worktrees that the repository has, without its own checkout.
     fn linked(&self) -> usize {
         let list = git(&self.repo, &["worktree", "list", "--porcelain"]);
@@ -776,6 +792,7 @@ fn a_workflow_gets_its_worktree_once_that_is_set_up() {
     let new = NewWorktree {
         repo: utf8(&world.repo).to_owned(),
         branch: Some("from a workflow".to_owned()),
+        fetch: Some(false),
         ..NewWorktree::default()
     };
     let made = steady.worktrees().create(&new).unwrap();
@@ -816,9 +833,8 @@ fn a_repeated_request_makes_one_worktree() {
     drop(client);
     let online = Arc::new(AtomicBool::new(true));
     let (client, _) = world.home.connect_while(Arc::clone(&online));
-    // The checkout is slow, so that the connection is gone before there is an answer.
-    let hook = world.repo.join(".git/hooks/post-checkout");
-    common::write_script(&hook, "sleep 0.5");
+    // Steady stops while git makes the Worktree.
+    let slow = world.slow_down_checkouts();
     let request = client.request(RequestBody::ThreadCreate {
         cwd: utf8(&world.repo).to_owned(),
         title: None,
@@ -826,12 +842,63 @@ fn a_repeated_request_makes_one_worktree() {
         workspace: new_worktree(None, None).map(Box::new),
     });
     wait_for("git to start", || (world.linked() == 1).then_some(()));
+    let half_made = git(&world.repo, &["branch", "--list", "stead/*"]);
     online.store(false, Ordering::SeqCst);
     // Every connection drops with the Steady that had them, and the next one is asked again.
     drop(steady);
+    fs::remove_file(slow).unwrap();
     let _steady = world.start();
     online.store(true, Ordering::SeqCst);
     let thread = created(outcome(&client, request));
     assert_eq!(world.linked(), 1);
-    assert!(Path::new(&thread.cwd).is_dir());
+    assert_eq!(git(Path::new(&thread.cwd), &["status", "--porcelain"]), "");
+    let branches = git(&world.repo, &["branch", "--list", "stead/*"]);
+    assert_eq!(branches.lines().count(), 1, "{branches}");
+    assert_ne!(branches, half_made);
+}
+
+#[test]
+fn nobody_works_in_a_worktree_that_is_only_half_there() {
+    let world = World::new();
+    let slow = world.slow_down_checkouts();
+    fs::remove_file(&slow).unwrap();
+    let claude = FakeClaude::install(&world.home, &Scenario::claude().with_turn(says("done")));
+    let (steady, client) = world.start_with_project();
+    let thread = world.create(&client, new_worktree(None, None));
+    fs::remove_dir_all(&thread.cwd).unwrap();
+    fs::write(&slow, "").unwrap();
+
+    // The message has git make it again, and Steady stops part way.
+    let follower = Follower::follow(client, thread.id.clone());
+    follower.send("Go");
+    let half = Path::new(&thread.cwd);
+    wait_for("half a Worktree", || half.is_dir().then_some(()));
+    thread::sleep(Duration::from_millis(300));
+    assert!(claude.launches().is_empty());
+    let thread_id = follower.stop_with(steady);
+    assert!(claude.launches().is_empty());
+
+    // The next one finishes it, and the message is still there.
+    fs::remove_file(&slow).unwrap();
+    let _steady = world.start();
+    let follower = Follower::follow(world.home.connect().0, thread_id);
+    let items = follower.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+    assert_eq!(notices(&follower), []);
+    assert_eq!(git(half, &["status", "--porcelain"]), "");
+    assert!(half.join("z-last.txt").exists());
+}
+
+#[test]
+fn a_missing_worktree_without_a_branch_keeps_its_commits() {
+    let world = World::new();
+    let (_steady, client) = world.start_with_project();
+    let thread = world.create(&client, new_worktree(None, None));
+    git(Path::new(&thread.cwd), &["checkout", "-q", "--detach"]);
+    let work = commit(Path::new(&thread.cwd), "on no branch");
+    fs::remove_dir_all(&thread.cwd).unwrap();
+    let opened = open_terminal(&client, &thread.id);
+    assert!(matches!(opened, Outcome::Result(_)), "{opened:?}");
+    assert_eq!(head(&thread.cwd), work);
+    assert_eq!(branch(&thread.cwd), "");
 }

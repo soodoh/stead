@@ -211,9 +211,7 @@ impl Runner {
                 None => None,
             };
             // Until its Worktree is set up, the Thread's messages wait.
-            let is_due = !outbox::accepted(connection, &self.thread_id)?.is_empty()
-                && !worktrees::holds_back(connection, &self.thread_id)?;
-            Ok((running, is_due))
+            Ok((running, outbox::wants_process(connection, &self.thread_id)?))
         })?;
         let (process, end_if_gone) = match running {
             Some((holder, process)) => match HarnessAdapter::restore(&process.adapter_state) {
@@ -303,7 +301,8 @@ impl Runner {
             worktrees.bring_back(Some(&self.thread_id), Path::new(&thread.cwd))
         };
         if let Err(reason) = brought_back {
-            if self.is_stopping() {
+            // The next Steady goes on with it, and then with the message.
+            if self.context.worktrees.requests().is_stopping() {
                 return Ok(false);
             }
             let problem = format!("Stead couldn't start the Harness: {reason}");

@@ -34,8 +34,9 @@ const SETTINGS_NAME: &str = "steady.toml";
 const SECRETS_NAME: &str = "secrets.json";
 /// Steady's log file name, in the state directory.
 const LOG_NAME: &str = "steady.log";
-/// Directory under runtime holding mode-`0600` `{file}` input files for running Terminals.
+/// Directory under data that Worktrees go in by default.
 const WORKTREES_DIR: &str = "worktrees";
+/// Directory under runtime holding mode-`0600` `{file}` input files for running Terminals.
 const TERMINAL_INPUTS_DIR: &str = "terminal-inputs";
 
 /// The environment variables that place Steady's directories.

@@ -73,6 +73,9 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread, now: Timestamp) -> rusqlite
             "cannot add new Thread to Open items"
         );
     }
+    if thread.title.is_some() {
+        worktrees::thread_titled(tx, &thread.id)?;
+    }
     tx.git_targets_changed();
     Ok(())
 }

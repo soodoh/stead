@@ -64,15 +64,15 @@ pub struct ProjectContext {
     pub profiles: ProfileSource,
     /// Wakes the settings watcher after Project changes.
     pub settings_reloader: SettingsReloader,
-    /// The clones under way.
+    /// The clones and new Threads under way.
     pub clones: Arc<Clones>,
     /// Held off while a clone or a change to `steady.toml` is under way.
     pub upgrader: Arc<Upgrader>,
 }
 
 /// The `project_clone` and `thread_create` requests under way. A repeat of one, on another
-/// connection, waits for it and gets its outcome, and root discovery skips any active clone's destination until the clone
-/// finishes registering its Project.
+/// connection, waits for it and gets its outcome, and root discovery skips any active clone's
+/// destination until the clone finishes registering its Project.
 #[derive(Default)]
 pub struct Clones {
     under_way: Mutex<HashSet<DedupeKey>>,

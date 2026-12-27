@@ -2342,6 +2342,6 @@ base?: string | null,
  */
 branch?: string | null, } | { "type": "existing_worktree", 
 /**
- * The Worktree's directory: an absolute path on the Environment.
+ * The worktree's directory: an absolute path on the Environment.
  */
 path: string, };

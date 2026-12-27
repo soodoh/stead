@@ -19,6 +19,9 @@ use super::{WriteTx, json};
 pub enum Stage {
     /// Git is making it, and nobody uses it yet. One that a Steady left like this is discarded.
     Making,
+    /// Git is making its missing directory again. Until that is whole, nobody may use it, and
+    /// whoever comes next starts over.
+    BringingBack,
     /// Its setup command is to run.
     SetupDue,
     /// Its setup command runs, in its setup Terminal.
@@ -40,6 +43,8 @@ pub struct StoredWorktree {
     pub path: String,
     /// The branch that Steady last knew it to be on.
     pub branch: String,
+    /// The commit that it was on without a branch, while it is [made again](Stage::BringingBack).
+    pub detached_at: Option<String>,
     /// Whether its branch has the name that it keeps. One that hasn't is renamed after the title
     /// of its Thread.
     pub is_named: bool,
@@ -55,7 +60,8 @@ pub struct StoredWorktree {
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "SELECT id, repo, path, branch, is_named, stage, setup_thread_id, setup_terminal_id
+            "SELECT id, repo, path, branch, is_named, stage, setup_thread_id, setup_terminal_id,
+                 detached_at
              FROM worktrees ",
             $rest
         )
@@ -177,6 +183,17 @@ pub fn set_branch(
     Ok(())
 }
 
+/// Records the commit that a Worktree is to be made again on, if it wasn't on a branch.
+pub fn set_detached_at(
+    tx: &mut WriteTx<'_>,
+    id: i64,
+    commit: Option<&str>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE worktrees SET detached_at = ?2 WHERE id = ?1")?
+        .execute(params![id, commit])?;
+    Ok(())
+}
+
 /// Records which Thread gets the Tab of a Worktree's next setup Terminal.
 pub fn set_setup_thread(
     tx: &mut WriteTx<'_>,
@@ -188,15 +205,25 @@ pub fn set_setup_thread(
     Ok(())
 }
 
-/// Records the Terminal that a Worktree's setup command runs in.
-pub fn set_setup_terminal(
+/// Records that a Worktree's setup command runs, in this Terminal. The Terminal is recorded in the
+/// same transaction, so the command never runs twice.
+pub(crate) fn setting_up(
     tx: &mut WriteTx<'_>,
     id: i64,
     terminal_id: &TerminalId,
 ) -> rusqlite::Result<()> {
-    tx.prepare_cached("UPDATE worktrees SET setup_terminal_id = ?2 WHERE id = ?1")?
-        .execute(params![id, terminal_id.as_str()])?;
-    Ok(())
+    let updated = tx
+        .prepare_cached("UPDATE worktrees SET setup_terminal_id = ?2 WHERE id = ?1 AND stage = ?3")?
+        .execute(params![
+            id,
+            terminal_id.as_str(),
+            json::encode(&Stage::SetupDue)?
+        ])?;
+    // Its directory can have gone since, and is being made again. Then it is set up after that.
+    if updated == 0 {
+        return Ok(());
+    }
+    set_stage(tx, id, Stage::SettingUp)
 }
 
 /// Has the Worktrees of the repository at `from` follow it to `to`.
@@ -239,5 +266,6 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<StoredWorktree> {
         stage: json::get(row, 5)?,
         setup_thread_id: row.get::<_, Option<String>>(6)?.map(ThreadId::new),
         setup_terminal_id: row.get::<_, Option<String>>(7)?.map(TerminalId::new),
+        detached_at: row.get(8)?,
     })
 }

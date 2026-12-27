@@ -22,7 +22,7 @@ use std::time::Duration;
 use stead_protocol::thread_log::ThreadId;
 
 use crate::connections::Clock;
-use crate::database::{Database, holders, outbox, worktrees};
+use crate::database::{Database, holders, outbox};
 use crate::paths::Paths;
 use crate::profile::ProfileSource;
 use crate::upgrade::Upgrader;
@@ -349,10 +349,10 @@ impl Supervisor {
             return;
         }
         // What a Worktree that isn't set up holds back goes on once that is.
-        let is_due = self.context.database.read(|connection| {
-            Ok(!outbox::accepted(connection, &thread_id)?.is_empty()
-                && !worktrees::holds_back(connection, &thread_id)?)
-        });
+        let is_due = self
+            .context
+            .database
+            .read(|connection| outbox::wants_process(connection, &thread_id));
         match is_due {
             Ok(false) => {}
             Ok(true) => self.start_runner(thread_id, None),
