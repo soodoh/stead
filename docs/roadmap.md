@@ -63,7 +63,9 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Async questions, which the agent asks while it keeps working | L2, with native Codex | No v1 adapter has them. The Thread log reserves a flag for them | [Agent questions](https://github.com/soodoh/stead/issues/430) |
 | An `ask_user` MCP tool for ACP agents without question forms | L2, when the owner uses such a harness | Claude and agy have their own questions, and the Stead pi extension covers pi. Until then these agents ask in text | [Agent questions](https://github.com/soodoh/stead/issues/430) |
 | Approvals with portable levels, plan mode and Implement | v1 | Workflows use plan mode and approvals. The Shift-Tab cycle came from the views ticket | [Agent loop][28], [Views][37] |
-| Switching model, effort or Harness profile mid-Thread | v1 | The owner switches after usage limits. The continuation key decides native resume or Handoff | [Thread model][25] |
+| Switching model, effort, model options or Harness profile mid-Thread | v1 | The owner switches after usage limits. The continuation key decides native resume or Handoff | [Thread model][25] |
+| **Model options**: switches and choices that only some models have, as the Harness reports them, with defaults in `threads.default_model` | v1 | Each Harness and model has its own. Stead shows what is reported and hides the rest | [Model options][model-options] |
+| A list of each Harness profile's models and effort levels | v1 | Thread options and New thread offer a model before a session exists | [Model options][model-options] |
 | Portable Handoff between harnesses | v1 | Any cross-harness switch needs it | [Thread model][25] |
 | Native session synthesis (starting with Claude ⇄ pi) | L2 | It writes undocumented formats. The adapter seam exists in v1 | [ADR 0006](adr/0006-the-thread-log-is-the-system-of-record.md) |
 | Subagents nested in the parent, with Stop, Background and Steer where the wire allows, otherwise "via parent" | v1 | Code-review subagent pairs are common in the owner's work | [Thread model][25], [Projects placement][29] |
@@ -114,9 +116,11 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | --- | --- | --- | --- |
 | Native Claude (stream-json and control protocol) | v1 | The owner's main harness. It's richer than `claude-agent-acp` | [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
 | Native pi (RPC) | v1 | The owner uses it | [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
+| Claude fast mode and ultracode | v1 | The owner asked for both. Fast mode costs more, so Stead says so and shows when it's really on | [Model options][model-options] |
+| pi fast mode for Anthropic models, through the Stead pi extension | v1 | pi has no setting for it, but its extensions can add it to a request | [Model options][model-options], [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
 | agy (Antigravity) over ACP, with an agy flavor | v1 | The owner uses it. It speaks only ACP v1 | [Harness roster][24] |
 | Generic ACP (v2 with a v1 fallback): Gemini CLI, opencode, Copilot, Grok Build, Cursor, Muse, Kiro, fx, Devin, Factory Droid, Kimi, omp, FreeHand, Amp, Codex through `codex-acp` | v1 | It gives broad coverage at ACP's level for one adapter. All of these speak ACP v1. Muse's ACP mode needs `MUSE_EXPERIMENTAL_ACP=on` in its profile, so it's best effort | [Harness roster][24], [Roadmap gaps][82] |
-| Native Codex (app-server) | L2 | ACP covers it until then | [Harness roster][24] |
+| Native Codex (app-server) | L2 | ACP covers it until then, Fast and Ultrafast speeds included. Service tiers move to the native driver with it | [Harness roster][24] |
 | Native Copilot (SDK), the Copilot steering flavor and other vendor flavors | L2 | ACP covers them until then | [Harness roster][24] |
 | A pi approval extension | L2 | pi runs at full access in v1 | [Harness roster][24] |
 | Native structured output (Codex `outputSchema` first) | L2 | `submit_output` works on every harness | [Agent tools][36] |
@@ -368,3 +372,4 @@ L6 gets its own map. These rows record what it starts from ([Final changes][435]
 [445]: https://github.com/soodoh/stead/issues/445
 [446]: https://github.com/soodoh/stead/issues/446
 [447]: https://github.com/soodoh/stead/issues/447
+[model-options]: https://github.com/soodoh/stead/issues/97#issuecomment-8128792368

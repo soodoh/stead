@@ -106,6 +106,7 @@ actions! {
         Open "open" "Open or choose",
         Fold "fold" "Fold, or unfold a group",
         Close "close" "Close",
+        EditInEditor "edit_in_editor" "Edit in $EDITOR",
         ArchiveOrDeleteThread "archive_or_delete_thread" "Archive or delete the Thread",
         Find "find" "Find in the Thread",
         FindNext "find_next" "Next match, further up",
