@@ -26,6 +26,7 @@ export type PureTest = BinaryName & { test: string };
 // Binaries that are pure single-threaded computation, so that running one again can't end
 // differently: no threads, async tasks, processes, sockets, mutating files, HashMap iteration
 // order, randomness, or wall clock. Each still runs once in check:test and once in check:test-musl.
+// The one exception is stead-harness::opencode, noted beside it below.
 const PURE_BINARIES: BinaryName[] = [
 	// stead-protocol: frame serde, codec, golden files (read-only unless UPDATE_SCHEMA is set),
 	// truncation, wire conventions, and the in-memory ClientSession state machine.
@@ -37,6 +38,7 @@ const PURE_BINARIES: BinaryName[] = [
 		"environment_index_frames",
 		"handshake_frames",
 		"layout_golden",
+		"project_frames",
 		"request_frames",
 		"restart_frames",
 		"stream_frames",
@@ -49,9 +51,13 @@ const PURE_BINARIES: BinaryName[] = [
 	// stead-harness: in-memory adapter state machines, wire parsers, static replay transcripts
 	// (sorted; read-only unless UPDATE_HARNESS_EVENTS is set), model serde, and version notices.
 	// Left stressed: driver (tokio::test + tokio::spawn), adapters (scans src/ on disk), and the
-	// reader/session_check suites (filesystem, temp dirs, clocks, processes, threads).
+	// reader/session_check suites (filesystem, temp dirs, clocks, processes, threads), except
+	// opencode. That one writes SQLite files and reads the wall clock, but each test builds its own
+	// database in its own temp directory and reads it on one thread with no concurrent writer, and
+	// its times are far from the reader's freshness thresholds, so there is no race to find.
 	...[
 		"acp",
+		"acp_catalogue",
 		"acp_replay",
 		"adapter",
 		"claude",
@@ -60,10 +66,18 @@ const PURE_BINARIES: BinaryName[] = [
 		"claude_session",
 		"claude_steers",
 		"model",
+		"opencode",
 		"pi",
 		"pi_replay",
 		"version_notices",
 	].map((name) => ({ package: "stead-harness", name })),
+	// stead-cli: key binding resolution and schema form state, both in memory.
+	...["keymap", "schema_form"].map((name) => ({ package: "stead-cli", name })),
+	// stead-vt: emulators fed bytes on the test's own thread.
+	...["client", "emulator", "vt_fixtures"].map((name) => ({
+		package: "stead-vt",
+		name,
+	})),
 ];
 
 // Individual pure tests inside binaries that are otherwise still stress-run.
