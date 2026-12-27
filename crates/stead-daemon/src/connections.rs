@@ -26,6 +26,7 @@ use stead_protocol::server::{
 use stead_protocol::thread_log::ThreadId;
 
 use crate::database::Database;
+use crate::harness_list::HarnessList;
 use crate::profile::ProfileSource;
 use crate::projects::ProjectContext;
 use crate::random;
@@ -199,6 +200,8 @@ pub struct Context {
     pub view_activity: Arc<ViewActivityTracker>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
+    /// Finds out which Harnesses are installed.
+    pub harness_list: Arc<HarnessList>,
     /// The open connections, which hear of the database's commits.
     pub connections: OpenConnections,
     /// Says when a Harness has answered about a message that is to be taken back.
@@ -251,6 +254,7 @@ impl Sessions {
         let begun = self.begun.clone();
         let withdrawals = Arc::clone(&context.withdrawals);
         let profiles = context.profiles.clone();
+        let harness_list = Arc::clone(&context.harness_list);
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
         let stream = Arc::new(stream);
@@ -309,6 +313,7 @@ impl Sessions {
                     }),
                     withdrawals,
                     profiles,
+                    harness_list,
                     failure: failure.clone(),
                     build,
                     upgrader,

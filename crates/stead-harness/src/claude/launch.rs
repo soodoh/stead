@@ -10,7 +10,7 @@ use crate::event::{Anchor, AnchorKind, NativeSessionId};
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, OutputError, SignInLaunchRequest,
+    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, SignInLaunchRequest,
 };
 
 /// Flags every headless launch needs for the wire this adapter speaks.
@@ -192,6 +192,19 @@ pub(super) fn sign_in(request: &SignInLaunchRequest) -> Result<LaunchSpec, Launc
     let mut spec = base(&request.cwd, &request.profile)?;
     let (name, value) = AGENT_VIEW_OFF;
     spec.env.insert(name.to_owned(), value.to_owned());
+    Ok(spec)
+}
+
+/// `claude --version`, which needs no login.
+pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
+    if request.probe != ProbeKind::Version {
+        return Err(LaunchError::Unsupported(format!(
+            "{:?} probe",
+            request.probe
+        )));
+    }
+    let mut spec = base(&request.cwd, &request.profile)?;
+    spec.args.push("--version".to_owned());
     Ok(spec)
 }
 

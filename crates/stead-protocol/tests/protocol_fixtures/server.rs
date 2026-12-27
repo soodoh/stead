@@ -339,12 +339,12 @@ impl RequestHandler for InMemorySteady {
         &mut self,
         id: u64,
         body: RequestBody,
-        key: DedupeKey,
+        key: Option<DedupeKey>,
         now: Timestamp,
     ) -> Option<RequestBody> {
-        if !matches!(body, RequestBody::ProjectClone { .. }) {
+        let (RequestBody::ProjectClone { .. }, Some(key)) = (&body, key) else {
             return Some(body);
-        }
+        };
         let outcome = self.handle_request(key.principal, body, Some(key), now);
         self.storage.borrow_mut().begun.push_back((id, outcome));
         None

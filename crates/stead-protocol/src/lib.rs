@@ -19,6 +19,7 @@
 //! one about Steady's settings and what changes them, [`project`] holds a Project's metadata,
 //! [`git_status`] holds a Project's or Thread directory's live git status,
 //! [`forge`] holds the pull requests and issues a Thread is linked to,
+//! [`harness`] holds the Harnesses that Steady knows and their profiles,
 //! [`open_items`] holds a Project's open Threads, open Terminals, and per-Thread layouts,
 //! [`thread`] holds a Thread's metadata, [`terminal`] holds what names and measures a Terminal,
 //! and [`server`] holds the server session, the sans-IO state machine that Steady core runs for
@@ -43,6 +44,7 @@ pub mod environment_index;
 pub mod forge;
 pub mod git_status;
 pub mod handshake;
+pub mod harness;
 pub mod keepalive;
 pub mod layout;
 pub mod open_items;

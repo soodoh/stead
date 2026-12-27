@@ -1527,6 +1527,8 @@ fn one_shot_and_usage_probe_specs_and_parsers() {
     ));
 
     profile.home_dir = Some("/home/dev/.gemini".into());
+    // `agy` refuses to start with a flag that only `agy acp` has.
+    profile.extra_args = vec!["--include-default-customizations".to_owned()];
     let usage_spec = adapter
         .probe_launch_spec(&ProbeLaunchRequest {
             cwd: "/work".into(),

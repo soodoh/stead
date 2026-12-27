@@ -22,7 +22,8 @@ use stead_harness::event::{
     SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
-    HeadlessLaunchRequest, LaunchError, LaunchProfile, SignInLaunchRequest,
+    HeadlessLaunchRequest, LaunchError, LaunchProfile, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    SignInLaunchRequest,
 };
 
 /// The message uuids the adapter derives from the command ids `cmd-1` and `cmd-2`: version 5
@@ -140,6 +141,33 @@ fn launch_applies_the_profile_without_letting_it_override_the_wire_flags() {
     // The question model holds Markdown.
     assert_eq!(spec.env[previews], "markdown");
     assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+}
+
+#[test]
+fn the_version_probe_runs_claude_version_and_reads_its_answer() {
+    let mut request = ProbeLaunchRequest {
+        cwd: "/tmp".into(),
+        probe: ProbeKind::Version,
+        profile: LaunchProfile {
+            home_dir: Some("/homes/work".into()),
+            ..LaunchProfile::default()
+        },
+    };
+    let spec = adapter().probe_launch_spec(&request).unwrap();
+    assert_eq!(spec.binary, PathBuf::from("claude"));
+    assert_eq!(spec.args, ["--version"]);
+    assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+    assert_eq!(
+        adapter().parse_probe(ProbeKind::Version, b"2.1.357 (Claude Code)\n"),
+        Ok(ProbeReport::Version {
+            version: "2.1.357".to_owned()
+        })
+    );
+    request.probe = ProbeKind::Usage;
+    assert!(matches!(
+        adapter().probe_launch_spec(&request),
+        Err(LaunchError::Unsupported(_))
+    ));
 }
 
 #[test]

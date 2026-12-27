@@ -19,6 +19,7 @@
 //! - [`forge`]: GitHub: the pull requests and issues that Threads are linked to;
 //! - [`projects`]: Projects, git repository resolution and remote URLs;
 //! - [`profile`]: the Harness profiles;
+//! - [`harness_list`]: which Harnesses are installed, and in which version;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
 //! - [`handoff`]: starting a Harness session where another can't go on;
 //! - [`database`]: the SQLite database, its migrations and its single writer;
@@ -38,6 +39,7 @@ pub mod database;
 pub mod forge;
 pub mod git_status;
 pub mod handoff;
+pub mod harness_list;
 pub mod harnesses;
 pub mod hold;
 pub mod listener;

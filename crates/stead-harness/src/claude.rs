@@ -56,7 +56,7 @@ use crate::event::{
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
-    SignInLaunchRequest,
+    ProbeLaunchRequest, SignInLaunchRequest,
 };
 use crate::request::{OptionId, RequestId};
 use crate::retry::Retry;
@@ -1437,6 +1437,10 @@ impl Adapter for ClaudeAdapter {
 
     fn parse_one_shot(&self, stdout: &[u8]) -> Result<String, OutputError> {
         launch::parse_one_shot(stdout)
+    }
+
+    fn probe_launch_spec(&self, request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
+        launch::probe(request)
     }
 
     fn open_requests(&self) -> Vec<Event> {

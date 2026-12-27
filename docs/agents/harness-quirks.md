@@ -357,4 +357,5 @@ Read in the published packages or tested, as each line is marked. The versions a
 - **fx:** the user's own MCP servers load only with `profileMcpServers: true`, and a second prompt steers only with `_meta: {fx: {steer: true}}`. **[T3]**
 - **fx:** it doesn't forward its Subagents' permission prompts, so they stall in supervised mode. **[T3]**
 - **Kiro:** the user's hooks load only if the client opts in, and a cancel sent just after a prompt can be ignored. **[T3]**
+- **Cursor:** its version is a date with a commit, such as `2026.12.23-045d656`, so it is no semantic version while the month has a leading zero. **[docs]** the installer at `cursor.com/install`
 - **Cursor:** a team's MCP policy can block injected servers. Seen in its SDK, not in ACP. **[T3]**

@@ -293,7 +293,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link";
 
 /**
  * What becomes of a message that is sent while a Thread works.
@@ -352,6 +352,29 @@ export type HandoffReason = "profile_switch" | "fork" | "rewind" | "recovery";
 export type HarnessAnchor = string;
 
 /**
+ * Whether a Harness's binary is on the Environment.
+ */
+export type HarnessBinary = { "type": "found", 
+/**
+ * Where: on PATH, or at the profile's `binary_path`.
+ */
+path: string, 
+/**
+ * The version it says it is. It is left out when Steady couldn't find out.
+ */
+version?: string | null, 
+/**
+ * Whether that is one of the [versions](HarnessInfo::tested_versions) that Stead was
+ * tested with.
+ */
+tested: boolean, } | { "type": "missing", 
+/**
+ * The name that isn't on PATH, or the path that has no program. It is left out for a
+ * Harness that has no binary until a profile names one.
+ */
+looked_for?: string | null, };
+
+/**
  * A slash command or skill that a Thread's running Harness advertises.
  */
 export type HarnessCommand = { 
@@ -376,6 +399,64 @@ argument_hint?: string | null, };
  * Whether a [`HarnessCommand`] is a command or a skill.
  */
 export type HarnessCommandKind = "command" | "skill";
+
+/**
+ * A Harness that Steady knows.
+ */
+export type HarnessInfo = { 
+/**
+ * What settings call it. It is also the slug of the profile that it has by itself.
+ */
+id: string, 
+/**
+ * What people call it.
+ */
+name: string, 
+/**
+ * The binary it goes by on Steady's PATH. Where that is missing, this is the first one that a
+ * profile of it finds, such as at a `binary_path`.
+ */
+binary: HarnessBinary, 
+/**
+ * The versions that Stead was tested with, for people, such as `1.5.0 to 1.6.4`. It is left
+ * out when Stead was tested with none.
+ */
+tested_versions?: string | null, 
+/**
+ * Whether a [`profile_sign_in`](crate::request::RequestBody::ProfileSignIn) can sign in to it.
+ */
+signs_in: boolean, 
+/**
+ * Its profiles: the one it has by itself or the one in the settings that takes that one's
+ * place, then the others in the settings, by their slugs. A profile whose Harness Steady
+ * doesn't know is in no list.
+ */
+profiles: Array<HarnessProfileInfo>, };
+
+/**
+ * A Harness profile of a [`HarnessInfo`].
+ */
+export type HarnessProfileInfo = { 
+/**
+ * Its slug.
+ */
+slug: string, 
+/**
+ * Its name in the settings, if it has one there.
+ */
+name?: string | null, 
+/**
+ * Whether it is in the settings. Otherwise it is the one that the Harness has by itself.
+ */
+configured: boolean, 
+/**
+ * Whether the settings let Threads run under it.
+ */
+enabled: boolean, 
+/**
+ * The binary it runs.
+ */
+binary: HarnessBinary, };
 
 /**
  * The id the Harness gave an approval request or a question. It stays the same when the
@@ -1483,7 +1564,11 @@ value: SecretText, } | { "type": "secret_list" } | { "type": "secret_remove",
 /**
  * Its name.
  */
-name: string, } | { "type": "project_list" } | { "type": "project_resolve", 
+name: string, } | { "type": "harness_list" } | { "type": "profile_sign_in", 
+/**
+ * The profile's slug.
+ */
+profile: string, } | { "type": "project_list" } | { "type": "project_resolve", 
 /**
  * An absolute path to a directory on the Environment.
  */
@@ -1697,7 +1782,16 @@ revision: SettingsRevision, } | { "type": "secret_set" } | { "type": "secret_lis
 /**
  * The secrets' names, in order.
  */
-names: Array<string>, } | { "type": "secret_removed" } | { "type": "project_list", 
+names: Array<string>, } | { "type": "secret_removed" } | { "type": "harness_list", 
+/**
+ * Every Harness: the ones that Stead drives natively, then the agents that speak ACP, and
+ * last the plain `acp` one.
+ */
+harnesses: Array<HarnessInfo>, } | { "type": "profile_sign_in_started", 
+/**
+ * The sign-in Terminal's id.
+ */
+terminal_id: TerminalId, } | { "type": "project_list", 
 /**
  * Every Project, in the order they were added in.
  */

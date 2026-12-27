@@ -6,7 +6,8 @@ use std::path::Path;
 use stead_harness::agy::{AgyAdapter, AgyReader};
 use stead_harness::catalogue::{Harness, Protocol};
 use stead_harness::launch::{
-    HeadlessLaunchRequest, HeadlessSession, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    HeadlessLaunchRequest, HeadlessSession, LaunchProfile, ProbeKind, ProbeLaunchRequest,
+    ProbeReport, SignInLaunchRequest,
 };
 use stead_harness::reader::ReaderError;
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
@@ -78,13 +79,33 @@ pub fn new_session(protocol: Protocol) -> io::Result<HeadlessSession> {
 /// What an adapter for this Harness supports, whatever the session, and what it can set when it
 /// launches.
 pub fn supported(harness: &Harness) -> (Capabilities, LaunchSettings) {
-    let session = HeadlessSession::New { session_id: None };
-    let adapter = HarnessAdapter::new(harness, Path::new("/"), &session);
-    let adapter = adapter.expect("every adapter can start a session in the root directory");
-    with!(&adapter, it => (it.static_capabilities(), it.launch_settings()))
+    let adapter = HarnessAdapter::without_session(harness);
+    (adapter.static_capabilities(), adapter.launch_settings())
+}
+
+/// The versions of this Harness that Stead was tested with.
+pub fn tested_versions(harness: &Harness) -> TestedVersionRange {
+    HarnessAdapter::without_session(harness).tested_versions()
+}
+
+/// Whether this Harness has a TUI that Stead can start to sign in.
+pub fn signs_in(harness: &Harness) -> bool {
+    let request = SignInLaunchRequest {
+        cwd: "/".into(),
+        profile: LaunchProfile::default(),
+    };
+    let spec = HarnessAdapter::without_session(harness).sign_in_launch_spec(&request);
+    !matches!(spec, Err(LaunchError::Unsupported(_)))
 }
 
 impl HarnessAdapter {
+    /// An adapter for what has nothing to do with any session, such as asking for the version.
+    pub fn without_session(harness: &Harness) -> Self {
+        let session = HeadlessSession::New { session_id: None };
+        Self::new(harness, Path::new("/"), &session)
+            .expect("every adapter can start a session in the root directory")
+    }
+
     /// The adapter for a new process, which opens `session` in `cwd`.
     pub fn new(
         harness: &Harness,
@@ -234,6 +255,14 @@ impl HarnessAdapter {
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         with!(self, adapter => adapter.headless_launch_spec(request))
+    }
+
+    /// [`Adapter::sign_in_launch_spec`].
+    pub fn sign_in_launch_spec(
+        &self,
+        request: &SignInLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        with!(self, adapter => adapter.sign_in_launch_spec(request))
     }
 
     /// [`Adapter::probe_launch_spec`].

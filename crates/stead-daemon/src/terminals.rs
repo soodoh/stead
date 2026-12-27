@@ -51,6 +51,8 @@ use crate::database::{
     Database, WriteTx, dedupe, projects as db_projects, threads as db_threads,
     worktrees as db_worktrees,
 };
+use crate::harness_list::HarnessList;
+use crate::harnesses;
 use crate::paths::Paths;
 use crate::profile::{ProfileSource, expand_home};
 use crate::random;
@@ -60,7 +62,6 @@ use crate::worktrees::{Worktrees, worktree_failed};
 
 mod open;
 mod parked;
-mod reprobe;
 mod runner;
 
 use open::{
@@ -102,6 +103,8 @@ pub struct Context {
     pub upgrader: Arc<Upgrader>,
     /// Makes a missing Worktree again that a Terminal is to open in.
     pub worktrees: Arc<Worktrees>,
+    /// Told when a sign-in Terminal has ended.
+    pub harness_list: Arc<HarnessList>,
 }
 
 /// Parameters to spawn a new Terminal through a PTY holder.
@@ -156,22 +159,13 @@ pub struct SpawnWorktreeSetup {
     pub on_ended: Option<OnEnded>,
 }
 
-/// Parameters to spawn a sign-in Terminal for a Harness profile.
-///
-/// The Terminal is always ephemeral, belongs to no Project or Thread, never enters Open items,
-/// ends when its Harness TUI exits or after 10 minutes with no View attached (whichever comes
-/// first), and triggers Steady's Harness profile re-probe when it ends.
-pub struct SpawnSignIn {
-    /// The Harness profile slug to re-probe once the sign-in Terminal ends.
-    pub profile_slug: String,
-    /// Launch working directory (must be an existing absolute directory).
-    pub cwd: PathBuf,
-    /// How to launch the sign-in TUI.
-    pub command: TerminalCommand,
-    /// Initial PTY size. Defaults to 80x24 when `None`.
-    pub size: Option<TerminalSize>,
-    /// Optional callback invoked once the sign-in Terminal ends.
-    pub on_ended: Option<OnEnded>,
+/// The request that a Terminal is spawned for.
+#[derive(Clone, Copy)]
+struct SpawnRequest {
+    key: DedupeKey,
+    now: Timestamp,
+    /// Its answer once the Terminal with this id runs.
+    answer: fn(TerminalId) -> ResponseBody,
 }
 
 /// Events delivered asynchronously to the Terminals supervisor.
@@ -645,9 +639,8 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
             }
             SupervisorEvent::ReprobeProfile(slug) => {
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
-                    reprobe::reprobe(&inner.context, &slug, &|| {
-                        inner.stopping.load(Ordering::Relaxed)
-                    });
+                    let is_stopping = || inner.stopping.load(Ordering::Relaxed);
+                    inner.context.harness_list.ask_again(&slug, &is_stopping);
                 });
             }
             SupervisorEvent::RunnerExited(thread) => {
@@ -986,38 +979,51 @@ impl Terminals {
         self.spawn_for(request, worktree_id)
     }
 
-    /// Spawns an ephemeral sign-in Terminal for a Harness profile, outside any Project or Thread
-    /// and never in Open items. When the Harness TUI exits or after 10 minutes with no View
-    /// attached (whichever comes first), Steady ends the Terminal and re-probes the Harness
-    /// profile.
-    pub fn spawn_sign_in(&self, request: SpawnSignIn) -> Result<TerminalRecord, RequestError> {
-        self.inner
+    /// Handles `RequestBody::ProfileSignIn` with mutating request deduplication: starts the TUI of
+    /// the profile's Harness in an ephemeral Terminal, outside any Project or Thread and never in
+    /// Open items. When the TUI exits or after 10 minutes with no View attached (whichever comes
+    /// first), Steady ends the Terminal and asks the Harness for its version again.
+    pub fn sign_in(
+        &self,
+        key: DedupeKey,
+        profile: String,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        let _holding_off = self.inner.context.upgrader.hold_off();
+        let _in_flight = self.inner.begin_request(key);
+        if let Some(recorded) = self
+            .inner
             .context
-            .profiles
-            .current()
-            .find(&request.profile_slug)
-            .map_err(RequestError::from)?;
+            .database
+            .write(move |tx| dedupe::current(tx, &key, now))?
+        {
+            return Ok(recorded);
+        }
+        let launch = match harnesses::sign_in(&self.inner.context.profiles.current(), &profile) {
+            Ok(launch) => launch,
+            Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
+        };
         let events = self.inner.events.clone();
-        let slug = request.profile_slug;
-        let caller_on_ended = request.on_ended;
-        let on_ended: OnEnded = Box::new(move |reason| {
-            let _ = events.send(SupervisorEvent::ReprobeProfile(slug));
-            if let Some(callback) = caller_on_ended {
-                callback(reason);
-            }
-        });
-        self.spawn(SpawnTerminal {
+        let request = SpawnTerminal {
             project_id: None,
             thread_id: None,
-            cwd: request.cwd,
+            cwd: launch.cwd,
             kind: TerminalKind::SignIn,
-            command: request.command,
+            command: TerminalCommand::Exec {
+                program: launch.binary,
+                args: launch.args,
+                env: launch.env,
+            },
             ephemeral: true,
             on_exit: TerminalOnExit::Close,
-            size: request.size,
+            size: None,
             placement: None,
-            on_ended: Some(on_ended),
-        })
+            on_ended: Some(Box::new(move |_| {
+                let _ = events.send(SupervisorEvent::ReprobeProfile(profile));
+            })),
+        };
+        let answer = |terminal_id| ResponseBody::ProfileSignInStarted { terminal_id };
+        self.spawn_for_request(request, None, key, now, answer)
     }
 
     /// Handles `RequestBody::TerminalOpen` with mutating request deduplication, `cwd` defaults
@@ -1047,12 +1053,25 @@ impl Terminals {
             }
             Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
         };
-        match self.spawn_inner(spawn_req, input_file, Some((key, now)), None)? {
-            Ok(record) => Ok(Outcome::Result(ResponseBody::TerminalOpened {
-                terminal_id: record.id,
-            })),
-            Err(error) => Ok(Outcome::Error(error)),
-        }
+        let answer = |terminal_id| ResponseBody::TerminalOpened { terminal_id };
+        self.spawn_for_request(spawn_req, input_file, key, now, answer)
+    }
+
+    /// Spawns the Terminal that the request `key` asks for, and answers with what `answer` makes of
+    /// its id.
+    fn spawn_for_request(
+        &self,
+        request: SpawnTerminal,
+        input_file: Option<TerminalInputFile>,
+        key: DedupeKey,
+        now: Timestamp,
+        answer: fn(TerminalId) -> ResponseBody,
+    ) -> rusqlite::Result<Outcome> {
+        let dedupe = Some(SpawnRequest { key, now, answer });
+        Ok(match self.spawn_inner(request, input_file, dedupe, None)? {
+            Ok(record) => Outcome::Result(answer(record.id)),
+            Err(error) => Outcome::Error(error),
+        })
     }
 
     /// Handles `RequestBody::TerminalClose` with mutating request deduplication.
@@ -1096,16 +1115,17 @@ impl Terminals {
             .map_err(|error| spawn_failed(format!("cannot record spawned Terminal: {error}")))?
     }
 
-    /// Shared implementation for [`Self::spawn`] and [`Self::open`]. When `dedupe` is `Some`,
+    /// Shared implementation for [`Self::spawn`] and the requests. When `for_request` is `Some`,
     /// every error or success outcome is recorded under that key atomically with the database
     /// commit.
     fn spawn_inner(
         &self,
         mut request: SpawnTerminal,
         input_file: Option<TerminalInputFile>,
-        dedupe: Option<(DedupeKey, Timestamp)>,
+        for_request: Option<SpawnRequest>,
         worktree_id: Option<i64>,
     ) -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
+        let dedupe = for_request.map(|request| (request.key, request.now));
         let now = dedupe.map_or_else(|| (self.inner.context.clock)(), |(_, ts)| ts);
         let record_err =
             |error: RequestError| -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
@@ -1295,9 +1315,7 @@ impl Terminals {
         let to_create = stored.clone();
         let placement = request.placement;
         let ephemeral = request.ephemeral.then(|| record.clone());
-        let opened_outcome = Outcome::Result(ResponseBody::TerminalOpened {
-            terminal_id: terminal_id.clone(),
-        });
+        let opened_id = terminal_id.clone();
         let committed = self.inner.context.database.write(
             move |tx| -> rusqlite::Result<Result<(), RequestError>> {
                 match &to_create {
@@ -1328,7 +1346,9 @@ impl Terminals {
                 }
                 holders::started(tx, &id, spawned.pid)?;
                 holders::answered(tx, &id, version)?;
-                record_answer(tx, dedupe, &opened_outcome)?;
+                if let Some(SpawnRequest { key, now, answer }) = for_request {
+                    dedupe::record(tx, &key, now, &Outcome::Result(answer(opened_id)))?;
+                }
                 Ok(Ok(()))
             },
         );
