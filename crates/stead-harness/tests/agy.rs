@@ -220,7 +220,8 @@ fn sign_in_opens_the_tui_in_the_profiles_home_with_its_settings() {
 
     request.profile = LaunchProfile {
         binary: Some("/opt/agy".into()),
-        extra_args: vec!["--sandbox".to_owned()],
+        // Arguments of `agy acp`, which the TUI refuses to start with.
+        extra_args: vec!["--include-default-customizations".to_owned()],
         env: [("FOO".to_owned(), "bar".to_owned())].into(),
         home_dir: Some("/home/dev/.gemini-work".into()),
         api_key: Some("secret-gemini-key".to_owned()),
@@ -232,10 +233,7 @@ fn sign_in_opens_the_tui_in_the_profiles_home_with_its_settings() {
 
     assert_eq!(spec.binary.as_os_str(), "/opt/agy");
     // The TUI spells the flag another way than `agy acp`, and refuses `--gemini-dir`.
-    assert_eq!(
-        spec.args,
-        ["--sandbox", "--gemini_dir", "/home/dev/.gemini-work"]
-    );
+    assert_eq!(spec.args, ["--gemini_dir", "/home/dev/.gemini-work"]);
     assert_eq!(spec.env["FOO"], "bar");
     assert_eq!(spec.env["GEMINI_API_KEY"], "secret-gemini-key");
     let [file] = &spec.home_files[..] else {

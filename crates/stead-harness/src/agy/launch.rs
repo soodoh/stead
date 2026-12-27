@@ -20,7 +20,7 @@ use crate::time::Timestamp;
 /// Subcommand flags every headless `agy acp` launch uses.
 const ACP_FLAGS: &[&str] = &["acp", "--process-per-session"];
 
-/// Settings file path relative to the agy profile's `--gemini-dir` home directory.
+/// Settings file path relative to the agy profile's home directory.
 const SETTINGS_PATH: &str = "antigravity-cli/settings.json";
 
 /// Owner-only permissions for profile settings files.
@@ -67,22 +67,26 @@ pub(super) fn headless(
     let mut spec = base_spec(profile, &request.cwd);
     spec.args.extend(ACP_FLAGS.iter().map(ToString::to_string));
     spec.args.extend(profile.extra_args.iter().cloned());
-    add_home(&mut spec, profile, "--gemini-dir")?;
+    add_home_and_settings(&mut spec, profile, "--gemini-dir")?;
     Ok(spec)
 }
 
 /// The TUI, for signing in. It takes its home as `--gemini_dir`, and refuses the `--gemini-dir`
-/// of `agy acp`.
+/// of `agy acp`. It gets none of the profile's arguments: they are `agy acp`'s, and it refuses
+/// to start with a flag it doesn't have.
 pub(super) fn sign_in(request: &SignInLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let profile = &request.profile;
     let mut spec = base_spec(profile, &request.cwd);
-    spec.args.extend(profile.extra_args.iter().cloned());
-    add_home(&mut spec, profile, "--gemini_dir")?;
+    add_home_and_settings(&mut spec, profile, "--gemini_dir")?;
     Ok(spec)
 }
 
 /// Points `spec` at the profile's home with `flag`, and has the profile's settings written there.
-fn add_home(spec: &mut LaunchSpec, profile: &LaunchProfile, flag: &str) -> Result<(), LaunchError> {
+fn add_home_and_settings(
+    spec: &mut LaunchSpec,
+    profile: &LaunchProfile,
+    flag: &str,
+) -> Result<(), LaunchError> {
     if let Some(home) = &profile.home_dir {
         spec.args.extend([flag.to_owned(), utf8(home)?.to_owned()]);
     }
