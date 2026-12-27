@@ -1492,6 +1492,30 @@ fn a_refused_message_that_the_user_takes_back_is_over() {
     assert!(!mapped.state.is_working());
 }
 
+/// The next process would start a Turn for it. What is the user's is over, like all else that the
+/// agent hasn't read then, but nobody can send a message from Stead again.
+#[test]
+fn a_message_refused_after_a_stop_is_not_sent_again_and_only_steads_waits_again() {
+    for is_from_stead in [false, true] {
+        let mut state = MappingState::new(0);
+        let (id, item_id) = (CommandId::new("a"), ItemId::new("message"));
+        if is_from_stead {
+            state.stead_message_accepted(id.clone(), item_id.clone());
+        } else {
+            state.user_message_accepted(id.clone(), item_id.clone());
+        }
+        state.stop();
+        let command = Command::prompt_text(id, "Hi");
+        let refused = Event::new(EventKind::MessageRefused { command });
+        let mapped = map_event(state, &refused, sequential_ids());
+        assert_eq!(patches(&mapped.entries), [("message", &Patch::Withdraw)]);
+        assert_eq!(mapped.updates.resent, []);
+        let requeued = if is_from_stead { vec![item_id] } else { vec![] };
+        assert_eq!(mapped.updates.requeued, requeued);
+        assert!(!mapped.state.is_working());
+    }
+}
+
 /// Steady can lose track of a message that the Harness session has, such as in a crash.
 #[test]
 fn a_message_from_stead_that_is_only_in_the_harness_session_is_still_not_the_users() {

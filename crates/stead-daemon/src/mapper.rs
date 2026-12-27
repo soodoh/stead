@@ -628,8 +628,8 @@ impl MappingState {
         self.user_message_accepted(command_id, item_id);
     }
 
-    /// Has a message from Stead that no process got wait again, rather than count as given up on once
-    /// the end of the process is mapped. The user can't send it again.
+    /// Has a message from Stead that no process got wait again once it is withdrawn, or the end of the
+    /// process is mapped, rather than be over. The user can't send it again.
     pub fn keep_stead_message(&mut self) {
         let mut accepted = self.accepted.iter();
         let from_stead = accepted.find(|(_, item_id)| self.from_stead.as_ref() == Some(*item_id));
@@ -1833,6 +1833,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if self.state.withdrawals.contains_key(&command.id) {
             // The user doesn't want it sent any more, and the Harness has nothing of it.
             self.updates.withdrawal_settled = true;
+            return self.end_withdrawn(&command.id);
+        }
+        if self.state.stopping {
+            // The next process would start a Turn for it. What comes after a Stop waits for that
+            // process, so this one came before.
+            self.state.keep_stead_message();
             return self.end_withdrawn(&command.id);
         }
         let Some(item_id) = self.state.accepted.remove(&command.id) else {

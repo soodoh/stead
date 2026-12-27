@@ -13,7 +13,7 @@ use super::{
     unknown_thread,
 };
 use crate::database::thread_log::{self, NewEntry};
-use crate::database::{WriteTx, harness_sessions, outbox, threads};
+use crate::database::{WriteTx, harness_sessions, outbox, stead_messages, threads};
 use crate::harnesses::replacement::{self, Replacement};
 use crate::mapper::{MappingState, Unread};
 use crate::profile::Profiles;
@@ -327,7 +327,8 @@ fn end_unsent(
 }
 
 /// Ends the messages that the Harness never got, before its process is ended for good. The end of
-/// the process would otherwise give each a Turn, as if the agent had read it.
+/// the process would otherwise give each a Turn, as if the agent had read it. One from Stead waits
+/// again, since nobody can send it another time.
 pub(super) fn end_never_sent(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -344,6 +345,7 @@ pub(super) fn end_never_sent(
         let command_id = command_id.clone();
         if outbox::take_back(tx, &command_id)? || outbox::is_held(tx, &command_id)? {
             end_unsent(tx, thread_id, &mut mapping, &command_id, &item_id, now)?;
+            stead_messages::put_back(tx, thread_id, &item_id)?;
         }
     }
     harness_sessions::set_mapping(tx, thread_id, &mapping)

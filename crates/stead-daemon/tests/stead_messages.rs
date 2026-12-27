@@ -24,7 +24,7 @@ use stead_protocol::request::{
     FollowUp, Outcome, RequestBody, RequestError, ResponseBody, WithdrawalOutcome,
 };
 use stead_protocol::server::Principal;
-use stead_protocol::thread::{THREAD_RECORD_KIND, ThreadOptions, ThreadState};
+use stead_protocol::thread::{THREAD_RECORD_KIND, ThreadOptions, ThreadParent, ThreadState};
 use stead_protocol::thread_log::{
     ApprovalOptionId, HarnessRequestId, Item, ItemKind, MessageSender, SteadReason,
     SteadReasonKind, ThreadId, TurnOutcome,
@@ -502,6 +502,54 @@ fn a_message_from_stead_that_a_stop_takes_back_stays_one_and_waits_for_the_user(
     thread.send("Start");
     let items = thread.wait_for_turns(2);
     let text = format!("{OPENING}\n\nGo on.");
+    let sender = from_stead(&[interrupted_turn()]);
+    assert_eq!(messages(&items), [("Start", None), (&text, sender)]);
+}
+
+/// A Stop on a Thread also ends what the Threads it launched do, along with their processes.
+#[test]
+fn a_message_from_stead_that_a_stop_from_above_leaves_unread_waits_for_the_user() {
+    let home = Home::new();
+    let (pi, compacted) = compacting_pi(&home, &["Done", "Went on"], 0);
+    // It goes on for a while after it is asked to end.
+    let program = home.claude().with_file_name("pi");
+    let script = fs::read_to_string(&program).unwrap();
+    fs::write(&program, script.replace("exec ", "trap '' TERM\nexec ")).unwrap();
+    let internal = Internal::default();
+    let _steady = home.start(internal.options(&home));
+    let parent = Follower::of_a_new_thread(&home);
+    let child = pi_thread(&home);
+    let by_parent = ThreadParent::Delegated {
+        thread_id: parent.thread_id.clone(),
+    };
+    let child_id = child.thread_id.clone();
+    internal.call(&child, move |tx, _, _| {
+        let by_parent = serde_json::to_string(&by_parent).unwrap();
+        tx.execute(
+            "UPDATE threads SET parent = ?2 WHERE id = ?1",
+            [child_id.as_str(), &by_parent],
+        )
+    });
+    internal.queue(&child, interrupted_turn(), "Go on.");
+    wait_for_refusal(&home);
+
+    let request = parent.client.request(RequestBody::ThreadStop {
+        thread_id: parent.thread_id.clone(),
+    });
+    let stopped = Outcome::Result(ResponseBody::ThreadStopRequested);
+    assert_eq!(outcome(&parent.client, request), stopped);
+    child.wait_until("the end of the message", |items| messages(items).is_empty());
+    // pi takes messages again before it ends, but mustn't get that one.
+    fs::write(&compacted, "").unwrap();
+    wait_for("the end of the process", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+    let text = format!("{OPENING}\n\nGo on.");
+    assert_eq!(pi.prompts(), [text.as_str()]);
+    assert_eq!(messages(&child.items()), []);
+
+    child.send("Start");
+    let items = child.wait_for_turns(2);
     let sender = from_stead(&[interrupted_turn()]);
     assert_eq!(messages(&items), [("Start", None), (&text, sender)]);
 }

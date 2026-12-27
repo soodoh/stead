@@ -198,7 +198,7 @@ pub fn hold(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusql
 ///
 /// A Stop takes messages back like this, and it [holds](hold) the queue first. So the queue stays held
 /// unless the user has sent something since. One from Stead also comes back when no process could be
-/// started for it, which holds the queue too.
+/// started for it, which holds the queue too, or when it is refused after a Stop.
 pub fn put_back(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
