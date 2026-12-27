@@ -89,7 +89,7 @@ pub(crate) enum Flavor {
     Generic,
     /// Antigravity (`agy acp`), which speaks ACP v1 with second-prompt steering, `qN`/`qN_other`
     /// forms, step-index anchors, `_meta.antigravity.systemPrompt.append`, and promptless Turns
-    /// that end at the next `usage_update`.
+    /// that end at the next `usage_update` or when the user interrupts them.
     Agy,
 }
 
@@ -125,8 +125,10 @@ pub struct AcpAdapter {
     early: Vec<Value>,
     /// Messages the agent has been sent but not taken yet, in order.
     in_flight: Vec<Prompt>,
-    /// Prompts sent whose JSON-RPC response has not arrived yet (used by agy steering so an
-    /// early `end_turn` on the first prompt does not close the Turn while a steer is still open).
+    /// Prompts sent whose JSON-RPC response has not arrived yet. While there are any, a v1 agent
+    /// may have to be [spared](Self::holds_messages) another message, and withdrawing one of them
+    /// comes too late. On agy they also keep the Turn open, as it answers the first prompt with an
+    /// early `end_turn` when it is steered.
     #[serde(default)]
     open_prompts: Vec<CommandId>,
     /// How agy's Turn ended while a prompt was still open, by an earlier prompt's `end_turn` or a
@@ -134,9 +136,15 @@ pub struct AcpAdapter {
     #[serde(default)]
     deferred_turn_outcome: Option<TurnOutcome>,
     /// Whether the active Turn was started by agy activity with no prompt open, so it ends at
-    /// the next `usage_update`.
+    /// the next `usage_update`, or [at once](Self::end_interrupted_harness_turn) when the user
+    /// interrupts it.
     #[serde(default)]
     harness_turn_active: bool,
+    /// Whether the user has interrupted agy and sent it no message since. That ends all it does,
+    /// even daemon commands, so whatever it still reports or asks is left over. It starts no Turn,
+    /// which nothing would end, and the user isn't asked.
+    #[serde(default)]
+    is_cancelled: bool,
     /// The ids of user messages that have been reported.
     reported: BTreeSet<String>,
     /// User messages the agent reported while it still had prompts to answer, which will tell
@@ -352,6 +360,7 @@ impl AcpAdapter {
             open_prompts: Vec::new(),
             deferred_turn_outcome: None,
             harness_turn_active: false,
+            is_cancelled: false,
             reported: BTreeSet::new(),
             unmatched: Vec::new(),
             turn_active: false,
@@ -612,6 +621,9 @@ impl AcpAdapter {
         let Some(scope) = self.scope_of(&permission.session_id) else {
             return self.answer(id, Err(Error::invalid_params()));
         };
+        if self.is_cancelled {
+            return self.answer(id, cancelled());
+        }
         self.begin_work(&scope);
         let mut call_title = None;
         let (call_id, terminal_id, input) = match permission.subject {
@@ -689,6 +701,12 @@ impl AcpAdapter {
                 None => return self.answer(id, Err(Error::invalid_params())),
             },
         };
+        if self.is_cancelled {
+            let form = PendingKind::Form {
+                fields: form.fields,
+            };
+            return self.answer(id, Ok(form.cancelled()));
+        }
         self.begin_work(&scope);
         self.start_waiting(&scope, form.call_id.as_ref());
         let request_id = self.next_request_id();
@@ -1271,8 +1289,8 @@ impl AcpAdapter {
         }
     }
 
-    /// Ends the Turn that agy started by itself if the user has interrupted it, so that the next
-    /// message gets its own. agy doesn't always report that end.
+    /// Ends the Turn that agy started by itself if the user has interrupted it and no prompt is
+    /// open whose answer would end it. agy doesn't always report that end.
     fn end_interrupted_harness_turn(&mut self) {
         if self.harness_turn_active && self.interrupted && !self.owes_answer() {
             self.finish_turn(Ending::unspecified(TurnOutcome::Interrupted, None));
@@ -1347,6 +1365,7 @@ impl AcpAdapter {
             .prompt(session_id, &command_id, &prompt.content, allowed);
         match message {
             Ok(message) => {
+                self.is_cancelled = false;
                 self.in_flight.push(prompt);
                 self.open_prompts.push(command_id.clone());
                 let request = Request::Prompt {
@@ -1513,6 +1532,7 @@ impl AcpAdapter {
         {
             self.finish_turn(ending);
         }
+        self.end_interrupted_harness_turn();
     }
 
     /// Ends the v1 Turn that a prompt was.
@@ -1866,12 +1886,12 @@ impl AcpAdapter {
                     } else {
                         TurnOutcome::Completed
                     };
-                    if self.open_prompts.is_empty() && self.in_flight.is_empty() {
-                        self.finish_turn(Ending::unspecified(outcome, None));
-                    } else {
+                    if self.owes_answer() {
                         // The answer to the open prompt ends the Turn. If agy refuses that
                         // prompt, no other `usage_update` may come.
                         self.deferred_turn_outcome.get_or_insert(outcome);
+                    } else {
+                        self.finish_turn(Ending::unspecified(outcome, None));
                     }
                 }
             }
@@ -1922,14 +1942,15 @@ impl AcpAdapter {
     }
 
     /// Starts a v1 Turn for agent activity. On agy, activity with no prompt open starts a
-    /// Harness-cause Turn that ends at the next `usage_update`.
+    /// Harness-cause Turn that ends at the next `usage_update`, unless it is left over from what
+    /// the user interrupted.
     fn begin_activity(&mut self) {
         if self.protocol != Protocol::V1 || self.turn_active {
             return;
         }
         if !self.in_flight.is_empty() {
             self.start_prompted_turn();
-        } else if self.flavor == Flavor::Agy && self.open_prompts.is_empty() {
+        } else if self.flavor == Flavor::Agy && self.open_prompts.is_empty() && !self.is_cancelled {
             self.harness_turn_active = true;
             self.start_turn_with(TurnCause::Harness);
         }
@@ -2127,11 +2148,9 @@ impl Adapter for AcpAdapter {
         if matches!(
             command.body,
             CommandBody::Prompt { .. } | CommandBody::Steer { .. }
-        ) {
-            if self.holds_messages() {
-                return self.waiting.push_back(command);
-            }
-            self.end_interrupted_harness_turn();
+        ) && self.holds_messages()
+        {
+            return self.waiting.push_back(command);
         }
         let command_id = command.id;
         match command.body {
@@ -2145,6 +2164,8 @@ impl Adapter for AcpAdapter {
                 self.interrupted = self.turn_active || !self.in_flight.is_empty();
                 self.cancel(command_id, &session_id);
                 self.withdraw_from(&None);
+                self.is_cancelled |= self.flavor == Flavor::Agy && self.interrupted;
+                self.end_interrupted_harness_turn();
             }
             CommandBody::AnswerApproval {
                 request_id,

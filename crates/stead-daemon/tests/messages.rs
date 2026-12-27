@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, shape};
-use common::{Home, outcome, wait_for};
+use common::{Home, outcome, wait_for, write_script};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use stead_daemon::database::WriteTx;
@@ -748,6 +748,62 @@ fn send_now(thread: &Follower, item_id: &ItemId) {
         item_id: item_id.clone(),
     };
     assert!(ask(thread, body).is_ok());
+}
+
+/// agy, which wakes by itself after the first prompt and runs a tool until it is interrupted. As
+/// agy 1.6.4 does, it then only says that the tool failed.
+const WAKING_AGY: &str = r#"
+update() {
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":%s}}\n' "$1"
+}
+answer() {
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"
+}
+prompts=0
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+    *'"initialize"'*)
+        answer '{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.4"},"authMethods":[]}';;
+    *'"session/new"'*)
+        answer '{"sessionId":"s1"}';;
+    *'"session/prompt"'*)
+        prompts=$((prompts + 1))
+        update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"},"messageId":"step-'$prompts'"}'
+        answer '{"stopReason":"end_turn"}'
+        if [ $prompts = 1 ]; then
+            update '{"sessionUpdate":"tool_call","toolCallId":"call-1","status":"in_progress","kind":"execute","title":"sleep 30"}'
+        fi;;
+    *'"session/cancel"'*)
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed"}'
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed","rawOutput":{"output":"canceled"}}';;
+    *'"id":'*)
+        answer '{}';;
+    esac
+done"#;
+
+#[test]
+fn a_message_queued_while_agy_woke_by_itself_goes_out_after_an_interrupt() {
+    let home = Home::new();
+    write_script(&home.claude().with_file_name("agy"), WAKING_AGY);
+    let _steady = home.start(options(&home));
+    let on_agy = ThreadOptions {
+        profile: Some("agy".to_owned()),
+        ..ThreadOptions::default()
+    };
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_agy));
+    thread.send("Start");
+    thread.wait_until("the wake", |items| turns(items).len() == 2);
+    let queued = enqueue(&thread, "Queued");
+
+    thread.interrupt();
+    let items = thread.wait_for_turns(3);
+    assert_eq!(outcomes(&items), [COMPLETED, INTERRUPTED, COMPLETED]);
+    assert_eq!(messages(&items), ["Start", "Queued"]);
+    let turns = turns(&items);
+    assert_eq!(turns.len(), 3);
+    assert_eq!(item(&items, &queued).turn_id.as_ref(), Some(&turns[2]));
+    assert_eq!(thread.state(), ThreadState::Idle);
 }
 
 #[test]
