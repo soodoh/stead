@@ -378,6 +378,11 @@ describe("ClientSession (sans-IO core)", () => {
 			{ type: "thread_setup_retry", thread_id },
 			{ type: "thread_setup_continue", thread_id },
 			{ type: "thread_mark_read", thread_id, seq: 7 },
+			{
+				type: "thread_link",
+				thread_id,
+				url: "https://github.com/soodoh/stead/pull/57",
+			},
 			{ type: "subagent_stop", thread_id, subagent_id },
 			{ type: "subagent_background", thread_id, subagent_id },
 			{ type: "subagent_steer", thread_id, subagent_id, text: "Hello" },

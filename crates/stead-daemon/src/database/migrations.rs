@@ -515,6 +515,41 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX needs_you_by_owner ON needs_you (owner);
 ",
     "
+    -- The pull requests and issues that each Thread is linked to. `database::links` says when a
+    -- link comes and goes.
+    CREATE TABLE thread_links (
+        -- Counts up in the order the links were made in, and never comes again: a higher one is how
+        -- the forge monitor knows a new link.
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        -- `owner/name` on GitHub, in lowercase.
+        repository TEXT NOT NULL,
+        -- `pull_request` or `issue`, as JSON.
+        kind TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        -- Whether somebody linked it, rather than Steady finding it from the Thread's branch.
+        is_linked INTEGER NOT NULL DEFAULT 0,
+        -- Whether it is a pull request from the branch that the Thread is on.
+        is_on_branch INTEGER NOT NULL DEFAULT 0,
+        -- Since when the Thread owns the pull request (Unix time in milliseconds), or NULL for one
+        -- that is only context, and for an issue.
+        owned_since INTEGER,
+        -- What the forge last said about it (`Item`), as JSON, once it has.
+        item TEXT,
+        UNIQUE (thread_id, repository, kind, number)
+    ) STRICT;
+
+    -- When the Thread was archived (Unix time in milliseconds), or NULL while it is active.
+    ALTER TABLE threads ADD COLUMN archived_at INTEGER;
+    -- When a pull request that the Thread owns last merged or closed (Unix time in milliseconds),
+    -- while the Thread is still to be archived for that. It isn't as long as it owns an open one.
+    ALTER TABLE threads ADD COLUMN pull_requests_closed_at INTEGER;
+    -- The last branch that Steady saw the Thread on, and since when it has been on it (Unix time in
+    -- milliseconds).
+    ALTER TABLE threads ADD COLUMN branch TEXT;
+    ALTER TABLE threads ADD COLUMN branch_since INTEGER;
+",
+    "
     -- The messages that wait until a Thread's Turn ends, from `position` 0. `item_id` is the id that
     -- each one's `user_message` item in the Thread log gets once it is sent.
     CREATE TABLE thread_queue (

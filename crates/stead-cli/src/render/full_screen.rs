@@ -54,6 +54,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
         let left_over = room.saturating_sub(width_of(&said));
         let after = notice.as_ref().map_or(0, Span::width);
         said.extend(copy_mode::status(copying, left_over, after));
+    } else if let Some(scrolled) = pane::scrolled_back(state) {
+        said.push(format!("  {scrolled}").dim());
     } else if let PaneState::Running(mirror) = state
         && Some(mirror.size()) != view_size(frame.area().as_size())
     {

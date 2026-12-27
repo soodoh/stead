@@ -21,6 +21,7 @@ use stead_protocol::keepalive;
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database, projects as db_projects};
+use crate::forge::{self, github};
 use crate::git_status;
 use crate::harnesses::{self, Harnesses, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
@@ -95,6 +96,8 @@ pub struct Options {
     /// How long a client may be [quiet](stead_protocol::keepalive) before Steady closes its
     /// connection.
     pub dead_after: Duration,
+    /// The base URL of GitHub's API.
+    pub github_api: String,
 }
 
 impl Default for Options {
@@ -108,6 +111,7 @@ impl Default for Options {
             steady_binary: std::env::current_exe().unwrap_or_else(|_| "steady".into()),
             variables: profile::process_variables(),
             dead_after: keepalive::DEAD_AFTER,
+            github_api: github::API.to_owned(),
         }
     }
 }
@@ -262,9 +266,10 @@ struct StartedHandles {
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
-    // Fields drop in order, so the git status monitor, settings' watcher, the Projects monitor,
-    // the Worktrees supervisor, the Harnesses and the Terminals stop before the database closes,
-    // and that before the lock is released.
+    // Fields drop in order, so the forge monitor, the git status monitor, settings' watcher, the
+    // Projects monitor, the Worktrees supervisor, the Harnesses and the Terminals stop before the
+    // database closes, and that before the lock is released.
+    forge: Option<forge::monitor::Monitor>,
     git_status: Option<git_status::Monitor>,
     projects: Option<projects::Monitor>,
     clones: Arc<projects::Clones>,
@@ -289,6 +294,9 @@ struct Steady {
     git_status_notifier: git_status::Notifier,
     /// Taken by the git status monitor when it starts.
     git_status_notifications: Option<git_status::Notifications>,
+    forge_notifier: forge::monitor::Notifier,
+    /// Taken by the forge monitor when it starts.
+    forge_notifications: Option<forge::monitor::Notifications>,
     connections: OpenConnections,
     withdrawals: Arc<Withdrawals>,
     paths: Paths,
@@ -309,10 +317,12 @@ impl Steady {
         let (notifier, notifications) = harnesses::notifier();
         let (terminal_notifier, terminal_notifications) = terminals::notifier();
         let (git_status_notifier, git_status_notifications) = git_status::notifier();
+        let (forge_notifier, forge_notifications) = forge::monitor::notifier();
         let (worktrees_notifier, worktrees_notifications) = worktrees::notifier();
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
+            forge: None,
             git_status: None,
             projects: None,
             clones: Arc::default(),
@@ -333,6 +343,8 @@ impl Steady {
             worktrees_notifications: Some(worktrees_notifications),
             git_status_notifier,
             git_status_notifications: Some(git_status_notifications),
+            forge_notifier,
+            forge_notifications: Some(forge_notifications),
             connections: OpenConnections::default(),
             withdrawals: Arc::default(),
             paths,
@@ -361,6 +373,7 @@ impl Recovery for Steady {
         let notifier = self.notifier.clone();
         let terminal_notifier = self.terminal_notifier.clone();
         let git_status_notifier = self.git_status_notifier.clone();
+        let forge_notifier = self.forge_notifier.clone();
         let worktrees_notifier = self.worktrees_notifier.clone();
         let settings_files = Arc::clone(&self.settings_files);
         let withdrawals = Arc::clone(&self.withdrawals);
@@ -376,6 +389,7 @@ impl Recovery for Steady {
                 connections.logs_changed(&changes.logs);
                 if changes.index {
                     connections.index_changed();
+                    forge_notifier.index_changed();
                 }
                 for thread_id in &changes.outboxes {
                     notifier.command_accepted(thread_id);
@@ -435,13 +449,30 @@ impl Recovery for Steady {
             .take()
             .expect("the phase runs once");
         self.git_status = Some(git_status::Monitor::start(
-            database,
-            clock,
+            Arc::clone(&database),
+            Arc::clone(&clock),
             self.profiles(),
             Arc::clone(&self.view_activity),
             Arc::clone(&self.upgrader),
             &self.git_status_notifier,
             git_status_notifications,
+        )?);
+        let forge_notifications = self
+            .forge_notifications
+            .take()
+            .expect("the phase runs once");
+        self.forge = Some(forge::monitor::Monitor::start(
+            forge::monitor::Context {
+                database,
+                clock,
+                settings: self.profiles().settings,
+                variables: Arc::clone(&self.options.variables),
+                view_activity: Arc::clone(&self.view_activity),
+                upgrader: Arc::clone(&self.upgrader),
+                github_api: self.options.github_api.clone(),
+            },
+            &self.forge_notifier,
+            forge_notifications,
         )?);
         Ok(())
     }

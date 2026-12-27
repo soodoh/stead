@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use ratatui::buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
-use stead_cli::copy_mode::{Cell, CopyMode, Line, LineSource, Outcome, Position, Start, Wrap};
+use stead_cli::copy_mode::{
+    Cell, CopyMode, Line, LineSource, Outcome, Position, Start, Unit, Wrap,
+};
 use stead_cli::render::terminal::{Mirror, TerminalLines};
 use stead_protocol::terminal::TerminalSize;
 use unicode_width::UnicodeWidthChar;
@@ -626,4 +628,26 @@ fn capital_y_copies_the_output_of_the_last_command_at_or_above_the_cursor() {
         "\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07cc a.c\r\n"
     );
     assert_eq!(in_terminal(&running).copy("Y"), "cc a.c");
+}
+
+#[test]
+fn a_press_selects_a_character_a_word_or_a_line_at_its_place_on_the_screen() {
+    let mut copying = Copying::new(lines("one two_three.four\nfive sev↩\nen eight"));
+    let mut selected = |row, column, unit| {
+        let at = copying.mode.place(row, column);
+        copying.mode.select_at(&copying.source, at, unit);
+        match copying.mode.copy_selection(&copying.source).first() {
+            Some(Outcome::Copy(text)) => text.clone(),
+            _ => String::new(),
+        }
+    };
+
+    assert_eq!(selected(0, 4, Unit::Character), "t");
+    assert_eq!(selected(0, 6, Unit::Word), "two_three");
+    assert_eq!(selected(0, 13, Unit::Word), ".");
+    // A wrapped word and line are taken whole, from either of their rows.
+    assert_eq!(selected(1, 5, Unit::Word), "seven");
+    assert_eq!(selected(2, 0, Unit::Word), "seven");
+    assert_eq!(selected(1, 0, Unit::Line), "five seven eight");
+    assert_eq!(selected(2, 5, Unit::Line), "five seven eight");
 }

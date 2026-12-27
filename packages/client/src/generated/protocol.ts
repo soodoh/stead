@@ -293,7 +293,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link";
 
 /**
  * What becomes of a message that is sent while a Thread works.
@@ -451,6 +451,40 @@ value: JsonValue, };
  * What interrupted a Turn.
  */
 export type InterruptReason = "user" | "steady_restart" | "holder_lost";
+
+/**
+ * An issue that a Thread is linked to.
+ *
+ * What only the forge can say is left out until Steady has asked it.
+ */
+export type IssueCard = { 
+/**
+ * Its page on the forge.
+ */
+url: string, 
+/**
+ * Its repository, as `owner/name`.
+ */
+repository: string, 
+/**
+ * Its number in the repository.
+ */
+number: number, 
+/**
+ * Its title.
+ */
+title?: string | null, 
+/**
+ * Where it stands.
+ */
+state?: IssueState | null, };
+
+/**
+ * Where an issue stands.
+ *
+ * Later work may add states, so matches outside this crate need a wildcard arm.
+ */
+export type IssueState = "open" | "closed";
 
 /**
  * One thing a View shows, such as a message, a tool call or a Turn boundary.
@@ -746,6 +780,13 @@ export type LayoutNode = PaneNode | SplitNode;
 export type LayoutVersion = 1;
 
 /**
+ * Whether a pull request can be merged into its base.
+ *
+ * Later work may add more, so matches outside this crate need a wildcard arm.
+ */
+export type Mergeability = "mergeable" | "conflicting" | "unknown";
+
+/**
  * Where a new terminal Tab is inserted among a Thread's Tabs in
  * [`TerminalOpenPlacement::NewTab`].
  */
@@ -961,6 +1002,51 @@ number: number,
  * The pull request's state.
  */
 state: PullRequestState, };
+
+/**
+ * A pull request that a Thread is linked to, for its PR card.
+ *
+ * What only the forge can say is left out until Steady has asked it, which it can't without a
+ * login.
+ */
+export type PullRequestCard = { 
+/**
+ * Its page on the forge.
+ */
+url: string, 
+/**
+ * Its repository, as `owner/name`.
+ */
+repository: string, 
+/**
+ * Its number in the repository.
+ */
+number: number, 
+/**
+ * Whether the Thread owns it, and so is archived once it merges or closes. Any other is only
+ * context.
+ */
+owned: boolean, 
+/**
+ * Its title.
+ */
+title?: string | null, 
+/**
+ * Where it stands.
+ */
+state?: PullRequestState | null, 
+/**
+ * The names of its checks that failed, while it is open.
+ */
+failing_checks: Array<string>, 
+/**
+ * What its reviews come to, while it is open. It is left out where no review is asked for.
+ */
+review_decision?: ReviewDecision | null, 
+/**
+ * Whether it can be merged, while it is open.
+ */
+mergeability?: Mergeability | null, };
 
 /**
  * Where a pull request stands, for the badge on a [`GitStatusRecord`].
@@ -1284,7 +1370,16 @@ thread_id: ThreadId,
 /**
  * The seq of the last entry that was read.
  */
-seq: number, } | { "type": "subagent_stop", 
+seq: number, } | { "type": "thread_link", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The page of the pull request or issue, such as
+ * `https://github.com/owner/repo/pull/57`. Whatever follows the number is ignored.
+ */
+url: string, } | { "type": "subagent_stop", 
 /**
  * The Thread.
  */
@@ -1575,7 +1670,7 @@ outcome: WithdrawalOutcome, } | { "type": "thread_queue_edited" } | { "type": "t
 /**
  * The Thread as it is now.
  */
-thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_marked_read" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_marked_read" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -1631,6 +1726,13 @@ project: Project, } | { "type": "project_removed" } | { "type": "project_deleted
  * How many Threads were permanently deleted along with the Project.
  */
 deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view_closed" } | { "type": "steady_restarted" };
+
+/**
+ * What a pull request's reviews come to.
+ *
+ * Later work may add more, so matches outside this crate need a wildcard arm.
+ */
+export type ReviewDecision = "approved" | "changes_requested" | "review_required";
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
@@ -2208,6 +2310,20 @@ conversation_pane: ConversationPane | null,
  * The other Tabs, from left to right.
  */
 tabs: Array<Tab>, };
+
+/**
+ * The pull requests and issues that a Thread is linked to, in the Environment index under
+ * [`THREAD_LINKS_RECORD_KIND`].
+ */
+export type ThreadLinksRecord = { 
+/**
+ * Its pull requests, in the order they were linked in.
+ */
+pull_requests: Array<PullRequestCard>, 
+/**
+ * Its issues, in the order they were linked in.
+ */
+issues: Array<IssueCard>, };
 
 /**
  * One Thread log entry, delivered when a subscription resumes or as it happens.

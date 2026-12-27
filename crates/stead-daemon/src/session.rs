@@ -26,6 +26,7 @@ use stead_protocol::thread_log::{Entry, ItemId, Items, ThreadId};
 use crate::connections::{Clock, ConnectionId, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
+use crate::forge;
 use crate::harnesses::catch_up;
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
@@ -153,6 +154,7 @@ impl Requests for SteadyRequests {
             RequestBody::ThreadMarkRead { thread_id, seq } => {
                 threads::mark_read(tx, &thread_id, seq)
             }
+            RequestBody::ThreadLink { thread_id, url } => forge::link(tx, &thread_id, &url, now),
             RequestBody::ApprovalAnswer {
                 thread_id,
                 request_id,

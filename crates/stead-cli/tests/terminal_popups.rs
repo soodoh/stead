@@ -7,9 +7,9 @@ use std::process::Command;
 
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
-use common::open_thread::{assert_hides, assert_shows, click_on, is_response};
+use common::open_thread::{assert_hides, assert_shows, click_on, find, is_response};
 use common::terminal_pane::*;
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::{Value, json};
 use stead_cli::app::pages::route::PageRoute;
 use stead_cli::app::{Launch, PopupPlace};
@@ -437,6 +437,30 @@ fn prefix_e_says_when_no_terminal_has_the_focus() {
     prefix(&mut driver, 'E');
     assert_shows(&driver, "No Terminal has the focus");
     assert_eq!(asked(&steady), []);
+}
+
+#[test]
+fn a_popups_program_gets_the_mouse_and_what_it_covers_does_not() {
+    let steady = a_steady_opening("\x1b[?1000h\x1b[?1006hstatus");
+    let mut driver = in_pane(&steady, "");
+    driver.open_terminal_popup(Launch::command("lazygit"), PopupPlace::Here);
+    wait_for_popup(&steady, &mut driver);
+    let start = find(&driver, "status");
+    let click = |driver: &mut Driver, column, row| {
+        driver.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+
+    // The first is beside the popup, over the Pane under it.
+    click(&mut driver, 115, 30);
+    click(&mut driver, start.x + 2, start.y + 1);
+    let input = common::wait_for(|| steady.terminal_inputs().first().cloned()).unwrap();
+    assert_eq!(input.terminal_id, new());
+    assert_eq!(input.bytes, b"\x1b[<0;3;2M");
 }
 
 #[test]

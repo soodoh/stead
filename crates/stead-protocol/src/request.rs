@@ -343,6 +343,18 @@ pub enum RequestBody {
         /// The seq of the last entry that was read.
         seq: u64,
     },
+    /// Links a pull request or an issue to a Thread by hand. A pull request that is linked so is
+    /// [owned](crate::forge::PullRequestCard::owned) by the Thread from then on, even if an agent
+    /// or a workflow had linked it already. Steady answers [`ResponseBody::ThreadLinked`] before
+    /// it has looked the link up on the forge: the Thread's
+    /// [`thread_links`](crate::forge::THREAD_LINKS_RECORD_KIND) record says what it found.
+    ThreadLink {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The page of the pull request or issue, such as
+        /// `https://github.com/owner/repo/pull/57`. Whatever follows the number is ignored.
+        url: String,
+    },
     /// Stops one of a Thread's running Subagents, where its Harness's live capabilities include
     /// that. Steady answers [`ResponseBody::SubagentStopRequested`]. One that doesn't carry
     /// these requests out yet answers [`ErrorCode::UnknownRequest`].
@@ -611,6 +623,7 @@ impl RequestBody {
             | Self::ThreadSetupRetry { .. }
             | Self::ThreadSetupContinue { .. }
             | Self::ThreadMarkRead { .. }
+            | Self::ThreadLink { .. }
             | Self::SubagentStop { .. }
             | Self::SubagentBackground { .. }
             | Self::SubagentSteer { .. }
@@ -874,6 +887,8 @@ pub enum ResponseBody {
     ThreadSetupContinued,
     /// The answer to [`RequestBody::ThreadMarkRead`].
     ThreadMarkedRead,
+    /// The answer to [`RequestBody::ThreadLink`].
+    ThreadLinked,
     /// The answer to [`RequestBody::SubagentStop`].
     SubagentStopRequested,
     /// The answer to [`RequestBody::SubagentBackground`].
@@ -1151,4 +1166,7 @@ pub enum ErrorCode {
     /// The request targets a Thread that exists in the Project but isn't currently open in Open
     /// items.
     ThreadNotOpen,
+    /// A `thread_link` has a `url` that isn't the page of a pull request or an issue on a forge
+    /// that Steady knows.
+    InvalidLink,
 }

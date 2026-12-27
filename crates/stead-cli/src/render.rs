@@ -340,24 +340,64 @@ pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, Te
     shown.chain(popup).collect()
 }
 
-/// How much room copy mode has on a screen of this size.
-pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) -> Size {
-    match on {
-        CopySource::Conversation => conversation_size(view, size),
-        CopySource::Terminal(_) if view.full_screen.is_some() => {
-            full_screen::screen_area(size).as_size()
+/// The Terminal whose screen is at this place of a screen of this size, for the mouse.
+pub(crate) fn terminal_at(view: &ViewState<'_>, size: Size, at: Position) -> Option<TerminalId> {
+    let is_on_tip = view
+        .tip
+        .is_some_and(|tip| popup::tip_area(tip, size).contains(at));
+    if view.popup.is_some() || is_on_tip {
+        return None;
+    }
+    let covering = match (view.full_screen, view.terminal_popup) {
+        (Some(full), _) => Some(Some(full.terminal.clone())),
+        // What is beside it waits.
+        (None, Some(popup)) => Some(popup.terminal().cloned()),
+        (None, None) => None,
+    };
+    let mut shown = match covering {
+        Some(id) => id.into_iter().collect(),
+        None => {
+            let panes = terminal_panes(view, size).into_iter();
+            panes.map(|(id, _)| id).collect::<Vec<_>>()
         }
+    };
+    shown.retain(|id| {
+        let on = CopySource::Terminal(id.clone());
+        area_of(view, size, &on).contains(at)
+    });
+    shown.pop()
+}
+
+/// Where a Terminal's screen or the conversation is on a screen of this size, which is where copy
+/// mode goes and where the mouse is on it. It is empty for one that doesn't show.
+pub(crate) fn area_of(view: &ViewState<'_>, size: Size, on: &CopySource) -> Rect {
+    match on {
+        CopySource::Conversation => {
+            let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
+            body.map_or_else(Rect::default, |body| {
+                ThreadAreas::new(view, body).conversation
+            })
+        }
+        CopySource::Terminal(_) if view.full_screen.is_some() => full_screen::screen_area(size),
         CopySource::Terminal(on)
             if view.terminal_popup.and_then(|popup| popup.terminal()) == Some(on) =>
         {
-            terminal_popup::screen_area(view, on, size).as_size()
+            terminal_popup::screen_area(view, on, size)
         }
         CopySource::Terminal(on) => {
             let mut panes = terminal_panes(view, size).into_iter();
             let pane = panes.find(|(id, _)| id == on);
             let area = pane.map(|(id, placed)| pane::screen_area(view, &id, placed.inner));
-            area.unwrap_or_default().as_size()
+            area.unwrap_or_default()
         }
+    }
+}
+
+/// How much room copy mode has on a screen of this size.
+pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) -> Size {
+    match on {
+        CopySource::Conversation => conversation_size(view, size),
+        CopySource::Terminal(_) => area_of(view, size, on).as_size(),
     }
 }
 

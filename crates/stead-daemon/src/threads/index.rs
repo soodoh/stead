@@ -226,7 +226,8 @@ fn bounded_record(thread_id: &ThreadId, payload: &mut ThreadIndexRecord) -> Inde
     make(payload)
 }
 
-fn created_at_from_id(id: &str) -> Option<Timestamp> {
+/// When the Thread with this id was created, which the ids that Steady makes say.
+pub(crate) fn created_at_from_id(id: &str) -> Option<Timestamp> {
     let ulid: Ulid = id.parse().ok()?;
     let millis = i64::try_from(ulid.to_u128() >> 80).ok()?;
     Timestamp::from_unix_millis(millis)
