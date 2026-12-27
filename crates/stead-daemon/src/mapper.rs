@@ -22,12 +22,12 @@ use stead_harness::request::{
 use stead_harness::{
     Anchor, Attachment, BackgroundWork as HarnessBackgroundWork,
     BackgroundWorkKind as HarnessBackgroundWorkKind,
-    BackgroundWorkReport as HarnessBackgroundWorkReport, Capabilities, Command, CommandBody,
-    CommandId, ContentBlock, Event, EventKind, HarnessCommand as LiveCommand,
+    BackgroundWorkReport as HarnessBackgroundWorkReport, Capabilities, Capability, Command,
+    CommandBody, CommandId, ContentBlock, Event, EventKind, HarnessCommand as LiveCommand,
     HarnessCommandKind as LiveCommandKind, MessageId, NativeSessionId, NoticeLevel, PlanContent,
     ReasoningId, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
     TodoItem as HarnessTodoItem, TodoStatus as HarnessTodoStatus, ToolCallId, ToolCallStatus,
-    ToolKind, TurnCause as HarnessTurnCause, TurnOutcome,
+    ToolKind, TurnCause as HarnessTurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_protocol::thread::{
     self as wire_thread, AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind,
@@ -53,6 +53,10 @@ pub struct MappingState {
     session_index: u32,
     /// The running Turn.
     turn_id: Option<TurnId>,
+    /// Whether the message that started the running Turn is still to be echoed. Any other that is
+    /// echoed into it is a steer.
+    #[serde(skip_serializing_if = "is_false")]
+    awaits_opening: bool,
     /// Why the running Turn started, if one is running.
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_cause: Option<TurnCause>,
@@ -68,6 +72,16 @@ pub struct MappingState {
     /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
     /// sends each.
     accepted: BTreeMap<CommandId, ItemId>,
+    /// The `accepted` messages that Steady asked the Harness to give back.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawals: BTreeMap<CommandId, WithdrawalState>,
+    /// The unscoped `user_message` items that were echoed into the running Turn by a Harness that
+    /// doesn't say when the agent reads one. They count as read when the Turn ends.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unconfirmed: Vec<ItemId>,
+    /// Whether the Harness doesn't say when the agent reads a steer.
+    #[serde(skip_serializing_if = "is_false")]
+    hides_reads: bool,
     /// The unscoped `user_message` items the Harness has echoed whose Turn hasn't started.
     echoed: Vec<ItemId>,
     /// Whether a message has been accepted, or echoed between Turns, since the last Turn
@@ -75,6 +89,10 @@ pub struct MappingState {
     turn_due: bool,
     /// Whether the user has asked to interrupt a Turn that is running or due.
     interrupt_requested: bool,
+    /// Whether the user has stopped the Thread, so that its process is to end with everything in
+    /// it.
+    #[serde(skip_serializing_if = "is_false")]
+    stopping: bool,
     /// The tool calls still running.
     tool_calls: BTreeMap<ToolCallId, OpenToolCall>,
     /// Approvals and questions still waiting for an answer, keyed by Harness request id.
@@ -112,6 +130,33 @@ pub struct MappingState {
     reported_model: Option<(String, Option<String>)>,
     /// How many events the adapter didn't recognize.
     unrecognized: u64,
+}
+
+/// How far the withdrawal of a message has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WithdrawalState {
+    /// The Harness hasn't said yet what came of it.
+    Asked,
+    /// The same, for a message that goes back into the Thread's queue.
+    AskedToRequeue,
+    /// The agent has read the message, whose echo is still to come.
+    TooLate,
+}
+
+/// A message that the agent hasn't read, as far as the Thread log says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread<'a> {
+    /// This command sends it, or has.
+    Sent(&'a CommandId),
+    /// The Harness has been asked to give it back.
+    Withdrawing,
+    /// The same, after which it goes back into the Thread's queue. This command sends it.
+    Requeuing(&'a CommandId),
+    /// It was too late to give it back, because the agent has read it by now.
+    TooLate,
+    /// The Harness has taken it, and doesn't say whether the agent has read it.
+    Unknown,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -406,6 +451,15 @@ pub struct StateUpdates {
     /// Usage limit hit, moving the Thread to `waiting_for_reset`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_limit: Option<UsageLimitUpdate>,
+    /// The messages that the Harness gave back unread, by the command that sent each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<CommandId>,
+    /// The items of those that go back into the Thread's queue.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requeued: Vec<ItemId>,
+    /// Whether it became known what came of taking a message back.
+    #[serde(skip_serializing_if = "is_false")]
+    pub withdrawal_settled: bool,
     /// Changes to open approval/question records.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestChange>,
@@ -424,6 +478,8 @@ impl StateUpdates {
             && self.commands.is_none()
             && self.background_work.is_none()
             && self.usage_limit.is_none()
+            && self.withdrawn.is_empty()
+            && !self.withdrawal_settled
             && self.requests.is_empty()
             && !self.owner_activity
     }
@@ -543,6 +599,60 @@ impl MappingState {
         self.accepted.insert(command_id, item_id);
     }
 
+    /// What is known about the message with this item, unless the agent has read it or it is over.
+    pub fn unread(&self, item_id: &ItemId) -> Option<Unread<'_>> {
+        let mut accepted = self.accepted.iter();
+        if let Some((command_id, _)) = accepted.find(|(_, id)| *id == item_id) {
+            return Some(match self.withdrawals.get(command_id) {
+                None => Unread::Sent(command_id),
+                Some(WithdrawalState::Asked) => Unread::Withdrawing,
+                Some(WithdrawalState::AskedToRequeue) => Unread::Requeuing(command_id),
+                Some(WithdrawalState::TooLate) => Unread::TooLate,
+            });
+        }
+        let is_unconfirmed = self.unconfirmed.contains(item_id);
+        is_unconfirmed.then_some(Unread::Unknown)
+    }
+
+    /// Records that Steady asks the Harness to give a message back.
+    pub fn withdraw(&mut self, command_id: CommandId) {
+        self.withdrawals.insert(command_id, WithdrawalState::Asked);
+    }
+
+    /// Does what [`withdraw`](Self::withdraw) does for a message that goes back into the Thread's
+    /// queue.
+    pub fn withdraw_to_queue(&mut self, command_id: CommandId) {
+        let state = WithdrawalState::AskedToRequeue;
+        self.withdrawals.insert(command_id, state);
+    }
+
+    /// The messages that Steady asked the Harness to give back, and that it hasn't answered about.
+    pub fn withdrawing(&self) -> impl Iterator<Item = &CommandId> {
+        let withdrawals = self.withdrawals.iter();
+        withdrawals.filter_map(|(id, state)| (*state != WithdrawalState::TooLate).then_some(id))
+    }
+
+    /// Records that a message was taken back before the agent read it, and returns its item. It
+    /// gets no Turn any more, and an interrupt that was meant for it is over too.
+    pub fn message_withdrawn(&mut self, command_id: &CommandId) -> Option<ItemId> {
+        let item_id = self.accepted.remove(command_id)?;
+        self.withdrawals.remove(command_id);
+        self.turn_due &= self.is_message_waiting();
+        self.interrupt_requested &= self.turn_id.is_some() || self.is_turn_due();
+        Some(item_id)
+    }
+
+    /// Records that the user stopped the Thread, so that its process is to end. What it does counts
+    /// as interrupted by the user.
+    pub fn stop(&mut self) {
+        self.stopping = true;
+    }
+
+    /// Whether the process is to end because the user stopped the Thread.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping
+    }
+
     /// Records that the user asked to interrupt the Turn, so that the Harness reporting it
     /// interrupted gives the reason `user`. With no Turn running or due, there is nothing to
     /// interrupt and nothing is recorded.
@@ -583,6 +693,12 @@ impl MappingState {
         self.open_requests.values().any(|req| req.blocking)
     }
 
+    /// Whether a question that the agent waits for is still open.
+    pub fn has_blocking_question(&self) -> bool {
+        let mut open = self.open_requests.values();
+        open.any(|request| request.blocking && request.kind == OpenRequestKind::Question)
+    }
+
     /// Whether any request (blocking or non-blocking) is still open.
     pub fn has_open_requests(&self) -> bool {
         !self.open_requests.is_empty()
@@ -605,6 +721,17 @@ impl MappingState {
     /// What is currently known about this Thread's Background work.
     pub fn background_work(&self) -> &BackgroundWorkReport {
         &self.background_work
+    }
+
+    /// Whether the Harness is known to have Background work. A Subagent that runs between two Turns
+    /// is some, also on a Harness that doesn't report it as such.
+    pub fn has_background_work(&self) -> bool {
+        let has_entries = matches!(
+            &self.background_work,
+            BackgroundWorkReport::Reported { entries } if !entries.is_empty()
+        );
+        let mut subagents = self.subagents.values();
+        has_entries || self.turn_id.is_none() && subagents.any(TrackedSubagent::is_running)
     }
 
     /// Whether a Turn is running.
@@ -806,8 +933,8 @@ pub fn map_external_events(
 /// `kept` are the commands the next process will be sent. An accepted message that isn't one
 /// of them, or one echoed since the last Turn, gets no Turn from the Harness any more. So all
 /// of these get one here, which names each of them and ends at once with the same outcome. A
-/// message that is kept gets no entry. `problem` says why there was no process at all, and the
-/// Thread log tells the user.
+/// message that is kept gets no entry, and one that the Harness was asked to give back counts as
+/// withdrawn. `problem` says why there was no process at all, and the Thread log tells the user.
 pub fn process_ended(
     state: MappingState,
     outcome: log::TurnOutcome,
@@ -855,6 +982,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 harness_version,
                 capabilities,
             } => {
+                self.state.hides_reads = !capabilities.supports(Capability::ReportsSteerRead);
                 self.session = Some(SessionUpdate {
                     native_session_id: session_id.clone(),
                     harness_version: harness_version.clone(),
@@ -1183,8 +1311,20 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 tracing::warn!(?wire_type, "unrecognized Harness message");
                 tracing::debug!(%raw, "the unrecognized Harness message");
             }
-            // Handled by later tickets (#187 steer withdrawal, #208 turn usage table).
-            kind @ (EventKind::TurnUsage { .. } | EventKind::SteerWithdrawalFinished { .. }) => {
+            EventKind::SteerWithdrawalFinished { steer, outcome } => {
+                self.updates.withdrawal_settled = true;
+                match outcome {
+                    WithdrawalOutcome::Withdrawn => self.end_withdrawn(steer),
+                    WithdrawalOutcome::AlreadyRead => {
+                        if self.state.accepted.contains_key(steer) {
+                            let state = WithdrawalState::TooLate;
+                            self.state.withdrawals.insert(steer.clone(), state);
+                        }
+                    }
+                }
+            }
+            // Handled by a later ticket (#208 turn usage table).
+            kind @ EventKind::TurnUsage { .. } => {
                 tracing::debug!(?kind, "left out a Harness event for a later slice");
             }
             kind => {
@@ -1418,6 +1558,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         let status = match outcome {
             SubagentOutcome::Completed => ItemStatus::Completed,
             SubagentOutcome::Stopped => ItemStatus::Stopped,
+            _ if self.state.stopping => ItemStatus::Stopped,
             _ => ItemStatus::Failed,
         };
         tracked.status = status;
@@ -1459,13 +1600,18 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         for open in std::mem::take(&mut self.state.tool_calls).into_values() {
             self.set_status(open.item_id, ItemStatus::Failed);
         }
+        let status = if self.state.stopping {
+            ItemStatus::Stopped
+        } else {
+            ItemStatus::Failed
+        };
         let running_subagents: Vec<ItemId> = self
             .state
             .subagents
             .values_mut()
             .filter_map(|tracked| {
                 if tracked.is_running() {
-                    tracked.status = ItemStatus::Failed;
+                    tracked.status = status;
                     Some(tracked.item_id.clone())
                 } else {
                     None
@@ -1473,7 +1619,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             })
             .collect();
         for item_id in running_subagents {
-            self.set_status(item_id, ItemStatus::Failed);
+            self.set_status(item_id, status);
         }
         for (request_id, open) in std::mem::take(&mut self.state.open_requests) {
             self.resolve_cancelled(open);
@@ -1513,6 +1659,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
         self.state.turn_cause = Some(cause.clone());
         self.state.turn_id = Some(TurnId::new(self.id()));
+        self.state.awaits_opening = cause.is_message() && self.state.echoed.is_empty();
         self.create(ItemKind::TurnStarted { cause });
         for item_id in std::mem::take(&mut self.state.echoed) {
             self.set_turn(item_id);
@@ -1520,6 +1667,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     }
 
     fn finish_turn(&mut self, outcome: log::TurnOutcome) {
+        for item_id in std::mem::take(&mut self.state.unconfirmed) {
+            self.set_turn(item_id);
+        }
         self.create(ItemKind::TurnFinished { outcome });
         self.state.turn_id = None;
         self.state.turn_cause = None;
@@ -1559,6 +1709,13 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if self.state.turn_id.is_some() {
             self.finish_turn(outcome);
         }
+        let withdrawing: Vec<CommandId> = self.state.withdrawing().cloned().collect();
+        for command_id in &withdrawing {
+            self.end_withdrawn(command_id);
+        }
+        self.updates.withdrawal_settled =
+            !self.state.withdrawals.is_empty() || !withdrawing.is_empty();
+        self.state.withdrawals.clear();
         let (waiting, dropped): (BTreeMap<_, _>, BTreeMap<_, _>) =
             std::mem::take(&mut self.state.accepted)
                 .into_iter()
@@ -1581,6 +1738,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
         self.state.turn_due = !self.state.accepted.is_empty();
         self.state.interrupt_requested &= self.state.turn_due;
+        self.state.stopping = false;
         self.state.pending_plan_mode = None;
         self.state.pending_access_level = None;
         self.state.pending_model = None;
@@ -1604,6 +1762,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     fn outcome(&self, outcome: &TurnOutcome) -> log::TurnOutcome {
         match outcome {
             TurnOutcome::Completed => log::TurnOutcome::Completed,
+            _ if self.state.stopping => log::TurnOutcome::Interrupted {
+                reason: InterruptReason::User,
+            },
             TurnOutcome::Interrupted if self.state.interrupt_requested => {
                 log::TurnOutcome::Interrupted {
                     reason: InterruptReason::User,
@@ -1617,19 +1778,41 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
     }
 
+    /// Records that a message was taken back unread, if it was still waiting.
+    fn end_withdrawn(&mut self, command_id: &CommandId) {
+        let state = self.state.withdrawals.get(command_id).copied();
+        if let Some(item_id) = self.state.message_withdrawn(command_id) {
+            if state == Some(WithdrawalState::AskedToRequeue) {
+                self.updates.requeued.push(item_id.clone());
+            }
+            self.patch(item_id, Patch::Withdraw);
+            self.updates.withdrawn.push(command_id.clone());
+        }
+    }
+
     /// Anchors the item Steady wrote for this message, or writes one if it wrote none. The
     /// message's Turn is the running one, or else the next.
     fn user_message(&mut self, command_id: Option<&CommandId>, content: &[ContentBlock]) {
-        if let Some(item_id) = command_id.and_then(|id| self.state.accepted.remove(id)) {
-            // Echoed between Turns, the message is about to get its own.
-            self.state.turn_due |= self.state.turn_id.is_none();
+        if let Some(command_id) = command_id
+            && let Some(item_id) = self.state.accepted.remove(command_id)
+        {
+            self.updates.withdrawal_settled |= self.state.withdrawals.remove(command_id).is_some();
             self.updates.owner_activity = true;
             self.anchor(item_id.clone());
-            if self.state.turn_id.is_some() {
-                self.set_turn(item_id);
-            } else {
+            if self.state.turn_id.is_none() {
+                // Echoed between Turns, the message is about to get its own.
+                self.state.turn_due = true;
                 self.state.echoed.push(item_id);
+                return;
             }
+            let is_opening = std::mem::take(&mut self.state.awaits_opening);
+            if self.state.hides_reads && !is_opening {
+                self.state.unconfirmed.push(item_id);
+            } else {
+                self.set_turn(item_id);
+            }
+            // The running Turn took it, so it is due none of its own.
+            self.state.turn_due = !self.state.accepted.is_empty();
             return;
         }
         let mut texts = Vec::new();
@@ -1649,6 +1832,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         let item_id = self.create(ItemKind::UserMessage {
             text: texts.join("\n"),
             attachments,
+            withdrawn: false,
         });
         // A Subagent's message doesn't start the Thread's Turn.
         if self.event.scope.is_none() {

@@ -363,6 +363,26 @@ describe("fold (worked examples)", () => {
 		expect(items).toEqual([{ ...question, resolution }]);
 	});
 
+	test("only a user message can be withdrawn", () => {
+		const message = {
+			type: "user_message" as const,
+			text: "Stop that",
+			attachments: [],
+		};
+		const items = foldBodies([
+			createBody(makeItem("message", message)),
+			createBody(makeItem("say", assistant("Done"))),
+			patchBody("message", { type: "withdraw" }),
+			patchBody("say", { type: "withdraw" }),
+		]);
+
+		expect(items).toEqual([
+			makeItem("message", { ...message, withdrawn: true }),
+			makeItem("say", assistant("Done")),
+		]);
+		expect(itemsFromSnapshot(items)).toEqual(items);
+	});
+
 	test("anchor, turn, resolution, and rewind patch any item", () => {
 		const resolution: Resolution = {
 			answer: { decision: "allow_once" },
@@ -1060,7 +1080,9 @@ function genItem(rng: Rng): Item {
 }
 
 function genPatch(rng: Rng): Patch {
-	switch (rng.int(0, 11)) {
+	switch (rng.int(0, 12)) {
+		case 12:
+			return { type: "withdraw" };
 		case 0:
 			return { type: "append_text", text: rng.text() };
 		case 1:

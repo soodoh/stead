@@ -1,5 +1,5 @@
 {"launch":{"resume":false,"session_id":"00000000-0000-4000-8000-000000000001"}}
-{"stdin":{"request":{"subtype":"initialize"},"request_id":"stead-1","type":"control_request"}}
+{"stdin":{"request":{"perTaskStopAffordance":true,"subtype":"initialize"},"request_id":"stead-1","type":"control_request"}}
 {"stdin":{"request":{"settings":{"autoContinueAtUsageLimit":false},"subtype":"apply_flag_settings"},"request_id":"stead-2","type":"control_request"}}
 {"stdin":{"request":{"subtype":"get_usage"},"request_id":"stead-3","type":"control_request"}}
 {"command":{"id":"cmd-1","type":"prompt","content":[{"type":"text","text":"Remember this word for later: heron. Reply with the single word: ok"}]}}
@@ -24,7 +24,7 @@
 {"stdout":{"type":"command_lifecycle","command_uuid":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e","state":"completed","uuid":"00000000-0000-4000-8000-000000000015","session_id":"00000000-0000-4000-8000-000000000001","written_at":"1970-01-01T00:00:00.000Z"}}
 {"eof":true}
 {"launch":{"resume":true,"session_id":"00000000-0000-4000-8000-000000000001"}}
-{"stdin":{"request":{"subtype":"initialize"},"request_id":"stead-1","type":"control_request"}}
+{"stdin":{"request":{"perTaskStopAffordance":true,"subtype":"initialize"},"request_id":"stead-1","type":"control_request"}}
 {"stdin":{"request":{"settings":{"autoContinueAtUsageLimit":false},"subtype":"apply_flag_settings"},"request_id":"stead-2","type":"control_request"}}
 {"stdin":{"request":{"subtype":"get_usage"},"request_id":"stead-3","type":"control_request"}}
 {"command":{"id":"cmd-2","type":"prompt","content":[{"type":"text","text":"Which word did I ask you to remember? Reply with that word only."}]}}

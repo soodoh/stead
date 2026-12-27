@@ -13,6 +13,7 @@ use common::{FakeSteady, Scratch, wait_for};
 use serde_json::{Value, json};
 use stead_cli::build;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::stream::Stream;
 use stead_protocol::thread::ThreadState;
 use stead_protocol::thread_log::{Entry, ThreadId};
 
@@ -235,6 +236,7 @@ impl World {
             matches!(body, RequestBody::ThreadSend { .. }).then(|| {
                 Outcome::Result(ResponseBody::ThreadSent {
                     item_id: serde_json::from_value(json!("m2")).unwrap(),
+                    queued: false,
                 })
             })
         });
@@ -364,6 +366,93 @@ fn send_wait_reports_its_own_turn_after_steady_gives_up_on_an_earlier_message() 
 }
 
 #[test]
+fn send_wait_exits_1_for_a_message_that_was_withdrawn() {
+    let world = World::new("thread-send-withdrawn");
+    world.append([started(1, "t1")]);
+    let withdrawn = json!({ "type": "patch", "item_id": "m2", "patch": { "type": "withdraw" } });
+    let withdrawn = entry(3, Some("t1"), withdrawn);
+    let output = world.send_and_wait(&[], [message(2, "m2", "Go"), withdrawn]);
+    assert_exit(&output, 1);
+    assert_eq!(stdout(&output), "withdrawn\n");
+}
+
+/// Answers `thread_send` with the queued message `m2`, which is in the Thread's queue.
+fn answer_queued(world: &World) {
+    world.append([started(1, "t1")]);
+    let queue = json!({ "messages": [{ "id": "m2", "text": "Go" }] });
+    world
+        .steady
+        .upsert_index_record("thread_queue", THREAD, queue);
+    world.steady.respond_with(|body, _| {
+        matches!(body, RequestBody::ThreadSend { .. }).then(|| {
+            Outcome::Result(ResponseBody::ThreadSent {
+                item_id: serde_json::from_value(json!("m2")).unwrap(),
+                queued: true,
+            })
+        })
+    });
+}
+
+#[test]
+fn send_says_that_a_message_was_queued() {
+    let world = World::new("thread-send-queue");
+    answer_queued(&world);
+    let output = world.stead(&["thread", "send", "Go", "--thread", THREAD]);
+    assert_exit(&output, 0);
+    assert_eq!(stdout(&output), "queued\n");
+    let output = world.stead(&["thread", "send", "Go", "--thread", THREAD, "--json"]);
+    assert_eq!(
+        json_of(&output),
+        json!({ "thread_id": THREAD, "item_id": "m2", "queued": true })
+    );
+}
+
+#[test]
+fn send_wait_follows_a_queued_message_until_its_turn_ends_or_it_is_cancelled() {
+    for is_cancelled in [false, true] {
+        let world = World::new(if is_cancelled {
+            "thread-send-queue-cancelled"
+        } else {
+            "thread-send-queue-sent"
+        });
+        answer_queued(&world);
+        let mut command = world.command(&["thread", "send", "Go", "--wait", "--thread", THREAD]);
+        let child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It asks where the message is once it knows that it was queued.
+        world.steady.wait_for_request(|body| {
+            let index = Stream::EnvironmentIndex { cursor: None };
+            matches!(body, RequestBody::Subscribe { stream, .. } if *stream == index)
+        });
+        let ended = finished(2, "t1", completed());
+        if is_cancelled {
+            world.append([ended]);
+        } else {
+            world.append([ended, message(3, "m2", "Go")]);
+        }
+        world.steady.delete_index_record("thread_queue", THREAD);
+        if !is_cancelled {
+            world.append([
+                started(4, "t2"),
+                set_turn(5, "t2", "m2"),
+                finished(6, "t2", completed()),
+            ]);
+        }
+        let output = child.wait_with_output().unwrap();
+        if is_cancelled {
+            assert_exit(&output, 1);
+            assert_eq!(stdout(&output), "withdrawn\n");
+        } else {
+            assert_exit(&output, 0);
+            assert_eq!(stdout(&output), "completed\n");
+        }
+    }
+}
+
+#[test]
 fn send_without_wait_returns_once_the_message_is_in_the_log() {
     let world = World::new("thread-send");
     world.answer_send();
@@ -380,6 +469,7 @@ fn send_without_wait_returns_once_the_message_is_in_the_log() {
         [RequestBody::ThreadSend {
             thread_id: ThreadId::new(THREAD),
             text: "Go on".to_owned(),
+            follow_up: None,
         }]
     );
 

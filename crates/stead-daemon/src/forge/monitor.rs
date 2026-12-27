@@ -195,6 +195,9 @@ impl State {
     /// Looks at every Thread that is due, and returns when the next one is.
     fn look_at_due(&mut self) -> Option<Timestamp> {
         loop {
+            // Read before the Threads, so that a look is never dated later than what it saw of
+            // them. A Turn that ends meanwhile would otherwise get its last look dated too late.
+            let now = (self.context.clock)();
             let targets = match self.context.database.read(links::targets) {
                 Ok(targets) => targets,
                 Err(error) => {
@@ -202,7 +205,6 @@ impl State {
                     return None;
                 }
             };
-            let now = (self.context.clock)();
             let viewed = self.context.view_activity.viewed_threads();
             let ids: BTreeSet<_> = targets.iter().map(|target| &target.thread_id).collect();
             self.looks.retain(|thread_id, _| ids.contains(thread_id));

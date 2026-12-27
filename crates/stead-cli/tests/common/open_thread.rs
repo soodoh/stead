@@ -35,6 +35,7 @@ pub fn answer(steady: &FakeSteady, threads: Vec<Thread>) {
             },
             RequestBody::ThreadSend { .. } => ResponseBody::ThreadSent {
                 item_id: ItemId::new("sent"),
+                queued: false,
             },
             RequestBody::ThreadInterrupt { .. } => ResponseBody::ThreadInterruptRequested,
             _ => return None,
@@ -313,6 +314,7 @@ pub fn send(text: &str) -> RequestBody {
     RequestBody::ThreadSend {
         thread_id: ThreadId::new(THREAD),
         text: text.to_owned(),
+        follow_up: None,
     }
 }
 

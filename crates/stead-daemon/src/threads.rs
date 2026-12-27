@@ -1,7 +1,8 @@
 //! The requests on Threads. [`check`] refuses what is wrong with a request in itself. The
 //! rest runs inside the transaction that records the response, and refuses before it changes
-//! anything. What a Thread runs on is in `options`, and Environment index publishing is in
-//! [`index`].
+//! anything. Sending messages and taking them back is in `messages`, those that wait for a Turn to
+//! end in [`queue`], Stop in `stop`, what a Thread runs on in `options`, and Environment index
+//! publishing in [`index`].
 
 use std::path::Path;
 
@@ -41,9 +42,15 @@ use crate::profile::Profiles;
 use crate::{handoff, random};
 
 pub mod index;
+mod messages;
 mod options;
+pub mod queue;
+mod stop;
+pub mod withdrawals;
 
+pub use messages::{Withdrawal, interrupt_and_send, send, withdraw};
 pub use options::{rename_profile, set as set_options};
+pub use stop::stop;
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
 /// so it runs outside the transaction. `project_path` is the registered Project repository path
@@ -76,7 +83,10 @@ pub fn check(
                 })
         }
         RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
-        RequestBody::ThreadSend { text, .. } | RequestBody::SubagentSteer { text, .. } => {
+        RequestBody::ThreadSend { text, .. }
+        | RequestBody::ThreadInterruptAndSend { text, .. }
+        | RequestBody::ThreadQueueEdit { text, .. }
+        | RequestBody::SubagentSteer { text, .. } => {
             check_text(text, MAX_MESSAGE_LEN, "message", ErrorCode::InvalidMessage)
         }
         RequestBody::ApprovalAnswer { message, .. } => message
@@ -159,37 +169,6 @@ pub fn create(
     }))
 }
 
-/// Answers a `thread_send` that passed [`check`]: it writes the message to the Thread log, for
-/// clients to see before the Harness has it, and queues the command that gives it to the
-/// Harness. When none runs for the Thread, the command starts one.
-pub fn send(
-    tx: &mut WriteTx<'_>,
-    thread_id: &ThreadId,
-    text: String,
-    profiles: &Profiles,
-    now: Timestamp,
-) -> rusqlite::Result<Outcome> {
-    if threads::state(tx, thread_id)?.is_none() {
-        return Ok(unknown_thread());
-    }
-    let kind = ItemKind::UserMessage {
-        text: text.clone(),
-        attachments: Vec::new(),
-    };
-    let session_index = next_message_session(tx, thread_id)?;
-    let item_id = add_item(tx, thread_id, session_index, kind, now)?;
-    let prompt = Command::prompt_text(fresh_command_id(now)?, text.as_str());
-    outbox::push(tx, thread_id, &prompt)?;
-    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
-    mapping.user_message_accepted(prompt.id, item_id.clone());
-    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
-    threads::set_state(tx, thread_id, mapping.thread_state())?;
-    threads::set_resets_at(tx, thread_id, None)?;
-    threads::touch_activity(tx, thread_id, now)?;
-    index::publish(tx, thread_id, profiles, now)?;
-    Ok(Outcome::Result(ResponseBody::ThreadSent { item_id }))
-}
-
 /// Answers `thread_interrupt`: it queues the command that interrupts the Harness. An idle
 /// Thread is refused, because the command would interrupt its next Turn instead. A Thread that
 /// is `waiting_on_user` during a running Turn can still be interrupted.
@@ -208,9 +187,7 @@ pub fn interrupt(
             "the Thread has no Turn to interrupt",
         ));
     }
-    let interrupt = Command::interrupt(fresh_command_id(now)?);
-    outbox::push(tx, thread_id, &interrupt)?;
-    harness_sessions::update_mapping(tx, thread_id, MappingState::user_interrupted)?;
+    messages::interrupt_turn(tx, thread_id, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadInterruptRequested))
 }
 
@@ -486,6 +463,7 @@ fn settle_request(
     if !matches!(by, ResolvedBy::Thread { .. }) {
         threads::touch_activity(tx, thread_id, now)?;
     }
+    queue::advance(tx, thread_id, &mapping, profiles, now)?;
     index::publish(tx, thread_id, profiles, now)
 }
 
@@ -700,8 +678,21 @@ fn add_item(
     now: Timestamp,
 ) -> rusqlite::Result<ItemId> {
     let id = ItemId::new(fresh_id(now)?.to_string());
+    add_item_as(tx, thread_id, id.clone(), session_index, kind, now)?;
+    Ok(id)
+}
+
+/// Does what [`add_item`] does, under an id that was picked before.
+fn add_item_as(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    id: ItemId,
+    session_index: u32,
+    kind: ItemKind,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
     let item = Item {
-        id: id.clone(),
+        id,
         turn_id: None,
         scope: None,
         session_index,
@@ -717,7 +708,7 @@ fn add_item(
         body: EntryBody::Create { item },
     };
     thread_log::append(tx, thread_id, entry)?;
-    Ok(id)
+    Ok(())
 }
 
 /// Answers `thread_mark_read`: it moves the Thread's read watermark up to `seq`, but not past

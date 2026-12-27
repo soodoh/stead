@@ -32,6 +32,7 @@ use crate::random;
 use crate::session::{BegunRequests, RequestThreads, Requests, SteadyCore, StorageFailure};
 use crate::settings::files::SettingsFiles;
 use crate::terminals::Terminals;
+use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::view_activity::ViewActivityTracker;
 use crate::worktrees::Worktrees;
@@ -200,6 +201,8 @@ pub struct Context {
     pub profiles: ProfileSource,
     /// The open connections, which hear of the database's commits.
     pub connections: OpenConnections,
+    /// Says when a Harness has answered about a message that is to be taken back.
+    pub withdrawals: Arc<Withdrawals>,
     /// Replaces this Steady when a client asks for it, or is newer.
     pub upgrader: Arc<Upgrader>,
     /// A session ends once its client has been quiet for this long.
@@ -246,6 +249,7 @@ impl Sessions {
         let worktrees = Arc::clone(&context.worktrees);
         let view_activity = Arc::clone(&context.view_activity);
         let begun = self.begun.clone();
+        let withdrawals = Arc::clone(&context.withdrawals);
         let profiles = context.profiles.clone();
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
@@ -303,6 +307,7 @@ impl Sessions {
                         // It fails only when the session has ended.
                         let _ = answers.send(Input::Answered(id, outcome));
                     }),
+                    withdrawals,
                     profiles,
                     failure: failure.clone(),
                     build,
@@ -329,6 +334,7 @@ impl Drop for Sessions {
         // Only once no client can take the outcome of a clone, or of a Worktree, that is cut short
         // for its answer.
         self.context.projects.clones.stop();
+        self.context.withdrawals.stop();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }

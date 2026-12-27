@@ -35,7 +35,10 @@ pub(super) struct Background {
     wake_ups: BTreeSet<String>,
     /// Why the Turn starts that the latest `init` began.
     next_cause: Option<TurnCause>,
-    /// The Subagents that ran when Claude answered an interrupt, which kills them.
+    /// Whether an interrupt spares the background Subagents, because the process was told that Stead
+    /// can stop each by itself. One that an older Steady launched wasn't.
+    is_spared_by_interrupts: bool,
+    /// The Subagents that ran when Claude answered an interrupt that kills them.
     interrupted: BTreeSet<BackgroundWorkId>,
 }
 
@@ -47,6 +50,14 @@ struct EndedWork {
 }
 
 impl Background {
+    /// The Background work of a new process, which an interrupt spares.
+    pub(super) fn spared_by_interrupts() -> Self {
+        Self {
+            is_spared_by_interrupts: true,
+            ..Self::default()
+        }
+    }
+
     fn finished_cause(&self) -> TurnCause {
         TurnCause::BackgroundWork {
             finished: self.ended.iter().map(|ended| ended.work.clone()).collect(),
@@ -122,6 +133,9 @@ impl Background {
     /// Notes that Claude answered an interrupt. It may say only afterwards that a Subagent it
     /// killed has stopped.
     pub(super) fn note_interrupt(&mut self) {
+        if self.is_spared_by_interrupts {
+            return;
+        }
         let subagents = self
             .entries
             .iter()
@@ -154,7 +168,7 @@ impl Background {
         // Claude starts no Turn for a command or monitor that was stopped, or for a Subagent that
         // an interrupt killed; it does for a Subagent stopped on its own.
         let is_quiet = task.status == "stopped"
-            && (is_interrupting
+            && (is_interrupting && !self.is_spared_by_interrupts
                 || was_interrupted
                 || matches!(
                     work.kind,

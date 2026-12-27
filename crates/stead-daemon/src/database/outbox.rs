@@ -35,7 +35,8 @@ pub struct Input {
 /// Which commands outlive the process they were meant for, for the next one to take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
-    /// Every one, and the process doesn't count as one they were meant for: it was sent none.
+    /// Every one, and the process doesn't count as one they were meant for: it was sent none, or it
+    /// was stopped and they came after that.
     Everything,
     /// Every one the holder has no record of writing: the process exited without it.
     Unwritten,
@@ -164,6 +165,44 @@ pub fn remove(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Result<
     Ok(())
 }
 
+/// Takes out a command that the Thread's adapter hasn't been given. Returns whether there was one.
+pub fn take_back(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Result<bool> {
+    let removed = tx
+        .prepare_cached("DELETE FROM outbox WHERE command_id = ?1 AND bytes IS NULL AND NOT given")?
+        .execute([command_id.as_str()])?;
+    Ok(removed > 0)
+}
+
+/// Whether the Thread's adapter was given this command and has written nothing for it, so it
+/// [holds](drop_ignored) it.
+pub fn is_held(connection: &Connection, command_id: &CommandId) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM outbox
+             WHERE command_id = ?1 AND given AND bytes IS NULL)",
+        )?
+        .query_row([command_id.as_str()], |row| row.get(0))
+}
+
+/// Whether every one of these commands is still in the outbox, so that nobody took it back.
+pub fn has_all(connection: &Connection, command_ids: &[CommandId]) -> rusqlite::Result<bool> {
+    let mut find =
+        connection.prepare_cached("SELECT EXISTS (SELECT 1 FROM outbox WHERE command_id = ?1)")?;
+    for command_id in command_ids {
+        if !find.query_row([command_id.as_str()], |row| row.get(0))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Takes out everything that the Thread's Harness is still to be sent.
+pub fn clear(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM outbox WHERE thread_id = ?1")?
+        .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
 /// Settles the Thread's outbox once its process has ended: takes out everything but what
 /// `keep` leaves for the next process, and returns the ids of that.
 ///
@@ -171,7 +210,8 @@ pub fn remove(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Result<
 /// forever.
 /// Nor does an interrupt outlive the message it was meant for, or a change to how the Harness
 /// runs its process: the next one is launched with what the Thread runs on. What was for a
-/// request, a Subagent or Background work goes too, since those ended with the process.
+/// request, a Subagent, Background work or a message the process had goes too, since those ended
+/// with it.
 pub fn settle(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -196,7 +236,8 @@ pub fn settle(
     for command in accepted(tx, thread_id)? {
         let is_over = match command.body {
             CommandBody::Interrupt => kept.is_empty(),
-            CommandBody::SetAccessLevel { .. }
+            CommandBody::WithdrawSteer { .. }
+            | CommandBody::SetAccessLevel { .. }
             | CommandBody::SetPlanMode { .. }
             | CommandBody::SetModel { .. }
             | CommandBody::SetEffort { .. }

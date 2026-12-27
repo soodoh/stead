@@ -11,6 +11,10 @@ use crate::thread_log::{ItemId, ThreadId};
 /// The Environment index record kind for Threads.
 pub const THREAD_RECORD_KIND: &str = "thread";
 
+/// The Environment index record kind for a Thread's [queue](ThreadQueue), keyed by the Thread's
+/// id. A Thread with an empty queue has none.
+pub const THREAD_QUEUE_RECORD_KIND: &str = "thread_queue";
+
 string_id!(
     /// The id of a Run: one execution of a Workflow.
     RunId
@@ -79,6 +83,41 @@ pub enum ThreadState {
     SetupFailed,
     /// A Turn was interrupted before it finished.
     Interrupted,
+}
+
+/// The messages to a Thread that Steady holds: those sent while it worked that don't steer its
+/// Turn, those sent to queue while its agent waited for the answer to a question, and those that a
+/// [Stop](crate::request::RequestBody::ThreadStop) took back unread. They go out in order, one
+/// whenever a Turn ends, and survive a restart.
+///
+/// So a Pending message is in one of these states:
+///
+/// - **queued:** it is in here;
+/// - **sent, but unread:** it is a [`UserMessage`](crate::thread_log::ItemKind::UserMessage) item
+///   without a Turn;
+/// - **read:** that item has its Turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ThreadQueue {
+    /// The messages, in the order they go out in.
+    pub messages: Vec<QueuedMessage>,
+    /// Whether they wait although nothing runs, because the Thread was
+    /// [stopped](crate::request::RequestBody::ThreadStop), its Harness couldn't be started, or it
+    /// reached a usage limit. The next message that is sent sets them going again, once its Turn
+    /// has ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+    pub held: bool,
+}
+
+/// One message in a [`ThreadQueue`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct QueuedMessage {
+    /// Its id, which its `user_message` item gets once it is sent.
+    pub id: ItemId,
+    /// The message text.
+    pub text: String,
 }
 
 /// One thing a Harness keeps running after the Turn that started it moved on or ended.

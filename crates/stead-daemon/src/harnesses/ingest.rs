@@ -21,7 +21,7 @@ use crate::mapper::{
     self, MappedEntry, MappingState, ModeUpdate, ModelUpdate, RequestChange, StateUpdates,
 };
 use crate::profile::Profiles;
-use crate::threads::index;
+use crate::threads::{index, queue};
 use crate::{handoff, random};
 
 /// How a batch changed a session's pending Claude Rewind cut.
@@ -66,9 +66,9 @@ pub struct Batch {
 pub enum ProcessEnd {
     /// It exited, and its holder said so.
     Exited,
-    /// Steady ended it between two Turns, for another process to take its place. It was given
-    /// nothing that it didn't finish, so its Thread's messages go to the next one as if it had
-    /// never been.
+    /// Steady ended it, for another process to take its place: between two Turns, or because the
+    /// user stopped the Thread. It was given nothing that it didn't finish or that isn't over, so
+    /// its Thread's messages go to the next one as if it had never been.
     Replaced,
     /// Its holder went away first, or Steady could no longer go on with it.
     HolderLost,
@@ -169,7 +169,25 @@ pub fn record_events(
     if is_record_changed || state_before != Some(state.thread_state()) {
         index::publish(tx, thread_id, profiles, now)?;
     }
-    Ok(())
+    queue::advance(tx, thread_id, &state, profiles, now)
+}
+
+/// Settles a Thread that the user stopped before its Harness had a process.
+pub fn settle_stopped(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    settle(
+        tx,
+        thread_id,
+        None,
+        ProcessEnd::Replaced,
+        None,
+        profiles,
+        now,
+    )
 }
 
 /// Commits the end of a process that can't say so itself.
@@ -244,6 +262,14 @@ fn apply_updates(
     }
     if let Some(background_work) = &updates.background_work {
         harness_sessions::set_background_work(tx, thread_id, background_work)?;
+    }
+    for command_id in &updates.withdrawn {
+        // The next process mustn't get it.
+        outbox::remove(tx, command_id)?;
+    }
+    queue::put_back(tx, thread_id, &updates.requeued, now)?;
+    if updates.withdrawal_settled {
+        tx.withdrawal_settled();
     }
     if let Some(usage_limit) = &updates.usage_limit {
         threads::set_resets_at(tx, thread_id, usage_limit.resets_at)?;
@@ -351,6 +377,7 @@ fn settle(
     let lost = TurnOutcome::Interrupted {
         reason: InterruptReason::HolderLost,
     };
+    let state = harness_sessions::mapping(tx, thread_id)?;
     let (holder_state, keep, outcome) = match end {
         ProcessEnd::Exited => (HolderState::Exited, Keep::Unwritten, TurnOutcome::Failed),
         ProcessEnd::Replaced => (HolderState::Exited, Keep::Everything, TurnOutcome::Failed),
@@ -358,12 +385,22 @@ fn settle(
         ProcessEnd::NeverCameUp => (HolderState::Lost, Keep::Everything, lost),
         ProcessEnd::NeverStarted => (HolderState::Lost, Keep::Nothing, TurnOutcome::Failed),
     };
+    let (keep, outcome) = if state.is_stopping() && end != ProcessEnd::NeverStarted {
+        // However it ended, the user wanted it to. What was in its outbox then is gone already.
+        let reason = InterruptReason::User;
+        (Keep::Everything, TurnOutcome::Interrupted { reason })
+    } else {
+        (keep, outcome)
+    };
     if let Some(holder_id) = holder_id {
         holders::ended(tx, holder_id, holder_state)?;
     }
     harness_sessions::end_process(tx, thread_id)?;
+    for command_id in state.withdrawing() {
+        // Nobody is left to say that it was read, and the user wants it back.
+        outbox::remove(tx, command_id)?;
+    }
     let kept = outbox::settle(tx, thread_id, keep)?;
-    let state = harness_sessions::mapping(tx, thread_id)?;
     let mut ids = Ids::new(now);
     let mapped = mapper::process_ended(state, outcome, &kept, problem, || ids.next());
     ids.check()?;
@@ -371,7 +408,13 @@ fn settle(
     apply_updates(tx, thread_id, mapped.updates, now)?;
     save(tx, thread_id, &mapped.state)?;
     handoff::start_next_session(tx, thread_id, now)?;
-    index::publish(tx, thread_id, profiles, now)
+    if end == ProcessEnd::NeverStarted {
+        // The queued messages would fail to start it too, one after another.
+        queue::hold(tx, thread_id, now)?;
+    }
+    index::publish(tx, thread_id, profiles, now)?;
+    let state = harness_sessions::mapping(tx, thread_id)?;
+    queue::advance(tx, thread_id, &state, profiles, now)
 }
 
 fn append(

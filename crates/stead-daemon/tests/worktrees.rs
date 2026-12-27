@@ -21,7 +21,9 @@ use stead_daemon::session::SteadyRequests;
 use stead_daemon::worktrees::{CreateError, NewWorktree};
 use stead_fake_harness::Scenario;
 use stead_protocol::layout::TabKind;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, WithdrawalOutcome,
+};
 use stead_protocol::terminal::{TerminalId, TerminalOpen, TerminalOpenPlacement};
 use stead_protocol::thread::{Thread, ThreadState, WorkspaceStrategy};
 use stead_protocol::thread_log::{ItemKind, NoticeLevel, ThreadId, TurnOutcome};
@@ -719,6 +721,75 @@ fn a_thread_can_go_on_without_its_setup() {
 }
 
 #[test]
+fn messages_that_a_setup_holds_back_can_be_withdrawn_and_stopped() {
+    let world = World::new();
+    world.configure(&with_setup("exit 1"));
+    let claude = FakeClaude::install(&world.home, &Scenario::claude().with_turn(says("done")));
+    let (_steady, client) = world.start_with_project();
+    let thread = world.create(&client, new_worktree(None, None));
+    let follower = Follower::follow(client, thread.id.clone());
+    let first = follower.send("First");
+    let second = follower.client.request(RequestBody::ThreadSend {
+        thread_id: thread.id.clone(),
+        text: "Second".to_owned(),
+        follow_up: None,
+    });
+    let Outcome::Result(ResponseBody::ThreadSent {
+        item_id: second,
+        queued: true,
+    }) = outcome(&follower.client, second)
+    else {
+        panic!("the second message wasn't queued");
+    };
+    wait_for_state(&follower, ThreadState::SetupFailed);
+
+    // No Harness has the first one, and the second one takes its place.
+    let withdraw = follower.client.request(RequestBody::ThreadMessageWithdraw {
+        thread_id: thread.id.clone(),
+        item_id: first,
+    });
+    let withdrawn = ResponseBody::ThreadMessageWithdrawn {
+        outcome: WithdrawalOutcome::Withdrawn,
+    };
+    assert_eq!(
+        outcome(&follower.client, withdraw),
+        Outcome::Result(withdrawn)
+    );
+    follower.wait_until("the second message", |items| {
+        items.iter().any(|item| item.id == second)
+    });
+
+    // A Stop takes that one back, so nothing runs once the Thread goes on without its setup.
+    let stop = follower.client.request(RequestBody::ThreadStop {
+        thread_id: thread.id.clone(),
+    });
+    assert_eq!(
+        outcome(&follower.client, stop),
+        Outcome::Result(ResponseBody::ThreadStopRequested)
+    );
+    assert_eq!(follower.state(), ThreadState::SetupFailed);
+    setup_request(&follower.client, continue_anyway, &thread.id);
+    wait_for_state(&follower, ThreadState::Idle);
+    assert!(claude.launches().is_empty());
+
+    // The next message does, and then the one that was taken back.
+    claude.script(
+        &Scenario::claude()
+            .with_turn(says("one"))
+            .with_turn(says("two")),
+    );
+    follower.send("Third");
+    let items = follower.wait_for_turns(2);
+    assert_eq!(outcomes(&items), [TurnOutcome::Completed; 2]);
+    let said = shape(&items);
+    let sent = said.iter().filter(|it| it.starts_with("user: "));
+    assert_eq!(
+        sent.collect::<Vec<_>>(),
+        ["user: First", "user: Second", "user: Third", "user: Second"]
+    );
+}
+
+#[test]
 fn closing_the_setup_terminal_fails_the_setup() {
     let world = World::new();
     world.configure(&with_setup("exec sleep 60"));
@@ -766,7 +837,10 @@ fn a_worktree_that_is_made_again_is_set_up_again() {
     let thread = world.create(&client, new_worktree(None, None));
     let installed = Path::new(&thread.cwd).join("installed");
     wait_for("the setup", || installed.exists().then_some(()));
-    let first = setup_tabs(&steady, &thread);
+    // The command can be done before its Tab is there.
+    let first = wait_for("the setup Tab", || {
+        Some(setup_tabs(&steady, &thread)).filter(|tabs| !tabs.is_empty())
+    });
     wait_for("its end", || {
         let read = |connection: &_| db_terminals::get(connection, &first[0]);
         let terminal = steady.database().read(read).unwrap().unwrap();

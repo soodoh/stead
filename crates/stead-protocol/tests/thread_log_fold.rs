@@ -477,6 +477,28 @@ fn a_rewind_marks_what_it_left_behind_and_deletes_nothing() {
 }
 
 #[test]
+fn only_a_user_message_can_be_withdrawn() {
+    let message = |withdrawn| ItemKind::UserMessage {
+        text: "Stop that".to_owned(),
+        attachments: Vec::new(),
+        withdrawn,
+    };
+    let items = fold_bodies(vec![
+        create(item("message", message(false))),
+        create(item("reply", assistant("Done"))),
+        patch("message", Patch::Withdraw),
+        patch("reply", Patch::Withdraw),
+    ]);
+    assert_eq!(
+        items.as_slice(),
+        [
+            item("message", message(true)),
+            item("reply", assistant("Done"))
+        ]
+    );
+}
+
+#[test]
 fn anchor_turn_resolution_and_rewind_patch_any_item() {
     let resolution = Resolution {
         answer: json!({ "decision": "allow_once" }),
@@ -792,7 +814,11 @@ fn m1_item_kind() -> impl Strategy<Value = ItemKind> {
                 0..3,
             ),
         )
-            .prop_map(|(text, attachments)| ItemKind::UserMessage { text, attachments }),
+            .prop_map(|(text, attachments)| ItemKind::UserMessage {
+                text,
+                attachments,
+                withdrawn: false,
+            }),
         text().prop_map(|text| ItemKind::AssistantMessage { text }),
         text().prop_map(|text| ItemKind::Reasoning { text }),
         (
@@ -895,6 +921,7 @@ fn generated_patch() -> impl Strategy<Value = Patch> {
         text().prop_map(|id| Patch::SetTurn {
             turn_id: TurnId::new(id)
         }),
+        Just(Patch::Withdraw),
         resolution().prop_map(|resolution| Patch::Resolve { resolution }),
         text().prop_map(|id| Patch::MarkRewound {
             rewind_id: RewindId::new(id)

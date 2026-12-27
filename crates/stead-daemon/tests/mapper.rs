@@ -16,10 +16,10 @@ use stead_daemon::mapper::{
     process_ended,
 };
 use stead_harness::{
-    AccessLevel, Anchor, Command, CommandBody, CommandId, ContentBlock, Event, EventKind,
-    MessageId, NativeSessionId, ReasoningId, SessionEvent, SubagentOutcome, SubagentScope,
-    SwitchCause, Timestamp as HarnessTimestamp, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
-    TurnOutcome as HarnessOutcome,
+    AccessLevel, Anchor, Capabilities, Capability, Command, CommandBody, CommandId, ContentBlock,
+    Event, EventKind, MessageId, NativeSessionId, ReasoningId, SessionEvent, SubagentOutcome,
+    SubagentScope, SwitchCause, Timestamp as HarnessTimestamp, ToolCallId, ToolCallStatus,
+    ToolKind, TurnCause, TurnOutcome as HarnessOutcome, WithdrawalOutcome,
 };
 use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::thread::{self as wire, BackgroundWorkReport, ThreadState};
@@ -572,6 +572,174 @@ fn a_thread_works_while_a_message_echoed_between_turns_has_no_turn() {
     assert!(!state.is_working());
 }
 
+/// A Thread whose Turn runs, on a Harness that does or doesn't say when the agent reads a steer.
+fn in_a_turn(reports_reads: bool, new_id: &mut impl FnMut() -> Ulid) -> MappingState {
+    let mut capabilities = Capabilities::empty();
+    if reports_reads {
+        capabilities.insert(Capability::ReportsSteerRead);
+    }
+    let session = EventKind::SessionStarted {
+        session_id: NativeSessionId::new("session"),
+        harness_version: None,
+        capabilities,
+    };
+    let started = EventKind::TurnStarted {
+        cause: TurnCause::Message,
+    };
+    let state = map_event(MappingState::new(0), &Event::new(session), &mut *new_id).state;
+    map_event(state, &Event::new(started), new_id).state
+}
+
+/// The patches among what the mapper wrote, with the items they are for.
+fn patches(entries: &[stead_daemon::mapper::MappedEntry]) -> Vec<(&str, &Patch)> {
+    let patches = entries.iter().filter_map(|entry| match &entry.body {
+        EntryBody::Patch { item_id, patch } => Some((item_id.as_str(), patch)),
+        EntryBody::Create { .. } => None,
+    });
+    patches.collect()
+}
+
+fn echo(command_id: &str) -> Event {
+    Event::new(EventKind::UserMessage {
+        command_id: Some(CommandId::new(command_id)),
+        content: Vec::new(),
+    })
+}
+
+#[test]
+fn a_steer_counts_as_read_when_the_turn_ends_if_the_harness_never_says_so() {
+    for reports_reads in [true, false] {
+        let mut new_id = sequential_ids();
+        let mut state = in_a_turn(reports_reads, &mut new_id);
+        let turn_id = state.current_turn_id().unwrap().clone();
+        let read = Patch::SetTurn { turn_id };
+        // The message that the Turn is for isn't a steer.
+        state.user_message_accepted(CommandId::new("a"), ItemId::new("opening"));
+        let opened = map_event(state, &echo("a"), &mut new_id);
+        assert_eq!(patches(&opened.entries), [("opening", &read)]);
+        let mut state = opened.state;
+        state.user_message_accepted(CommandId::new("c"), ItemId::new("steer"));
+
+        let echoed = map_event(state, &echo("c"), &mut new_id);
+        let finished = Event::new(EventKind::TurnFinished {
+            outcome: HarnessOutcome::Completed,
+        });
+        let ended = map_event(echoed.state, &finished, &mut new_id);
+        let (at_once, at_the_end) = (patches(&echoed.entries), patches(&ended.entries));
+        if reports_reads {
+            assert_eq!(at_once, [("steer", &read)]);
+            assert_eq!(at_the_end, []);
+        } else {
+            assert_eq!(at_once, []);
+            assert_eq!(at_the_end, [("steer", &read)]);
+            // It comes before the end of its Turn.
+            assert!(matches!(ended.entries[0].body, EntryBody::Patch { .. }));
+        }
+        assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+    }
+}
+
+#[test]
+fn a_message_that_the_harness_gives_back_ends_once() {
+    let mut new_id = sequential_ids();
+    let mut state = in_a_turn(true, &mut new_id);
+    state.user_message_accepted(CommandId::new("c"), ItemId::new("steer"));
+    state.withdraw(CommandId::new("c"));
+    let withdrawn = |outcome| {
+        Event::new(EventKind::SteerWithdrawalFinished {
+            steer: CommandId::new("c"),
+            outcome,
+        })
+    };
+    let given_back = withdrawn(WithdrawalOutcome::Withdrawn);
+    let mapped = map_event(state, &given_back, &mut new_id);
+    assert_eq!(patches(&mapped.entries), [("steer", &Patch::Withdraw)]);
+    assert_eq!(mapped.updates.withdrawn, [CommandId::new("c")]);
+    // Any later outcome is about nothing.
+    for outcome in [WithdrawalOutcome::AlreadyRead, WithdrawalOutcome::Withdrawn] {
+        let late = map_event(mapped.state.clone(), &withdrawn(outcome), &mut new_id);
+        assert_eq!(late.entries, []);
+        assert_eq!(late.state, mapped.state);
+    }
+}
+
+#[test]
+fn a_withdrawal_that_the_process_never_answered_counts_unless_the_message_was_read() {
+    for was_read in [false, true] {
+        let mut new_id = sequential_ids();
+        let mut state = in_a_turn(true, &mut new_id);
+        state.user_message_accepted(CommandId::new("c"), ItemId::new("steer"));
+        state.withdraw(CommandId::new("c"));
+        if was_read {
+            let too_late = Event::new(EventKind::SteerWithdrawalFinished {
+                steer: CommandId::new("c"),
+                outcome: WithdrawalOutcome::AlreadyRead,
+            });
+            let mapped = map_event(state, &too_late, &mut new_id);
+            // Its echo, which names its Turn, is still to come.
+            assert_eq!(mapped.entries, []);
+            state = mapped.state;
+        }
+        let ended = process_ended(
+            state,
+            TurnOutcome::Failed,
+            &BTreeSet::new(),
+            None,
+            &mut new_id,
+        );
+        let patches = patches(&ended.entries);
+        let is_withdrawn = patches.contains(&("steer", &Patch::Withdraw));
+        assert_eq!(is_withdrawn, !was_read, "{patches:?}");
+        assert_eq!(patches.len(), 1);
+        assert!(ended.updates.withdrawal_settled);
+        assert!(!ended.state.is_working());
+    }
+}
+
+#[test]
+fn what_a_stopped_thread_did_counts_as_interrupted_by_the_user() {
+    let mut new_id = sequential_ids();
+    let mut state = in_a_turn(true, &mut new_id);
+    let subagent = EventKind::SubagentStarted {
+        subagent: SubagentScope::new("s"),
+        call_id: None,
+        description: "Review".to_owned(),
+        agent_type: None,
+        prompt: None,
+    };
+    state = map_event(state, &Event::new(subagent), &mut new_id).state;
+    state.stop();
+    // The adapter reports what its process left open.
+    let failed = |error: &str| error.to_owned();
+    let subagent_ended = EventKind::SubagentFinished {
+        subagent: SubagentScope::new("s"),
+        outcome: SubagentOutcome::Failed {
+            error: failed("ended"),
+        },
+        result: None,
+    };
+    let mapped = map_event(state, &Event::new(subagent_ended), &mut new_id);
+    let stopped = Patch::SetStatus {
+        status: ItemStatus::Stopped,
+    };
+    assert_eq!(patches(&mapped.entries)[0].1, &stopped);
+    let turn_ended = EventKind::TurnFinished {
+        outcome: HarnessOutcome::Failed {
+            error: failed("ended"),
+        },
+    };
+    let mapped = map_event(mapped.state, &Event::new(turn_ended), &mut new_id);
+    assert_eq!(mapped.state.thread_state(), ThreadState::Interrupted);
+    let ended = process_ended(
+        mapped.state,
+        TurnOutcome::Failed,
+        &BTreeSet::new(),
+        None,
+        &mut new_id,
+    );
+    assert!(!ended.state.is_stopping());
+}
+
 #[test]
 fn the_messages_that_wait_go_along_to_the_next_session() {
     let mut state = golden("notices_and_sessions");
@@ -967,6 +1135,7 @@ fn external_events_prepend_a_catch_up_divider_and_mark_items_external() {
         ItemKind::UserMessage {
             text: "Outside Stead".to_owned(),
             attachments: Vec::new(),
+            withdrawn: false,
         }
     );
     assert_eq!(list[2].anchor, Some(HarnessAnchor::new("u-ext")));
@@ -1077,6 +1246,7 @@ fn external_catch_up_handles_pi_edge_cases_open_turns_and_preserves_waiting_stat
         ItemKind::UserMessage {
             text: "Continue".to_owned(),
             attachments: Vec::new(),
+            withdrawn: false,
         }
     );
     assert!(matches!(

@@ -1,5 +1,5 @@
 {"launch":{"session_id":"00000000-0000-4000-8000-000000000001","resume":false}}
-{"stdin":{"request":{"subtype":"initialize"},"request_id":"stead-1","type":"control_request"}}
+{"stdin":{"request":{"perTaskStopAffordance":true,"subtype":"initialize"},"request_id":"stead-1","type":"control_request"}}
 {"stdin":{"request":{"settings":{"autoContinueAtUsageLimit":false},"subtype":"apply_flag_settings"},"request_id":"stead-2","type":"control_request"}}
 {"stdin":{"request":{"subtype":"get_usage"},"request_id":"stead-3","type":"control_request"}}
 {"command":{"id":"cmd-1","type":"prompt","content":[{"type":"text","text":"Reply with the single word: heron"}]}}

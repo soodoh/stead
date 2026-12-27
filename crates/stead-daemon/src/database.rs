@@ -44,6 +44,7 @@ pub mod outbox;
 pub mod projects;
 pub mod terminals;
 pub mod thread_log;
+pub mod thread_queue;
 pub mod threads;
 pub mod untested_notices;
 pub mod worktrees;
@@ -131,6 +132,8 @@ pub struct Changes {
     pub git_targets_changed: bool,
     /// Whether a Worktree has something to be done for it, such as running its setup command.
     pub worktrees: bool,
+    /// Whether it became known what came of taking a message back.
+    pub withdrawals_settled: bool,
 }
 
 impl Changes {
@@ -187,6 +190,12 @@ impl WriteTx<'_> {
     /// Has the Worktrees supervisor look at what there is to do, once this commits.
     pub fn worktrees_changed(&mut self) {
         self.changes.worktrees = true;
+    }
+
+    /// Tells the requests that wait for a Harness to take a message back that it is known what came
+    /// of it, once this transaction commits.
+    pub fn withdrawal_settled(&mut self) {
+        self.changes.withdrawals_settled = true;
     }
 }
 

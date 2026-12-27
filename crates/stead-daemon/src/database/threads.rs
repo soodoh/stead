@@ -7,7 +7,9 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
 use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
 use stead_protocol::project::ProjectId;
-use stead_protocol::thread::{THREAD_RECORD_KIND, Thread, ThreadState};
+use stead_protocol::thread::{
+    THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, Thread, ThreadParent, ThreadState,
+};
 use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
@@ -457,10 +459,32 @@ pub fn unlink_project(
     Ok(affected)
 }
 
-/// Permanently deletes a Thread together with its log, open requests, Needs you items, outbox,
-/// Harness sessions, links and any `thread` record in the Environment index. Its holders stay in the
-/// registry until the Harness supervisor, which this tells, has ended them. Returns whether a
-/// Thread was deleted.
+/// Every Delegated thread that a Thread launched, and those that these launched in turn, at any
+/// depth.
+pub fn delegated_below(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Vec<ThreadId>> {
+    let mut below = Vec::new();
+    let mut next = Some(thread_id.clone());
+    let mut children =
+        connection.prepare_cached("SELECT id FROM threads WHERE parent = ?1 ORDER BY position")?;
+    let mut visited = 0;
+    while let Some(thread_id) = next {
+        let parent = json::encode(&ThreadParent::Delegated { thread_id })?;
+        for id in children.query_map([parent], |row| row.get::<_, String>(0))? {
+            below.push(ThreadId::new(id?));
+        }
+        next = below.get(visited).cloned();
+        visited += 1;
+    }
+    Ok(below)
+}
+
+/// Permanently deletes a Thread together with its log, queue, open requests, Needs you items,
+/// outbox, Harness sessions, links and any `thread` record in the Environment index. Its holders
+/// stay in the registry until the Harness supervisor, which this tells, has ended them. Returns
+/// whether a Thread was deleted.
 pub fn delete(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -472,7 +496,13 @@ pub fn delete(
     if let Some(project_id) = affected_project {
         open_items::publish(tx, &project_id, now)?;
     }
-    for table in ["open_requests", "outbox", "harness_sessions", "thread_log"] {
+    for table in [
+        "open_requests",
+        "outbox",
+        "thread_queue",
+        "harness_sessions",
+        "thread_log",
+    ] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE thread_id = ?1"))?
             .execute([thread_id.as_str()])?;
     }
@@ -482,8 +512,11 @@ pub fn delete(
     if deleted > 0 {
         environment_index::delete(tx, THREAD_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, GIT_STATUS_RECORD_KIND, thread_id.as_str(), now)?;
+        environment_index::delete(tx, THREAD_QUEUE_RECORD_KIND, thread_id.as_str(), now)?;
         needs_you::resolve_all_of(tx, &Owner::Thread(thread_id.clone()), now)?;
         tx.thread_deleted(thread_id);
+        // A request that waits to take one of its messages back looks again.
+        tx.withdrawal_settled();
     }
     Ok(deleted > 0)
 }

@@ -256,7 +256,11 @@ impl App {
             (body, None)
         } else {
             let text = subagent.relayed(&text);
-            let body = RequestBody::ThreadSend { thread_id, text };
+            let body = RequestBody::ThreadSend {
+                thread_id,
+                text,
+                follow_up: None,
+            };
             (body, Some("Sent to the Thread, to pass on"))
         };
         if let Some(told) = told {

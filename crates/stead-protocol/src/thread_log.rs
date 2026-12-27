@@ -337,17 +337,27 @@ pub enum ItemKind {
     /// creates it or from exactly one [`Patch::SetTurn`], and keeps it. So its
     /// [`Item::turn_id`] says what has become of it:
     ///
-    /// - None: it waits for a Turn. A message kept for the Harness's next process gets no entry
-    ///   until a process takes it or Steady gives up on it.
-    /// - A Turn: that Turn took it. When Steady gave up on the message, it is a Turn Steady
-    ///   wrote for that, whose [`ItemKind::TurnFinished`] has the outcome.
+    /// - None: the agent hasn't read it, and it waits for a Turn. A message kept for the Harness's
+    ///   next process gets no entry until a process takes it or Steady gives up on it.
+    /// - A Turn: the agent read it in that Turn, when the entry that names the Turn was recorded.
+    ///   Where the Harness doesn't report that it read a steer, that is when the Turn ends. When
+    ///   Steady gave up on the message, it is a Turn Steady wrote for that, whose
+    ///   [`ItemKind::TurnFinished`] has the outcome.
     ///
-    /// The Thread is working exactly when a Turn is running or such a message waits.
+    /// A message that was withdrawn before the agent read it gets a [`Patch::Withdraw`] instead,
+    /// and never a Turn. One that Steady still holds has no item yet: it is in the Thread's
+    /// [queue](crate::thread::ThreadQueue).
+    ///
+    /// The Thread is working exactly when a Turn is running or a message waits for one.
     UserMessage {
         /// The message text.
         text: String,
         /// Files sent with the message.
         attachments: Vec<Attachment>,
+        /// Whether it was taken back before the agent read it, so the agent never will.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        withdrawn: bool,
     },
     /// A message from the agent, streamed by [`Patch::AppendText`].
     AssistantMessage {
@@ -836,6 +846,9 @@ pub enum Patch {
         /// The Turn.
         turn_id: TurnId,
     },
+    /// Records that a user message was taken back before the agent read it. It is the end of the
+    /// message, which gets no Turn.
+    Withdraw,
     /// Records the answer to an item that waited on the user.
     Resolve {
         /// The answer and who gave it.
@@ -868,6 +881,7 @@ impl Patch {
         "set_context_usage",
         "set_anchor",
         "set_turn",
+        "withdraw",
         "resolve",
         "mark_rewound",
         "unknown",

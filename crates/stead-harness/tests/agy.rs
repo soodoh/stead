@@ -14,7 +14,7 @@ use stead_harness::capabilities::{AccessLevel, Capability, HarnessVersion, Teste
 use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, AnchorKind, BackgroundWorkReport, Event, EventKind, NativeSessionId, NoticeLevel,
-    SubagentScope, ToolCallId, TurnCause, TurnOutcome,
+    SubagentScope, ToolCallId, ToolCallStatus, TurnCause, TurnOutcome,
 };
 use stead_harness::launch::{
     AgyAuth, HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile,
@@ -906,7 +906,7 @@ fn promptless_activity_opens_harness_turn_and_ends_at_next_usage_update() {
         }
     )));
 
-    // Interrupting a promptless wake Turn ends it as Interrupted on the next usage_update.
+    // Interrupting a promptless wake Turn ends it as Interrupted, once.
     feed_json(
         &mut adapter,
         &json!({
@@ -924,7 +924,6 @@ fn promptless_activity_opens_harness_turn_and_ends_at_next_usage_update() {
     );
     let _ = drain_events(&mut adapter);
     adapter.handle_command(Command::new(CommandId::new("wi"), CommandBody::Interrupt));
-    let _ = drain_writes(&mut adapter);
     feed_json(
         &mut adapter,
         &json!({
@@ -936,12 +935,20 @@ fn promptless_activity_opens_harness_turn_and_ends_at_next_usage_update() {
             }
         }),
     );
-    assert!(drain_events(&mut adapter).iter().any(|e| matches!(
-        e.kind,
-        EventKind::TurnFinished {
+    let ends: Vec<_> = drain_events(&mut adapter)
+        .into_iter()
+        .filter(|e| matches!(e.kind, EventKind::TurnFinished { .. }))
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        ends,
+        [EventKind::TurnFinished {
             outcome: TurnOutcome::Interrupted
-        }
-    )));
+        }]
+    );
+
+    // An interrupt ends all that agy does, so only a new process or a message makes it wake again.
+    let (mut adapter, _) = open_session("1.6.4", None, "s1");
 
     // Refusing a Steer or Prompt sent during a promptless wake Turn must not wedge the Turn
     // open, whether the wake's `usage_update` comes after the refusal or before it.
@@ -1013,6 +1020,265 @@ fn promptless_activity_opens_harness_turn_and_ends_at_next_usage_update() {
             "case {index}"
         );
     }
+}
+
+#[test]
+fn a_message_after_an_interrupted_wake_turn_goes_out_at_once_in_its_own_turn() {
+    let content = vec![ContentBlock::text("Instead")];
+    let prompt = CommandBody::Prompt {
+        content: content.clone(),
+    };
+    let steer = CommandBody::Steer { content };
+    let update = |update: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "s1", "update": update }
+        })
+    };
+    let interrupted = EventKind::TurnFinished {
+        outcome: TurnOutcome::Interrupted,
+    };
+    for (body, late_usage) in [
+        (prompt.clone(), false),
+        (prompt, true),
+        (steer.clone(), false),
+        (steer, true),
+    ] {
+        let (mut adapter, _) = open_session("1.6.4", None, "s1");
+        feed_json(
+            &mut adapter,
+            &update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Task done" },
+                "messageId": "step-5"
+            })),
+        );
+        drain_events(&mut adapter);
+        adapter.handle_command(Command::interrupt(CommandId::new("i1")));
+        let ended = drain_events(&mut adapter);
+        assert!(ended.iter().any(|event| event.kind == interrupted));
+
+        // No answer is owed for the wake's Turn, so the message can't wait for one.
+        adapter.handle_command(Command::new(CommandId::new("c1"), body));
+        assert_eq!(adapter.held_commands(), []);
+        let [sent] = drain_writes(&mut adapter).try_into().unwrap();
+        assert_eq!(sent["method"], "session/prompt");
+
+        if late_usage {
+            let usage = json!({ "sessionUpdate": "usage_update", "used": 90, "size": 100000 });
+            feed_json(&mut adapter, &update(usage));
+        }
+        feed_json(
+            &mut adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": sent["id"],
+                "result": { "stopReason": "end_turn" }
+            }),
+        );
+        let events = drain_events(&mut adapter).into_iter();
+        let kinds: Vec<_> = events
+            .map(|event| event.kind)
+            .filter(|kind| !matches!(kind, EventKind::ContextUsage { .. }))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                EventKind::TurnStarted {
+                    cause: TurnCause::Message
+                },
+                EventKind::UserMessage {
+                    command_id: Some(CommandId::new("c1")),
+                    content: vec![ContentBlock::text("Instead")],
+                },
+                EventKind::TurnFinished {
+                    outcome: TurnOutcome::Completed
+                },
+            ],
+            "late usage: {late_usage}"
+        );
+    }
+}
+
+/// Opens a session in which agy wakes by itself and runs a tool, whose model call it has already
+/// reported the usage of.
+fn wake_with_a_tool() -> AgyAdapter {
+    let (mut adapter, _) = open_session("1.6.4", None, "s1");
+    let call = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-1",
+        "status": "in_progress",
+        "kind": "execute",
+        "title": "sleep 30",
+        "rawInput": { "CommandLine": "sleep 30" }
+    });
+    feed_update(&mut adapter, &call);
+    let started = EventKind::TurnStarted {
+        cause: TurnCause::Harness,
+    };
+    let events = drain_events(&mut adapter);
+    assert!(events.iter().any(|event| event.kind == started));
+    adapter
+}
+
+fn feed_update(adapter: &mut AgyAdapter, update: &Value) {
+    feed_json(
+        adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "s1", "update": update }
+        }),
+    );
+}
+
+/// The starts and ends of Turns, and the ends of tool calls.
+fn turns_and_results(adapter: &mut AgyAdapter) -> Vec<EventKind> {
+    let kinds = drain_events(adapter).into_iter().map(|event| event.kind);
+    kinds
+        .filter(|kind| {
+            matches!(
+                kind,
+                EventKind::TurnStarted { .. }
+                    | EventKind::TurnFinished { .. }
+                    | EventKind::ToolCallFinished { .. }
+            )
+        })
+        .collect()
+}
+
+const INTERRUPTED: EventKind = EventKind::TurnFinished {
+    outcome: TurnOutcome::Interrupted,
+};
+
+#[test]
+fn an_interrupted_wake_turn_ends_at_once_and_what_is_left_over_starts_no_other() {
+    let mut adapter = wake_with_a_tool();
+    adapter.handle_command(Command::interrupt(CommandId::new("i1")));
+    let failed = EventKind::ToolCallFinished {
+        call_id: ToolCallId::new("call-1"),
+        status: ToolCallStatus::Failed,
+        result: None,
+    };
+    assert_eq!(turns_and_results(&mut adapter), [failed, INTERRUPTED]);
+
+    // All that agy 1.6.4 sends for it, with no `usage_update`.
+    let end = |output: Value| {
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "failed",
+            "rawOutput": output
+        })
+    };
+    feed_update(&mut adapter, &end(Value::Null));
+    feed_update(&mut adapter, &end(json!({ "output": "canceled" })));
+    assert_eq!(turns_and_results(&mut adapter), []);
+
+    // What agy had sent before it read the interrupt.
+    let text = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "And" },
+        "messageId": "step-7"
+    });
+    feed_update(&mut adapter, &text);
+    let call = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-2",
+        "status": "in_progress",
+        "title": "ls"
+    });
+    feed_update(&mut adapter, &call);
+    let usage = json!({ "sessionUpdate": "usage_update", "used": 90, "size": 100000 });
+    feed_update(&mut adapter, &usage);
+    assert_eq!(turns_and_results(&mut adapter), []);
+
+    // Nobody waits for the answer to what it asked by then either.
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "p1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": { "toolCallId": "call-2", "title": "ls" },
+                "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+            }
+        }),
+    );
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "q1",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "s1",
+                "mode": "form",
+                "message": "Which?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": { "q1": { "type": "string", "title": "Which?" } }
+                }
+            }
+        }),
+    );
+    assert_eq!(adapter.open_requests(), []);
+    let answers: Vec<Value> = drain_writes(&mut adapter)
+        .into_iter()
+        .map(|answer| answer["result"].clone())
+        .collect();
+    let cancelled = json!({ "outcome": { "outcome": "cancelled" } });
+    assert_eq!(answers, [cancelled, json!({ "action": "cancel" })]);
+
+    // After the next message, agy can wake again.
+    adapter.handle_command(Command::new(
+        CommandId::new("c1"),
+        CommandBody::Prompt {
+            content: vec![ContentBlock::text("Go on")],
+        },
+    ));
+    let [sent] = drain_writes(&mut adapter).try_into().unwrap();
+    let answer = json!({
+        "jsonrpc": "2.0",
+        "id": sent["id"],
+        "result": { "stopReason": "end_turn" }
+    });
+    feed_json(&mut adapter, &answer);
+    drain_events(&mut adapter);
+    feed_update(&mut adapter, &text);
+    let woken = EventKind::TurnStarted {
+        cause: TurnCause::Harness,
+    };
+    assert_eq!(turns_and_results(&mut adapter), [woken]);
+}
+
+#[test]
+fn an_interrupted_wake_turn_with_a_refused_steer_ends_with_the_refusal() {
+    let mut adapter = wake_with_a_tool();
+    adapter.handle_command(Command::new(
+        CommandId::new("c1"),
+        CommandBody::Steer {
+            content: vec![ContentBlock::text("Faster")],
+        },
+    ));
+    let [sent] = drain_writes(&mut adapter).try_into().unwrap();
+    adapter.handle_command(Command::interrupt(CommandId::new("i1")));
+    // The answer to the steer is still to come.
+    assert_eq!(turns_and_results(&mut adapter), []);
+
+    let refusal = json!({
+        "jsonrpc": "2.0",
+        "id": sent["id"],
+        "error": { "code": -32000, "message": "busy" }
+    });
+    feed_json(&mut adapter, &refusal);
+    let ends = turns_and_results(&mut adapter);
+    assert_eq!(ends.last(), Some(&INTERRUPTED));
+    let is_end = |kind: &&EventKind| matches!(kind, EventKind::TurnFinished { .. });
+    assert_eq!(ends.iter().filter(is_end).count(), 1);
 }
 
 #[test]

@@ -214,6 +214,7 @@ fn user_message() {
                     content_ref: ContentRef::new("01KCRT0000BLOB000000000001"),
                 },
             ],
+            withdrawn: false,
         },
     );
     item.anchor = Some(HarnessAnchor::new("6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d"));
@@ -715,6 +716,14 @@ fn set_turn() {
                 turn_id: TurnId::new("01KCRT0000TURN000000000001"),
             },
         ),
+    );
+}
+
+#[test]
+fn withdraw() {
+    golden(
+        "patch_withdraw",
+        patch(16, "01KCRT0000ITEM000000000002", Patch::Withdraw),
     );
 }
 
