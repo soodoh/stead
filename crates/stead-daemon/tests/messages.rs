@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, shape};
-use common::{Home, outcome, wait_for, write_script};
+use common::{Home, PATIENCE, outcome, wait_for, write_script};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use stead_daemon::database::WriteTx;
@@ -17,7 +17,8 @@ use stead_daemon::serve::Options;
 use stead_daemon::session::{Requests, SteadyRequests};
 use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
 use stead_holder::client::HolderClient;
-use stead_holder::protocol::Signal;
+use stead_holder::protocol::{HolderMessage, Signal};
+use stead_holder::spool::Record;
 use stead_protocol::Timestamp;
 use stead_protocol::request::{
     ErrorCode, FollowUp, MAX_MESSAGE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
@@ -628,11 +629,33 @@ fn a_harness_that_cannot_start_does_not_use_up_the_queue() {
     assert_eq!(messages(&items), sent);
 }
 
-/// Kills every Harness.
+/// Kills every Harness, and returns once each has exited.
 fn end_holders(home: &Home) {
     for socket in home.holder_sockets() {
-        let holder = HolderClient::connect(&socket).unwrap();
-        holder.signal(Signal::Kill).unwrap();
+        wait_for("the Harness's exit", || kill_harness(&socket));
+    }
+}
+
+/// Kills a holder's Harness, and leaves its exit for Steady to take in. `None` asks to try again: a
+/// holder serves one connection at a time, so Steady's next one can replace this one before the
+/// holder has read the signal, which is then lost.
+fn kill_harness(socket: &Path) -> Option<()> {
+    let Ok(mut holder) = HolderClient::connect(socket) else {
+        // A holder that Steady has taken the exit from has removed its socket.
+        return (!socket.exists()).then_some(());
+    };
+    holder.signal(Signal::Kill).ok()?;
+    holder.read_from(0).ok()?;
+    loop {
+        match holder.next_message_timeout(PATIENCE).ok()?? {
+            HolderMessage::Record(record) if matches!(record.record, Record::Exit { .. }) => {
+                return Some(());
+            }
+            HolderMessage::CursorOutOfRange { acknowledged, .. } => {
+                holder.read_from(acknowledged).ok()?;
+            }
+            _ => {}
+        }
     }
 }
 
