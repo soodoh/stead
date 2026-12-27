@@ -1,0 +1,176 @@
+import { expect, test } from "bun:test";
+import { checkOsPaths, parseOsPaths } from "./check-os-paths.ts";
+
+const workflow = (...lines: string[]): string =>
+	[
+		"jobs:",
+		"  scope:",
+		"    steps:",
+		"      - run: |",
+		"          # Processes and sockets.",
+		"          os_paths=(",
+		...lines.map((line) => `            ${line}`),
+		"          )",
+		'          for path in "$' + '{os_paths[@]}"; do',
+		"          done",
+		"",
+	].join("\n");
+
+/** Runs the check on a repository of `sources`, plus the files `os_paths` lists as `listed`. */
+const check = ({
+	listed = [],
+	sources = {},
+	exemptions = {},
+}: {
+	listed?: string[];
+	sources?: Record<string, string>;
+	exemptions?: Record<string, string>;
+}): string[] =>
+	checkOsPaths({
+		ciYml: workflow(...listed),
+		trackedFiles: Object.keys(sources),
+		read: (path) => sources[path] ?? "",
+		exemptions,
+	});
+
+test("os_paths is one entry per word, without comments and blank lines", () => {
+	const ciYml = workflow(
+		"# A comment (with parentheses)",
+		".github/workflows/ci.yml",
+		"",
+		"crates/stead-vt # native code",
+		"crates/stead-holder/",
+	);
+	expect(parseOsPaths(ciYml)).toEqual([
+		".github/workflows/ci.yml",
+		"crates/stead-vt",
+		"crates/stead-holder",
+	]);
+});
+
+test("a workflow without os_paths fails", () => {
+	expect(() => parseOsPaths("jobs: {}\n")).toThrow("os_paths");
+});
+
+test.each([
+	["E2e::", 'let e2e = E2e::new("cycle");'],
+	["Pty::", "let pty = Pty::spawn(command);"],
+	["UnixStream/UnixListener", "let stream = UnixStream::connect(path)?;"],
+	["UnixStream/UnixListener", "use tokio::net::UnixListener;"],
+	["libc::", "unsafe { libc::kill(pid, 0) };"],
+	["std::os::unix", "use std::os::unix::fs::PermissionsExt;"],
+	["std::os::unix", "use std::{fs, os::unix::fs::symlink};"],
+	["std::os::unix", "use std::os::{fd::AsFd, unix::fs::symlink};"],
+	["cfg(target_os)", '#[cfg(target_os = "macos")]'],
+	["cfg(target_os)", 'if cfg!(any(unix, target_os = "linux")) {}'],
+	["std::process::Command", "use std::process::Command;"],
+	["std::process::Command", "use std::process::{Child, Command, Stdio};"],
+	[
+		"std::process::Command",
+		"use std::{\n    process::{\n        Command,\n    },\n};",
+	],
+	["std::process::Command", 'std::process::Command::new("git");'],
+])("an unlisted file using %s fails: %s", (marker, source) => {
+	const errors = check({ sources: { "crates/a/tests/io.rs": source } });
+	expect(errors).toHaveLength(1);
+	expect(errors[0]).toStartWith("crates/a/tests/io.rs: uses ");
+	expect(errors[0]).toContain(marker);
+});
+
+test("Home::new() marks a daemon file only", () => {
+	const source = "let home = Home::new();";
+	expect(
+		check({ sources: { "crates/stead-daemon/tests/threads.rs": source } }),
+	).toEqual([expect.stringContaining("Home::new()")]);
+	expect(
+		check({
+			sources: {
+				"crates/stead-harness/tests/read.rs": source,
+				"crates/stead-daemon/tests/t3_store.rs": "let home = T3Home::new();",
+			},
+		}),
+	).toEqual([]);
+});
+
+test("a file without markers passes", () => {
+	const source = [
+		"//! Unlike `std::os::unix`, this is portable.",
+		"    // UnixStream is not used here.",
+		"use std::process::{self, ExitCode};",
+		"let command = Command::new(id, body);",
+	].join("\n");
+	expect(check({ sources: { "crates/a/src/lib.rs": source } })).toEqual([]);
+});
+
+test("only Rust files under crates/ need listing", () => {
+	expect(
+		check({
+			sources: {
+				"xtask/src/main.rs": "use std::process::Command;",
+				"crates/a/README.md": "libc::kill",
+			},
+		}),
+	).toEqual([]);
+});
+
+test("an exact entry or a directory above covers a file", () => {
+	const sources = {
+		"crates/a/src/connect.rs": "libc::kill",
+		"crates/a/src/connect/ssh.rs": "libc::kill",
+	};
+	expect(
+		check({
+			listed: ["crates/a/src/connect.rs", "crates/a/src/connect"],
+			sources,
+		}),
+	).toEqual([]);
+	expect(check({ listed: ["crates/a/src/connect"], sources })).toEqual([
+		expect.stringContaining("crates/a/src/connect.rs: uses libc::"),
+	]);
+});
+
+test("a failure names every marker the file matches", () => {
+	const errors = check({
+		sources: { "crates/a/tests/io.rs": "Pty::spawn(); libc::getpid();" },
+	});
+	expect(errors).toEqual([expect.stringContaining("uses Pty::, libc:: ")]);
+});
+
+test("a listed path that no tracked file is at or under fails", () => {
+	const errors = check({
+		listed: ["crates/a/src/gone.rs", "crates/a/src/li"],
+		sources: { "crates/a/src/lib.rs": "" },
+	});
+	expect(errors).toEqual([
+		expect.stringContaining("crates/a/src/gone.rs no longer exists"),
+		expect.stringContaining("crates/a/src/li no longer exists"),
+	]);
+});
+
+test("an exempted file passes", () => {
+	expect(
+		check({
+			sources: { "crates/a/build.rs": "use std::process::Command;" },
+			exemptions: { "crates/a/build.rs": "runs git" },
+		}),
+	).toEqual([]);
+});
+
+test.each([
+	["is gone", {}, []],
+	["has no marker", { "crates/a/build.rs": "fn main() {}" }, []],
+	[
+		"is listed",
+		{ "crates/a/build.rs": "use std::process::Command;" },
+		["crates/a/build.rs"],
+	],
+])("an exemption for a file that %s fails", (_, sources, listed) => {
+	const errors = check({
+		listed,
+		sources,
+		exemptions: { "crates/a/build.rs": "runs git" },
+	});
+	expect(errors).toEqual([
+		expect.stringContaining("crates/a/build.rs is exempt"),
+	]);
+});
