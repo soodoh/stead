@@ -34,6 +34,7 @@ C-Space p               Previous Tab
 A-i, C-Space <          Move the Tab left
 A-o, C-Space >          Move the Tab right
 C-Space [, C-Space EnterCopy mode, in a Terminal or the conversation
+C-Space f               Quick select, to copy or paste what is on the screen
 C-Space E               Open the scrollback in $EDITOR
 C-Space Tab             Back to the last Pane
 C-Space H               Swap with the Pane on the left

@@ -12,10 +12,11 @@ use unicode_width::UnicodeWidthStr;
 
 use super::sidebar::status;
 use super::{ACCENT, gutter, spread};
-use crate::app::{Choice, Hit, PickerKind, Popup, ViewState};
+use crate::app::{Choice, Hit, Mode, PickerKind, Popup, ViewState};
 use crate::config::ProjectKey;
 use crate::copy_mode;
 use crate::keymap::{Action, Context};
+use crate::quick_select;
 use crate::text::{one_line, truncate, truncate_start, wrap};
 
 const WIDTH: u16 = 76;
@@ -267,8 +268,10 @@ fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
         entries.retain(|entry| Some(&entry.description) != restart.as_ref());
         (group.context.to_string(), group.entries)
     });
-    let copy_mode = ("copy mode".to_owned(), copy_mode::help());
-    let own = view.is_copying().then_some(copy_mode);
+    let own = view.line_mode().map(|mode| match mode {
+        Mode::Copy(_) => ("copy mode".to_owned(), copy_mode::help()),
+        Mode::QuickSelect(_) => ("quick select".to_owned(), quick_select::help()),
+    });
     let groups: Vec<_> = own.into_iter().chain(groups).collect();
     let entries = groups.iter().flat_map(|(_, entries)| entries);
     let keys_width = entries

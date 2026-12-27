@@ -189,12 +189,10 @@ const PANE_KEYS: &[(&str, Action)] = &[
 ];
 
 #[test]
-fn both_presets_have_the_keys_of_stead_terminals_and_reserve_those_not_built_yet() {
+fn both_presets_have_the_keys_of_stead_terminals() {
     for (keymap, prefix) in [(vim(), "C-Space"), (emacs(), "C-z")] {
         for (key, action) in PANE_KEYS {
             assert_global(&keymap, &[(&format!("{prefix} {key}"), *action)]);
-            let is_missing = *action == Action::QuickSelect;
-            assert_eq!(action.is_reserved(), is_missing, "{action:?}");
         }
     }
     assert_global(
@@ -660,7 +658,7 @@ fn the_help_lists_what_each_focus_can_do() {
 #[test]
 fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
     let keymap = keymap(
-        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'quick_select'\n\
+        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n\
          [keys.composer.normal]\n'Esc' = 'none'\n'Q' = 'stop_turn'\n\
          [[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'",
     );
@@ -685,8 +683,6 @@ fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
         Some("C-Space o               Thread options")
     );
     assert_eq!(line("Focus the conversation"), None);
-    // Nothing carries this out yet.
-    assert_eq!(line("Quick select"), None);
 }
 
 #[test]

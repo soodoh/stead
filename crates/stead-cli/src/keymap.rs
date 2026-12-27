@@ -505,12 +505,9 @@ impl Keymap {
     }
 
     /// The bindings that act while `focus` has the focus, by context: its own, then the global
-    /// layer's. Actions that nothing carries out yet are left out.
+    /// layer's.
     pub fn help(&self, focus: Context) -> Vec<HelpGroup> {
-        let mut bindings: Vec<&Binding> = self
-            .acting(focus)
-            .filter(|it| !matches!(it.target, Target::Action(action) if action.is_reserved()))
-            .collect();
+        let mut bindings: Vec<&Binding> = self.acting(focus).collect();
         // Commands come after the actions, in the file's order.
         bindings.sort_by_key(|it| {
             let action = match it.target {
@@ -537,6 +534,16 @@ impl Keymap {
             })
             .collect()
     }
+}
+
+/// The help's entries for keys that have no names in `config.toml`, from each one's keys and what
+/// they do.
+pub(crate) fn unnamed_keys(keys: &[(&[&str], &str)]) -> Vec<HelpEntry> {
+    let entries = keys.iter().map(|(keys, description)| HelpEntry {
+        keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        description: (*description).to_owned(),
+    });
+    entries.collect()
 }
 
 /// `keys` as `config.toml` writes them, with the prefix key by its own name.

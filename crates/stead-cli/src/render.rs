@@ -21,6 +21,7 @@ pub mod outline;
 mod output_box;
 mod pane;
 mod popup;
+mod quick_select;
 mod rows;
 mod sidebar;
 mod streaming;
@@ -40,7 +41,7 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
-    CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, NEEDS_NEWER,
+    CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, Mode, NEEDS_NEWER,
     ThreadStatus, ViewState,
 };
 use crate::composer::Composer;
@@ -393,7 +394,7 @@ pub(crate) fn area_of(view: &ViewState<'_>, size: Size, on: &CopySource) -> Rect
     }
 }
 
-/// How much room copy mode has on a screen of this size.
+/// How much room copy mode or quick select has on a screen of this size.
 pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) -> Size {
     match on {
         CopySource::Conversation => conversation_size(view, size),
@@ -404,7 +405,7 @@ pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) 
 /// The shape of the cursor on a screen of this size: copy mode's, a focused Terminal's own, or else
 /// the user's.
 pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
-    if view.is_copying() && view.popup.is_none() {
+    if matches!(view.line_mode(), Some(Mode::Copy(_))) && view.popup.is_none() {
         // It is on the character that a selection ends with, not before it.
         return SetCursorStyle::SteadyBlock;
     }

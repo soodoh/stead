@@ -32,6 +32,7 @@ use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{
     self as holder_protocol, ClientMessage, HolderMessage, PROTOCOL_VERSION, PtySize,
+    TerminalReport,
 };
 use stead_holder::spool::{ExitStatus, Record, SpooledRecord};
 use stead_protocol::codec::{Frame, length_prefixed};
@@ -2488,6 +2489,10 @@ fn attach_precedes_read_from_on_start_and_reconnect() {
         };
         assert_eq!(first.next(), Some(ClientMessage::ReadFrom { cursor: 0 }));
         first.snapshot(pty_size, true, req1);
+        // Steady handles this after the snapshot, so the title shows that it has.
+        first.send(&HolderMessage::TerminalReport(TerminalReport::Title(
+            "snapshot sent".to_owned(),
+        )));
 
         let req2 = match first.next() {
             Some(ClientMessage::Attach { request }) => request,
@@ -2529,6 +2534,15 @@ fn attach_precedes_read_from_on_start_and_reconnect() {
     let _steady = home.start(steady_options(&home));
     let (client, _) = home.connect();
     let index = client.subscribe_environment_index();
+    // An attach that came before the first snapshot would be answered from it, with no
+    // `Attach` of its own.
+    wait_for_index_record(
+        &client,
+        index,
+        &terminal_id,
+        "first snapshot handled",
+        |r| r.title.as_deref() == Some("snapshot sent"),
+    );
     let mut view = ViewMirror::attach(&client, &terminal_id, size(80, 24));
     attached_tx.send(()).unwrap();
 

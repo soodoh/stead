@@ -14,7 +14,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
 use stead_vt::LineMark;
 
-use crate::keymap::{HelpEntry, canonical};
+use crate::keymap::{HelpEntry, canonical, unnamed_keys};
 use crate::text::{matches_of, one_line};
 
 /// What its keys do, for the help. They are vi's, and have no names in `config.toml`.
@@ -38,11 +38,7 @@ const KEYS: &[(&[&str], &str)] = &[
 ];
 
 pub(crate) fn help() -> Vec<HelpEntry> {
-    let entries = KEYS.iter().map(|(keys, description)| HelpEntry {
-        keys: keys.iter().map(|key| (*key).to_owned()).collect(),
-        description: (*description).to_owned(),
-    });
-    entries.collect()
+    unnamed_keys(KEYS)
 }
 
 /// Lines to move through, search and copy from, counted from 0 for the first one.
@@ -111,7 +107,7 @@ impl Cell {
     }
 
     /// Whether it belongs to the character before it.
-    fn is_tail(&self) -> bool {
+    pub(crate) fn is_tail(&self) -> bool {
         self.text().is_empty()
     }
 
@@ -202,7 +198,7 @@ pub struct Position {
     pub column: usize,
 }
 
-/// What is on the screen when copy mode starts.
+/// What is on the screen when copy mode or quick select starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Start {
     /// The line at the top.
@@ -292,59 +288,23 @@ impl Search {
         if self.query.is_empty() {
             return;
         }
-        /// A character of the text, as its bytes there and its columns in a line.
-        struct Placed {
-            bytes: Range<usize>,
-            line: usize,
-            columns: Range<usize>,
-        }
         let mut index = 0;
         while index < source.line_count() {
-            // A line as it was before it wrapped.
-            let mut text = String::new();
-            let mut cells: Vec<Placed> = Vec::new();
-            let mut goes_on = false;
-            loop {
-                let line = source.line(index);
-                for column in line.flow(goes_on) {
-                    let cell = &line.cells[column];
-                    if cell.is_tail() {
-                        continue;
-                    }
-                    let start = text.len();
-                    text.push_str(cell.text());
-                    cells.push(Placed {
-                        bytes: start..text.len(),
-                        line: index,
-                        columns: column..line.after(column),
-                    });
-                }
-                index += 1;
-                match line.wraps.as_ref().filter(|_| index < source.line_count()) {
-                    None => break,
-                    Some(Wrap::Direct) => {}
-                    Some(Wrap::AtBlanks(blanks)) => text.push_str(blanks),
-                }
-                goes_on = true;
-            }
-            for found in matches_of(&text, &self.query) {
-                let from = cells.partition_point(|cell| cell.bytes.end <= found.start);
-                let to = cells.partition_point(|cell| cell.bytes.start < found.end);
-                let Some(cells) = cells.get(from..to).filter(|cells| !cells.is_empty()) else {
+            let line = Unwrapped::new(source, index);
+            for found in matches_of(&line.text, &self.query) {
+                let nth = self.starts.len();
+                let mut parts = line.parts(&found).peekable();
+                let Some((first, columns)) = parts.peek() else {
                     continue;
                 };
-                let nth = self.starts.len();
                 self.starts.push(Position {
-                    line: cells[0].line,
-                    column: cells[0].columns.start,
+                    line: *first,
+                    column: columns.start,
                 });
-                let on_lines = cells.chunk_by(|a, b| a.line == b.line);
-                self.parts.extend(on_lines.map(|cells| Part {
-                    nth,
-                    line: cells[0].line,
-                    columns: cells[0].columns.start..cells[cells.len() - 1].columns.end,
-                }));
+                self.parts
+                    .extend(parts.map(|(line, columns)| Part { nth, line, columns }));
             }
+            index = line.next;
         }
     }
 
@@ -362,15 +322,86 @@ impl Search {
     }
 }
 
-/// Something that copy mode wants done.
+/// A line as it was before it wrapped.
+#[derive(Debug)]
+pub(crate) struct Unwrapped {
+    pub(crate) text: String,
+    characters: Vec<Placed>,
+    /// The index of the line after it.
+    pub(crate) next: usize,
+}
+
+/// A character of an [`Unwrapped`] line, as its bytes there and its columns in a line.
+#[derive(Debug)]
+struct Placed {
+    bytes: Range<usize>,
+    line: usize,
+    columns: Range<usize>,
+}
+
+impl Unwrapped {
+    /// The one that starts at `first`, which is less than the source's line count.
+    pub(crate) fn new(source: &dyn LineSource, first: usize) -> Self {
+        let mut text = String::new();
+        let mut characters = Vec::new();
+        let mut index = first;
+        let mut goes_on = false;
+        loop {
+            let line = source.line(index);
+            for column in line.flow(goes_on) {
+                let cell = &line.cells[column];
+                if cell.is_tail() {
+                    continue;
+                }
+                let start = text.len();
+                text.push_str(cell.text());
+                characters.push(Placed {
+                    bytes: start..text.len(),
+                    line: index,
+                    columns: column..line.after(column),
+                });
+            }
+            index += 1;
+            match line.wraps.as_ref().filter(|_| index < source.line_count()) {
+                None => break,
+                Some(Wrap::Direct) => {}
+                Some(Wrap::AtBlanks(blanks)) => text.push_str(blanks),
+            }
+            goes_on = true;
+        }
+        Self {
+            text,
+            characters,
+            next: index,
+        }
+    }
+
+    /// Where these bytes of the text are: the columns they have in each line they are on.
+    pub(crate) fn parts(
+        &self,
+        bytes: &Range<usize>,
+    ) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        let characters = &self.characters;
+        let from = characters.partition_point(|it| it.bytes.end <= bytes.start);
+        let to = characters.partition_point(|it| it.bytes.start < bytes.end);
+        let characters = characters.get(from..to).unwrap_or_default();
+        let on_lines = characters.chunk_by(|a, b| a.line == b.line);
+        on_lines.map(|on_line| {
+            let columns = on_line[0].columns.start..on_line[on_line.len() - 1].columns.end;
+            (on_line[0].line, columns)
+        })
+    }
+}
+
+/// Something that copy mode or quick select wants done.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Put this on the user's clipboard.
     Copy(String),
-    /// Paste this into the Terminal, or for a conversation into the composer. No key of copy mode's
-    /// own does: it is for quick select (#267).
+    /// Paste this into the Terminal, or for a conversation into the composer. Only a capital label
+    /// of quick select does.
     Paste(String),
-    /// Leave copy mode.
+    /// Leave copy mode or quick select.
     Leave,
     /// Tell the user why a key did nothing.
     Tell(&'static str),
