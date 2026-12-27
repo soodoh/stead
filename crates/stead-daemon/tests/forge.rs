@@ -171,13 +171,15 @@ impl Running<'_> {
         }
     }
 
-    /// Creates a Thread in a Worktree of its own, on a branch of that name.
+    /// Creates a Thread in a Worktree of its own, on a branch of that name, with a View of it.
     fn create_on(&self, branch: &str) -> Thread {
         let thread = self.create(WorkspaceStrategy::NewWorktree {
             base: None,
             branch: None,
         });
         git(Path::new(&thread.cwd), &["checkout", "-q", "-b", branch]);
+        // Steady notices sooner that the branch is another one.
+        self.view(&thread);
         thread
     }
 
@@ -267,7 +269,9 @@ impl Running<'_> {
         self.steady.database().write(set).unwrap();
     }
 
-    /// Makes a Thread that Steady looks at every minute, to tell when it has looked.
+    /// Makes a Thread that Steady looks at every minute, to tell when it has looked. The Threads that
+    /// the test is about are made first: of those that are due at once, Steady looks at the oldest
+    /// first, so it is done with them when it comes to this one.
     fn add_marker(&self) -> Thread {
         let marker = self.create_in_checkout();
         self.world.github.set_issue(REPO, 9999, "marker", "open");
@@ -400,7 +404,6 @@ fn a_pull_request_is_found_by_the_branch_of_a_worktree_and_followed_with_etags()
 
     // Asked again, GitHub says only that nothing changed, and nothing does.
     steady.add_marker();
-    steady.view(&thread);
     steady.pass(1);
     let answers = world.github.answers_to("/repos/soodoh/stead/pulls/57");
     assert_eq!(answers[0], 200);
@@ -525,7 +528,6 @@ fn only_active_or_viewed_threads_are_looked_at_every_minute() {
         steady.card_in(&thread, number, PullRequestState::Open);
         threads.push(thread);
     }
-    // It comes last, so whatever is due as soon as it is has been looked at before it.
     let marker = steady.add_marker();
     world.github.merge(REPO, 3, LATER);
     steady.pass(15);
@@ -581,9 +583,9 @@ fn only_active_or_viewed_threads_are_looked_at_every_minute() {
 fn a_context_link_never_archives_a_thread_until_the_owner_links_it_by_hand() {
     let world = World::new();
     let steady = world.start_with_project();
-    steady.add_marker();
     let (left_alone, taken_over) = (steady.create_in_checkout(), steady.create_in_checkout());
     let both = [&left_alone, &taken_over];
+    steady.add_marker();
     world.github.open(REPO, 1, "stranger:fix");
     world.github.open(REPO, 2, "stranger:other");
     for thread in both {
@@ -616,11 +618,10 @@ fn a_context_link_never_archives_a_thread_until_the_owner_links_it_by_hand() {
 fn a_thread_is_archived_only_for_the_last_open_pull_request_that_it_owns() {
     let world = World::new();
     let steady = world.start_with_project();
-    steady.add_marker();
     world.github.open(REPO, 1, "soodoh:feat/one");
     world.github.open(REPO, 2, "stranger:two");
     let thread = steady.create_on("feat/one");
-    steady.view(&thread);
+    steady.add_marker();
     steady.card_in(&thread, 1, PullRequestState::Open);
     steady.link_by_hand(&thread, &url(2));
     steady.card_in(&thread, 2, PullRequestState::Open);
@@ -707,11 +708,10 @@ fn threads_in_one_project_checkout_share_its_pull_request_as_context() {
 fn a_worktree_that_moves_on_to_another_branch_still_owns_its_pull_request() {
     let world = World::new();
     let steady = world.start_with_project();
-    steady.add_marker();
     world.github.open(REPO, 1, "soodoh:feat/one");
     world.github.open(REPO, 2, "soodoh:feat/two");
     let thread = steady.create_on("feat/one");
-    steady.view(&thread);
+    steady.add_marker();
     steady.card_in(&thread, 1, PullRequestState::Open);
     git(
         Path::new(&thread.cwd),
@@ -774,10 +774,9 @@ fn a_project_can_turn_archiving_on_close_off() {
     let world = World::new();
     world.configure("[projects.\"{repo}\".archive]\non_pr_close = false\n");
     let steady = world.start_with_project();
-    steady.add_marker();
     world.github.open(REPO, 1, "soodoh:feat/one");
     let thread = steady.create_on("feat/one");
-    steady.view(&thread);
+    steady.add_marker();
     steady.card_in(&thread, 1, PullRequestState::Open);
     world.github.merge(REPO, 1, LATER);
     steady.pass(1);
