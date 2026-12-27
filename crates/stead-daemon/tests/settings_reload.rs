@@ -7,9 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::process::Scratch;
-use common::{Home, next_event, outcome, wait_for};
+use common::{Home, kind_of, next_event, outcome, wait_for};
 use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
+use stead_daemon::needs_you;
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_daemon::settings;
@@ -39,10 +40,13 @@ fn subscribe(client: &Client) -> IndexRecords {
     }
 }
 
-/// The next change to the Environment index.
+/// The next change to the Environment index, apart from those to Needs you, which the tests in
+/// `needs_you.rs` follow.
 fn next_change(client: &Client) -> IndexChange {
     loop {
-        if let ClientEvent::EnvironmentIndexChange { change, .. } = next_event(client) {
+        if let ClientEvent::EnvironmentIndexChange { change, .. } = next_event(client)
+            && kind_of(&change) != needs_you::RECORD_KIND
+        {
             return change;
         }
     }

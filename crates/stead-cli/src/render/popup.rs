@@ -90,7 +90,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             draw_frame(frame, picker.outer, title, "Enter opens · Esc closes");
             let inner = inside(picker.outer);
             let room = usize::from(inner.width).saturating_sub(3);
-            let query = truncate(query, room);
+            // The end of a long query is what is being typed.
+            let query = truncate_start(query, room);
             let mut lines = vec![
                 Line::from(vec![gutter("›").fg(ACCENT), query.clone().into()]),
                 Line::default(),

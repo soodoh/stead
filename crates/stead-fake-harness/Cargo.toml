@@ -1,6 +1,6 @@
 [package]
 name = "stead-fake-harness"
-description = "A scriptable fake harness for Steady's tests."
+description = "A scriptable fake harness, and a program Terminal tests resize, for Stead's tests."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,5 +12,7 @@ name = "stead-fake-harness"
 path = "src/main.rs"
 
 [dependencies]
+# `stead-size-echo`, which Terminal tests resize, waits for `SIGWINCH`.
+libc = "0.2.192"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
