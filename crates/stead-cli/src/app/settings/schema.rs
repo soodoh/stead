@@ -4,6 +4,7 @@
 //! definition where it is referred to, so that any part of the result can be read on its own.
 
 use serde_json::{Map, Value as Json, json};
+// The one that highlights code, so that a few patterns need no crate of their own.
 use syntect::parsing::Regex;
 
 use crate::config::value::{deref_once, dotted};
@@ -35,7 +36,8 @@ pub(crate) enum Kind {
     Secret,
     /// A table whose names are the user's own. Its entries come after it.
     Table,
-    /// An entry of a [`Table`](Self::Table) that has settings of its own, which come after it.
+    /// A table that is there or not as a whole: an entry of a [`Table`](Self::Table), or one that is
+    /// optional. What it has comes after it.
     Entry,
     /// A list of tables. They come after it.
     List,
@@ -155,6 +157,11 @@ pub(super) fn properties(table: &Json) -> impl Iterator<Item = (&String, &Json)>
     table["properties"].as_object().into_iter().flatten()
 }
 
+/// Whether `table` has a setting of this name, rather than an entry that the user named so.
+pub(super) fn has_property(table: &Json, name: &str) -> bool {
+    table["properties"].get(name).is_some()
+}
+
 /// What an entry of `table` is, if its names are the user's own.
 pub(super) fn entry(table: &Json) -> Option<&Json> {
     table
@@ -212,14 +219,12 @@ impl Walk<'_> {
         is_sensitive: bool,
     ) {
         if let Some(schema) = entry(table) {
-            let own = properties(table).map(|(name, _)| name);
-            let own: Vec<&String> = own.collect();
             // The one for the entries themselves, unless this is the file.
             if !self.path.is_empty() {
                 self.add(Kind::Table, table, default, is_sensitive);
             }
             let entries = value.and_then(Json::as_object).into_iter().flatten();
-            for (name, value) in entries.filter(|(name, _)| !own.contains(name)) {
+            for (name, value) in entries.filter(|(name, _)| !has_property(table, name)) {
                 self.path.push(name.clone());
                 let default = default.and_then(|it| it.get(name));
                 self.entry(schema, value, default, is_sensitive);
@@ -261,6 +266,13 @@ impl Walk<'_> {
         // A Project overrides such a setting whole, so it is edited whole too.
         let is_whole = schema.get("x-project").is_some();
         if let Some(table) = table(schema).filter(|_| !is_whole) {
+            // Without the ones it needs, the file would be refused, so it comes and goes whole.
+            if table.get("required").is_some() {
+                self.add(Kind::Entry, schema, default, is_sensitive);
+                if value.is_none() {
+                    return;
+                }
+            }
             // What describes the setting says more than what describes its type.
             let mut table = table.clone();
             table["description"] = schema["description"].clone();

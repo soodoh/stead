@@ -23,6 +23,8 @@ const SUGGESTIONS: usize = 6;
 /// An open form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Form {
+    /// Which form it is, for the answer to what it saves.
+    pub(super) id: u64,
     pub(crate) title: String,
     /// What it says over its fields.
     pub(crate) help: String,
@@ -61,6 +63,8 @@ pub(crate) enum Input {
         text: Composer,
         places: &'static [Place],
         at: usize,
+        /// The variable that it is in now, if it is in one.
+        variable: Option<String>,
     },
     /// One of these.
     Choice {
@@ -88,6 +92,8 @@ pub(crate) enum Place {
 }
 
 impl Place {
+    const ALL: [Self; 3] = [Self::Store, Self::Variable, Self::File];
+
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Store => "in Steady's secret store",
@@ -118,6 +124,19 @@ pub(crate) enum Cell {
     Line(usize, usize),
     /// The name or the value of this pair of this field.
     Pair(usize, usize, usize),
+}
+
+impl Cell {
+    /// The field that it is of.
+    pub(crate) fn field(self) -> usize {
+        match self {
+            Self::Text(field)
+            | Self::Cycle(field)
+            | Self::Choice(field, _)
+            | Self::Line(field, _)
+            | Self::Pair(field, ..) => field,
+        }
+    }
 }
 
 /// What a field came to.
@@ -166,13 +185,13 @@ impl Field {
     /// the file.
     pub(super) fn secret(schema: &Json, value: Option<&Json>, is_sensitive: bool) -> Self {
         let variable = value.and_then(|it| it["env"].as_str());
-        let literal = value.and_then(Json::as_str).filter(|_| !is_sensitive);
-        let (places, at, content): (&[Place], _, _) = match (variable, literal) {
-            (Some(name), _) if is_sensitive => (&[Place::Store, Place::Variable], 1, name),
-            (None, _) if is_sensitive => (&[Place::Store, Place::Variable], 0, ""),
-            (Some(name), _) => (&[Place::Store, Place::Variable, Place::File], 1, name),
-            (None, Some(it)) => (&[Place::Store, Place::Variable, Place::File], 2, it),
-            (None, None) => (&[Place::Store, Place::Variable, Place::File], 0, ""),
+        let literal = value.and_then(Json::as_str);
+        // Where the value is a secret, a new one that is typed at once mustn't show.
+        let (places, at, content): (&[Place], _, _) = match (is_sensitive, variable, literal) {
+            (true, ..) => (&[Place::Store, Place::Variable], 0, ""),
+            (false, Some(name), _) => (&Place::ALL, 1, name),
+            (false, None, Some(it)) => (&Place::ALL, 2, it),
+            (false, None, None) => (&Place::ALL, 0, ""),
         };
         Self {
             name: String::new(),
@@ -183,6 +202,7 @@ impl Field {
                 text: text(content),
                 places,
                 at,
+                variable: variable.map(str::to_owned),
             },
             error: None,
         }
@@ -227,13 +247,18 @@ impl Field {
             false => Err("is needed".to_owned()),
         };
         let value = match &self.input {
-            Input::Secret { text, places, at } => {
+            Input::Secret {
+                text, places, at, ..
+            } => {
                 let content = text.text();
                 if content.trim().is_empty() {
                     return missing();
                 }
                 return Ok(Some(match places[*at] {
                     Place::Store => Answer::Secret(content.to_owned()),
+                    Place::Variable if !is_variable(content.trim()) => {
+                        return Err("isn't the name of a variable".to_owned());
+                    }
                     Place::Variable => Answer::Value(json!({ "env": content.trim() })),
                     Place::File => Answer::Value(content.into()),
                 }));
@@ -295,6 +320,12 @@ impl Field {
         schema::check(&self.schema, &value)?;
         Ok(Some(Answer::Value(value)))
     }
+}
+
+/// Whether an environment variable can be called `name`.
+fn is_variable(name: &str) -> bool {
+    let is_part = |it: char| it.is_ascii_alphanumeric() || it == '_';
+    name.chars().all(is_part) && !name.starts_with(|it: char| it.is_ascii_digit())
 }
 
 /// Whether a value of `schema` can be on or off, besides what else it can be.
@@ -397,6 +428,7 @@ pub(super) fn fields_of(table: &Json, value: Option<&Json>) -> Vec<Field> {
 impl Form {
     pub(super) fn new(title: String, fields: Vec<Field>, purpose: Purpose, base: Base) -> Self {
         let mut form = Self {
+            id: 0,
             title,
             help: String::new(),
             fields,
@@ -480,7 +512,7 @@ impl Form {
         }
     }
 
-    /// The text at the cursor.
+    /// The text that is edited in `cell`, if it has one.
     pub(crate) fn text_of(&self, cell: Cell) -> Option<&Composer> {
         let input = |field: usize| &self.fields[field].input;
         match cell {
@@ -504,11 +536,7 @@ impl Form {
         let Some(cell) = self.focused() else {
             return;
         };
-        let (Cell::Text(field)
-        | Cell::Line(field, _)
-        | Cell::Pair(field, ..)
-        | Cell::Cycle(field)
-        | Cell::Choice(field, _)) = cell;
+        let field = cell.field();
         self.fields[field].error = None;
         match (cell, &mut self.fields[field].input) {
             (Cell::Text(_), Input::Text(text) | Input::Secret { text, .. }) => write(text),
@@ -529,7 +557,7 @@ impl Form {
         }
     }
 
-    /// Writes `typed` at the cursor, on one line.
+    /// Writes `typed` at the cursor.
     pub(super) fn insert(&mut self, typed: &str) {
         self.write(|text| text.insert(typed));
     }
@@ -539,13 +567,27 @@ impl Form {
         let Some(Cell::Cycle(field)) = self.focused() else {
             return;
         };
-        let (at, count) = match &mut self.fields[field].input {
-            Input::Choice { choices, at, .. } => (at, choices.len()),
-            Input::Secret { places, at, .. } => (at, places.len()),
-            _ => return,
+        let step = |at: usize, count: usize| {
+            let to = at.checked_add_signed(by).unwrap_or(count - 1);
+            if to < count { to } else { 0 }
         };
-        let to = at.checked_add_signed(by).unwrap_or(count - 1);
-        *at = if to < count { to } else { 0 };
+        match &mut self.fields[field].input {
+            Input::Choice { choices, at, .. } => *at = step(*at, choices.len()),
+            Input::Secret {
+                text,
+                places,
+                at,
+                variable,
+            } => {
+                *at = step(*at, places.len());
+                // What was typed for one place is nothing for another. A secret would show there.
+                text.take();
+                if places[*at] == Place::Variable {
+                    text.insert(variable.as_deref().unwrap_or_default());
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Takes a key that isn't bound.
@@ -593,13 +635,7 @@ impl Form {
             }
         }
         if let Some(at) = self.fields.iter().position(|it| it.error.is_some()) {
-            let of_field = |cell: &Cell| match cell {
-                Cell::Text(field)
-                | Cell::Cycle(field)
-                | Cell::Choice(field, _)
-                | Cell::Line(field, _)
-                | Cell::Pair(field, ..) => *field == at,
-            };
+            let of_field = |cell: &Cell| cell.field() == at;
             // The first thing to mend.
             let cell = self.cells().iter().position(of_field);
             self.go_to(cell.unwrap_or(self.at));

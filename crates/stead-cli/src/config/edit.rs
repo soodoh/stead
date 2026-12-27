@@ -228,8 +228,7 @@ fn set_entries(
         for entry in &new[changed..] {
             added.push_str(&format!("{newline}[[{}]]{newline}", dotted(path)));
             for (name, value) in entry.iter() {
-                let name = dotted(std::slice::from_ref(&name.to_owned()));
-                added.push_str(&format!("{name} = {}{newline}", plain(value)));
+                added.push_str(&setting_line(name, value, newline));
             }
         }
         let end = if text[..at].is_empty() || text[..at].ends_with('\n') {
@@ -258,10 +257,7 @@ fn change_entry(text: &str, table: &Table, entry: &InlineTable, newline: &str) -
     let added: String = entry
         .iter()
         .filter(|(name, _)| !table.contains_key(name))
-        .map(|(name, value)| {
-            let name = dotted(std::slice::from_ref(&name.to_owned()));
-            format!("{name} = {}{newline}", plain(value))
-        })
+        .map(|(name, value)| setting_line(name, value, newline))
         .collect();
     if let Some(end) = end.filter(|_| !added.is_empty()) {
         text = add_line(&text, end_of_line(&text, end), added.trim_end(), newline);
@@ -279,6 +275,11 @@ fn change_entry(text: &str, table: &Table, entry: &InlineTable, newline: &str) -
         }
     }
     text
+}
+
+/// The line that sets `name` to `value`.
+fn setting_line(name: &str, value: &Value, newline: &str) -> String {
+    format!("{} = {}{newline}", dotted(&[name.to_owned()]), plain(value))
 }
 
 /// `value` as TOML, without what is written around it, and with every string quoted alike.

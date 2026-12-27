@@ -26,6 +26,10 @@ const COVERED: [&str; 6] = [
     "finished",
 ];
 
+/// What choosing a preset does, for people.
+pub(super) const PRESET: &str =
+    "Sets thinking, tools, output, subagents, messages and finished at once.";
+
 /// The presets of `[conversation]`: the name of each, what it is for, and the values of
 /// [`COVERED`].
 pub(super) const PRESETS: [(&str, &str, [&str; 6]); 4] = [
@@ -124,11 +128,12 @@ pub(in crate::app) enum Purpose {
 /// An edit that hasn't been answered.
 #[derive(Clone, Debug)]
 pub(super) struct Writing {
-    /// Whether an open form waits for it.
-    is_from_form: bool,
-    file: &'static str,
-    /// The edits for once the secret is stored.
-    after_secret: Option<(SettingsRevision, Vec<SettingsEdit>)>,
+    /// The form that waits for it. The user may have left it since, and opened another.
+    form: Option<u64>,
+    /// Where it changes something.
+    scope: Scope,
+    /// The request that goes after the one that was sent.
+    then: Option<RequestBody>,
     /// What to say once it is written.
     note: Option<String>,
     /// The Harness profile to go to then.
@@ -220,6 +225,15 @@ impl Settings {
             Scope::Project(path) => steadys?.project(path),
             Scope::Profile(slug) => steadys?.own.get("profiles")?.get(slug),
         }
+    }
+
+    /// Whether the file refers to the secret with this name.
+    fn names_secret(&self, name: &str) -> bool {
+        let mut names = Vec::new();
+        if let Some(steadys) = &self.steadys {
+            secrets_in(&steadys.own, &mut names);
+        }
+        names.iter().any(|it| it == name)
     }
 
     /// The items of a list now, as far as the file or else the default has any.
@@ -314,7 +328,8 @@ impl App {
     fn edit_setting(&mut self, scope: Scope, setting: Setting, value: Option<Json>) {
         let name = setting.name();
         let (title, fields, purpose, help) = match setting.kind {
-            Kind::Entry => return,
+            // What it has is edited on its own.
+            Kind::Entry if value.is_some() => return,
             Kind::Table => {
                 let schema = schema::entry(&setting.schema).cloned().unwrap_or_default();
                 let mut fields = vec![Field::name("name", "What it is called.", "")];
@@ -357,7 +372,7 @@ impl App {
                     help,
                 )
             }
-            Kind::Value | Kind::Secret => {
+            Kind::Value | Kind::Secret | Kind::Entry => {
                 let fields = fields_for(&setting, value.as_ref());
                 let help = match &fields[..] {
                     // It also says what a list takes.
@@ -396,6 +411,8 @@ impl App {
         };
         let mut form = Form::new(title, fields, purpose, base);
         form.help = help;
+        self.settings.forms += 1;
+        form.id = self.settings.forms;
         form.is_over_conversation = matches!(self.popup, Some(Popup::ConversationSettings));
         self.open_popup(Popup::Form(Box::new(form)));
     }
@@ -408,15 +425,9 @@ impl App {
         let preset = preset_of(&self.settings.device.effective);
         let preset = preset.map(Json::from);
         let field = Field::new("", &json!({ "oneOf": choices }), preset.as_ref(), false);
-        let help = "Sets thinking, tools, output, subagents, messages and finished at once.";
         let title = "Preset".to_owned();
-        self.open_form(
-            &Scope::Device,
-            title,
-            vec![field],
-            Purpose::Preset,
-            help.to_owned(),
-        );
+        let help = PRESET.to_owned();
+        self.open_form(&Scope::Device, title, vec![field], Purpose::Preset, help);
     }
 
     /// Sets the selected setting for the open Project alone.
@@ -485,18 +496,14 @@ impl App {
             }
             Kind::Table => {
                 // It can have tables of its own beside its entries, which stay.
-                let tables = schema::properties(&setting.schema).map(|(name, _)| name);
-                let tables: Vec<&String> = tables.collect();
-                let entries = own.as_object().into_iter().flatten();
-                let entries = entries.map(|(name, _)| name);
-                match tables.is_empty() {
-                    true => Plan::clear(vec![setting.path.clone()]),
-                    false => Plan::clear(
-                        entries
-                            .filter(|name| !tables.contains(name))
-                            .map(|name| under(&setting.path, name))
-                            .collect(),
-                    ),
+                if schema::properties(&setting.schema).next().is_none() {
+                    Plan::clear(vec![setting.path.clone()])
+                } else {
+                    let entries = own.as_object().into_iter().flatten();
+                    let entries = entries
+                        .map(|(name, _)| name)
+                        .filter(|name| !schema::has_property(&setting.schema, name));
+                    Plan::clear(entries.map(|name| under(&setting.path, name)).collect())
                 }
             }
             Kind::Value | Kind::Secret | Kind::Entry | Kind::List => {
@@ -635,7 +642,7 @@ impl App {
         };
         let form = form.clone();
         match self.plan(&form, answers) {
-            Ok((scope, plan)) => self.write(&scope, base, plan, true),
+            Ok((scope, plan)) => self.write(&scope, base, plan, Some(form.id)),
             Err(problem) => {
                 self.tell_form(problem);
                 Vec::new()
@@ -656,12 +663,11 @@ impl App {
             _ => String::new(),
         };
         // One value as it is, and more as a table.
-        let whole = |scope: &Scope, path: Vec<String>, fields: &[Field], answers: Vec<_>| {
-            let is_alone =
-                matches!(fields, [field] if field.name.is_empty() || field.name == "value");
-            let answer = match is_alone {
-                true => answers.into_iter().next().flatten(),
-                false => {
+        let whole = |scope: &Scope, path: Vec<String>, is_table, fields: &[Field], answers| {
+            let answers: Vec<Option<Answer>> = answers;
+            let answer = match is_table {
+                false => answers.into_iter().next().flatten(),
+                true => {
                     let own = self.settings.own(scope);
                     let old = own.and_then(|it| lookup_json(it, &path));
                     Some(Answer::Value(table_of(fields, answers, old)))
@@ -681,7 +687,9 @@ impl App {
         Ok(match &form.purpose {
             Purpose::Set(scope, setting) => {
                 let path = setting.path.clone();
-                (scope.clone(), whole(scope, path, &form.fields, answers))
+                let is_table = !matches!(&form.fields[..], [field] if field.name.is_empty());
+                let plan = whole(scope, path, is_table, &form.fields, answers);
+                (scope.clone(), plan)
             }
             Purpose::AddEntry(scope, setting) => {
                 let name = text(&answers.remove(0));
@@ -690,14 +698,20 @@ impl App {
                 if own.is_some_and(|it| lookup_json(it, &path).is_some()) {
                     return Err(format!("{} is there already", dotted(&path)));
                 }
-                let plan = whole(scope, path, &form.fields[1..], answers);
+                let entry = schema::entry(&setting.schema).filter(|it| !schema::is_secret(it));
+                let is_table = entry.and_then(schema::table).is_some();
+                let plan = whole(scope, path, is_table, &form.fields[1..], answers);
                 (scope.clone(), plan)
             }
             Purpose::PutItem(scope, setting, old) => {
                 let item = table_of(&form.fields, answers, old.as_ref());
                 let mut items = self.settings.items(scope, setting);
-                // The list may have changed since, so its place is where it is now.
+                // The list may have changed since, so its place is where it is now. If the item has
+                // changed too, it is the one with the same path or key, which comes first in each.
+                let first = form.fields.first().map_or("", |field| &field.name);
+                let is_same = |it: &Json| old.as_ref().is_some_and(|old| it[first] == old[first]);
                 let at = items.iter().position(|it| Some(it) == old.as_ref());
+                let at = at.or_else(|| items.iter().position(is_same));
                 match at {
                     Some(at) => items[at] = item,
                     None => items.push(item),
@@ -765,16 +779,16 @@ impl App {
             return Vec::new();
         }
         match self.settings.base(scope) {
-            Some(base) => self.write(scope, base, plan, false),
+            Some(base) => self.write(scope, base, plan, None),
             None => Vec::new(),
         }
     }
 
-    fn write(&mut self, scope: &Scope, base: Base, plan: Plan, is_from_form: bool) -> Vec<Effect> {
+    fn write(&mut self, scope: &Scope, base: Base, plan: Plan, form: Option<u64>) -> Vec<Effect> {
         let mut writing = Writing {
-            is_from_form,
-            file: scope.file(),
-            after_secret: None,
+            form,
+            scope: scope.clone(),
+            then: None,
             note: plan.note,
             profile: plan.profile,
         };
@@ -790,14 +804,14 @@ impl App {
                         edits,
                     },
                     Err(problem) => {
-                        self.tell_form(problem);
+                        self.not_written(form, problem);
                         return Vec::new();
                     }
                 }
             }
             Base::Steady(base) => {
                 if !self.view().reaches_steady() {
-                    self.not_written(is_from_form, "Steady can't be reached".to_owned());
+                    self.not_written(form, "Steady can't be reached".to_owned());
                     return Vec::new();
                 }
                 let changes = plan.changes.into_iter().map(|change| match change {
@@ -812,15 +826,19 @@ impl App {
                     },
                 });
                 let edits: Vec<_> = plan.profiles.into_iter().chain(changes).collect();
+                let edit = RequestBody::SettingsEdit { base, edits };
                 Effect::Request(match plan.secret {
                     Some((name, value)) => {
-                        writing.after_secret = Some((base, edits));
-                        RequestBody::SecretSet {
-                            name,
-                            value: SecretText(value),
-                        }
+                        let is_in_use = self.settings.names_secret(&name);
+                        let value = SecretText(value);
+                        let set = RequestBody::SecretSet { name, value };
+                        // The file has to have its new reference's secret from the start. One that
+                        // is in use is only replaced once the file turns out not to have changed.
+                        let (first, then) = if is_in_use { (edit, set) } else { (set, edit) };
+                        writing.then = Some(then);
+                        first
                     }
-                    None => RequestBody::SettingsEdit { base, edits },
+                    None => edit,
                 })
             }
         };
@@ -834,35 +852,13 @@ impl App {
             return Vec::new();
         };
         match outcome {
-            Outcome::Result(ResponseBody::SecretSet) => {
-                let Some((base, edits)) = writing.after_secret.take() else {
-                    return Vec::new();
-                };
-                self.settings.writing = Some(writing);
-                vec![Effect::Request(RequestBody::SettingsEdit { base, edits })]
-            }
-            Outcome::Result(_) => {
-                self.settings.is_text_due = true;
-                let changes_a_profile = |edit: &SettingsEdit| {
-                    matches!(
-                        edit,
-                        SettingsEdit::AddProfile { .. }
-                            | SettingsEdit::RenameProfile { .. }
-                            | SettingsEdit::RemoveProfile { .. }
-                            | SettingsEdit::Set {
-                                scope: SettingsScope::Profile { .. },
-                                ..
-                            }
-                            | SettingsEdit::Clear {
-                                scope: SettingsScope::Profile { .. },
-                                ..
-                            }
-                    )
-                };
-                if let RequestBody::SettingsEdit { edits, .. } = body
-                    && edits.iter().any(changes_a_profile)
-                {
-                    self.settings.harnesses_due = later(self.now, SETTLE);
+            Outcome::Result(result) => {
+                if let ResponseBody::SettingsWritten { revision } = result {
+                    self.took_edit(body, revision);
+                }
+                if let Some(then) = writing.then.take() {
+                    self.settings.writing = Some(writing);
+                    return vec![Effect::Request(then)];
                 }
                 self.written(writing)
             }
@@ -872,16 +868,40 @@ impl App {
                 Vec::new()
             }
             Outcome::Error(error) => {
-                self.not_written(writing.is_from_form, error.message);
+                self.not_written(writing.form, error.message);
                 Vec::new()
             }
+        }
+    }
+
+    /// Has what the file says after an edit asked for. The next edit is for this version already.
+    fn took_edit(&mut self, body: &RequestBody, revision: SettingsRevision) {
+        let settings = &mut self.settings;
+        settings.is_text_due = true;
+        if let Some(steadys) = &mut settings.steadys {
+            steadys.revision = revision;
+        }
+        let of_a_profile = |edit: &SettingsEdit| match edit {
+            SettingsEdit::Set { scope, .. } | SettingsEdit::Clear { scope, .. } => {
+                matches!(scope, SettingsScope::Profile { .. })
+            }
+            _ => true,
+        };
+        if let RequestBody::SettingsEdit { edits, .. } = body
+            && edits.iter().any(of_a_profile)
+        {
+            settings.harnesses_due = later(self.now, SETTLE);
         }
     }
 
     /// Tells the app what came of an [`Effect::Configure`]. The version that `config.toml` has now
     /// came before it.
     pub fn configured(&mut self, result: Result<(), EditError>) -> Vec<Effect> {
-        let Some(writing) = self.settings.writing.take_if(|it| it.file == "config.toml") else {
+        let Some(writing) = self
+            .settings
+            .writing
+            .take_if(|it| it.scope == Scope::Device)
+        else {
             if let Err(error) = result {
                 self.fail(format!("config.toml wasn't changed: {error}"));
             }
@@ -894,16 +914,24 @@ impl App {
                 self.renew_base();
             }
             Err(EditError::Refused(error)) => {
-                self.not_written(writing.is_from_form, error.summary());
+                self.not_written(writing.form, error.summary());
             }
-            Err(error) => self.not_written(writing.is_from_form, error.to_string()),
+            Err(error) => self.not_written(writing.form, error.to_string()),
         }
         Vec::new()
     }
 
+    /// The form with this id, if it is still open.
+    fn open_form_of(&mut self, id: Option<u64>) -> Option<&mut Form> {
+        match &mut self.popup {
+            Some(Popup::Form(form)) if Some(form.id) == id => Some(form),
+            _ => None,
+        }
+    }
+
     fn written(&mut self, writing: Writing) -> Vec<Effect> {
-        if writing.is_from_form && matches!(self.popup, Some(Popup::Form(_))) {
-            self.leave_form();
+        if self.open_form_of(writing.form).is_some() {
+            self.leave_popup();
         }
         if let Some(note) = writing.note {
             self.inform(note);
@@ -921,9 +949,9 @@ impl App {
     }
 
     /// Says that an edit wasn't made, in its form if that is still open.
-    fn not_written(&mut self, is_from_form: bool, message: String) {
-        if is_from_form && matches!(self.popup, Some(Popup::Form(_))) {
-            self.tell_form(message);
+    fn not_written(&mut self, form: Option<u64>, message: String) {
+        if let Some(form) = self.open_form_of(form) {
+            form.message = Some(one_line(&message));
             self.changed = true;
         } else {
             self.fail(message);
@@ -932,10 +960,8 @@ impl App {
 
     /// Says that the file has changed since the version that an edit was for.
     fn conflicted(&mut self, writing: &Writing) {
-        let file = writing.file;
-        if writing.is_from_form
-            && let Some(Popup::Form(form)) = &mut self.popup
-        {
+        let file = writing.scope.file();
+        if let Some(form) = self.open_form_of(writing.form) {
             form.base = None;
             form.message = Some(format!("{file} has changed. Reading it again…"));
             self.changed = true;
@@ -964,8 +990,10 @@ impl App {
         // The rows are of the version before.
         let tab = self.view().shown_tab();
         self.settings.sections = self.view().build_sections(tab);
-        let now = path.and_then(|path| self.settings.in_force(&scope, &path));
-        let now = now.map(|it| format!(" It says {} now.", one_line(&it)));
+        let now = path.map(|path| match self.settings.own_value(&scope, &path) {
+            Some(value) => format!(" It says {} now.", one_line(&value)),
+            None => " It doesn't set this now.".to_owned(),
+        });
         let base = self.settings.base(&scope);
         if let Some(Popup::Form(form)) = &mut self.popup {
             form.base = base;
@@ -978,8 +1006,9 @@ impl App {
         }
     }
 
-    /// Closes the open form, and goes back to what it was opened from.
-    pub(in crate::app) fn leave_form(&mut self) {
+    /// Closes the open popup. A form that was opened from the settings over the conversation goes
+    /// back to them.
+    pub(in crate::app) fn leave_popup(&mut self) {
         let back = matches!(&self.popup, Some(Popup::Form(form)) if form.is_over_conversation);
         self.close_popup();
         if back {

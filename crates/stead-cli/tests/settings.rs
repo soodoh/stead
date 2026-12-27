@@ -70,7 +70,7 @@ fn schema() -> Value {
     schema
 }
 
-/// Claude with a profile of its own and one for work, and pi, which isn't there.
+/// Claude with a profile of its own and one for work, and Gemini CLI, which isn't there.
 fn harnesses() -> Value {
     let claude = |version: &str| json!({ "type": "found", "path": "/usr/bin/claude", "version": version, "tested": true });
     json!([
@@ -398,8 +398,9 @@ fn the_detail_lists_every_scope_and_marks_the_one_that_wins() {
     let mut driver = start(&steady, "environment");
     go_to(&mut driver, "default_access");
     assert_shows(&driver, "auto · Environment");
-    assert_shows(&driver, "● Environment  auto");
-    assert_shows(&driver, "Project stead overrides it: supervised");
+    // The open Project's own value wins there, and this tab changes the Environment's.
+    assert_shows(&driver, "● Project      supervised");
+    assert_shows(&driver, "○ Environment  auto");
     assert_app_snapshots!(driver, "overridden");
 }
 
@@ -559,7 +560,7 @@ fn a_project_override_is_added_and_cleared() {
     take_answers(&mut driver, 2);
     let expected = set(for_project(), &["archive", "after_days"], json!(30));
     assert_eq!(steady.edits(), [[expected]]);
-    assert_shows(&driver, "Project stead overrides it: 30");
+    assert_shows(&driver, "● Project      30");
 
     driver.key(KeyCode::Tab);
     go_to(&mut driver, "after_days");
@@ -694,19 +695,35 @@ fn each_header_is_a_credential() {
     let is_it =
         |body: &RequestBody| matches!(body, RequestBody::SecretSet { name, .. } if name == "trace");
     steady.fake.wait_for_request(is_it);
+    // It has a reference already, so the edit comes first, which the file could refuse.
+    let order: Vec<_> = steady
+        .fake
+        .requests()
+        .into_iter()
+        .map(|it| it.body)
+        .collect();
+    let edit = order
+        .iter()
+        .position(|it| matches!(it, RequestBody::SettingsEdit { .. }));
+    assert!(edit < order.iter().position(is_it), "{order:?}");
     // The headers' own row adds one, here from a variable of Steady's.
     driver.key(KeyCode::Char('k'));
     driver.key(KeyCode::Char('k'));
     driver.key(KeyCode::Enter);
     typed(&mut driver, "Token");
     driver.key(KeyCode::Tab);
-    typed(&mut driver, "NTFY");
+    typed(&mut driver, "hunter2");
     driver.key(KeyCode::Tab);
     driver.key(KeyCode::Right);
-    assert_shows(
-        &driver,
-        "› ‹ in this variable of Steady's own environment ›",
-    );
+    assert_shows(&driver, "in this variable of Steady's own environment ›");
+    // What was meant to be a secret neither shows now nor stays for the file.
+    assert_hides(&driver, "hunter2");
+    driver.key(KeyCode::BackTab);
+    typed(&mut driver, "sk-123");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "isn't the name of a variable");
+    driver.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    typed(&mut driver, "NTFY");
     steady.expect(FULL);
     driver.key(KeyCode::Enter);
     take_answers(&mut driver, 2);
@@ -716,6 +733,119 @@ fn each_header_is_a_credential() {
         json!({ "env": "NTFY" }),
     );
     assert_eq!(steady.edits()[1], [expected]);
+}
+
+#[test]
+fn a_stored_credential_stays_when_the_file_has_changed() {
+    let text = "[profiles.agy]\napi_key = { secret = 'mine' }\n";
+    let steady = Steady::new(text);
+    let mut driver = start(&steady, "profiles");
+    go_to(&mut driver, "agy ·");
+    driver.key(KeyCode::Enter);
+    go_to(&mut driver, "api_key");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "hunter2");
+    steady.write(&format!("# Changed\n{text}"));
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    assert_shows(&driver, "steady.toml has changed since you opened this.");
+    assert_shows(&driver, "› •••••••");
+    let sets = |body: &RequestBody| matches!(body, RequestBody::SecretSet { .. });
+    assert_eq!(steady.count(sets), 0);
+    steady.expect(text);
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 3);
+    assert_eq!(steady.count(sets), 1);
+    assert_hides(&driver, "has changed");
+}
+
+#[test]
+fn the_answer_to_a_form_that_was_left_leaves_the_next_one_alone() {
+    let steady = Steady::new("[archive]\nafter_days = 3\n");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "after_days");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "0");
+    steady.write("[archive]\nafter_days = 5\n");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Esc);
+    go_to(&mut driver, "branch_prefix");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "/me");
+    take_answers(&mut driver, 2);
+    assert_shows(&driver, "› stead/me");
+    assert_hides(&driver, "since you opened this");
+    assert_shows(&driver, "worktree.branch_prefix");
+}
+
+#[test]
+fn a_webhook_is_set_up_and_removed_whole() {
+    let steady = Steady::new("");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "webhook");
+    assert_hides(&driver, "webhook.url");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "is needed");
+    typed(&mut driver, "https://ntfy.sh/me");
+    let text = "[notifications.webhook]\nurl = 'https://ntfy.sh/me'\n";
+    steady.expect(text);
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    let value = json!({ "url": "https://ntfy.sh/me" });
+    let key = ["notifications", "webhook"];
+    let expected = set(SettingsScope::Environment, &key, value);
+    assert_eq!(steady.edits(), [[expected]]);
+    driver.key(KeyCode::Char('j'));
+    assert_shows(&driver, "webhook.url");
+    driver.key(KeyCode::Char('k'));
+    steady.expect("");
+    driver.key(KeyCode::Char('x'));
+    take_answers(&mut driver, 2);
+    assert_eq!(steady.edits()[1], [clear(SettingsScope::Environment, &key)]);
+    assert_hides(&driver, "webhook.url");
+}
+
+#[test]
+fn an_item_that_changed_meanwhile_is_not_added_again() {
+    let root =
+        |path: &str, depth: u8| format!("[[projects.roots]]\npath = '{path}'\ndepth = {depth}\n");
+    let steady = Steady::new(&(root("/play", 1) + &root("/work", 1)));
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "roots[2]");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Tab);
+    driver.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    typed(&mut driver, "3");
+    // It moves, and changes too.
+    steady.write(&(root("/work", 2) + &root("/play", 1)));
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    steady.expect("");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    let roots = json!([{ "path": "/work", "depth": 3 }, { "path": "/play", "depth": 1 }]);
+    let expected = set(SettingsScope::Environment, &["projects", "roots"], roots);
+    assert_eq!(steady.edits()[1], [expected]);
+}
+
+#[test]
+fn two_changes_in_a_row_are_no_conflict() {
+    let steady = Steady::new("");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "fetch_base");
+    steady.expect("[worktree]\nfetch_base = false\n");
+    steady.expect("[worktree]\nfetch_base = false\ncleanup = false\n");
+    driver.key(KeyCode::Enter);
+    // Written, but the text hasn't come yet.
+    take_answers(&mut driver, 1);
+    driver.key(KeyCode::Char('j'));
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 3);
+    assert_eq!(steady.file.lock().unwrap().revision, 2);
+    assert_hides(&driver, "has changed");
+    go_to(&mut driver, "cleanup ");
+    assert!(line(&driver, "cleanup ").contains("off · Environment"));
 }
 
 #[test]
@@ -1228,8 +1358,19 @@ fn the_conversations_settings_open_over_it() {
     assert_shows(&driver, "Tags come last.");
     assert!(driver.saved_config().contains("finished = \"open\""));
     driver.key(KeyCode::Char('j'));
+    assert_shows(&driver, "x clear");
     driver.key(KeyCode::Char('x'));
     assert!(!driver.saved_config().contains("thinking"));
+    // The keys are the Settings View's, so what the hint says is what works.
+    let saved = driver.saved_config();
+    let keys = "[keys.page.settings]\nx = 'none'\nd = 'clear_setting'\n";
+    driver.save_config(&format!("{saved}{keys}"));
+    driver.key(KeyCode::Char('j'));
+    assert_shows(&driver, "d clear");
+    driver.key(KeyCode::Char('x'));
+    assert!(driver.saved_config().contains("tools"));
+    driver.key(KeyCode::Char('d'));
+    assert!(!driver.saved_config().contains("tools"));
     driver.key(KeyCode::Esc);
     assert_hides(&driver, "preset");
     assert_shows(&driver, "Looking at the tags.");

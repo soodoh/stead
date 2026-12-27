@@ -1,5 +1,5 @@
-//! Draws what the Settings View opens over itself: the form that a setting is edited in, and the
-//! settings of the conversation over that.
+//! Draws the form that a setting is edited in, and the settings of the conversation, which open over
+//! it.
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -89,7 +89,7 @@ impl Lines {
         }
         let focused = form.focused();
         for (at, field) in form.fields.iter().enumerate() {
-            let is_focused = focused.is_some_and(|cell| field_of(cell) == at);
+            let is_focused = focused.is_some_and(|cell| cell.field() == at);
             self.space();
             self.field(form, at, field, is_focused);
             if let Some(error) = &field.error {
@@ -106,7 +106,7 @@ impl Lines {
             }
         }
         let cells = form.cells().into_iter();
-        for cell in cells.filter(|cell| field_of(*cell) == at) {
+        for cell in cells.filter(|cell| cell.field() == at) {
             self.cell(form, field, cell);
         }
         if let Some(suggestions) = field.suggestions().filter(|_| is_focused) {
@@ -149,14 +149,14 @@ impl Lines {
             }
             Cell::Pair(_, pair, side) => {
                 // A pair has a line of its own, which its name draws.
-                let name = Cell::Pair(field_of(cell), pair, 0);
+                let name = Cell::Pair(cell.field(), pair, 0);
                 if side == 1 {
                     if is_focused {
                         self.focused = self.focused.saturating_sub(1);
                     }
                     return;
                 }
-                let value = Cell::Pair(field_of(cell), pair, 1);
+                let value = Cell::Pair(cell.field(), pair, 1);
                 let half = (usize::from(self.width) / 2).saturating_sub(3).max(1);
                 let is_on_value = form.focused() == Some(value);
                 spans[0] = mark(is_focused || is_on_value);
@@ -237,17 +237,6 @@ impl Lines {
             text,
             cursor - start.unwrap_or(cursor.min(skipped)).min(cursor),
         )
-    }
-}
-
-/// The field that `cell` is of.
-fn field_of(cell: Cell) -> usize {
-    match cell {
-        Cell::Text(field)
-        | Cell::Cycle(field)
-        | Cell::Choice(field, _)
-        | Cell::Line(field, _)
-        | Cell::Pair(field, ..) => field,
     }
 }
 

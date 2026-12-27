@@ -41,7 +41,8 @@ const POLL: i64 = 2_000;
 /// milliseconds.
 const SETTLE: i64 = 1_000;
 
-/// The keys that had another name once, with it. Steady still reads those.
+/// The keys that had another name once, with it. Steady still reads those, as the registry in
+/// `stead-daemon`'s `settings.rs` says. Its schema has only the new ones.
 const RENAMED: [([&str; 2], [&str; 2]); 2] = [
     (["settle", "after_days"], ["archive", "after_days"]),
     (["settle", "on_pr_close"], ["archive", "on_pr_close"]),
@@ -197,6 +198,8 @@ pub(crate) struct Settings {
     signing_in: Option<TerminalId>,
     /// The edit that hasn't been answered.
     writing: Option<Writing>,
+    /// How many forms were opened.
+    forms: u64,
     /// What is selected in the settings over the conversation.
     over_conversation: Option<Target>,
     /// What `sections` was built for: the tab, and the path of the open Project.
@@ -227,6 +230,7 @@ impl Default for Settings {
             was_shown: false,
             signing_in: None,
             writing: None,
+            forms: 0,
             over_conversation: None,
             built_for: None,
             sections: Vec::new(),
@@ -325,6 +329,11 @@ impl ViewState<'_> {
         SettingsTab::of(self.remembered)
     }
 
+    /// Whether Steady can take an edit or a question now.
+    fn reaches_steady(&self) -> bool {
+        self.connection == ConnectionState::Connected
+    }
+
     /// The tab whose settings show, which over the conversation are its own.
     fn shown_tab(&self) -> SettingsTab {
         match self.view {
@@ -392,7 +401,7 @@ impl ViewState<'_> {
             SettingsTab::Project if self.project_path().is_none() => {
                 "All Projects are open. Open one to see its settings.".to_owned()
             }
-            tab if tab.is_steadys() && self.connection != ConnectionState::Connected => {
+            tab if tab.is_steadys() && !self.reaches_steady() => {
                 "Steady can't be reached.".to_owned()
             }
             _ => "Reading steady.toml…".to_owned(),
@@ -493,8 +502,8 @@ impl App {
 
     fn ask_for_settings(&mut self, tab: SettingsTab) -> Vec<Effect> {
         let now = self.now;
+        let is_connected = self.view().reaches_steady();
         let settings = &mut self.settings;
-        let is_connected = self.connection == ConnectionState::Connected;
         if !tab.is_steadys() || !is_connected || settings.failure.is_some() {
             return Vec::new();
         }
@@ -615,7 +624,7 @@ impl App {
         }
     }
 
-    /// What is selected, and whether that is a row rather than a group.
+    /// What the selected row or group is about.
     fn selected_what(&self) -> Option<What> {
         let view = self.view();
         let (outline, selection) = if self.is_over_conversation() {

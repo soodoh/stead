@@ -11,7 +11,7 @@ use super::outline::Move;
 use super::pages::{self, route::PageRoute};
 use super::{App, Effect, Form, Sidebar, ViewState};
 use crate::config::ProjectKey;
-use crate::keymap::{Action, Context};
+use crate::keymap::{Action, Context, Pending, Resolution};
 use crate::render;
 use crate::text::one_line;
 
@@ -182,7 +182,7 @@ impl App {
             Action::SelectNext => self.move_in_popup(1),
             Action::SelectPrevious => self.move_in_popup(-1),
             Action::Open => return self.choose_selected(),
-            Action::Close => self.leave_form(),
+            Action::Close => self.leave_popup(),
             Action::Help => self.toggle_help(),
             action => {
                 self.close_popup();
@@ -244,15 +244,22 @@ impl App {
                 (_, Some('n' | 'N')) => self.close_popup(),
                 _ => {}
             },
-            Some(Popup::Form(_)) if control && key.code == KeyCode::Char('c') => self.leave_form(),
+            Some(Popup::Form(_)) if control && key.code == KeyCode::Char('c') => self.leave_popup(),
             Some(Popup::Form(form)) => form.key(key),
-            Some(Popup::ConversationSettings) => match (key.code, typed) {
-                (KeyCode::Char('c'), _) if control => self.close_popup(),
-                (_, Some('j')) => self.move_in_popup(1),
-                (_, Some('k')) => self.move_in_popup(-1),
-                (_, Some('x')) => return self.clear_setting(),
-                _ => {}
-            },
+            Some(Popup::ConversationSettings) => {
+                if control && key.code == KeyCode::Char('c') {
+                    self.close_popup();
+                    return Vec::new();
+                }
+                // The keys of the Settings View work here too, as far as there is use for them.
+                let keymap = &self.loaded.keymap;
+                match keymap.resolve(&mut Pending::default(), Context::Settings, key) {
+                    Resolution::Action(Action::SelectNext) => self.move_in_popup(1),
+                    Resolution::Action(Action::SelectPrevious) => self.move_in_popup(-1),
+                    Resolution::Action(Action::ClearSetting) => return self.clear_setting(),
+                    _ => {}
+                }
+            }
             Some(Popup::RenameTab { name, .. }) => match (key.code, typed) {
                 (KeyCode::Char('c'), _) if control => self.close_popup(),
                 (KeyCode::Char('u'), _) if control => name.clear(),
@@ -304,7 +311,7 @@ impl App {
         }
     }
 
-    /// Moves a picker's selection, or scrolls the help, by this many lines.
+    /// Moves a popup's selection or a form's cursor, or scrolls the help, by this many lines.
     pub(super) fn move_in_popup(&mut self, by: isize) {
         let moved = |at: usize, last: usize| at.saturating_add_signed(by).min(last);
         match &self.popup {
@@ -344,8 +351,8 @@ impl App {
         }
     }
 
-    /// Opens the selected row of a picker, toggles the selected filter or says yes to a question. The
-    /// help has none, so Enter closes it.
+    /// Opens the selected row of a picker or a setting, toggles the selected filter, saves a form
+    /// or a name, or says yes to a question. The help has none of them, so Enter closes it.
     fn choose_selected(&mut self) -> Vec<Effect> {
         if let Some(Popup::ClosePane(_) | Popup::CloseTab(_)) = self.popup {
             return self.confirm_close();

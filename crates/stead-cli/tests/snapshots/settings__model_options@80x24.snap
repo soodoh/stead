@@ -18,7 +18,7 @@ source: crates/stead-cli/tests/settings.rs
 "  │› ultracode                = false                                        │  "
 "  │                           =                                              │  "
 "  ╰ Enter saves · Esc cancels ───────────────────────────────────────────────╯  "
-"─────────────────────────────────│┃       new Thread.                           "
+"─────────────────────────────────│┃       ○ Project      not set                "
 " ▶ Workflows                     │┃       ● Environment  profile claude, model  "
 " ⇅ Pull requests                 │┃       opus, options effort high, fast on    "
 " ◎ Issues                        │┃       ○ default      not set                "

@@ -7,10 +7,10 @@ use stead_protocol::harness::{HarnessBinary, HarnessInfo, HarnessProfileInfo};
 use unicode_width::UnicodeWidthStr;
 
 use super::schema::{self, Kind, Setting};
-use super::write::{PRESETS, Scope, preset_of};
+use super::write::{PRESET, PRESETS, Scope, preset_of};
 use super::{Settings, SettingsTab, SteadysFile};
+use crate::app::ViewState;
 use crate::app::outline::{Group, Hint, Outline, Row, Target};
-use crate::app::{ConnectionState, ViewState};
 use crate::config::value::{dotted, lookup_json};
 use crate::keymap::{Action, Context};
 use crate::text::{one_line, truncate};
@@ -66,6 +66,8 @@ pub(super) enum What {
 
 /// What the scopes have for a setting, the one that wins first.
 struct Scopes<'a> {
+    /// The open Project's, on the tab that changes the Environment's. The detail alone has it.
+    project: Option<Option<&'a Json>>,
     all: Vec<(&'static str, Option<&'a Json>)>,
 }
 
@@ -85,9 +87,8 @@ pub(super) fn shown(setting: &Setting, value: Option<&Json>) -> String {
     };
     match (setting.kind, value) {
         (Kind::Table, Json::Object(entries)) => {
-            let own = schema::properties(&setting.schema).map(|(name, _)| name);
-            let own: Vec<&String> = own.collect();
-            count(entries.keys().filter(|name| !own.contains(name)).count())
+            let is_entry = |name: &&String| !schema::has_property(&setting.schema, name);
+            count(entries.keys().filter(is_entry).count())
         }
         (Kind::List, Json::Array(items)) => count(items.len()),
         (Kind::Entry, _) => String::new(),
@@ -147,10 +148,15 @@ fn is_nothing(value: &Json) -> bool {
 
 /// The lines that say what each of `scopes` has, with a mark at the one that wins.
 fn scope_lines(setting: &Setting, scopes: &Scopes<'_>) -> Vec<String> {
-    let winner = scopes.all.iter().position(|(_, value)| value.is_some());
-    let widest = scopes.all.iter().map(|(name, _)| name.width()).max();
-    let width = widest.unwrap_or_default();
-    let lines = scopes.all.iter().enumerate().map(|(at, (name, value))| {
+    let project = scopes.project.map(|value| ("Project", value));
+    let all: Vec<_> = project
+        .into_iter()
+        .chain(scopes.all.iter().copied())
+        .collect();
+    let winner = all.iter().position(|(_, value)| value.is_some());
+    let width = all.iter().map(|(name, _)| name.width()).max();
+    let width = width.unwrap_or_default();
+    let lines = all.iter().enumerate().map(|(at, (name, value))| {
         let mark = if Some(at) == winner { "●" } else { "○" };
         let value = one_line(&shown(setting, *value));
         // An entry has no value of its own.
@@ -273,7 +279,11 @@ fn grouped(
 
 /// Says that `file` is refused, over the settings.
 fn refused(tab: SettingsTab, file: &str, error: &str) -> Section {
-    let detail = vec!["The settings from before stay in force until it is mended.".to_owned()];
+    let mut detail = vec!["The settings from before stay in force until it is mended.".to_owned()];
+    if tab.is_steadys() {
+        // What is wrong can be mended here, so it has to show.
+        detail.push("What shows here is what the file says, as far as it can be read.".to_owned());
+    }
     Section {
         name: format!("settings.{}.refused", tab.name()),
         title: format!("{file} is refused"),
@@ -294,15 +304,15 @@ impl Settings {
         self.sections.iter().find(|section| section.name == name)
     }
 
-    /// What a setting has in the file now, for whoever is about to change it.
-    pub(super) fn in_force(&self, scope: &Scope, path: &[String]) -> Option<String> {
+    /// What the scope itself has for a setting now, if it has it.
+    pub(super) fn own_value(&self, scope: &Scope, path: &[String]) -> Option<String> {
         let mut rows = self.sections.iter().flat_map(|section| &section.rows);
         rows.find_map(|(_, what)| match what {
             What::Setting {
                 scope: it,
                 setting,
                 value,
-                ..
+                is_own: true,
             } if it == scope && setting.path == path => Some(shown(setting, value.as_ref())),
             _ => None,
         })
@@ -371,14 +381,14 @@ impl ViewState<'_> {
             Some(What::Setting {
                 scope,
                 setting,
+                value,
                 is_own,
-                ..
             }) => {
                 hints.push(match setting.kind {
                     Kind::Value if setting.is_boolean() => open("turn on or off"),
                     Kind::Value | Kind::Secret | Kind::Item(_) => open("edit"),
                     Kind::Table | Kind::List => open("add an entry"),
-                    Kind::Entry => None,
+                    Kind::Entry => open("set it up").filter(|_| value.is_none()),
                 });
                 let can_override = setting.is_overridable
                     && *scope == Scope::Environment
@@ -439,6 +449,7 @@ impl ViewState<'_> {
                 _ => (own, default),
             };
             let scopes = Scopes {
+                project: None,
                 all: vec![("config.toml", own), ("default", default)],
             };
             setting_row(id, title, Scope::Device, setting, &scopes, Vec::new())
@@ -462,8 +473,7 @@ impl ViewState<'_> {
             title: "preset".to_owned(),
             right: preset.unwrap_or("custom").to_owned(),
             detail: vec![
-                "Sets thinking, tools, output, subagents, messages and finished at once."
-                    .to_owned(),
+                PRESET.to_owned(),
                 format!("One of {}. Any other mix is custom.", names.join(", ")),
             ],
             ..Row::default()
@@ -478,19 +488,12 @@ impl ViewState<'_> {
         grouped(SettingsTab::Environment, all, |id, title, setting| {
             let own = in_table(&file.own, &setting);
             let default = setting.default.clone();
+            let can_differ = path.is_some() && setting.is_overridable;
             let scopes = Scopes {
+                project: can_differ.then(|| project.and_then(|it| in_table(it, &setting))),
                 all: vec![("Environment", own), ("default", default.as_ref())],
             };
-            let overridden = project.and_then(|it| in_table(it, &setting));
-            let overridden = overridden.filter(|_| setting.is_overridable).map(|value| {
-                let project = self.project_name().unwrap_or_default();
-                format!(
-                    "Project {project} overrides it: {}",
-                    shown(&setting, Some(value))
-                )
-            });
-            let more = overridden.into_iter().collect();
-            setting_row(id, title, Scope::Environment, setting, &scopes, more)
+            setting_row(id, title, Scope::Environment, setting, &scopes, Vec::new())
         })
     }
 
@@ -514,7 +517,8 @@ impl ViewState<'_> {
             }
             all.push(("default", default.as_ref()));
             let scope = Scope::Project(path.clone());
-            setting_row(id, title, scope, setting, &Scopes { all }, Vec::new())
+            let scopes = Scopes { project: None, all };
+            setting_row(id, title, scope, setting, &scopes, Vec::new())
         })
     }
 
@@ -604,6 +608,7 @@ impl ViewState<'_> {
             let value = own.and_then(|it| in_table(it, &setting));
             let default = setting.default.clone();
             let scopes = Scopes {
+                project: None,
                 all: vec![("Environment", value), ("default", default.as_ref())],
             };
             let is_on = scopes.winner().is_none_or(|(_, it)| *it != json!(false));
@@ -621,11 +626,6 @@ impl ViewState<'_> {
             profile: Some(profile),
             rows,
         }
-    }
-
-    /// Whether Steady can take an edit now.
-    pub(super) fn reaches_steady(&self) -> bool {
-        self.connection == ConnectionState::Connected
     }
 }
 
