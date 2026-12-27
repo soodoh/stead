@@ -162,6 +162,8 @@ fn what_a_matched_line_says_is_not_taken_for_its_number() {
         ("logs/app.log:2026/12/27 10:00:00 error", &["logs/app.log"]),
         ("logs/app.log:12/27/2026 error", &["logs/app.log"]),
         ("app.log:12:2026-12-27 10:00", &["app.log:12"]),
+        ("a/b.md:1/2 cup", &["a/b.md"]),
+        ("a/b.md:12:1/2 cup", &["a/b.md:12"]),
         ("logs/app.log:12:30:45 error", &["logs/app.log"]),
         ("logs/app.log:12:30:45.123 error", &["logs/app.log"]),
         ("logs/app.log:7:12:30:45 error", &["logs/app.log:7"]),
@@ -178,6 +180,93 @@ fn what_a_matched_line_says_is_not_taken_for_its_number() {
         ("/etc/hosts:2001:db8::1 box", &["/etc/hosts", "2001:db8::1"]),
         ("/tmp/cafe:3:fd00::5", &["/tmp/cafe:3", "fd00::5"]),
         ("hosts.txt:12:5:fe80::1", &["hosts.txt:12:5", "fe80::1"]),
+    ]);
+}
+
+#[test]
+fn a_line_number_stays_before_code_that_looks_like_an_address() {
+    assert_found(&[
+        ("src/index.css:5::root {", &["src/index.css:5"]),
+        ("index.css:5::root {", &["index.css:5"]),
+        ("src/index.css:5:1::root {", &["src/index.css:5:1"]),
+        ("src/index.css:2400::root {", &["src/index.css:2400"]),
+        ("src/a.css:5:::before", &["src/a.css:5"]),
+        ("doc.adoc:3::toc:", &["doc.adoc:3"]),
+        ("x.rst:12::orphan:", &["x.rst:12"]),
+        ("src/lib.rs:12::foo", &["src/lib.rs:12"]),
+        ("src/lib.rs:12:: foo", &["src/lib.rs:12"]),
+        ("src/lib.rs:2012:: foo", &["src/lib.rs:2012"]),
+        ("src/a.rs:12:::std::x", &["src/a.rs:12"]),
+        ("src/de.rs:12:de::Error", &["src/de.rs:12"]),
+        ("foo.cpp:12:A::A() {", &["foo.cpp:12"]),
+        ("foo.cpp:2012:A::A() {", &["foo.cpp:2012"]),
+        ("foo.cpp:2012:A::B b;", &["foo.cpp:2012"]),
+        ("src/foo.cpp:12:Fade::Fade() {", &["src/foo.cpp:12"]),
+        ("src/foo.cpp:Fade::Fade() {", &["src/foo.cpp"]),
+        // Without a file, as `grep -n` prints those of only one.
+        ("12:A::A() {", &[]),
+        ("12:: foo", &[]),
+    ]);
+}
+
+#[test]
+fn an_address_is_whole_where_its_first_group_could_be_a_line() {
+    assert_found(&[
+        ("2400:3200::1", &["2400:3200::1"]),
+        ("2400:3200::1 dns", &["2400:3200::1"]),
+        ("2620:2001::5", &["2620:2001::5"]),
+        ("2620:fe::fe", &["2620:fe::fe"]),
+        ("64:ff9b::1", &["64:ff9b::1"]),
+        ("1:2:3:4:5:6:7:8", &["1:2:3:4:5:6:7:8"]),
+        ("nameserver 2400:3200::1", &["2400:3200::1"]),
+        ("dns.txt:2400:3200::1", &["2400:3200::1"]),
+        ("dns.txt:7:2400:3200::1", &["dns.txt:7", "2400:3200::1"]),
+        ("dns.txt:7:64:ff9b::1", &["dns.txt:7", "64:ff9b::1"]),
+        ("/etc/routes:2000::/3", &["/etc/routes", "2000::"]),
+        ("3:2001:db8::1", &["2001:db8::1"]),
+        ("12:5:2001:db8::1", &["2001:db8::1"]),
+        ("a.txt:12:5:2001:db8::1", &["a.txt:12:5", "2001:db8::1"]),
+        ("a.txt:12:cafe::1", &["a.txt:12", "cafe::1"]),
+        ("a.txt:12:addr:fe80::1", &["a.txt:12", "fe80::1"]),
+    ]);
+}
+
+#[test]
+fn what_follows_a_files_name_is_found_on_its_own() {
+    assert_found(&[
+        ("/etc/hosts:::1 localhost", &["/etc/hosts", "::1"]),
+        ("/etc/hosts:2:::1 localhost", &["/etc/hosts:2", "::1"]),
+        ("hosts:::1 localhost", &["::1"]),
+        ("/tmp/cafe:::1", &["/tmp/cafe", "::1"]),
+        ("/tmp/my-cafe:3:fe80::1", &["/tmp/my-cafe:3", "fe80::1"]),
+        ("files.txt:2024/plan.md", &["2024/plan.md"]),
+        ("files.txt:2024/01/report.pdf", &["2024/01/report.pdf"]),
+        ("files.txt:2024/01/02/a.log", &["2024/01/02/a.log"]),
+        ("files.txt:2024-01/a.log", &["2024-01/a.log"]),
+        ("files.txt:01-intro.md", &[]),
+        (
+            "notes.txt:12:2024/plan.md",
+            &["notes.txt:12", "2024/plan.md"],
+        ),
+        (
+            "a/b.txt:12:2024/plan.md:3",
+            &["a/b.txt:12", "2024/plan.md:3"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_line_starts_inside_the_frame_around_it() {
+    assert_found(&[
+        ("│ -Library/x", &["Library/x"]),
+        ("│ -Include/foo.h", &["Include/foo.h"]),
+        ("│ -Build/x.sh │", &["Build/x.sh"]),
+        (" 12 -Library/x", &["Library/x"]),
+        ("│ gone │ -Library/x", &["Library/x"]),
+        ("a.diff:3:-Library/x", &["a.diff:3", "Library/x"]),
+        ("│ cc -Iinclude/sys", &["include/sys"]),
+        ("│ 3:fe80::1 box", &["fe80::1"]),
+        ("│ 2400:3200::1", &["2400:3200::1"]),
     ]);
 }
 
@@ -222,6 +311,12 @@ fn a_diffs_sign_and_a_compilers_flag_are_not_part_of_a_path() {
                 "target/release",
             ],
         ),
+        // Any other letter is a flag too where a command comes first.
+        (
+            "tar -C/tmp/x -C../y cc -o/tmp/out -o$OUT/a -d/",
+            &["/tmp/x", "../y", "/tmp/out", "$OUT/a"],
+        ),
+        ("-b/c.rs", &["b/c.rs"]),
         // Inside a path they stay.
         (
             "src/app/+page.svelte stead-cli/src a/-b",
@@ -244,6 +339,13 @@ fn a_port_and_a_markdown_link_are_not_taken_into_what_follows() {
         ),
         ("localhost:3000/api", &[]),
         ("192.168.0.1:8080/api/x", &["192.168.0.1"]),
+        ("[::1]:8080/api/x api.a.dev:3000/api", &["::1"]),
+        // Digits after another word or a file are a folder.
+        ("scp host:2024/logs/a.txt .", &["2024/logs/a.txt"]),
+        (
+            "see:1/2/a.txt error:404/not/found.html",
+            &["1/2/a.txt", "404/not/found.html"],
+        ),
     ]);
 }
 

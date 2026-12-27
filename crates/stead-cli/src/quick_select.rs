@@ -19,6 +19,19 @@ const HOME_ROW: [char; 9] = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'];
 /// The flags of compilers that take a folder to look in without a blank before it.
 const SEARCH_FLAGS: [&str; 6] = ["I", "L", "F", "B", "isystem", "iquote"];
 
+/// How the names of hosts end that aren't also how those of files do.
+const HOST_ENDINGS: [&str; 9] = [
+    "localhost",
+    "local",
+    "internal",
+    "com",
+    "net",
+    "org",
+    "io",
+    "dev",
+    "app",
+];
+
 /// How many characters a git hash has.
 const HASH_LENGTH: RangeInclusive<usize> = 7..=40;
 
@@ -207,10 +220,12 @@ fn labels(count: usize) -> Vec<String> {
 /// Where `text` has web addresses, paths, references to a line of a file, git hashes and IP
 /// addresses, in order. Of those that overlap, the first stands, or else the longest.
 fn matches(text: &str) -> Vec<Range<usize>> {
+    let files = files(text);
     let mut found = addresses(text);
-    found.extend(paths(text));
+    let references = files.iter().filter(|it| it.stands);
+    found.extend(references.map(|it| it.start..it.end));
     found.extend(hashes(text));
-    found.extend(ip_addresses(text));
+    found.extend(ip_addresses(text, &files));
     found.sort_by_key(|it| (it.start, usize::MAX - it.end));
     let mut end = 0;
     found.retain(|it| {
@@ -247,7 +262,7 @@ fn addresses(text: &str) -> Vec<Range<usize>> {
         let start = from + before[from..].find(|it: char| it.is_ascii_alphabetic())?;
         let address = &text[start..];
         // The frame of a box isn't part of it, nor where a markdown link leads after its text.
-        let frame = address.find(|it| ('\u{2500}'..='\u{259f}').contains(&it));
+        let frame = address.find(is_frame);
         let address = &address[..frame.unwrap_or(address.len())];
         let address = &address[..address.find("](").unwrap_or(address.len())];
         let scheme = separator + "://".len() - start;
@@ -257,10 +272,24 @@ fn addresses(text: &str) -> Vec<Range<usize>> {
     found.collect()
 }
 
+/// Whether this is what boxes and rails are drawn with.
+fn is_frame(it: char) -> bool {
+    ('\u{2500}'..='\u{259f}').contains(&it)
+}
+
+/// What a line has before `at`, inside the frame around that.
+fn before_in_frame(text: &str, at: usize) -> &str {
+    text[..at].rsplit(is_frame).next().unwrap_or_default()
+}
+
+/// Whether paths have this character.
+fn in_path(it: char) -> bool {
+    it.is_alphanumeric() || "_.-~@+$%/".contains(it)
+}
+
 /// The stretches of `text` that may be paths. A folder or a file whose name is all in brackets or
 /// parentheses, as web frameworks have them for routes, goes with what is around it.
 fn path_runs(text: &str) -> Vec<Range<usize>> {
-    let in_path = |it: char| it.is_alphanumeric() || "_.-~@+$%/".contains(it);
     let parts: Vec<_> = runs(text, in_path).collect();
     let mut joined = Vec::new();
     let mut at = 0;
@@ -284,28 +313,30 @@ fn path_runs(text: &str) -> Vec<Range<usize>> {
     joined
 }
 
-/// Whether only blanks come before `at`.
-fn starts_the_line(text: &str, at: usize) -> bool {
-    text[..at].trim().is_empty()
-}
-
-/// Where the path in this run starts: after the signs of a diff's line, or after a compiler's flag.
+/// Where the path in this run starts: after the signs of a diff's line, or after a command's flag.
 fn path_start(text: &str, run: &Range<usize>) -> usize {
     let path = &text[run.clone()];
+    // Where no word comes before it, or a line number does, a `-` is a diff's: `-Library/x`.
+    let before = before_in_frame(text, run.start);
+    let is_argument = before.contains(char::is_alphabetic)
+        && before.ends_with(|it: char| it.is_whitespace() || "\"'`=,(".contains(it));
     if let Some(flagged) = path.strip_prefix('-') {
-        for flag in SEARCH_FLAGS {
-            let Some(folder) = flagged.strip_prefix(flag) else {
-                continue;
-            };
-            let is_rooted = ["/", "./", "../", "~/", "$"]
-                .iter()
-                .any(|root| folder.starts_with(root));
-            // Before a name, a `-` at the start of a line is a diff's: `-Library/x`.
-            let is_flag =
-                flag.len() == 1 && folder.contains('/') && !starts_the_line(text, run.start);
-            if is_rooted || is_flag {
-                return run.end - folder.len();
-            }
+        let is_rooted = |folder: &str| {
+            let roots = ["/", "./", "../", "~/", "$"];
+            folder.contains('/') && roots.iter().any(|root| folder.starts_with(root))
+        };
+        let known = SEARCH_FLAGS.iter().find_map(|flag| {
+            let folder = flagged.strip_prefix(flag)?;
+            let is_flag = flag.len() == 1 && folder.contains('/') && is_argument;
+            (is_rooted(folder) || is_flag).then_some(folder)
+        });
+        // Any letter can be a flag, as in `tar -C/tmp`.
+        let folder = known.or_else(|| {
+            let folder = flagged.strip_prefix(|it: char| it.is_ascii_alphabetic())?;
+            (is_argument && is_rooted(folder)).then_some(folder)
+        });
+        if let Some(folder) = folder {
+            return run.end - folder.len();
         }
     }
     let unsigned = path.trim_start_matches(['+', '-']);
@@ -319,15 +350,38 @@ fn path_start(text: &str, run: &Range<usize>) -> usize {
 
 /// Whether the digits at the start of this run are a port, as in `localhost:3000/api`.
 fn starts_with_port(text: &str, run: &Range<usize>) -> bool {
-    let host = text[..run.start].strip_suffix(':');
     let first = text[run.clone()].split('/').next().unwrap_or_default();
-    host.is_some_and(|it| it.ends_with(|it: char| it.is_alphanumeric() || it == ']'))
-        && !first.is_empty()
-        && first.bytes().all(|it| it.is_ascii_digit())
+    if first.is_empty() || !first.bytes().all(|it| it.is_ascii_digit()) {
+        return false;
+    }
+    let Some(before) = text[..run.start].strip_suffix(':') else {
+        return false;
+    };
+    // An IPv6 address has brackets around it before a port.
+    if let Some(bracketed) = before.strip_suffix(']') {
+        let address = bracketed.rsplit('[').next().unwrap_or_default();
+        return address.contains(':');
+    }
+    let in_host = |it: char| it.is_alphanumeric() || "_.-".contains(it);
+    let host = &before[before.trim_end_matches(in_host).len()..];
+    let ending = host.rsplit('.').next().unwrap_or_default();
+    host == "localhost"
+        || host.parse::<Ipv4Addr>().is_ok()
+        || host.contains('.') && HOST_ENDINGS.contains(&ending)
 }
 
-/// Paths, which have a slash, and references to a line of a file, such as `src/main.rs:12:5`.
-fn paths(text: &str) -> Vec<Range<usize>> {
+/// The name of a file or a path to it, and the line after it if it has one.
+struct File {
+    start: usize,
+    name_end: usize,
+    /// After its line and column, which `src/main.rs:12:5` has.
+    end: usize,
+    /// Whether it can be picked. A name needs a slash or a line for that.
+    stands: bool,
+}
+
+/// Paths, which have a slash, and names of files.
+fn files(text: &str) -> Vec<File> {
     let runs = path_runs(text).into_iter();
     let runs = runs.filter(|run| !starts_with_port(text, run));
     let found = runs.filter_map(|run| {
@@ -349,20 +403,20 @@ fn paths(text: &str) -> Vec<Range<usize>> {
                 _ => break,
             }
         }
-        let end = run.start + path.len();
+        let name_end = run.start + path.len();
         // A line, and maybe a column, right after all of the run.
-        let line = if end == run.end {
-            numbers_length(&text[end..])
+        let line = if name_end == run.end {
+            numbers_length(&text[name_end..])
         } else {
             0
         };
-        let has_letter = path.contains(char::is_alphabetic);
-        let is_path = has_letter && path.contains('/');
-        if line > 0 && (is_path || is_file_name(path)) {
-            Some(run.start..end + line)
-        } else {
-            is_path.then_some(run.start..end)
-        }
+        let is_path = path.contains('/') && path.contains(char::is_alphabetic);
+        (is_path || is_file_name(path)).then_some(File {
+            start: run.start,
+            name_end,
+            end: name_end + line,
+            stands: is_path || line > 0,
+        })
     });
     found.collect()
 }
@@ -381,7 +435,12 @@ fn numbers_length(text: &str) -> usize {
         numbers.push(at + 1..text.len() - rest.len());
         at = text.len() - rest.len();
     }
-    // A time, such as `12:30:45`, is what the line says.
+    // An address is what the line says, and so is a time, such as `12:30:45`.
+    let is_address =
+        |it: &Range<usize>| address_not_line(&text[it.start..]).is_some_and(starts_address);
+    if let Some(address) = numbers.iter().position(is_address) {
+        numbers.truncate(address);
+    }
     let is_time = |three: &[Range<usize>]| three.iter().all(|it| it.len() == 2);
     if let Some(time) = numbers.windows(3).rposition(is_time) {
         numbers.truncate(time);
@@ -393,31 +452,28 @@ fn numbers_length(text: &str) -> usize {
     of_file.last().map_or(0, |it| it.end)
 }
 
-/// Whether the number of `length` digits at the start of `text` only begins a word, a date or an
-/// address.
+/// Whether the number of `length` digits at the start of `text` only begins a word, an IPv4 address,
+/// a fraction, a date, or the path or name of a file.
 fn begins_something(text: &str, length: usize) -> bool {
     let is_digit = |it: char| it.is_ascii_digit();
     let after = &text[length..];
     let is_word = after.starts_with(char::is_alphanumeric);
-    // As in `127.0.0.1`.
-    let is_dotted = after
-        .strip_prefix('.')
+    // As in `127.0.0.1`, `1/2` or `12/27/2026`.
+    let goes_on = after
+        .strip_prefix(['.', '/'])
         .is_some_and(|it| it.starts_with(is_digit));
-    // As in `2026-12-27` or `12/27/2026`.
-    let is_date = ['-', '/'].into_iter().any(|separator| {
-        after.strip_prefix(separator).is_some_and(|month| {
-            let day = month.trim_start_matches(is_digit);
-            (1..=2).contains(&(month.len() - day.len()))
-                && day
-                    .strip_prefix(separator)
-                    .is_some_and(|it| it.starts_with(is_digit))
-        })
+    // As in `2026-12-27`.
+    let is_date = after.strip_prefix('-').is_some_and(|month| {
+        let day = month.trim_start_matches(is_digit);
+        (1..=2).contains(&(month.len() - day.len()))
+            && day
+                .strip_prefix('-')
+                .is_some_and(|it| it.starts_with(is_digit))
     });
-    let in_address = |it: char| it.is_ascii_hexdigit() || ".:".contains(it);
-    let address = text.split(|it| !in_address(it)).next().unwrap_or_default();
-    let address = without_punctuation(address);
-    let is_ipv6 = address.parse::<Ipv6Addr>().is_ok() && after_line_numbers(address).is_none();
-    is_word || is_dotted || is_date || is_ipv6
+    // As in `2024/plan.md`.
+    let path = text.split(|it| !in_path(it)).next().unwrap_or_default();
+    let is_path = path.contains('/') && path.contains(char::is_alphabetic);
+    is_word || goes_on || is_date || is_path || is_file_name(path)
 }
 
 /// An IPv6 address without the full stop or the one colon that the text around it has after it.
@@ -431,7 +487,8 @@ fn without_punctuation(address: &str) -> &str {
 }
 
 /// Whether `text` starts as an IPv6 address does that can be told from a number before it: with
-/// `::`, or with the four digits of a global, local or multicast one.
+/// `::`, with the four digits of a global, local or multicast one, or as those do that stand for an
+/// IPv4 one.
 fn starts_address(text: &str) -> bool {
     let of_group = |group: &str| {
         let group = group.to_ascii_lowercase();
@@ -440,13 +497,56 @@ fn starts_address(text: &str) -> bool {
     };
     text.starts_with("::")
         || text
+            .get(..8)
+            .is_some_and(|it| it.eq_ignore_ascii_case("64:ff9b:"))
+        || text
             .split_once(':')
             .is_some_and(|(group, _)| of_group(group))
 }
 
-/// The IPv6 address after a line number, and maybe a column, at the start of `text`, which as a
-/// whole can look like one address: `3:fe80::1`.
+/// Whether IPv6 addresses, or the words around them, have this character. It is any letter, so that
+/// a part of a word isn't taken for an address.
+fn in_ipv6_run(it: char) -> bool {
+    it.is_alphanumeric() || "_.:".contains(it)
+}
+
+/// The IPv6 address that `text` starts with, if it isn't a part of a word or a name in code, such as
+/// `A::A()`.
+fn leading_address(text: &str) -> Option<&str> {
+    let (run, after) = text.split_at(text.find(|it| !in_ipv6_run(it)).unwrap_or(text.len()));
+    let address = without_punctuation(run);
+    address.parse::<Ipv6Addr>().ok()?;
+    let has_digit = address.contains(|it: char| it.is_ascii_digit());
+    // `::` alone is an address too, but code is full of it.
+    let is_plain = address != "::" && !address.contains(|it: char| it.is_ascii_uppercase());
+    let is_address = has_digit || starts_address(address) && is_plain;
+    (is_address && !after.starts_with('(')).then_some(address)
+}
+
+/// The same where a line number may come first. Then `12:A::A` and `12::` aren't addresses but a line
+/// and the start of what it says.
+fn address_not_line(text: &str) -> Option<&str> {
+    let address = leading_address(text)?;
+    let said = address.trim_start_matches(|it: char| it.is_ascii_digit());
+    let has_number = said.len() < address.len() && said.starts_with(':');
+    if !has_number || said.contains(|it: char| it.is_ascii_digit()) {
+        return Some(address);
+    }
+    let is_address = if said.contains(char::is_alphabetic) {
+        starts_address(address) && !said.contains(char::is_uppercase)
+    } else {
+        // As in `2000::/3`.
+        text[address.len()..].starts_with('/')
+    };
+    is_address.then_some(address)
+}
+
+/// What is after a line number, and maybe a column, at the start of `text` if that is an IPv6
+/// address. All of it can look like one address: `3:fe80::1`.
 fn after_line_numbers(text: &str) -> Option<&str> {
+    if address_not_line(text).is_some_and(starts_address) {
+        return None;
+    }
     let mut rest = text;
     for _ in 0..2 {
         let (number, after) = rest.split_once(':')?;
@@ -454,7 +554,7 @@ fn after_line_numbers(text: &str) -> Option<&str> {
             return None;
         }
         rest = after;
-        if starts_address(rest) && rest.parse::<Ipv6Addr>().is_ok() {
+        if address_not_line(rest).is_some_and(starts_address) {
             return Some(rest);
         }
     }
@@ -479,8 +579,8 @@ fn hashes(text: &str) -> Vec<Range<usize>> {
     hashes.collect()
 }
 
-/// IPv4 and IPv6 addresses, without a port or a zone.
-fn ip_addresses(text: &str) -> Vec<Range<usize>> {
+/// IPv4 and IPv6 addresses, without a port or a zone. `files` are those in `text`.
+fn ip_addresses(text: &str, files: &[File]) -> Vec<Range<usize>> {
     // With all letters, so that a part of a word isn't taken for one.
     let v4 = runs(text, |it| it.is_alphanumeric() || "_.".contains(it)).filter_map(|run| {
         let word = &text[run.clone()];
@@ -489,37 +589,36 @@ fn ip_addresses(text: &str) -> Vec<Range<usize>> {
         address.parse::<Ipv4Addr>().ok()?;
         Some(start..start + address.len())
     });
-    let v6 = runs(text, |it| it.is_alphanumeric() || "_.:".contains(it)).filter_map(|run| {
-        let mut start = run.start;
-        let mut address = without_punctuation(&text[run]);
+    let v6 = runs(text, in_ipv6_run).filter_map(|run| {
+        // After a file and its line, as `grep` prints them.
+        let file = files
+            .iter()
+            .rfind(|file| run.contains(&file.name_end) && text[file.end..run.end].starts_with(':'));
+        let mut rest = &text[file.map_or(run.start, |file| file.end + 1)..];
         // One colon on its own belongs to the text around it.
-        if address.starts_with(':') && !address.starts_with("::") {
-            address = &address[1..];
-            start += 1;
+        if file.is_none() && rest.starts_with(':') && !rest.starts_with("::") {
+            rest = &rest[1..];
         }
-        // A name comes first where it has characters that no address has, as in `addr:fe80::1`, or
-        // where it ends a path, as in `/tmp/cafe:3:fe80::1`.
-        let is_file = text[..start].ends_with('/');
-        let name = address.split_once(':').filter(|(name, rest)| {
-            let is_hex = name.bytes().all(|it| it.is_ascii_hexdigit());
-            !rest.starts_with(':') && (!is_hex || is_file && after_line_numbers(rest).is_some())
+        // A name comes first where it has characters that no address has, as in `addr:fe80::1`.
+        let name = rest.split_once(':').filter(|(name, after)| {
+            name.contains(|it: char| !it.is_ascii_hexdigit())
+                && name.chars().all(in_ipv6_run)
+                && (!after.starts_with(':') || after.starts_with("::"))
         });
-        if let Some((name, rest)) = name {
-            start += name.len() + 1;
-            address = rest;
+        if let Some((_, after)) = name {
+            rest = after;
         }
+        let starts_line = !before_in_frame(text, run.start).contains(char::is_alphanumeric);
         // Where `grep` puts a line number.
-        if (name.is_some() || starts_the_line(text, start))
-            && let Some(rest) = after_line_numbers(address)
-        {
-            start += address.len() - rest.len();
-            address = rest;
+        if file.is_none() && (name.is_some() || starts_line) {
+            rest = after_line_numbers(rest).unwrap_or(rest);
         }
-        // `::` alone is an address too, but code is full of it, so it needs a digit.
-        address
-            .contains(|it: char| it.is_ascii_hexdigit())
-            .then_some(())?;
-        address.parse::<Ipv6Addr>().ok()?;
+        let address = if file.is_some() || name.is_some() || starts_line {
+            address_not_line(rest)?
+        } else {
+            leading_address(rest)?
+        };
+        let start = text.len() - rest.len();
         Some(start..start + address.len())
     });
     v4.chain(v6).collect()
