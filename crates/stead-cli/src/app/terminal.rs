@@ -19,7 +19,7 @@ use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalPalette, T
 
 use super::index::{Index, TerminalRecord, TerminalState};
 use super::tabs::{find, terminals_in};
-use super::{App, ConnectionState, Effect, Exit, Focus, Topic, ViewState};
+use super::{App, ConnectionState, CopySource, Effect, Exit, Focus, Topic, ViewState};
 use crate::config::Osc52;
 use crate::keymap::{Action, Context};
 use crate::render;
@@ -384,13 +384,21 @@ impl App {
 
     /// Makes a View's mirror, or makes it anew, from the Terminal's snapshot.
     pub(super) fn mirror(&mut self, id: SubscriptionId, size: TerminalSize, snapshot: &[u8]) {
+        let found = self.terminals.by_subscription(id);
+        let Some(terminal) = found.map(|(terminal, _)| terminal.clone()) else {
+            return;
+        };
+        let height = self.screen_height(&terminal);
         if let Some((terminal, view)) = self.terminals.by_subscription(id) {
             // The same program's screen stays scrolled back as far as it was.
             let before = view.mirror.as_ref().filter(|_| !view.is_of_ended);
             let scrolled = before.map_or(0, Mirror::scrolled);
             view.is_of_ended = has_ended(&self.index, terminal);
             match Mirror::new(size, snapshot).and_then(|mut mirror| {
-                mirror.scroll(-isize::try_from(scrolled).unwrap_or(isize::MAX))?;
+                if scrolled > 0 {
+                    let back = isize::try_from(scrolled).unwrap_or(isize::MAX);
+                    mirror.scroll(-back, height)?;
+                }
                 Ok(mirror)
             }) {
                 Ok(mirror) => view.mirror = Some(mirror),
@@ -476,6 +484,12 @@ impl App {
         focused.is_some_and(|id| has_ended(&self.index, id))
     }
 
+    /// How many rows the screen of a Terminal has where it shows.
+    fn screen_height(&self, id: &TerminalId) -> u16 {
+        let on = CopySource::Terminal(id.clone());
+        render::area_of(&self.view(), self.size, &on).height
+    }
+
     /// Whether what shows of a Terminal is that its program has ended.
     pub(super) fn shows_as_ended(&self, id: &TerminalId) -> bool {
         matches!(self.view().pane_state(id), PaneState::Ended { .. })
@@ -489,11 +503,12 @@ impl App {
     /// Scrolls what shows of a Terminal back by a negative number of lines, or on towards its
     /// screen.
     pub(super) fn scroll_terminal(&mut self, id: &TerminalId, lines: isize) {
+        let height = self.screen_height(id);
         let view = self.terminals.views.get_mut(id);
         let Some(mirror) = view.and_then(|view| view.mirror.as_mut()) else {
             return;
         };
-        if let Err(error) = mirror.scroll(lines) {
+        if let Err(error) = mirror.scroll(lines, height) {
             self.fail(error.to_string());
         }
     }

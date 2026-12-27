@@ -493,9 +493,9 @@ impl App {
     }
 
     /// Turns the wheel over a Terminal's screen. A program that asked for the mouse gets it. On the
-    /// alternate screen, which has no scrollback, it may get arrow keys. Otherwise the screen
-    /// scrolls back, which lasts until it is at the bottom again, and meanwhile the keys are still
-    /// the program's.
+    /// alternate screen, which has no scrollback, one that didn't may get arrow keys. Otherwise the
+    /// screen scrolls back, which lasts until it is at the bottom again, and meanwhile the keys are
+    /// still the program's.
     fn wheel_over_terminal(
         &mut self,
         id: &TerminalId,
@@ -519,7 +519,10 @@ impl App {
                 return self.send_if_wanted(mouse);
             }
             if modes.alternate_screen {
-                if !has_focus || !modes.alternate_scroll {
+                // Not even with Shift does one that tracks the mouse.
+                let is_scrolled_by_keys =
+                    modes.mouse_tracking == MouseTracking::None && modes.alternate_scroll;
+                if !has_focus || !is_scrolled_by_keys {
                     return Vec::new();
                 }
                 let arrow = if lines < 0 {

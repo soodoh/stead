@@ -220,6 +220,137 @@ fn a_program_that_has_ended_no_longer_has_the_mouse() {
     assert_eq!(steady.terminal_inputs(), []);
 }
 
+/// Lines `from` to `to`, as a program prints them one below the other.
+fn numbered(from: u32, to: u32) -> String {
+    let lines: Vec<String> = (from..=to).map(|at| format!("line {at:02}")).collect();
+    lines.join("\r\n")
+}
+
+/// Turns the wheel up until it gets no further.
+fn wheel_to_the_top(driver: &mut Driver, at: Position) {
+    for _ in 0..40 {
+        wheel_up(driver, at);
+    }
+}
+
+/// The text of the first row of the Pane's screen, under the border that says how far back it is.
+#[track_caller]
+fn top_row(driver: &Driver) -> String {
+    let at = find(driver, "scrolled up");
+    let screen = driver.screen();
+    let row = screen.lines().nth(usize::from(at.y) + 1).unwrap();
+    // After the quote, the sidebar and its border.
+    let text: String = row.chars().skip(35).collect();
+    text.trim_end_matches('"').trim_end().to_owned()
+}
+
+#[test]
+fn the_wheel_reaches_the_first_line_of_a_program_that_has_ended() {
+    // The line that says how it ended hides a row, with scrollback above it or without.
+    for last in [30, 14] {
+        let steady = a_steady(&numbered(1, last));
+        let mut driver = in_pane(&steady);
+        steady.end_terminal(&pane(), TerminalEndReason::Exited { code: 0 });
+        driver.wait_for(is_change);
+        assert_hides(&driver, "line 01");
+        let at = find(&driver, &format!("line {last}"));
+
+        wheel_to_the_top(&mut driver, at);
+        assert_eq!(top_row(&driver), "line 01", "of {last}");
+        assert_shows(&driver, &format!("scrolled up {} line", last - 13));
+
+        for _ in 0..40 {
+            wheel_down(&mut driver, at);
+        }
+        assert_hides(&driver, "scrolled up");
+        assert_hides(&driver, "line 01");
+        assert_shows(&driver, &format!("line {last}"));
+    }
+}
+
+#[test]
+fn a_view_shorter_than_its_terminal_scrolls_over_the_rows_it_hides() {
+    // The cursor is on row 45 of 50, so the Pane's 14 rows hide 32 above, with scrollback over
+    // them or without.
+    for last in [46, 80] {
+        let steady = a_steady("");
+        let mut driver = in_pane(&steady);
+        // Without scrollback, the cursor stays above the empty rows at the bottom.
+        let below = if last == 46 {
+            ""
+        } else {
+            "\r\n\r\n\r\n\r\n\x1b[4A"
+        };
+        let screen = format!("{}{below}", numbered(1, last));
+        resync(&steady, &mut driver, size(86, 50), &screen);
+        let first_shown = format!("line {:02}", last - 13);
+        let at = find(&driver, &first_shown);
+        let live = driver.screen();
+
+        wheel_up(&mut driver, at);
+        assert_eq!(top_row(&driver), format!("line {:02}", last - 16));
+        assert_shows(&driver, "scrolled up 3 lines");
+
+        wheel_to_the_top(&mut driver, at);
+        assert_eq!(top_row(&driver), "line 01", "of {last}");
+        assert_eq!(driver.cursor(), None);
+
+        // The keys are still the program's, and what it does with its cursor doesn't move what
+        // is read.
+        write(&steady, &mut driver, "\x1b[H");
+        assert_eq!(top_row(&driver), "line 01");
+
+        let line = find(&driver, "line 02");
+        drag(&mut driver, line, off(line, 6, 0), KeyModifiers::NONE);
+        assert_eq!(driver.copied().last().unwrap(), "line 02");
+        // Copy mode starts on what shows.
+        prefix(&mut driver, '[');
+        assert_shows(&driver, "line 01");
+        driver.key(KeyCode::Char('q'));
+
+        // Back where it was.
+        write(&steady, &mut driver, "\x1b[46;8H");
+        for _ in 0..40 {
+            wheel_down(&mut driver, at);
+        }
+        assert_hides(&driver, "scrolled up");
+        assert_eq!(driver.screen().replace("Copied", "      "), live);
+    }
+}
+
+#[test]
+fn what_is_read_among_the_hidden_rows_stays_while_output_scrolls_the_screen() {
+    let steady = a_steady("");
+    let mut driver = in_pane(&steady);
+    resync(&steady, &mut driver, size(86, 50), &numbered(1, 50));
+    let at = find(&driver, "line 50");
+
+    wheel_up(&mut driver, at);
+    assert_eq!(top_row(&driver), "line 34");
+    // Fewer lines than are still hidden above, and then more than that.
+    write(&steady, &mut driver, &format!("\r\n{}", numbered(51, 60)));
+    assert_eq!(top_row(&driver), "line 34");
+    assert_shows(&driver, "scrolled up 13 lines");
+    write(&steady, &mut driver, &format!("\r\n{}", numbered(61, 90)));
+    assert_eq!(top_row(&driver), "line 34");
+    assert_shows(&driver, "scrolled up 43 lines");
+}
+
+#[test]
+fn shift_and_the_wheel_press_no_keys_in_a_full_screen_program_that_tracks_the_mouse() {
+    let steady = a_steady(&format!("\x1b[?1049h{TRACKING}full screen"));
+    let mut driver = in_pane(&steady);
+    let at = find(&driver, "full screen");
+
+    mouse(
+        &mut driver,
+        MouseEventKind::ScrollUp,
+        at,
+        KeyModifiers::SHIFT,
+    );
+    assert_eq!(sent(&steady, &mut driver), "");
+}
+
 #[test]
 fn shift_scrolls_back_although_the_program_tracks_the_mouse() {
     let steady = a_steady(&format!("{TRACKING}{}", thirty_lines()));
