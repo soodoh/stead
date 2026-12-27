@@ -16,7 +16,7 @@ use stead_harness::event::{
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OneShotLaunchRequest,
-    OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use stead_harness::pi::PiAdapter;
 use stead_harness::request::{AnswerError, OptionId, QuestionAnswer, QuestionId, RequestId};
@@ -240,6 +240,37 @@ fn the_version_probe_runs_pi_version_and_reads_its_answer() {
         adapter.probe_launch_spec(&probe(ProbeKind::Usage)),
         Err(LaunchError::Unsupported(_))
     ));
+}
+
+#[test]
+fn sign_in_opens_the_tui_without_the_stead_extension() {
+    let adapter = PiAdapter::new(new_session());
+    let mut request = SignInLaunchRequest {
+        cwd: "/work".into(),
+        profile: LaunchProfile::default(),
+    };
+    let spec = adapter.sign_in_launch_spec(&request).unwrap();
+
+    assert_eq!(spec.binary, PathBuf::from("pi"));
+    assert_eq!(spec.cwd, PathBuf::from("/work"));
+    // No mode and no session: the TUI is what signs in.
+    assert!(spec.args.is_empty(), "{:?}", spec.args);
+    assert!(spec.env.is_empty(), "{:?}", spec.env);
+    assert!(spec.home_files.is_empty() && spec.state_files.is_empty());
+
+    request.profile.binary = Some("/opt/pi".into());
+    request.profile.home_dir = Some("/homes/work".into());
+    request.profile.extra_args = vec!["--offline".to_owned()];
+    request
+        .profile
+        .env
+        .insert("FOO".to_owned(), "bar".to_owned());
+    let spec = adapter.sign_in_launch_spec(&request).unwrap();
+
+    assert_eq!(spec.binary, PathBuf::from("/opt/pi"));
+    assert_eq!(spec.args, ["--offline"]);
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["PI_CODING_AGENT_DIR"], "/homes/work");
 }
 
 // --- Wire helpers -------------------------------------------------------------------------
