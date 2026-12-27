@@ -514,6 +514,38 @@ pub const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX needs_you_by_owner ON needs_you (owner);
 ",
+    "
+    -- The pull requests and issues that each Thread is linked to. `forge::links` says when a link
+    -- comes and goes.
+    CREATE TABLE thread_links (
+        -- Counts up in the order the links were made in.
+        id INTEGER PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        -- `owner/name` on GitHub, in lowercase.
+        repository TEXT NOT NULL,
+        -- `pull_request` or `issue`, as JSON.
+        kind TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        -- Whether somebody linked it, rather than Steady finding it from the Thread's branch.
+        is_linked INTEGER NOT NULL DEFAULT 0,
+        -- Whether it is a pull request from the branch that the Thread is on.
+        is_on_branch INTEGER NOT NULL DEFAULT 0,
+        -- Since when the Thread owns the pull request (Unix time in milliseconds), or NULL for one
+        -- that is only context, and for an issue.
+        owned_since INTEGER,
+        -- What the forge last said about it (`Item`), as JSON, once it has.
+        item TEXT,
+        -- Whether an owned pull request closed, and the Thread's others are still to be looked at.
+        is_newly_closed INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (thread_id, repository, kind, number)
+    ) STRICT;
+
+    -- When the Thread was archived (Unix time in milliseconds), or NULL while it is active.
+    ALTER TABLE threads ADD COLUMN archived_at INTEGER;
+    -- When the last open pull request that the Thread owns merged or closed (Unix time in
+    -- milliseconds), while the Thread is still to be archived for that.
+    ALTER TABLE threads ADD COLUMN pull_requests_closed_at INTEGER;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

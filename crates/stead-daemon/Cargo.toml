@@ -43,6 +43,8 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
     "json",
     "std",
 ] }
+# Calls the forge's API over HTTPS.
+ureq = "3.6.0"
 uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]

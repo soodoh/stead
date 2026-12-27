@@ -12,7 +12,9 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, environment_index, get_timestamp, json, open_items, terminals, worktrees};
+use super::{
+    WriteTx, environment_index, get_timestamp, json, links, open_items, terminals, worktrees,
+};
 use crate::needs_you::{self, Owner};
 
 /// A Thread together with the Steady-side metadata carried in its Environment index record.
@@ -283,6 +285,58 @@ pub fn read_watermark(
         .optional()
 }
 
+/// Archives a Thread, or makes it active again. Either way, it no longer waits to be archived for
+/// its [pull requests](pull_requests_closed).
+pub fn set_archived_at(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    archived_at: Option<Timestamp>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE threads SET archived_at = ?2, pull_requests_closed_at = NULL WHERE id = ?1",
+    )?
+    .execute(params![
+        thread_id.as_str(),
+        archived_at.map(Timestamp::unix_millis)
+    ])?;
+    Ok(())
+}
+
+/// The hook for a Thread whose last open Owned pull request merged or closed at `closed_at`, where
+/// `archive.on_pr_close` is on: the Thread is to be archived for it. That is recorded here, so it
+/// survives a restart while the Thread is busy. An archived Thread has nothing to wait for.
+pub fn pull_requests_closed(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    closed_at: Timestamp,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE threads SET pull_requests_closed_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
+    )?
+    .execute(params![thread_id.as_str(), closed_at.unix_millis()])?;
+    Ok(())
+}
+
+/// Takes back [`pull_requests_closed`], because the Thread owns an open pull request again.
+pub fn pull_requests_reopened(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET pull_requests_closed_at = NULL WHERE id = ?1")?
+        .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
+/// When a Thread's last open Owned pull request merged or closed, while the Thread is still to be
+/// archived for that.
+pub fn pull_requests_closed_at(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<Timestamp>> {
+    connection
+        .prepare_cached("SELECT pull_requests_closed_at FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| get_optional_timestamp(row, 0))
+        .optional()
+        .map(Option::flatten)
+}
+
 /// How many Threads currently belong to `project_id`.
 pub fn count_by_project(connection: &Connection, project_id: &ProjectId) -> rusqlite::Result<u64> {
     connection
@@ -359,7 +413,7 @@ pub fn unlink_project(
 }
 
 /// Permanently deletes a Thread together with its log, open requests, Needs you items, outbox,
-/// Harness sessions and any `thread` record in the Environment index. Its holders stay in the
+/// Harness sessions, links and any `thread` record in the Environment index. Its holders stay in the
 /// registry until the Harness supervisor, which this tells, has ended them. Returns whether a
 /// Thread was deleted.
 pub fn delete(
@@ -369,6 +423,7 @@ pub fn delete(
 ) -> rusqlite::Result<bool> {
     let affected_project = open_items::remove_thread_rows(tx, thread_id)?;
     terminals::delete_by_thread(tx, thread_id, now)?;
+    links::delete_by_thread(tx, thread_id, now)?;
     if let Some(project_id) = affected_project {
         open_items::publish(tx, &project_id, now)?;
     }
@@ -388,7 +443,10 @@ pub fn delete(
     Ok(deleted > 0)
 }
 
-fn get_optional_timestamp(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Timestamp>> {
+pub(super) fn get_optional_timestamp(
+    row: &Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<Timestamp>> {
     if row.get_ref(column)?.data_type() == rusqlite::types::Type::Null {
         return Ok(None);
     }

@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -351,9 +351,7 @@ impl Profiles {
             Some(binary.clone()).filter(|path| path.is_absolute() && is_executable(path))
         } else {
             let path = self.variable(profile, "PATH").unwrap_or_default();
-            env::split_paths(&path)
-                .map(|dir| dir.join(&binary))
-                .find(|path| path.is_absolute() && is_executable(path))
+            find_on_path(&binary, &path)
         };
         found.ok_or_else(|| ProfileError::MissingBinary {
             slug: profile.slug.clone(),
@@ -365,6 +363,13 @@ impl Profiles {
     fn expand(&self, path: &str) -> PathBuf {
         expand_home(path, &self.variables)
     }
+}
+
+/// The program called `name` in the first directory of `path`, a PATH, that has it.
+pub(crate) fn find_on_path(name: impl AsRef<Path>, path: &OsStr) -> Option<PathBuf> {
+    env::split_paths(path)
+        .map(|dir| dir.join(&name))
+        .find(|path| path.is_absolute() && is_executable(path))
 }
 
 /// `path`, where `~` is the home directory that `variables` name.

@@ -80,7 +80,7 @@ pub fn notifier() -> (Notifier, Notifications) {
 /// Sets or clears the pull request badge on the `git_status` Environment index record for `key`
 /// (a Project's or Thread's id) without disturbing its branch, dirty count, or ahead/behind.
 ///
-/// Intended for the forge integration (#198).
+/// [`links`](crate::database::links) calls it for a Thread's pull requests.
 pub fn set_pull_request(
     tx: &mut WriteTx<'_>,
     key: &str,
