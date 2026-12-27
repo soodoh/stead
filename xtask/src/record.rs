@@ -15,9 +15,10 @@
 //!
 //! Recording Claude spends real tokens, on a cheap model, with the user's own login. Its
 //! version must be in `ClaudeAdapter::tested_versions`; any other is refused before anything
-//! is recorded. Recording Gemini CLI spends them too, with the user's API key.
+//! is recorded. Recording Gemini CLI's `session` scenario spends them too, with the user's API key.
 
 mod gemini;
+mod terminal;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

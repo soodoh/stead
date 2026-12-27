@@ -2,11 +2,12 @@
 //!
 //! `fixtures/gemini/<version>/<scenario>/` holds the files that `cargo xtask record-harness
 //! gemini <scenario>` recorded, as they were under `.gemini`, and `<scenario>.events.jsonl`
-//! beside it pins what a full read of each of its sessions returns, in the order of their ids. After a deliberate change to the events, rewrite
-//! it with `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and review the diff.
+//! beside it pins what a full read of each of its sessions returns, in the order of their ids, or
+//! why one isn't read. After a deliberate change to the events, rewrite it with
+//! `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and review the diff.
 //!
-//! What the recording doesn't hold, such as a rewind, is written out here in the format that
-//! Gemini CLI writes since 0.65.0.
+//! What the recordings don't hold is written out here in the format that Gemini CLI writes since
+//! 0.65.0.
 
 mod gemini_home;
 mod session_checks;
@@ -23,7 +24,7 @@ use stead_harness::reader::{
 };
 use stead_harness::time::Timestamp;
 
-use crate::gemini_home::{Home, fixtures, snapshot};
+use crate::gemini_home::{Home, VERSION, fixtures, recordings, snapshot};
 
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const SUBAGENT: &str = "00000000-0000-4000-8000-000000000002";
@@ -80,23 +81,146 @@ fn lines(events: &[SessionEvent]) -> Vec<String> {
 }
 
 #[test]
-fn recorded_session_reads_as_pinned() {
+fn recorded_sessions_read_as_pinned() {
     let updated = std::env::var("UPDATE_HARNESS_EVENTS").unwrap_or_default();
-    for version in fs::read_dir(fixtures()).unwrap() {
-        let version = version.unwrap().file_name().into_string().unwrap();
-        let name = format!("{version}/session");
-        let home = Home::recorded_by(&version);
-        let events: String = [SESSION, SUBAGENT]
-            .iter()
-            .flat_map(|session| home.read(session))
-            .map(|event| serde_json::to_string(&event).unwrap() + "\n")
-            .collect();
+    let recordings = recordings();
+    assert!(!recordings.is_empty());
+    for (version, scenario) in recordings {
+        let name = format!("{version}/{scenario}");
+        let home = Home::scenario(&version, &scenario);
+        let mut read = String::new();
+        for session in home.reader().discover().unwrap() {
+            if let Some(reason) = session.flagged {
+                let flagged = json!({ "session_id": session.session_id, "flagged": reason });
+                read += &format!("{flagged}\n");
+                continue;
+            }
+            for event in home.read(session.session_id.as_str()) {
+                read += &(serde_json::to_string(&event).unwrap() + "\n");
+            }
+        }
         let pinned = fixtures().join(format!("{name}.events.jsonl"));
         if updated == name {
-            fs::write(&pinned, &events).unwrap();
+            fs::write(&pinned, &read).unwrap();
         }
-        assert_eq!(events, fs::read_to_string(&pinned).unwrap(), "{name}");
+        assert_eq!(read, fs::read_to_string(&pinned).unwrap(), "{name}");
     }
+}
+
+const HERON: [&str; 2] = [
+    "user Name a bird that stands still in shallow water.",
+    "gemini A heron.",
+];
+const SWIFT: [&str; 2] = [
+    "user Name a bird that sleeps on the wing.",
+    "gemini A swift.",
+];
+const CUCKOO: [&str; 2] = [
+    "user Name a bird that lays its eggs in other nests.",
+    "gemini A cuckoo.",
+];
+const TERN: [&str; 2] = [
+    "user Name a bird that flies from pole to pole.",
+    "gemini An arctic tern.",
+];
+
+/// What happened in a recorded session, by what its scenario in `xtask/src/record/gemini.rs` did.
+/// A prompt and its reply are one Turn, and every one of these Turns completed.
+struct Happened<'a> {
+    session: &'a str,
+    /// What is part of the conversation, in order.
+    told: &'a [[&'a str; 2]],
+    /// What the user or Gemini CLI took back.
+    taken_back: &'a [&'a str],
+}
+
+impl Happened<'_> {
+    /// Asserts that the session's log holds all this, so that the reader has it to go by.
+    fn assert_logged(&self, home: &Home) {
+        let logs = snapshot(home.path()).into_values();
+        let log = logs
+            .map(|(contents, _)| String::from_utf8(contents).unwrap())
+            .find(|log| log.starts_with(&format!(r#"{{"sessionId":"{}""#, self.session)))
+            .unwrap();
+        let lines = [self.told.as_flattened(), self.taken_back].concat();
+        for line in &lines {
+            let (_, text) = line.split_once(' ').unwrap();
+            let logged = log.matches(&format!("{text:?}")).count();
+            let happened = lines.iter().filter(|other| *other == line).count();
+            assert!(logged >= happened, "{text}: logged {logged} times");
+        }
+    }
+
+    fn assert_read(&self, home: &Home) {
+        self.assert_logged(home);
+        let events = home.read(self.session);
+        assert_eq!(said(&events), self.told.as_flattened());
+        let completed = vec![TurnOutcome::Completed; self.told.len()];
+        assert_eq!(outcomes(&events), completed);
+    }
+
+    /// Asserts that the reader says it doesn't support the session, rather than read it wrong.
+    fn assert_unsupported(&self, home: &Home) {
+        self.assert_logged(home);
+        assert_flagged_for_checkpoint(home, self.session, self.session);
+    }
+}
+
+#[test]
+fn a_recorded_rewind_takes_back_a_prompt_from_before_the_compression() {
+    let home = Home::scenario(VERSION, "compression-rewind");
+    // The compression summarized the first Turn and kept a copy of the second, to which the
+    // rewind went.
+    let session = Happened {
+        session: SESSION,
+        told: &[HERON, CUCKOO],
+        taken_back: &SWIFT,
+    };
+    session.assert_read(&home);
+}
+
+#[test]
+fn a_recorded_request_that_failed_is_taken_back_and_its_prompt_read_once() {
+    let home = Home::scenario(VERSION, "failed-request");
+    // The prompt was logged twice, and what is told is the second one.
+    let session = Happened {
+        session: SESSION,
+        told: &[HERON, SWIFT],
+        taken_back: &SWIFT[..1],
+    };
+    session.assert_read(&home);
+}
+
+#[test]
+fn a_recorded_checkpoint_loaded_in_a_fresh_session_leaves_the_one_that_saved_it_readable() {
+    let home = Home::scenario(VERSION, "checkpoint-fresh-session");
+    let saved = Happened {
+        session: SESSION,
+        told: &[HERON, SWIFT],
+        taken_back: &[],
+    };
+    saved.assert_read(&home);
+
+    // The checkpoint holds a summary of the first Turn, which only the other session has, and a
+    // copy of the second.
+    let loaded = Happened {
+        session: "00000000-0000-4000-8000-000000000012",
+        told: &[SWIFT, CUCKOO],
+        taken_back: &[],
+    };
+    loaded.assert_unsupported(&home);
+}
+
+#[test]
+fn a_recorded_checkpoint_loaded_in_the_session_that_saved_it_is_reported_as_unsupported() {
+    let home = Home::scenario(VERSION, "checkpoint-same-session");
+    // Loading it took back what was said since it was saved.
+    let session = Happened {
+        session: SESSION,
+        told: &[HERON, SWIFT, TERN],
+        taken_back: &CUCKOO,
+    };
+    session.assert_unsupported(&home);
 }
 
 #[test]
@@ -2496,17 +2620,23 @@ fn loaded(checkpoint: &[Value], removed: &[&str]) -> Vec<Value> {
 fn assert_loaded_checkpoint(log: &[Value], case: &str) {
     let home = Home::new();
     home.log("work/chats/session-a.jsonl", log);
+    assert_eq!(home.reader().discover().unwrap().len(), 1, "{case}");
+    assert_flagged_for_checkpoint(&home, "a", case);
+}
 
+/// Asserts that `session` is flagged as unsupported, for its checkpoint, and never read.
+fn assert_flagged_for_checkpoint(home: &Home, session: &str, case: &str) {
+    let id = NativeSessionId::new(session);
     let found = home.reader().discover().unwrap();
 
-    let [session] = &found[..] else {
+    let Some(session) = found.iter().find(|found| found.session_id == id) else {
         panic!("{case}: {found:#?}");
     };
     let Some(FlagReason::Unsupported { detail }) = &session.flagged else {
         panic!("{case}: {:?}", session.flagged);
     };
     assert!(detail.contains("checkpoint"), "{case}: {detail}");
-    let error = home.reader().read(&NativeSessionId::new("a"), None);
+    let error = home.reader().read(&id, None);
     assert!(
         matches!(
             error,

@@ -65,6 +65,12 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## Gemini CLI
 
 - **Source:** npm `@google/gemini-cli-core`, under `dist/src/`. For its callers in the UI, the `bundle/` of `@google/gemini-cli`.
+- **Record:** `cargo xtask record-harness gemini <scenario>` records the `gemini` on `PATH`. Every scenario but `session` needs no key: a scripted model answers it, and it runs in the UI, which alone has `/rewind` and `/resume`. The scenarios are in [`record/gemini.rs`](../../xtask/src/record/gemini.rs). To record one with the fixtures' version, without installing it:
+
+  ```sh
+  npx --yes --ignore-scripts --package @google/gemini-cli@0.74.1 -- cargo xtask record-harness gemini compression-rewind
+  ```
+
 - **Run:** `GEMINI_API_KEY` and `GEMINI_MODEL`. A headless run in a throwaway `HOME` also needs `GEMINI_CLI_TRUST_WORKSPACE=true`.
 - **No key** (0.65.0, 0.74.1): point `GOOGLE_GEMINI_BASE_URL` at a fake server that answers `streamGenerateContent` with SSE, set any `GEMINI_API_KEY`, and write `{"security":{"auth":{"selectedType":"gemini-api-key"}}}` to `~/.gemini/settings.json`. Without that file it fails with "Invalid auth method selected".
 

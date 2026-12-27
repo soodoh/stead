@@ -19,6 +19,24 @@ pub fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/gemini")
 }
 
+/// Every recording, as its version and scenario.
+pub fn recordings() -> Vec<(String, String)> {
+    let mut recordings = Vec::new();
+    for version in fs::read_dir(fixtures()).unwrap() {
+        let version = version.unwrap();
+        for entry in fs::read_dir(version.path()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_dir() {
+                let [version, scenario] =
+                    [&version, &entry].map(|entry| entry.file_name().into_string().unwrap());
+                recordings.push((version, scenario));
+            }
+        }
+    }
+    recordings.sort();
+    recordings
+}
+
 /// A Gemini home of its own, which `GEMINI_CLI_HOME` would name.
 pub struct Home(TempDir);
 
@@ -27,16 +45,16 @@ impl Home {
         Self(TempDir::new().unwrap())
     }
 
-    /// A home holding the recorded session.
+    /// A home holding the session recorded with a real model.
     pub fn recorded() -> Self {
-        Self::recorded_by(VERSION)
+        Self::scenario(VERSION, "session")
     }
 
-    /// A home holding the session that the Gemini CLI of `version` recorded.
-    pub fn recorded_by(version: &str) -> Self {
+    /// A home holding what the Gemini CLI of `version` recorded of `scenario`.
+    pub fn scenario(version: &str, scenario: &str) -> Self {
         let home = Self::new();
         copy(
-            &fixtures().join(version).join("session"),
+            &fixtures().join(version).join(scenario),
             &home.path().join(".gemini"),
         );
         home

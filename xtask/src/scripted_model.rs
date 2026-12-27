@@ -1,5 +1,6 @@
 //! A model on localhost that gives scripted replies, for what a real model can't be made to do
-//! on demand. It speaks OpenAI's Chat Completions, and streams a reply to a call that asks for it.
+//! on demand. It speaks OpenAI's Chat Completions and, for text and errors, Gemini's API. It
+//! streams a reply to a call that asks for it.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,7 +30,8 @@ pub struct Reply {
 
 struct Refusal {
     status: u16,
-    /// OpenAI's code for the error, such as `context_length_exceeded`.
+    /// The API's code for the error: OpenAI's, such as `context_length_exceeded`, or Gemini's
+    /// status, such as `INVALID_ARGUMENT`.
     code: Option<&'static str>,
     message: &'static str,
 }
@@ -37,6 +39,16 @@ struct Refusal {
 /// How many seconds a 503 asks the client to wait before it calls again: longer than any scenario
 /// takes, so that a client is still waiting when it is stopped.
 const RETRY_AFTER: u32 = 3600;
+
+/// The size of a prompt, as Gemini's API gives it. Gemini CLI takes it for the size of its history,
+/// and drops a compression that doesn't make that smaller.
+const GEMINI_PROMPT_TOKENS: u32 = 10_000;
+
+/// The API that a call was made to.
+enum Api {
+    ChatCompletions,
+    Gemini,
+}
 
 impl Reply {
     pub fn text(text: &'static str) -> Self {
@@ -162,12 +174,54 @@ impl Reply {
             end["usage"] = usage;
             end
         };
-        // The end of the connection ends the stream.
-        format!(
-            "HTTP/1.1 200 Scripted\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-             data: {said}\n\ndata: {end}\n\ndata: [DONE]\n\n"
-        )
+        event_stream(&format!("data: {said}\n\ndata: {end}\n\ndata: [DONE]\n\n"))
     }
+
+    /// The same for a call of Gemini's API, or `None` for a reply that isn't written in its format
+    /// here: any but a whole text and an error.
+    fn gemini_response(&self, streams: bool) -> Option<String> {
+        if let Some(refusal) = &self.refusal {
+            let error = json!({
+                "code": refusal.status,
+                "message": refusal.message,
+                "status": refusal.code,
+            });
+            return Some(json_response(refusal.status, &json!({"error": error})));
+        }
+        let text = self.text?;
+        if self.reasoning.is_some()
+            || self.tool.is_some()
+            || self.cut_off
+            || self.broken_off.is_some()
+        {
+            return None;
+        }
+        let body = json!({
+            "candidates": [{
+                "index": 0,
+                "content": {"role": "model", "parts": [{"text": text}]},
+                "finishReason": "STOP",
+            }],
+            "usageMetadata": {
+                "promptTokenCount": GEMINI_PROMPT_TOKENS,
+                "candidatesTokenCount": 5,
+                "totalTokenCount": GEMINI_PROMPT_TOKENS + 5,
+            },
+        });
+        Some(if streams {
+            event_stream(&format!("data: {body}\n\n"))
+        } else {
+            json_response(200, &body)
+        })
+    }
+}
+
+/// A response that streams `events`, which the end of the connection ends.
+fn event_stream(events: &str) -> String {
+    format!(
+        "HTTP/1.1 200 Scripted\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+         {events}"
+    )
 }
 
 fn json_response(status: u16, body: &Value) -> String {
@@ -218,6 +272,11 @@ impl ScriptedModel {
             }
         });
         Ok(Self { url, script })
+    }
+
+    /// The base URL of Gemini's API, whose clients add the version themselves.
+    pub fn gemini_url(&self) -> &str {
+        self.url.trim_end_matches("/v1")
     }
 
     /// Adds replies to the calls after those it already has replies for.
@@ -272,10 +331,22 @@ fn serve(stream: TcpStream, script: &Mutex<Script>) -> std::io::Result<()> {
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
 
-    let is_call = request.starts_with("POST ") && request.contains("/chat/completions");
-    let response = if is_call {
-        let streams =
-            serde_json::from_slice::<Value>(&body).is_ok_and(|body| body["stream"] == true);
+    let api = if !request.starts_with("POST ") {
+        None
+    } else if request.contains("/chat/completions") {
+        Some(Api::ChatCompletions)
+    } else if request.contains(":generateContent") || request.contains(":streamGenerateContent") {
+        Some(Api::Gemini)
+    } else {
+        None
+    };
+    let response = if let Some(api) = api {
+        let streams = match api {
+            Api::ChatCompletions => {
+                serde_json::from_slice::<Value>(&body).is_ok_and(|body| body["stream"] == true)
+            }
+            Api::Gemini => request.contains(":streamGenerateContent"),
+        };
         let next = {
             let mut script = lock(script);
             script.served += 1;
@@ -297,7 +368,14 @@ fn serve(stream: TcpStream, script: &Mutex<Script>) -> std::io::Result<()> {
                     // A sender that is gone releases it too.
                     let _ = held.recv();
                 }
-                reply.response(number, streams)
+                match api {
+                    Api::ChatCompletions => reply.response(number, streams),
+                    Api::Gemini => reply.gemini_response(streams).unwrap_or_else(|| {
+                        let unexpected = "a Gemini call for a reply that it can't give there";
+                        lock(script).unexpected.push(unexpected.to_owned());
+                        json_response(400, &json!({"error": {"message": unexpected}}))
+                    }),
+                }
             }
             None => json_response(400, &json!({"error": {"message": "the script has ended"}})),
         }
@@ -320,13 +398,22 @@ mod tests {
 
     /// What the model answers a call with, as its headers and its body.
     fn call(model: &ScriptedModel, streams: bool) -> (String, String) {
-        let host = model.url.strip_prefix("http://").unwrap();
-        let host = host.strip_suffix("/v1").unwrap();
-        let body = json!({"stream": streams}).to_string();
+        post(model, "/v1/chat/completions", &json!({"stream": streams}))
+    }
+
+    /// The same for a call of Gemini's API, whose path says whether it streams.
+    fn call_gemini(model: &ScriptedModel, method: &str) -> (String, String) {
+        let path = format!("/v1beta/models/gemini-2.5-flash:{method}");
+        post(model, &path, &json!({"contents": []}))
+    }
+
+    fn post(model: &ScriptedModel, path: &str, body: &Value) -> (String, String) {
+        let host = model.gemini_url().strip_prefix("http://").unwrap();
+        let body = body.to_string();
         let mut stream = TcpStream::connect(host).unwrap();
         write!(
             stream,
-            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -392,5 +479,58 @@ mod tests {
         assert_eq!(called["function"]["name"], "bash");
         assert_eq!(events[1]["error"]["message"], "Overloaded.");
         assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn a_gemini_call_gets_its_reply_in_geminis_format() {
+        let hello = || Reply::text("Hello.");
+        let model = ScriptedModel::start(vec![hello(), hello()]).unwrap();
+
+        let (headers, body) = call_gemini(&model, "streamGenerateContent?alt=sse");
+        assert!(headers.contains("text/event-stream"), "{headers}");
+        let events = events(&body);
+        assert_eq!(events.len(), 1, "{body}");
+        let (headers, body) = call_gemini(&model, "generateContent");
+        assert!(headers.contains("application/json"), "{headers}");
+        let whole: Value = serde_json::from_str(&body).unwrap();
+
+        for reply in [&events[0], &whole] {
+            let candidate = &reply["candidates"][0];
+            assert_eq!(
+                candidate["content"],
+                json!({"role": "model", "parts": [{"text": "Hello."}]})
+            );
+            assert_eq!(candidate["finishReason"], "STOP");
+            assert!(reply["usageMetadata"]["promptTokenCount"].is_u64());
+        }
+        model.finish().unwrap();
+    }
+
+    #[test]
+    fn a_gemini_call_is_refused_with_geminis_status() {
+        let refusal = Reply::refusal(400, Some("INVALID_ARGUMENT"), "No.");
+        let model = ScriptedModel::start(vec![refusal]).unwrap();
+
+        let (headers, body) = call_gemini(&model, "streamGenerateContent?alt=sse");
+
+        assert!(headers.starts_with("HTTP/1.1 400 "), "{headers}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            error["error"],
+            json!({"code": 400, "message": "No.", "status": "INVALID_ARGUMENT"})
+        );
+        model.finish().unwrap();
+    }
+
+    #[test]
+    fn a_reply_that_the_script_cannot_give_in_geminis_format_is_reported() {
+        let reply = Reply::tool_call("bash", json!({"command": "ls"}));
+        let model = ScriptedModel::start(vec![reply]).unwrap();
+
+        let (headers, _) = call_gemini(&model, "generateContent");
+
+        assert!(headers.starts_with("HTTP/1.1 400 "), "{headers}");
+        let error = model.finish().unwrap_err();
+        assert!(error.contains("Gemini"), "{error}");
     }
 }
