@@ -68,6 +68,15 @@ impl App {
             }
             None => CopySource::Conversation,
         };
+        if !self.enter_copy_mode(on, back, u32::MAX) {
+            self.set_focus(back);
+            self.inform("There is nothing to copy yet".to_owned());
+        }
+    }
+
+    /// Starts copy mode on the lines of `on`, of which a Terminal gives those that show and up to
+    /// `margin` around them. Returns whether there are any.
+    pub(super) fn enter_copy_mode(&mut self, on: CopySource, back: Focus, margin: u32) -> bool {
         let view = self.view();
         let size = render::copy_mode_size(&view, self.size, &on);
         let started: Option<Result<(Box<dyn LineSource>, _), _>> = match &on {
@@ -77,7 +86,7 @@ impl App {
                     mirror: Some(mirror),
                     ..
                 } => {
-                    let lines = mirror.lines(size.height);
+                    let lines = mirror.lines_around(size.height, margin);
                     Some(lines.map(|(lines, start)| (Box::new(lines) as _, start)))
                 }
                 _ => None,
@@ -96,12 +105,13 @@ impl App {
                     mode,
                     back,
                 });
+                true
             }
-            Some(Err(error)) => self.fail(error.to_string()),
-            None => {
-                self.set_focus(back);
-                self.inform("There is nothing to copy yet".to_owned());
+            Some(Err(error)) => {
+                self.fail(error.to_string());
+                true
             }
+            None => false,
         }
     }
 
@@ -117,6 +127,11 @@ impl App {
             return Vec::new();
         };
         let outcomes = copying.mode.key(&*copying.lines, key);
+        self.carry_out_copy_mode(outcomes)
+    }
+
+    /// Carries out what copy mode wants done.
+    pub(super) fn carry_out_copy_mode(&mut self, outcomes: Vec<Outcome>) -> Vec<Effect> {
         let mut effects = Vec::new();
         for outcome in outcomes {
             match outcome {

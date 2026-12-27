@@ -18,7 +18,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::widgets::Widget;
 use stead_protocol::terminal::TerminalSize;
 use stead_vt::{
-    CellWidth, ClipboardTarget, Colour, Cursor, CursorShape, Emulator, Error, Event, Line,
+    CellWidth, ClipboardTarget, Colour, Cursor, CursorShape, Emulator, Error, Event, Line, Modes,
     Underline,
 };
 
@@ -104,6 +104,23 @@ impl Mirror {
         fed
     }
 
+    /// Scrolls what it shows back into the scrollback by a negative number of lines, or on towards
+    /// the program's screen. Scrolled back, it stays on the same lines as output arrives.
+    pub(crate) fn scroll(&mut self, lines: isize) -> Result<(), Error> {
+        self.screen.get_mut().emulator.scroll(lines)
+    }
+
+    /// How many lines back from the program's screen what it shows is.
+    pub(crate) fn scrolled(&self) -> u32 {
+        // It fails only for lack of memory, and then there's nothing to scroll back from.
+        self.screen.borrow().emulator.scrolled().unwrap_or(0)
+    }
+
+    /// The modes that the program has set.
+    pub(crate) fn modes(&self) -> Result<Modes, Error> {
+        self.screen.borrow().emulator.modes()
+    }
+
     /// The emulator, to encode input for the program's modes with.
     pub(crate) fn emulator(&mut self) -> &mut Emulator {
         &mut self.screen.get_mut().emulator
@@ -115,26 +132,50 @@ impl Mirror {
     }
 
     /// All of its lines as they are now, for copy mode to start on in a View of this height, with
-    /// the program's cursor.
+    /// the program's cursor. Where the View is scrolled back past that, the cursor is on the last
+    /// line that shows.
     pub fn lines(&self, height: u16) -> Result<(TerminalLines, Start), Error> {
+        self.lines_around(height, u32::MAX)
+    }
+
+    /// The same with only the lines that show and up to `margin` before and after them, which take
+    /// less time than a long scrollback.
+    pub(crate) fn lines_around(
+        &self,
+        height: u16,
+        margin: u32,
+    ) -> Result<(TerminalLines, Start), Error> {
+        let scrolled = self.scrolled();
         let screen = self.screen();
         let emulator = &screen.emulator;
         let scrollback = emulator.scrollback_len()?;
+        let total = emulator.line_count()?;
+        // The line at the top of the View.
+        let shown = scrollback.saturating_sub(scrolled) + u32::from(screen.first_row(height));
+        let from = shown.saturating_sub(margin);
+        let to = shown.saturating_add(height.into()).saturating_add(margin);
         let mut lines = Vec::new();
-        for index in 0..emulator.line_count()? {
+        for index in from..to.min(total) {
             lines.extend(emulator.line(index)?.map(|line| copy_line(&line)));
         }
-        let at = |row: u16| scrollback as usize + usize::from(row);
-        let cursor = LinePosition {
+        let top = (shown - from) as usize;
+        let at = |row: u16| (scrollback - from) as usize + usize::from(row);
+        let mut cursor = LinePosition {
             line: at(screen.cursor.row),
             column: screen.cursor.column.into(),
         };
+        let bottom = top + usize::from(height.max(1)) - 1;
+        if scrolled > 0 && cursor.line > bottom {
+            cursor = LinePosition {
+                line: bottom,
+                column: 0,
+            };
+        }
         // The rest of the screen, which the program hasn't got to.
         let is_empty = |line: &copy_mode::Line| line.cells.is_empty() && line.mark.is_none();
         while lines.len() > cursor.line + 1 && lines.last().is_some_and(is_empty) {
             lines.pop();
         }
-        let top = at(screen.first_row(height));
         Ok((TerminalLines(lines), Start { top, cursor }))
     }
 
@@ -237,7 +278,11 @@ impl<'a> TerminalView<'a> {
     pub fn cursor(self, area: Rect) -> Option<(Position, SetCursorStyle)> {
         let screen = self.mirror.screen();
         let cursor = screen.cursor;
-        let row = cursor.row.checked_sub(screen.first_row(area.height))?;
+        // Scrolled back, the program's screen is further down.
+        let row = u16::try_from(self.mirror.scrolled())
+            .ok()
+            .and_then(|scrolled| cursor.row.checked_add(scrolled))?;
+        let row = row.checked_sub(screen.first_row(area.height))?;
         let is_there = cursor.visible && cursor.column < area.width && row < area.height;
         let style = match (cursor.shape, cursor.blinking) {
             (CursorShape::Block, true) => SetCursorStyle::BlinkingBlock,

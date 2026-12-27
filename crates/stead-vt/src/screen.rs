@@ -8,7 +8,7 @@ use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::{CellContentTag, CellSemanticContent, CellWide, RowSemanticPrompt};
 use libghostty_vt::style::{StyleColor, Underline};
-use libghostty_vt::terminal::CursorStyle;
+use libghostty_vt::terminal::{CursorStyle, ScrollViewport};
 
 use crate::{Emulator, Error, Rgb};
 
@@ -176,6 +176,23 @@ pub enum CursorShape {
 }
 
 impl Emulator {
+    /// Scrolls what [`Self::read_screen`] reads up into the scrollback by a negative number of
+    /// lines, or back down. It stops at either end. While it is scrolled up, it stays on the same
+    /// lines as output arrives. The cursor's place is still the one on the program's screen.
+    pub fn scroll(&mut self, lines: isize) -> Result<(), Error> {
+        self.screen_is_stale = true;
+        self.terminal
+            .scroll_viewport(ScrollViewport::Delta(lines))?;
+        Ok(())
+    }
+
+    /// How many lines up from the program's screen [`Self::read_screen`] reads.
+    pub fn scrolled(&self) -> Result<u32, Error> {
+        let bar = self.terminal.scrollbar()?;
+        let below = bar.total.saturating_sub(bar.offset.saturating_add(bar.len));
+        Ok(u32::try_from(below).unwrap_or(u32::MAX))
+    }
+
     /// Reads the screen, and which of its rows changed since the last read.
     ///
     /// Every row is read when there was output or a resize since then, which takes about a
@@ -189,7 +206,7 @@ impl Emulator {
         let rows = (0..self.terminal.rows()?)
             .map(|y| {
                 read_line(&self.terminal, |x| {
-                    Point::Active(Coordinate { x, y: y.into() })
+                    Point::Viewport(Coordinate { x, y: y.into() })
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;

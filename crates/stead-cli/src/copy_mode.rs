@@ -231,6 +231,17 @@ struct Selection {
     shape: Shape,
 }
 
+/// What a mouse press selects: the character there, the word it is in, or its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// One character, from which a drag goes on.
+    Character,
+    /// The word, as `w` tells words apart.
+    Word,
+    /// The line, with all of what wraps onto other rows.
+    Line,
+}
+
 /// What is searched for.
 #[derive(Clone, Debug)]
 pub struct Search {
@@ -498,6 +509,54 @@ impl CopyMode {
         self.go_to_line(source, line);
     }
 
+    /// The place on the lines of what is at this row and column of the screen.
+    pub fn place(&self, row: u16, column: u16) -> Position {
+        Position {
+            line: self.top + usize::from(row),
+            column: self.left + usize::from(column),
+        }
+    }
+
+    /// Selects this much of what is at `at`, which takes the cursor to its end.
+    pub fn select_at(&mut self, source: &dyn LineSource, at: Position, unit: Unit) {
+        self.go_to(source, at);
+        self.selection = None;
+        match unit {
+            Unit::Character => self.select(Shape::Characters),
+            Unit::Word => {
+                let at = self.cursor;
+                let mut walk = Walk::new(source, at);
+                walk.edge(false, Walk::previous);
+                let start = walk.at;
+                let mut walk = Walk::new(source, at);
+                walk.edge(false, Walk::next);
+                let end = walk.at;
+                self.go_to(source, start);
+                self.select(Shape::Characters);
+                self.go_to(source, end);
+            }
+            Unit::Line => {
+                let wraps = |line: usize| line_at(source, line).wraps.is_some();
+                let mut start = self.cursor.line;
+                while start > 0 && wraps(start - 1) {
+                    start -= 1;
+                }
+                let mut end = self.cursor.line;
+                while end < last_line(source) && wraps(end) {
+                    end += 1;
+                }
+                self.go_to_line(source, start);
+                self.select(Shape::Lines);
+                self.go_to_line(source, end);
+            }
+        }
+    }
+
+    /// Takes the selection's end, which is the cursor, to `to`.
+    pub fn drag_to(&mut self, source: &dyn LineSource, to: Position) {
+        self.go_to(source, to);
+    }
+
     /// Takes a key press.
     pub fn key(&mut self, source: &dyn LineSource, key: KeyEvent) -> Vec<Outcome> {
         let key = canonical(key);
@@ -672,7 +731,7 @@ impl CopyMode {
     }
 
     /// Copies what is selected, if anything is, and leaves.
-    fn copy_selection(&self, source: &dyn LineSource) -> Vec<Outcome> {
+    pub fn copy_selection(&self, source: &dyn LineSource) -> Vec<Outcome> {
         let Some(Selection { anchor, shape, .. }) = self.selection else {
             return vec![Outcome::Leave];
         };

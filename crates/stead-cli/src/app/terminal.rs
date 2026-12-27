@@ -385,8 +385,14 @@ impl App {
     /// Makes a View's mirror, or makes it anew, from the Terminal's snapshot.
     pub(super) fn mirror(&mut self, id: SubscriptionId, size: TerminalSize, snapshot: &[u8]) {
         if let Some((terminal, view)) = self.terminals.by_subscription(id) {
+            // The same program's screen stays scrolled back as far as it was.
+            let before = view.mirror.as_ref().filter(|_| !view.is_of_ended);
+            let scrolled = before.map_or(0, Mirror::scrolled);
             view.is_of_ended = has_ended(&self.index, terminal);
-            match Mirror::new(size, snapshot) {
+            match Mirror::new(size, snapshot).and_then(|mut mirror| {
+                mirror.scroll(-isize::try_from(scrolled).unwrap_or(isize::MAX))?;
+                Ok(mirror)
+            }) {
                 Ok(mirror) => view.mirror = Some(mirror),
                 Err(error) => {
                     view.mirror = None;
@@ -470,9 +476,26 @@ impl App {
         focused.is_some_and(|id| has_ended(&self.index, id))
     }
 
+    /// The mirror of a Terminal whose View is attached.
+    pub(super) fn mirror_of(&self, id: &TerminalId) -> Option<&Mirror> {
+        self.terminals.views.get(id)?.mirror.as_ref()
+    }
+
+    /// Scrolls what shows of a Terminal back by a negative number of lines, or on towards its
+    /// screen.
+    pub(super) fn scroll_terminal(&mut self, id: &TerminalId, lines: isize) {
+        let view = self.terminals.views.get_mut(id);
+        let Some(mirror) = view.and_then(|view| view.mirror.as_mut()) else {
+            return;
+        };
+        if let Err(error) = mirror.scroll(lines) {
+            self.fail(error.to_string());
+        }
+    }
+
     /// Sends a Terminal's program what `encode` makes of its mirror, if that is anything. Until its
     /// View is attached, there are no modes to encode for, and nothing is sent.
-    fn send_input(
+    pub(super) fn send_input(
         &mut self,
         id: &TerminalId,
         encode: impl FnOnce(&mut Mirror) -> Result<Vec<u8>, stead_vt::Error>,

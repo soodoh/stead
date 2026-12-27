@@ -809,3 +809,35 @@ fn a_size_without_cells_is_an_error_and_changes_nothing() {
     assert!(emulator.resize(20, 0).is_err());
     assert_eq!(emulator.snapshot().unwrap(), before);
 }
+
+/// The text of each row that `emulator` reads.
+fn rows(emulator: &mut Emulator) -> Vec<String> {
+    let screen = emulator.read_screen().unwrap();
+    let text = |line: &Line| {
+        let text: String = line.cells.iter().map(|it| it.grapheme.as_str()).collect();
+        text
+    };
+    screen.rows.iter().map(text).collect()
+}
+
+#[test]
+fn a_scrolled_screen_stays_on_its_lines_while_output_arrives() {
+    let mut emulator = emulator(20, 2, b"one\r\ntwo\r\nthree\r\nfour");
+    assert_eq!(rows(&mut emulator), ["three", "four"]);
+    assert_eq!(emulator.scrolled().unwrap(), 0);
+
+    emulator.scroll(-1).unwrap();
+    assert_eq!(rows(&mut emulator), ["two", "three"]);
+    assert_eq!(emulator.scrolled().unwrap(), 1);
+
+    emulator.feed(b"\r\nfive");
+    assert_eq!(rows(&mut emulator), ["two", "three"]);
+    assert_eq!(emulator.scrolled().unwrap(), 2);
+
+    // It stops at either end.
+    emulator.scroll(-10).unwrap();
+    assert_eq!(rows(&mut emulator), ["one", "two"]);
+    emulator.scroll(10).unwrap();
+    assert_eq!(rows(&mut emulator), ["four", "five"]);
+    assert_eq!(emulator.scrolled().unwrap(), 0);
+}
