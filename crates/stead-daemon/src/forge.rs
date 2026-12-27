@@ -1,9 +1,9 @@
 //! The forge: where the pull requests and issues that Threads are linked to are. GitHub is the only
 //! one so far.
 //!
-//! - [`Forge`] is what Steady asks of one, and [`github`] asks GitHub it;
-//! - [`links`](crate::database::links) keeps what each Thread is linked to, which pull requests it
-//!   owns, and what the forge last said about them;
+//! - [`Forge`] is what Steady asks of one, and [`github`] asks it of GitHub;
+//! - [`links`] keeps what each Thread is linked to, which pull requests it owns, and what the forge
+//!   last said about them;
 //! - the [`monitor`] finds the pull requests of the Threads' branches, and keeps every link up to
 //!   date.
 

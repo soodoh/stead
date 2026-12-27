@@ -145,6 +145,7 @@ pub fn record(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(());
     }
+    let had_links = !of_thread(tx, thread_id)?.is_empty();
     // It can be on another branch since. Then that one is asked about next.
     if let Some(branch) = news.branch
         && branch.name == branch_of(tx, thread_id)?
@@ -152,6 +153,9 @@ pub fn record(
         set_on_branch(tx, thread_id, &branch.pull_requests, now)?;
     }
     let links = of_thread(tx, thread_id)?;
+    if !had_links && links.is_empty() {
+        return Ok(());
+    }
     for (reference, item) in news.items {
         if let Some(link) = links.iter().find(|link| link.reference == reference) {
             set_item(tx, link, item)?;
