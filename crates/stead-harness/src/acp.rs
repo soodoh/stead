@@ -48,7 +48,7 @@ mod v2;
 mod wire;
 
 use std::collections::{BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v2::schema::{
     CLIENT_METHOD_NAMES, CancelRequestNotification, Error, ErrorCode, PROTOCOL_LEVEL_METHOD_NAMES,
@@ -58,14 +58,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
-use crate::capabilities::{AccessLevel, Capabilities, Capability, TestedVersionRange};
+use crate::capabilities::{
+    AccessLevel, Capabilities, Capability, HarnessVersion, TestedVersionRange,
+};
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
     Event, EventKind, HarnessCommand, NativeSessionId, NoticeLevel, SubagentScope, SwitchCause,
     ToolCallId, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
-use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
+use crate::launch::{
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec, OutputError,
+    ProbeKind, ProbeLaunchRequest, ProbeReport,
+};
 use crate::request::{AnswerError, OptionId, QuestionAnswer, RequestId};
 
 use cursors::{Cursors, Entity};
@@ -2031,6 +2036,21 @@ fn generic_static_capabilities() -> Capabilities {
     ])
 }
 
+/// What the profile says to run. Nothing here says which agent it is.
+fn launch_spec(profile: &LaunchProfile, cwd: &Path) -> Result<LaunchSpec, LaunchError> {
+    if profile.home_dir.is_some() {
+        return Err(LaunchError::Unsupported(
+            "a home directory for an ACP Harness, which has to be set in its environment"
+                .to_owned(),
+        ));
+    }
+    let binary = profile.binary.clone().ok_or(LaunchError::MissingBinary)?;
+    let mut spec = LaunchSpec::new(binary, cwd);
+    spec.args.clone_from(&profile.extra_args);
+    spec.env.clone_from(&profile.env);
+    Ok(spec)
+}
+
 impl Adapter for AcpAdapter {
     const ID: &'static str = "acp";
     const STATE_VERSION: u32 = 1;
@@ -2069,18 +2089,41 @@ impl Adapter for AcpAdapter {
         }
         request.check_access_level(&self.static_capabilities())?;
         request.check_settings(self.launch_settings())?;
-        let profile = &request.profile;
-        if profile.home_dir.is_some() {
-            return Err(LaunchError::Unsupported(
-                "a home directory for an ACP Harness, which has to be set in its environment"
-                    .to_owned(),
-            ));
+        launch_spec(&request.profile, &request.cwd)
+    }
+
+    /// Adds `--version` to what the profile says, which most agents answer. An agent has to be
+    /// asked without the arguments that start its ACP mode, so the caller leaves those out.
+    fn probe_launch_spec(&self, request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
+        if request.probe != ProbeKind::Version {
+            return Err(LaunchError::Unsupported(format!(
+                "{:?} probe",
+                request.probe
+            )));
         }
-        let binary = profile.binary.clone().ok_or(LaunchError::MissingBinary)?;
-        let mut spec = LaunchSpec::new(binary, request.cwd.clone());
-        spec.args.clone_from(&profile.extra_args);
-        spec.env.clone_from(&profile.env);
+        let mut spec = launch_spec(&request.profile, &request.cwd)?;
+        spec.args.push("--version".to_owned());
         Ok(spec)
+    }
+
+    /// Takes a version that isn't a semantic one too, because nothing compares it: Cursor's
+    /// `2026.09.23-045d656` is a date.
+    fn parse_probe(&self, probe: ProbeKind, stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+        if probe != ProbeKind::Version {
+            return Err(OutputError::Unsupported(format!("{probe:?} probe")));
+        }
+        let output = String::from_utf8_lossy(stdout);
+        let dated = || {
+            output.split_whitespace().find(|word| {
+                word.starts_with(|c: char| c.is_ascii_digit()) && word.matches('.').count() >= 2
+            })
+        };
+        let version = HarnessVersion::find_in(&output)
+            .map(|version| version.to_string())
+            .or_else(|| dated().map(str::to_owned));
+        version
+            .map(|version| ProbeReport::Version { version })
+            .ok_or_else(|| OutputError::Malformed("it has no version".to_owned()))
     }
 
     /// Encodes images and audio for an agent that takes them, which is known once it has answered

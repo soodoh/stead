@@ -1,5 +1,14 @@
 import { expect, test } from "bun:test";
-import { checkOsPaths, parseOsPaths } from "./check-os-paths.ts";
+import {
+	mkdirSync,
+	mkdtempSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { checkOsPaths, EXEMPTIONS, parseOsPaths } from "./check-os-paths.ts";
 
 const workflow = (...lines: string[]): string =>
 	[
@@ -16,7 +25,7 @@ const workflow = (...lines: string[]): string =>
 		"",
 	].join("\n");
 
-/** Runs the check on a repository that tracks `sources`, with `listed` as its `os_paths`. */
+/** Runs the check on a repository that holds `sources`, with `listed` as its `os_paths`. */
 const check = ({
 	listed = [],
 	sources = {},
@@ -28,7 +37,7 @@ const check = ({
 }): string[] =>
 	checkOsPaths({
 		ciYml: workflow(...listed),
-		trackedFiles: Object.keys(sources),
+		files: Object.keys(sources),
 		read: (path) => sources[path] ?? "",
 		exemptions,
 	});
@@ -141,7 +150,7 @@ test("a failure names every marker the file matches", () => {
 	expect(errors).toEqual([expect.stringContaining("uses Pty::, libc:: ")]);
 });
 
-test("a listed path that no tracked file is at or under fails", () => {
+test("a listed path that no file is at or under fails", () => {
 	const errors = check({
 		listed: ["crates/a/src/gone.rs", "crates/a/src/li"],
 		sources: { "crates/a/src/lib.rs": "" },
@@ -178,4 +187,131 @@ test.each([
 	expect(errors).toEqual([
 		expect.stringContaining("crates/a/build.rs is exempt"),
 	]);
+});
+
+/**
+ * Runs the script on a new git repository that holds `files`, with `listed` as its `os_paths`.
+ * Nothing is staged, unless `change` is given: then everything is staged before `change` edits the
+ * working tree.
+ */
+const runOnRepository = ({
+	listed = [],
+	files,
+	change,
+}: {
+	listed?: string[];
+	files: Record<string, string>;
+	change?: (root: string) => void;
+}): { code: number; stderr: string } => {
+	const root = mkdtempSync(join(tmpdir(), "check-os-paths-"));
+	// Without the caller's git settings, which could point git at another repository or ignore files.
+	// Git reads $XDG_CONFIG_HOME/git/ignore even with no global config.
+	const env = {
+		...Object.fromEntries(
+			Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")),
+		),
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_CONFIG_NOSYSTEM: "1",
+		XDG_CONFIG_HOME: root,
+	};
+	try {
+		const git = Bun.spawnSync(["git", "init", "--quiet"], { cwd: root, env });
+		expect(git.exitCode).toBe(0);
+		// The script fails on an exemption that no file needs.
+		const all: Record<string, string> = {
+			".github/workflows/ci.yml": workflow(...listed),
+			...files,
+		};
+		for (const file of Object.keys(EXEMPTIONS)) {
+			all[file] = "use std::process::Command;";
+		}
+		for (const [file, text] of Object.entries(all)) {
+			mkdirSync(dirname(join(root, file)), { recursive: true });
+			writeFileSync(join(root, file), text);
+		}
+		if (change) {
+			const add = Bun.spawnSync(["git", "add", "--all"], { cwd: root, env });
+			expect(add.exitCode).toBe(0);
+			change(root);
+		}
+		const script = join(import.meta.dir, "check-os-paths.ts");
+		const result = Bun.spawnSync([process.execPath, script, root], { env });
+		return { code: result.exitCode ?? 1, stderr: result.stderr.toString() };
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+};
+
+test("an untracked file that uses a marker and isn't listed fails", () => {
+	const { code, stderr } = runOnRepository({
+		files: { "crates/a/tests/new.rs": "use std::process::Command;" },
+	});
+	expect(stderr).toContain("crates/a/tests/new.rs: uses std::process::Command");
+	expect(code).toBe(1);
+});
+
+test("an untracked file that is listed passes", () => {
+	const result = runOnRepository({
+		listed: ["crates/a/tests/new.rs"],
+		files: { "crates/a/tests/new.rs": "use std::process::Command;" },
+	});
+	expect(result).toEqual({ code: 0, stderr: "" });
+});
+
+test("a file that .gitignore excludes is not checked", () => {
+	const result = runOnRepository({
+		files: {
+			".gitignore": "target/\n",
+			"crates/a/target/generated.rs": "use std::process::Command;",
+		},
+	});
+	expect(result).toEqual({ code: 0, stderr: "" });
+});
+
+test("a listed file deleted without staging fails", () => {
+	const { code, stderr } = runOnRepository({
+		listed: ["crates/a/tests/io.rs"],
+		files: { "crates/a/tests/io.rs": "" },
+		change: (root) => rmSync(join(root, "crates/a/tests/io.rs")),
+	});
+	expect(stderr).toContain(
+		"crates/a/tests/io.rs no longer exists; update os_paths in .github/workflows/ci.yml",
+	);
+	expect(code).toBe(1);
+});
+
+test("a listed file moved without staging fails", () => {
+	const { code, stderr } = runOnRepository({
+		listed: ["crates/a/tests/io.rs"],
+		files: { "crates/a/tests/io.rs": "" },
+		change: (root) =>
+			renameSync(
+				join(root, "crates/a/tests/io.rs"),
+				join(root, "crates/a/tests/moved.rs"),
+			),
+	});
+	expect(stderr).toContain("crates/a/tests/io.rs no longer exists");
+	expect(code).toBe(1);
+});
+
+test("a listed directory whose files are all deleted without staging fails", () => {
+	const { code, stderr } = runOnRepository({
+		listed: ["crates/a/tests"],
+		files: { "crates/a/tests/io.rs": "", "crates/a/tests/pty.rs": "" },
+		change: (root) => {
+			rmSync(join(root, "crates/a/tests/io.rs"));
+			rmSync(join(root, "crates/a/tests/pty.rs"));
+		},
+	});
+	expect(stderr).toContain("crates/a/tests no longer exists");
+	expect(code).toBe(1);
+});
+
+test("a listed directory that still holds a file passes", () => {
+	const result = runOnRepository({
+		listed: ["crates/a/tests"],
+		files: { "crates/a/tests/io.rs": "", "crates/a/tests/pty.rs": "" },
+		change: (root) => rmSync(join(root, "crates/a/tests/io.rs")),
+	});
+	expect(result).toEqual({ code: 0, stderr: "" });
 });

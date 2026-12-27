@@ -27,6 +27,7 @@ use crate::connections::{Clock, ConnectionId, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
 use crate::forge;
+use crate::harness_list;
 use crate::harnesses::catch_up;
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
@@ -505,13 +506,28 @@ impl RequestHandler for SteadyCore {
         &mut self,
         id: u64,
         body: RequestBody,
-        key: DedupeKey,
+        dedupe_key: Option<DedupeKey>,
         now: Timestamp,
     ) -> Option<RequestBody> {
         // `handle_request` refuses it once the database has failed, as it may just have.
         if self.failure.happened() {
             return Some(body);
         }
+        // Only a mutating request has a key.
+        let Some(key) = dedupe_key else {
+            if body != RequestBody::HarnessList {
+                return Some(body);
+            }
+            let profiles = self.profiles.clone();
+            let upgrader = Arc::clone(&self.upgrader);
+            let requests = Arc::clone(&self.projects.clones);
+            self.begun.begin(id, move || {
+                let is_stopping = || requests.is_stopping();
+                let harnesses = harness_list::list(&profiles, &upgrader, &is_stopping);
+                Ok(Outcome::Result(ResponseBody::HarnessList { harnesses }))
+            });
+            return None;
+        };
         match body {
             RequestBody::ThreadCreate { .. } => {
                 let creation = ThreadCreation {
@@ -530,6 +546,12 @@ impl RequestHandler for SteadyCore {
                 let terminals = Arc::clone(&self.terminals);
                 self.begun
                     .begin(id, move || terminals.open(key, *request, now));
+                None
+            }
+            RequestBody::ProfileSignIn { profile } => {
+                let terminals = Arc::clone(&self.terminals);
+                self.begun
+                    .begin(id, move || terminals.sign_in(key, profile, now));
                 None
             }
             RequestBody::TerminalClose { terminal_id } => {

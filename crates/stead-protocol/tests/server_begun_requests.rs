@@ -82,3 +82,19 @@ fn a_begun_request_is_not_answered_once_the_session_has_closed() {
     session.answer_later(7, Outcome::Result(ResponseBody::ProjectRemoved));
     assert_eq!(drain(&mut session), []);
 }
+
+#[test]
+fn a_request_that_changes_nothing_can_be_answered_later_too() {
+    let steady = Steady::default();
+    let mut session = open_session(steady.clone(), DEFAULT_OUTBOUND_QUEUE_BYTES);
+    request(&mut session, 7, RequestBody::HarnessList);
+    assert_eq!(*steady.begun.borrow(), [7]);
+    request(&mut session, 8, RequestBody::Ping);
+    assert_eq!(drain(&mut session), [response(8, ResponseBody::Pong)]);
+
+    let list = || ResponseBody::HarnessList {
+        harnesses: Vec::new(),
+    };
+    session.answer_later(7, Outcome::Result(list()));
+    assert_eq!(drain(&mut session), [response(7, list())]);
+}

@@ -27,7 +27,7 @@ use stead_daemon::database::terminals::{self as db_terminals, StoredTerminal, Te
 use stead_daemon::database::{Database, MIGRATIONS, environment_index};
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
-use stead_daemon::terminals::{EPHEMERAL_IDLE_TIMEOUT, SpawnSignIn, SpawnTerminal};
+use stead_daemon::terminals::{EPHEMERAL_IDLE_TIMEOUT, SpawnTerminal};
 use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{
@@ -3446,54 +3446,4 @@ fn only_a_terminal_that_is_not_ephemeral_counts_as_running_a_program() {
     wait_until_runs(true, b"ping\n");
     at.client.terminal_input(view.sub, b"\x04");
     wait_until_runs(false, b"\n");
-}
-
-#[test]
-fn a_sign_in_terminal_ends_with_its_program_or_unwatched_and_steady_probes_the_profile_again() {
-    let home = Home::new();
-    let user_home = user_home(&home);
-    let probes = user_home.join("probes");
-    write_script(
-        &user_home.join("pi"),
-        &format!("echo \"$*\" >> '{}'\necho 1.10.0\n", probes.display()),
-    );
-    let steady = home.start(options_with_home(&home, Some(&user_home)));
-    let (client, _) = home.connect();
-    let index = client.subscribe_environment_index();
-    let sign_in = |profile: &str, script: String| {
-        steady.terminals().spawn_sign_in(SpawnSignIn {
-            profile_slug: profile.to_owned(),
-            cwd: user_home.clone(),
-            command: TerminalCommand::Exec {
-                program: PathBuf::from("/bin/sh"),
-                args: vec!["-c".to_owned(), script],
-                env: BTreeMap::new(),
-            },
-            size: None,
-            on_ended: None,
-        })
-    };
-    let wait_for_probes = |expected: &str| {
-        wait_for("the profile to be probed", || {
-            (fs::read_to_string(&probes).ok()? == expected).then_some(())
-        });
-    };
-
-    let exits = sign_in("pi", wait_file_script(&user_home, "go")).unwrap();
-    let record = wait_for_index_record(&client, index, &exits.id, "running", |_| true);
-    assert_eq!(record.kind, TerminalKind::SignIn);
-    assert!(record.ephemeral);
-    assert_eq!((record.project_id, record.thread_id), (None, None));
-    assert!(!probes.exists());
-    fs::write(user_home.join("go"), "").unwrap();
-    wait_for_index_record_absent(&client, index, &exits.id, "it exited");
-    wait_for_probes("--version\n");
-
-    let unwatched = sign_in("pi", "sleep 60".to_owned()).unwrap();
-    home.advance_clock(EPHEMERAL_IDLE_TIMEOUT);
-    wait_for_index_record_absent(&client, index, &unwatched.id, "it timed out");
-    wait_for_probes("--version\n--version\n");
-
-    let unknown = sign_in("no-such-profile", "exit 0".to_owned()).unwrap_err();
-    assert_eq!(unknown.code, ErrorCode::UnknownProfile);
 }

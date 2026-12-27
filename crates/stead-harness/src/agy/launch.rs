@@ -127,10 +127,9 @@ pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, Lau
     Ok(spec)
 }
 
+/// It gets none of the profile's arguments, for the reason that [`sign_in`] gets none.
 pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
-    let profile = &request.profile;
-    let mut spec = base_spec(profile, &request.cwd);
-    spec.args.extend(profile.extra_args.iter().cloned());
+    let mut spec = base_spec(&request.profile, &request.cwd);
     match request.probe {
         ProbeKind::Version => spec.args.push("--version".to_owned()),
         ProbeKind::Usage => {
