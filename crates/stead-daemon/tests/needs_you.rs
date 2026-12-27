@@ -334,6 +334,79 @@ fn a_request_leaves_needs_you_with_its_thread() {
 }
 
 #[test]
+fn a_request_leaves_needs_you_when_its_turn_is_stopped_or_interrupted_to_send() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(turn(approval("req-stopped")))
+        .with_turn(turn(question("q-stopped", "Target")))
+        .with_turn(TurnSpec::new().with_action(Action::text(["Instead."])));
+    let (_claude, _steady, thread) = start(&home, &scenario);
+    let watched = NeedsYou::of(&home);
+
+    thread.send("Run it");
+    watched.wait_for_one();
+    let stop = RequestBody::ThreadStop {
+        thread_id: thread.thread_id.clone(),
+    };
+    assert_eq!(
+        result(&thread.client, stop),
+        ResponseBody::ThreadStopRequested
+    );
+    watched.wait_until_empty();
+    thread.wait_for_turns(1);
+
+    thread.send("Deploy");
+    let (_, item) = watched.wait_for_one();
+    assert_eq!(item["kind"], "question");
+    let instead = RequestBody::ThreadInterruptAndSend {
+        thread_id: thread.thread_id.clone(),
+        text: "Do this instead".to_owned(),
+    };
+    assert!(matches!(
+        result(&thread.client, instead),
+        ResponseBody::ThreadSent { queued: false, .. }
+    ));
+    watched.wait_until_empty();
+    thread.wait_for_turns(3);
+}
+
+#[test]
+fn a_request_of_a_delegated_thread_leaves_needs_you_when_a_thread_above_is_stopped() {
+    let home = Home::new();
+    let scenario = Scenario::claude().with_turn(turn(approval("req-below")));
+    let (_claude, steady, parent) = start(&home, &scenario);
+    let child = Follower::of_a_new_thread(&home);
+    // No request delegates yet.
+    let delegated = json!({ "type": "delegated", "thread_id": parent.thread_id.as_str() });
+    let (child_id, delegated) = (child.thread_id.clone(), delegated.to_string());
+    steady
+        .database()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE threads SET parent = ?2 WHERE id = ?1",
+                [child_id.as_str(), &delegated],
+            )
+        })
+        .unwrap();
+    let watched = NeedsYou::of(&home);
+    child.send("Run it");
+    let (_, item) = watched.wait_for_one();
+    assert_eq!(item["thread_id"], child.thread_id.as_str());
+
+    let stop = RequestBody::ThreadStop {
+        thread_id: parent.thread_id.clone(),
+    };
+    assert_eq!(
+        result(&parent.client, stop),
+        ResponseBody::ThreadStopRequested
+    );
+    watched.wait_until_empty();
+    let log = child.wait_for_turns(1);
+    let resolution = request_item(&log).unwrap().resolution.as_ref().unwrap();
+    assert_eq!(resolution.answer["decision"], "cancelled");
+}
+
+#[test]
 fn an_open_request_keeps_its_item_over_a_restart_and_gets_one_it_lacks() {
     let home = Home::new();
     let scenario = Scenario::claude().with_turn(turn(approval("req-restart")));
