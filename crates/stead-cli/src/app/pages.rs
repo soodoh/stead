@@ -342,7 +342,7 @@ impl App {
         }
     }
 
-    fn outline(&self) -> Option<Outline> {
+    pub(super) fn outline(&self) -> Option<Outline> {
         self.view().outline(render::is_narrow(self.size))
     }
 

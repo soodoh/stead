@@ -9,6 +9,7 @@ use common::open_thread::{
     Log, THREAD, asked, assert_hides, assert_shows, click_on, completed, create, find, is_snapshot,
     started, text, user,
 };
+use common::terminal_pane::is_change;
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use stead_cli::config::{ClientState, ProjectKey, View};
@@ -25,10 +26,6 @@ const SETTINGS_FILE: &str = "/home/me/.config/stead/steady.toml";
 
 fn is_index(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::EnvironmentIndexSnapshot { .. })
-}
-
-fn is_change(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::EnvironmentIndexChange { .. })
 }
 
 /// A Project with one Thread, "Cut the first release", whose log is empty.

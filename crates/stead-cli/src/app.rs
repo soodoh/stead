@@ -849,7 +849,7 @@ impl App {
                 if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
                     self.last_input = self.now;
                 }
-                if moves_the_user(&event)
+                if is_deliberate(&event)
                     && let Some(thread) = &mut self.thread
                 {
                     // Having gone on to something else, the user isn't taken back to it.
@@ -1129,7 +1129,6 @@ impl App {
                 if let Some(thread) = self.subscriber(subscription_id) {
                     thread.older.loading = false;
                     thread.stop_seeking();
-                    thread.sought_request = None;
                     self.fail(format!("Earlier items can't be loaded: {}", error.message));
                 }
             }
@@ -2178,8 +2177,9 @@ impl App {
     }
 }
 
-/// Whether the event is the user doing something, rather than letting go of it or passing over.
-fn moves_the_user(event: &Event) -> bool {
+/// Whether the user means something new by the event, rather than lets go of a key or a button, or
+/// moves the mouse.
+fn is_deliberate(event: &Event) -> bool {
     match event {
         Event::Key(key) => key.kind != KeyEventKind::Release,
         Event::Mouse(mouse) => !matches!(

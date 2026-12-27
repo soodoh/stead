@@ -3,7 +3,7 @@
 use ratatui::style::Stylize;
 use stead_protocol::Timestamp;
 use stead_protocol::terminal::TerminalOnExit;
-use stead_protocol::thread_log::ItemId;
+use stead_protocol::thread_log::{ItemId, ThreadId};
 
 use super::index::NeedsYouRecord;
 use super::outline::{Group, Outline, Row};
@@ -22,12 +22,23 @@ const GROUPS: [(&str, &str); 4] = [
     ("other", "Other"),
 ];
 
-/// The file of the settings error that `record` is, if it is one and says which.
-fn broken_file(record: &NeedsYouRecord) -> Option<&str> {
-    record
-        .file
-        .as_deref()
-        .filter(|_| record.kind == "settings_error")
+/// What opening a record leads to.
+enum Opens<'a> {
+    /// Its Thread, with the request focused if the record is one.
+    Thread { id: &'a ThreadId, is_request: bool },
+    /// The Settings View, for a settings error. Its file can be edited too, if the record says
+    /// which it is.
+    Settings { file: Option<&'a str> },
+}
+
+fn opens(record: &NeedsYouRecord) -> Option<Opens<'_>> {
+    if let Some(id) = &record.thread_id {
+        let is_request = matches!(record.kind.as_str(), "approval" | "question");
+        return Some(Opens::Thread { id, is_request });
+    }
+    (record.kind == "settings_error").then_some(Opens::Settings {
+        file: record.file.as_deref(),
+    })
 }
 
 /// What the fold of the group of `kind` is kept under.
@@ -54,13 +65,12 @@ impl ViewState<'_> {
             let rows: Vec<Row> = records
                 .filter(|(_, it)| it.kind == kind || (kind == "other" && !is_known(&it.kind)))
                 .map(|(id, record)| {
-                    let file = broken_file(record);
-                    let open = if record.thread_id.is_some() {
-                        hint(Action::Open, "open its Thread")
-                    } else if record.kind == "settings_error" {
-                        hint(Action::Open, "open Settings")
-                    } else {
-                        None
+                    let (open, file) = match opens(record) {
+                        Some(Opens::Thread { .. }) => (hint(Action::Open, "open its Thread"), None),
+                        Some(Opens::Settings { file }) => {
+                            (hint(Action::Open, "open Settings"), file)
+                        }
+                        None => (None, None),
                     };
                     let edit = file.and_then(|_| hint(Action::EditInEditor, "edit the file"));
                     let summary = record.summary.as_deref().map(one_line);
@@ -96,37 +106,38 @@ impl App {
     /// Opens what the record with this key is about: the Thread of an approval or a question,
     /// with the request focused, or the Settings View of a settings error. It answers nothing.
     pub(super) fn open_needs_you(&mut self, id: &str) -> Vec<Effect> {
-        let Some(record) = self.index.needs_you_record(id) else {
-            return Vec::new();
-        };
-        let Some(thread_id) = record.thread_id.clone() else {
-            if record.kind == "settings_error" {
-                return self.show(View::Settings);
+        match self.index.needs_you_record(id).and_then(opens) {
+            Some(Opens::Settings { .. }) => self.show(View::Settings),
+            Some(Opens::Thread {
+                id: thread_id,
+                is_request,
+            }) => {
+                let thread_id = thread_id.clone();
+                let effects = self.open_thread_anywhere(&thread_id);
+                let open = self.thread.as_mut().filter(|open| open.id == thread_id);
+                if let Some(open) = open.filter(|_| is_request) {
+                    // Steady keeps the record under the id of the request's item.
+                    open.sought_request = Some(ItemId::new(id));
+                    self.set_focus(Focus::Conversation);
+                }
+                effects
             }
-            return Vec::new();
-        };
-        let is_request = matches!(record.kind.as_str(), "approval" | "question");
-        let effects = self.open_thread_anywhere(&thread_id);
-        let open = self.thread.as_mut().filter(|open| open.id == thread_id);
-        if let Some(open) = open.filter(|_| is_request) {
-            // Steady keeps the record under the id of the request's item.
-            open.sought_request = Some(ItemId::new(id));
-            self.set_focus(Focus::Conversation);
+            None => Vec::new(),
         }
-        effects
     }
 
     /// Opens the selected settings error's file in `$EDITOR`, at its line, in a popup on its
     /// Environment.
     pub(super) fn edit_selected_file(&mut self) -> Vec<Effect> {
-        if self.view != Some(View::NeedsYou) || self.focus != Focus::Page {
+        let is_here = self.view == Some(View::NeedsYou) && self.focus == Focus::Page;
+        let Some(page) = self.outline().filter(|_| is_here) else {
             return Vec::new();
-        }
-        let page = self.view().needs_you();
+        };
         let row = page.selected_row(self.page_state.selection.as_ref());
-        let record = row.and_then(|row| self.index.needs_you_record(&row.id));
-        let Some((file, line)) =
-            record.and_then(|record| Some((broken_file(record)?, record.line)))
+        let Some(record) = row.and_then(|row| self.index.needs_you_record(&row.id)) else {
+            return Vec::new();
+        };
+        let (Some(Opens::Settings { file: Some(file) }), line) = (opens(record), record.line)
         else {
             return Vec::new();
         };
