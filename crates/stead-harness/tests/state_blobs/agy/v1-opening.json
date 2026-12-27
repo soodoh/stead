@@ -1,0 +1,150 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "agy",
+	"state_version": 1,
+	"payload": {
+		"inner": {
+			"flavor": "agy",
+			"fell_back_from_agy": false,
+			"cwd": "/work",
+			"first_access": "auto_accept_edits",
+			"session_id": "00000000-0000-4000-8000-000000000020",
+			"fork": null,
+			"phase": {
+				"type": "opening",
+				"replays": false
+			},
+			"connection": {
+				"lines": {
+					"text": "",
+					"rest": []
+				},
+				"requests_sent": 2,
+				"pending": {
+					"1": {
+						"type": "open_session"
+					}
+				}
+			},
+			"agent": {
+				"name": "Antigravity ACP Server",
+				"version": "1.6.4",
+				"reopens": "resume",
+				"takes": {
+					"image": true,
+					"audio": false,
+					"embedded_context": false
+				},
+				"forks": true,
+				"renames": false,
+				"takes_instructions": false,
+				"takes_agy_instructions": true
+			},
+			"protocol": "v1",
+			"waiting": [
+				{
+					"id": "c-wait",
+					"type": "prompt",
+					"content": [
+						{
+							"type": "text",
+							"text": "go on"
+						}
+					]
+				}
+			],
+			"early": [],
+			"in_flight": [],
+			"open_prompts": [],
+			"deferred_turn_outcome": null,
+			"harness_turn_active": false,
+			"reported": [],
+			"unmatched": [],
+			"turn_active": false,
+			"session_saved": false,
+			"interrupted": false,
+			"ending": null,
+			"transcript": {
+				"messages": [],
+				"open": null,
+				"unnamed": 0,
+				"calls": [],
+				"finished_calls": [],
+				"terminals": []
+			},
+			"meter": {
+				"reported": null,
+				"session_cost": null,
+				"cost_before": null,
+				"is_unused": false,
+				"cost_reported": false,
+				"model": null
+			},
+			"context_used": null,
+			"context_size": null,
+			"requests": [],
+			"requests_opened": 0,
+			"process_id": "c-wait",
+			"config": {
+				"mode": null,
+				"modes": [],
+				"requested_mode": null,
+				"normal_mode": null,
+				"access_after_plan": null,
+				"model": null,
+				"effort": null,
+				"reported_mode": null,
+				"reported_model": null
+			},
+			"cursors": {
+				"timeline": [],
+				"cursors": [],
+				"keeps_all": false
+			},
+			"plans": {
+				"plans": []
+			},
+			"subagents": {
+				"children": {}
+			},
+			"background": null,
+			"commands": [],
+			"title": null,
+			"capabilities": [],
+			"outputs": [
+				{
+					"type": "write_bytes",
+					"bytes": [
+						123, 34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48,
+						34, 44, 34, 105, 100, 34, 58, 49, 44, 34, 109, 101, 116, 104, 111,
+						100, 34, 58, 34, 115, 101, 115, 115, 105, 111, 110, 47, 114, 101,
+						115, 117, 109, 101, 34, 44, 34, 112, 97, 114, 97, 109, 115, 34, 58,
+						123, 34, 115, 101, 115, 115, 105, 111, 110, 73, 100, 34, 58, 34, 48,
+						48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 52, 48, 48, 48,
+						45, 56, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 50,
+						48, 34, 44, 34, 99, 119, 100, 34, 58, 34, 47, 119, 111, 114, 107,
+						34, 125, 125, 10
+					]
+				}
+			]
+		},
+		"version_notice": {
+			"checked": false
+		},
+		"subagent_cursors": {},
+		"parent_cursor": null,
+		"highest_parent_step": null,
+		"active_subagents": [],
+		"started_subagents": [],
+		"running_subagents": [],
+		"running_nested": [],
+		"subagent_parents": {},
+		"suppress_nested_completed": [],
+		"unread_live": [],
+		"live_step": null,
+		"stopped_subagents": [],
+		"child_transcript_send_calls": {},
+		"pending_calls": {},
+		"buffered": []
+	}
+}

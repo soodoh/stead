@@ -1,0 +1,148 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "acp",
+	"state_version": 1,
+	"payload": {
+		"flavor": "generic",
+		"fell_back_from_agy": false,
+		"cwd": "/work",
+		"first_access": "auto_accept_edits",
+		"session_id": null,
+		"fork": {
+			"parent": "parent-1",
+			"at": {
+				"kind": "acp_message_id",
+				"value": "u-1"
+			}
+		},
+		"phase": {
+			"type": "finding_fork_point"
+		},
+		"connection": {
+			"lines": {
+				"text": "",
+				"rest": []
+			},
+			"requests_sent": 2,
+			"pending": {
+				"1": {
+					"type": "replay_parent"
+				}
+			}
+		},
+		"agent": {
+			"name": "New Agent",
+			"version": "1.2.3",
+			"reopens": "resume",
+			"takes": {
+				"image": true,
+				"audio": true,
+				"embedded_context": true
+			},
+			"forks": true,
+			"renames": true,
+			"takes_instructions": true,
+			"takes_agy_instructions": false
+		},
+		"protocol": "v2",
+		"waiting": [
+			{
+				"id": "c-wait",
+				"type": "prompt",
+				"content": [
+					{
+						"type": "text",
+						"text": "go"
+					}
+				]
+			},
+			{
+				"id": "c-wait-model",
+				"type": "set_model",
+				"model": "pro-1"
+			}
+		],
+		"early": [
+			{
+				"sessionId": "parent-1",
+				"update": {
+					"sessionUpdate": "session_info_update",
+					"title": "Early"
+				}
+			}
+		],
+		"in_flight": [],
+		"open_prompts": [],
+		"deferred_turn_outcome": null,
+		"harness_turn_active": false,
+		"reported": [],
+		"unmatched": [],
+		"turn_active": false,
+		"session_saved": false,
+		"interrupted": false,
+		"ending": null,
+		"transcript": {
+			"messages": [],
+			"open": null,
+			"unnamed": 0,
+			"calls": [],
+			"finished_calls": [],
+			"terminals": []
+		},
+		"meter": {
+			"reported": null,
+			"session_cost": null,
+			"cost_before": null,
+			"is_unused": false,
+			"cost_reported": false,
+			"model": null
+		},
+		"context_used": null,
+		"context_size": null,
+		"requests": [],
+		"requests_opened": 0,
+		"process_id": "c-wait",
+		"config": {
+			"mode": null,
+			"modes": [],
+			"requested_mode": null,
+			"normal_mode": null,
+			"access_after_plan": null,
+			"model": null,
+			"effort": null,
+			"reported_mode": null,
+			"reported_model": null
+		},
+		"cursors": {
+			"timeline": [],
+			"cursors": [],
+			"keeps_all": true
+		},
+		"plans": {
+			"plans": []
+		},
+		"subagents": {
+			"children": {}
+		},
+		"background": null,
+		"commands": [],
+		"title": null,
+		"capabilities": [],
+		"outputs": [
+			{
+				"type": "write_bytes",
+				"bytes": [
+					123, 34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48, 34,
+					44, 34, 105, 100, 34, 58, 49, 44, 34, 109, 101, 116, 104, 111, 100,
+					34, 58, 34, 115, 101, 115, 115, 105, 111, 110, 47, 114, 101, 115, 117,
+					109, 101, 34, 44, 34, 112, 97, 114, 97, 109, 115, 34, 58, 123, 34,
+					115, 101, 115, 115, 105, 111, 110, 73, 100, 34, 58, 34, 112, 97, 114,
+					101, 110, 116, 45, 49, 34, 44, 34, 99, 119, 100, 34, 58, 34, 47, 119,
+					111, 114, 107, 34, 44, 34, 114, 101, 112, 108, 97, 121, 70, 114, 111,
+					109, 34, 58, 123, 34, 116, 121, 112, 101, 34, 58, 34, 115, 116, 97,
+					114, 116, 34, 125, 125, 125, 10
+				]
+			}
+		]
+	}
+}

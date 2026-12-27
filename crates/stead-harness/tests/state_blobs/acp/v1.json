@@ -1,0 +1,719 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "acp",
+	"state_version": 1,
+	"payload": {
+		"flavor": "generic",
+		"fell_back_from_agy": false,
+		"cwd": "/work",
+		"first_access": null,
+		"session_id": "sess-1",
+		"fork": null,
+		"phase": {
+			"type": "ready"
+		},
+		"connection": {
+			"lines": {
+				"text": "{\"jsonrpc\":\"2.0\",\"note\":\"caf",
+				"rest": [195]
+			},
+			"requests_sent": 7,
+			"pending": {
+				"3": {
+					"type": "prompt",
+					"command_id": "c-second"
+				},
+				"4": {
+					"type": "configure",
+					"change": {
+						"setting": "mode",
+						"option_id": "mode",
+						"value": "plan"
+					}
+				},
+				"5": {
+					"type": "configure",
+					"change": {
+						"setting": "model",
+						"option_id": "model",
+						"value": "pro-1"
+					}
+				},
+				"6": {
+					"type": "rename"
+				}
+			}
+		},
+		"agent": {
+			"name": "New Agent",
+			"version": "1.2.3",
+			"reopens": "resume",
+			"takes": {
+				"image": true,
+				"audio": true,
+				"embedded_context": true
+			},
+			"forks": true,
+			"renames": true,
+			"takes_instructions": true,
+			"takes_agy_instructions": false
+		},
+		"protocol": "v2",
+		"waiting": [],
+		"early": [],
+		"in_flight": [
+			{
+				"command_id": "c-second",
+				"content": [
+					{
+						"type": "text",
+						"text": "then test it"
+					}
+				],
+				"starts_turn": false
+			}
+		],
+		"open_prompts": ["c-second"],
+		"deferred_turn_outcome": null,
+		"harness_turn_active": false,
+		"reported": ["u-1"],
+		"unmatched": [
+			{
+				"id": "u-x",
+				"content": [
+					{
+						"type": "text",
+						"text": "from elsewhere"
+					}
+				]
+			}
+		],
+		"turn_active": true,
+		"session_saved": true,
+		"interrupted": true,
+		"ending": {
+			"outcome": {
+				"type": "completed"
+			},
+			"usage": null,
+			"background": [
+				{
+					"type": "terminal",
+					"id": "term-1"
+				}
+			]
+		},
+		"transcript": {
+			"messages": [
+				{
+					"kind": "text",
+					"id": "m-1",
+					"parts": 1,
+					"text": {
+						"len": 7,
+						"hash": 5190501022557755514
+					}
+				},
+				{
+					"kind": "text",
+					"id": "m-2",
+					"parts": 1,
+					"text": {
+						"len": 5,
+						"hash": 17503172966904755825
+					}
+				}
+			],
+			"open": {
+				"kind": "text",
+				"message_id": "m-2",
+				"part_id": "m-2",
+				"anchor": {
+					"kind": "acp_message_id",
+					"value": "m-2"
+				}
+			},
+			"unnamed": 0,
+			"calls": [
+				{
+					"id": "call-term",
+					"name": "bash",
+					"title": "Dev server",
+					"kind": {
+						"name": "execute",
+						"kind": "command"
+					},
+					"input": {
+						"command": "serve"
+					},
+					"started": true,
+					"output": {
+						"len": 7,
+						"hash": 14725930292445837447
+					},
+					"items": [
+						{
+							"type": "terminal",
+							"terminalId": "term-1"
+						},
+						{
+							"type": "diff",
+							"changes": [
+								{
+									"operation": "add",
+									"path": "/work/a"
+								}
+							]
+						}
+					],
+					"raw_output": {
+						"code": 0
+					}
+				}
+			],
+			"finished_calls": ["call-done", "call-wait"],
+			"terminals": [
+				{
+					"id": "term-1",
+					"call_id": "call-term",
+					"title": null,
+					"output": {
+						"len": 3,
+						"hash": 1880784016485462205
+					},
+					"partial": [226],
+					"unclaimed": ""
+				},
+				{
+					"id": "term-2",
+					"call_id": null,
+					"title": null,
+					"output": {
+						"len": 9,
+						"hash": 11121449512067336007
+					},
+					"partial": [],
+					"unclaimed": "unclaimed"
+				}
+			]
+		},
+		"meter": {
+			"reported": {
+				"input": 20,
+				"cache_read": 0,
+				"cache_write": 0,
+				"output": 10,
+				"model": "big-2"
+			},
+			"session_cost": {
+				"nanos": 500000000,
+				"currency": "USD"
+			},
+			"cost_before": null,
+			"is_unused": true,
+			"cost_reported": true,
+			"model": "fast-1"
+		},
+		"context_used": 1200,
+		"context_size": 200000,
+		"requests": [
+			{
+				"id": "process-1-1",
+				"rpc_id": 11,
+				"asked": {
+					"type": "approval_requested",
+					"request_id": "process-1-1",
+					"call_id": "call-wait",
+					"title": "Run it",
+					"reason": "It writes",
+					"input": {
+						"command": "cargo test",
+						"cwd": "/work"
+					},
+					"options": [
+						{
+							"id": "ok",
+							"kind": "allow_once",
+							"label": "Allow"
+						},
+						{
+							"id": "no",
+							"kind": "deny_once",
+							"label": "Deny"
+						}
+					]
+				},
+				"kind": {
+					"type": "permission",
+					"terminal_id": "term-1"
+				}
+			},
+			{
+				"id": "process-1-2",
+				"rpc_id": 31,
+				"asked": {
+					"type": "question_asked",
+					"request_id": "process-1-2",
+					"questions": [
+						{
+							"id": "name",
+							"header": "Name",
+							"text": "Configure deployment\n\nShort slug",
+							"multi_select": false,
+							"free_text": true,
+							"required": true,
+							"default": {
+								"type": "text",
+								"text": "a@b.co"
+							}
+						},
+						{
+							"id": "env",
+							"text": "Environment",
+							"options": [
+								{
+									"id": "1",
+									"label": "dev"
+								},
+								{
+									"id": "2",
+									"label": "prod"
+								}
+							],
+							"multi_select": false,
+							"free_text": false,
+							"required": false,
+							"default": {
+								"type": "options",
+								"selected": ["1"]
+							}
+						},
+						{
+							"id": "features",
+							"text": "Features",
+							"options": [
+								{
+									"id": "1",
+									"label": "TLS"
+								}
+							],
+							"multi_select": true,
+							"free_text": false,
+							"required": false,
+							"default": {
+								"type": "options",
+								"selected": ["1"]
+							},
+							"min_selected": 1,
+							"max_selected": 2
+						},
+						{
+							"id": "replicas",
+							"text": "Replicas",
+							"multi_select": false,
+							"free_text": true,
+							"required": false,
+							"default": {
+								"type": "text",
+								"text": "2"
+							}
+						},
+						{
+							"id": "ratio",
+							"text": "Ratio",
+							"multi_select": false,
+							"free_text": true,
+							"required": false,
+							"default": {
+								"type": "text",
+								"text": "1"
+							}
+						},
+						{
+							"id": "debug",
+							"text": "Debug",
+							"options": [
+								{
+									"id": "yes",
+									"label": "Yes"
+								},
+								{
+									"id": "no",
+									"label": "No"
+								}
+							],
+							"multi_select": false,
+							"free_text": false,
+							"required": false,
+							"default": {
+								"type": "options",
+								"selected": ["yes"]
+							}
+						}
+					],
+					"blocking": true
+				},
+				"kind": {
+					"type": "form",
+					"fields": [
+						{
+							"name": "name",
+							"kind": {
+								"type": "text",
+								"min_length": 2,
+								"max_length": 10,
+								"format": "email"
+							}
+						},
+						{
+							"name": "env",
+							"kind": {
+								"type": "choice",
+								"values": ["dev", "prod"]
+							}
+						},
+						{
+							"name": "features",
+							"kind": {
+								"type": "choices",
+								"values": ["tls"],
+								"is_required": false
+							}
+						},
+						{
+							"name": "replicas",
+							"kind": {
+								"type": "integer",
+								"minimum": 1,
+								"maximum": 5
+							}
+						},
+						{
+							"name": "ratio",
+							"kind": {
+								"type": "number",
+								"minimum": 0.5,
+								"maximum": 1.5
+							}
+						},
+						{
+							"name": "debug",
+							"kind": {
+								"type": "boolean"
+							}
+						}
+					]
+				}
+			},
+			{
+				"id": "process-1-3",
+				"rpc_id": 12,
+				"asked": {
+					"scope": "child-1",
+					"type": "approval_requested",
+					"request_id": "process-1-3",
+					"title": "Run it",
+					"reason": "It writes",
+					"input": {
+						"command": "ls",
+						"cwd": "/work"
+					},
+					"options": [
+						{
+							"id": "ok",
+							"kind": "allow_once",
+							"label": "Allow"
+						},
+						{
+							"id": "no",
+							"kind": "deny_once",
+							"label": "Deny"
+						}
+					]
+				},
+				"kind": {
+					"type": "permission",
+					"terminal_id": null
+				}
+			}
+		],
+		"requests_opened": 3,
+		"process_id": "process-1",
+		"config": {
+			"mode": {
+				"option_id": "mode",
+				"current": "default"
+			},
+			"modes": ["default", "acceptEdits", "bypassPermissions", "plan"],
+			"requested_mode": "plan",
+			"normal_mode": "default",
+			"access_after_plan": "full_access",
+			"model": {
+				"option_id": "model",
+				"current": "fast-1"
+			},
+			"effort": {
+				"option_id": "effort",
+				"current": "low"
+			},
+			"reported_mode": ["supervised", false],
+			"reported_model": ["fast-1", "low"]
+		},
+		"cursors": {
+			"timeline": [
+				{
+					"type": "user_message",
+					"id": "u-1"
+				},
+				{
+					"type": "user_message",
+					"id": "u-x"
+				},
+				{
+					"type": "agent_message",
+					"id": "m-1"
+				},
+				{
+					"type": "tool_call",
+					"id": "call-term"
+				},
+				{
+					"type": "tool_call",
+					"id": "call-done"
+				},
+				{
+					"type": "tool_call",
+					"id": "call-wait"
+				},
+				{
+					"type": "agent_message",
+					"id": "m-2"
+				}
+			],
+			"cursors": [
+				{
+					"id": "cur-1",
+					"place": {
+						"entity": {
+							"type": "user_message",
+							"id": "u-1"
+						},
+						"is_after": true
+					},
+					"uses": {
+						"fork": true,
+						"rewind": true
+					}
+				}
+			],
+			"keeps_all": false
+		},
+		"plans": {
+			"plans": [
+				[
+					"p-1",
+					{
+						"type": "markdown",
+						"text": "Build, then test"
+					}
+				]
+			]
+		},
+		"subagents": {
+			"children": {
+				"child-1": {
+					"parent": null,
+					"title": "Researcher",
+					"description": "Inspect crates",
+					"can_cancel": true,
+					"is_running": true,
+					"reports_activity": true,
+					"background": [
+						{
+							"type": "call",
+							"id": "cc-1"
+						}
+					],
+					"transcript": {
+						"messages": [
+							{
+								"kind": "text",
+								"id": "cm-1",
+								"parts": 1,
+								"text": {
+									"len": 7,
+									"hash": 13310698747339771003
+								}
+							}
+						],
+						"open": null,
+						"unnamed": 0,
+						"calls": [
+							{
+								"id": "cc-1",
+								"name": null,
+								"title": "Read file",
+								"kind": {
+									"name": "read",
+									"kind": "read"
+								},
+								"input": null,
+								"started": true,
+								"output": {
+									"len": 0,
+									"hash": 14695981039346656037
+								},
+								"items": [],
+								"raw_output": null
+							}
+						],
+						"finished_calls": [],
+						"terminals": []
+					},
+					"plans": {
+						"plans": [
+							[
+								"cp-1",
+								{
+									"type": "markdown",
+									"text": "Check lib.rs"
+								}
+							]
+						]
+					}
+				},
+				"grand-1": {
+					"parent": "child-1",
+					"title": null,
+					"description": "Nested helper",
+					"can_cancel": false,
+					"is_running": true,
+					"reports_activity": true,
+					"background": null,
+					"transcript": {
+						"messages": [],
+						"open": null,
+						"unnamed": 0,
+						"calls": [],
+						"finished_calls": [],
+						"terminals": []
+					},
+					"plans": {
+						"plans": []
+					}
+				}
+			}
+		},
+		"background": [
+			{
+				"type": "terminal",
+				"id": "term-1"
+			}
+		],
+		"commands": [
+			{
+				"name": "review",
+				"kind": "command",
+				"description": "Review changes",
+				"argument_hint": "a pr"
+			}
+		],
+		"title": "Auth refactor",
+		"capabilities": [
+			"streaming",
+			"reasoning",
+			"interrupt",
+			"resume",
+			"path_attachments",
+			"native_attachments",
+			"approvals",
+			"questions",
+			"supervised_access",
+			"auto_accept_edits_access",
+			"full_access",
+			"plan_mode",
+			"set_model",
+			"set_effort",
+			"rename",
+			"stop_subagent",
+			"rewind",
+			"fork",
+			"system_prompt"
+		],
+		"outputs": [
+			{
+				"type": "event",
+				"event": {
+					"type": "tool_call_finished",
+					"call_id": "call-wait",
+					"status": "failed"
+				}
+			},
+			{
+				"type": "event",
+				"event": {
+					"type": "background_work_changed",
+					"report": {
+						"type": "reported",
+						"entries": [
+							{
+								"id": "term-1",
+								"kind": "command",
+								"description": "Dev server"
+							}
+						]
+					}
+				}
+			},
+			{
+				"type": "event",
+				"event": {
+					"anchor": {
+						"kind": "acp_message_id",
+						"value": "m-2"
+					},
+					"type": "assistant_message_started",
+					"message_id": "m-2"
+				}
+			},
+			{
+				"type": "event",
+				"event": {
+					"anchor": {
+						"kind": "acp_message_id",
+						"value": "m-2"
+					},
+					"type": "assistant_text_delta",
+					"message_id": "m-2",
+					"delta": "Still"
+				}
+			},
+			{
+				"type": "event",
+				"event": {
+					"scope": "child-1",
+					"type": "approval_requested",
+					"request_id": "process-1-3",
+					"title": "Run it",
+					"reason": "It writes",
+					"input": {
+						"command": "ls",
+						"cwd": "/work"
+					},
+					"options": [
+						{
+							"id": "ok",
+							"kind": "allow_once",
+							"label": "Allow"
+						},
+						{
+							"id": "no",
+							"kind": "deny_once",
+							"label": "Deny"
+						}
+					]
+				}
+			}
+		]
+	}
+}

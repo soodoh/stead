@@ -1,0 +1,405 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "agy",
+	"state_version": 1,
+	"payload": {
+		"inner": {
+			"flavor": "agy",
+			"fell_back_from_agy": false,
+			"cwd": "/work",
+			"first_access": null,
+			"session_id": "00000000-0000-4000-8000-000000000020",
+			"fork": null,
+			"phase": {
+				"type": "ready"
+			},
+			"connection": {
+				"lines": {
+					"text": "{\"jsonrpc\":\"2.0\",\"note\":\"caf",
+					"rest": [195]
+				},
+				"requests_sent": 4,
+				"pending": {
+					"2": {
+						"type": "prompt",
+						"command_id": "c-prompt"
+					},
+					"3": {
+						"type": "prompt",
+						"command_id": "c-steer"
+					}
+				}
+			},
+			"agent": {
+				"name": "Antigravity ACP Server",
+				"version": "1.6.4",
+				"reopens": "resume",
+				"takes": {
+					"image": true,
+					"audio": false,
+					"embedded_context": false
+				},
+				"forks": true,
+				"renames": false,
+				"takes_instructions": false,
+				"takes_agy_instructions": true
+			},
+			"protocol": "v1",
+			"waiting": [],
+			"early": [],
+			"in_flight": [
+				{
+					"command_id": "c-steer",
+					"content": [
+						{
+							"type": "text",
+							"text": "quickly"
+						}
+					],
+					"starts_turn": true
+				}
+			],
+			"open_prompts": ["c-prompt", "c-steer"],
+			"deferred_turn_outcome": null,
+			"harness_turn_active": false,
+			"reported": [],
+			"unmatched": [],
+			"turn_active": true,
+			"session_saved": true,
+			"interrupted": false,
+			"ending": null,
+			"transcript": {
+				"messages": [
+					{
+						"kind": "text",
+						"id": "step-20",
+						"parts": 1,
+						"text": {
+							"len": 7,
+							"hash": 1313769424436449608
+						}
+					}
+				],
+				"open": null,
+				"unnamed": 0,
+				"calls": [
+					{
+						"id": "c-running",
+						"name": "invoke_subagent",
+						"title": "invoke_subagent",
+						"kind": {
+							"name": "other",
+							"kind": "other"
+						},
+						"input": {
+							"Role": "Third",
+							"TypeName": "research",
+							"Prompt": "Go"
+						},
+						"started": true,
+						"output": {
+							"len": 0,
+							"hash": 14695981039346656037
+						},
+						"items": [],
+						"raw_output": null
+					},
+					{
+						"id": "call-1",
+						"name": null,
+						"title": "Run command",
+						"kind": {
+							"name": "execute",
+							"kind": "command"
+						},
+						"input": null,
+						"started": true,
+						"output": {
+							"len": 0,
+							"hash": 14695981039346656037
+						},
+						"items": [],
+						"raw_output": null
+					}
+				],
+				"finished_calls": [
+					"c-invoke",
+					"c-invoke-2",
+					"c-kill",
+					"c-send",
+					"c-kill-2",
+					"c-last"
+				],
+				"terminals": []
+			},
+			"meter": {
+				"reported": null,
+				"session_cost": null,
+				"cost_before": null,
+				"is_unused": true,
+				"cost_reported": false,
+				"model": null
+			},
+			"context_used": null,
+			"context_size": null,
+			"requests": [
+				{
+					"id": "process-1-1",
+					"rpc_id": 10,
+					"asked": {
+						"type": "approval_requested",
+						"request_id": "process-1-1",
+						"call_id": "call-1",
+						"title": "Run command",
+						"input": null,
+						"options": [
+							{
+								"id": "allow",
+								"kind": "allow_once",
+								"label": "Allow once"
+							},
+							{
+								"id": "deny",
+								"kind": "deny_once",
+								"label": "Reject"
+							}
+						]
+					},
+					"kind": {
+						"type": "permission",
+						"terminal_id": null
+					}
+				},
+				{
+					"id": "process-1-2",
+					"rpc_id": 11,
+					"asked": {
+						"type": "question_asked",
+						"request_id": "process-1-2",
+						"questions": [
+							{
+								"id": "q1",
+								"header": "Color?",
+								"text": "The agent has 1 question.",
+								"options": [
+									{
+										"id": "1",
+										"label": "Red"
+									}
+								],
+								"multi_select": false,
+								"free_text": true,
+								"required": false
+							}
+						],
+						"blocking": true
+					},
+					"kind": {
+						"type": "form",
+						"fields": [
+							{
+								"name": "q1",
+								"kind": {
+									"type": "choice",
+									"values": ["1"]
+								},
+								"other_name": "q1_other"
+							}
+						]
+					}
+				}
+			],
+			"requests_opened": 2,
+			"process_id": "process-1",
+			"config": {
+				"mode": {
+					"option_id": null,
+					"current": "default"
+				},
+				"modes": ["default", "accept-edits", "plan"],
+				"requested_mode": null,
+				"normal_mode": "default",
+				"access_after_plan": null,
+				"model": null,
+				"effort": null,
+				"reported_mode": ["supervised", false],
+				"reported_model": null
+			},
+			"cursors": {
+				"timeline": [],
+				"cursors": [],
+				"keeps_all": false
+			},
+			"plans": {
+				"plans": []
+			},
+			"subagents": {
+				"children": {}
+			},
+			"background": null,
+			"commands": [],
+			"title": null,
+			"capabilities": [
+				"streaming",
+				"reasoning",
+				"interrupt",
+				"resume",
+				"path_attachments",
+				"native_attachments",
+				"steer",
+				"approvals",
+				"questions",
+				"supervised_access",
+				"auto_accept_edits_access",
+				"plan_mode",
+				"stop_ends_background_work",
+				"fork",
+				"system_prompt"
+			],
+			"outputs": []
+		},
+		"version_notice": {
+			"checked": true
+		},
+		"subagent_cursors": {
+			"00000000-0000-4000-8000-000000000021": {
+				"kind": "agy_step_index",
+				"value": "2"
+			},
+			"00000000-0000-4000-8000-000000000022": {
+				"kind": "agy_step_index",
+				"value": "1"
+			},
+			"00000000-0000-4000-8000-000000000023": {
+				"kind": "agy_step_index",
+				"value": "0"
+			},
+			"00000000-0000-4000-8000-000000000031": {
+				"kind": "agy_step_index",
+				"value": "2"
+			}
+		},
+		"parent_cursor": {
+			"kind": "agy_step_index",
+			"value": "5"
+		},
+		"highest_parent_step": 20,
+		"active_subagents": [
+			"00000000-0000-4000-8000-000000000021",
+			"00000000-0000-4000-8000-000000000022",
+			"00000000-0000-4000-8000-000000000023",
+			"00000000-0000-4000-8000-000000000024",
+			"00000000-0000-4000-8000-000000000025",
+			"00000000-0000-4000-8000-000000000031",
+			"00000000-0000-4000-8000-000000000032",
+			"00000000-0000-4000-8000-000000000033"
+		],
+		"started_subagents": [
+			"00000000-0000-4000-8000-000000000021",
+			"00000000-0000-4000-8000-000000000022",
+			"00000000-0000-4000-8000-000000000023",
+			"00000000-0000-4000-8000-000000000024",
+			"00000000-0000-4000-8000-000000000025",
+			"00000000-0000-4000-8000-000000000031",
+			"00000000-0000-4000-8000-000000000032",
+			"00000000-0000-4000-8000-000000000033"
+		],
+		"running_subagents": [
+			"00000000-0000-4000-8000-000000000022",
+			"00000000-0000-4000-8000-000000000024",
+			"00000000-0000-4000-8000-000000000032"
+		],
+		"running_nested": ["00000000-0000-4000-8000-000000000025"],
+		"subagent_parents": {
+			"00000000-0000-4000-8000-000000000021": "00000000-0000-4000-8000-000000000020",
+			"00000000-0000-4000-8000-000000000022": "00000000-0000-4000-8000-000000000020",
+			"00000000-0000-4000-8000-000000000023": "00000000-0000-4000-8000-000000000021",
+			"00000000-0000-4000-8000-000000000024": "00000000-0000-4000-8000-000000000020",
+			"00000000-0000-4000-8000-000000000025": "00000000-0000-4000-8000-000000000022",
+			"00000000-0000-4000-8000-000000000033": "00000000-0000-4000-8000-000000000031"
+		},
+		"suppress_nested_completed": ["00000000-0000-4000-8000-000000000023"],
+		"unread_live": [
+			{
+				"call": {
+					"call_id": "c-send",
+					"call": {
+						"tool": "send_message",
+						"input": {
+							"Recipient": "00000000-0000-4000-8000-000000000032",
+							"Message": "more"
+						}
+					},
+					"succeeded": true,
+					"started": null
+				},
+				"stopped": []
+			},
+			{
+				"call": {
+					"call_id": "c-kill-2",
+					"call": {
+						"tool": "manage_subagents",
+						"input": {
+							"Action": "kill",
+							"ConversationIds": ["00000000-0000-4000-8000-000000000031"]
+						}
+					},
+					"succeeded": true,
+					"started": null
+				},
+				"stopped": []
+			},
+			{
+				"call": {
+					"call_id": "c-last",
+					"call": {
+						"tool": "invoke_subagent",
+						"input": {
+							"Role": "Last",
+							"TypeName": "research",
+							"Prompt": "Go"
+						}
+					},
+					"succeeded": true,
+					"started": "00000000-0000-4000-8000-000000000024"
+				},
+				"stopped": []
+			}
+		],
+		"live_step": 20,
+		"stopped_subagents": ["00000000-0000-4000-8000-000000000021"],
+		"child_transcript_send_calls": {
+			"00000000-0000-4000-8000-000000000021/3": [
+				"00000000-0000-4000-8000-000000000021",
+				"00000000-0000-4000-8000-000000000022"
+			]
+		},
+		"pending_calls": {
+			"c-running": {
+				"call": {
+					"tool": "invoke_subagent",
+					"input": {
+						"Role": "Third",
+						"TypeName": "research",
+						"Prompt": "Go"
+					}
+				},
+				"output": ""
+			}
+		},
+		"buffered": [
+			{
+				"type": "event",
+				"event": {
+					"type": "subagent_started",
+					"subagent": "00000000-0000-4000-8000-000000000024",
+					"call_id": "c-last",
+					"description": "Last",
+					"agent_type": "research",
+					"prompt": "Go"
+				}
+			}
+		]
+	}
+}
