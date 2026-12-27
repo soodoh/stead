@@ -23,7 +23,6 @@ use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database, projects as db_projects};
 use crate::forge::{self, github};
 use crate::git_status;
-use crate::harness_list::HarnessList;
 use crate::harnesses::{self, Harnesses, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
@@ -281,7 +280,6 @@ struct Steady {
     terminals_runtime: Option<TerminalsRuntime>,
     terminals: Option<Arc<Terminals>>,
     worktrees: Option<Arc<Worktrees>>,
-    harness_list: Option<Arc<HarnessList>>,
     view_activity: Arc<ViewActivityTracker>,
     database: Option<Arc<Database>>,
     notifier: Notifier,
@@ -335,7 +333,6 @@ impl Steady {
             terminals_runtime: None,
             terminals: None,
             worktrees: None,
-            harness_list: None,
             view_activity: Arc::default(),
             database: None,
             notifier,
@@ -508,12 +505,6 @@ impl Recovery for Steady {
             .settings()
             .subscribe(move |_| notifier.settings_changed());
 
-        let harness_list = Arc::new(HarnessList::new(
-            self.profiles(),
-            Arc::clone(&self.options.clock),
-            Arc::clone(&self.upgrader),
-        ));
-        self.harness_list = Some(Arc::clone(&harness_list));
         let terminal_notifications = self
             .terminal_notifications
             .take()
@@ -526,7 +517,6 @@ impl Recovery for Steady {
             profiles: self.profiles(),
             upgrader: Arc::clone(&self.upgrader),
             worktrees: Arc::clone(&worktrees),
-            harness_list,
         };
         let (runtime, terminals) = TerminalsRuntime::recover(
             terminal_context,
@@ -574,11 +564,6 @@ impl Recovery for Steady {
         );
         let worktrees = self.worktrees.as_ref().expect("the holders are recovered");
         let worktrees = Arc::clone(worktrees);
-        let harness_list = self
-            .harness_list
-            .as_ref()
-            .expect("the holders are recovered");
-        let harness_list = Arc::clone(harness_list);
         let projects = ProjectContext {
             database: Arc::clone(database),
             settings: Arc::clone(&self.settings_files),
@@ -599,7 +584,6 @@ impl Recovery for Steady {
                 worktrees: Arc::clone(&worktrees),
                 view_activity: Arc::clone(&self.view_activity),
                 profiles: self.profiles(),
-                harness_list,
                 connections: self.connections.clone(),
                 withdrawals: Arc::clone(&self.withdrawals),
                 upgrader: Arc::clone(&self.upgrader),

@@ -5,17 +5,24 @@ mod common;
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Home, PATIENCE, next_event, outcome, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
+use stead_daemon::serve::Options;
+use stead_daemon::session::SteadyRequests;
 use stead_daemon::terminals::EPHEMERAL_IDLE_TIMEOUT;
 use stead_protocol::harness::{HarnessBinary, HarnessInfo};
-use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
+use stead_protocol::open_items::{OPEN_ITEMS_RECORD_KIND, OpenItemsRecord};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::terminal::{TERMINAL_RECORD_KIND, TerminalId, TerminalKind, TerminalRecord};
+use stead_protocol::terminal::{
+    NewTabPosition, TERMINAL_RECORD_KIND, TerminalId, TerminalKind, TerminalOpen,
+    TerminalOpenPlacement, TerminalRecord,
+};
 
 /// Makes `script` the program called `name` on Steady's PATH, and returns its path. A probe's PATH
 /// is Steady's, so the script gets one that has the system's programs.
@@ -106,10 +113,16 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
             binary_path = "{}"
             args = ["run"]
 
+            [profiles.unset]
+            harness = "agy"
+            binary_path = "{}"
+            api_key = {{ secret = "none" }}
+
             [profiles.odd]
             harness = "nobody"
             "#,
             work.display(),
+            agent.display(),
             agent.display(),
         ),
     );
@@ -209,6 +222,11 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
         json("kimi")["binary"],
         json!({ "type": "found", "path": silent, "tested": false })
     );
+    // Without its secret, nothing of it is run.
+    assert_eq!(
+        json("agy")["binary"],
+        json!({ "type": "found", "path": agent, "tested": false })
+    );
     let signs_in = harnesses.iter().filter(|harness| harness.signs_in);
     let signs_in: Vec<_> = signs_in.map(|harness| &*harness.id).collect();
     assert_eq!(signs_in, ["claude", "pi", "agy"]);
@@ -267,42 +285,87 @@ fn a_slow_harness_holds_up_only_the_list() {
 }
 
 #[test]
-fn a_version_is_asked_for_again_after_a_minute_or_when_the_binary_changes() {
+fn each_list_asks_every_different_launch_once() {
     let home = Home::new();
     let asked = home.paths().data.join("asked");
-    let says = |version: &str| {
-        let log = format!("echo {version} >> '{}'", asked.display());
-        install(&home, "pi", &format!("{log}; echo {version}"));
-    };
-    says("1.10.0");
+    let version = home.paths().data.join("version");
+    let script = format!(
+        "echo asked >> '{}'; cat '{}'",
+        asked.display(),
+        version.display()
+    );
+    install(&home, "pi", &script);
+    set_up(&home, "[profiles.same]\nharness = \"pi\"\n");
     let _steady = home.start(home.options());
     let (client, _) = home.connect();
-    let version = || listed(&client, "pi")["binary"]["version"].clone();
-    let times_asked = || fs::read_to_string(&asked).unwrap().lines().count();
 
-    assert_eq!((version(), times_asked()), (json!("1.10.0"), 1));
-    assert_eq!((version(), times_asked()), (json!("1.10.0"), 1));
-    home.advance_clock(Duration::from_secs(60));
-    assert_eq!((version(), times_asked()), (json!("1.10.0"), 2));
-    // Its modification time has to differ, however coarse the file system's clock is.
-    std::thread::sleep(Duration::from_millis(20));
-    says("1.11.0");
-    assert_eq!((version(), times_asked()), (json!("1.11.0"), 3));
+    for (times, says) in [(1, "1.10.0"), (2, "1.11.0")] {
+        fs::write(&version, says).unwrap();
+        let pi = listed(&client, "pi");
+        for at in ["/binary", "/profiles/0/binary", "/profiles/1/binary"] {
+            let binary = pi.pointer(at).unwrap();
+            assert_eq!(binary["version"], says);
+            assert_eq!(binary["tested"], says == "1.10.0");
+        }
+        let asked = fs::read_to_string(&asked).unwrap();
+        assert_eq!(asked.lines().count(), times);
+    }
 }
 
-/// A pi whose TUI writes what it got to `<data>/tui` and runs until `<data>/done` is there, and
-/// whose version is in `<data>/version`.
+/// Opens a shell in a new Tab of a new Thread, in a new Project.
+fn open_shell(home: &Home, client: &Client) -> TerminalId {
+    let repo = home.paths().data.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let made = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status();
+    assert!(made.unwrap().success());
+    let path = repo.to_str().unwrap().to_owned();
+    let ask = |body| match outcome(client, client.request(body)) {
+        Outcome::Result(result) => result,
+        Outcome::Error(error) => panic!("{error:?}"),
+    };
+    ask(RequestBody::ProjectAdd {
+        path: path.clone(),
+        title: None,
+    });
+    let ResponseBody::ThreadCreated { thread } = ask(RequestBody::ThreadCreate {
+        cwd: path,
+        title: None,
+        options: None,
+        workspace: None,
+    }) else {
+        panic!("no Thread");
+    };
+    let ResponseBody::TerminalOpened { terminal_id } =
+        ask(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            thread_id: Some(thread.id),
+            command: Some("sleep 60".to_owned()),
+            placement: Some(TerminalOpenPlacement::NewTab {
+                position: NewTabPosition::End,
+            }),
+            ..TerminalOpen::default()
+        })))
+    else {
+        panic!("no Terminal");
+    };
+    terminal_id
+}
+
+/// A pi whose TUI writes what it got to `<data>/tui` and runs until `<data>/done` is there. It makes
+/// `<data>/asked` when it is asked for its version.
 fn install_pi(home: &Home) -> PathBuf {
     let data = home.paths().data;
     fs::create_dir_all(home.claude().with_file_name("user")).unwrap();
     fs::create_dir_all(&data).unwrap();
-    fs::write(data.join("version"), "1.10.0\n").unwrap();
     let script = format!(
         r#"cd_was=$(pwd -P)
         cd '{}'
         if [ "$*" = '--verbose --version' ] || [ "$*" = --version ]; then
             echo asked >> asked
-            exec cat version
+            echo 1.10.0
+            exit
         fi
         echo "$cd_was|$*|$PI_CODING_AGENT_DIR|$FOO|${{STEAD_THREAD-none}}" > tui.part
         mv tui.part tui
@@ -327,19 +390,25 @@ fn a_sign_in_runs_the_harnesss_tui_until_it_exits_and_its_version_is_asked_for_a
         env.FOO = "bar"
         "#,
     );
-    let _steady = home.start(home.options());
+    let _steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    });
     let (client, _) = home.connect();
     let index = client.subscribe_environment_index();
-    let version = || listed(&client, "pi")["profiles"][1]["binary"]["version"].clone();
-    assert_eq!(version(), "1.10.0");
+    let shell = open_shell(&home, &client);
 
     let terminal = sign_in(&client, "work");
     let record = wait_for_record(&client, index, &terminal, true).unwrap();
     assert_eq!(record.kind, TerminalKind::SignIn);
     assert!(record.ephemeral);
     assert_eq!((record.project_id, record.thread_id), (None, None));
+    // The shell, which was opened before it, is in the Open items.
     let (_, records) = client.environment_index(index).unwrap();
-    assert!(records.of_kind(OPEN_ITEMS_RECORD_KIND).next().is_none());
+    let open: Vec<_> = records.of_kind(OPEN_ITEMS_RECORD_KIND).collect();
+    assert_eq!(open.len(), 1);
+    let open: OpenItemsRecord = serde_json::from_value(open[0].1.clone()).unwrap();
+    assert_eq!(open.terminals, [shell]);
 
     let tui = wait_for("the TUI", || fs::read_to_string(data.join("tui")).ok());
     let user_home = fs::canonicalize(home.claude().with_file_name("user")).unwrap();
@@ -348,13 +417,12 @@ fn a_sign_in_runs_the_harnesss_tui_until_it_exits_and_its_version_is_asked_for_a
         format!("{}|--verbose|/homes/work|bar|none\n", user_home.display())
     );
 
-    fs::write(data.join("version"), "1.11.0\n").unwrap();
-    assert_eq!(version(), "1.10.0", "nobody asked again yet");
+    assert!(!data.join("asked").exists());
     fs::write(data.join("done"), "").unwrap();
     wait_for_record(&client, index, &terminal, false);
-    wait_for("the new version", || (version() == "1.11.0").then_some(()));
-    wait_for("the holder's end", || {
-        home.holder_sockets().is_empty().then_some(())
+    wait_for("the probe", || data.join("asked").exists().then_some(()));
+    wait_for("the end of its holder, but not of the shell's", || {
+        (home.holder_sockets().len() == 1).then_some(())
     });
 }
 

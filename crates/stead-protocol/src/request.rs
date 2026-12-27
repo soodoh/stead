@@ -958,8 +958,8 @@ pub enum ResponseBody {
     SecretRemoved,
     /// The answer to [`RequestBody::HarnessList`].
     HarnessList {
-        /// Every Harness: the ones that Stead drives natively, then the agents that speak ACP, and
-        /// last the plain `acp` one.
+        /// Every Harness: the ones with an adapter of their own first, then the others that speak
+        /// ACP, and last the plain `acp` one.
         harnesses: Vec<HarnessInfo>,
     },
     /// The answer to [`RequestBody::ProfileSignIn`].

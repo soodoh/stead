@@ -342,10 +342,14 @@ impl RequestHandler for InMemorySteady {
         key: Option<DedupeKey>,
         now: Timestamp,
     ) -> Option<RequestBody> {
-        let (RequestBody::ProjectClone { .. }, Some(key)) = (&body, key) else {
+        if !matches!(
+            body,
+            RequestBody::ProjectClone { .. } | RequestBody::HarnessList
+        ) {
             return Some(body);
-        };
-        let outcome = self.handle_request(key.principal, body, Some(key), now);
+        }
+        // Every script's client is local, and the handler doesn't look.
+        let outcome = self.handle_request(Principal::Local, body, key, now);
         self.storage.borrow_mut().begun.push_back((id, outcome));
         None
     }

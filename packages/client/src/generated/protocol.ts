@@ -1784,8 +1784,8 @@ revision: SettingsRevision, } | { "type": "secret_set" } | { "type": "secret_lis
  */
 names: Array<string>, } | { "type": "secret_removed" } | { "type": "harness_list", 
 /**
- * Every Harness: the ones that Stead drives natively, then the agents that speak ACP, and
- * last the plain `acp` one.
+ * Every Harness: the ones with an adapter of their own first, then the others that speak
+ * ACP, and last the plain `acp` one.
  */
 harnesses: Array<HarnessInfo>, } | { "type": "profile_sign_in_started", 
 /**

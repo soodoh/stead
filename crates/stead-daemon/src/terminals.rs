@@ -51,7 +51,7 @@ use crate::database::{
     Database, WriteTx, dedupe, projects as db_projects, threads as db_threads,
     worktrees as db_worktrees,
 };
-use crate::harness_list::HarnessList;
+use crate::harness_list;
 use crate::harnesses;
 use crate::paths::Paths;
 use crate::profile::{ProfileSource, expand_home};
@@ -103,8 +103,6 @@ pub struct Context {
     pub upgrader: Arc<Upgrader>,
     /// Makes a missing Worktree again that a Terminal is to open in.
     pub worktrees: Arc<Worktrees>,
-    /// Told when a sign-in Terminal has ended.
-    pub harness_list: Arc<HarnessList>,
 }
 
 /// Parameters to spawn a new Terminal through a PTY holder.
@@ -640,7 +638,10 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
             SupervisorEvent::ReprobeProfile(slug) => {
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
                     let is_stopping = || inner.stopping.load(Ordering::Relaxed);
-                    inner.context.harness_list.ask_again(&slug, &is_stopping);
+                    let Context {
+                        profiles, upgrader, ..
+                    } = &*inner.context;
+                    harness_list::reprobe(profiles, upgrader, &slug, &is_stopping);
                 });
             }
             SupervisorEvent::RunnerExited(thread) => {
@@ -1023,7 +1024,7 @@ impl Terminals {
             })),
         };
         let answer = |terminal_id| ResponseBody::ProfileSignInStarted { terminal_id };
-        self.spawn_for_request(request, None, key, now, answer)
+        self.spawn_for_request(request, None, SpawnRequest { key, now, answer })
     }
 
     /// Handles `RequestBody::TerminalOpen` with mutating request deduplication, `cwd` defaults
@@ -1054,22 +1055,19 @@ impl Terminals {
             Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
         };
         let answer = |terminal_id| ResponseBody::TerminalOpened { terminal_id };
-        self.spawn_for_request(spawn_req, input_file, key, now, answer)
+        self.spawn_for_request(spawn_req, input_file, SpawnRequest { key, now, answer })
     }
 
-    /// Spawns the Terminal that the request `key` asks for, and answers with what `answer` makes of
-    /// its id.
+    /// Spawns the Terminal that `for_request` asks for, and answers it.
     fn spawn_for_request(
         &self,
         request: SpawnTerminal,
         input_file: Option<TerminalInputFile>,
-        key: DedupeKey,
-        now: Timestamp,
-        answer: fn(TerminalId) -> ResponseBody,
+        for_request: SpawnRequest,
     ) -> rusqlite::Result<Outcome> {
-        let dedupe = Some(SpawnRequest { key, now, answer });
-        Ok(match self.spawn_inner(request, input_file, dedupe, None)? {
-            Ok(record) => Outcome::Result(answer(record.id)),
+        let spawned = self.spawn_inner(request, input_file, Some(for_request), None)?;
+        Ok(match spawned {
+            Ok(record) => Outcome::Result((for_request.answer)(record.id)),
             Err(error) => Outcome::Error(error),
         })
     }
