@@ -224,10 +224,21 @@ impl Upgrader {
         }
     }
 
-    /// What an upgrade holds while it is under way, for tests of what has to wait for one.
+    /// Runs `work` while an upgrade is under way, asserts that it can't finish before the upgrade
+    /// is over, and returns what it then returns. It is for tests of what starts a process.
     #[cfg(test)]
-    pub(crate) fn as_if_under_way(&self) -> RwLockWriteGuard<'_, ()> {
-        self.begin().expect("nothing holds an upgrade off")
+    pub(crate) fn assert_waits_for_an_upgrade<T: Send>(
+        &self,
+        work: impl FnOnce() -> T + Send,
+    ) -> T {
+        let under_way = self.begin().expect("nothing holds an upgrade off");
+        thread::scope(|scope| {
+            let work = scope.spawn(work);
+            thread::sleep(Duration::from_millis(300));
+            assert!(!work.is_finished(), "it didn't wait for the upgrade");
+            drop(under_way);
+            work.join().unwrap()
+        })
     }
 
     /// Takes the steps of an upgrade into `target`, which must be of the `expected` build if

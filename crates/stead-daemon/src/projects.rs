@@ -1402,19 +1402,6 @@ mod tests {
                 .read(|connection| db_projects::by_path(connection, &self.repo))
                 .unwrap()
         }
-
-        /// Runs `work` while an upgrade is under way, asserts that it can't finish until the
-        /// upgrade is over, which is when it may start git, and returns what it then returns.
-        fn during_an_upgrade<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
-            let under_way = self.upgrader.as_if_under_way();
-            thread::scope(|scope| {
-                let work = scope.spawn(work);
-                thread::sleep(Duration::from_millis(300));
-                assert!(!work.is_finished(), "it didn't wait for the upgrade");
-                drop(under_way);
-                work.join().unwrap()
-            })
-        }
     }
 
     impl Drop for World {
@@ -1430,8 +1417,9 @@ mod tests {
         let body = RequestBody::ProjectResolve {
             cwd: world.repo.clone(),
         };
-        let outcome =
-            world.during_an_upgrade(|| answer(&world.database, body, now(), &world.upgrader));
+        let outcome = world
+            .upgrader
+            .assert_waits_for_an_upgrade(|| answer(&world.database, body, now(), &world.upgrader));
         assert_eq!(
             outcome.unwrap(),
             Outcome::Result(ResponseBody::ProjectResolved {
@@ -1445,7 +1433,8 @@ mod tests {
         let world = World::new();
         world.add_project(true);
         world
-            .during_an_upgrade(|| reconcile(&world.database, now(), &world.upgrader))
+            .upgrader
+            .assert_waits_for_an_upgrade(|| reconcile(&world.database, now(), &world.upgrader))
             .unwrap();
         let project = world.project().unwrap();
         assert_eq!(
@@ -1459,7 +1448,10 @@ mod tests {
         let world = World::new();
         world.add_project(false);
         world
-            .during_an_upgrade(|| refresh_remotes(&world.database, now(), &world.upgrader))
+            .upgrader
+            .assert_waits_for_an_upgrade(|| {
+                refresh_remotes(&world.database, now(), &world.upgrader)
+            })
             .unwrap();
         let project = world.project().unwrap();
         assert_eq!(
@@ -1487,7 +1479,9 @@ mod tests {
             path: world.repo.clone(),
             title: None,
         };
-        let outcome = world.during_an_upgrade(|| handle(&ctx, key, body, now()));
+        let outcome = world
+            .upgrader
+            .assert_waits_for_an_upgrade(|| handle(&ctx, key, body, now()));
         assert!(matches!(
             outcome.unwrap(),
             Outcome::Result(ResponseBody::ProjectAdded { .. })
@@ -1516,7 +1510,8 @@ mod tests {
             .write(move |tx| db_threads::create(tx, &thread, now()))
             .unwrap();
         world
-            .during_an_upgrade(|| {
+            .upgrader
+            .assert_waits_for_an_upgrade(|| {
                 let upgrader = Some(&*world.upgrader);
                 link_threads(&world.database, &world.profiles, now(), upgrader)
             })
@@ -1528,7 +1523,7 @@ mod tests {
     #[test]
     fn project_roots_are_not_read_during_an_upgrade() {
         let world = World::new();
-        let _monitor = world.during_an_upgrade(|| {
+        let _monitor = world.upgrader.assert_waits_for_an_upgrade(|| {
             Monitor::start(
                 Arc::clone(&world.database),
                 Arc::new(now),
