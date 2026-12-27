@@ -191,6 +191,39 @@ impl App {
         }
     }
 
+    /// Puts the cursor on the request that the Thread was opened for, once its log is here, and
+    /// loads back to it if it is older than what is. It leaves the focus where it is by then.
+    pub(super) fn go_to_request(&mut self) -> Option<Effect> {
+        let thread = self.thread.as_mut()?;
+        if !thread.loaded {
+            return None;
+        }
+        let item = thread.sought_request.clone()?;
+        if thread.items.get(&item).is_none() {
+            if thread.older.possible {
+                let subscription = thread.subscription?;
+                return (!thread.older.loading).then(|| self.load_older(subscription));
+            }
+            thread.sought_request = None;
+            self.inform("The request isn't in the conversation".to_owned());
+            return None;
+        }
+        thread.sought_request = None;
+        // A request has a block of its own, which nothing folds away.
+        let block = BlockId {
+            level: Level::Item,
+            item,
+        };
+        let size = self.conversation_size();
+        let start = conversation::start_of(&self.view(), size, &block);
+        self.set_cursor(Some(block));
+        if let Some(start) = start {
+            self.bring_on_screen(start);
+            self.hold_or_let_go();
+        }
+        None
+    }
+
     /// Moves the cursor down. What doesn't fit on the screen scrolls first.
     pub(super) fn next_block(&mut self) {
         let screen = self.screen();

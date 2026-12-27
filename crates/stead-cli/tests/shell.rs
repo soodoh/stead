@@ -1925,7 +1925,7 @@ fn the_needs_you_page_folds_its_groups_and_opens_a_thread() {
     assert_shows(&driver, "›   ◆ Run `git push --tags`?");
     assert_shows(&driver, "Enter open its Thread");
 
-    // A row without a Thread has nothing to open, and no detail.
+    // A row without a Thread has none to open, and this one says nothing more about itself.
     driver.key(KeyCode::Down);
     driver.key(KeyCode::Down);
     assert_shows(&driver, "›   ◆ steady.toml is broken");

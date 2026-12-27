@@ -849,6 +849,12 @@ impl App {
                 if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
                     self.last_input = self.now;
                 }
+                if moves_the_user(&event)
+                    && let Some(thread) = &mut self.thread
+                {
+                    // Having gone on to something else, the user isn't taken back to it.
+                    thread.sought_request = None;
+                }
                 let mut effects = self.tty_event(event);
                 // Any of them may have changed how much of the conversation shows.
                 self.clamp_scroll();
@@ -1097,7 +1103,9 @@ impl App {
                     if self.subagent_views() < views {
                         self.lose_subagent_view();
                     }
-                    return self.load_missing_starts().into_iter().collect();
+                    let mut effects: Vec<_> = self.load_missing_starts().into_iter().collect();
+                    effects.extend(self.go_to_request());
+                    return effects;
                 }
             }
             ClientEvent::ThreadLogPage {
@@ -1110,6 +1118,7 @@ impl App {
                     self.keep_cursor_on_screen();
                     let mut effects: Vec<_> = self.go_on_seeking().into_iter().collect();
                     effects.extend(self.load_missing_starts());
+                    effects.extend(self.go_to_request());
                     return effects;
                 }
             }
@@ -1120,6 +1129,7 @@ impl App {
                 if let Some(thread) = self.subscriber(subscription_id) {
                     thread.older.loading = false;
                     thread.stop_seeking();
+                    thread.sought_request = None;
                     self.fail(format!("Earlier items can't be loaded: {}", error.message));
                 }
             }
@@ -1859,6 +1869,7 @@ impl App {
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),
+            Action::EditInEditor => return self.edit_selected_file(),
             Action::Find if self.focus == Focus::Conversation => self.start_find(),
             Action::FindNext => return self.step_find(true).into_iter().collect(),
             Action::FindPrevious => return self.step_find(false).into_iter().collect(),
@@ -2164,6 +2175,19 @@ impl App {
         };
         let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
+    }
+}
+
+/// Whether the event is the user doing something, rather than letting go of it or passing over.
+fn moves_the_user(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => key.kind != KeyEventKind::Release,
+        Event::Mouse(mouse) => !matches!(
+            mouse.kind,
+            MouseEventKind::Moved | MouseEventKind::Drag(_) | MouseEventKind::Up(_)
+        ),
+        Event::Paste(_) => true,
+        _ => false,
     }
 }
 
