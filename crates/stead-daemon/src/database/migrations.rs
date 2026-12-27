@@ -536,16 +536,18 @@ pub const MIGRATIONS: &[&str] = &[
         owned_since INTEGER,
         -- What the forge last said about it (`Item`), as JSON, once it has.
         item TEXT,
-        -- Whether an owned pull request closed, and the Thread's others are still to be looked at.
-        is_newly_closed INTEGER NOT NULL DEFAULT 0,
         UNIQUE (thread_id, repository, kind, number)
     ) STRICT;
 
     -- When the Thread was archived (Unix time in milliseconds), or NULL while it is active.
     ALTER TABLE threads ADD COLUMN archived_at INTEGER;
-    -- When the last open pull request that the Thread owns merged or closed (Unix time in
-    -- milliseconds), while the Thread is still to be archived for that.
+    -- When a pull request that the Thread owns last merged or closed (Unix time in milliseconds),
+    -- while the Thread is still to be archived for that. It isn't as long as it owns an open one.
     ALTER TABLE threads ADD COLUMN pull_requests_closed_at INTEGER;
+    -- The last branch that Steady saw the Thread on, and since when it has been on it (Unix time in
+    -- milliseconds).
+    ALTER TABLE threads ADD COLUMN branch TEXT;
+    ALTER TABLE threads ADD COLUMN branch_since INTEGER;
 ",
 ];
 

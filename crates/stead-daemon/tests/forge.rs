@@ -247,11 +247,19 @@ impl Running<'_> {
         status.pull_request
     }
 
+    /// Waits until Steady knows that the Thread is on a branch.
+    fn on_branch(&self, thread: &Thread, branch: &str) {
+        wait_for("the branch", || {
+            let status: GitStatusRecord = self.record(GIT_STATUS_RECORD_KIND, thread)?;
+            (status.branch.as_deref() == Some(branch)).then_some(())
+        });
+    }
+
     /// When the Thread's last open owned pull request closed, if it is to be archived for that.
     fn to_archive(&self, thread: &Thread) -> Option<Timestamp> {
         let database = self.steady.database();
         database
-            .read(|connection| db_threads::pull_requests_closed_at(connection, &thread.id))
+            .read(|connection| links::pull_requests_closed_at(connection, &thread.id))
             .unwrap()
     }
 
@@ -651,7 +659,18 @@ fn a_thread_is_archived_only_for_the_last_open_pull_request_that_it_owns() {
     steady.card_in(&thread, 3, PullRequestState::Merged);
     assert_eq!(steady.to_archive(&thread), closed_at);
 
-    // So does opening one again.
+    // One that had merged before the owner linked it, or that isn't there, only does so until it is
+    // clear that it isn't open.
+    world.github.open(REPO, 5, "stranger:five");
+    world.github.merge(REPO, 5, "2023-11-14T22:00:00Z");
+    for number in [5, 405] {
+        steady.link_by_hand(&thread, &url(number));
+        wait_for("the archive that was due already", || {
+            (steady.to_archive(&thread) == closed_at).then_some(())
+        });
+    }
+
+    // Opening one again takes it back too.
     let reopened = json!({ "state": "open", "closed_at": null });
     world.github.change(REPO, 2, reopened);
     steady.pass(1);
@@ -725,6 +744,52 @@ fn a_worktree_that_moves_on_to_another_branch_still_owns_its_pull_request() {
     steady.pass(1);
     steady.card_in(&thread, 2, PullRequestState::Merged);
     assert_eq!(steady.to_archive(&thread), None);
+}
+
+#[test]
+fn a_close_from_before_the_thread_owned_the_pull_request_never_archives_it() {
+    let world = World::new();
+    let steady = world.start_with_project();
+    let thread = steady.create_on("feat/mine");
+    let linked = steady.create_in_checkout();
+    steady.add_marker();
+    steady.on_branch(&thread, "feat/mine");
+    world.github.open(REPO, 1, "soodoh:develop");
+    steady.link_by_agent(&linked, 1);
+    steady.card_in(&linked, 1, PullRequestState::Open);
+
+    // As far as Steady knows, this one is still open when the owner links it.
+    world.github.open(REPO, 3, "stranger:three");
+    steady.link_by_agent(&linked, 3);
+    steady.card_in(&linked, 3, PullRequestState::Open);
+    world.github.merge(REPO, 3, "2023-11-14T22:00:00Z");
+    steady.link_by_hand(&linked, &url(3));
+
+    // This one merges after the Threads were created, but before they have it as their own.
+    world.github.merge(REPO, 1, "2023-11-14T22:20:00Z");
+    world.home.advance_clock(20 * MINUTE);
+    steady.link_by_hand(&linked, &url(1));
+    git(Path::new(&thread.cwd), &["checkout", "-q", "-b", "develop"]);
+    for (thread, number) in [(&thread, 1), (&linked, 1), (&linked, 3)] {
+        assert!(
+            steady
+                .card_in(thread, number, PullRequestState::Merged)
+                .owned
+        );
+    }
+    for thread in [&thread, &linked] {
+        assert_eq!(steady.to_archive(thread), None);
+    }
+
+    // Its own branch still counts, even when Steady never saw the pull request open.
+    git(Path::new(&thread.cwd), &["checkout", "-q", "feat/mine"]);
+    steady.on_branch(&thread, "feat/mine");
+    world.github.open(REPO, 2, "soodoh:feat/mine");
+    world.github.merge(REPO, 2, "2023-11-14T23:00:00Z");
+    steady.pass(1);
+    steady.card_in(&thread, 2, PullRequestState::Merged);
+    let closed_at = Some(at("2023-11-14T23:00:00.000Z"));
+    assert_eq!(steady.to_archive(&thread), closed_at);
 }
 
 #[test]

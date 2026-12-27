@@ -28,7 +28,6 @@ use super::threads::get_optional_timestamp;
 use super::{WriteTx, environment_index, json, threads, worktrees};
 use crate::forge::{Item, LinkKind, PullRequest, Reference, Repository};
 use crate::git_status;
-use crate::threads::index::created_at_from_id;
 
 /// Who linked something to a Thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,9 +50,6 @@ pub struct StoredLink {
     pub owned_since: Option<Timestamp>,
     /// What the forge last said about it, once it has.
     pub item: Option<Item>,
-    /// Whether it closed, and [`check_last_closed`] is still to look at the Thread's
-    /// others.
-    is_newly_closed: bool,
 }
 
 impl StoredLink {
@@ -88,14 +84,6 @@ pub fn link(
         to_sql(reference.number),
         is_owned.then(|| now.unix_millis()),
     ])?;
-    let is_closed = |link: &StoredLink| link.pull_request().is_some_and(|it| !it.is_open());
-    if is_owned
-        && !of_thread(tx, thread_id)?
-            .iter()
-            .any(|link| link.reference == *reference && is_closed(link))
-    {
-        threads::pull_requests_reopened(tx, thread_id)?;
-    }
     publish(tx, thread_id, now)
 }
 
@@ -106,7 +94,7 @@ pub fn of_thread(
 ) -> rusqlite::Result<Vec<StoredLink>> {
     connection
         .prepare_cached(
-            "SELECT id, repository, kind, number, is_on_branch, owned_since, item, is_newly_closed
+            "SELECT id, repository, kind, number, is_on_branch, owned_since, item
              FROM thread_links WHERE thread_id = ?1 ORDER BY id",
         )?
         .query_map([thread_id.as_str()], decode)?
@@ -131,9 +119,9 @@ pub struct BranchNews {
     pub pull_requests: Vec<Reference>,
 }
 
-/// Records what the forge says about a Thread. If that is that the last open pull request which the
-/// Thread owns has merged or closed, and `archives_on_close`, the Thread is
-/// [to be archived](threads::pull_requests_closed).
+/// Records what the forge says about a Thread. If that is that a pull request which the Thread owns
+/// has merged or closed, and `archives_on_close`, the Thread is to be archived once
+/// [none is open](pull_requests_closed_at).
 pub fn record(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -158,10 +146,9 @@ pub fn record(
     }
     for (reference, item) in news.items {
         if let Some(link) = links.iter().find(|link| link.reference == reference) {
-            set_item(tx, link, item)?;
+            set_item(tx, thread_id, link, item, archives_on_close)?;
         }
     }
-    check_last_closed(tx, thread_id, archives_on_close, now)?;
     publish(tx, thread_id, now)
 }
 
@@ -178,11 +165,15 @@ fn set_on_branch(
     pull_requests: &[Reference],
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    // One that had closed before there was a Thread is no news to it.
-    let owned_since = worktrees::of_thread(tx, thread_id)?.map(|_| {
-        let created_at = created_at_from_id(thread_id.as_str());
-        created_at.unwrap_or(now).unix_millis()
-    });
+    // One that had closed before the Thread came to the branch is no news to it.
+    let owned_since = match worktrees::of_thread(tx, thread_id)? {
+        Some(_) => Some(
+            threads::branch_since(tx, thread_id)?
+                .unwrap_or(now)
+                .unix_millis(),
+        ),
+        None => None,
+    };
     tx.prepare_cached("UPDATE thread_links SET is_on_branch = 0 WHERE thread_id = ?1")?
         .execute([thread_id.as_str()])?;
     for reference in pull_requests {
@@ -210,61 +201,57 @@ fn set_on_branch(
 }
 
 /// Records what the forge says about what `link` leads to.
-fn set_item(tx: &mut WriteTx<'_>, link: &StoredLink, mut item: Item) -> rusqlite::Result<()> {
+fn set_item(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    link: &StoredLink,
+    mut item: Item,
+    archives_on_close: bool,
+) -> rusqlite::Result<()> {
     // What it was when the login could still see it is better than nothing.
     if item == Item::Missing && link.item.is_some() {
         return Ok(());
     }
-    let mut is_newly_closed = link.is_newly_closed;
     if let Item::PullRequest(pull_request) = &mut item {
         let before = link.pull_request();
         if pull_request.is_open() {
-            is_newly_closed = false;
             // What it last was is better than nothing.
             if pull_request.readiness.is_none() {
                 pull_request.readiness = before.and_then(|before| before.readiness.clone());
             }
-        } else if let Some(owned_since) = link.owned_since {
-            is_newly_closed |= match before {
-                Some(before) => before.is_open(),
-                // It can have opened and closed between two looks.
-                None => pull_request.closed_at.is_some_and(|at| at >= owned_since),
-            };
+        // It can have opened and closed between two looks, but it counts only if it closed while
+        // the Thread owned it.
+        } else if before.is_none_or(PullRequest::is_open)
+            && let (Some(owned_since), Some(closed_at)) = (link.owned_since, pull_request.closed_at)
+            && closed_at >= owned_since
+        {
+            if archives_on_close {
+                threads::pull_request_closed(tx, thread_id, closed_at)?;
+            } else {
+                threads::forget_closed_pull_requests(tx, thread_id)?;
+            }
         }
     }
-    tx.prepare_cached("UPDATE thread_links SET item = ?2, is_newly_closed = ?3 WHERE id = ?1")?
-        .execute(params![link.id, json::encode(&item)?, is_newly_closed])?;
+    tx.prepare_cached("UPDATE thread_links SET item = ?2 WHERE id = ?1")?
+        .execute(params![link.id, json::encode(&item)?])?;
     Ok(())
 }
 
-/// Looks whether a pull request that newly closed was the last open one that the Thread owns.
-fn check_last_closed(
-    tx: &mut WriteTx<'_>,
+/// The hook for auto-archive: when the last open pull request that a Thread owns merged or closed,
+/// while the Thread is still to be archived for that. It is `None` as long as the Thread owns one
+/// that is open, or that may be because the forge hasn't said yet.
+pub fn pull_requests_closed_at(
+    connection: &Connection,
     thread_id: &ThreadId,
-    archives_on_close: bool,
-    now: Timestamp,
-) -> rusqlite::Result<()> {
-    let mut owned = of_thread(tx, thread_id)?;
-    owned.retain(|link| link.owned_since.is_some());
-    let is_open = |link: &StoredLink| link.pull_request().is_some_and(PullRequest::is_open);
-    if owned.iter().any(is_open) {
-        threads::pull_requests_reopened(tx, thread_id)?;
-    } else if owned.iter().any(|link| link.item.is_none()) {
-        // It may be open, so this waits until the forge has said.
-        return Ok(());
-    } else if archives_on_close {
-        let closed = owned.iter().filter(|link| link.is_newly_closed);
-        let closed_at = closed.map(|link| {
-            let closed_at = link.pull_request().and_then(|closed| closed.closed_at);
-            closed_at.unwrap_or(now)
-        });
-        if let Some(closed_at) = closed_at.max() {
-            threads::pull_requests_closed(tx, thread_id, closed_at)?;
-        }
+) -> rusqlite::Result<Option<Timestamp>> {
+    let may_be_open = |link: &StoredLink| {
+        link.owned_since.is_some()
+            && (link.item.is_none() || link.pull_request().is_some_and(PullRequest::is_open))
+    };
+    if of_thread(connection, thread_id)?.iter().any(may_be_open) {
+        return Ok(None);
     }
-    tx.prepare_cached("UPDATE thread_links SET is_newly_closed = 0 WHERE thread_id = ?1")?
-        .execute([thread_id.as_str()])?;
-    Ok(())
+    threads::last_pull_request_closed_at(connection, thread_id)
 }
 
 /// Publishes a Thread's links to the Environment index, and the badge on its `git_status` record.
@@ -434,6 +421,5 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<StoredLink> {
         is_on_branch: row.get(4)?,
         owned_since: get_optional_timestamp(row, 5)?,
         item: json::get_optional(row, 6)?,
-        is_newly_closed: row.get(7)?,
     })
 }

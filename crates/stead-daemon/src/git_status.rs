@@ -482,6 +482,11 @@ impl MonitorState {
                 if !exists {
                     continue;
                 }
+                if let TargetKey::Thread(id) = &key
+                    && let Some(branch) = status.as_ref().and_then(|it| it.branch.as_deref())
+                {
+                    db_threads::set_branch(tx, id, branch, now)?;
+                }
                 apply_status(tx, key.as_str(), status, now)?;
             }
             Ok(())

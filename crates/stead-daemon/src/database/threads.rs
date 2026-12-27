@@ -16,6 +16,7 @@ use super::{
     WriteTx, environment_index, get_timestamp, json, links, open_items, terminals, worktrees,
 };
 use crate::needs_you::{self, Owner};
+use crate::threads::index::created_at_from_id;
 
 /// A Thread together with the Steady-side metadata carried in its Environment index record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,7 +287,7 @@ pub fn read_watermark(
 }
 
 /// Archives a Thread, or makes it active again. Either way, it no longer waits to be archived for
-/// its [pull requests](pull_requests_closed).
+/// its [pull requests](pull_request_closed).
 pub fn set_archived_at(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -302,37 +303,80 @@ pub fn set_archived_at(
     Ok(())
 }
 
-/// The hook for a Thread whose last open Owned pull request merged or closed at `closed_at`, where
-/// `archive.on_pr_close` is on: the Thread is to be archived for it. That is recorded here, so it
-/// survives a restart while the Thread is busy. An archived Thread has nothing to wait for.
-pub fn pull_requests_closed(
+/// Records that a pull request which a Thread owns merged or closed at `closed_at`, where
+/// `archive.on_pr_close` is on. The Thread is to be archived for it once it owns no open one, which
+/// [`links::pull_requests_closed_at`] says. This survives a restart, so that the archive can wait.
+/// An archived Thread has nothing to wait for.
+pub fn pull_request_closed(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     closed_at: Timestamp,
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(
-        "UPDATE threads SET pull_requests_closed_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
+        "UPDATE threads SET pull_requests_closed_at = max(ifnull(pull_requests_closed_at, ?2), ?2)
+         WHERE id = ?1 AND archived_at IS NULL",
     )?
     .execute(params![thread_id.as_str(), closed_at.unix_millis()])?;
     Ok(())
 }
 
-/// Takes back [`pull_requests_closed`], because the Thread owns a pull request again that is open,
-/// or may be.
-pub fn pull_requests_reopened(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+/// Has a Thread not be archived for the pull requests that have closed so far.
+pub fn forget_closed_pull_requests(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<()> {
     tx.prepare_cached("UPDATE threads SET pull_requests_closed_at = NULL WHERE id = ?1")?
         .execute([thread_id.as_str()])?;
     Ok(())
 }
 
-/// When a Thread's last open Owned pull request merged or closed, while the Thread is still to be
-/// archived for that.
-pub fn pull_requests_closed_at(
+/// When a pull request that a Thread owns last merged or closed, as [`pull_request_closed`] has it.
+pub(super) fn last_pull_request_closed_at(
     connection: &Connection,
     thread_id: &ThreadId,
 ) -> rusqlite::Result<Option<Timestamp>> {
     connection
         .prepare_cached("SELECT pull_requests_closed_at FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| get_optional_timestamp(row, 0))
+        .optional()
+        .map(Option::flatten)
+}
+
+/// Records the branch that a Thread is on. While it stays there, the time that Steady first saw it
+/// there stays too. For the branch that its Worktree was made with, that is when the Thread was
+/// created.
+pub fn set_branch(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    branch: &str,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let before: Option<Option<String>> = tx
+        .prepare_cached("SELECT branch FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+        .optional()?;
+    let since = match before {
+        Some(Some(before)) if before == branch => return Ok(()),
+        Some(None)
+            if worktrees::of_thread(tx, thread_id)?
+                .is_some_and(|worktree| worktree.branch == branch) =>
+        {
+            created_at_from_id(thread_id.as_str()).unwrap_or(now)
+        }
+        _ => now,
+    };
+    tx.prepare_cached("UPDATE threads SET branch = ?2, branch_since = ?3 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), branch, since.unix_millis()])?;
+    Ok(())
+}
+
+/// Since when a Thread has been on the branch that it is on, as [`set_branch`] has it.
+pub fn branch_since(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<Timestamp>> {
+    connection
+        .prepare_cached("SELECT branch_since FROM threads WHERE id = ?1")?
         .query_row([thread_id.as_str()], |row| get_optional_timestamp(row, 0))
         .optional()
         .map(Option::flatten)
