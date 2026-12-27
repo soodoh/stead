@@ -2936,6 +2936,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
  "vt100",
 ]

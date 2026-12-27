@@ -35,6 +35,7 @@ pub mod harness_sessions;
 pub mod holders;
 mod identity;
 mod json;
+pub mod links;
 mod migrations;
 pub mod needs_you;
 pub mod open_items;

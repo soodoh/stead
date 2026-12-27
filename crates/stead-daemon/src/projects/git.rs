@@ -2,6 +2,7 @@
 //! worktrees to the main repository path, extracting and normalising remote URLs, parsing clone
 //! sources, and cloning repositories. `run_cancellable` also runs other programs.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -417,6 +418,67 @@ pub fn remote_url(repo: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// The repositories, as [normalised URLs](normalize_remote_url), that a pull request for a branch
+/// can involve.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchRemotes {
+    /// Where the pull request is: `upstream`, `origin` or, without those, the one that the branch
+    /// tracks.
+    pub base: Option<String>,
+    /// Where the branch can have been pushed to: the remotes that git is told to push or pull it
+    /// at, and `origin`.
+    pub heads: Vec<String>,
+}
+
+/// Reads the remotes of `branch` from the git config of `dir`.
+pub fn branch_remotes(
+    dir: &Path,
+    branch: &str,
+    upgrader: Option<&Upgrader>,
+) -> io::Result<BranchRemotes> {
+    let mut command = git_command(None);
+    command.arg("-C").arg(dir).args([
+        "config",
+        "-z",
+        "--get-regexp",
+        r"^(remote\..*\.url|remote\.pushdefault|branch\..*\.(push)?remote)$",
+    ]);
+    let output = output_guarded(&mut command, upgrader)?;
+    // Git ends with 1 when nothing matches.
+    if !output.status.success() && output.status.code() != Some(1) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(redact_credentials(stderr.trim())));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A later value replaces an earlier one, as `git config --get` has it.
+    let config: HashMap<&str, &str> = stdout
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\n'))
+        .collect();
+    // A branch can name a URL instead of a remote, as `gh pr checkout` has it do for a fork.
+    let url = |remote: &str| {
+        let named = config.get(&*format!("remote.{remote}.url"));
+        normalize_remote_url(named.copied().unwrap_or(remote))
+    };
+    let tracked = config.get(&*format!("branch.{branch}.remote")).copied();
+    let pushed_to = [
+        config.get(&*format!("branch.{branch}.pushremote")).copied(),
+        config.get("remote.pushdefault").copied(),
+        tracked,
+        Some("origin"),
+    ];
+    let mut heads = Vec::new();
+    for head in pushed_to.into_iter().flatten().filter_map(url) {
+        if !heads.contains(&head) {
+            heads.push(head);
+        }
+    }
+    let base = url("upstream")
+        .or_else(|| url("origin"))
+        .or_else(|| tracked.and_then(url));
+    Ok(BranchRemotes { base, heads })
 }
 
 /// Reads `remote.<name>.url` directly from git config so machine-local `url.*.insteadOf` rules
