@@ -837,7 +837,10 @@ fn a_worktree_that_is_made_again_is_set_up_again() {
     let thread = world.create(&client, new_worktree(None, None));
     let installed = Path::new(&thread.cwd).join("installed");
     wait_for("the setup", || installed.exists().then_some(()));
-    let first = setup_tabs(&steady, &thread);
+    // The command can be done before its Tab is there.
+    let first = wait_for("the setup Tab", || {
+        Some(setup_tabs(&steady, &thread)).filter(|tabs| !tabs.is_empty())
+    });
     wait_for("its end", || {
         let read = |connection: &_| db_terminals::get(connection, &first[0]);
         let terminal = steady.database().read(read).unwrap().unwrap();
