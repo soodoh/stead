@@ -35,6 +35,16 @@ C-z <                   Move the Tab left
 C-z >                   Move the Tab right
 C-z [, C-z Enter        Copy mode, in a Terminal or the conversation
 C-z E                   Open the scrollback in $EDITOR
+C-z o                   Next Pane
+C-z Tab                 Back to the last Pane
+C-z H                   Swap with the Pane on the left
+C-z J                   Swap with the Pane below
+C-z K                   Swap with the Pane above
+C-z L                   Swap with the Pane on the right
+C-z !                   Move the Pane to a new Tab
+C-z T                   Rename the Tab
+C-z X                   Close the Tab
+C-z r                   Resize Panes
 C-z ' 1                 Go to Thread 1
 C-z ' 2                 Go to Thread 2
 C-z ' 3                 Go to Thread 3
@@ -44,6 +54,13 @@ C-z ' 6                 Go to Thread 6
 C-z ' 7                 Go to Thread 7
 C-z ' 8                 Go to Thread 8
 C-z ' 9                 Go to Thread 9
+C-z 1                   Go to Tab 1
+C-z 4                   Go to Tab 4
+C-z 5                   Go to Tab 5
+C-z 6                   Go to Tab 6
+C-z 7                   Go to Tab 7
+C-z 8                   Go to Tab 8
+C-z 9                   Go to Tab 9
 
 [sidebar]
 C-x C-c                 Quit; Steady keeps running
@@ -120,6 +137,17 @@ C-\ C-n                 Leave the Terminal for the composer
 R, Enter                Restart the Terminal
 x                       Close the Terminal
 C-\ C-n                 Leave the Terminal for the composer
+
+[resize]
+h                       Move the border left
+j                       Move the border down
+k                       Move the border up
+l                       Move the border right
+H                       Move the border 5 cells left
+J                       Move the border 5 cells down
+K                       Move the border 5 cells up
+L                       Move the border 5 cells right
+Esc, Enter              Leave resize mode
 
 [composer.emacs]
 C-o                     Thread options
