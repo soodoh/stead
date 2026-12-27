@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::capabilities::{AccessLevel, Capabilities};
-use crate::command::{CommandId, ContentBlock};
+use crate::command::{Command, CommandId, ContentBlock};
 use crate::id::string_id;
 use crate::request::{ApprovalOption, Question, RequestId};
 use crate::time::Timestamp;
@@ -497,6 +497,16 @@ pub enum EventKind {
         steer: CommandId,
         /// Whether it was withdrawn in time.
         outcome: WithdrawalOutcome,
+    },
+    /// The Harness refused a message for now, such as while it compacts the context, and has nothing
+    /// of it. Steady keeps it and sends it again, as a new command. The adapter holds that one back
+    /// until the Harness should take it.
+    ///
+    /// A message that the Harness refuses for good is over instead: see
+    /// [`UserMessage`](Self::UserMessage).
+    MessageRefused {
+        /// The command that sent the message.
+        command: Command,
     },
     /// An assistant message started streaming.
     AssistantMessageStarted {

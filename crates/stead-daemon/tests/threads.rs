@@ -119,6 +119,7 @@ fn accepted_message(id: ItemId, text: &str) -> Item {
             text: text.to_owned(),
             attachments: Vec::new(),
             withdrawn: false,
+            sender: None,
         },
     }
 }

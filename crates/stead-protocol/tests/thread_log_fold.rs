@@ -11,10 +11,10 @@ use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, ApprovalOption, ApprovalOptionId, ApprovalOptionKind,
     Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId, Entry, EntryBody, HandoffReason,
     HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
-    ItemStatus, Items, NoticeLevel, Origin, Patch, ProfileSlug, ProfileSwitch, PromptAnswer,
-    PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution, RewindId, SubagentId,
-    ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnCause, TurnId,
-    TurnOutcome, fold,
+    ItemStatus, Items, MessageSender, NoticeLevel, Origin, Patch, ProfileSlug, ProfileSwitch,
+    PromptAnswer, PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution, RewindId,
+    SteadReason, SteadReasonKind, SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus,
+    ToolCallId, ToolKind, TurnCause, TurnId, TurnOutcome, fold,
 };
 
 fn item(id: &str, kind: ItemKind) -> Item {
@@ -482,6 +482,7 @@ fn only_a_user_message_can_be_withdrawn() {
         text: "Stop that".to_owned(),
         attachments: Vec::new(),
         withdrawn,
+        sender: None,
     };
     let items = fold_bodies(vec![
         create(item("message", message(false))),
@@ -813,11 +814,13 @@ fn m1_item_kind() -> impl Strategy<Value = ItemKind> {
                 ],
                 0..3,
             ),
+            prop::option::of(sender()),
         )
-            .prop_map(|(text, attachments)| ItemKind::UserMessage {
+            .prop_map(|(text, attachments, sender)| ItemKind::UserMessage {
                 text,
                 attachments,
                 withdrawn: false,
+                sender,
             }),
         text().prop_map(|text| ItemKind::AssistantMessage { text }),
         text().prop_map(|text| ItemKind::Reasoning { text }),
@@ -846,6 +849,17 @@ fn m1_item_kind() -> impl Strategy<Value = ItemKind> {
                 status,
             }),
     ]
+}
+
+fn sender() -> impl Strategy<Value = MessageSender> {
+    let kind = prop_oneof![
+        Just(SteadReasonKind::InterruptedTurn),
+        Just(SteadReasonKind::LostBackgroundWork),
+        Just(SteadReasonKind::Unknown("moon_phase".to_owned())),
+    ];
+    let threads = prop::collection::vec(text().prop_map(ThreadId::new), 0..3);
+    let reason = (kind, threads).prop_map(|(kind, threads)| SteadReason { kind, threads });
+    prop::collection::vec(reason, 0..3).prop_map(|reasons| MessageSender::Stead { reasons })
 }
 
 fn status() -> impl Strategy<Value = ItemStatus> {

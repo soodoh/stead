@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use stead_protocol::thread::Thread;
-use stead_protocol::thread_log::{Item, ItemId, ItemKind, ItemStatus};
+use stead_protocol::thread_log::{Item, ItemId, ItemKind, ItemStatus, MessageSender};
 
 use crate::text::{kind_name, one_line, outcome_name, printable, status_name, wire_name};
 
@@ -51,9 +51,16 @@ impl Transcript {
                 self.once(&mut out, item, &format!("turn: {}", outcome_name(*outcome)));
             }
             ItemKind::UserMessage {
-                text, withdrawn, ..
+                text,
+                withdrawn,
+                sender,
+                ..
             } => {
-                self.stream(&mut out, item, "user", text);
+                let label = match sender {
+                    None => "user",
+                    Some(MessageSender::Stead { .. }) => "stead",
+                };
+                self.stream(&mut out, item, label, text);
                 // A message arrives whole, so its line ends now.
                 out.push_str(self.finish());
                 let status = withdrawn.then_some(ItemStatus::Stopped);

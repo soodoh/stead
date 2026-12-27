@@ -18,7 +18,7 @@ use crate::database::outbox::{self, Input, Keep};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, threads};
 use crate::mapper::{
-    self, MappedEntry, MappingState, ModeUpdate, ModelUpdate, RequestChange, StateUpdates,
+    self, MappedEntry, MappingState, ModeUpdate, ModelUpdate, RequestChange, Resent, StateUpdates,
 };
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
@@ -266,6 +266,12 @@ fn apply_updates(
     for command_id in &updates.withdrawn {
         // The next process mustn't get it.
         outbox::remove(tx, command_id)?;
+    }
+    for Resent { refused, command } in &updates.resent {
+        // The holder may not have said yet that it wrote the first one, which must not go to another
+        // process as well.
+        outbox::remove(tx, refused)?;
+        outbox::push(tx, thread_id, command)?;
     }
     queue::put_back(tx, thread_id, &updates.requeued, now)?;
     if updates.withdrawal_settled {

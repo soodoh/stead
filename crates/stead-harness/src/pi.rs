@@ -51,6 +51,14 @@
 //!   image can hold that up. In between, `clear_queue` gives back messages that the agent reads all
 //!   the same. A withdrawal waits until the model answers. Messages that pi gave back in between
 //!   after all are sent again only then, without the ones that pi has announced.
+//!
+//! # Refused messages
+//!
+//! pi refuses a prompt while it compacts the context because somebody asked for that, such as an
+//! extension, and while it summarizes a branch. The adapter holds messages back during such a
+//! compaction, but one can cross with its start. Steady then gets it back, with
+//! [`EventKind::MessageRefused`], and gives it to the adapter again. The wire shows nothing of a
+//! branch summary, so after a refusal for one, messages wait a moment before pi is tried again.
 
 mod dialog;
 mod launch;
@@ -166,7 +174,27 @@ pub struct PiAdapter {
     /// to resume. A Turn made up for an untaken message leaves this `false`.
     #[serde(default)]
     session_saved: bool,
+    /// Why pi refuses messages at the moment, if it does.
+    #[serde(default)]
+    refusal: Option<Refusal>,
 }
+
+/// Something pi does that makes it refuse messages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Refusal {
+    /// A compaction that somebody asked for, whose end pi announces.
+    Compacting,
+    /// Something that the wire doesn't show, so pi is tried again.
+    Unseen {
+        /// When. It is set by the first tick after pi refused.
+        retry_at: Option<ClockTick>,
+    },
+}
+
+/// How long to wait before a message that pi refused is sent again, if pi doesn't announce when it
+/// takes messages again.
+const REFUSAL_PATIENCE: Duration = Duration::from_secs(1);
 
 /// How long an interrupt or a withdrawal waits for pi to acknowledge what it was sent. pi takes
 /// milliseconds, unless an extension holds it up.
@@ -474,6 +502,7 @@ impl PiAdapter {
             due_abort: None,
             answer_deadline: None,
             session_saved: false,
+            refusal: None,
         };
         adapter.request_own(Request::State, |id| json!({"id": id, "type": "get_state"}));
         adapter
@@ -620,13 +649,21 @@ impl PiAdapter {
                     self.emit(None, EventKind::TitleChanged { title });
                 }
             }
+            WireEvent::CompactionStart { reason } => {
+                if reason == wire::REQUESTED_COMPACTION {
+                    self.refusal = Some(Refusal::Compacting);
+                }
+            }
             WireEvent::CompactionEnd {
                 reason,
                 result,
                 error_message,
             } => {
-                // One that was asked for belongs to no Turn, and is answered with the same error.
-                if reason != "manual" {
+                if reason == wire::REQUESTED_COMPACTION {
+                    self.refusal = None;
+                } else {
+                    // One that was asked for belongs to no Turn, and is answered with the same
+                    // error.
                     let usage = result.and_then(|mut result| Some(result.get_mut("usage")?.take()));
                     self.usage.add(usage);
                     if let Some(error) = error_message {
@@ -671,7 +708,6 @@ impl PiAdapter {
             WireEvent::TurnStart
             | WireEvent::AutoRetryEnd
             | WireEvent::BashExecutionUpdate
-            | WireEvent::CompactionStart
             | WireEvent::EntryAppended
             | WireEvent::SummarizationRetryAttemptStart
             | WireEvent::SummarizationRetryFinished
@@ -775,6 +811,16 @@ impl PiAdapter {
                 }
             }
         }
+        let is_for_now = |error: &String| self.refusal.is_some() || wire::refuses_for_now(error);
+        let mut is_interrupted = false;
+        if result.as_ref().is_err_and(is_for_now) {
+            self.refusal
+                .get_or_insert(Refusal::Unseen { retry_at: None });
+            is_interrupted = self.interrupted.contains(&self.prompts[at].command_id);
+            if !is_interrupted {
+                return self.give_back(at);
+            }
+        }
         // It never gets to the model, so it gets a Turn of its own.
         let prompt = self.prompts.remove(at);
         self.release_held(None);
@@ -793,8 +839,29 @@ impl PiAdapter {
             Err(error) if in_turn => {
                 self.notice(NoticeLevel::Error, format!("pi refused a message: {error}"));
             }
+            Err(_) if is_interrupted => self.end_turn(TurnOutcome::Interrupted),
             Err(error) => self.end_turn(TurnOutcome::Failed { error }),
         }
+    }
+
+    /// Gives the prompt at this index, which pi has nothing of, back to Steady to send again.
+    fn give_back(&mut self, at: usize) {
+        let prompt = self.prompts.remove(at);
+        if prompt.from_extension {
+            return self.returned.push(prompt);
+        }
+        let mut withdrawals = self.withdrawals.iter();
+        if withdrawals.any(|withdrawal| withdrawal.steer == prompt.command_id) {
+            return self.finish_withdrawal(prompt.command_id, WithdrawalOutcome::Withdrawn);
+        }
+        let content = prompt.content;
+        let body = if prompt.steer {
+            CommandBody::Steer { content }
+        } else {
+            CommandBody::Prompt { content }
+        };
+        let command = Command::new(prompt.command_id, body);
+        self.emit(None, EventKind::MessageRefused { command });
     }
 
     fn handle_request_response(&mut self, request: Request, result: Result<Value, String>) {
@@ -1439,6 +1506,7 @@ impl PiAdapter {
     fn takes_messages(&self) -> bool {
         let mut withdrawals = self.withdrawals.iter();
         self.exclusive.is_none()
+            && self.refusal.is_none()
             && !self.interrupting
             && !self.awaits_interrupted_start()
             && withdrawals.all(|w| w.asked || self.is_overdue(&w.steer))
@@ -1864,8 +1932,8 @@ impl Adapter for PiAdapter {
         self.session_saved
     }
 
-    /// Withdraws the dialogs that pi has stopped waiting for, and stops waiting for messages that
-    /// pi takes too long to acknowledge.
+    /// Withdraws the dialogs that pi has stopped waiting for, stops waiting for messages that pi
+    /// takes too long to acknowledge, and tries again whether pi still refuses them.
     fn tick(&mut self, now: ClockTick) {
         if self.is_held_up() {
             let deadline = self.answer_deadline;
@@ -1875,6 +1943,13 @@ impl Adapter for PiAdapter {
                 for prompt in &mut self.prompts {
                     prompt.is_overdue |= !prompt.answered;
                 }
+                self.send_deferred();
+            }
+        }
+        if let Some(Refusal::Unseen { retry_at }) = &mut self.refusal {
+            *retry_at = retry_at.or_else(|| now.checked_add(REFUSAL_PATIENCE));
+            if retry_at.is_some_and(|retry_at| retry_at <= now) {
+                self.refusal = None;
                 self.send_deferred();
             }
         }
@@ -1900,11 +1975,16 @@ impl Adapter for PiAdapter {
         let answer = self
             .is_held_up()
             .then(|| self.answer_deadline.unwrap_or(AT_ONCE));
+        let retry = match self.refusal {
+            Some(Refusal::Unseen { retry_at }) => Some(retry_at.unwrap_or(AT_ONCE)),
+            Some(Refusal::Compacting) | None => None,
+        };
         self.dialogs
             .iter()
             .filter(|open| open.ask.timeout().is_some())
             .map(|open| open.expires_at.unwrap_or(AT_ONCE))
             .chain(answer)
+            .chain(retry)
             .min()
     }
 

@@ -37,12 +37,13 @@ use stead_protocol::thread_log::limit::{TextBudget, cut_new_item, cut_patch};
 use stead_protocol::thread_log::{
     self as log, ApprovalAnswer, ApprovalDecision, ApprovalOptionId, ChoiceId, EntryBody,
     HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
-    ItemStatus, Origin, Patch, PromptDefault, PromptId, QuestionAnswer, QuestionChoice,
-    QuestionPrompt, Resolution, SubagentId, Todo, TodoStatus, TurnCause, TurnId,
+    ItemStatus, MessageSender, Origin, Patch, PromptDefault, PromptId, QuestionAnswer,
+    QuestionChoice, QuestionPrompt, Resolution, SubagentId, Todo, TodoStatus, TurnCause, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::harnesses::adapter::wire_access_level;
+use crate::threads::stead_messages::OPENING;
 
 /// What the mapper remembers about one Thread between events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +73,13 @@ pub struct MappingState {
     /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
     /// sends each.
     accepted: BTreeMap<CommandId, ItemId>,
+    /// The last message that Stead sent of its own accord. It is only sent when no other message
+    /// waits, so if it still does, the next Turn is for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from_stead: Option<ItemId>,
+    /// Whether the running Turn is for a message from Stead.
+    #[serde(skip_serializing_if = "is_false")]
+    is_stead_turn: bool,
     /// The `accepted` messages that Steady asked the Harness to give back.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     withdrawals: BTreeMap<CommandId, WithdrawalState>,
@@ -430,6 +438,15 @@ pub enum RequestChange {
     },
 }
 
+/// A message that the Harness refused for now, which goes out again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Resent {
+    /// The command that sent it so far.
+    pub refused: CommandId,
+    /// The command that sends it from now on. A holder writes each only once.
+    pub command: Command,
+}
+
 /// Non-log Thread and session state updates produced while mapping an event.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StateUpdates {
@@ -454,7 +471,10 @@ pub struct StateUpdates {
     /// The messages that the Harness gave back unread, by the command that sent each.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub withdrawn: Vec<CommandId>,
-    /// The items of those that go back into the Thread's queue.
+    /// The messages that the Harness refused for now, to be sent again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resent: Vec<Resent>,
+    /// The items of the withdrawn messages that go back into the Thread's queue.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requeued: Vec<ItemId>,
     /// Whether it became known what came of taking a message back.
@@ -479,6 +499,7 @@ impl StateUpdates {
             && self.background_work.is_none()
             && self.usage_limit.is_none()
             && self.withdrawn.is_empty()
+            && self.resent.is_empty()
             && !self.withdrawal_settled
             && self.requests.is_empty()
             && !self.owner_activity
@@ -571,6 +592,7 @@ impl MappingState {
         Self {
             session_index: self.session_index + 1,
             accepted: self.accepted,
+            from_stead: self.from_stead,
             turn_due: self.turn_due,
             interrupt_requested: self.interrupt_requested,
             ..Self::default()
@@ -597,6 +619,19 @@ impl MappingState {
         self.usage_limited = false;
         self.last_turn_interrupted = false;
         self.accepted.insert(command_id, item_id);
+    }
+
+    /// Does what [`user_message_accepted`](Self::user_message_accepted) does for a message from
+    /// Stead, which goes out only when no other waits.
+    pub fn stead_message_accepted(&mut self, command_id: CommandId, item_id: ItemId) {
+        self.from_stead = Some(item_id.clone());
+        self.user_message_accepted(command_id, item_id);
+    }
+
+    /// Whether a message from Stead has no Turn yet.
+    fn is_stead_message_waiting(&self) -> bool {
+        let mut waiting = self.accepted.values().chain(&self.echoed);
+        waiting.any(|item_id| self.from_stead.as_ref() == Some(item_id))
     }
 
     /// What is known about the message with this item, unless the agent has read it or it is over.
@@ -741,7 +776,7 @@ impl MappingState {
 
     /// Whether the currently running Turn was started by a user/owner message.
     pub fn is_owner_turn(&self) -> bool {
-        matches!(self.turn_cause, None | Some(TurnCause::Message))
+        !self.is_stead_turn && matches!(self.turn_cause, None | Some(TurnCause::Message))
     }
 
     /// Whether the Harness has reached a usage limit since the last Turn started. While that Turn
@@ -1323,6 +1358,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     }
                 }
             }
+            EventKind::MessageRefused { command } => self.send_again(command),
             // Handled by a later ticket (#208 turn usage table).
             kind @ EventKind::TurnUsage { .. } => {
                 tracing::debug!(?kind, "left out a Harness event for a later slice");
@@ -1654,7 +1690,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.usage_limited = false;
         self.state.last_turn_interrupted = false;
         self.state.live = LiveItems::default();
-        if cause == TurnCause::Message {
+        self.state.is_stead_turn = cause.is_message() && self.state.is_stead_message_waiting();
+        if cause.is_message() && !self.state.is_stead_turn {
             self.updates.owner_activity = true;
         }
         self.state.turn_cause = Some(cause.clone());
@@ -1673,6 +1710,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.create(ItemKind::TurnFinished { outcome });
         self.state.turn_id = None;
         self.state.turn_cause = None;
+        self.state.is_stead_turn = false;
         self.state.live = LiveItems::default();
         self.state.last_turn_interrupted = matches!(outcome, log::TurnOutcome::Interrupted { .. });
     }
@@ -1695,6 +1733,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.push(EntryBody::Create { item });
         self.state.turn_id = None;
         self.state.turn_cause = None;
+        self.state.is_stead_turn = false;
         self.state.live = LiveItems::default();
         self.state.last_turn_interrupted = matches!(outcome, log::TurnOutcome::Interrupted { .. });
     }
@@ -1778,6 +1817,26 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
     }
 
+    /// Has a message that the Harness refused for now go out again. It goes on waiting for its Turn,
+    /// in the item it has.
+    fn send_again(&mut self, command: &Command) {
+        if self.state.withdrawals.contains_key(&command.id) {
+            // The user doesn't want it sent any more, and the Harness has nothing of it.
+            self.updates.withdrawal_settled = true;
+            return self.end_withdrawn(&command.id);
+        }
+        let Some(item_id) = self.state.accepted.remove(&command.id) else {
+            tracing::warn!(command_id = %command.id, "a Harness refused an unknown message");
+            return;
+        };
+        let again = Command::new(CommandId::new(self.id()), command.body.clone());
+        self.state.accepted.insert(again.id.clone(), item_id);
+        self.updates.resent.push(Resent {
+            refused: command.id.clone(),
+            command: again,
+        });
+    }
+
     /// Records that a message was taken back unread, if it was still waiting.
     fn end_withdrawn(&mut self, command_id: &CommandId) {
         let state = self.state.withdrawals.get(command_id).copied();
@@ -1797,7 +1856,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             && let Some(item_id) = self.state.accepted.remove(command_id)
         {
             self.updates.withdrawal_settled |= self.state.withdrawals.remove(command_id).is_some();
-            self.updates.owner_activity = true;
+            self.updates.owner_activity |= self.state.from_stead.as_ref() != Some(&item_id);
             self.anchor(item_id.clone());
             if self.state.turn_id.is_none() {
                 // Echoed between Turns, the message is about to get its own.
@@ -1829,14 +1888,21 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 _ => tracing::warn!("left a block out of an echoed user message"),
             }
         }
+        let text = texts.join("\n");
+        // Steady can lose track of a message of Stead's that the Harness session has, such as in a
+        // crash, and must not take it for the user's when it reads the session.
+        let is_from_stead = self.event.scope.is_none() && text.starts_with(OPENING);
         let item_id = self.create(ItemKind::UserMessage {
-            text: texts.join("\n"),
+            text,
             attachments,
             withdrawn: false,
+            sender: is_from_stead.then(|| MessageSender::Stead {
+                reasons: Vec::new(),
+            }),
         });
         // A Subagent's message doesn't start the Thread's Turn.
         if self.event.scope.is_none() {
-            if self.state.is_owner_turn() {
+            if self.state.is_owner_turn() && !is_from_stead {
                 self.updates.owner_activity = true;
             }
             if self.state.turn_id.is_none() {

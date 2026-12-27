@@ -90,6 +90,9 @@ pub enum ThreadState {
 /// [Stop](crate::request::RequestBody::ThreadStop) took back unread. They go out in order, one
 /// whenever a Turn ends, and survive a restart.
 ///
+/// Messages [from Stead](crate::thread_log::MessageSender::Stead) that wait aren't in here. They go out
+/// after all of these.
+///
 /// So a Pending message is in one of these states:
 ///
 /// - **queued:** it is in here;

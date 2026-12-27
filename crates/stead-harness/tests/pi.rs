@@ -3146,3 +3146,118 @@ fn only_a_turn_that_pi_started_marks_the_session_saved() {
     feed(&mut adapter, &[switched]);
     assert!(!adapter.has_saved_session());
 }
+
+// --- Refused messages ---------------------------------------------------------------------
+
+/// What pi 1.10.0 answers to a prompt while it compacts the context for an extension, or summarizes
+/// a branch.
+const COMPACTING: &str = "Cannot submit a prompt while compaction is in progress. Wait for \
+                          compaction to finish and retry.";
+
+fn compaction(event: &str, reason: &str) -> Value {
+    json!({"type": event, "reason": reason})
+}
+
+fn refused(id: &str, body: CommandBody) -> Event {
+    let command = Command::new(CommandId::new(id), body);
+    event(EventKind::MessageRefused { command })
+}
+
+/// Steady gets the message back to keep, and gives it to the adapter again under another id.
+#[test]
+fn a_message_pi_refuses_while_it_compacts_goes_back_and_is_sent_again_after() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    feed(
+        &mut adapter,
+        &[
+            compaction("compaction_start", "manual"),
+            refusal("cmd-1", COMPACTING),
+        ],
+    );
+    // No Turn, which would say that the message is over.
+    assert_eq!(events(&mut adapter), [refused("cmd-1", prompt("go"))]);
+
+    assert!(send(&mut adapter, "cmd-2", prompt("go")).is_empty());
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-2")]);
+    feed(&mut adapter, &[compaction("compaction_end", "manual")]);
+    assert_eq!(
+        records(&mut adapter),
+        [prompt_record("cmd-2", "go", "followUp")]
+    );
+    assert!(adapter.held_commands().is_empty());
+}
+
+#[test]
+fn a_steer_pi_refuses_goes_back_as_one() {
+    let mut adapter = in_turn();
+    send(&mut adapter, "cmd-2", steer("wait"));
+    feed(
+        &mut adapter,
+        &[
+            settled(true),
+            compaction("compaction_start", "manual"),
+            refusal("cmd-2", COMPACTING),
+        ],
+    );
+    let events = events(&mut adapter);
+    assert_eq!(events.last(), Some(&refused("cmd-2", steer("wait"))));
+}
+
+#[test]
+fn only_a_compaction_that_pi_refuses_messages_in_holds_them_back() {
+    let mut adapter = started();
+    feed(&mut adapter, &[compaction("compaction_start", "manual")]);
+    assert!(send(&mut adapter, "cmd-1", prompt("go")).is_empty());
+
+    let mut adapter = in_turn();
+    let start = compaction("compaction_start", "threshold");
+    feed(&mut adapter, &[start]);
+    assert_eq!(
+        send(&mut adapter, "cmd-2", steer("wait")),
+        [prompt_record("cmd-2", "wait", "steer")]
+    );
+}
+
+/// The wire doesn't show when pi summarizes a branch for an extension, nor when that is over.
+#[test]
+fn a_message_refused_for_something_the_wire_does_not_show_is_sent_again_after_a_while() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    feed(&mut adapter, &[refusal("cmd-1", COMPACTING)]);
+    assert_eq!(events(&mut adapter), [refused("cmd-1", prompt("go"))]);
+    assert!(send(&mut adapter, "cmd-2", prompt("go")).is_empty());
+
+    tick(&mut adapter, 10_000);
+    let retry = adapter.next_tick().unwrap().unix_millis();
+    assert!(retry > 10_000);
+    tick(&mut adapter, retry - 1);
+    assert!(records(&mut adapter).is_empty());
+    tick(&mut adapter, retry);
+    assert_eq!(
+        records(&mut adapter),
+        [prompt_record("cmd-2", "go", "followUp")]
+    );
+    assert_eq!(adapter.next_tick(), None);
+}
+
+#[test]
+fn a_refused_message_that_the_user_took_back_or_interrupted_is_not_sent_again() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    assert!(send(&mut adapter, "w", withdraw("cmd-1")).is_empty());
+    feed(&mut adapter, &[refusal("cmd-1", COMPACTING)]);
+    let withdrawn = withdrawal("cmd-1", WithdrawalOutcome::Withdrawn);
+    assert_eq!(events(&mut adapter), [withdrawn]);
+
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    send(&mut adapter, "stop", CommandBody::Interrupt);
+    feed(&mut adapter, &[refusal("cmd-1", COMPACTING)]);
+    let events = events(&mut adapter);
+    assert_eq!(
+        events.last(),
+        Some(&event(finished(TurnOutcome::Interrupted).kind)),
+        "{events:?}"
+    );
+}

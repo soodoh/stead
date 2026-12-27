@@ -129,6 +129,7 @@ jobs:
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
+            crates/stead-daemon/tests/stead_messages.rs
             crates/stead-daemon/tests/terminals.rs
             crates/stead-daemon/tests/threads.rs
             crates/stead-daemon/tests/upgrade.rs

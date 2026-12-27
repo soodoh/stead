@@ -1,0 +1,24 @@
+{
+	"seq": 2,
+	"timestamp": "2026-12-18T09:30:00.120Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000002",
+			"session_index": 0,
+			"origin": "live",
+			"type": "user_message",
+			"text": "[Stead] This is an automatic message, not from the user.\n\nContinue where you left off.",
+			"attachments": [],
+			"sender": {
+				"type": "stead",
+				"reasons": [
+					{ "type": "interrupted_turn" },
+					{ "type": "lost_background_work" },
+					{ "type": "moon_phase", "threads": ["01KCRT0000THREAD0000000002"] }
+				]
+			}
+		}
+	}
+}
