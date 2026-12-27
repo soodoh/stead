@@ -1,0 +1,416 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "claude",
+	"state_version": 1,
+	"payload": {
+		"session_id": "92f49b02-96ed-4b03-bedf-f4a0a01f89ec",
+		"session_started": true,
+		"turn_active": true,
+		"lines": {
+			"text": "{\"type\":\"keep_alive\",\"note\":\"caf",
+			"rest": [195]
+		},
+		"requests_sent": 8,
+		"pending_requests": {
+			"stead-2": "apply_fixed_settings",
+			"stead-4": "cancel_async_message",
+			"stead-5": "set_permission_mode",
+			"stead-6": "set_permission_mode",
+			"stead-8": "background_tasks"
+		},
+		"pending_prompts": {
+			"59f2d9d3-923f-51e4-a5b8-86e73049e0c6": "c-taken",
+			"67b008a9-fe67-54f9-8f0b-2da255a45e37": "c-unread",
+			"6db83cfd-ad2e-5d7b-b6a1-466dec7a4674": "c-queued",
+			"a2eccb2f-eaef-5e1a-bb8c-ea32a3d32615": "c-fresh",
+			"d1be5d3c-98b0-5959-8faa-72170e9ea901": "c-first"
+		},
+		"streams": [
+			{
+				"scope": null,
+				"message_id": "msg_3",
+				"has_text": true,
+				"block": {
+					"kind": "text",
+					"id": "msg_3",
+					"started": true
+				}
+			},
+			{
+				"scope": "toolu_agent",
+				"message_id": "msg_4",
+				"has_text": false,
+				"block": {
+					"kind": "thinking",
+					"id": "msg_4:1",
+					"started": false
+				}
+			}
+		],
+		"open_calls": [
+			{
+				"scope": null,
+				"call_id": "toolu_mon",
+				"todo": null,
+				"is_monitor": true
+			},
+			{
+				"scope": null,
+				"call_id": "toolu_update",
+				"todo": {
+					"Update": {
+						"id": "1",
+						"subject": "Build all",
+						"status": "in_progress"
+					}
+				},
+				"is_monitor": false
+			},
+			{
+				"scope": null,
+				"call_id": "toolu_write",
+				"todo": {
+					"Write": [
+						{
+							"text": "Link",
+							"status": "pending"
+						}
+					]
+				},
+				"is_monitor": false
+			},
+			{
+				"scope": null,
+				"call_id": "toolu_agent",
+				"todo": null,
+				"is_monitor": false
+			},
+			{
+				"scope": "toolu_agent",
+				"call_id": "toolu_nested",
+				"todo": null,
+				"is_monitor": false
+			}
+		],
+		"outputs": [
+			{
+				"type": "event",
+				"event": {
+					"type": "notice",
+					"level": "warning",
+					"text": "Stead can't do that with Claude yet."
+				}
+			},
+			{
+				"type": "write_bytes",
+				"command_id": "c-last",
+				"bytes": [
+					123, 34, 114, 101, 113, 117, 101, 115, 116, 34, 58, 123, 34, 115, 117,
+					98, 116, 121, 112, 101, 34, 58, 34, 98, 97, 99, 107, 103, 114, 111,
+					117, 110, 100, 95, 116, 97, 115, 107, 115, 34, 44, 34, 116, 111, 111,
+					108, 95, 117, 115, 101, 95, 105, 100, 34, 58, 34, 116, 111, 111, 108,
+					117, 95, 97, 103, 101, 110, 116, 34, 125, 44, 34, 114, 101, 113, 117,
+					101, 115, 116, 95, 105, 100, 34, 58, 34, 115, 116, 101, 97, 100, 45,
+					56, 34, 44, 34, 116, 121, 112, 101, 34, 58, 34, 99, 111, 110, 116,
+					114, 111, 108, 95, 114, 101, 113, 117, 101, 115, 116, 34, 125, 10
+				]
+			}
+		],
+		"open_requests": [
+			{
+				"id": "r-approval",
+				"asked": {
+					"scope": "toolu_agent",
+					"type": "approval_requested",
+					"request_id": "r-approval",
+					"call_id": "toolu_r-approval",
+					"title": "Claude wants to run touch",
+					"reason": "It writes a file",
+					"input": {
+						"command": "touch made.txt"
+					},
+					"options": [
+						{
+							"id": "allow",
+							"kind": "allow_once",
+							"label": "Allow once"
+						},
+						{
+							"id": "allow_always",
+							"kind": "allow_always",
+							"label": "Always allow Bash(touch:*) in this project, and work in /tmp/out in this session"
+						},
+						{
+							"id": "allow_mode",
+							"kind": "allow_always",
+							"label": "Allow, and stop asking about edits, also in /tmp/out"
+						},
+						{
+							"id": "deny",
+							"kind": "deny_once",
+							"label": "Deny"
+						}
+					]
+				},
+				"ask": {
+					"approval": {
+						"choices": [
+							["allow", "allow"],
+							[
+								"allow_always",
+								{
+									"allow_always": [
+										{
+											"type": "addRules",
+											"behavior": "allow",
+											"destination": "localSettings",
+											"rules": [
+												{
+													"toolName": "Bash",
+													"ruleContent": "touch:*"
+												}
+											]
+										},
+										{
+											"type": "addDirectories",
+											"directories": ["/tmp/out"],
+											"destination": "session"
+										}
+									]
+								}
+							],
+							[
+								"allow_mode",
+								{
+									"allow_always": [
+										{
+											"type": "addDirectories",
+											"directories": ["/tmp/out"],
+											"destination": "session"
+										},
+										{
+											"type": "setMode",
+											"mode": "acceptEdits",
+											"destination": "session"
+										}
+									]
+								}
+							],
+							["deny", "deny"]
+						]
+					}
+				}
+			},
+			{
+				"id": "r-question",
+				"asked": {
+					"type": "question_asked",
+					"request_id": "r-question",
+					"call_id": "toolu_r-question",
+					"questions": [
+						{
+							"id": "1",
+							"header": "Color",
+							"text": "Which color?",
+							"options": [
+								{
+									"id": "1",
+									"label": "Red",
+									"description": "Warm"
+								}
+							],
+							"multi_select": false,
+							"free_text": true,
+							"required": false
+						}
+					],
+					"blocking": true
+				},
+				"ask": {
+					"question": {
+						"input": {
+							"questions": [
+								{
+									"question": "Which color?",
+									"header": "Color",
+									"multiSelect": false,
+									"options": [
+										{
+											"label": "Red",
+											"description": "Warm"
+										}
+									]
+								}
+							]
+						}
+					}
+				}
+			}
+		],
+		"unechoed_answers": ["r-answered"],
+		"modes": {
+			"reported": ["supervised", false],
+			"plan_mode": true,
+			"level": "supervised",
+			"asked": "auto_accept_edits",
+			"deferred": "full_access"
+		},
+		"marks_unanswered": true,
+		"unsorted_commands": [
+			{
+				"name": "deploy",
+				"kind": "skill",
+				"description": "Ship it",
+				"argument_hint": "[env]"
+			}
+		],
+		"skills": ["deploy"],
+		"subagents": {
+			"agent": {
+				"scope": "toolu_agent",
+				"parent": null,
+				"call_id": "toolu_agent",
+				"running": true
+			},
+			"nested": {
+				"scope": "toolu_nested",
+				"parent": "toolu_agent",
+				"call_id": "toolu_nested",
+				"running": true
+			}
+		},
+		"tasks": {
+			"items": [
+				[
+					"1",
+					{
+						"text": "Build",
+						"status": "pending"
+					}
+				]
+			],
+			"complete": true,
+			"first_id": null
+		},
+		"usage": {
+			"model": "claude-opus[1m]",
+			"selected": "claude-opus[1m]",
+			"requested": "claude-opus[1m]",
+			"total_cost": 500000000,
+			"windows": {
+				"claude-opus[1m]": 1000000
+			},
+			"context": [1380, 1000000]
+		},
+		"identity": {
+			"title": "Fix the build",
+			"fresh_prompts": ["a2eccb2f-eaef-5e1a-bb8c-ea32a3d32615"],
+			"switching": "harness",
+			"fork_origin": null,
+			"pending_rewind": {
+				"anchor": {
+					"kind": "claude_uuid",
+					"value": "a-0"
+				},
+				"needs_restart": true
+			},
+			"restart_for_held": false,
+			"exit_requested": false
+		},
+		"version_notice": {
+			"checked": true
+		},
+		"sent_messages": {
+			"59f2d9d3-923f-51e4-a5b8-86e73049e0c6": {
+				"content": [
+					{
+						"type": "text",
+						"text": "use clang"
+					}
+				],
+				"is_read": true,
+				"is_withdrawing": false
+			},
+			"67b008a9-fe67-54f9-8f0b-2da255a45e37": {
+				"content": [
+					{
+						"type": "text",
+						"text": "and lld"
+					}
+				],
+				"is_read": false,
+				"is_withdrawing": true
+			},
+			"6db83cfd-ad2e-5d7b-b6a1-466dec7a4674": {
+				"content": [
+					{
+						"type": "text",
+						"text": "queued"
+					}
+				],
+				"is_read": false,
+				"is_withdrawing": false
+			},
+			"a2eccb2f-eaef-5e1a-bb8c-ea32a3d32615": {
+				"content": [
+					{
+						"type": "text",
+						"text": "/clear"
+					}
+				],
+				"is_read": false,
+				"is_withdrawing": false
+			},
+			"d1be5d3c-98b0-5959-8faa-72170e9ea901": {
+				"content": [
+					{
+						"type": "text",
+						"text": "hello"
+					}
+				],
+				"is_read": false,
+				"is_withdrawing": false
+			}
+		},
+		"background": {
+			"entries": [
+				{
+					"id": "cmd",
+					"kind": "command",
+					"description": "do cmd",
+					"started_at": 1798148772373
+				},
+				{
+					"id": "mon",
+					"kind": "monitor",
+					"description": "do mon",
+					"started_at": 1798148772373
+				},
+				{
+					"id": "agent",
+					"kind": "subagent",
+					"description": "do agent",
+					"started_at": 1798148772373
+				}
+			],
+			"monitors": ["mon"],
+			"ended": [
+				{
+					"work": {
+						"id": "done",
+						"kind": "command",
+						"description": "do done",
+						"started_at": 1798148772373
+					},
+					"run_id": "run-done"
+				}
+			],
+			"wake_ups": ["wake-2"],
+			"next_cause": null,
+			"interrupted": ["agent"]
+		},
+		"held_commands": ["c-held-prompt", "c-held-model"],
+		"held_messages": ["c-held-prompt"],
+		"session_saved": true
+	}
+}

@@ -926,14 +926,7 @@ mod tests {
             config: dir.clone(),
         };
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
-        let context = Context {
-            database: Arc::new(db),
-            profiles: profile_source,
-            paths,
-            steady_binary: PathBuf::from("steady"),
-            clock: Arc::new(move || now),
-            upgrader: Arc::new(crate::upgrade::Upgrader::new(lock)),
-        };
+        let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
@@ -1240,14 +1233,7 @@ mod tests {
             config: dir.clone(),
         };
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
-        let context = Context {
-            database: Arc::new(db),
-            profiles: profile_source,
-            paths,
-            steady_binary: PathBuf::from("steady"),
-            clock: Arc::new(move || now),
-            upgrader: Arc::new(crate::upgrade::Upgrader::new(lock)),
-        };
+        let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AG").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
@@ -1704,14 +1690,7 @@ mod tests {
             config: dir.clone(),
         };
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
-        let context = Context {
-            database: Arc::new(db),
-            profiles: profile_source,
-            paths,
-            steady_binary: PathBuf::from("steady"),
-            clock: Arc::new(move || now),
-            upgrader: Arc::new(crate::upgrade::Upgrader::new(lock)),
-        };
+        let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AH").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {

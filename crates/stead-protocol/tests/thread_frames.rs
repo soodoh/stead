@@ -11,6 +11,7 @@ use stead_protocol::request::{ErrorCode, FollowUp, RequestBody, ResponseBody, Wi
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
     QueuedMessage, RunId, Thread, ThreadOptions, ThreadParent, ThreadQueue, ThreadState,
+    WorkspaceStrategy,
 };
 use stead_protocol::thread_log::{
     ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, SubagentId,
@@ -35,6 +36,7 @@ fn thread_create_names_a_cwd_and_an_optional_title() {
             cwd: "/home/dev/stead".to_owned(),
             title: Some("Fix the build".to_owned()),
             options: None,
+            workspace: None,
         },
         json!({ "type": "thread_create", "cwd": "/home/dev/stead", "title": "Fix the build" }),
     );
@@ -43,6 +45,7 @@ fn thread_create_names_a_cwd_and_an_optional_title() {
             cwd: "/home/dev/stead".to_owned(),
             title: None,
             options: None,
+            workspace: None,
         },
         json!({ "type": "thread_create", "cwd": "/home/dev/stead" }),
     );
@@ -66,6 +69,7 @@ fn thread_options_leave_out_what_they_do_not_choose() {
             cwd: "/".to_owned(),
             title: None,
             options: Some(options.clone()),
+            workspace: None,
         },
         json!({ "type": "thread_create", "cwd": "/", "options": golden }),
     );
@@ -98,6 +102,71 @@ fn thread_options_leave_out_what_they_do_not_choose() {
     assert_golden(
         ResponseBody::ThreadFreshSessionStarted,
         json!({ "type": "thread_fresh_session_started" }),
+    );
+}
+
+#[test]
+fn thread_create_can_choose_a_workspace() {
+    for (workspace, golden) in [
+        (WorkspaceStrategy::Checkout, json!({ "type": "checkout" })),
+        (
+            WorkspaceStrategy::NewWorktree {
+                base: None,
+                branch: None,
+            },
+            json!({ "type": "new_worktree" }),
+        ),
+        (
+            WorkspaceStrategy::NewWorktree {
+                base: Some("main".to_owned()),
+                branch: Some("Fix the build".to_owned()),
+            },
+            json!({ "type": "new_worktree", "base": "main", "branch": "Fix the build" }),
+        ),
+        (
+            WorkspaceStrategy::ExistingWorktree {
+                path: "/data/worktrees/stead/stead-1a2b".to_owned(),
+            },
+            json!({ "type": "existing_worktree", "path": "/data/worktrees/stead/stead-1a2b" }),
+        ),
+    ] {
+        assert_golden(
+            RequestBody::ThreadCreate {
+                cwd: "/code/stead".to_owned(),
+                title: None,
+                options: None,
+                workspace: Some(Box::new(workspace)),
+            },
+            json!({ "type": "thread_create", "cwd": "/code/stead", "workspace": golden }),
+        );
+    }
+}
+
+#[test]
+fn a_failed_worktree_setup_is_retried_or_passed_over() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    for (request, name) in [
+        (
+            RequestBody::ThreadSetupRetry {
+                thread_id: thread_id.clone(),
+            },
+            "thread_setup_retry",
+        ),
+        (
+            RequestBody::ThreadSetupContinue { thread_id },
+            "thread_setup_continue",
+        ),
+    ] {
+        assert!(request.mutates(), "{name}");
+        assert_golden(request, json!({ "type": name, "thread_id": THREAD_ID }));
+    }
+    assert_golden(
+        ResponseBody::ThreadSetupRetried,
+        json!({ "type": "thread_setup_retried" }),
+    );
+    assert_golden(
+        ResponseBody::ThreadSetupContinued,
+        json!({ "type": "thread_setup_continued" }),
     );
 }
 
@@ -274,6 +343,7 @@ fn only_thread_list_is_a_plain_request() {
             cwd: "/".to_owned(),
             title: None,
             options: None,
+            workspace: None,
         },
         RequestBody::ThreadSend {
             thread_id: thread_id.clone(),
@@ -464,6 +534,9 @@ fn a_refused_thread_request_says_why() {
         (ErrorCode::UnsupportedCapability, "unsupported_capability"),
         (ErrorCode::UnknownSubagent, "unknown_subagent"),
         (ErrorCode::UnknownBackgroundWork, "unknown_background_work"),
+        (ErrorCode::InvalidWorkspace, "invalid_workspace"),
+        (ErrorCode::WorktreeFailed, "worktree_failed"),
+        (ErrorCode::SetupNotFailed, "setup_not_failed"),
     ] {
         assert_golden(code, json!(name));
     }

@@ -13,7 +13,7 @@ use common::{
 use serde_json::{Value, json};
 use stead_harness::adapter::Adapter;
 use stead_harness::claude::ClaudeAdapter;
-use stead_harness::command::{Command, CommandBody, CommandId};
+use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, Event, EventKind,
     NoticeLevel, SubagentScope, TurnCause, TurnOutcome,
@@ -789,5 +789,224 @@ fn a_subagent_that_an_interrupt_spared_starts_a_turn_when_it_is_stopped() {
         );
         let stopped = work("s", BackgroundWorkKind::Subagent);
         assert_eq!(causes, [finished(vec![stopped])], "{via_subagent}");
+    }
+}
+
+// --- Processes that an older Steady launched ------------------------------------------------
+
+/// `adapter` as it would be for a process that wasn't told that Stead can stop each Subagent by
+/// itself, whose interrupts end them.
+fn launched_before(adapter: &ClaudeAdapter) -> ClaudeAdapter {
+    let mut blob = adapter.save_state().unwrap();
+    let background = blob.payload["background"].as_object_mut().unwrap();
+    assert!(background.remove("is_spared_by_interrupts").is_some());
+    ClaudeAdapter::restore_state(&blob).unwrap()
+}
+
+fn older_idle_with(tasks: &[Value]) -> ClaudeAdapter {
+    launched_before(&idle_with(tasks))
+}
+
+#[test]
+fn a_subagent_killed_by_an_interrupt_does_not_claim_a_later_turn() {
+    let mut adapter = older_idle_with(&[task("s", "local_agent"), command_task("c")]);
+    let interrupted = interrupt(&mut adapter);
+
+    let causes = causes(
+        &mut adapter,
+        &[
+            task_ended("s", "stopped"),
+            running(&[command_task("c")]),
+            interrupted,
+            task_ended("c", "completed"),
+            running(&[]),
+            init(),
+            reply("noticed"),
+            woken_result("c"),
+        ],
+    );
+
+    assert_eq!(causes, [finished(vec![command_work("c")])]);
+}
+
+#[test]
+fn a_subagent_killed_while_a_turn_aborts_after_the_interrupt_answer_does_not_claim_a_later_turn() {
+    let mut adapter = older_idle_with(&[task("s", "local_agent"), command_task("c")]);
+    feed(&mut adapter, &[message_init(), reply("working")]);
+    adapter.drain_outputs();
+    let interrupted = interrupt(&mut adapter);
+    let mut aborted = success();
+    aborted["is_error"] = json!(true);
+    aborted["terminal_reason"] = json!("aborted_tools");
+
+    let causes = causes(
+        &mut adapter,
+        &[
+            interrupted,
+            task_ended("s", "stopped"),
+            running(&[command_task("c")]),
+            aborted,
+            task_ended("c", "completed"),
+            running(&[]),
+            init(),
+            reply("noticed"),
+            woken_result("c"),
+        ],
+    );
+
+    assert_eq!(causes, [finished(vec![command_work("c")])]);
+}
+
+/// Claude announces a Turn with its `init` well before the model answers.
+#[test]
+fn a_subagent_killed_before_a_turn_shows_activity_does_not_claim_a_later_turn() {
+    let subagent = task("s", "local_agent");
+    for answers_first in [false, true] {
+        let mut adapter =
+            older_idle_with(&[subagent.clone(), command_task("a"), command_task("b")]);
+        feed(
+            &mut adapter,
+            &[
+                task_ended("a", "completed"),
+                running(&[subagent.clone(), command_task("b")]),
+                init(),
+            ],
+        );
+        adapter.drain_outputs();
+        let answer = interrupt(&mut adapter);
+        let mut killed = vec![task_ended("s", "stopped"), running(&[command_task("b")])];
+        killed.insert(if answers_first { 0 } else { 2 }, answer);
+        let mut aborted = woken_result("a");
+        aborted["terminal_reason"] = json!("aborted_streaming");
+        killed.push(aborted);
+
+        let mut adapter = restart(&adapter);
+        let first = causes(&mut adapter, &killed);
+        let next = causes(
+            &mut adapter,
+            &[
+                task_ended("b", "completed"),
+                running(&[]),
+                init(),
+                reply("noticed"),
+                woken_result("b"),
+            ],
+        );
+
+        assert_eq!(first, [finished(vec![command_work("a")])]);
+        assert_eq!(next, [finished(vec![command_work("b")])], "{answers_first}");
+    }
+}
+
+/// The same between Turns, and for a message that Claude hasn't started on.
+#[test]
+fn a_subagent_killed_after_the_interrupt_answer_with_no_turn_does_not_claim_a_later_turn() {
+    for is_prompted in [false, true] {
+        let mut adapter = older_idle_with(&[task("s", "local_agent"), command_task("c")]);
+        if is_prompted {
+            let content = vec![ContentBlock::Text {
+                text: "go".to_owned(),
+            }];
+            let body = CommandBody::Prompt { content };
+            adapter.handle_command(Command::new(CommandId::new("cmd-0"), body));
+            adapter.drain_outputs();
+        }
+        let answer = interrupt(&mut adapter);
+
+        let causes = causes(
+            &mut adapter,
+            &[
+                answer,
+                task_ended("s", "stopped"),
+                running(&[command_task("c")]),
+                task_ended("c", "completed"),
+                running(&[]),
+                init(),
+                reply("noticed"),
+                woken_result("c"),
+            ],
+        );
+
+        assert_eq!(causes, [finished(vec![command_work("c")])], "{is_prompted}");
+    }
+}
+
+#[test]
+fn an_interrupt_does_not_keep_a_subagent_marked_after_it_leaves_or_is_explicitly_stopped() {
+    let subagent = task("s", "local_agent");
+    // If `control_response(Interrupt)` arrives before the list drops `s`, pruning clears `s`
+    // so a later resumed run of `s` that is explicitly stopped still starts a Turn naming it.
+    let mut adapter = older_idle_with(std::slice::from_ref(&subagent));
+    let answer = interrupt(&mut adapter);
+    feed(&mut adapter, &[answer, running(&[]), running(&[subagent])]);
+    adapter.drain_outputs();
+    let resumed_stop = causes(
+        &mut adapter,
+        &[
+            task_ended("s", "stopped"),
+            running(&[]),
+            init(),
+            reply("stopped"),
+            woken_result("s"),
+        ],
+    );
+    assert_eq!(
+        resumed_stop,
+        [finished(vec![work("s", BackgroundWorkKind::Subagent)])]
+    );
+
+    // An interrupt marks only Subagents, not commands, monitors or other tasks.
+    let mut adapter = older_idle_with(&[command_task("c"), task("w", "local_workflow")]);
+    let answer = interrupt(&mut adapter);
+    let other_stop = causes(
+        &mut restart(&adapter),
+        &[
+            answer,
+            task_ended("w", "stopped"),
+            running(&[command_task("c")]),
+            init(),
+            reply("stopped"),
+            woken_result("w"),
+        ],
+    );
+    assert_eq!(
+        other_stop,
+        [finished(vec![work("w", BackgroundWorkKind::Other)])]
+    );
+
+    // If an interrupt spared a Subagent (e.g. with per-task stop affordance), stopping it
+    // explicitly via either StopBackgroundWork or StopSubagent clears the interrupt mark.
+    for via_subagent in [false, true] {
+        let mut adapter = launched_before(&idle_with_background_subagent());
+        let answer = interrupt(&mut adapter);
+        feed(&mut adapter, &[answer]);
+        adapter.drain_outputs();
+        if via_subagent {
+            let body = CommandBody::StopSubagent {
+                subagent: SubagentScope::new("toolu_s"),
+            };
+            adapter.handle_command(Command::new(CommandId::new("cmd-2"), body));
+        } else {
+            stop(&mut adapter, "s");
+        }
+        let (_, request) = written(&mut adapter);
+        let done = json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": request["request_id"], "response": {}}});
+        let explicit_stop = causes(
+            &mut adapter,
+            &[
+                task_ended("s", "stopped"),
+                running(&[]),
+                done,
+                init(),
+                reply("stopped"),
+                woken_result("s"),
+            ],
+        );
+        assert_eq!(
+            explicit_stop,
+            [finished(vec![work("s", BackgroundWorkKind::Subagent)])],
+            "{via_subagent}"
+        );
     }
 }

@@ -1,18 +1,23 @@
-//! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what
-//! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
-//! `codex`'s session files are recorded, in `record_codex.rs`, `copilot`'s in
-//! `record_copilot.rs`, and `opencode` is recorded from its database, in `record_opencode.rs`.
+//! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what it
+//! recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
 //!
-//! The `session` scenario commits what the Harness stored instead, for the session reader,
-//! under `fixtures/<harness>-sessions/<version>/home/`.
+//! Claude's `session` scenario commits what it stored instead, for the session reader, under
+//! `fixtures/claude-sessions/<version>/home/`.
 //!
-//! Claude is driven through its adapter. The adapter writes everything that goes to the
-//! Harness, so a replay of the transcript must write the same bytes. The format is
-//! described in `crates/stead-harness/tests/replay/mod.rs`.
+//! - `claude` is driven through its adapter. The adapter writes everything that goes to the
+//!   Harness, so a replay of the transcript must write the same bytes. The format is
+//!   described in `crates/stead-harness/tests/replay/mod.rs`.
+//! - `codex` and `copilot` are recorded from their session files, in `record_codex.rs` and
+//!   `record_copilot.rs`.
+//! - `gemini` has no adapter of its own, only a session reader, so the session files it leaves
+//!   are kept (see [`gemini`]).
+//! - `opencode` is recorded from its database, in `record_opencode.rs`.
 //!
 //! Recording Claude spends real tokens, on a cheap model, with the user's own login. Its
 //! version must be in `ClaudeAdapter::tested_versions`; any other is refused before anything
-//! is recorded.
+//! is recorded. Recording Gemini CLI spends them too, with the user's API key.
+
+mod gemini;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -719,11 +724,21 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
         "claude" => run_claude(root, scenario),
         "codex" => record_codex::run(root, scenario),
         "copilot" => record_copilot::run(root, scenario),
+        "gemini" => gemini::run(root, scenario),
         "opencode" => record_opencode::run(root, scenario),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, codex, copilot, opencode"
+            "unknown harness {harness:?}; known: claude, codex, copilot, gemini, opencode"
         )),
     }
+}
+
+/// A new directory for one recording, resolved because Harnesses report resolved paths, which
+/// differ where the temporary directory is a link.
+fn scratch_dir() -> Result<PathBuf, String> {
+    let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&scratch)
+        .and_then(|()| scratch.canonicalize())
+        .map_err(|err| format!("{}: {err}", scratch.display()))
 }
 
 fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
@@ -735,19 +750,17 @@ fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
             let known: Vec<&str> = known().collect();
             format!("unknown scenario {scenario:?}; known: {}", known.join(", "))
         })?;
-    let version = claude_version()?;
+    let version = harness_version("claude")?;
     let tested = ClaudeAdapter::new(NativeSessionId::new("unused")).tested_versions();
     check_claude_version(&version, &tested, scenario.name)?;
 
-    let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
+    let scratch = scratch_dir()?;
     let work = scratch.join("work");
     let io = |err: std::io::Error| format!("{}: {err}", work.display());
     std::fs::create_dir_all(&work).map_err(io)?;
     for (name, contents) in scenario.files {
         std::fs::write(work.join(name), contents).map_err(io)?;
     }
-    // Claude reports the resolved path, which differs where the temporary directory is a link.
-    let work = work.canonicalize().map_err(io)?;
     let recorded = record(scenario, &work);
     let session = scenario.keeps_session.then(|| session_files(&work));
     forget_sessions(&work);
@@ -863,19 +876,19 @@ fn pin_session(root: &Path, version: &str, files: &[(String, String)]) -> Result
     pin_events(root, "claude_reader", test, version)
 }
 
-/// The version `claude --version` reports, such as `2.1.348`.
-fn claude_version() -> Result<String, String> {
-    let output = Process::new("claude")
+/// The version `<binary> --version` reports, such as `2.1.348`.
+fn harness_version(binary: &str) -> Result<String, String> {
+    let output = Process::new(binary)
         .arg("--version")
         .output()
-        .map_err(|err| format!("claude --version: {err}"))?;
+        .map_err(|err| format!("{binary} --version: {err}"))?;
     let printed = String::from_utf8_lossy(&output.stdout);
     printed
         .split_whitespace()
         .next()
         .filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
         .map(str::to_owned)
-        .ok_or_else(|| format!("claude --version printed {printed:?}"))
+        .ok_or_else(|| format!("{binary} --version printed {printed:?}"))
 }
 
 /// Refuses to record with a Claude version outside `ClaudeAdapter`'s tested range.
@@ -1496,7 +1509,9 @@ pub fn literals(
             .any(|word| ["APIKEY", "KEY", "PASSWORD", "SECRET", "TOKEN"].contains(&word));
         if secret && value.len() >= 8 {
             add(value, "<secret>", false);
-        } else if name == "ANTHROPIC_BASE_URL" && !value.is_empty() {
+        } else if ["ANTHROPIC_BASE_URL", "GOOGLE_GEMINI_BASE_URL"].contains(&name.as_str())
+            && !value.is_empty()
+        {
             add(value, "https://api.example.com", false);
         }
     }
@@ -1505,19 +1520,19 @@ pub fn literals(
 
 /// Writes the Harness events of the new recording beside it, through `name`, the test in
 /// `tests/<test>.rs` that pins them.
-pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Result<(), String> {
+pub fn pin_events(root: &Path, test: &str, name: &str, recording: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
         .args(["test", "--locked", "-p", "stead-harness", "--test", test])
         .args(["--", "--exact", name])
-        .env("UPDATE_HARNESS_EVENTS", transcript)
+        .env("UPDATE_HARNESS_EVENTS", recording)
         .current_dir(root)
         .status()
         .map_err(|err| format!("cargo test: {err}"))?;
     if !status.success() {
-        return Err(format!("the replay of {transcript} failed"));
+        return Err(format!("reading back {recording} failed"));
     }
-    println!("Review the diff of the transcript and its events before committing.");
+    println!("Review the diff of the recording and its events before committing.");
     Ok(())
 }
 

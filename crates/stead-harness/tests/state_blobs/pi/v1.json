@@ -1,0 +1,244 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "pi",
+	"state_version": 1,
+	"payload": {
+		"launched": {
+			"type": "fork",
+			"parent_session_id": "parent",
+			"session_id": "7d0c9f5e-3f0b-4c62-9d0e-5a1c8d2b7f11"
+		},
+		"session_id": "7d0c9f5e-3f0b-4c62-9d0e-5a1c8d2b7f11",
+		"session_started": true,
+		"harness_version": "1.10.0",
+		"version_notice": {
+			"checked": true
+		},
+		"lines": {
+			"text": "{\"type\":\"turn_start\",\"note\":\"caf",
+			"rest": [195]
+		},
+		"requests_sent": 2,
+		"requests": {
+			"c-title": "rename"
+		},
+		"entry_requests": {
+			"c-entries": {
+				"kind": "pi_entry_id",
+				"value": "e1"
+			}
+		},
+		"prompts": [],
+		"steering": [],
+		"follow_up": [
+			{
+				"text": "after that",
+				"command_id": null
+			}
+		],
+		"next_messages": [null],
+		"exclusive": null,
+		"deferred": [
+			{
+				"id": "c-held-steer",
+				"type": "steer",
+				"content": [
+					{
+						"type": "text",
+						"text": "third"
+					}
+				]
+			},
+			{
+				"id": "c-compact",
+				"type": "compact",
+				"instructions": "briefly"
+			},
+			{
+				"id": "c-rename",
+				"type": "rename",
+				"title": "Build"
+			}
+		],
+		"turn": {
+			"error": "the API failed"
+		},
+		"usage": {
+			"model": "anthropic/haiku",
+			"input_tokens": 10,
+			"cache_read_tokens": 100,
+			"cache_write_tokens": 2,
+			"output_tokens": 5,
+			"cost_nanos": 250000000
+		},
+		"interrupting": false,
+		"message": {
+			"timestamp": 3,
+			"blocks": {
+				"0": "text"
+			}
+		},
+		"held": {
+			"role": "user",
+			"timestamp": 4,
+			"events": [
+				{
+					"type": "user_message",
+					"content": [
+						{
+							"type": "text",
+							"text": "from elsewhere"
+						}
+					]
+				}
+			]
+		},
+		"calls_anchor": {
+			"kind": "pi_entry_id",
+			"value": "e2"
+		},
+		"last_entry": {
+			"kind": "pi_entry_id",
+			"value": "e2"
+		},
+		"open_calls": {
+			"call-ask": {
+				"tool_name": "ask_user_question",
+				"output": ""
+			},
+			"call-run": {
+				"tool_name": "bash",
+				"output": "running"
+			}
+		},
+		"dialogs": [
+			{
+				"id": "d-tool",
+				"dialog": {
+					"call_id": "call-ask",
+					"questions": [
+						{
+							"id": "color",
+							"header": "Color",
+							"text": "Which color?",
+							"options": [
+								{
+									"id": "red",
+									"label": "Red",
+									"description": "Warm",
+									"preview": "#f00"
+								}
+							],
+							"multi_select": true,
+							"free_text": true,
+							"required": true,
+							"default": {
+								"type": "options",
+								"selected": ["red"]
+							},
+							"min_selected": 1,
+							"max_selected": 2
+						}
+					]
+				},
+				"expires_at": null
+			},
+			{
+				"id": "d-select",
+				"dialog": {
+					"method": "select",
+					"title": "Pick one",
+					"options": ["a", "b"],
+					"timeout": 60000
+				},
+				"expires_at": 1798148832373
+			},
+			{
+				"id": "d-confirm",
+				"dialog": {
+					"method": "confirm",
+					"title": "Sure?",
+					"message": "It deletes",
+					"timeout": null
+				},
+				"expires_at": null
+			},
+			{
+				"id": "d-input",
+				"dialog": {
+					"method": "input",
+					"title": "Name?",
+					"placeholder": "a name",
+					"timeout": null
+				},
+				"expires_at": null
+			},
+			{
+				"id": "d-editor",
+				"dialog": {
+					"method": "editor",
+					"title": "Edit",
+					"prefill": "draft"
+				},
+				"expires_at": null
+			}
+		],
+		"outputs": [],
+		"withdrawals": [
+			{
+				"command_id": "c-withdraw",
+				"steer": "c-second",
+				"asked": true
+			}
+		],
+		"returned": [
+			{
+				"command_id": "c-first",
+				"content": [
+					{
+						"type": "text",
+						"text": "first"
+					}
+				],
+				"steer": true,
+				"answered": true,
+				"is_overdue": false,
+				"from_extension": false,
+				"queued_as": "first"
+			},
+			{
+				"command_id": "c-second",
+				"content": [
+					{
+						"type": "text",
+						"text": "second"
+					}
+				],
+				"steer": true,
+				"answered": true,
+				"is_overdue": false,
+				"from_extension": false,
+				"queued_as": "second"
+			},
+			{
+				"command_id": "stead-2",
+				"content": [
+					{
+						"type": "text",
+						"text": "from an extension"
+					}
+				],
+				"steer": false,
+				"answered": true,
+				"is_overdue": false,
+				"from_extension": true,
+				"queued_as": "from an extension"
+			}
+		],
+		"is_taking": true,
+		"interrupted": [],
+		"due_abort": null,
+		"answer_deadline": null,
+		"session_saved": true
+	}
+}

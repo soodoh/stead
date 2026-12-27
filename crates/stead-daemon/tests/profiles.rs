@@ -72,6 +72,7 @@ fn refused_new(client: &Client, options: ThreadOptions) -> ErrorCode {
         cwd: "/".to_owned(),
         title: None,
         options: Some(options),
+        workspace: None,
     });
     refusal(outcome(client, request))
 }

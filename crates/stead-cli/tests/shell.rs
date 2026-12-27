@@ -316,6 +316,7 @@ fn create(cwd: &str) -> RequestBody {
         cwd: cwd.to_owned(),
         title: None,
         options: None,
+        workspace: None,
     }
 }
 

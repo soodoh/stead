@@ -28,6 +28,12 @@ run = [
   "cargo nextest run --locked",
 ]
 
+[tasks.ghostty-src]
+description = "Print the path of the pinned Ghostty source, downloading it once per machine"
+# Keeps mise's own lines out of the output, so `$(mise run ghostty-src)` is the path alone.
+quiet = true
+run = "bun scripts/ghostty-src.ts"
+
 [tasks."check:skills"]
 description = "Check the vendored skills against skills-lock.json"
 run = "bash scripts/check-skills-lock.sh"

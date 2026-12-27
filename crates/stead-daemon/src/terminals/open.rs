@@ -19,6 +19,7 @@ use crate::database::open_items::TerminalPlacement;
 use crate::database::terminals::TerminalCommand;
 use crate::database::{projects as db_projects, threads as db_threads};
 use crate::paths;
+use crate::worktrees::worktree_failed;
 
 use super::{Context, SpawnTerminal};
 
@@ -67,6 +68,9 @@ pub(super) fn prepare_open(
         Err(error) => return Ok(Err(error)),
     };
 
+    if let Err(reason) = context.worktrees.bring_back(thread_id.as_ref(), &cwd) {
+        return Ok(Err(worktree_failed(reason)));
+    }
     if !cwd.is_absolute() || !cwd.is_dir() {
         return Ok(Err(RequestError {
             code: ErrorCode::InvalidCwd,

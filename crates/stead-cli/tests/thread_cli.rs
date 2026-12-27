@@ -119,6 +119,7 @@ fn new_creates_a_thread_in_the_current_directory_and_prints_it() {
             cwd: "/tmp".to_owned(),
             title: None,
             options: None,
+            workspace: None,
         }
     );
 }

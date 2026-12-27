@@ -25,7 +25,8 @@ use stead_protocol::thread::{
 };
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, ApprovalOptionId, EntryBody, HarnessRequestId, Item, ItemId,
-    ItemKind, Origin, Patch, PromptAnswer, QuestionAnswer, Resolution, SubagentId, ThreadId,
+    ItemKind, NoticeLevel, Origin, Patch, PromptAnswer, QuestionAnswer, Resolution, SubagentId,
+    ThreadId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -64,6 +65,7 @@ pub fn check(
             cwd,
             title,
             options,
+            ..
         } => {
             let path = Path::new(cwd);
             if !path.is_absolute() || !path.is_dir() {
@@ -142,7 +144,7 @@ pub fn create(
         Ok(options) => options,
         Err(refusal) => return Ok(Outcome::Error(refusal)),
     };
-    let thread = Thread {
+    let mut thread = Thread {
         id: ThreadId::new(fresh_id(now)?.to_string()),
         project_id: project.map(|project| project.id),
         cwd,
@@ -158,6 +160,9 @@ pub fn create(
     threads::create(tx, &thread, now)?;
     threads::touch_activity(tx, &thread.id, now)?;
     harness_sessions::create_first(tx, &thread.id)?;
+    // The setup of an existing Worktree can have failed.
+    threads::set_state(tx, &thread.id, thread.state)?;
+    thread.state = threads::state(tx, &thread.id)?.unwrap_or(thread.state);
     index::publish(tx, &thread.id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadCreated {
         thread: Box::new(thread),
@@ -647,6 +652,21 @@ fn next_message_session(tx: &WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Res
     let current = harness_sessions::current(tx, thread_id)?.index;
     let is_leaving = threads::next_session(tx, thread_id)?.is_some();
     Ok(current + u32::from(is_leaving))
+}
+
+/// Tells the user something in the Thread log.
+pub(crate) fn add_notice(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    level: NoticeLevel,
+    text: &str,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let session_index = next_message_session(tx, thread_id)?;
+    let text = text.to_owned();
+    let notice = ItemKind::Notice { level, text };
+    add_item(tx, thread_id, session_index, notice, now)?;
+    Ok(())
 }
 
 /// Adds an item of Steady's own to the Thread log, outside any Turn.

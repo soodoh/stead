@@ -20,6 +20,16 @@ pub fn uuid() -> io::Result<Uuid> {
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 
+/// `N` fresh hexadecimal digits.
+pub fn hex<const N: usize>() -> io::Result<String> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes
+        .iter()
+        .map(|byte| format!("{:x}", byte & 0xf))
+        .collect())
+}
+
 /// A fresh nonce for one connection's `server_hello`.
 pub fn nonce() -> io::Result<Nonce> {
     let mut bytes = [0; Nonce::LEN];

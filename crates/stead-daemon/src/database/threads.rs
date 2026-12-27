@@ -1,6 +1,8 @@
 //! The Threads' table: each Thread's metadata. Its log is in
 //! [`thread_log`](super::thread_log).
 
+use std::path::Path;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
 use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
@@ -12,7 +14,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, environment_index, get_timestamp, json, open_items, terminals};
+use super::{WriteTx, environment_index, get_timestamp, json, open_items, terminals, worktrees};
 
 /// A Thread together with the Steady-side metadata carried in its Environment index record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,13 +41,14 @@ macro_rules! select {
 
 /// Adds a Thread with an empty log. It fails when there is already one with its id. A title it
 /// has already is one that the user chose. When the Thread belongs to a Project, it is also
-/// opened in that Project's Open items.
+/// opened in that Project's Open items. One whose directory is in a Worktree is among its Threads.
 pub fn create(tx: &mut WriteTx<'_>, thread: &Thread, now: Timestamp) -> rusqlite::Result<()> {
+    let worktree = worktrees::containing(tx, Path::new(&thread.cwd))?;
     tx.prepare_cached(
         "INSERT INTO threads
          (id, project_id, cwd, title, state, profile, model, effort, access_level, plan_mode,
-          parent, title_user_set)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          parent, title_user_set, worktree_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?
     .execute(params![
         thread.id.as_str(),
@@ -60,6 +63,7 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread, now: Timestamp) -> rusqlite
         thread.plan_mode,
         json::encode_optional(thread.parent.as_deref())?,
         thread.title.is_some(),
+        worktree.map(|worktree| worktree.id),
     ])?;
     if let Some(project_id) = &thread.project_id
         && let Err(error) = open_items::open_thread(tx, project_id, &thread.id, now)?
@@ -70,6 +74,9 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread, now: Timestamp) -> rusqlite
             %error,
             "cannot add new Thread to Open items"
         );
+    }
+    if thread.title.is_some() {
+        worktrees::thread_titled(tx, &thread.id)?;
     }
     tx.git_targets_changed();
     Ok(())
@@ -141,6 +148,9 @@ pub fn set_title_from_harness(
              WHERE id = ?1 AND title_user_set = 0 AND (title IS NULL OR title <> ?2)",
         )?
         .execute([thread_id.as_str(), title])?;
+    if updated > 0 {
+        worktrees::thread_titled(tx, thread_id)?;
+    }
     Ok(updated > 0)
 }
 
@@ -184,12 +194,22 @@ pub fn state(
         .optional()
 }
 
-/// Records what a Thread is doing now.
+/// Records what a Thread is doing now. While its Worktree's setup has failed, that is
+/// [`SetupFailed`](ThreadState::SetupFailed), unless something else waits on the user.
 pub fn set_state(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     state: ThreadState,
 ) -> rusqlite::Result<()> {
+    let has_failed =
+        |worktree: worktrees::StoredWorktree| worktree.stage == worktrees::Stage::SetupFailed;
+    let state = if state != ThreadState::WaitingOnUser
+        && worktrees::of_thread(tx, thread_id)?.is_some_and(has_failed)
+    {
+        ThreadState::SetupFailed
+    } else {
+        state
+    };
     tx.prepare_cached("UPDATE threads SET state = ?2 WHERE id = ?1")?
         .execute(params![thread_id.as_str(), json::encode(&state)?])?;
     Ok(())

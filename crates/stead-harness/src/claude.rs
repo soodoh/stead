@@ -56,6 +56,7 @@ use crate::event::{
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
+    SignInLaunchRequest,
 };
 use crate::request::{OptionId, RequestId};
 use crate::retry::Retry;
@@ -252,7 +253,7 @@ impl ClaudeAdapter {
             identity: Identity::default(),
             version_notice: SessionVersionNotice::default(),
             sent_messages: BTreeMap::new(),
-            background: Background::default(),
+            background: Background::spared_by_interrupts(),
             held_commands: Vec::new(),
             held_messages: BTreeSet::new(),
             session_saved: false,
@@ -403,7 +404,11 @@ impl ClaudeAdapter {
                 self.start_subagent(task);
             }
             wire::Message::System(wire::System::TaskNotification(task)) => {
-                self.background.end_task(&task);
+                let is_interrupting = self
+                    .pending_requests
+                    .values()
+                    .any(|request| matches!(request, ControlRequest::Interrupt));
+                self.background.end_task(&task, is_interrupting);
                 self.finish_subagent(task);
             }
             wire::Message::System(wire::System::BackgroundTasksChanged { tasks }) => {
@@ -488,10 +493,10 @@ impl ClaudeAdapter {
             }
         };
         match (self.pending_requests.remove(&request_id), answer) {
+            (Some(ControlRequest::Interrupt), Ok(_)) => return self.background.note_interrupt(),
             (
                 Some(
-                    ControlRequest::Interrupt
-                    | ControlRequest::ApplyFixedSettings
+                    ControlRequest::ApplyFixedSettings
                     | ControlRequest::StopTask
                     | ControlRequest::RenameSession,
                 ),
@@ -1414,6 +1419,13 @@ impl Adapter for ClaudeAdapter {
             self.identity.pending_rewind(),
             request,
         )
+    }
+
+    fn sign_in_launch_spec(
+        &self,
+        request: &SignInLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        launch::sign_in(request)
     }
 
     fn one_shot_launch_spec(

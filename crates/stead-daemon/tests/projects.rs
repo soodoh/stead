@@ -440,6 +440,7 @@ fn create_thread(client: &Client, cwd: &Path) -> Thread {
             cwd: cwd.to_str().unwrap().to_owned(),
             title: None,
             options: None,
+            workspace: None,
         },
     ) {
         ResponseBody::ThreadCreated { thread } => *thread,

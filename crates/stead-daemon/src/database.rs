@@ -45,6 +45,7 @@ pub mod thread_log;
 pub mod thread_queue;
 pub mod threads;
 pub mod untested_notices;
+pub mod worktrees;
 
 use identity::{Identity, Progress};
 pub use migrations::MIGRATIONS;
@@ -127,6 +128,8 @@ pub struct Changes {
     /// Whether a Project or Thread directory target was added, moved, or changed presence, so the
     /// git status monitor should refresh promptly.
     pub git_targets_changed: bool,
+    /// Whether a Worktree has something to be done for it, such as running its setup command.
+    pub worktrees: bool,
     /// Whether it became known what came of taking a message back.
     pub withdrawals_settled: bool,
 }
@@ -180,6 +183,11 @@ impl WriteTx<'_> {
     /// transaction commits.
     pub fn git_targets_changed(&mut self) {
         self.changes.git_targets_changed = true;
+    }
+
+    /// Has the Worktrees supervisor look at what there is to do, once this commits.
+    pub fn worktrees_changed(&mut self) {
+        self.changes.worktrees = true;
     }
 
     /// Tells the requests that wait for a Harness to take a message back that it is known what came

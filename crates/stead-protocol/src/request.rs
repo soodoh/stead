@@ -22,7 +22,7 @@ use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
-use crate::thread::{BackgroundWorkId, Thread, ThreadOptions};
+use crate::thread::{BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
 use crate::thread_log::{
     ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, SubagentId, ThreadId,
 };
@@ -155,9 +155,14 @@ pub enum RequestBody {
     /// Creates a Thread with an empty Thread log. Steady answers
     /// [`ResponseBody::ThreadCreated`], and starts no Harness until the Thread is sent a
     /// message.
+    ///
+    /// One in a new Worktree can take long, because Steady fetches the base ref first. If the
+    /// Project has a `worktree.setup_command`, the Thread's first Turn waits for it: see
+    /// [`ThreadSetupRetry`](Self::ThreadSetupRetry).
     ThreadCreate {
-        /// The directory the Thread's Harness runs in: an absolute path to a directory on
-        /// the Environment.
+        /// An absolute path to a directory on the Environment. It says which Project the Thread
+        /// is in, and is the directory that its Harness runs in unless `workspace`, or the
+        /// settings, choose another one.
         cwd: String,
         /// The Thread's title, if it gets one now: not blank, and at most
         /// [`MAX_TITLE_LEN`] long.
@@ -167,6 +172,26 @@ pub enum RequestBody {
         /// them it is the Claude profile at full access.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         options: Option<ThreadOptions>,
+        /// Where it works. Without this, `threads.default_workspace` decides for a `cwd` in a
+        /// Project's own checkout, and a Thread works in any other `cwd` itself.
+        // Boxed, so that not every request and frame is as large as one that has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<Box<WorkspaceStrategy>>,
+    },
+    /// Runs a Worktree's setup command again after it failed, for a Thread that is
+    /// [`SetupFailed`](crate::thread::ThreadState::SetupFailed). Steady answers
+    /// [`ResponseBody::ThreadSetupRetried`] before the command has started. The messages that the
+    /// Thread was sent go on waiting for it.
+    ThreadSetupRetry {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Has a Thread that is [`SetupFailed`](crate::thread::ThreadState::SetupFailed) go on without
+    /// its Worktree's setup command. Every other Thread in the Worktree goes on too. Steady
+    /// answers [`ResponseBody::ThreadSetupContinued`].
+    ThreadSetupContinue {
+        /// The Thread.
+        thread_id: ThreadId,
     },
     /// Asks for every Thread. Steady answers [`ResponseBody::ThreadList`].
     ThreadList,
@@ -583,6 +608,8 @@ impl RequestBody {
             | Self::ThreadQueueSendNow { .. }
             | Self::ThreadSetOptions { .. }
             | Self::ThreadFreshSession { .. }
+            | Self::ThreadSetupRetry { .. }
+            | Self::ThreadSetupContinue { .. }
             | Self::ThreadMarkRead { .. }
             | Self::SubagentStop { .. }
             | Self::SubagentBackground { .. }
@@ -841,6 +868,10 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ThreadFreshSession`].
     ThreadFreshSessionStarted,
+    /// The answer to [`RequestBody::ThreadSetupRetry`].
+    ThreadSetupRetried,
+    /// The answer to [`RequestBody::ThreadSetupContinue`].
+    ThreadSetupContinued,
     /// The answer to [`RequestBody::ThreadMarkRead`].
     ThreadMarkedRead,
     /// The answer to [`RequestBody::SubagentStop`].
@@ -1079,6 +1110,15 @@ pub enum ErrorCode {
     UnknownSubagent,
     /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
     UnknownBackgroundWork,
+    /// A `thread_create` has a `workspace` that it can't have: its `cwd` is in no Project, or the
+    /// existing Worktree it names isn't one of that Project's.
+    InvalidWorkspace,
+    /// Steady couldn't make a Worktree for a `thread_create`, such as when its base ref doesn't
+    /// exist, or couldn't make a missing one again for a `terminal_open` or `terminal_restart`.
+    WorktreeFailed,
+    /// A `thread_setup_retry` or `thread_setup_continue` names a Thread whose Worktree setup
+    /// hasn't failed.
+    SetupNotFailed,
     /// Steady can't speak to a Terminal's holder, as during M2 to one of an incompatible version,
     /// so the Terminal can't be attached to or restarted.
     TerminalNotAttachable,

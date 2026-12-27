@@ -35,6 +35,7 @@ use crate::terminals::Terminals;
 use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::view_activity::ViewActivityTracker;
+use crate::worktrees::Worktrees;
 
 /// About how many bytes the session hands the writer at a time.
 const BATCH_LEN: usize = 64 * 1024;
@@ -192,6 +193,8 @@ pub struct Context {
     pub projects: ProjectContext,
     /// Steady's Terminals manager.
     pub terminals: Arc<Terminals>,
+    /// Makes Worktrees.
+    pub worktrees: Arc<Worktrees>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
     /// The Harness profiles.
@@ -243,6 +246,7 @@ impl Sessions {
         let settings = Arc::clone(&context.settings);
         let projects = context.projects.clone();
         let terminals = Arc::clone(&context.terminals);
+        let worktrees = Arc::clone(&context.worktrees);
         let view_activity = Arc::clone(&context.view_activity);
         let begun = self.begun.clone();
         let withdrawals = Arc::clone(&context.withdrawals);
@@ -295,6 +299,7 @@ impl Sessions {
                     settings,
                     projects,
                     terminals,
+                    worktrees,
                     view_activity,
                     connection_id,
                     view_sink,
@@ -326,7 +331,8 @@ impl Sessions {
 impl Drop for Sessions {
     fn drop(&mut self) {
         self.context.connections.close_all();
-        // Only once no client can take the outcome of a clone that is cut short for its answer.
+        // Only once no client can take the outcome of a clone, or of a Worktree, that is cut short
+        // for its answer.
         self.context.projects.clones.stop();
         self.context.withdrawals.stop();
         for thread in self.threads.drain(..) {

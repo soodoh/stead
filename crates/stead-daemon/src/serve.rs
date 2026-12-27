@@ -40,6 +40,7 @@ use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
 use crate::view_activity::ViewActivityTracker;
+use crate::worktrees::{self, Worktrees};
 
 /// `steady serve`'s exit code when another Steady holds the single-instance lock.
 /// `stead`'s auto-start treats it as "already running" (EX_TEMPFAIL in sysexits).
@@ -191,6 +192,7 @@ pub fn start_in_process(
             stopping,
             database: handles.database,
             terminals: handles.terminals,
+            worktrees: handles.worktrees,
             view_activity: handles.view_activity,
             thread: Some(thread),
         });
@@ -211,6 +213,7 @@ pub struct RunningSteady {
     stopping: Arc<AtomicBool>,
     database: Arc<Database>,
     terminals: Arc<Terminals>,
+    worktrees: Arc<Worktrees>,
     view_activity: Arc<ViewActivityTracker>,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
@@ -224,6 +227,11 @@ impl RunningSteady {
     /// Handle to this Steady's [`Terminals`] manager, for tests and in-process callers.
     pub fn terminals(&self) -> &Arc<Terminals> {
         &self.terminals
+    }
+
+    /// Handle to this Steady's [`Worktrees`], for tests and in-process callers.
+    pub fn worktrees(&self) -> &Arc<Worktrees> {
+        &self.worktrees
     }
 
     /// Handle to this Steady's [`ViewActivityTracker`], for tests and in-process callers.
@@ -248,22 +256,25 @@ impl Drop for RunningSteady {
 struct StartedHandles {
     database: Arc<Database>,
     terminals: Arc<Terminals>,
+    worktrees: Arc<Worktrees>,
     view_activity: Arc<ViewActivityTracker>,
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
     // Fields drop in order, so the git status monitor, settings' watcher, the Projects monitor,
-    // the Harnesses and the Terminals stop before the database closes, and that before the lock
-    // is released.
+    // the Worktrees supervisor, the Harnesses and the Terminals stop before the database closes,
+    // and that before the lock is released.
     git_status: Option<git_status::Monitor>,
     projects: Option<projects::Monitor>,
     clones: Arc<projects::Clones>,
     settings: Option<Watcher>,
     settings_files: Arc<SettingsFiles>,
+    worktrees_supervisor: Option<worktrees::Supervisor>,
     harnesses: Option<Harnesses>,
     terminals_runtime: Option<TerminalsRuntime>,
     terminals: Option<Arc<Terminals>>,
+    worktrees: Option<Arc<Worktrees>>,
     view_activity: Arc<ViewActivityTracker>,
     database: Option<Arc<Database>>,
     notifier: Notifier,
@@ -272,6 +283,9 @@ struct Steady {
     terminal_notifier: terminals::Notifier,
     /// Taken by the Terminals supervisor when it starts.
     terminal_notifications: Option<terminals::Notifications>,
+    worktrees_notifier: worktrees::Notifier,
+    /// Taken by the Worktrees supervisor when it starts.
+    worktrees_notifications: Option<worktrees::Notifications>,
     git_status_notifier: git_status::Notifier,
     /// Taken by the git status monitor when it starts.
     git_status_notifications: Option<git_status::Notifications>,
@@ -295,6 +309,7 @@ impl Steady {
         let (notifier, notifications) = harnesses::notifier();
         let (terminal_notifier, terminal_notifications) = terminals::notifier();
         let (git_status_notifier, git_status_notifications) = git_status::notifier();
+        let (worktrees_notifier, worktrees_notifications) = worktrees::notifier();
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
@@ -303,15 +318,19 @@ impl Steady {
             clones: Arc::default(),
             settings: None,
             settings_files: Arc::new(settings_files),
+            worktrees_supervisor: None,
             harnesses: None,
             terminals_runtime: None,
             terminals: None,
+            worktrees: None,
             view_activity: Arc::default(),
             database: None,
             notifier,
             notifications: Some(notifications),
             terminal_notifier,
             terminal_notifications: Some(terminal_notifications),
+            worktrees_notifier,
+            worktrees_notifications: Some(worktrees_notifications),
             git_status_notifier,
             git_status_notifications: Some(git_status_notifications),
             connections: OpenConnections::default(),
@@ -342,6 +361,7 @@ impl Recovery for Steady {
         let notifier = self.notifier.clone();
         let terminal_notifier = self.terminal_notifier.clone();
         let git_status_notifier = self.git_status_notifier.clone();
+        let worktrees_notifier = self.worktrees_notifier.clone();
         let settings_files = Arc::clone(&self.settings_files);
         let withdrawals = Arc::clone(&self.withdrawals);
         let database = Database::open(
@@ -368,6 +388,9 @@ impl Recovery for Steady {
                 }
                 if changes.git_targets_changed {
                     git_status_notifier.targets_changed();
+                }
+                if changes.worktrees {
+                    worktrees_notifier.changed();
                 }
                 if changes.withdrawals_settled {
                     withdrawals.settled();
@@ -426,6 +449,15 @@ impl Recovery for Steady {
     fn recover_holders(&mut self) -> io::Result<()> {
         let database = self.database.as_ref().expect("the database is open");
         let notifications = self.notifications.take().expect("the phase runs once");
+        let worktrees = Worktrees::new(worktrees::Context {
+            database: Arc::clone(database),
+            clock: Arc::clone(&self.options.clock),
+            paths: self.paths.clone(),
+            profiles: self.profiles(),
+            upgrader: Arc::clone(&self.upgrader),
+            requests: Arc::clone(&self.clones),
+        });
+        let worktrees = Arc::new(worktrees.map_err(io::Error::other)?);
         let context = harnesses::Context {
             database: Arc::clone(database),
             clock: Arc::clone(&self.options.clock),
@@ -433,6 +465,7 @@ impl Recovery for Steady {
             steady_binary: self.options.steady_binary.clone(),
             profiles: self.profiles(),
             upgrader: Arc::clone(&self.upgrader),
+            worktrees: Arc::clone(&worktrees),
         };
         self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
         let notifier = self.notifier.clone();
@@ -452,6 +485,7 @@ impl Recovery for Steady {
             steady_binary: self.options.steady_binary.clone(),
             profiles: self.profiles(),
             upgrader: Arc::clone(&self.upgrader),
+            worktrees: Arc::clone(&worktrees),
         };
         let (runtime, terminals) = TerminalsRuntime::recover(
             terminal_context,
@@ -459,7 +493,18 @@ impl Recovery for Steady {
             terminal_notifications,
         )?;
         self.terminals_runtime = Some(runtime);
+        let worktrees_notifications = self
+            .worktrees_notifications
+            .take()
+            .expect("the phase runs once");
+        self.worktrees_supervisor = Some(worktrees::Supervisor::start(
+            Arc::clone(&worktrees),
+            Arc::clone(&terminals),
+            &self.worktrees_notifier,
+            worktrees_notifications,
+        )?);
         self.terminals = Some(terminals);
+        self.worktrees = Some(worktrees);
         Ok(())
     }
 
@@ -485,6 +530,8 @@ impl Recovery for Steady {
                 .as_ref()
                 .expect("the Terminals are recovered"),
         );
+        let worktrees = self.worktrees.as_ref().expect("the holders are recovered");
+        let worktrees = Arc::clone(worktrees);
         let projects = ProjectContext {
             database: Arc::clone(database),
             settings: Arc::clone(&self.settings_files),
@@ -502,6 +549,7 @@ impl Recovery for Steady {
                 settings: Arc::clone(&self.settings_files),
                 projects,
                 terminals: Arc::clone(&terminals),
+                worktrees: Arc::clone(&worktrees),
                 view_activity: Arc::clone(&self.view_activity),
                 profiles: self.profiles(),
                 connections: self.connections.clone(),
@@ -527,6 +575,7 @@ impl Recovery for Steady {
             let _ = listening.send(StartedHandles {
                 database: Arc::clone(database),
                 terminals,
+                worktrees,
                 view_activity: Arc::clone(&self.view_activity),
             });
         }

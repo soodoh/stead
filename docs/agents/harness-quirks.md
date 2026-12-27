@@ -85,6 +85,7 @@ All of these are **[docs]**.
 
 ### Permission modes, model and commands
 
+- `CLAUDE_CODE_DISABLE_AGENT_VIEW=1` turns off agent view and background sessions: `claude agents` then only says that it is disabled. **[tested]** 2.1.357
 - Launch flags `--model <model>` and `--effort <level>` set the session's model and effort level. **[tested]** 2.1.353 (`claude --help` and launch without login)
 - `set_permission_mode` refuses `auto` where settings turn it off, but a `setMode` to `auto` that comes with a plan's approval is accepted unchecked. **[tested]** 2.1.348
 - `set_permission_mode` refuses `bypassPermissions` unless the launch passed `--allow-dangerously-skip-permissions`. With that flag, plan mode still asks. **[tested]** 2.1.348
@@ -244,6 +245,7 @@ agy speaks ACP v1 only.
 - **Background work:** agy sometimes loses the wake for a finished command. T3 gives up after 30 minutes. **[T3]**
 - **Live anchors:** `agent_message_chunk` and `agent_thought_chunk` carry `messageId: "step-<N>"`, matching `step_index` in `brain/<id>/.system_generated/logs/transcript_full.jsonl`. **[tested]** 1.6.4
 - **Settings and auth:** `agy acp` reads `<gemini-dir>/antigravity-cli/settings.json` (via `--gemini-dir <dir>`), ignores `GEMINI_HOME`, and ignores `apiKey`/`api_key`/`auth.apiKey` in `settings.json`. Auth uses `auth.type` (`"oauth-personal"`, `"gemini-api-key"`, `"agent-platform"`), `gcp.project` and `gcp.location`, and `modelProvider: "gemini"` paired with `GEMINI_API_KEY` in the environment (which works for both `agy acp` and `agy -p`). `business`, `oauth-business`, and `gemini-enterprise` return `"Unsupported auth method"`. `agy -p` has no `--gemini-dir` flag, and takes inline JSON via `--settings`. `agy usage` accepts only `-h`/`--help`, `--json`, and `--output-format` (rejects `--gemini-dir` and `--settings`). **[tested]** 1.6.4
+- **Home outside `acp`:** the flag is `--gemini_dir <dir>`, with an underscore, before any subcommand. The TUI, `agy -p` and `agy usage` then keep their files in `<dir>` and read `<dir>/antigravity-cli/settings.json`. `agy --gemini-dir` fails with "flags provided but not defined", and so do flags that only `acp` has, such as `--include-default-customizations`. **[tested]** 1.6.4
 - **Fork:** `session/fork` works at the latest Turn; passing `_meta.jetbrains.air.fork.messageId` (nested or flat) left `parent_references` empty in 1.6.4. **[tested]** 1.6.4
 
 ## opencode
@@ -292,6 +294,36 @@ agy speaks ACP v1 only.
 - **Background work:** 2.x words its own background reports as `synthetic` rows that begin `<background-result`, not `<task id=`. **[docs]** 2.6.7
 - **Subagents:** in 1.x, a rejected call in a foreground Subagent fails the parent's `task` call, and the parent goes on. A `task` call that opencode was killed in stays `running` for good. **[tested]** 1.19.6
 - **Subagents:** a 1.x `task` call writes the parent's `part` row when it starts the Subagent, not while the Subagent works (`packages/opencode/src/tool/task.ts`, `ctx.metadata`). **[docs]** 1.19.6. In the recorded 1.19.6 fixtures (`session`, `killed`, `background`, `rejected-subagent`, `command-disposed`, `command-aborted`), `state.time.start` precedes the child's user message, whose text matches `state.input.prompt`, and `msg_0002` in `killed.jsonl` is 5 ms after the call's `time_updated`. **[tested]** 1.19.6
+
+## Gemini CLI
+
+Read in the published packages or tested, as each line is marked. The versions are the ones that were read or tested, not the first to behave like this.
+
+- **Sessions:** versions before 0.65.0 log a changed history as `$set.messages`, a list of every message. 0.65.0 and newer log a `$patch` or `$rewindTo` instead, and never write a list. **[docs]** 0.62.0, 0.65.0, 0.70.0, 0.74.1
+- **Sessions:** a newer version that resumes a `.json` session goes on in a `.jsonl` beside it and leaves the `.json` there. **[docs]** 0.65.0, 0.74.1
+- **Sessions:** every info, warning and error line that the UI shows is logged as a message of that type, also those of slash commands and outside a Turn. **[docs]** 0.74.1
+- **Sessions:** a request that fails or that the user stops is taken back: the log first gets the prompt, then its removal, then the error. A stopped one takes back everything since the user's prompt. A request that sends tool results and fails is not taken back. **[docs]** 0.65.0, 0.70.0, 0.74.1
+- **Sessions:** once the user declined every call of a reply, the reply is taken back and its prompt stays. **[docs]** 0.65.0, 0.70.0, 0.74.1
+- **Sessions:** a removal is logged as `$rewindTo` when nothing else changed, and otherwise as a `$patch` with `removeIds`. The first one after an answer is a `$patch`, because replies are logged as a string and compared as parts. **[docs]** 0.65.0, 0.70.0, 0.74.1
+- **Sessions:** whenever Gemini CLI writes a change to its history, it also removes the notices and errors logged so far, which the model never sees. That doesn't take anything back. **[docs]** 0.65.0, 0.70.0, 0.74.1
+- **Sessions:** to shorten old tool results, 0.65.0 to 0.68.0 log the whole history again under new ids and remove the old messages. Since 0.69.0 the messages keep their ids and get the shorter content in a `$patch`. A compression that only shortens results still logs everything again in 0.74.1. **[tested]** 0.65.0, 0.74.1; **[docs]** 0.68.0, 0.69.0 and for the compression
+- **Sessions:** both ways merge messages of one side that follow each other, under the first one's id (or a new one before 0.69.0), and remove the others. The first message of a main session, `<session_context>`, so takes in the first prompt, or the summary after a compression. The next start writes `<session_context>` anew without them. **[tested]** 0.65.0, 0.74.1
+- **Sessions:** a compression removes everything but `<session_context>`, and logs a user message with the summary, the reply "Got it. Thanks for the additional context!" and copies of the latest messages under new ids. **[tested]** 0.65.0, 0.74.1
+- **Sessions:** `/rewind` logs a `$rewindTo` for the chosen message and then removes `<session_context>`. **[tested]** 0.65.0, 0.74.1. When nothing else is left, that is a second `$rewindTo`. **[tested]** 0.74.1
+- **Sessions:** loading a checkpoint (`/resume resume <tag>`, `/restore`) logs the history that it holds under new ids, and removes all that was there, also when the checkpoint is of another session. **[tested]** 0.65.0, 0.74.1 for `/resume`; **[docs]** 0.74.1 for `/restore`
+- **Sessions:** `<session_context>` has the id `d04923d38bb0f6017037e74183378ef4`, a hash of `environment-context`, also after a compression. A loaded checkpoint writes it under a new id, and a checkpoint saved after a `/rewind` can hold none. **[docs]** 0.65.0, 0.70.0, 0.74.1
+- **Sessions:** a reply of the model that has text, thoughts or a call names the model. One that was written from a history, such as a loaded checkpoint, doesn't. **[docs]** 0.65.0, 0.74.1
+- **Sessions:** an `AfterAgent` hook that clears the context starts a second log with the same session id. **[tested]** 0.74.1; **[docs]** 0.65.0
+- **Sessions:** a reply is logged without HTML comments, invisible characters and the space around it. Its copies and updates have them. **[tested]** 0.74.1
+- **Sessions:** after a compression failed by making the history longer, later automatic ones only cut tool output, and log the whole history again under new ids, even when nothing was cut. **[docs]** 0.65.0, 0.74.1
+- **Sessions:** no lock is taken, and each record is appended to a file that is then closed. **[docs]** 0.74.1
+- **Sessions:** under the macOS sandbox, they are kept under `~/.cache/.gemini`. **[docs]** 0.74.1
+- **Sessions:** an `AfterAgent` hook that blocks makes Gemini CLI go on with a user message that shows (`displayContent`) what the request before it did. **[docs]** 0.74.1
+- **Subagents:** one that failed, or ran out of time or turns, can be recorded as a successful call. What the call displays says what happened (`state`, `terminateReason`). **[docs]** 0.74.1
+- **Sessions:** a slash command's tool call has the id `<tool>-<ms>-<random hex>`. It is added to the last message if that is a reply, and otherwise gets an empty reply of its own, such as after a notice. **[docs]** 0.65.0, 0.74.1
+- **Sessions:** a reply is checked before it is logged, so no error follows the text of one that was cut off. **[docs]** 0.65.0, 0.74.1
+- **Subagents:** the call of a Subagent that the user cancelled has no `agentId`, so only the time in the Subagent's log ties the two together. **[docs]** 0.74.1
+- **Subagents:** a compression in a Subagent logs no new messages. It writes the summary, its answer and the latest messages over the first messages of the log, by position, and removes the rest. The next one leaves the answer as it is. **[tested]** 0.74.1, by calling its code with a scripted summary; **[docs]** 0.65.0
 
 ## Generic ACP
 

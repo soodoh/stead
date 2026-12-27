@@ -472,6 +472,31 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE terminals ADD COLUMN input_file TEXT;
 ",
     "
+    -- The Worktrees that Steady made.
+    CREATE TABLE worktrees (
+        id INTEGER PRIMARY KEY,
+        -- The path of the Project's repository. A Worktree outlives its Project here.
+        repo TEXT NOT NULL,
+        path TEXT NOT NULL UNIQUE,
+        -- The branch that Steady last knew it to be on.
+        branch TEXT NOT NULL,
+        -- The commit that it was on without a branch, until it is made again.
+        detached_at TEXT,
+        -- 0 until the branch is named after its Thread's title, unless it got a name at first.
+        is_named INTEGER NOT NULL,
+        -- How far it is with its setup command (`Stage`), as JSON.
+        stage TEXT NOT NULL,
+        -- The Thread that gets the Tab of the setup Terminal.
+        setup_thread_id TEXT REFERENCES threads (id) ON DELETE SET NULL,
+        -- The last setup Terminal, which can be gone.
+        setup_terminal_id TEXT
+    ) STRICT;
+
+    -- The Worktree that the Thread works in, unless it works somewhere else.
+    ALTER TABLE threads ADD COLUMN worktree_id INTEGER REFERENCES worktrees (id);
+    CREATE INDEX threads_by_worktree ON threads (worktree_id);
+",
+    "
     -- The messages that wait until a Thread's Turn ends, from `position` 0. `item_id` is the id that
     -- each one's `user_message` item in the Thread log gets once it is sent.
     CREATE TABLE thread_queue (

@@ -940,6 +940,7 @@ fn delegated_by(home: &Home, parent: &Follower) -> Follower {
         cwd: "/".to_owned(),
         title: Some(parent.thread_id.to_string()),
         options: None,
+        workspace: None,
     });
     match outcome(&client, request) {
         Outcome::Result(ResponseBody::ThreadCreated { thread }) => {

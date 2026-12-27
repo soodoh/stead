@@ -397,6 +397,8 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_interrupt":
 		case "thread_set_options":
 		case "thread_fresh_session":
+		case "thread_setup_retry":
+		case "thread_setup_continue":
 		case "thread_mark_read":
 		case "subagent_stop":
 		case "subagent_background":

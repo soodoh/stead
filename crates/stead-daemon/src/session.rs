@@ -36,6 +36,7 @@ use crate::threads::withdrawals::Withdrawals;
 use crate::threads::{self, Withdrawal};
 use crate::upgrade::{self, Upgrader};
 use crate::view_activity::ViewActivityTracker;
+use crate::worktrees::{self, Placement, Worktrees};
 
 /// The requests Steady answers.
 pub trait Requests: Send + Sync {
@@ -100,6 +101,8 @@ impl Requests for SteadyRequests {
                 cwd,
                 title,
                 options,
+                // `cwd` is where that came to.
+                workspace: _,
             } => threads::create(
                 tx,
                 cwd,
@@ -114,6 +117,12 @@ impl Requests for SteadyRequests {
             }
             RequestBody::ThreadFreshSession { thread_id } => {
                 threads::start_fresh_session(tx, &thread_id, profiles, now)
+            }
+            RequestBody::ThreadSetupRetry { thread_id } => {
+                worktrees::retry_setup(tx, &thread_id, profiles, now)
+            }
+            RequestBody::ThreadSetupContinue { thread_id } => {
+                worktrees::continue_anyway(tx, &thread_id, profiles, now)
             }
             RequestBody::ThreadSend {
                 thread_id,
@@ -317,6 +326,118 @@ impl BegunRequests {
     }
 }
 
+/// What a `thread_create` needs. It runs git, and one in a new Worktree fetches its base ref, so no
+/// session waits for it.
+struct ThreadCreation {
+    database: Arc<Database>,
+    requests: Arc<dyn Requests>,
+    settings: Arc<SettingsFiles>,
+    profiles: ProfileSource,
+    worktrees: Arc<Worktrees>,
+    upgrader: Arc<Upgrader>,
+}
+
+impl ThreadCreation {
+    /// Creates the Thread that `body` asks for, once its workspace is there, and records the
+    /// outcome for dedupe.
+    fn create(
+        &self,
+        key: DedupeKey,
+        mut body: RequestBody,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        // An upgrade would cut git short.
+        let _holding_off = self.upgrader.hold_off();
+        let _under_way = self.worktrees.requests().begin(key);
+        if let Some(recorded) = self
+            .database
+            .write(move |tx| dedupe::current(tx, &key, now))?
+        {
+            return Ok(recorded);
+        }
+        let profiles = self.profiles.current();
+        let repo = match &body {
+            RequestBody::ThreadCreate { cwd, .. } => {
+                let path = Path::new(cwd);
+                (path.is_absolute() && path.is_dir())
+                    .then(|| projects::git::resolve_repo(path).ok())
+                    .flatten()
+            }
+            _ => None,
+        };
+        let project = repo
+            .as_deref()
+            .filter(|repo| self.settings.has_project(repo));
+        let settled = match self.requests.check(&body, &profiles, project) {
+            Some(refusal) => Err(refusal),
+            None => self.settle_workspace(&mut body, project)?,
+        };
+        // The client asks again on its next connection.
+        if let Err(refusal) = &settled
+            && self.worktrees.requests().is_stopping()
+        {
+            return Ok(Outcome::Error(refusal.clone()));
+        }
+        let made = settled.as_ref().ok().cloned().flatten();
+        let requests = Arc::clone(&self.requests);
+        let outcome = self.database.write(move |tx| {
+            dedupe::once(tx, &key, now, |tx| {
+                let made = match settled {
+                    Ok(made) => made,
+                    Err(refusal) => return Ok(Outcome::Error(refusal)),
+                };
+                let principal = key.principal;
+                let created =
+                    requests.apply(tx, principal, body, &profiles, repo.as_deref(), now)?;
+                if let Outcome::Result(ResponseBody::ThreadCreated { thread }) = &created
+                    && let Some(made) = made
+                {
+                    worktrees::adopt(tx, &made, Some(&thread.id), &profiles, now)?;
+                }
+                Ok(created)
+            })
+        });
+        if let Some(made) = made
+            && !matches!(outcome, Ok(Outcome::Result(_)))
+        {
+            self.worktrees.undo(&made)?;
+        }
+        outcome
+    }
+
+    /// Makes the `cwd` of `body` the directory that the Thread is to work in, and makes that if it
+    /// is a new Worktree.
+    fn settle_workspace(
+        &self,
+        body: &mut RequestBody,
+        project: Option<&str>,
+    ) -> rusqlite::Result<Result<Option<worktrees::Made>, RequestError>> {
+        let RequestBody::ThreadCreate {
+            cwd,
+            title,
+            workspace,
+            ..
+        } = body
+        else {
+            return Ok(Ok(None));
+        };
+        let placement = self
+            .worktrees
+            .place(cwd, workspace.as_deref(), title.as_deref(), project);
+        match placement {
+            Ok(Placement::In(dir)) => {
+                *cwd = dir;
+                Ok(Ok(None))
+            }
+            Ok(Placement::New(new)) => Ok(self.worktrees.make(&new)?.map(|made| {
+                cwd.clone_from(&made.path);
+                Some(made)
+            })),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+}
+
 /// What one connection's server session reaches Steady through.
 pub struct SteadyCore {
     /// The database.
@@ -331,6 +452,8 @@ pub struct SteadyCore {
     pub projects: ProjectContext,
     /// Steady's Terminals manager.
     pub terminals: Arc<Terminals>,
+    /// Makes Worktrees.
+    pub worktrees: Arc<Worktrees>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
     /// This connection's unique id inside Steady.
@@ -388,6 +511,19 @@ impl RequestHandler for SteadyCore {
             return Some(body);
         }
         match body {
+            RequestBody::ThreadCreate { .. } => {
+                let creation = ThreadCreation {
+                    database: Arc::clone(&self.database),
+                    requests: Arc::clone(&self.requests),
+                    settings: Arc::clone(&self.settings),
+                    profiles: self.profiles.clone(),
+                    worktrees: Arc::clone(&self.worktrees),
+                    upgrader: Arc::clone(&self.upgrader),
+                };
+                self.begun
+                    .begin(id, move || creation.create(key, body, now));
+                None
+            }
             RequestBody::TerminalOpen(request) => {
                 let terminals = Arc::clone(&self.terminals);
                 self.begun
@@ -495,20 +631,7 @@ impl RequestHandler for SteadyCore {
         }
         let requests = Arc::clone(&self.requests);
         let profiles = self.profiles.current();
-        // Outside the transaction, because running git is slow.
-        let repo = match &body {
-            RequestBody::ThreadCreate { cwd, .. } => {
-                let path = Path::new(cwd);
-                (path.is_absolute() && path.is_dir())
-                    .then(|| projects::git::resolve_repo(path).ok())
-                    .flatten()
-            }
-            _ => None,
-        };
-        let project_path = repo
-            .as_deref()
-            .filter(|repo| self.settings.has_project(repo));
-        let refusal = requests.check(&body, &profiles, project_path);
+        let refusal = requests.check(&body, &profiles, None);
         // It needs the process rather than a transaction, so it isn't among the `requests`.
         if let (None, RequestBody::SteadyRestart { path }) = (&refusal, &body) {
             let target = PathBuf::from(path);
@@ -536,7 +659,7 @@ impl RequestHandler for SteadyCore {
         let outcome = self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| match refusal {
                 Some(error) => Ok(Outcome::Error(error)),
-                None => requests.apply(tx, principal, body, &profiles, repo.as_deref(), now),
+                None => requests.apply(tx, principal, body, &profiles, None, now),
             })
         });
         self.failure.check(outcome).unwrap_or_else(unsent_outcome)

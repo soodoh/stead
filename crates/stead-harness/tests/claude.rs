@@ -21,7 +21,9 @@ use stead_harness::event::{
     Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
     SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
-use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
+use stead_harness::launch::{
+    HeadlessLaunchRequest, LaunchError, LaunchProfile, SignInLaunchRequest,
+};
 
 /// The message uuids the adapter derives from the command ids `cmd-1` and `cmd-2`: version 5
 /// UUIDs, computed here with Python's `uuid.uuid5`.
@@ -138,6 +140,40 @@ fn launch_applies_the_profile_without_letting_it_override_the_wire_flags() {
     // The question model holds Markdown.
     assert_eq!(spec.env[previews], "markdown");
     assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+}
+
+#[test]
+fn sign_in_opens_the_tui_with_agent_view_off() {
+    let mut request = SignInLaunchRequest {
+        cwd: "/work".into(),
+        profile: LaunchProfile::default(),
+    };
+    let spec = adapter().sign_in_launch_spec(&request).unwrap();
+
+    assert_eq!(spec.binary, PathBuf::from("claude"));
+    assert_eq!(spec.cwd, PathBuf::from("/work"));
+    // No print mode and no session: the TUI is what signs in.
+    assert!(spec.args.is_empty(), "{:?}", spec.args);
+    let env = spec.env.iter().map(|(name, value)| (&**name, &**value));
+    let agent_view_off = ("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1");
+    assert_eq!(env.collect::<Vec<_>>(), [agent_view_off]);
+    assert!(spec.home_files.is_empty() && spec.state_files.is_empty());
+
+    request.profile.binary = Some("/opt/claude".into());
+    request.profile.home_dir = Some("/homes/work".into());
+    request.profile.extra_args = vec!["--debug".to_owned()];
+    request.profile.env.extend([
+        ("FOO".to_owned(), "bar".to_owned()),
+        // A profile can't turn agent view back on.
+        ("CLAUDE_CODE_DISABLE_AGENT_VIEW".to_owned(), "0".to_owned()),
+    ]);
+    let spec = adapter().sign_in_launch_spec(&request).unwrap();
+
+    assert_eq!(spec.binary, PathBuf::from("/opt/claude"));
+    assert_eq!(spec.args, ["--debug"]);
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+    assert_eq!(spec.env["CLAUDE_CODE_DISABLE_AGENT_VIEW"], "1");
 }
 
 #[test]

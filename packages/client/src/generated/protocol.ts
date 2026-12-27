@@ -293,7 +293,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open";
 
 /**
  * What becomes of a message that is sent while a Thread works.
@@ -1160,8 +1160,9 @@ base_revision: number,
  */
 layout: ThreadLayout, } | { "type": "thread_create", 
 /**
- * The directory the Thread's Harness runs in: an absolute path to a directory on
- * the Environment.
+ * An absolute path to a directory on the Environment. It says which Project the Thread
+ * is in, and is the directory that its Harness runs in unless `workspace`, or the
+ * settings, choose another one.
  */
 cwd: string, 
 /**
@@ -1173,7 +1174,20 @@ title?: string | null,
  * What it runs on. Steady's settings say what it is where this doesn't, and without
  * them it is the Claude profile at full access.
  */
-options?: ThreadOptions | null, } | { "type": "thread_list" } | { "type": "thread_send", 
+options?: ThreadOptions | null, 
+/**
+ * Where it works. Without this, `threads.default_workspace` decides for a `cwd` in a
+ * Project's own checkout, and a Thread works in any other `cwd` itself.
+ */
+workspace?: WorkspaceStrategy | null, } | { "type": "thread_setup_retry", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_setup_continue", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_list" } | { "type": "thread_send", 
 /**
  * The Thread.
  */
@@ -1561,7 +1575,7 @@ outcome: WithdrawalOutcome, } | { "type": "thread_queue_edited" } | { "type": "t
 /**
  * The Thread as it is now.
  */
-thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_marked_read" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_marked_read" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -2436,3 +2450,23 @@ export type Weight = number;
  * Whether a message was taken back in time, in a [`ResponseBody::ThreadMessageWithdrawn`].
  */
 export type WithdrawalOutcome = "withdrawn" | "already_read";
+
+/**
+ * Where a new Thread works.
+ */
+export type WorkspaceStrategy = { "type": "checkout" } | { "type": "new_worktree", 
+/**
+ * The ref it starts from, such as `main`. Without this, it is the default branch of
+ * `origin`, or else what the Project's checkout is on.
+ */
+base?: string | null, 
+/**
+ * What to name its branch after. The branch becomes `<prefix>/<slug>-<4 hex digits>`,
+ * with `worktree.branch_prefix`. Without this it is named after the Thread's title, and
+ * `<prefix>/<hex digits>` until the Thread has one.
+ */
+branch?: string | null, } | { "type": "existing_worktree", 
+/**
+ * The worktree's directory: an absolute path on the Environment.
+ */
+path: string, };

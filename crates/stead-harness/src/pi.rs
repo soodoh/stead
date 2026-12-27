@@ -78,7 +78,7 @@ use crate::event::{
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec, OneShotLaunchRequest,
-    OutputError, ProbeLaunchRequest,
+    OutputError, ProbeLaunchRequest, SignInLaunchRequest,
 };
 use crate::request::{QuestionAnswer, RequestId};
 use crate::retry::Retry;
@@ -1766,6 +1766,13 @@ impl Adapter for PiAdapter {
         request.check_access_level(&self.static_capabilities())?;
         request.check_settings(self.launch_settings())?;
         launch::headless(&self.launched, request)
+    }
+
+    fn sign_in_launch_spec(
+        &self,
+        request: &SignInLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        launch::sign_in(request)
     }
 
     fn one_shot_launch_spec(
