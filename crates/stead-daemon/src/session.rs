@@ -315,8 +315,8 @@ struct ThreadCreation {
 }
 
 impl ThreadCreation {
-    /// Creates the Thread that `body` asks for, once its workspace is there, and records the outcome
-    /// for dedupe.
+    /// Creates the Thread that `body` asks for, once its workspace is there, and records the
+    /// outcome for dedupe.
     fn create(
         &self,
         key: DedupeKey,
@@ -382,8 +382,8 @@ impl ThreadCreation {
         outcome
     }
 
-    /// Makes the `cwd` of `body` the directory that the Thread is to work in, and makes that if it is
-    /// a new Worktree.
+    /// Makes the `cwd` of `body` the directory that the Thread is to work in, and makes that if it
+    /// is a new Worktree.
     fn settle_workspace(
         &self,
         body: &mut RequestBody,

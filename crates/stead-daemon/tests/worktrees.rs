@@ -1,6 +1,6 @@
 //! Seam 4 git tests for Worktrees on real temp repositories, through `stead-client` against a real
-//! Steady: where a new Thread works, fetching its base ref, naming and renaming its branch, making a
-//! missing Worktree again, and the setup command.
+//! Steady: where a new Thread works, fetching its base ref, naming and renaming its branch, making
+//! a missing Worktree again, and the setup command.
 
 mod common;
 

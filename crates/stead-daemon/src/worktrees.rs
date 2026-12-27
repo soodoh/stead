@@ -9,8 +9,8 @@
 //!
 //! Until a Worktree is [ready](Stage::Ready), the messages for its Threads wait in the outbox. How
 //! far it is, and the Terminal that its setup command runs in, are in the
-//! [database](crate::database::worktrees). The supervisor only ever does what that says is due, so a
-//! Steady that restarts goes on from there.
+//! [database](crate::database::worktrees). The supervisor only ever does what that says is due, so
+//! a Steady that restarts goes on from there.
 
 mod git;
 
@@ -342,8 +342,8 @@ impl Worktrees {
         }
     }
 
-    /// Removes a Worktree that nobody has used, and forgets it once it is gone. What can't be removed
-    /// now, the next Steady tries again.
+    /// Removes a Worktree that nobody has used, and forgets it once it is gone. What can't be
+    /// removed now, the next Steady tries again.
     fn discard(&self, id: i64, unused: &StoredWorktree) -> rusqlite::Result<()> {
         let path = Path::new(&unused.path);
         let discarded = self.with_git(&unused.repo, |git| git.discard(path, &unused.branch));
@@ -423,10 +423,10 @@ impl Worktrees {
         })
     }
 
-    /// Makes the Worktree again that `dir` is in, if its directory is gone, or a Steady was stopped
-    /// while it did so. `thread_id` is the Thread that is to work there. The setup command then runs
-    /// again too, since the Worktree is as empty as a new one. The error is why there is no Worktree,
-    /// for the user, unless Steady is stopping: then the next one goes on with it.
+    /// Makes the Worktree again that `dir` is in, if its directory is gone, or a Steady was
+    /// stopped while it did so. `thread_id` is the Thread that is to work there. The setup command
+    /// then runs again too, since the Worktree is as empty as a new one. The error is why there is
+    /// no Worktree, for the user, unless Steady is stopping: then the next one goes on with it.
     ///
     /// The caller holds off an upgrade meanwhile.
     pub fn bring_back(&self, thread_id: Option<&ThreadId>, dir: &Path) -> Result<(), String> {
@@ -452,7 +452,8 @@ impl Worktrees {
         }
     }
 
-    /// Goes on with a Worktree that a Steady was stopped from making again, unless someone is at it.
+    /// Goes on with a Worktree that a Steady was stopped from making again, unless someone is at
+    /// it.
     fn go_on_bringing_back(&self, worktree: &StoredWorktree) {
         let _holding_off = self.context.upgrader.hold_off();
         let Ok(_bringing_back) = self.bringing_back.try_lock() else {
@@ -895,8 +896,8 @@ impl Work {
         let (id, stage) = (worktree.id, worktree.stage);
         let terminal_id = worktree.setup_terminal_id.clone();
         context.database.write(move |tx| {
-            // Its directory can have gone meanwhile, and have been made again. Then this is about the
-            // setup of the one before.
+            // Its directory can have gone meanwhile, and have been made again. Then this is about
+            // the setup of the one before.
             let is_current = db_worktrees::get(tx, id)?.is_some_and(|current| {
                 (current.stage, current.setup_terminal_id) == (stage, terminal_id)
             });
