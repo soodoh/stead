@@ -25,7 +25,8 @@ export type PureTest = BinaryName & { test: string };
 
 // Binaries that are pure single-threaded computation, so that running one again can't end
 // differently: no threads, async tasks, processes, sockets, mutating files, HashMap iteration
-// order, randomness, or wall clock. Each still runs once in check:test and once in check:test-musl.
+// order, randomness, or wall clock. Each still runs once in check:test, once in check:test-musl
+// and once in the nightly macOS run.
 // The one exception is stead-harness::opencode, noted beside it below.
 const PURE_BINARIES: BinaryName[] = [
 	// stead-protocol: frame serde, codec, golden files (read-only unless UPDATE_SCHEMA is set),
