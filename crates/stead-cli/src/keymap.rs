@@ -56,6 +56,8 @@ pub enum Context {
     Terminal,
     /// A Terminal whose program has ended.
     EndedTerminal,
+    /// Resize mode, in which the keys move the focused Pane's borders.
+    Resize,
 }
 
 /// The composer's mode.
@@ -112,6 +114,7 @@ impl fmt::Display for Context {
             Self::Popup => "popup",
             Self::Terminal => "terminal",
             Self::EndedTerminal => "ended_terminal",
+            Self::Resize => "resize",
         })
     }
 }

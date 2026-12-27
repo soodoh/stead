@@ -1,14 +1,17 @@
 //! Where the Panes of a Tab go, and which one is next to which. A layout document and the Tab's area
-//! go in, and rectangles and neighbours come out. Nothing here draws a Pane.
+//! go in, and rectangles and neighbours come out, as do the edits that move the borders between
+//! Panes. Nothing here draws a Pane.
 //!
 //! Every Terminal's Pane has a border of one row along its top, which is where its state shows. One
 //! that has another Pane at its left also has a border of one column there.
 
 use std::cmp::Reverse;
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use serde::{Deserialize, Serialize};
-use stead_protocol::layout::{LayoutNode, SplitDirection, TabId, TabKind, ThreadLayout};
+use stead_protocol::layout::{
+    LayoutNode, LayoutOp, SplitDirection, TabId, TabKind, ThreadLayout, Weight,
+};
 use stead_protocol::terminal::TerminalId;
 
 use crate::config::TerminalEdge;
@@ -87,6 +90,24 @@ pub struct Neighbour {
     pub pane: Pane,
 }
 
+/// A border between two parts of a split of a terminal Tab, which can be moved. It is named as
+/// [`LayoutOp::SetWeights`] names parts, so it is found again after other Panes have come or gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Border {
+    /// Which way the split runs: `Beside` for a border that is a column, `Below` for a row.
+    pub split: SplitDirection,
+    /// A Terminal in the part before it.
+    pub before: TerminalId,
+    /// A Terminal in the part after it.
+    pub after: TerminalId,
+}
+
+/// A split of a terminal Tab, and where its parts go.
+struct PlacedSplit<'a> {
+    direction: SplitDirection,
+    parts: Vec<(f64, &'a Node, Rect)>,
+}
+
 /// What a Tab holds, with the conversation as one of the Panes.
 enum Node {
     Pane(Pane),
@@ -112,15 +133,14 @@ impl Geometry<'_> {
         from: &Pane,
         towards: Direction,
     ) -> Option<Neighbour> {
-        let panes = self.unzoomed(tab);
-        let area = panes.iter().find(|it| it.pane == *from)?.area;
-        let others = || panes.iter().filter(|it| it.pane != *from);
-        if let Some(next) = nearest(area, others(), towards) {
+        if let Some(pane) = self.adjacent(tab, from, towards) {
             return Some(Neighbour {
                 tab: tab.cloned(),
-                pane: next.pane.clone(),
+                pane,
             });
         }
+        let panes = self.unzoomed(tab);
+        let area = panes.iter().find(|it| it.pane == *from)?.area;
         // Coming in from the other side.
         let outside = match towards {
             Direction::Left => Rect {
@@ -162,6 +182,166 @@ impl Geometry<'_> {
                 })
             }
         }
+    }
+
+    /// The Pane of this Tab that is next to this one in a direction, without going around its
+    /// edge or to another Tab.
+    pub fn adjacent(&self, tab: Option<&TabId>, from: &Pane, towards: Direction) -> Option<Pane> {
+        let panes = self.unzoomed(tab);
+        let area = panes.iter().find(|it| it.pane == *from)?.area;
+        let others = panes.iter().filter(|it| it.pane != *from);
+        nearest(area, others, towards).map(|next| next.pane.clone())
+    }
+
+    /// The border that moves when the Pane of this Terminal is resized along `split`: the one after
+    /// it, or for a last part the one before it. It is of the innermost split that runs that way.
+    pub fn border_of(
+        &self,
+        tab: Option<&TabId>,
+        pane: &TerminalId,
+        split: SplitDirection,
+    ) -> Option<Border> {
+        let root = self.root(Some(tab?))?;
+        let mut border = None;
+        // Outer splits come first, so the last one found is the innermost.
+        for placed in self.splits(&root) {
+            let at = placed.parts.iter().position(|(_, node, _)| node.has(pane));
+            let Some(at) = at.filter(|_| placed.direction == split) else {
+                continue;
+            };
+            let other = |at: usize| placed.parts[at].1.first_terminal().cloned();
+            let found = if at + 1 < placed.parts.len() {
+                (Some(pane.clone()), other(at + 1))
+            } else {
+                (at.checked_sub(1).and_then(other), Some(pane.clone()))
+            };
+            if let (Some(before), Some(after)) = found {
+                border = Some(Border {
+                    split,
+                    before,
+                    after,
+                });
+            }
+        }
+        border
+    }
+
+    /// The border that is at this place of a terminal Tab, if one is that can be moved.
+    pub fn border_at(&self, tab: Option<&TabId>, at: Position) -> Option<Border> {
+        let tab = Some(tab?);
+        // The one that the Pane there draws. Where a column crosses a row, that is the column.
+        let panes = self.unzoomed(tab);
+        let pane = panes.iter().find(|it| it.area.contains(at))?;
+        let direction = if pane.left.contains(at) {
+            SplitDirection::Beside
+        } else if pane.top.contains(at) {
+            SplitDirection::Below
+        } else {
+            return None;
+        };
+        let root = self.root(tab)?;
+        let splits = self.splits(&root).into_iter();
+        let mut splits = splits.filter(|split| split.direction == direction);
+        splits.find_map(|split| {
+            let whole = split.parts.iter().map(|(.., area)| *area);
+            let whole = whole.reduce(Rect::union)?;
+            split.parts.windows(2).find_map(|pair| {
+                let [(_, before, _), (_, after, area)] = pair else {
+                    return None;
+                };
+                let is_on = whole.contains(at)
+                    && match direction {
+                        SplitDirection::Beside => at.x == area.x,
+                        SplitDirection::Below => at.y == area.y,
+                    };
+                is_on.then(|| {
+                    Some(Border {
+                        split: direction,
+                        before: before.first_terminal()?.clone(),
+                        after: after.first_terminal()?.clone(),
+                    })
+                })?
+            })
+        })
+    }
+
+    /// The edit that moves a border by this many columns or rows, towards the right or down if
+    /// positive. It stops where a part would get less than it needs to show each of its Panes, and
+    /// there is none if the border can't move at all, or has gone.
+    pub fn move_border(&self, tab: Option<&TabId>, border: &Border, by: i32) -> Option<LayoutOp> {
+        let root = self.root(Some(tab?))?;
+        let splits = self.splits(&root);
+        let (split, at) = find_border(&splits, border)?;
+        let along = |area: &Rect| match split.direction {
+            SplitDirection::Beside => area.width,
+            SplitDirection::Below => area.height,
+        };
+        let sizes: Vec<u16> = split.parts.iter().map(|(.., area)| along(area)).collect();
+        let total: u16 = sizes.iter().sum();
+        // Without room for a row or column of each, a weight doesn't say what shows.
+        if usize::from(total) < usize::from(LEAST) * sizes.len() {
+            return None;
+        }
+        let spare = |at: usize| {
+            let least = split.parts[at].1.least(split.direction);
+            i32::from(sizes[at].saturating_sub(least))
+        };
+        let by = by.clamp(-spare(at), spare(at + 1));
+        if by == 0 {
+            return None;
+        }
+        let mut wanted = sizes.clone();
+        wanted[at] = u16::try_from(i32::from(wanted[at]) + by).ok()?;
+        wanted[at + 1] = u16::try_from(i32::from(wanted[at + 1]) - by).ok()?;
+        let weights = weights_for(split, &sizes, &wanted, total, at)?;
+        let weights = weights.into_iter().map(|(at, weight)| {
+            let node = split.parts[at].1;
+            Some((node.first_terminal()?.clone(), Weight::new(weight)?))
+        });
+        Some(LayoutOp::SetWeights {
+            split: split.direction,
+            weights: weights.collect::<Option<_>>()?,
+        })
+    }
+
+    /// The edit that moves a border to this place, as far as it can go.
+    pub fn drag_border(
+        &self,
+        tab: Option<&TabId>,
+        border: &Border,
+        to: Position,
+    ) -> Option<LayoutOp> {
+        let root = self.root(Some(tab?))?;
+        let splits = self.splits(&root);
+        let (split, at) = find_border(&splits, border)?;
+        let (_, _, after) = split.parts[at + 1];
+        let by = match split.direction {
+            SplitDirection::Beside => i32::from(to.x) - i32::from(after.x),
+            SplitDirection::Below => i32::from(to.y) - i32::from(after.y),
+        };
+        self.move_border(tab, border, by)
+    }
+
+    /// The splits of what a Tab holds, the outer ones first.
+    fn splits<'a>(&self, root: &'a Node) -> Vec<PlacedSplit<'a>> {
+        let mut splits = Vec::new();
+        let mut rest = vec![(root, self.area)];
+        while let Some((node, area)) = rest.pop() {
+            let Node::Split(direction, children) = node else {
+                continue;
+            };
+            let areas = parts_of(area, *direction, children);
+            let parts = children.iter().zip(areas);
+            let parts: Vec<_> = parts
+                .map(|((weight, node), area)| (*weight, node, area))
+                .collect();
+            rest.extend(parts.iter().rev().map(|(_, node, area)| (*node, *area)));
+            splits.push(PlacedSplit {
+                direction: *direction,
+                parts,
+            });
+        }
+        splits
     }
 
     /// The Tab to the left or right of this one, if there is one. None is above or below.
@@ -214,15 +394,8 @@ impl Geometry<'_> {
             Node::Pane(pane) => return panes.push(self.placed(pane, area)),
             Node::Split(direction, children) => (direction, children),
         };
-        let weights: Vec<f64> = children.iter().map(|(weight, _)| *weight).collect();
-        let length = match direction {
-            SplitDirection::Beside => area.width,
-            SplitDirection::Below => area.height,
-        };
-        let mut rest = area;
-        for ((_, child), share) in children.into_iter().zip(shares(length, &weights)) {
-            let part;
-            (part, rest) = cut(rest, direction, share);
+        let areas = parts_of(area, direction, &children);
+        for ((_, child), part) in children.into_iter().zip(areas) {
             self.place(child, part, panes);
         }
     }
@@ -258,6 +431,40 @@ impl Geometry<'_> {
     }
 }
 
+impl Node {
+    /// Whether the Pane of this Terminal is in it.
+    fn has(&self, terminal: &TerminalId) -> bool {
+        match self {
+            Self::Pane(pane) => matches!(pane, Pane::Terminal(id) if id == terminal),
+            Self::Split(_, children) => children.iter().any(|(_, child)| child.has(terminal)),
+        }
+    }
+
+    /// The Terminal of its first Pane, if that shows one.
+    fn first_terminal(&self) -> Option<&TerminalId> {
+        match self {
+            Self::Pane(Pane::Terminal(id)) => Some(id),
+            Self::Pane(Pane::Conversation | Pane::Placeholder) => None,
+            Self::Split(_, children) => children.first()?.1.first_terminal(),
+        }
+    }
+
+    /// The columns or rows along `direction` that it needs for each of its Panes to show.
+    fn least(&self, direction: SplitDirection) -> u16 {
+        match self {
+            Self::Pane(_) => LEAST,
+            Self::Split(its, children) => {
+                let parts = children.iter().map(|(_, child)| child.least(direction));
+                if *its == direction {
+                    parts.fold(0, u16::saturating_add)
+                } else {
+                    parts.max().unwrap_or(LEAST)
+                }
+            }
+        }
+    }
+}
+
 impl From<&LayoutNode> for Node {
     fn from(node: &LayoutNode) -> Self {
         match node {
@@ -269,6 +476,67 @@ impl From<&LayoutNode> for Node {
             }
         }
     }
+}
+
+/// Where the parts of a split of `area` go.
+fn parts_of(area: Rect, direction: SplitDirection, children: &[(f64, Node)]) -> Vec<Rect> {
+    let weights: Vec<f64> = children.iter().map(|(weight, _)| *weight).collect();
+    let length = match direction {
+        SplitDirection::Beside => area.width,
+        SplitDirection::Below => area.height,
+    };
+    let mut rest = area;
+    let parts = shares(length, &weights).into_iter().map(|share| {
+        let part;
+        (part, rest) = cut(rest, direction, share);
+        part
+    });
+    parts.collect()
+}
+
+/// The split that has `border`, and the place of the part before it.
+fn find_border<'a, 'b>(
+    splits: &'b [PlacedSplit<'a>],
+    border: &Border,
+) -> Option<(&'b PlacedSplit<'a>, usize)> {
+    splits.iter().find_map(|split| {
+        let of = |terminal| {
+            split
+                .parts
+                .iter()
+                .position(|(_, node, _)| node.has(terminal))
+        };
+        let (before, after) = (of(&border.before)?, of(&border.after)?);
+        (split.direction == border.split && before + 1 == after).then_some((split, before))
+    })
+}
+
+/// The weights to set, by the place of their parts, so that the parts of `split` get the sizes
+/// `wanted` in place of `sizes`, where the border after the part at `at` moves.
+fn weights_for(
+    split: &PlacedSplit<'_>,
+    sizes: &[u16],
+    wanted: &[u16],
+    total: u16,
+    at: usize,
+) -> Option<Vec<(usize, f64)>> {
+    let mut weights: Vec<f64> = split.parts.iter().map(|(weight, ..)| *weight).collect();
+    // Keeping the sum of the two leaves the other parts as they are, on every screen.
+    let sum = weights[at] + weights[at + 1];
+    let pair = f64::from(sizes[at]) + f64::from(sizes[at + 1]);
+    let first = sum * f64::from(wanted[at]) / pair;
+    let second = sum - first;
+    if first > 0.0 && second > 0.0 {
+        weights[at] = first;
+        weights[at + 1] = second;
+        if shares(total, &weights) == wanted {
+            return Some(vec![(at, first), (at + 1, second)]);
+        }
+    }
+    // A part that has the least it can, or rounding, gets in the way. The sizes themselves as
+    // weights give exactly these sizes.
+    let all = wanted.iter().map(|&size| f64::from(size)).enumerate();
+    Some(all.collect())
 }
 
 /// The first `share` of the length of `area`, which `direction` runs along, and the rest of it.

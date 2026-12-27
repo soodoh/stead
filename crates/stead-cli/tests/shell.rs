@@ -1855,16 +1855,16 @@ fn the_help_lists_the_keys_of_what_has_the_focus() {
     assert_app_snapshots!(driver, "help");
     // It scrolls on to the global keys, and stops at their end.
     driver.resize(Size::new(80, 24));
-    assert_hides(&driver, "Go to Thread 9");
+    assert_hides(&driver, "Go to Tab 9");
     for _ in 0..60 {
         driver.key(KeyCode::Down);
     }
-    assert_shows(&driver, "Go to Thread 9");
+    assert_shows(&driver, "Go to Tab 9");
     assert_hides(&driver, "Send the message");
     driver.key(KeyCode::Char('k'));
-    assert_hides(&driver, "Go to Thread 9");
+    assert_hides(&driver, "Go to Tab 9");
     mouse_at(&mut driver, MouseEventKind::ScrollDown, (60, 10));
-    assert_shows(&driver, "Go to Thread 9");
+    assert_shows(&driver, "Go to Tab 9");
     // Any other key closes it, and goes nowhere else.
     driver.key(KeyCode::Char('x'));
     assert_hides(&driver, "Keys ─");

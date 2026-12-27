@@ -35,6 +35,15 @@ A-i, C-Space <          Move the Tab left
 A-o, C-Space >          Move the Tab right
 C-Space [, C-Space EnterCopy mode, in a Terminal or the conversation
 C-Space E               Open the scrollback in $EDITOR
+C-Space Tab             Back to the last Pane
+C-Space H               Swap with the Pane on the left
+C-Space J               Swap with the Pane below
+C-Space K               Swap with the Pane above
+C-Space L               Swap with the Pane on the right
+A-T, C-Space !          Move the Pane to a new Tab
+C-Space T               Rename the Tab
+C-Space X               Close the Tab
+C-Space r               Resize Panes
 A-1, C-Space ' 1        Go to Thread 1
 A-2, C-Space ' 2        Go to Thread 2
 A-3, C-Space ' 3        Go to Thread 3
@@ -44,6 +53,15 @@ A-6, C-Space ' 6        Go to Thread 6
 A-7, C-Space ' 7        Go to Thread 7
 A-8, C-Space ' 8        Go to Thread 8
 A-9, C-Space ' 9        Go to Thread 9
+C-Space 1               Go to Tab 1
+C-Space 2               Go to Tab 2
+C-Space 3               Go to Tab 3
+C-Space 4               Go to Tab 4
+C-Space 5               Go to Tab 5
+C-Space 6               Go to Tab 6
+C-Space 7               Go to Tab 7
+C-Space 8               Go to Tab 8
+C-Space 9               Go to Tab 9
 
 [sidebar]
 C-w w                   Focus the next region
@@ -120,6 +138,17 @@ C-\ C-n                 Leave the Terminal for the composer
 R, Enter                Restart the Terminal
 x                       Close the Terminal
 C-\ C-n                 Leave the Terminal for the composer
+
+[resize]
+h                       Move the border left
+j                       Move the border down
+k                       Move the border up
+l                       Move the border right
+H                       Move the border 5 cells left
+J                       Move the border 5 cells down
+K                       Move the border 5 cells up
+L                       Move the border 5 cells right
+Esc, Enter              Leave resize mode
 
 [composer.insert]
 C-o                     Thread options

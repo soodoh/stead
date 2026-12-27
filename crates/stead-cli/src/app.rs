@@ -25,6 +25,7 @@ pub mod pages;
 mod pointer;
 mod popup;
 mod quit;
+mod resize;
 mod sidebar;
 mod startup;
 mod subagent_view;
@@ -80,6 +81,7 @@ use pages::route::{PageRoute, PageTab};
 pub(crate) use pointer::Hit;
 pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
+use resize::{BorderDrag, resize_of};
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 use subagent_view::ComposerKey;
 use tabs::AwaitedPane;
@@ -432,6 +434,8 @@ pub struct ViewState<'a> {
     pub(crate) notice: Option<&'a Notice>,
     /// Whether the prefix key was pressed.
     pub(crate) after_prefix: bool,
+    /// Whether resize mode is on.
+    pub(crate) resizing: bool,
     pub(crate) now: Option<Timestamp>,
 }
 
@@ -577,6 +581,10 @@ pub struct App {
     terminal_popup: Option<TerminalPopup>,
     /// Copy mode, while it is on. What it is on has the focus.
     copying: Option<Copying>,
+    /// Whether resize mode is on, in which the keys move the focused Pane's borders.
+    resizing: bool,
+    /// The border that the mouse holds.
+    drag: Option<BorderDrag>,
     /// The colours of the terminal that `stead` runs in, once it has told them.
     palette: Option<TerminalPalette>,
     /// The requests Steady hasn't answered.
@@ -668,6 +676,8 @@ impl App {
             full_screen: None,
             terminal_popup: None,
             copying: None,
+            resizing: false,
+            drag: None,
             palette: None,
             unanswered: BTreeMap::new(),
             project: None,
@@ -762,6 +772,7 @@ impl App {
             sending: self.sending(),
             notice: self.notice.as_ref(),
             after_prefix: self.pending.after_prefix(),
+            resizing: self.resizing,
             now: self.now,
         }
     }
@@ -856,6 +867,7 @@ impl App {
         self.check_quit_question();
         effects.extend(self.sync_terminals());
         effects.extend(self.remember_focused_pane());
+        self.check_resize_mode();
         self.fit_copy_mode();
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
@@ -1454,6 +1466,8 @@ impl App {
     fn leave_thread(&mut self) -> Option<Effect> {
         let thread = self.thread.take()?;
         self.awaited_pane = None;
+        self.resizing = false;
+        self.drag = None;
         self.tab = OpenTab::default();
         self.tabs.clear();
         let composer = std::mem::take(&mut self.composer);
@@ -1486,6 +1500,8 @@ impl App {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.copying.is_some() {
                     self.paste_in_copy_mode(&text);
+                } else if self.resizing {
+                    // Its keys move borders, and no program gets what is typed.
                 } else if self.focused_terminal().is_some() || self.terminal_popup.is_some() {
                     return self.paste_in_terminal(&text);
                 } else if self.focus == Focus::Composer {
@@ -1555,6 +1571,7 @@ impl App {
             // its own.
             if !self.is_covered() {
                 self.copying = None;
+                self.resizing = false;
                 self.pending = Pending::default();
             }
         }
@@ -1637,6 +1654,9 @@ impl App {
                 Context::Terminal
             };
         }
+        if self.resizing {
+            return Context::Resize;
+        }
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
@@ -1696,7 +1716,10 @@ impl App {
             }
             Resolution::Action(action) if self.is_typing_find() => self.find_action(action),
             Resolution::Action(action) => self.act(action, asked),
-            Resolution::Command(command) => self.run_command(command),
+            Resolution::Command(command) => {
+                self.resizing = false;
+                self.run_command(command)
+            }
             Resolution::Pending | Resolution::Unbound => Vec::new(),
             Resolution::PassThrough { keys, option_hint } => {
                 let mut effects = Vec::new();
@@ -1715,7 +1738,7 @@ impl App {
                             self.find_key(key);
                         } else if self.copying.is_some() {
                             effects.extend(self.copy_mode_key(key));
-                        } else {
+                        } else if !self.resizing {
                             self.plain_key(key);
                         }
                     }
@@ -1759,6 +1782,15 @@ impl App {
         }
         if self.terminal_popup.is_some() {
             return self.terminal_popup_action(action);
+        }
+        // What isn't about resizing ends resize mode, and is carried out. The keys can be looked
+        // up meanwhile.
+        let resize = resize_of(action);
+        if resize.is_none() && !matches!(action, Action::ResizeMode | Action::Help) {
+            self.resizing = false;
+        }
+        if let Some((towards, cells)) = resize {
+            return self.resize_pane(towards, cells).into_iter().collect();
         }
         match action {
             Action::ToggleSidebar => return self.toggle_sidebar(),
@@ -1836,6 +1868,25 @@ impl App {
             Action::RenameTab | Action::CloseTab if self.view().is_on_unknown_tab() => {
                 self.inform(NEEDS_NEWER.to_owned());
             }
+            Action::RenameTab => self.ask_tab_name(),
+            Action::CloseTab => return self.close_tab(),
+            Action::ShowTab(number) => self.show_tab(number),
+            Action::NextPane => self.next_pane(),
+            Action::LastPane => self.last_pane(),
+            Action::SwapPaneLeft => {
+                return self.swap_pane(Direction::Left).into_iter().collect();
+            }
+            Action::SwapPaneDown => {
+                return self.swap_pane(Direction::Down).into_iter().collect();
+            }
+            Action::SwapPaneUp => return self.swap_pane(Direction::Up).into_iter().collect(),
+            Action::SwapPaneRight => {
+                return self.swap_pane(Direction::Right).into_iter().collect();
+            }
+            Action::MovePaneToNewTab => return self.move_pane_to_new_tab(),
+            Action::ResizeMode => self.start_resize_mode(),
+            // That it isn't a resize has ended the mode already.
+            Action::LeaveResizeMode => {}
             Action::LeaveTerminal => self.set_focus(self.main_region()),
             Action::RestartTerminal => {
                 let restart = |terminal_id| RequestBody::TerminalRestart { terminal_id };
