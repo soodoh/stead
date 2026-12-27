@@ -54,14 +54,7 @@ pub fn move_to_session(
     session_index: u32,
     timestamp: Timestamp,
 ) -> rusqlite::Result<()> {
-    let created = tx
-        .prepare_cached(
-            "SELECT entry FROM thread_log
-             WHERE thread_id = ?1 AND entry ->> '$.body.item.id' = ?2 ORDER BY seq DESC LIMIT 1",
-        )?
-        .query_row([thread_id.as_str(), item_id.as_str()], decode_entry)
-        .optional()?;
-    let Some(EntryBody::Create { item }) = created.map(|entry| entry.body) else {
+    let Some(item) = created_item(tx, thread_id, item_id)? else {
         return Ok(());
     };
     if item.session_index != session_index {
@@ -77,6 +70,26 @@ pub fn move_to_session(
         append(tx, thread_id, entry)?;
     }
     Ok(())
+}
+
+/// The item `item_id` of a Thread's log as the last entry that created it has it, without the
+/// patches since. The newest items are found first, without reading the rest of the log.
+pub fn created_item(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+) -> rusqlite::Result<Option<Item>> {
+    let created = connection
+        .prepare_cached(
+            "SELECT entry FROM thread_log
+             WHERE thread_id = ?1 AND entry ->> '$.body.item.id' = ?2 ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row([thread_id.as_str(), item_id.as_str()], decode_entry)
+        .optional()?;
+    Ok(match created.map(|entry| entry.body) {
+        Some(EntryBody::Create { item }) => Some(item),
+        _ => None,
+    })
 }
 
 /// The seq of the last entry of a Thread's log, 0 when it's empty, or `None` when there is

@@ -1,15 +1,21 @@
 //! The approval requests and questions of each Thread, by the Harness's own id for them. An open
 //! one keeps its id when Steady restarts. A settled one stays, so that a late answer can be told
 //! who came first.
+//!
+//! Each open one is in [Needs you](crate::needs_you), under the id of its item in the Thread
+//! log, from the transaction that opens it to the one that settles it.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use stead_harness::request::{ApprovalOption, Question, RequestId};
+use stead_protocol::Timestamp;
 use stead_protocol::server::Principal;
-use stead_protocol::thread_log::{DeviceId, ItemId, ThreadId};
+use stead_protocol::thread_log::{DeviceId, ItemId, ItemKind, ThreadId};
 
-use super::{WriteTx, json};
+use super::{WriteTx, json, needs_you as needs_you_table, thread_log};
 use crate::mapper::OpenedRequest;
+use crate::needs_you::{self, Content, Kind, NewItem, Owner};
 
 /// Lifecycle state of a stored request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +123,7 @@ pub fn record_open(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     request: &OpenedRequest,
+    now: Timestamp,
 ) -> rusqlite::Result<()> {
     let (request_id, item_id, payload) = match request {
         OpenedRequest::Approval {
@@ -151,6 +158,81 @@ pub fn record_open(
         json::encode(&payload)?,
         json::encode(&RequestStatus::Open)?,
     ])?;
+    add_to_needs_you(tx, thread_id, request_id, item_id, now)
+}
+
+/// Gives every open request that has no Needs you item one, which a database from before Needs
+/// you can have. The item's time of creation is then `now`.
+pub fn publish_all(tx: &mut WriteTx<'_>, now: Timestamp) -> rusqlite::Result<()> {
+    let open: Vec<(ThreadId, RequestId, ItemId)> = tx
+        .prepare_cached(
+            "SELECT thread_id, request_id, item_id FROM open_requests WHERE status = ?1",
+        )?
+        .query_map([json::encode(&RequestStatus::Open)?], |row| {
+            Ok((
+                ThreadId::new(row.get::<_, String>(0)?),
+                RequestId::new(row.get::<_, String>(1)?),
+                ItemId::new(row.get::<_, String>(2)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (thread_id, request_id, item_id) in open {
+        if needs_you_table::get(tx, item_id.as_str())?.is_none() {
+            add_to_needs_you(tx, &thread_id, &request_id, &item_id, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts an open request in Needs you, with what its item in the Thread log says.
+fn add_to_needs_you(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    request_id: &RequestId,
+    item_id: &ItemId,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some(item) = thread_log::created_item(tx, thread_id, item_id)? else {
+        return Ok(());
+    };
+    let mut details = Map::new();
+    details.insert("request_id".to_owned(), request_id.as_str().into());
+    let (kind, title, summary) = match item.kind {
+        ItemKind::ApprovalRequest {
+            tool_name,
+            title,
+            reason,
+            ..
+        } => {
+            let title = first_with_words(&[&title, &tool_name], "Approval request");
+            details.insert("tool_name".to_owned(), Value::String(tool_name));
+            (Kind::APPROVAL, title, reason)
+        }
+        ItemKind::Question { prompts, .. } => {
+            let names = prompts
+                .first()
+                .map(|first| [first.header.as_deref().unwrap_or_default(), &first.text]);
+            let title = first_with_words(names.as_ref().map_or(&[], |names| names), "Question");
+            let texts: Vec<&str> = prompts.iter().map(|prompt| prompt.text.as_str()).collect();
+            let summary =
+                Some(texts.join("\n")).filter(|texts| !texts.trim().is_empty() && *texts != title);
+            (Kind::QUESTION, title, summary)
+        }
+        _ => return Ok(()),
+    };
+    let item = NewItem {
+        id: item_id.as_str().to_owned(),
+        kind,
+        owner: Owner::Thread(thread_id.clone()),
+        content: Content {
+            title,
+            summary,
+            details,
+        },
+    };
+    if needs_you::create(tx, item, now)?.is_err() {
+        tracing::error!(%thread_id, %item_id, "the request is too large for Needs you");
+    }
     Ok(())
 }
 
@@ -176,18 +258,34 @@ pub fn resolve(
     request_id: &RequestId,
     status: RequestStatus,
     resolved_by: Option<&ResolvedBy>,
+    now: Timestamp,
 ) -> rusqlite::Result<()> {
-    tx.prepare_cached(
-        "UPDATE open_requests SET status = ?3, resolved_by = ?4
-         WHERE thread_id = ?1 AND request_id = ?2",
-    )?
-    .execute(params![
-        thread_id.as_str(),
-        request_id.as_str(),
-        json::encode(&status)?,
-        json::encode_optional(resolved_by)?,
-    ])?;
+    let item_id: Option<String> = tx
+        .prepare_cached(
+            "UPDATE open_requests SET status = ?3, resolved_by = ?4
+             WHERE thread_id = ?1 AND request_id = ?2
+             RETURNING item_id",
+        )?
+        .query_row(
+            params![
+                thread_id.as_str(),
+                request_id.as_str(),
+                json::encode(&status)?,
+                json::encode_optional(resolved_by)?,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(item_id) = item_id {
+        needs_you::resolve(tx, &item_id, now)?;
+    }
     Ok(())
+}
+
+/// The first of `names` that isn't blank, or else `fallback`.
+fn first_with_words(names: &[&str], fallback: &str) -> String {
+    let named = names.iter().find(|name| !name.trim().is_empty());
+    (*named.unwrap_or(&fallback)).to_owned()
 }
 
 fn decode(row: &Row<'_>) -> rusqlite::Result<StoredRequest> {

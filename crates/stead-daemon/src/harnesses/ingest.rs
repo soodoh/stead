@@ -1,7 +1,7 @@
 //! The ingest transaction. Everything a batch changed commits at once: the Thread log
-//! entries, the mapper's and the adapter's state, open requests, live session state, the
-//! Thread's Environment index record, how far the spool has been read, and the outbox. So
-//! wherever Steady stops, the next one goes on from exactly there.
+//! entries, the mapper's and the adapter's state, open requests and their Needs you items, live
+//! session state, the Thread's Environment index record, how far the spool has been read, and
+//! the outbox. So wherever Steady stops, the next one goes on from exactly there.
 
 use std::io;
 
@@ -222,11 +222,11 @@ fn apply_updates(
     for change in &updates.requests {
         match change {
             RequestChange::Opened { request } => {
-                open_requests::record_open(tx, thread_id, request)?;
+                open_requests::record_open(tx, thread_id, request, now)?;
             }
             RequestChange::Withdrawn { request_id } | RequestChange::Cancelled { request_id } => {
                 let status = RequestStatus::Cancelled;
-                open_requests::resolve(tx, thread_id, request_id, status, None)?;
+                open_requests::resolve(tx, thread_id, request_id, status, None, now)?;
             }
         }
     }

@@ -8,7 +8,7 @@ use common::fake_steady::{self, ENVIRONMENT_ID, FakeSteady};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Size;
+use ratatui::layout::{Position, Size};
 use ratatui::style::Color;
 use serde_json::{Value, json};
 use stead_cli::app::Exit;
@@ -1505,6 +1505,40 @@ fn the_project_picker_lists_the_projects_alphabetically() {
     driver.key(KeyCode::Enter);
     assert_open(&driver, "blog / Post the news");
     assert_hides(&driver, "Projects ─");
+}
+
+#[test]
+fn a_long_picker_query_shows_its_end_with_the_cursor_after_it() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.resize(Size::new(60, 20));
+    prefixed(&mut driver, 'w');
+    // One that fits is shown whole.
+    press(&mut driver, "a query ");
+    assert_shows(&driver, "› a query ");
+
+    driver.paste("that is far too long to fit in the picker, up to its very END");
+    assert_shows(
+        &driver,
+        "› … far too long to fit in the picker, up to its very END │",
+    );
+    // Right after the END, in the last column inside the border.
+    let after_the_end = Some(Position::new(58, 2));
+    assert_eq!(driver.cursor().map(|(at, _)| at), after_the_end);
+
+    press(&mut driver, "!?");
+    assert_shows(
+        &driver,
+        "› …ar too long to fit in the picker, up to its very END!? │",
+    );
+    assert_eq!(driver.cursor().map(|(at, _)| at), after_the_end);
+    for _ in 0..3 {
+        driver.key(KeyCode::Backspace);
+    }
+    assert_shows(
+        &driver,
+        "› …s far too long to fit in the picker, up to its very EN │",
+    );
 }
 
 /// A Turn that is running in the Thread `fix`.
