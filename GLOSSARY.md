@@ -127,7 +127,7 @@ A next message that Stead offers in an empty composer. It is never sent unless t
 _Avoid_: prompt suggestion, autocomplete
 
 **Needs you**:
-Everything waiting on the user's answer before work can go on: a workflow's question, a **Run** that ran out of retries, and a **Thread**'s approval request, question or **Secret request**. Each item can be answered from any device.
+Everything waiting on the user before work can go on: a workflow's question, a **Run** that ran out of retries, and a **Thread**'s approval request, question or **Secret request**, each answerable from any device. A broken settings file is there too until it is fixed, though work goes on with the last good settings.
 _Avoid_: inbox (that is the **View** that shows it), notifications
 
 **Secret request**:

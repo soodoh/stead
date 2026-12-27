@@ -26,6 +26,7 @@ use stead_holder::client::HolderClient;
 use stead_holder::protocol::{HolderMessage, Signal};
 use stead_holder::spool::Record;
 use stead_protocol::codec::MAX_FRAME_LEN;
+use stead_protocol::environment_index::IndexChange;
 use stead_protocol::handshake::{Build, ClientKind};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::server::Principal;
@@ -233,6 +234,14 @@ pub fn next_event(client: &Client) -> ClientEvent {
         .events()
         .recv_timeout(PATIENCE)
         .expect("the client emits an event")
+}
+
+/// The kind of the record that `change` is to.
+pub fn kind_of(change: &IndexChange) -> &str {
+    match change {
+        IndexChange::Upsert { record } => &record.kind,
+        IndexChange::Delete { kind, .. } => kind,
+    }
 }
 
 /// The outcome of `request`, skipping the events before it.
