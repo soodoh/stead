@@ -146,6 +146,108 @@ fn it_finds_references_to_a_line_of_a_file() {
 }
 
 #[test]
+fn what_a_matched_line_says_is_not_taken_for_its_number() {
+    // As `grep -r`, `grep -rn` and `grep --column` print the lines they matched.
+    assert_found(&[
+        (
+            "/etc/hosts:127.0.0.1 localhost",
+            &["/etc/hosts", "127.0.0.1"],
+        ),
+        ("hosts.txt:127.0.0.1 localhost", &["127.0.0.1"]),
+        (
+            "/etc/hosts:1:127.0.0.1 localhost",
+            &["/etc/hosts:1", "127.0.0.1"],
+        ),
+        ("app.log:2026-12-27 10:00:00 error", &[]),
+        ("logs/app.log:2026/12/27 10:00:00 error", &["logs/app.log"]),
+        ("logs/app.log:12/27/2026 error", &["logs/app.log"]),
+        ("app.log:12:2026-12-27 10:00", &["app.log:12"]),
+        ("logs/app.log:12:30:45 error", &["logs/app.log"]),
+        ("logs/app.log:12:30:45.123 error", &["logs/app.log"]),
+        ("logs/app.log:7:12:30:45 error", &["logs/app.log:7"]),
+        ("logs/app.log:12:12:30:45 error", &["logs/app.log:12"]),
+        ("logs/app.log:7:3:12:30:45 error", &["logs/app.log:7:3"]),
+        ("logs/app.log:7:12:30 error", &["logs/app.log:7"]),
+        ("3:fe80::1 box", &["fe80::1"]),
+        ("  3:::1 localhost", &["::1"]),
+        ("/etc/hosts:3:fe80::1 box", &["/etc/hosts:3", "fe80::1"]),
+        (
+            "/etc/hosts:3:2001:db8::1 box",
+            &["/etc/hosts:3", "2001:db8::1"],
+        ),
+        ("/etc/hosts:2001:db8::1 box", &["/etc/hosts", "2001:db8::1"]),
+        ("/tmp/cafe:3:fd00::5", &["/tmp/cafe:3", "fd00::5"]),
+        ("hosts.txt:12:5:fe80::1", &["hosts.txt:12:5", "fe80::1"]),
+    ]);
+}
+
+#[test]
+fn a_line_and_a_column_end_where_a_range_or_the_message_begins() {
+    assert_found(&[
+        ("src/a.rs:12:5: error", &["src/a.rs:12:5"]),
+        ("see src/a.rs:12:5.", &["src/a.rs:12:5"]),
+        (
+            "src/a.rs:12-20 and src/a.rs:12:5-9",
+            &["src/a.rs:12", "src/a.rs:12:5"],
+        ),
+        ("src/a.rs:12.", &["src/a.rs:12"]),
+    ]);
+}
+
+#[test]
+fn a_diffs_sign_and_a_compilers_flag_are_not_part_of_a_path() {
+    assert_found(&[
+        ("+/usr/local/bin/foo", &["/usr/local/bin/foo"]),
+        ("+/target", &["/target"]),
+        ("-src/old.rs", &["src/old.rs"]),
+        ("  +src/new.rs:3", &["src/new.rs:3"]),
+        ("++t/t0000.sh -+a/b", &["t/t0000.sh", "a/b"]),
+        ("-Library/x", &["Library/x"]),
+        (
+            "gcc -I/usr/include -L/usr/lib -F/Library/Frameworks -isystem/opt/include",
+            &[
+                "/usr/include",
+                "/usr/lib",
+                "/Library/Frameworks",
+                "/opt/include",
+            ],
+        ),
+        (
+            "cc -I./include -L../lib -I$HOME/include -Iinclude/sys -Ltarget/release",
+            &[
+                "./include",
+                "../lib",
+                "$HOME/include",
+                "include/sys",
+                "target/release",
+            ],
+        ),
+        // Inside a path they stay.
+        (
+            "src/app/+page.svelte stead-cli/src a/-b",
+            &["src/app/+page.svelte", "stead-cli/src", "a/-b"],
+        ),
+        ("+page.svelte:12", &["+page.svelte:12"]),
+        (
+            "--- a/x +++ b/x --prefix=/usr/local",
+            &["a/x", "b/x", "/usr/local"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_port_and_a_markdown_link_are_not_taken_into_what_follows() {
+    assert_found(&[
+        (
+            "[https://a.dev](https://a.dev)",
+            &["https://a.dev", "https://a.dev"],
+        ),
+        ("localhost:3000/api", &[]),
+        ("192.168.0.1:8080/api/x", &["192.168.0.1"]),
+    ]);
+}
+
+#[test]
 fn it_finds_git_hashes_of_7_to_40_hex_characters() {
     let full = "357fd4d6a1b2c3d4e5f60718293a4b5c6d7e8f90";
     assert_eq!(full.len(), 40);
@@ -235,10 +337,22 @@ fn the_nearest_to_the_cursor_gets_the_first_label() {
             ("s", "/four"),
             ("d", "/three"),
             ("f", "/six"),
-            ("g", "/two"),
-            ("h", "/one"),
+            // It ends nearer to the cursor than the other one starts.
+            ("g", "/one"),
+            ("h", "/two"),
         ]
     );
+}
+
+#[test]
+fn nearness_is_to_the_closest_part_of_a_match() {
+    let text = "vi /a/long/path.rs /b";
+    let within = over(&lines(text), 0, 15);
+    assert_eq!(labelled(&within), [("a", "/a/long/path.rs"), ("s", "/b")]);
+    // On the rows of one that wraps, too.
+    let source = lines("/wraps/↩\nonto/two  /c");
+    let below = over(&source, 1, 2);
+    assert_eq!(labelled(&below), [("a", "/wraps/onto/two"), ("s", "/c")]);
 }
 
 #[test]
