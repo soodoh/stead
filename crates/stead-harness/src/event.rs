@@ -481,7 +481,7 @@ pub enum EventKind {
     /// It also comes for a message that is over without the agent: one that the Harness refused,
     /// that an extension handled, or that the Harness had taken when it stopped.
     UserMessage {
-        /// The [`Command`](crate::command::Command) that sent the message, so that Steady can
+        /// The [`Command`] that sent the message, so that Steady can
         /// match the echo to it, or `None` when the message came from somewhere else.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<CommandId>,
@@ -493,7 +493,7 @@ pub enum EventKind {
     ///
     /// A message has one outcome that counts, the first. Any later withdrawal of it is too late.
     SteerWithdrawalFinished {
-        /// The [`Command`](crate::command::Command) that sent the message.
+        /// The [`Command`] that sent the message.
         steer: CommandId,
         /// Whether it was withdrawn in time.
         outcome: WithdrawalOutcome,
@@ -502,8 +502,7 @@ pub enum EventKind {
     /// of it. Steady keeps it and sends it again, as a new command. The adapter holds that one back
     /// until the Harness should take it.
     ///
-    /// A message that the Harness refuses for good is over instead: see
-    /// [`UserMessage`](Self::UserMessage).
+    /// A message that the Harness refuses for good is over instead: see [`Self::UserMessage`].
     MessageRefused {
         /// The command that sent the message.
         command: Command,

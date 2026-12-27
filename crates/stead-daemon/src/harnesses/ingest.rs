@@ -383,7 +383,10 @@ fn settle(
     let lost = TurnOutcome::Interrupted {
         reason: InterruptReason::HolderLost,
     };
-    let state = harness_sessions::mapping(tx, thread_id)?;
+    let mut state = harness_sessions::mapping(tx, thread_id)?;
+    if end == ProcessEnd::NeverStarted {
+        state.keep_stead_message();
+    }
     let (holder_state, keep, outcome) = match end {
         ProcessEnd::Exited => (HolderState::Exited, Keep::Unwritten, TurnOutcome::Failed),
         ProcessEnd::Replaced => (HolderState::Exited, Keep::Everything, TurnOutcome::Failed),

@@ -816,7 +816,9 @@ impl PiAdapter {
         if result.as_ref().is_err_and(is_for_now) {
             self.refusal
                 .get_or_insert(Refusal::Unseen { retry_at: None });
-            is_interrupted = self.interrupted.contains(&self.prompts[at].command_id);
+            let id = &self.prompts[at].command_id;
+            // One that is wanted back has to say that it was unread, also after an interrupt.
+            is_interrupted = self.interrupted.contains(id) && !self.is_wanted_back(id);
             if !is_interrupted {
                 return self.give_back(at);
             }
@@ -850,8 +852,7 @@ impl PiAdapter {
         if prompt.from_extension {
             return self.returned.push(prompt);
         }
-        let mut withdrawals = self.withdrawals.iter();
-        if withdrawals.any(|withdrawal| withdrawal.steer == prompt.command_id) {
+        if self.is_wanted_back(&prompt.command_id) {
             return self.finish_withdrawal(prompt.command_id, WithdrawalOutcome::Withdrawn);
         }
         let content = prompt.content;
@@ -1279,6 +1280,12 @@ impl PiAdapter {
         if self.withdrawals.len() < before {
             self.emit(None, EventKind::SteerWithdrawalFinished { steer, outcome });
         }
+    }
+
+    /// Whether a withdrawal of this message has no outcome yet.
+    fn is_wanted_back(&self, steer: &CommandId) -> bool {
+        let mut withdrawals = self.withdrawals.iter();
+        withdrawals.any(|withdrawal| withdrawal.steer == *steer)
     }
 
     /// Drops a message that pi doesn't have. Returns whether there was one.

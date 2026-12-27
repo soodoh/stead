@@ -192,7 +192,7 @@ pub(super) fn write_and_send(
             harness_sessions::current(tx, thread_id)?.index,
         ),
     };
-    let is_from_stead = sender.is_some();
+    let is_from_stead = matches!(sender, Some(MessageSender::Stead { .. }));
     let kind = ItemKind::UserMessage {
         text,
         attachments: Vec::new(),

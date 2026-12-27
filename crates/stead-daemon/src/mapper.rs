@@ -474,7 +474,7 @@ pub struct StateUpdates {
     /// The messages that the Harness refused for now, to be sent again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resent: Vec<Resent>,
-    /// The items of the withdrawn messages that go back into the Thread's queue.
+    /// The items of the withdrawn messages that go back to wait where they came from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requeued: Vec<ItemId>,
     /// Whether it became known what came of taking a message back.
@@ -626,6 +626,16 @@ impl MappingState {
     pub fn stead_message_accepted(&mut self, command_id: CommandId, item_id: ItemId) {
         self.from_stead = Some(item_id.clone());
         self.user_message_accepted(command_id, item_id);
+    }
+
+    /// Has a message from Stead that no process got wait again, rather than count as given up on once
+    /// the end of the process is mapped. The user can't send it again.
+    pub fn keep_stead_message(&mut self) {
+        let mut accepted = self.accepted.iter();
+        let from_stead = accepted.find(|(_, item_id)| self.from_stead.as_ref() == Some(*item_id));
+        if let Some(command_id) = from_stead.map(|(command_id, _)| command_id.clone()) {
+            self.withdraw_to_queue(command_id);
+        }
     }
 
     /// Whether a message from Stead has no Turn yet.

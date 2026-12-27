@@ -1,8 +1,8 @@
 //! The requests on Threads. [`check`] refuses what is wrong with a request in itself. The
 //! rest runs inside the transaction that records the response, and refuses before it changes
 //! anything. Sending messages and taking them back is in `messages`, those that wait for a Turn to
-//! end in [`queue`], those from Stead itself in [`stead_messages`], Stop in `stop`, what a Thread runs on in `options`, and Environment index
-//! publishing in [`index`].
+//! end in [`queue`], those from Stead itself in [`stead_messages`], Stop in `stop`, what a Thread
+//! runs on in `options`, and Environment index publishing in [`index`].
 
 use std::path::Path;
 

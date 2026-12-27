@@ -3250,6 +3250,15 @@ fn a_refused_message_that_the_user_took_back_or_interrupted_is_not_sent_again() 
     let withdrawn = withdrawal("cmd-1", WithdrawalOutcome::Withdrawn);
     assert_eq!(events(&mut adapter), [withdrawn]);
 
+    // A Stop does both, and may want the message back in its queue.
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    send(&mut adapter, "w", withdraw("cmd-1"));
+    send(&mut adapter, "stop", CommandBody::Interrupt);
+    feed(&mut adapter, &[refusal("cmd-1", COMPACTING)]);
+    let withdrawn = withdrawal("cmd-1", WithdrawalOutcome::Withdrawn);
+    assert_eq!(events(&mut adapter), [withdrawn]);
+
     let mut adapter = started();
     send(&mut adapter, "cmd-1", prompt("go"));
     send(&mut adapter, "stop", CommandBody::Interrupt);

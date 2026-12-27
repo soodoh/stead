@@ -2553,15 +2553,15 @@ step: string, };
  * [Stop](crate::request::RequestBody::ThreadStop) took back unread. They go out in order, one
  * whenever a Turn ends, and survive a restart.
  *
- * Messages [from Stead](crate::thread_log::MessageSender::Stead) that wait aren't in here. They go out
- * after all of these.
- *
  * So a Pending message is in one of these states:
  *
  * - **queued:** it is in here;
  * - **sent, but unread:** it is a [`UserMessage`](crate::thread_log::ItemKind::UserMessage) item
  *   without a Turn;
  * - **read:** that item has its Turn.
+ *
+ * What waits [from Stead](crate::thread_log::MessageSender::Stead) isn't in here. It goes out after
+ * all of these.
  */
 export type ThreadQueue = { 
 /**

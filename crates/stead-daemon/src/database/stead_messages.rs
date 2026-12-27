@@ -1,7 +1,7 @@
 //! The messages from Stead that wait to go to each Thread's agent, with the ones that went out last.
 //!
-//! One that was sent stays until the next ones go out, since a Stop can take it back unread. It then
-//! [waits again](put_back) under the id it had.
+//! One that was sent stays until the next ones go out, since it can come back unread: a Stop takes it
+//! back, or no process could be started for it. It then [waits again](put_back) under the id it had.
 
 use rusqlite::{Connection, params};
 use stead_protocol::thread_log::{ItemId, SteadReason, ThreadId};
@@ -89,7 +89,7 @@ pub fn put_back(
     Ok(())
 }
 
-/// Drops a message if it still waits, and returns whether it did.
+/// Takes back a message that hasn't been sent, and returns whether that was in time.
 pub fn withdraw(tx: &mut WriteTx<'_>, id: SteadMessageId) -> rusqlite::Result<bool> {
     let dropped = tx
         .prepare_cached("DELETE FROM stead_messages WHERE id = ?1 AND item_id IS NULL")?

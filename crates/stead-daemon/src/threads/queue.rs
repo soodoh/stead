@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, FollowUp, Outcome, ResponseBody};
 use stead_protocol::thread::{QueuedMessage, ThreadQueue};
-use stead_protocol::thread_log::{ItemId, ItemKind, ThreadId};
+use stead_protocol::thread_log::{ItemId, ItemKind, MessageSender, ThreadId};
 
 use super::messages::{self, Delivery, Message, Path};
 use super::{fresh_id, index, refuse, stead_messages, unknown_thread};
@@ -181,8 +181,8 @@ pub fn advance(
 }
 
 /// Keeps what is in a Thread's queue there until the user sends something, which releases or adds to
-/// it. What waits from Stead is kept along with it. An empty queue is held too: the messages that a Stop asks the Harness for come back later,
-/// and the user may have sent something by then.
+/// it. What waits from Stead is kept along with it. An empty queue is held too: the messages that a
+/// Stop asks the Harness for come back later, and the user may have sent something by then.
 pub fn hold(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusqlite::Result<()> {
     let mut queue = thread_queue::get(tx, thread_id)?;
     if queue.held {
@@ -193,11 +193,12 @@ pub fn hold(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusql
 }
 
 /// Puts messages that the agent never read back into a Thread's queue, ahead of all others and in the
-/// order they were sent. One from Stead goes back to where it waited. The log has an end for each of these `items`, and they get new ones once
-/// they are sent.
+/// order they were sent. One from Stead goes back to where it waited. The log has an end for each of
+/// these `items`, and they get new ones once they are sent.
 ///
-/// Only a Stop takes messages back like this, and it [holds](hold) the queue first. So the queue
-/// stays held unless the user has sent something since.
+/// A Stop takes messages back like this, and it [holds](hold) the queue first. So the queue stays held
+/// unless the user has sent something since. One from Stead also comes back when no process could be
+/// started for it, which holds the queue too.
 pub fn put_back(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -212,7 +213,8 @@ pub fn put_back(
         let item = thread_log::item(tx, thread_id, &item_id)?;
         match item.map(|item| item.kind) {
             Some(ItemKind::UserMessage {
-                sender: Some(_), ..
+                sender: Some(MessageSender::Stead { .. }),
+                ..
             }) => db_stead_messages::put_back(tx, thread_id, &item_id)?,
             Some(ItemKind::UserMessage { text, .. }) => {
                 let id = ItemId::new(fresh_id(now)?.to_string());

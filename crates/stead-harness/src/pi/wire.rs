@@ -368,7 +368,8 @@ pub(super) fn is_image(block: &Value) -> bool {
     block["type"] == "image"
 }
 
-/// The reason of a compaction that wasn't pi's own idea. pi refuses prompts only during one of these.
+/// The reason of a compaction that wasn't pi's own idea. pi refuses prompts during one of these, but
+/// queues them during its own.
 pub(super) const REQUESTED_COMPACTION: &str = "manual";
 
 /// Whether pi refused a prompt only because of what it does right now: it compacts the context, or

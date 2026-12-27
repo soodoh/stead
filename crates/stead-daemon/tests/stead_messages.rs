@@ -14,11 +14,10 @@ use common::{Home, outcome, wait_for};
 use rusqlite::Connection;
 use serde_json::json;
 use stead_daemon::database::WriteTx;
-use stead_daemon::database::stead_messages::SteadMessageId;
 use stead_daemon::profile::Profiles;
 use stead_daemon::serve::Options;
 use stead_daemon::session::{Requests, SteadyRequests};
-use stead_daemon::threads::stead_messages;
+use stead_daemon::threads::stead_messages::{self, SteadMessage, SteadMessageId};
 use stead_fake_harness::{Action, ApprovalSpec, PiExtensionCompaction, Scenario, TurnSpec};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{
@@ -110,7 +109,9 @@ impl Internal {
     fn queue(&self, thread: &Follower, reason: SteadReason, text: &str) -> SteadMessageId {
         let (thread_id, text) = (thread.thread_id.clone(), text.to_owned());
         self.call(thread, move |tx, profiles, now| {
-            stead_messages::queue(tx, &thread_id, vec![reason], text, profiles, now)
+            let reasons = vec![reason];
+            let message = SteadMessage { reasons, text };
+            stead_messages::queue(tx, &thread_id, message, profiles, now)
         })
     }
 
@@ -350,6 +351,33 @@ fn a_message_from_stead_and_its_turn_are_not_something_the_user_did() {
     thread.send("Thanks");
     thread.wait_for_turns(3);
     assert_ne!(updated_at(&home, &thread.thread_id), before);
+}
+
+/// The agent never got it, and nobody sees that it is lost.
+#[test]
+fn a_message_from_stead_that_no_process_could_be_started_for_waits_for_the_user() {
+    let home = Home::new();
+    let internal = Internal::default();
+    // There is no Claude to run.
+    let _steady = home.start(internal.options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    internal.queue(&thread, interrupted_turn(), "Go on.");
+    let items = thread.wait_until("the problem", |items| {
+        shape(items).iter().any(|item| item.starts_with("notice: "))
+    });
+    assert_eq!(messages(&items), []);
+    assert_eq!(thread.state(), ThreadState::Idle);
+
+    let scenario = Scenario::claude()
+        .with_turn(says("Sure"))
+        .with_turn(says("Went on"));
+    FakeClaude::install(&home, &scenario);
+    thread.send("Try again");
+    let items = thread.wait_for_turns(2);
+    let text = format!("{OPENING}\n\nGo on.");
+    let sender = from_stead(&[interrupted_turn()]);
+    assert_eq!(messages(&items), [("Try again", None), (&text, sender)]);
+    assert_eq!(outcomes(&items), [COMPLETED; 2]);
 }
 
 /// A pi whose extension compacts the context right when the first prompt after `after_turns` Turns

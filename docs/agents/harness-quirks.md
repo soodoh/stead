@@ -213,7 +213,7 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 - **Steering:** after a failed response, pi takes no steer until it tries again. **[docs]** 1.10.0
 - **Steering:** when pi resizes an image, it adds a note to the message's text, so the text no longer equals what was sent. **[tested]** 1.10.0
 - **Steering:** `clear_queue` returns only text, and drops an extension's queued custom messages (`pi.sendMessage`) without returning them. **[docs]** 1.10.0
-- **Compaction:** pi refuses a prompt with "Cannot submit a prompt while compaction is in progress. …" during a compaction that was asked for (`reason: "manual"`), by the `compact` command or by an extension's `ctx.compact()`. It has nothing of the message then, so send it again. During its own compactions (`threshold`, `overflow`) it queues the prompt instead. **[docs]** 1.4.0, 1.10.0 and 1.11.0, `prompt` in `dist/core/agent-session.js`
+- **Compaction:** pi refuses a prompt with "Cannot submit a prompt while compaction is in progress. …" during a compaction that was asked for (`reason: "manual"`), by the `compact` command or by an extension's `ctx.compact()`. It keeps nothing of the message. During its own compactions (`threshold`, `overflow`) it queues the prompt instead. **[docs]** 1.4.0, 1.10.0 and 1.11.0, `prompt` in `dist/core/agent-session.js`
 - **Compaction:** pi gives the same refusal while it summarizes a branch for an extension that navigates the session tree, and nothing on the wire shows that. **[docs]** 1.10.0
 - **Compaction:** an `abort` cancels a compaction, and `compaction_end` still comes. **[docs]** 1.10.0
 - **Fast mode:** `before_provider_request` doesn't run for compaction or branch summaries. **[docs]** 1.11.0
