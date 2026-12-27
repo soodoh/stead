@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
 // CI tests a PR on macOS only when it touches a path in `os_paths` in .github/workflows/ci.yml, so a
 // file left off that list merges without a macOS test. This checks the list both ways:
-//   1. Every listed path is a tracked file, or a directory that holds one.
-//   2. Every tracked .rs file under crates/ that matches an OS-dependency marker is listed, or is
-//      under a listed directory, or is in EXEMPTIONS.
+//   1. Every listed path is a file, or a directory that holds one.
+//   2. Every .rs file under crates/ that matches an OS-dependency marker is listed, or is under a
+//      listed directory, or is in EXEMPTIONS.
+// The files are those git tracks and the untracked ones it doesn't ignore, so that a new file is
+// checked before it is staged.
 // The markers can't see every dependency on the OS. List such a file by hand.
 // Usage: bun scripts/check-os-paths.ts [repo-root]
 import { existsSync, readFileSync } from "node:fs";
@@ -73,22 +75,22 @@ const matchedMarkers = (file: string, source: string): string[] => {
 
 export const checkOsPaths = ({
 	ciYml,
-	trackedFiles,
+	files,
 	read,
 	exemptions,
 }: {
 	ciYml: string;
-	trackedFiles: string[];
+	files: string[];
 	read: (file: string) => string;
 	exemptions: Record<string, string>;
 }): string[] => {
 	const osPaths = parseOsPaths(ciYml);
 	const errors = osPaths
-		.filter((path) => !trackedFiles.some((file) => isAtOrUnder(file, path)))
+		.filter((path) => !files.some((file) => isAtOrUnder(file, path)))
 		.map((path) => `${path} no longer exists; update os_paths in ${WORKFLOW}`);
 
 	const exempted = new Set<string>();
-	for (const file of trackedFiles) {
+	for (const file of files) {
 		if (!file.startsWith("crates/") || !file.endsWith(".rs")) continue;
 		if (osPaths.some((path) => isAtOrUnder(file, path))) continue;
 		const markers = matchedMarkers(file, read(file));
@@ -112,8 +114,11 @@ export const checkOsPaths = ({
 	return errors;
 };
 
-const trackedFiles = (root: string): string[] => {
-	const git = Bun.spawnSync(["git", "ls-files", "-z"], { cwd: root });
+const listFiles = (root: string): string[] => {
+	const git = Bun.spawnSync(
+		["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+		{ cwd: root },
+	);
 	if (!git.success) {
 		throw new Error(`git ls-files failed: ${git.stderr.toString()}`);
 	}
@@ -124,8 +129,8 @@ if (import.meta.main) {
 	const root = resolve(process.argv[2] ?? join(import.meta.dir, ".."));
 	const errors = checkOsPaths({
 		ciYml: readFileSync(join(root, WORKFLOW), "utf8"),
-		trackedFiles: trackedFiles(root),
-		// A file deleted but not yet staged is still tracked.
+		files: listFiles(root),
+		// A file deleted but not yet staged is still listed.
 		read: (file) =>
 			existsSync(join(root, file))
 				? readFileSync(join(root, file), "utf8")
