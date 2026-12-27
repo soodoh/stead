@@ -18,6 +18,17 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often to try a fetch that another one got in the way of.
 const FETCH_ATTEMPTS: u32 = 5;
 
+/// What a repository's own checkout is on.
+const HEAD: &str = "HEAD";
+/// Where a clone records which branch is the default one of `origin`.
+const ORIGIN_HEAD: &str = "refs/remotes/origin/HEAD";
+
+/// Whether a linked git worktree is at `path`. Git links it to its repository with a file, which
+/// goes early when it removes a worktree, so what is left after that isn't one any more.
+pub fn is_worktree(path: &Path) -> bool {
+    path.join(".git").is_file()
+}
+
 /// Runs git for one repository. The caller holds off an upgrade meanwhile.
 pub struct Git<'a> {
     /// The repository.
@@ -93,13 +104,23 @@ impl Git<'_> {
     pub fn start(&self, base: Option<&str>, fetch: bool) -> Result<Start, String> {
         let has_origin = self.has_origin();
         let base = match base {
+            // What `origin` calls its `HEAD` is one of its branches.
+            Some(base) if has_origin && self.is_origin_head(base) => {
+                self.origin_head(fetch).unwrap_or_else(|| base.to_owned())
+            }
             Some(base) => base.to_owned(),
             None => self.default_base(has_origin, fetch),
         };
-        let name = ["refs/remotes/origin/", "origin/", "refs/heads/"]
-            .into_iter()
-            .find_map(|prefix| base.strip_prefix(prefix))
-            .unwrap_or(&base);
+        let name = [
+            "refs/remotes/origin/",
+            "remotes/origin/",
+            "origin/",
+            "refs/heads/",
+            "heads/",
+        ]
+        .into_iter()
+        .find_map(|prefix| base.strip_prefix(prefix))
+        .unwrap_or(&base);
         let known = format!("refs/remotes/origin/{name}");
         if fetch && has_origin && self.is_branch(&base, name) {
             let fetched = self.fetch(name);
@@ -119,7 +140,9 @@ impl Git<'_> {
                 )),
             };
         }
-        let commit = self.commit(&base).or_else(|| self.commit(&known));
+        let commit = self
+            .commit(&base)
+            .or_else(|| (name != HEAD).then(|| self.commit(&known)).flatten());
         let commit = commit.ok_or_else(|| format!("there is no commit at `{base}` to start from"));
         commit.map(|commit| Start {
             commit,
@@ -128,8 +151,12 @@ impl Git<'_> {
     }
 
     /// Whether `base` is a branch, which `origin` can have a newer version of, rather than a tag or
-    /// a commit. One that nobody has heard of yet can be a new branch there.
+    /// a commit. One that nobody has heard of yet can be a new branch there. `HEAD` is the commit
+    /// that the repository's own checkout is on, whatever `origin` calls by that name.
     fn is_branch(&self, base: &str, name: &str) -> bool {
+        if name == HEAD {
+            return false;
+        }
         let is_known =
             self.has_branch(name) || self.has_ref(&format!("refs/remotes/origin/{name}"));
         let can_be = || {
@@ -141,15 +168,27 @@ impl Git<'_> {
 
     /// The default branch of `origin`, or else what the repository's own checkout is on.
     fn default_base(&self, has_origin: bool, fetch: bool) -> String {
-        let origin_head = "refs/remotes/origin/HEAD";
         has_origin
-            .then(|| {
-                self.query(&["symbolic-ref", "--quiet", origin_head])
-                    .or_else(|| fetch.then(|| self.remote_head()).flatten())
-            })
+            .then(|| self.origin_head(fetch))
             .flatten()
-            .or_else(|| self.query(&["symbolic-ref", "--quiet", "HEAD"]))
-            .unwrap_or_else(|| "HEAD".to_owned())
+            .or_else(|| self.query(&["symbolic-ref", "--quiet", HEAD]))
+            .unwrap_or_else(|| HEAD.to_owned())
+    }
+
+    /// Whether git takes `base` for the default branch of `origin`.
+    fn is_origin_head(&self, base: &str) -> bool {
+        match base {
+            "origin/HEAD" | "remotes/origin/HEAD" | ORIGIN_HEAD => true,
+            "origin" => !self.has_branch(base) && !self.has_ref("refs/tags/origin"),
+            _ => false,
+        }
+    }
+
+    /// The default branch of `origin`, as this clone has it on record, or else as `origin` says if
+    /// it may be asked.
+    fn origin_head(&self, may_ask: bool) -> Option<String> {
+        self.query(&["symbolic-ref", "--quiet", ORIGIN_HEAD])
+            .or_else(|| may_ask.then(|| self.remote_head()).flatten())
     }
 
     /// Asks `origin` what its default branch is, which not every clone has recorded.
@@ -209,7 +248,7 @@ impl Git<'_> {
     pub fn add_again(&self, path: &Path, head: &Head) -> Result<(), String> {
         // Git still has the missing one on record, and would refuse to make another. Pruning would
         // forget every other missing Worktree too, and which branch it was on.
-        let _ = self.remove(path);
+        self.clear(path)?;
         let path = utf8(path)?;
         let args = match head {
             Head::Branch(branch) => vec!["worktree", "add", "--", path, branch],
@@ -218,8 +257,23 @@ impl Git<'_> {
         self.run(self.repo, &args, CHECKOUT_TIMEOUT).map(drop)
     }
 
-    /// Removes a Worktree that nobody works in, whatever is in it.
-    pub fn remove(&self, path: &Path) -> Result<(), String> {
+    /// Clears `path` of a Worktree that nobody works in, however much of it is there, and has git
+    /// forget it.
+    pub fn clear(&self, path: &Path) -> Result<(), String> {
+        let removed = self.remove(path);
+        if (self.is_stopping)() {
+            return removed;
+        }
+        if path.symlink_metadata().is_ok() {
+            // Git was stopped while it made or removed it, and the rest is no worktree to it.
+            fs::remove_dir_all(path)
+                .map_err(|error| format!("cannot remove `{}`: {error}", path.display()))?;
+            let _ = self.remove(path);
+        }
+        Ok(())
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), String> {
         // Twice, because git keeps one locked that it was stopped from making.
         let args = ["worktree", "remove", "-f", "-f", "--", utf8(path)?];
         self.run(self.repo, &args, CHECKOUT_TIMEOUT).map(drop)
@@ -227,12 +281,7 @@ impl Git<'_> {
 
     /// Removes a Worktree that nobody has used, with its branch.
     pub fn discard(&self, path: &Path, branch: &str) -> Result<(), String> {
-        if self.remove(path).is_err() && path.exists() {
-            // Git was stopped before it had it on record.
-            fs::remove_dir_all(path)
-                .map_err(|error| format!("cannot remove `{}`: {error}", path.display()))?;
-            let _ = self.remove(path);
-        }
+        self.clear(path)?;
         if self.has_branch(branch) {
             self.run(self.repo, &["branch", "-D", "--", branch], QUERY_TIMEOUT)?;
         }

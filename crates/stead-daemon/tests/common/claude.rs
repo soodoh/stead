@@ -235,6 +235,11 @@ impl Follower {
         }
     }
 
+    /// The subscription to the Thread's log.
+    pub fn subscription(&self) -> SubscriptionId {
+        self.subscription_id
+    }
+
     /// The items the subscription has so far.
     pub fn items(&self) -> Vec<Item> {
         self.client

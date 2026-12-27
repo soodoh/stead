@@ -318,7 +318,7 @@ impl Runner {
         let database = &self.context.database;
         let worktree =
             database.read(|connection| worktrees::of_thread(connection, &self.thread_id))?;
-        if worktree.is_some_and(|worktree| !Path::new(&worktree.path).exists()) {
+        if worktree.is_some_and(|worktree| !crate::worktrees::is_there(&worktree)) {
             let thread_id = self.thread_id.clone();
             database.write(move |tx| harness_sessions::mark_process_stale(tx, &thread_id))?;
         }

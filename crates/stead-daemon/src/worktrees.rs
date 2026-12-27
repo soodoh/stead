@@ -424,32 +424,46 @@ impl Worktrees {
     }
 
     /// Makes the Worktree again that `dir` is in, if its directory is gone, or a Steady was
-    /// stopped while it did so. `thread_id` is the Thread that is to work there. The setup command
-    /// then runs again too, since the Worktree is as empty as a new one. The error is why there is
-    /// no Worktree, for the user, unless Steady is stopping: then the next one goes on with it.
+    /// stopped while it did so. It refuses when something else is in the place of the directory.
+    /// `thread_id` is the Thread that is to work there. The setup command then runs again too,
+    /// since the Worktree is as empty as a new one. The error is why there is no Worktree, for the
+    /// user, unless Steady is stopping: then the next one goes on with it.
     ///
     /// The caller holds off an upgrade meanwhile.
     pub fn bring_back(&self, thread_id: Option<&ThreadId>, dir: &Path) -> Result<(), String> {
-        // Looked at before the stage, which changes before git makes any directory.
-        let is_there = dir.is_dir();
         let find = |connection: &_| db_worktrees::containing(connection, dir);
+        let find = || self.context.database.read(find).map_err(database_failed);
         let whole = |worktree: &StoredWorktree| worktree.stage != Stage::BringingBack;
-        match self.context.database.read(find).map_err(database_failed)? {
-            None => return Ok(()),
-            Some(worktree) if is_there && whole(&worktree) => return Ok(()),
-            Some(_) => {}
+        let Some(worktree) = find()? else {
+            return Ok(());
+        };
+        // Looked at before the stage, which changes before git makes any directory.
+        if is_there(&worktree) && find()?.is_none_or(|worktree| whole(&worktree)) {
+            return Ok(());
         }
         let _bringing_back = self
             .bringing_back
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // Someone else may have done it meanwhile.
-        match self.context.database.read(find).map_err(database_failed)? {
-            Some(worktree) if !whole(&worktree) || !Path::new(&worktree.path).exists() => {
-                self.make_again(thread_id, worktree)
+        let Some(worktree) = find()? else {
+            return Ok(());
+        };
+        if whole(&worktree) {
+            if is_there(&worktree) {
+                return Ok(());
             }
-            _ => Ok(()),
+            // Whatever is there instead can be somebody's work. Only an empty directory goes.
+            let path = Path::new(&worktree.path);
+            if path.symlink_metadata().is_ok() && std::fs::remove_dir(path).is_err() {
+                return Err(format!(
+                    "`{}` has files in it but isn't a git worktree any more; move them away, and \
+                     Stead makes the Worktree again",
+                    worktree.path
+                ));
+            }
         }
+        self.make_again(thread_id, worktree)
     }
 
     /// Goes on with a Worktree that a Steady was stopped from making again, unless someone is at
@@ -486,10 +500,7 @@ impl Worktrees {
         let database = &self.context.database;
         let settle = |stage: Stage| {
             let (now, profiles) = ((self.context.clock)(), self.context.profiles.current());
-            database.write(move |tx| {
-                db_worktrees::set_detached_at(tx, id, None)?;
-                set_stage(tx, id, stage, &profiles, now)
-            })
+            database.write(move |tx| set_stage(tx, id, stage, &profiles, now))
         };
         let before = if stage == Stage::BringingBack {
             Stage::Ready
@@ -532,8 +543,8 @@ impl Worktrees {
 
         let added = self.with_git(&worktree.repo, |git| {
             git.add_again(&path, &head).inspect_err(|_| {
-                if path.exists() && !stopping() {
-                    let _ = git.remove(&path);
+                if !stopping() {
+                    let _ = git.clear(&path);
                 }
             })
         });
@@ -541,11 +552,19 @@ impl Worktrees {
             Ok(()) => {
                 tracing::info!(path = worktree.path, ?head, "made a missing Worktree again");
                 let settings = self.context.profiles.settings.current();
-                settle(first_stage(&settings, &worktree.repo)).map_err(database_failed)
+                let stage = first_stage(&settings, &worktree.repo);
+                // From here on git has it on record again.
+                database
+                    .write(move |tx| db_worktrees::set_detached_at(tx, id, None))
+                    .and_then(|()| settle(stage))
+                    .map_err(database_failed)
             }
             Err(reason) if stopping() => Err(reason),
             Err(reason) => {
-                settle(before).map_err(database_failed)?;
+                // The next try needs what it was on. Half a Worktree stays out of use.
+                if !git::is_worktree(&path) {
+                    settle(before).map_err(database_failed)?;
+                }
                 Err(format!(
                     "the Worktree at `{}` is gone, and can't be made again: {reason}",
                     worktree.path
@@ -553,6 +572,11 @@ impl Worktrees {
             }
         }
     }
+}
+
+/// Whether the directory of a Worktree is there, with a git worktree in it.
+pub(crate) fn is_there(worktree: &StoredWorktree) -> bool {
+    git::is_worktree(Path::new(&worktree.path))
 }
 
 fn database_failed(error: rusqlite::Error) -> String {
@@ -834,6 +858,18 @@ impl Work {
         let Some(command) = setup_command(&settings, &worktree.repo) else {
             return self.settle(worktree, Ok(()));
         };
+        if !is_there(worktree) {
+            let brought_back = {
+                let _holding_off = context.upgrader.hold_off();
+                self.worktrees.bring_back(None, Path::new(&worktree.path))
+            };
+            return match brought_back {
+                // Its setup is due again, which has the supervisor look again.
+                Ok(()) => Ok(()),
+                Err(_) if self.worktrees.requests().is_stopping() => Ok(()),
+                Err(reason) => self.settle(worktree, Err(reason)),
+            };
+        }
         let (project, thread_id) = context.database.read(|connection| {
             let project = db_projects::by_path(connection, &worktree.repo)?;
             // Only an open Thread has Tabs.

@@ -902,3 +902,164 @@ fn a_missing_worktree_without_a_branch_keeps_its_commits() {
     assert_eq!(head(&thread.cwd), work);
     assert_eq!(branch(&thread.cwd), "");
 }
+
+#[test]
+fn a_try_that_fails_still_knows_what_a_missing_worktree_was_on() {
+    let world = World::new();
+    let (_steady, client) = world.start_with_project();
+    let broken = world.root.join("broken");
+    let hook = world.repo.join(".git/hooks/post-checkout");
+    for change in [
+        &["checkout", "-q", "--detach"][..],
+        &["checkout", "-q", "-b", "mine"],
+    ] {
+        let thread = world.create(&client, new_worktree(None, None));
+        git(Path::new(&thread.cwd), change);
+        let work = commit(Path::new(&thread.cwd), "work");
+        let name = branch(&thread.cwd);
+        fs::remove_dir_all(&thread.cwd).unwrap();
+
+        fs::write(&broken, "").unwrap();
+        common::write_script(&hook, &format!("test ! -e '{}'", utf8(&broken)));
+        for _ in 0..2 {
+            let error = refused(open_terminal(&client, &thread.id));
+            assert_eq!(error.code, ErrorCode::WorktreeFailed, "{change:?}");
+            assert!(!Path::new(&thread.cwd).exists());
+        }
+        fs::remove_file(&broken).unwrap();
+        let opened = open_terminal(&client, &thread.id);
+        assert!(matches!(opened, Outcome::Result(_)), "{opened:?}");
+        assert_eq!(head(&thread.cwd), work, "{change:?}");
+        assert_eq!(branch(&thread.cwd), name);
+        fs::remove_file(&hook).unwrap();
+    }
+}
+
+#[test]
+fn what_a_stopped_removal_left_never_passes_for_a_worktree() {
+    let world = World::new();
+    let claude = FakeClaude::install(&world.home, &Scenario::claude().with_turn(says("done")));
+    let (steady, client) = world.start_with_project();
+    let thread = world.create(&client, new_worktree(None, None));
+    let path = Path::new(&thread.cwd);
+    let work = commit(path, "work");
+    drop(client);
+    drop(steady);
+    // Steady was stopped while git removed the half that an earlier one had made. Git removes the
+    // link to the repository before most files.
+    fs::remove_file(path.join(".git")).unwrap();
+    fs::write(path.join("left"), "").unwrap();
+    let database = rusqlite::Connection::open(world.home.paths().database()).unwrap();
+    let update = "UPDATE worktrees SET stage = '\"bringing_back\"'";
+    assert_eq!(database.execute(update, []).unwrap(), 1);
+    drop(database);
+
+    let _steady = world.start();
+    let follower = Follower::follow(world.home.connect().0, thread.id.clone());
+    follower.send("Go");
+    let items = follower.wait_for_turns(1);
+    assert_eq!(
+        outcomes(&items),
+        [TurnOutcome::Completed],
+        "{:#?}",
+        shape(&items)
+    );
+    assert_eq!(head(&thread.cwd), work);
+    assert_eq!(git(path, &["status", "--porcelain"]), "");
+    assert_eq!(claude.launches().len(), 1);
+}
+
+#[test]
+fn files_in_the_place_of_a_worktree_stay_and_the_user_hears_of_them() {
+    let world = World::new();
+    let claude = FakeClaude::install(&world.home, &Scenario::claude().with_turn(says("done")));
+    let (_steady, client) = world.start_with_project();
+    let thread = world.create(&client, new_worktree(None, None));
+    let path = Path::new(&thread.cwd);
+    let follower = Follower::follow(client, thread.id.clone());
+    follower.send("One");
+    follower.wait_for_turns(1);
+
+    // A tool writes to the path of the Worktree after that has gone.
+    fs::remove_dir_all(path).unwrap();
+    fs::create_dir(path).unwrap();
+    let cache = path.join("cache");
+    fs::write(&cache, "mine").unwrap();
+    let error = refused(open_terminal(&follower.client, &thread.id));
+    assert_eq!(error.code, ErrorCode::WorktreeFailed);
+    follower.send("Two");
+    let items = follower.wait_for_turns(2);
+    let failed = [TurnOutcome::Completed, TurnOutcome::Failed];
+    assert_eq!(outcomes(&items), failed, "{:#?}", shape(&items));
+    let [(NoticeLevel::Error, text)] = &notices(&follower)[..] else {
+        panic!("not one error: {:#?}", shape(&items));
+    };
+    assert!(text.contains(&thread.cwd), "{text}");
+    assert_eq!(fs::read_to_string(&cache).unwrap(), "mine");
+    assert_eq!(claude.launches().len(), 1);
+
+    // An empty directory is in nobody's way.
+    fs::remove_file(&cache).unwrap();
+    follower.send("Three");
+    let items = follower.wait_for_turns(3);
+    assert_eq!(outcomes(&items)[2], TurnOutcome::Completed);
+    assert_eq!(git(path, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_retry_makes_a_missing_worktree_again() {
+    let world = World::new();
+    world.configure(&with_setup("test -e ../mended"));
+    FakeClaude::install(&world.home, &Scenario::claude().with_turn(says("done")));
+    let (_steady, client) = world.start_with_project();
+    let thread = world.create(&client, new_worktree(None, None));
+    let follower = Follower::follow(client, thread.id.clone());
+    wait_for_state(&follower, ThreadState::SetupFailed);
+    fs::remove_dir_all(&thread.cwd).unwrap();
+    fs::write(world.worktrees().join("mended"), "").unwrap();
+    setup_request(&follower.client, retry, &thread.id);
+    follower.send("Go");
+    assert_eq!(
+        outcomes(&follower.wait_for_turns(1)),
+        [TurnOutcome::Completed]
+    );
+    assert_eq!(git(Path::new(&thread.cwd), &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn each_way_to_write_a_base_starts_from_what_it_names() {
+    let world = World::new();
+    git(&world.repo, &["remote", "set-head", "origin", "main"]);
+    let (_steady, client) = world.start_with_project();
+    git(&world.repo, &["checkout", "-q", "-b", "feat"]);
+    let checked_out = commit(&world.repo, "on feat");
+    let newest = world.push_from_elsewhere("main");
+    for (base, expected) in [
+        ("HEAD", &checked_out),
+        ("@", &checked_out),
+        ("origin/HEAD", &newest),
+        ("refs/remotes/origin/HEAD", &newest),
+        ("remotes/origin/HEAD", &newest),
+        ("origin", &newest),
+        ("main", &newest),
+        ("heads/main", &newest),
+        ("refs/heads/main", &newest),
+        ("origin/main", &newest),
+        ("remotes/origin/main", &newest),
+        ("refs/remotes/origin/main", &newest),
+    ] {
+        // Each has to fetch by itself.
+        let known = "refs/remotes/origin/main";
+        git(&world.repo, &["update-ref", known, "feat~1"]);
+        let thread = world.create(&client, new_worktree(Some(base), None));
+        assert_eq!(&head(&thread.cwd), expected, "{base}");
+        let log = Follower::follow(world.home.connect().0, thread.id);
+        wait_for("the log", || {
+            log.client.thread_log(log.subscription()).map(drop)
+        });
+        assert_eq!(notices(&log), [], "{base}");
+    }
+    let workspace = new_worktree(Some("refs/heads/HEAD"), None);
+    let error = refused(world.try_create(&client, &world.repo, None, workspace));
+    assert_eq!(error.code, ErrorCode::WorktreeFailed);
+}

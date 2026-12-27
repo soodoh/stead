@@ -43,7 +43,7 @@ pub struct StoredWorktree {
     pub path: String,
     /// The branch that Steady last knew it to be on.
     pub branch: String,
-    /// The commit that it was on without a branch, while it is [made again](Stage::BringingBack).
+    /// The commit that it was on without a branch, until it is [made again](Stage::BringingBack).
     pub detached_at: Option<String>,
     /// Whether its branch has the name that it keeps. One that hasn't is renamed after the title
     /// of its Thread.
