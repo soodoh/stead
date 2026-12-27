@@ -177,6 +177,12 @@ fn a_binary_that_is_not_built_fails_the_test_by_name() {
         message.contains("`stead-fake-harness` is not built"),
         "{message}"
     );
+
+    let message = missing_binary_message(&["stead", "steady", "stead-fake-harness"]);
+    assert!(
+        message.contains("`stead-size-echo` is not built"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -188,6 +194,7 @@ fn a_steady_from_another_commit_fails_the_test_with_both_commits() {
         ("stead", "#!/bin/sh\n"),
         ("steady", &steady),
         ("stead-fake-harness", "#!/bin/sh\n"),
+        ("stead-size-echo", "#!/bin/sh\n"),
     ]);
 
     assert!(message.contains(other), "{message}");
@@ -258,16 +265,8 @@ fn wait_for_holder_exit(holder: &mut PtyHolder, parser: &mut vt100::Parser) -> (
 #[test]
 fn a_pty_holder_serves_snapshot_input_resize_and_reconnect() {
     let e2e = E2e::new("e2e-pty-holder");
-    let mut holder = e2e.spawn_pty_holder(
-        "pty1",
-        80,
-        24,
-        "sh",
-        &[
-            "-c",
-            "stty size; trap 'stty size' WINCH; echo ready; while :; do if read -r line; then [ -n \"$line\" ] && echo \"echo:$line\"; fi; done",
-        ],
-    );
+    let size_echo = e2e.size_echo().to_str().unwrap();
+    let mut holder = e2e.spawn_pty_holder("pty1", 80, 24, size_echo, &[]);
     let mut parser = new_parser(24, 80);
 
     holder.attach();
@@ -303,7 +302,7 @@ fn a_pty_holder_serves_snapshot_input_resize_and_reconnect() {
         parser.screen().contents()
     );
     holder.write_input(b"hello\n");
-    wait_for_holder_text(&mut holder, &mut parser, "echo:hello");
+    wait_for_holder_text(&mut holder, &mut parser, "in:hello");
 
     let pid = holder.pid();
     assert!(process_exists(pid));
@@ -498,13 +497,8 @@ fn two_views_of_different_sizes_follow_the_one_with_the_latest_input() {
     let mac = mac_connection.local().unwrap();
     let phone = phone_connection.local().unwrap();
     // It prints its size when it starts and on every change, and echoes each line it reads.
-    // dash's `read` gives up on a SIGWINCH, so only a failed read without one is the end.
-    let script = r#"stty size; got_winch=0; trap 'got_winch=1; stty size' WINCH; echo ready
-        while :; do
-            got_winch=0
-            if IFS= read -r line; then echo "in:$line"; elif [ "$got_winch" -eq 0 ]; then break; fi
-        done"#;
-    let terminal = open_terminal(mac, &e2e.home(), script);
+    let command = format!("exec '{}'", e2e.size_echo().display());
+    let terminal = open_terminal(mac, &e2e.home(), &command);
 
     let mut on_mac = View::attach(mac, &terminal, terminal_size(80, 24));
     on_mac.until("started at 80x24", |view| {
