@@ -6,6 +6,7 @@
 //!   the frozen exit-code contract;
 //! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
 //! - [`copy_mode`]: moving through lines of text, searching them and copying from them;
+//! - [`quick_select`]: labelling what is on the screen, to copy or paste it with a key or two;
 //! - [`keymap`]: which key does what: contexts, presets, remaps and the help listing;
 //! - [`config`]: `config.toml`, loaded, watched and edited, and the client state file;
 //! - [`geometry`]: where the Panes of a Tab go;
@@ -33,6 +34,7 @@ pub mod geometry;
 pub mod keymap;
 pub mod opener;
 pub mod outer_palette;
+pub mod quick_select;
 pub mod render;
 pub mod tab_title;
 pub mod terminal_input;

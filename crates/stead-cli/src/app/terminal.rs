@@ -301,6 +301,7 @@ impl App {
             Action::Quit => return vec![Effect::Exit(Exit::Quit)],
             Action::Help => self.toggle_help(),
             Action::CopyMode => self.start_copy_mode(),
+            Action::QuickSelect => self.start_quick_select(),
             // The others act on what it covers.
             _ => {}
         }

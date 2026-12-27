@@ -431,6 +431,21 @@ fn help_and_copy_mode_open_on_a_popup_and_leave_it_open() {
 }
 
 #[test]
+fn quick_select_picks_from_a_popup_and_pastes_into_it() {
+    let steady = a_steady_opening("see /tmp/in-the-popup");
+    let mut driver = in_pane(&steady, COMMANDS);
+    prefix(&mut driver, 'g');
+    wait_for_popup(&steady, &mut driver);
+    prefix(&mut driver, 'f');
+    driver.key(KeyCode::Char('A'));
+    let input = common::wait_for(|| steady.terminal_inputs().pop());
+    let input = input.expect("something is pasted");
+    assert_eq!(input.terminal_id, new());
+    assert_eq!(input.bytes, b"/tmp/in-the-popup");
+    assert_eq!(asked(&steady).len(), 1);
+}
+
+#[test]
 fn prefix_e_says_when_no_terminal_has_the_focus() {
     let steady = a_steady_opening("");
     let mut driver = open_on(&steady, ClientState::default(), "");

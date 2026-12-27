@@ -241,6 +241,7 @@ impl App {
             Action::Quit => return vec![Effect::Exit(Exit::Quit)],
             Action::Help => self.toggle_help(),
             Action::CopyMode => self.start_copy_mode(),
+            Action::QuickSelect => self.start_quick_select(),
             Action::EditScrollback => {
                 self.inform("A popup's scrollback can't open in a Tab under it".to_owned());
             }

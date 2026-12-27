@@ -14,7 +14,7 @@ use stead_vt::MouseTracking;
 use super::outline::Move;
 use super::popup::{Choice, PickerKind};
 use super::sidebar::Entry;
-use super::{App, CopySource, Effect, Focus, Toggle};
+use super::{App, CopySource, Effect, Focus, Mode, Toggle};
 use crate::config::View;
 use crate::copy_mode::{Outcome, Position as LinePosition, Unit};
 use crate::geometry::{Border, Pane};
@@ -245,7 +245,8 @@ impl App {
         };
         let has_toggled = pressed == Some(Pressed::Toggle);
         let before = self.last_click.take();
-        let Some(on) = on else {
+        // Nothing is selected under quick select's labels.
+        let Some(on) = on.filter(|_| !self.is_quick_selecting()) else {
             return;
         };
         let again = before.filter(|before| {
@@ -295,12 +296,12 @@ impl App {
         let Some(at) = self.place_of(on, selecting.at) else {
             return;
         };
-        let Some(copying) = &mut self.copying else {
+        let Some((lines, mode)) = self.copy_mode_mut() else {
             return;
         };
-        let is_blank = copying.mode.is_blank_at(&*copying.lines, at);
+        let is_blank = mode.is_blank_at(lines, at);
         selecting.blank_line = is_blank.then_some(at.line);
-        copying.mode.select_at(&*copying.lines, at, selecting.unit);
+        mode.select_at(lines, at, selecting.unit);
         selecting.in_copy_mode = Some(if is_on {
             Entered::Before
         } else {
@@ -323,12 +324,15 @@ impl App {
     fn place_of(&self, on: &CopySource, at: Position) -> Option<LinePosition> {
         let area = render::area_of(&self.view(), self.size, on);
         let copying = self.copying.as_ref().filter(|it| it.on == *on)?;
+        let Mode::Copy(mode) = &copying.mode else {
+            return None;
+        };
         if area.is_empty() {
             return None;
         }
         let column = at.x.clamp(area.x, area.right() - 1) - area.x;
         let row = at.y.clamp(area.y, area.bottom() - 1) - area.y;
-        Some(copying.mode.place(row, column))
+        Some(mode.place(row, column))
     }
 
     /// Takes the end of the selection to where the mouse is now.
@@ -351,9 +355,9 @@ impl App {
             }
             if selecting.in_copy_mode.is_some()
                 && let Some(to) = self.place_of(&selecting.on, at)
-                && let Some(copying) = &mut self.copying
+                && let Some((lines, mode)) = self.copy_mode_mut()
             {
-                copying.mode.drag_to(&*copying.lines, to);
+                mode.drag_to(lines, to);
             }
         }
         self.selecting = Some(selecting);
@@ -374,25 +378,27 @@ impl App {
         let is_dragged = selecting.unit == Unit::Character;
         let to = self.place_of(&selecting.on, at).filter(|_| is_dragged);
         // A key may have ended copy mode meanwhile.
-        let copying = self.copying.as_mut().filter(|it| it.on == selecting.on);
-        let Some(copying) = copying else {
+        if self.copying.as_ref().is_none_or(|it| it.on != selecting.on) {
+            return Vec::new();
+        }
+        let Some((lines, mode)) = self.copy_mode_mut() else {
             return Vec::new();
         };
         // A drag from nothing to nothing on the same line selects nothing.
         let is_nothing = to.is_some_and(|to| {
-            let last = copying.lines.line_count().saturating_sub(1);
+            let last = lines.line_count().saturating_sub(1);
             selecting
                 .blank_line
                 .is_some_and(|line| line.min(last) == to.line.min(last))
-                && copying.mode.is_blank_at(&*copying.lines, to)
+                && mode.is_blank_at(lines, to)
         });
         if let Some(to) = to {
-            copying.mode.drag_to(&*copying.lines, to);
+            mode.drag_to(lines, to);
         }
         let mut outcomes = if is_nothing {
             Vec::new()
         } else {
-            copying.mode.copy_selection(&*copying.lines)
+            mode.copy_selection(lines)
         };
         // One that the mouse started ends even with nothing to copy.
         if entered == Entered::ByMouse && !outcomes.contains(&Outcome::Leave) {
@@ -467,6 +473,8 @@ impl App {
         let at = Position::new(mouse.column, mouse.row);
         if self.popup.is_some() {
             self.move_in_popup(if up { -1 } else { 1 });
+        } else if self.is_quick_selecting() {
+            // Nothing moves under its labels.
         } else if self.copying.is_some() {
             self.scroll_copy_mode(lines);
             // The end of a selection stays under the mouse.

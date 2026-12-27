@@ -67,7 +67,7 @@ use crate::render::folding::{Folds, has_ended};
 use crate::render::motion::Pulse;
 use crate::render::terminal::ClipboardWrite;
 use crate::text::one_line;
-pub(crate) use copy_mode::{CopySource, Copying};
+pub(crate) use copy_mode::{CopySource, Copying, Mode};
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 pub use launch::Launch;
@@ -420,7 +420,7 @@ pub struct ViewState<'a> {
     pub(crate) has_older: bool,
     /// What is being looked for in the conversation, if something is.
     pub(crate) find: Option<&'a Find>,
-    /// Copy mode, if it is on.
+    /// Copy mode or quick select, if one is on.
     copying: Option<&'a Copying>,
     /// The item that started the Subagent whose View shows, if one does.
     subagent: Option<&'a ItemId>,
@@ -582,7 +582,7 @@ pub struct App {
     terminals: Terminals,
     full_screen: Option<FullScreen>,
     terminal_popup: Option<TerminalPopup>,
-    /// Copy mode, while it is on. What it is on has the focus.
+    /// Copy mode or quick select, while one is on. What it is on has the focus.
     copying: Option<Copying>,
     /// Whether resize mode is on, in which the keys move the focused Pane's borders.
     resizing: bool,
@@ -1599,8 +1599,8 @@ impl App {
             self.tab = tab;
             self.awaited_pane = None;
             self.page_state.is_searching = false;
-            // Under a Terminal that covers the View, copy mode and the keys pressed so far are
-            // its own.
+            // Under a Terminal that covers the View, copy mode, quick select and the keys pressed
+            // so far are its own.
             if !self.is_covered() {
                 self.copying = None;
                 self.resizing = false;
@@ -1930,6 +1930,7 @@ impl App {
                 return self.ask_of_terminal(close).into_iter().collect();
             }
             Action::CopyMode => self.start_copy_mode(),
+            Action::QuickSelect => self.start_quick_select(),
             Action::EditScrollback => return self.edit_scrollback().into_iter().collect(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),

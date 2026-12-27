@@ -1,40 +1,57 @@
-//! Copy mode on the focused Terminal or on the conversation.
+//! Copy mode and quick select, on the focused Terminal or on the conversation.
 //!
-//! It works on the lines as they were when it began, so nothing moves under the cursor while a
-//! program or an agent goes on. What came meanwhile shows once the user leaves.
+//! Both work on the lines as they were when they began, so nothing moves under the cursor or the
+//! labels while a program or an agent goes on. What came meanwhile shows once the user leaves.
 
 use ratatui::crossterm::event::KeyEvent;
+use ratatui::layout::Size;
 use stead_protocol::terminal::TerminalId;
 
 use super::{App, Effect, Focus, PaneState, ViewState};
-use crate::copy_mode::{CopyMode, LineSource, Outcome, Position, Search};
+use crate::copy_mode::{CopyMode, LineSource, Outcome, Position, Search, Start};
+use crate::quick_select::QuickSelect;
 use crate::render;
 use crate::render::conversation;
 
-/// What copy mode is on.
+/// How many lines before and after those that show a Terminal gives quick select, for what wraps
+/// onto the screen or off it.
+const WRAP_REACH: u32 = 200;
+
+/// What copy mode or quick select is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CopySource {
     Terminal(TerminalId),
     Conversation,
 }
 
-/// Copy mode, and the lines it is on.
+/// Which of the two is on.
+#[derive(Debug)]
+pub(crate) enum Mode {
+    Copy(CopyMode),
+    QuickSelect(QuickSelect),
+}
+
+/// Copy mode or quick select, and the lines it is on.
 #[derive(Debug)]
 pub(crate) struct Copying {
     pub(crate) on: CopySource,
     pub(crate) lines: Box<dyn LineSource>,
-    pub(crate) mode: CopyMode,
+    pub(crate) mode: Mode,
     /// The region that gets the focus back.
     back: Focus,
 }
 
+/// The lines of what is copied from, and what is on the screen of them. A Terminal may fail to give
+/// its lines.
+type Lines = Result<(Box<dyn LineSource>, Start), stead_vt::Error>;
+
 impl<'a> ViewState<'a> {
-    /// Whether copy mode is on.
-    pub(crate) fn is_copying(&self) -> bool {
-        self.copying.is_some()
+    /// Whether copy mode or quick select is on, and which.
+    pub(crate) fn line_mode(&self) -> Option<&'a Mode> {
+        self.copying.map(|copying| &copying.mode)
     }
 
-    /// Copy mode, if it is on this.
+    /// Copy mode or quick select, if it is on this.
     pub(crate) fn copying_on(&self, on: &CopySource) -> Option<&'a Copying> {
         self.copying.filter(|copying| copying.on == *on)
     }
@@ -44,6 +61,17 @@ impl App {
     /// Starts copy mode: on the Terminal that has the focus or whose Tab is open, or else on the
     /// conversation.
     pub(super) fn start_copy_mode(&mut self) {
+        self.start_on_screen(|app, on, back| app.enter_copy_mode(on, back, None));
+    }
+
+    /// Starts quick select, on the same.
+    pub(super) fn start_quick_select(&mut self) {
+        self.start_on_screen(Self::enter_quick_select);
+    }
+
+    /// Picks what to copy from, and gives it to `enter`, which returns false if there are no lines.
+    /// Nothing happens while copy mode or quick select is on.
+    fn start_on_screen(&mut self, enter: impl FnOnce(&mut Self, CopySource, Focus) -> bool) {
         if self.copying.is_some() {
             return;
         }
@@ -68,9 +96,32 @@ impl App {
             }
             None => CopySource::Conversation,
         };
-        if !self.enter_copy_mode(on, back, None) {
+        if !enter(self, on, back) {
             self.set_focus(back);
             self.inform("There is nothing to copy yet".to_owned());
+        }
+    }
+
+    /// The lines of `on`, if there are any, for a screen of this size. A Terminal gives only those
+    /// that show and up to `reach` around them.
+    fn lines_of(&self, on: &CopySource, size: Size, reach: u32) -> Option<Lines> {
+        let view = self.view();
+        match on {
+            CopySource::Terminal(id) => match view.pane_state(id) {
+                PaneState::Running(mirror)
+                | PaneState::Ended {
+                    mirror: Some(mirror),
+                    ..
+                } => {
+                    let lines = mirror.lines_around(size.height, reach);
+                    Some(lines.map(|(lines, start)| (Box::new(lines) as _, start)))
+                }
+                _ => None,
+            },
+            CopySource::Conversation => {
+                let (lines, start) = conversation::lines(&view, size);
+                (lines.line_count() > 0).then(|| Ok((Box::new(lines) as _, start)))
+            }
         }
     }
 
@@ -83,26 +134,8 @@ impl App {
         back: Focus,
         reach: Option<u32>,
     ) -> bool {
-        let view = self.view();
-        let size = render::copy_mode_size(&view, self.size, &on);
-        let started: Option<Result<(Box<dyn LineSource>, _), _>> = match &on {
-            CopySource::Terminal(id) => match view.pane_state(id) {
-                PaneState::Running(mirror)
-                | PaneState::Ended {
-                    mirror: Some(mirror),
-                    ..
-                } => {
-                    let lines = mirror.lines_around(size.height, reach.unwrap_or(u32::MAX));
-                    Some(lines.map(|(lines, start)| (Box::new(lines) as _, start)))
-                }
-                _ => None,
-            },
-            CopySource::Conversation => {
-                let (lines, start) = conversation::lines(&view, size);
-                (lines.line_count() > 0).then(|| Ok((Box::new(lines) as _, start)))
-            }
-        };
-        match started {
+        let size = render::copy_mode_size(&self.view(), self.size, &on);
+        match self.lines_of(&on, size, reach.unwrap_or(u32::MAX)) {
             Some(Ok((lines, mut start))) => {
                 if reach.is_some() {
                     start.cursor = Position {
@@ -110,7 +143,7 @@ impl App {
                         column: 0,
                     };
                 }
-                let mode = CopyMode::new(&*lines, size, start);
+                let mode = Mode::Copy(CopyMode::new(&*lines, size, start));
                 self.copying = Some(Copying {
                     on,
                     lines,
@@ -127,22 +160,70 @@ impl App {
         }
     }
 
+    /// Starts quick select on what shows of `on`, and returns false if it has no lines.
+    fn enter_quick_select(&mut self, on: CopySource, back: Focus) -> bool {
+        let size = render::copy_mode_size(&self.view(), self.size, &on);
+        match self.lines_of(&on, size, WRAP_REACH) {
+            Some(Ok((lines, start))) => {
+                let quick = QuickSelect::new(&*lines, size, start);
+                if quick.matches().is_empty() {
+                    self.set_focus(back);
+                    self.inform("Nothing to quick select here".to_owned());
+                } else {
+                    let mode = Mode::QuickSelect(quick);
+                    self.copying = Some(Copying {
+                        on,
+                        lines,
+                        mode,
+                        back,
+                    });
+                }
+                true
+            }
+            Some(Err(error)) => {
+                self.fail(error.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn is_quick_selecting(&self) -> bool {
+        let mode = self.copying.as_ref().map(|it| &it.mode);
+        matches!(mode, Some(Mode::QuickSelect(_)))
+    }
+
+    /// Copy mode and its lines, if it is copy mode that is on.
+    pub(super) fn copy_mode_mut(&mut self) -> Option<(&dyn LineSource, &mut CopyMode)> {
+        let Copying { lines, mode, .. } = self.copying.as_mut()?;
+        match mode {
+            Mode::Copy(mode) => Some((&**lines, mode)),
+            Mode::QuickSelect(_) => None,
+        }
+    }
+
     /// Whether what copy mode searches for is being typed.
     pub(super) fn is_typing_in_copy_mode(&self) -> bool {
-        let search = self.copying.as_ref().and_then(|it| it.mode.search());
+        let search = self.copying.as_ref().and_then(|it| match &it.mode {
+            Mode::Copy(mode) => mode.search(),
+            Mode::QuickSelect(_) => None,
+        });
         search.is_some_and(Search::is_typing)
     }
 
-    /// Gives copy mode a key.
+    /// Gives copy mode or quick select a key.
     pub(super) fn copy_mode_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(copying) = &mut self.copying else {
             return Vec::new();
         };
-        let outcomes = copying.mode.key(&*copying.lines, key);
+        let outcomes = match &mut copying.mode {
+            Mode::Copy(mode) => mode.key(&*copying.lines, key),
+            Mode::QuickSelect(quick) => quick.key(key),
+        };
         self.carry_out_copy_mode(outcomes)
     }
 
-    /// Carries out what copy mode wants done.
+    /// Carries out what copy mode or quick select wants done.
     pub(super) fn carry_out_copy_mode(&mut self, outcomes: Vec<Outcome>) -> Vec<Effect> {
         let mut effects = Vec::new();
         for outcome in outcomes {
@@ -151,10 +232,13 @@ impl App {
                     effects.push(Effect::Copy(text));
                     self.inform("Copied".to_owned());
                 }
-                Outcome::Paste(text) if self.focused_terminal().is_some() => {
-                    effects.extend(self.paste_in_terminal(&text));
-                }
-                Outcome::Paste(text) => self.composer_mut().insert(&text),
+                Outcome::Paste(text) => match self.focused_terminal() {
+                    Some(id) if self.shows_as_ended(id) => {
+                        self.inform("Nothing was pasted: the program has ended".to_owned());
+                    }
+                    Some(_) => effects.extend(self.paste_in_terminal(&text)),
+                    None => self.composer_mut().insert(&text),
+                },
                 Outcome::Leave => {
                     // A Terminal over the View didn't take the focus from what it covers.
                     if let Some(copying) = self.copying.take()
@@ -171,19 +255,20 @@ impl App {
 
     /// Writes pasted text in what copy mode searches for.
     pub(super) fn paste_in_copy_mode(&mut self, text: &str) {
-        if let Some(copying) = &mut self.copying {
-            copying.mode.paste(&*copying.lines, text);
+        if let Some((lines, mode)) = self.copy_mode_mut() {
+            mode.paste(lines, text);
         }
     }
 
     /// Scrolls copy mode down by this many lines, or up.
     pub(super) fn scroll_copy_mode(&mut self, lines: isize) {
-        if let Some(copying) = &mut self.copying {
-            copying.mode.scroll(&*copying.lines, lines);
+        if let Some((source, mode)) = self.copy_mode_mut() {
+            mode.scroll(source, lines);
         }
     }
 
-    /// Fits copy mode to the room there is now, or ends it if what it is on has gone.
+    /// Fits copy mode to the room there is now, or ends it or quick select if what it is on has
+    /// gone.
     pub(super) fn fit_copy_mode(&mut self) {
         let Some(copying) = &self.copying else {
             return;
@@ -195,8 +280,8 @@ impl App {
         let size = render::copy_mode_size(&self.view(), self.size, &copying.on);
         if !is_there {
             self.copying = None;
-        } else if let Some(copying) = &mut self.copying {
-            copying.mode.resize(&*copying.lines, size);
+        } else if let Some((lines, mode)) = self.copy_mode_mut() {
+            mode.resize(lines, size);
         }
     }
 }

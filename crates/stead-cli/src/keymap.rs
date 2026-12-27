@@ -505,12 +505,9 @@ impl Keymap {
     }
 
     /// The bindings that act while `focus` has the focus, by context: its own, then the global
-    /// layer's. Actions that nothing carries out yet are left out.
+    /// layer's.
     pub fn help(&self, focus: Context) -> Vec<HelpGroup> {
-        let mut bindings: Vec<&Binding> = self
-            .acting(focus)
-            .filter(|it| !matches!(it.target, Target::Action(action) if action.is_reserved()))
-            .collect();
+        let mut bindings: Vec<&Binding> = self.acting(focus).collect();
         // Commands come after the actions, in the file's order.
         bindings.sort_by_key(|it| {
             let action = match it.target {
