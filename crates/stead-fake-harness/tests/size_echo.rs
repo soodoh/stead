@@ -14,55 +14,58 @@ const PATIENCE: Duration = Duration::from_secs(25);
 
 #[test]
 fn a_resize_in_the_middle_of_a_line_loses_none_of_it() {
-    let mut terminal = Terminal::run(env!("CARGO_BIN_EXE_stead-size-echo"), 80, 24);
-    terminal.wait_for("24 80\r\nready\r\n");
+    let mut pty = Pty::run(env!("CARGO_BIN_EXE_stead-size-echo"), 80, 24);
+    pty.wait_for("24 80\r\nready\r\n");
 
     // Ctrl-D part-way through a line hands the program what is typed so far, so that it holds
     // the start of the line when the resize arrives.
-    terminal.type_in("the whole \x04");
-    terminal.wait_until_read("the whole ");
+    pty.type_in("the whole \x04");
+    pty.wait_until_read("the whole ");
 
-    terminal.resize(100, 30);
-    terminal.wait_for("30 100\r\n");
-    terminal.type_in("line\n");
-    terminal.wait_for("in:the whole line\r\n");
+    pty.resize(100, 30);
+    pty.wait_for("30 100\r\n");
+    pty.type_in("line\n");
+    pty.wait_for("in:the whole line\r\n");
 
     // Ctrl-D at the start of a line ends the input.
-    terminal.type_in("\x04");
-    terminal.wait_for_success();
+    pty.type_in("\x04");
+    pty.wait_for_success();
 }
 
-/// A program in a terminal, which is its controlling one, so that a resize signals it.
-struct Terminal {
+/// A program in a pseudo-terminal, which is its controlling one, so that a resize signals it.
+struct Pty {
     program: Child,
     controller: File,
     /// The program's end, kept to see what it has yet to read.
-    device: OwnedFd,
+    terminal: OwnedFd,
     output: Receiver<Vec<u8>>,
     shown: String,
 }
 
-impl Terminal {
+impl Pty {
     fn run(program: &str, columns: u16, rows: u16) -> Self {
-        let (mut controller, mut device) = (-1, -1);
+        let (mut controller, mut terminal) = (-1, -1);
         let mut size = winsize(columns, rows);
         // SAFETY: openpty writes the two descriptors, reads `size`, and accepts null for the
         // rest. On success both descriptors are open and owned by nothing else.
-        let (controller, device) = unsafe {
+        let (controller, terminal) = unsafe {
             let opened = libc::openpty(
                 &mut controller,
-                &mut device,
+                &mut terminal,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 ptr::from_mut(&mut size),
             );
             assert_eq!(opened, 0, "{}", io::Error::last_os_error());
-            for end in [controller, device] {
+            for end in [controller, terminal] {
                 libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC);
             }
-            (File::from_raw_fd(controller), OwnedFd::from_raw_fd(device))
+            (
+                File::from_raw_fd(controller),
+                OwnedFd::from_raw_fd(terminal),
+            )
         };
-        let stdio = || Stdio::from(device.try_clone().unwrap());
+        let stdio = || Stdio::from(terminal.try_clone().unwrap());
         let mut command = Command::new(program);
         command.stdin(stdio()).stdout(stdio()).stderr(stdio());
         // SAFETY: setsid is async-signal-safe, this ioctl is a bare system call, and nothing is
@@ -93,7 +96,7 @@ impl Terminal {
         Self {
             program,
             controller,
-            device,
+            terminal,
             output,
             shown: String::new(),
         }
@@ -125,7 +128,7 @@ impl Terminal {
             // SAFETY: the ioctl only writes `unread`.
             let asked = unsafe {
                 libc::ioctl(
-                    self.device.as_raw_fd(),
+                    self.terminal.as_raw_fd(),
                     libc::FIONREAD as _,
                     ptr::from_mut(&mut unread),
                 )
@@ -166,7 +169,7 @@ impl Terminal {
     }
 }
 
-impl Drop for Terminal {
+impl Drop for Pty {
     fn drop(&mut self) {
         // It fails only when the program has already exited.
         let _ = self.program.kill();
