@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkOsPaths, EXEMPTIONS, parseOsPaths } from "./check-os-paths.ts";
@@ -184,15 +190,18 @@ test.each([
 });
 
 /**
- * Runs the script on a new git repository that holds `files`, none of them staged, with `listed` as
- * its `os_paths`.
+ * Runs the script on a new git repository that holds `files`, with `listed` as its `os_paths`.
+ * Nothing is staged, unless `change` is given: then everything is staged before `change` edits the
+ * working tree.
  */
 const runOnRepository = ({
 	listed = [],
 	files,
+	change,
 }: {
 	listed?: string[];
 	files: Record<string, string>;
+	change?: (root: string) => void;
 }): { code: number; stderr: string } => {
 	const root = mkdtempSync(join(tmpdir(), "check-os-paths-"));
 	// Without the caller's git settings, which could point git at another repository or ignore files.
@@ -219,6 +228,11 @@ const runOnRepository = ({
 		for (const [file, text] of Object.entries(all)) {
 			mkdirSync(dirname(join(root, file)), { recursive: true });
 			writeFileSync(join(root, file), text);
+		}
+		if (change) {
+			const add = Bun.spawnSync(["git", "add", "--all"], { cwd: root, env });
+			expect(add.exitCode).toBe(0);
+			change(root);
 		}
 		const script = join(import.meta.dir, "check-os-paths.ts");
 		const result = Bun.spawnSync([process.execPath, script, root], { env });
@@ -250,6 +264,54 @@ test("a file that .gitignore excludes is not checked", () => {
 			".gitignore": "target/\n",
 			"crates/a/target/generated.rs": "use std::process::Command;",
 		},
+	});
+	expect(result).toEqual({ code: 0, stderr: "" });
+});
+
+test("a listed file deleted without staging fails", () => {
+	const { code, stderr } = runOnRepository({
+		listed: ["crates/a/tests/io.rs"],
+		files: { "crates/a/tests/io.rs": "" },
+		change: (root) => rmSync(join(root, "crates/a/tests/io.rs")),
+	});
+	expect(stderr).toContain(
+		"crates/a/tests/io.rs no longer exists; update os_paths in .github/workflows/ci.yml",
+	);
+	expect(code).toBe(1);
+});
+
+test("a listed file moved without staging fails", () => {
+	const { code, stderr } = runOnRepository({
+		listed: ["crates/a/tests/io.rs"],
+		files: { "crates/a/tests/io.rs": "" },
+		change: (root) =>
+			renameSync(
+				join(root, "crates/a/tests/io.rs"),
+				join(root, "crates/a/tests/moved.rs"),
+			),
+	});
+	expect(stderr).toContain("crates/a/tests/io.rs no longer exists");
+	expect(code).toBe(1);
+});
+
+test("a listed directory whose files are all deleted without staging fails", () => {
+	const { code, stderr } = runOnRepository({
+		listed: ["crates/a/tests"],
+		files: { "crates/a/tests/io.rs": "", "crates/a/tests/pty.rs": "" },
+		change: (root) => {
+			rmSync(join(root, "crates/a/tests/io.rs"));
+			rmSync(join(root, "crates/a/tests/pty.rs"));
+		},
+	});
+	expect(stderr).toContain("crates/a/tests no longer exists");
+	expect(code).toBe(1);
+});
+
+test("a listed directory that still holds a file passes", () => {
+	const result = runOnRepository({
+		listed: ["crates/a/tests"],
+		files: { "crates/a/tests/io.rs": "", "crates/a/tests/pty.rs": "" },
+		change: (root) => rmSync(join(root, "crates/a/tests/io.rs")),
 	});
 	expect(result).toEqual({ code: 0, stderr: "" });
 });
