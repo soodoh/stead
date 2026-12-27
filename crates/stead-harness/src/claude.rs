@@ -56,6 +56,7 @@ use crate::event::{
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
+    SignInLaunchRequest,
 };
 use crate::request::{OptionId, RequestId};
 use crate::retry::Retry;
@@ -1416,6 +1417,13 @@ impl Adapter for ClaudeAdapter {
             self.identity.pending_rewind(),
             request,
         )
+    }
+
+    fn sign_in_launch_spec(
+        &self,
+        request: &SignInLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        launch::sign_in(request)
     }
 
     fn one_shot_launch_spec(

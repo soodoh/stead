@@ -1,4 +1,4 @@
-//! The [`LaunchSpec`]s for `claude -p`, and what its one-shot prints.
+//! The [`LaunchSpec`]s for `claude -p` and Claude's TUI, and what a one-shot prints.
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use crate::event::{Anchor, AnchorKind, NativeSessionId};
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, OutputError,
+    OneShotLaunchRequest, OutputError, SignInLaunchRequest,
 };
 
 /// Flags every headless launch needs for the wire this adapter speaks.
@@ -39,6 +39,9 @@ const WIRE_FLAGS: &[&str] = &[
 /// The variable that makes the ask tool tell the model when to give options a preview, and in
 /// which format. Without it the tool still takes previews, but says nothing about them.
 const QUESTION_PREVIEWS: (&str, &str) = ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "markdown");
+
+/// The variable that turns off agent view, and with it background sessions.
+const AGENT_VIEW_OFF: (&str, &str) = ("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1");
 
 /// Builds the launch spec for the session `own_id` that the adapter was created for.
 pub(super) fn headless(
@@ -182,6 +185,14 @@ fn session_args(
             Ok(args)
         }
     }
+}
+
+/// The interactive TUI, for signing in.
+pub(super) fn sign_in(request: &SignInLaunchRequest) -> Result<LaunchSpec, LaunchError> {
+    let mut spec = base(&request.cwd, &request.profile)?;
+    let (name, value) = AGENT_VIEW_OFF;
+    spec.env.insert(name.to_owned(), value.to_owned());
+    Ok(spec)
 }
 
 /// Flags that keep a one-shot to answering its prompt: nothing set up for the project or the

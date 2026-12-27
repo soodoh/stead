@@ -85,6 +85,7 @@ All of these are **[docs]**.
 
 ### Permission modes, model and commands
 
+- `CLAUDE_CODE_DISABLE_AGENT_VIEW=1` turns off agent view and background sessions: `claude agents` then only says that it is disabled. **[tested]** 2.1.357
 - Launch flags `--model <model>` and `--effort <level>` set the session's model and effort level. **[tested]** 2.1.353 (`claude --help` and launch without login)
 - `set_permission_mode` refuses `auto` where settings turn it off, but a `setMode` to `auto` that comes with a plan's approval is accepted unchecked. **[tested]** 2.1.348
 - `set_permission_mode` refuses `bypassPermissions` unless the launch passed `--allow-dangerously-skip-permissions`. With that flag, plan mode still asks. **[tested]** 2.1.348
@@ -243,6 +244,7 @@ agy speaks ACP v1 only.
 - **Background work:** agy sometimes loses the wake for a finished command. T3 gives up after 30 minutes. **[T3]**
 - **Live anchors:** `agent_message_chunk` and `agent_thought_chunk` carry `messageId: "step-<N>"`, matching `step_index` in `brain/<id>/.system_generated/logs/transcript_full.jsonl`. **[tested]** 1.6.4
 - **Settings and auth:** `agy acp` reads `<gemini-dir>/antigravity-cli/settings.json` (via `--gemini-dir <dir>`), ignores `GEMINI_HOME`, and ignores `apiKey`/`api_key`/`auth.apiKey` in `settings.json`. Auth uses `auth.type` (`"oauth-personal"`, `"gemini-api-key"`, `"agent-platform"`), `gcp.project` and `gcp.location`, and `modelProvider: "gemini"` paired with `GEMINI_API_KEY` in the environment (which works for both `agy acp` and `agy -p`). `business`, `oauth-business`, and `gemini-enterprise` return `"Unsupported auth method"`. `agy -p` has no `--gemini-dir` flag, and takes inline JSON via `--settings`. `agy usage` accepts only `-h`/`--help`, `--json`, and `--output-format` (rejects `--gemini-dir` and `--settings`). **[tested]** 1.6.4
+- **Home outside `acp`:** the flag is `--gemini_dir <dir>`, with an underscore, before any subcommand. The TUI, `agy -p` and `agy usage` then keep their files in `<dir>` and read `<dir>/antigravity-cli/settings.json`. `agy --gemini-dir` fails with "flags provided but not defined", and so do flags that only `acp` has, such as `--include-default-customizations`. **[tested]** 1.6.4
 - **Fork:** `session/fork` works at the latest Turn; passing `_meta.jetbrains.air.fork.messageId` (nested or flat) left `parent_references` empty in 1.6.4. **[tested]** 1.6.4
 
 ## opencode
