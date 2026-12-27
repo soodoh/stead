@@ -147,7 +147,7 @@ impl Mirror {
     }
 
     /// All of its lines as they are now, for copy mode to start on in a View of this height, with
-    /// the program's cursor. Quick select takes only those [around](Self::lines_around) the View. Where the View is scrolled back past that, the cursor is on the last
+    /// the program's cursor. Quick select takes only those around the View. Where the View is scrolled back past that, the cursor is on the last
     /// line that shows.
     pub fn lines(&self, height: u16) -> Result<(TerminalLines, Start), Error> {
         self.lines_around(height, u32::MAX)
