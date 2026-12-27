@@ -331,6 +331,40 @@ fn a_diffs_sign_and_a_compilers_flag_are_not_part_of_a_path() {
 }
 
 #[test]
+fn a_flag_that_comes_first_on_its_line_is_not_a_diffs_sign() {
+    assert_found(&[
+        (r#"    "-Iinclude/sys","#, &["include/sys"]),
+        ("    '-Lbuild/lib',", &["build/lib"]),
+        (r#"["-Iinclude/x"]"#, &["include/x"]),
+        ("[-Iinclude/x, -Lbuild/lib]", &["include/x", "build/lib"]),
+        (r#"+    "-Iinclude/sys","#, &["include/sys"]),
+        (r#"-    "-Iinclude/sys","#, &["include/sys"]),
+        (r#" 12     "-Iinclude/sys","#, &["include/sys"]),
+        (r#"│ "-Iinclude/sys","#, &["include/sys"]),
+        (r#"a.json:3:"-Iinclude/sys","#, &["a.json:3", "include/sys"]),
+        (r#"    "-I/usr/include/x","#, &["/usr/include/x"]),
+        // After a sign or a bullet, and blanks.
+        (r"+  -Iinclude/sys \", &["include/sys"]),
+        (r"- -Iinclude/sys \", &["include/sys"]),
+        (r" 12 +  -Iinclude/sys \", &["include/sys"]),
+        ("┃  • -Iinclude/sys", &["include/sys"]),
+        // Right after a sign.
+        ("+-Iinclude/sys", &["include/sys"]),
+        ("+-I/usr/include/x", &["/usr/include/x"]),
+        ("--I/usr/include/x", &["/usr/include/x"]),
+        // On a line that goes on a command.
+        (r"  -Iinclude/sys \", &["include/sys"]),
+        (r"    -C/tmp/x \", &["/tmp/x"]),
+        // A diff's sign can be in these places too.
+        (" -Library/x", &["Library/x"]),
+        ("┃  -Library/x", &["Library/x"]),
+        ("--Library/x", &["Library/x"]),
+        ("run --Library/x", &["Library/x"]),
+        ("| -Library/x", &["Library/x"]),
+    ]);
+}
+
+#[test]
 fn a_port_and_a_markdown_link_are_not_taken_into_what_follows() {
     assert_found(&[
         (
@@ -340,6 +374,8 @@ fn a_port_and_a_markdown_link_are_not_taken_into_what_follows() {
         ("localhost:3000/api", &[]),
         ("192.168.0.1:8080/api/x", &["192.168.0.1"]),
         ("[::1]:8080/api/x api.a.dev:3000/api", &["::1"]),
+        (r#"- "3000:3000/tcp" 0.0.0.0:53->53/udp."#, &["0.0.0.0"]),
+        (".env.local:2024/plan.md", &["2024/plan.md"]),
         // Digits after another word or a file are a folder.
         ("scp host:2024/logs/a.txt .", &["2024/logs/a.txt"]),
         (

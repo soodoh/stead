@@ -19,7 +19,7 @@ const HOME_ROW: [char; 9] = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'];
 /// The flags of compilers that take a folder to look in without a blank before it.
 const SEARCH_FLAGS: [&str; 6] = ["I", "L", "F", "B", "isystem", "iquote"];
 
-/// How the names of hosts end that aren't also how those of files do.
+/// How the names of hosts end more often than those of files do.
 const HOST_ENDINGS: [&str; 9] = [
     "localhost",
     "local",
@@ -313,14 +313,34 @@ fn path_runs(text: &str) -> Vec<Range<usize>> {
     joined
 }
 
+/// Whether a `-` at `at` starts a command's argument. Otherwise it is the sign of a diff's line, as
+/// in `-Library/x`, or can't be told from one.
+fn is_argument(text: &str, at: usize) -> bool {
+    let before = before_in_frame(text, at);
+    if before.ends_with(|it| "\"'`=,([".contains(it)) {
+        return true;
+    }
+    let lead = before.trim_end();
+    if lead.is_empty() {
+        // Next to a frame, or after one blank, a diff's sign can be there too.
+        let is_framed = before.len() < at;
+        return !is_framed && before.chars().count() > 1;
+    }
+    // A sign or a bullet before the blanks leaves no room for another sign.
+    let follows = lead.contains(char::is_alphabetic) || lead.ends_with(['+', '-', '*', '•']);
+    follows && lead.len() < before.len()
+}
+
 /// Where the path in this run starts: after the signs of a diff's line, or after a command's flag.
 fn path_start(text: &str, run: &Range<usize>) -> usize {
     let path = &text[run.clone()];
-    // Where no word comes before it, or a line number does, a `-` is a diff's: `-Library/x`.
-    let before = before_in_frame(text, run.start);
-    let is_argument = before.contains(char::is_alphabetic)
-        && before.ends_with(|it: char| it.is_whitespace() || "\"'`=,(".contains(it));
-    if let Some(flagged) = path.strip_prefix('-') {
+    let is_argument = path.starts_with("+-") || is_argument(text, run.start);
+    // A flag may start the line of a diff: `+-I/usr/include`. An argument with `--` has a long name.
+    let flagged = path
+        .strip_prefix("+-")
+        .or_else(|| path.strip_prefix("--").filter(|_| !is_argument))
+        .or_else(|| path.strip_prefix('-'));
+    if let Some(flagged) = flagged {
         let is_rooted = |folder: &str| {
             let roots = ["/", "./", "../", "~/", "$"];
             folder.contains('/') && roots.iter().any(|root| folder.starts_with(root))
@@ -348,11 +368,14 @@ fn path_start(text: &str, run: &Range<usize>) -> usize {
     }
 }
 
-/// Whether the digits at the start of this run are a port, as in `localhost:3000/api`.
+/// Whether the digits at the start of this run are a port, as in `localhost:3000/api` or `53/udp`.
 fn starts_with_port(text: &str, run: &Range<usize>) -> bool {
-    let first = text[run.clone()].split('/').next().unwrap_or_default();
+    let (first, rest) = text[run.clone()].split_once('/').unwrap_or_default();
     if first.is_empty() || !first.bytes().all(|it| it.is_ascii_digit()) {
         return false;
+    }
+    if ["tcp", "udp"].contains(&rest.trim_end_matches('.')) {
+        return true;
     }
     let Some(before) = text[..run.start].strip_suffix(':') else {
         return false;
@@ -367,7 +390,13 @@ fn starts_with_port(text: &str, run: &Range<usize>) -> bool {
     let ending = host.rsplit('.').next().unwrap_or_default();
     host == "localhost"
         || host.parse::<Ipv4Addr>().is_ok()
-        || host.contains('.') && HOST_ENDINGS.contains(&ending)
+        // A name that starts with a full stop is a file's, such as `.env.local`.
+        || host.find('.').is_some_and(|it| it > 0) && HOST_ENDINGS.contains(&ending)
+}
+
+/// Whether this has a slash and isn't only numbers, such as `24/7`.
+fn is_path(text: &str) -> bool {
+    text.contains('/') && text.contains(char::is_alphabetic)
 }
 
 /// The name of a file or a path to it, and the line after it if it has one.
@@ -410,7 +439,7 @@ fn files(text: &str) -> Vec<File> {
         } else {
             0
         };
-        let is_path = path.contains('/') && path.contains(char::is_alphabetic);
+        let is_path = is_path(path);
         (is_path || is_file_name(path)).then_some(File {
             start: run.start,
             name_end,
@@ -436,8 +465,7 @@ fn numbers_length(text: &str) -> usize {
         at = text.len() - rest.len();
     }
     // An address is what the line says, and so is a time, such as `12:30:45`.
-    let is_address =
-        |it: &Range<usize>| address_not_line(&text[it.start..]).is_some_and(starts_address);
+    let is_address = |it: &Range<usize>| starts_address_not_line(&text[it.start..]);
     if let Some(address) = numbers.iter().position(is_address) {
         numbers.truncate(address);
     }
@@ -472,8 +500,7 @@ fn begins_something(text: &str, length: usize) -> bool {
     });
     // As in `2024/plan.md`.
     let path = text.split(|it| !in_path(it)).next().unwrap_or_default();
-    let is_path = path.contains('/') && path.contains(char::is_alphabetic);
-    is_word || goes_on || is_date || is_path || is_file_name(path)
+    is_word || goes_on || is_date || is_path(path) || is_file_name(path)
 }
 
 /// An IPv6 address without the full stop or the one colon that the text around it has after it.
@@ -541,10 +568,15 @@ fn address_not_line(text: &str) -> Option<&str> {
     is_address.then_some(address)
 }
 
+/// Whether `text` starts with an IPv6 address that can be told from a line number and what it says.
+fn starts_address_not_line(text: &str) -> bool {
+    address_not_line(text).is_some_and(starts_address)
+}
+
 /// What is after a line number, and maybe a column, at the start of `text` if that is an IPv6
 /// address. All of it can look like one address: `3:fe80::1`.
 fn after_line_numbers(text: &str) -> Option<&str> {
-    if address_not_line(text).is_some_and(starts_address) {
+    if starts_address_not_line(text) {
         return None;
     }
     let mut rest = text;
@@ -554,7 +586,7 @@ fn after_line_numbers(text: &str) -> Option<&str> {
             return None;
         }
         rest = after;
-        if address_not_line(rest).is_some_and(starts_address) {
+        if starts_address_not_line(rest) {
             return Some(rest);
         }
     }
