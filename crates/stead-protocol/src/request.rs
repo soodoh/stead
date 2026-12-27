@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::harness::HarnessInfo;
 use crate::layout::ThreadLayout;
 use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
@@ -474,6 +475,23 @@ pub enum RequestBody {
         /// Its name.
         name: String,
     },
+    /// Asks for every Harness that Steady knows, installed or not, with its profiles. Steady answers
+    /// [`ResponseBody::HarnessList`].
+    ///
+    /// It can take some seconds, because Steady runs each binary it finds to ask for its version.
+    HarnessList,
+    /// Starts a sign-in Terminal: the TUI of a profile's Harness, with the profile's environment and
+    /// home, where the user signs in. Steady answers [`ResponseBody::ProfileSignInStarted`], or
+    /// refuses with [`ErrorCode::SignInUnsupported`] where the Harness has no TUI that Steady can
+    /// start.
+    ///
+    /// The Terminal is ephemeral, and belongs to no Project and no Thread. It ends when the TUI
+    /// exits, or after 10 minutes with no View attached. Then Steady asks the Harness for its
+    /// version again.
+    ProfileSignIn {
+        /// The profile's slug.
+        profile: String,
+    },
     /// Asks for every Project. Steady answers [`ResponseBody::ProjectList`].
     ProjectList,
     /// Resolves a directory inside a repository or one of its git worktrees to its Project, via
@@ -603,6 +621,7 @@ impl RequestBody {
             | Self::SettingsSchema
             | Self::SettingsText
             | Self::SecretList
+            | Self::HarnessList
             | Self::ProjectList
             | Self::ProjectResolve { .. }
             | Self::ViewActivity { .. }
@@ -635,6 +654,7 @@ impl RequestBody {
             | Self::SettingsReplace { .. }
             | Self::SecretSet { .. }
             | Self::SecretRemove { .. }
+            | Self::ProfileSignIn { .. }
             | Self::ProjectAdd { .. }
             | Self::ProjectClone { .. }
             | Self::ProjectRename { .. }
@@ -936,6 +956,17 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::SecretRemove`].
     SecretRemoved,
+    /// The answer to [`RequestBody::HarnessList`].
+    HarnessList {
+        /// Every Harness: the ones with an adapter of their own first, then the others that speak
+        /// ACP, and last the plain `acp` one.
+        harnesses: Vec<HarnessInfo>,
+    },
+    /// The answer to [`RequestBody::ProfileSignIn`].
+    ProfileSignInStarted {
+        /// The sign-in Terminal's id.
+        terminal_id: TerminalId,
+    },
     /// The answer to [`RequestBody::ProjectList`].
     ProjectList {
         /// Every Project, in the order they were added in.
@@ -1053,7 +1084,11 @@ pub enum ErrorCode {
     ThreadWorking,
     /// A `thread_create` or `thread_set_options` comes to a Harness profile that can't run a
     /// Thread: it is turned off, its Harness is none that Stead knows, or its binary isn't there.
+    /// Or a `profile_sign_in` names one that can't be launched.
     ProfileUnavailable,
+    /// A `profile_sign_in` names a profile whose Harness has no TUI that Steady can start, such as
+    /// one that Stead only drives over ACP, or whose sign-in method the Harness doesn't have.
+    SignInUnsupported,
     /// A `thread_create` or `thread_set_options` comes to a model, effort, access level or plan
     /// mode that the profile's Harness doesn't have. That can be one the Thread has already,
     /// which a switch to another profile would keep.
@@ -1074,7 +1109,7 @@ pub enum ErrorCode {
     ProfileExists,
     /// A `settings_edit` renames or removes a Harness profile that the file doesn't have, and
     /// nothing was written. Or a `thread_create` or `thread_set_options` comes to one that Steady
-    /// doesn't have.
+    /// doesn't have, or a `profile_sign_in` names one.
     UnknownProfile,
     /// Steady couldn't read or write `steady.toml`. A credential that the request had can be in
     /// the secret store already.

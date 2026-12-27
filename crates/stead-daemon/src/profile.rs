@@ -150,6 +150,14 @@ impl Profiles {
     /// Every profile that a Thread can run under: the ones in the settings by their slugs, then
     /// the Harnesses' own.
     pub fn all_offered(&self) -> Vec<HarnessProfile> {
+        let all = self.all().into_iter();
+        all.filter_map(|profile| self.offered(&profile.slug).ok())
+            .collect()
+    }
+
+    /// Every profile whose Harness Stead knows, whether or not it can run a Thread, in the order of
+    /// [`all_offered`](Self::all_offered).
+    pub fn all(&self) -> Vec<HarnessProfile> {
         let configured = self.settings.profiles();
         let own = catalogue::HARNESSES.iter().map(|harness| harness.id);
         let own = own.filter(|id| !configured.contains_key(*id));
@@ -157,8 +165,22 @@ impl Profiles {
             .keys()
             .map(String::as_str)
             .chain(own)
-            .filter_map(|slug| self.offered(slug).ok())
+            .filter_map(|slug| self.find(slug).ok())
             .collect()
+    }
+
+    /// Whether the profile with this slug is in the settings.
+    pub fn is_configured(&self, slug: &str) -> bool {
+        self.settings.profiles().contains_key(slug)
+    }
+
+    /// The user's home directory, to launch what belongs to no Thread in, or the root directory
+    /// without one.
+    pub fn user_home(&self) -> PathBuf {
+        (self.variables)("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute() && home.is_dir())
+            .unwrap_or_else(|| "/".into())
     }
 
     /// The Continuation key of a profile.
@@ -173,11 +195,7 @@ impl Profiles {
     /// Claude's, in Claude's own home.
     pub fn first_continuation_key(&self) -> ContinuationKey {
         let harness = catalogue::harness(IMPLICIT_CLAUDE).expect("Stead knows Claude");
-        self.continuation_key(&HarnessProfile {
-            slug: harness.id.to_owned(),
-            harness,
-            settings: Profile::default(),
-        })
+        self.continuation_key(&HarnessProfile::own(harness))
     }
 
     /// Whose usage a profile counts as.
@@ -341,7 +359,7 @@ impl Profiles {
     }
 
     /// The binary a profile runs.
-    fn binary(&self, profile: &HarnessProfile) -> Result<PathBuf, ProfileError> {
+    pub fn binary(&self, profile: &HarnessProfile) -> Result<PathBuf, ProfileError> {
         let binary = match (&profile.settings.binary_path, profile.harness.binary) {
             (Some(path), _) => self.expand(path),
             (None, Some(name)) => name.into(),
@@ -383,6 +401,15 @@ pub(crate) fn expand_home(path: &str, variables: &Variables) -> PathBuf {
 }
 
 impl HarnessProfile {
+    /// The profile that a Harness has unless the settings have one with its id.
+    pub fn own(harness: &'static Harness) -> Self {
+        Self {
+            slug: harness.id.to_owned(),
+            harness,
+            settings: Profile::default(),
+        }
+    }
+
     /// A fingerprint of the settings that a running process has to be replaced for when they
     /// change: all of them, but not the name and the color, which only the user sees.
     ///

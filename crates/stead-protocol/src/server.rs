@@ -221,18 +221,18 @@ pub trait RequestHandler {
         now: Timestamp,
     ) -> Outcome;
 
-    /// Takes on a mutating request that is too slow to answer while the session waits, such as
-    /// one that uses the network, and returns `None`. Steady core then passes the outcome to
+    /// Takes on a request that is too slow to answer while the session waits, such as one that
+    /// uses the network, and returns `None`. Steady core then passes the outcome to
     /// [`ServerSession::answer_later`] with `id`, the request's id, under which it may answer it
     /// after later requests. Everything else that [`handle_request`](Self::handle_request) says
-    /// of a mutating request holds for it too.
+    /// of a request and its `dedupe_key` holds for it too.
     ///
     /// Returns any other request, for [`handle_request`](Self::handle_request).
     fn begin_request(
         &mut self,
         _id: u64,
         body: RequestBody,
-        _dedupe_key: DedupeKey,
+        _dedupe_key: Option<DedupeKey>,
         _now: Timestamp,
     ) -> Option<RequestBody> {
         Some(body)
@@ -758,6 +758,7 @@ where
         now: Timestamp,
     ) -> Option<Outcome> {
         if !body.mutates() {
+            let body = self.steady.begin_request(id, body, None, now)?;
             return Some(self.steady.handle_request(principal, body, None, now));
         }
         let Some(client_request_id) = client_request_id else {
@@ -775,7 +776,7 @@ where
                 Some(recorded.outcome)
             }
             _ => {
-                let body = self.steady.begin_request(id, body, key, now)?;
+                let body = self.steady.begin_request(id, body, Some(key), now)?;
                 Some(self.steady.handle_request(principal, body, Some(key), now))
             }
         }

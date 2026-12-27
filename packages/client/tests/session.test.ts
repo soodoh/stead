@@ -349,6 +349,7 @@ describe("ClientSession (sans-IO core)", () => {
 		expect(isMutatingRequest({ type: "unsupported" })).toBe(false);
 		expect(isMutatingRequest({ type: "thread_list" })).toBe(false);
 		expect(isMutatingRequest({ type: "project_list" })).toBe(false);
+		expect(isMutatingRequest({ type: "harness_list" })).toBe(false);
 		expect(
 			isMutatingRequest({ type: "project_resolve", cwd: "/code/stead" }),
 		).toBe(false);
@@ -364,6 +365,9 @@ describe("ClientSession (sans-IO core)", () => {
 			expect(isMutatingRequest(body)).toBe(true);
 		}
 		const thread_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+		expect(isMutatingRequest({ type: "profile_sign_in", profile: "pi" })).toBe(
+			true,
+		);
 		expect(isMutatingRequest({ type: "thread_create", cwd: "/" })).toBe(true);
 		expect(
 			isMutatingRequest({ type: "thread_send", thread_id, text: "Hello" }),
