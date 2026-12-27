@@ -1,5 +1,5 @@
 //! An end-to-end harness: the real `stead` and `steady` on an isolated `STEAD_HOME`, with
-//! `stead-fake-harness` on `PATH` as `claude`.
+//! `stead-fake-harness` on `PATH` as `claude`, and `stead-size-echo` for its Terminals.
 //!
 //! Everything started through an [`E2e`] ends when it is dropped, detached processes such
 //! as Steady and its holders included.
@@ -32,6 +32,7 @@ struct Binaries {
     stead: PathBuf,
     steady: PathBuf,
     fake_harness: PathBuf,
+    size_echo: PathBuf,
 }
 
 impl Binaries {
@@ -52,6 +53,7 @@ impl Binaries {
             stead: find("stead")?,
             steady: find("steady")?,
             fake_harness: find("stead-fake-harness")?,
+            size_echo: find("stead-size-echo")?,
         };
         check_commit(&binaries.steady)?;
         Ok(binaries)
@@ -184,8 +186,8 @@ pub struct E2e {
 
 impl E2e {
     /// An Environment with no Steady running yet. It fails the test, naming the binary, when
-    /// `steady` or `stead-fake-harness` isn't built beside `stead`, or when `steady` is from
-    /// another commit.
+    /// `steady`, `stead-fake-harness` or `stead-size-echo` isn't built beside `stead`, or when
+    /// `steady` is from another commit.
     pub fn new(name: &str) -> Self {
         let stead = Path::new(env!("CARGO_BIN_EXE_stead"));
         Self::with_binaries_in(stead.parent().unwrap(), name)
@@ -250,6 +252,12 @@ impl E2e {
     /// The real `stead-fake-harness` binary.
     pub fn fake_harness(&self) -> &Path {
         &self.binaries.fake_harness
+    }
+
+    /// The real `stead-size-echo` binary, which prints its terminal's size and echoes its
+    /// input lines.
+    pub fn size_echo(&self) -> &Path {
+        &self.binaries.size_echo
     }
 
     /// Starts a detached `steady hold --pty` Terminal holder inside this isolated `STEAD_HOME`
