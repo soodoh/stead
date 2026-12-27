@@ -47,12 +47,16 @@ use crate::connections::{Clock, ConnectionId, ViewSink};
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::open_items::{self, TerminalPlacement};
 use crate::database::terminals::{self as db_terminals, StoredTerminal, TerminalCommand};
-use crate::database::{Database, WriteTx, dedupe, projects as db_projects, threads as db_threads};
+use crate::database::{
+    Database, WriteTx, dedupe, projects as db_projects, threads as db_threads,
+    worktrees as db_worktrees,
+};
 use crate::paths::Paths;
 use crate::profile::{ProfileSource, expand_home};
 use crate::random;
 use crate::settings::sections::{Harness as HarnessSettings, Terminal as TerminalSettings};
 use crate::upgrade::Upgrader;
+use crate::worktrees::{Worktrees, worktree_failed};
 
 mod open;
 mod parked;
@@ -96,6 +100,8 @@ pub struct Context {
     pub profiles: ProfileSource,
     /// Held off while a PTY holder is being spawned or restarted.
     pub upgrader: Arc<Upgrader>,
+    /// Makes a missing Worktree again that a Terminal is to open in.
+    pub worktrees: Arc<Worktrees>,
 }
 
 /// Parameters to spawn a new Terminal through a PTY holder.
@@ -125,13 +131,17 @@ pub struct SpawnTerminal {
     pub on_ended: Option<OnEnded>,
 }
 
-/// Parameters to spawn a Project's Worktree setup command as a Terminal opened in a new Tab in
-/// Open items.
+/// Parameters to spawn a Project's Worktree setup command as a Terminal in Open items, opened in a
+/// new Tab of the Thread if there is one.
 pub struct SpawnWorktreeSetup {
     /// The Project this Worktree belongs to.
     pub project_id: ProjectId,
-    /// The Thread whose Worktree is being set up.
-    pub thread_id: ThreadId,
+    /// The Thread whose Worktree is being set up, which gets the new Tab. Without one, the Terminal
+    /// is only among the Project's Open items.
+    pub thread_id: Option<ThreadId>,
+    /// The Worktree that is recorded as being set up in this Terminal, by its
+    /// [id](crate::database::worktrees::StoredWorktree::id).
+    pub worktree_id: Option<i64>,
     /// The Worktree's absolute directory on disk.
     pub cwd: PathBuf,
     /// The `worktree.setup_command` shell string, run via `<shell> -lc <command>`.
@@ -948,15 +958,20 @@ fn mark_incompatible(
 }
 
 impl Terminals {
-    /// Spawns a Worktree setup command as a non-ephemeral Terminal and opens it as a new Tab in
-    /// its Thread's Open items layout atomically.
+    /// Spawns a Worktree setup command as a non-ephemeral Terminal and, if a Thread is named, opens
+    /// it as a new Tab in that Thread's Open items layout atomically.
     pub fn spawn_worktree_setup(
         &self,
         request: SpawnWorktreeSetup,
     ) -> Result<TerminalRecord, RequestError> {
-        self.spawn(SpawnTerminal {
+        let placement = request
+            .thread_id
+            .is_some()
+            .then(|| TerminalPlacement::worktree_setup(request.tab_name));
+        let worktree_id = request.worktree_id;
+        let request = SpawnTerminal {
             project_id: Some(request.project_id),
-            thread_id: Some(request.thread_id),
+            thread_id: request.thread_id,
             cwd: request.cwd,
             kind: TerminalKind::Command,
             command: TerminalCommand::ShellCommand {
@@ -965,9 +980,10 @@ impl Terminals {
             ephemeral: false,
             on_exit: request.on_exit,
             size: request.size,
-            placement: Some(TerminalPlacement::worktree_setup(request.tab_name)),
+            placement,
             on_ended: request.on_ended,
-        })
+        };
+        self.spawn_for(request, worktree_id)
     }
 
     /// Spawns an ephemeral sign-in Terminal for a Harness profile, outside any Project or Thread
@@ -1025,9 +1041,13 @@ impl Terminals {
         }
         let (spawn_req, input_file) = match prepare_open(&self.inner.context, request)? {
             Ok(prepared) => prepared,
+            // A Worktree that was to be made again is left to the next Steady, and so is the client.
+            Err(error) if self.inner.context.worktrees.requests().is_stopping() => {
+                return Ok(Outcome::Error(error));
+            }
             Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
         };
-        match self.spawn_inner(spawn_req, input_file, Some((key, now)))? {
+        match self.spawn_inner(spawn_req, input_file, Some((key, now)), None)? {
             Ok(record) => Ok(Outcome::Result(ResponseBody::TerminalOpened {
                 terminal_id: record.id,
             })),
@@ -1060,9 +1080,19 @@ impl Terminals {
     /// PTY `steady hold` holder. When `request.placement` is set, the Terminal row, Open items
     /// entry, and Thread layout update commit atomically in one transaction.
     pub fn spawn(&self, request: SpawnTerminal) -> Result<TerminalRecord, RequestError> {
+        self.spawn_for(request, None)
+    }
+
+    /// Does what [`Self::spawn`] does. The Terminal sets up the Worktree `worktree_id`, if one is
+    /// named.
+    fn spawn_for(
+        &self,
+        request: SpawnTerminal,
+        worktree_id: Option<i64>,
+    ) -> Result<TerminalRecord, RequestError> {
         validate_spawn(&self.inner.context.database, &request)?;
         let _holding_off = self.inner.context.upgrader.hold_off();
-        self.spawn_inner(request, None, None)
+        self.spawn_inner(request, None, None, worktree_id)
             .map_err(|error| spawn_failed(format!("cannot record spawned Terminal: {error}")))?
     }
 
@@ -1074,6 +1104,7 @@ impl Terminals {
         mut request: SpawnTerminal,
         input_file: Option<TerminalInputFile>,
         dedupe: Option<(DedupeKey, Timestamp)>,
+        worktree_id: Option<i64>,
     ) -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
         let now = dedupe.map_or_else(|| (self.inner.context.clock)(), |(_, ts)| ts);
         let record_err =
@@ -1285,6 +1316,9 @@ impl Terminals {
                             record_answer(tx, dedupe, &Outcome::Error(req_err.clone()))?;
                             return Ok(Err(req_err));
                         }
+                        if let Some(worktree_id) = worktree_id {
+                            db_worktrees::setting_up(tx, worktree_id, &stored.id)?;
+                        }
                     }
                     None => {
                         if let Some(record) = &ephemeral {
@@ -1476,6 +1510,14 @@ impl Terminals {
         }
 
         let launch_cwd = PathBuf::from(&stored.launch_cwd);
+        let worktrees = &self.inner.context.worktrees;
+        if let Err(reason) = worktrees.bring_back(stored.thread_id.as_ref(), &launch_cwd) {
+            let refusal = Outcome::Error(worktree_failed(reason));
+            if worktrees.requests().is_stopping() {
+                return Ok(refusal);
+            }
+            return self.record_outcome(key, now, refusal);
+        }
         if !launch_cwd.is_absolute() || !launch_cwd.is_dir() {
             return self.record_outcome(
                 key,

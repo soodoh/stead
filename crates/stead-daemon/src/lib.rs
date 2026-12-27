@@ -13,6 +13,7 @@
 //! - [`threads`]: the requests on Threads;
 //! - [`terminals`]: Terminals, PTY holders, sizing, palette propagation and Restart;
 //! - [`view_activity`]: in-memory tracking of open Views across connected clients;
+//! - [`worktrees`]: where new Threads work, and making, setting up and naming Worktrees;
 //! - [`git_status`]: live git status Environment index records and fetch-while-viewed;
 //! - [`projects`]: Projects, git repository resolution and remote URLs;
 //! - [`profile`]: the Harness profiles;
@@ -55,3 +56,4 @@ pub mod terminals;
 pub mod threads;
 pub mod upgrade;
 pub mod view_activity;
+pub mod worktrees;

@@ -95,6 +95,11 @@ pub struct ContinuationKey {
 }
 
 impl Profiles {
+    /// All the settings.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
     /// What the settings say about Threads.
     pub fn threads(&self) -> &Threads {
         self.settings.get()

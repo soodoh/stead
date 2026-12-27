@@ -147,6 +147,7 @@ impl Follower {
             cwd: "/".to_owned(),
             title: None,
             options,
+            workspace: None,
         });
         match outcome(&client, request) {
             Outcome::Result(ResponseBody::ThreadCreated { thread }) => {
@@ -232,6 +233,11 @@ impl Follower {
             }
             other => panic!("not a list of Threads: {other:?}"),
         }
+    }
+
+    /// The subscription to the Thread's log.
+    pub fn subscription(&self) -> SubscriptionId {
+        self.subscription_id
     }
 
     /// The items the subscription has so far.

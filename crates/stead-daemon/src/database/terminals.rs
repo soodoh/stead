@@ -22,7 +22,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::holders::decode_id;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, environment_index, json, open_items};
+use super::{WriteTx, environment_index, json, open_items, worktrees};
 
 /// Bounds applied when publishing a [`TerminalRecord`] to the Environment index so an
 /// adversarial program emitting a multi-megabyte OSC title can never overflow [`MAX_RECORD_LEN`].
@@ -273,6 +273,9 @@ pub fn update_live(
         ])?;
     if updated > 0 {
         publish_record(tx, &terminal.to_record(), now)?;
+        if matches!(terminal.state, TerminalState::Ended { .. }) {
+            worktrees::terminal_ended(tx, &terminal.id)?;
+        }
     }
     Ok(updated > 0)
 }
@@ -291,6 +294,7 @@ pub fn delete(
     if deleted > 0 {
         delete_index_record(tx, terminal_id, now)?;
         tx.terminal_deleted(terminal_id);
+        worktrees::terminal_ended(tx, terminal_id)?;
     }
     Ok(deleted > 0)
 }

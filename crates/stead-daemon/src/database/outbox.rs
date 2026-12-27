@@ -21,7 +21,7 @@ use rusqlite::{Connection, params};
 use stead_harness::{Command, CommandBody, CommandId};
 use stead_protocol::thread_log::ThreadId;
 
-use super::{WriteTx, json};
+use super::{WriteTx, json, worktrees};
 
 /// Input for a Harness process, which the holder writes to it once.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +79,13 @@ pub fn accepted(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resu
             Ok(Command::new(id, json::get(row, 1)?))
         })?
         .collect()
+}
+
+/// Whether the Thread's messages want a process: there are some, and its Worktree doesn't hold them
+/// back until it is set up.
+pub fn wants_process(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
+    Ok(!accepted(connection, thread_id)?.is_empty()
+        && !worktrees::holds_back(connection, thread_id)?)
 }
 
 /// Records that the Thread's adapter was given these commands.

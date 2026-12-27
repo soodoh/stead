@@ -26,6 +26,7 @@ use crate::database::{Database, holders, outbox};
 use crate::paths::Paths;
 use crate::profile::ProfileSource;
 use crate::upgrade::Upgrader;
+use crate::worktrees::Worktrees;
 
 pub mod adapter;
 pub mod catch_up;
@@ -55,6 +56,40 @@ pub struct Context {
     pub profiles: ProfileSource,
     /// Upgrades Steady, but not while a holder is starting.
     pub upgrader: Arc<Upgrader>,
+    /// Makes a missing Worktree again before a Turn starts there.
+    pub worktrees: Arc<Worktrees>,
+}
+
+#[cfg(test)]
+impl Context {
+    fn for_test(
+        database: Database,
+        profiles: ProfileSource,
+        paths: Paths,
+        lock: crate::lock::InstanceLock,
+        now: stead_protocol::Timestamp,
+    ) -> Self {
+        let database = Arc::new(database);
+        let clock: Clock = Arc::new(move || now);
+        let upgrader = Arc::new(Upgrader::new(lock));
+        let worktrees = Worktrees::new(crate::worktrees::Context {
+            database: Arc::clone(&database),
+            clock: Arc::clone(&clock),
+            paths: paths.clone(),
+            profiles: profiles.clone(),
+            upgrader: Arc::clone(&upgrader),
+            requests: Arc::default(),
+        });
+        Self {
+            database,
+            clock,
+            paths,
+            steady_binary: PathBuf::from("steady"),
+            profiles,
+            upgrader,
+            worktrees: Arc::new(worktrees.unwrap()),
+        }
+    }
 }
 
 /// What the supervisor is told.
@@ -313,13 +348,14 @@ impl Supervisor {
             tracing::error!(%thread_id, "a Harness's runner panicked");
             return;
         }
-        let waiting = self
+        // What a Worktree that isn't set up holds back goes on once that is.
+        let is_due = self
             .context
             .database
-            .read(|connection| outbox::accepted(connection, &thread_id));
-        match waiting {
-            Ok(commands) if commands.is_empty() => {}
-            Ok(_) => self.start_runner(thread_id, None),
+            .read(|connection| outbox::wants_process(connection, &thread_id));
+        match is_due {
+            Ok(false) => {}
+            Ok(true) => self.start_runner(thread_id, None),
             Err(error) => tracing::error!(%thread_id, %error, "cannot read a Thread's outbox"),
         }
     }
