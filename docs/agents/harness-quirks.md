@@ -91,6 +91,13 @@ All of these are **[docs]**.
 - `set_permission_mode` refuses `bypassPermissions` unless the launch passed `--allow-dangerously-skip-permissions`. With that flag, plan mode still asks. **[tested]** 2.1.348
 - In plan mode, the suggestions of a `can_use_tool` request can still include a broader mode. Taking it ends plan mode without an approved plan. **[tested]** 2.1.348
 - `apply_flag_settings` reports success for an effort it doesn't know, and ignores it. `get_settings` says what applies, next to all of the user's settings. **[tested]** 2.1.348
+- Changing `effortLevel` alone turns ultracode off, so send both. `effective.ultracode` still says `true`; read `applied`. **[tested]** 2.1.354
+- Ultracode goes off on Haiku 4.5 and comes back by itself on Opus 5.6, unless `ultracode: false` was sent. **[tested]** 2.1.354
+- `models` has the default models plus the current one, so it's out of date after a model change. `list_models` or a second `initialize` gives the new one. **[tested]** 2.1.354
+- `supportsFastMode` is left out for a model without it, but is `true` for Opus 4.8, whose fast mode Anthropic removed. **[tested]** 2.1.354. The removal is **[docs]**
+- `apply_flag_settings` reports success for `fastMode: true` even when fast mode is refused. `fast_mode_state` and `fast_mode_disabled_reason` say what applies, and a second `initialize` reads them without a Turn. **[tested]** 2.1.354, without a prompt and with the organisation check skipped
+- Launching with `--settings '{"fastMode":true}'` and no model moves the session from Opus 5.6 to Opus 5.5. `apply_flag_settings` doesn't. **[tested]** 2.1.354
+- Fast mode comes back on Opus 5.5 by itself. Fable 5.2 needs it turned on while selected. **[tested]** 2.1.354, state only, no Turn
 - Skills are listed among the commands. Only the `init` that starts a Turn names which ones are skills. **[tested]** 2.1.348
 
 ### Steering and background work
@@ -206,6 +213,8 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 - **Steering:** when pi resizes an image, it adds a note to the message's text, so the text no longer equals what was sent. **[tested]** 1.10.0
 - **Steering:** `clear_queue` returns only text, and drops an extension's queued custom messages (`pi.sendMessage`) without returning them. **[docs]** 1.10.0
 - **Compaction:** pi refuses a prompt while it compacts. Keep the message and send it again. **[T3]** 1.4.0
+- **Fast mode:** `before_provider_request` doesn't run for compaction or branch summaries. **[docs]** 1.11.0
+- **Fast mode:** pi's cost ignores Anthropic's `usage.speed`. **[docs]** 1.11.0
 
 ## Copilot
 
@@ -347,6 +356,7 @@ Read in the published packages or tested, as each line is marked. The versions a
 
 ### Particular agents
 
+- **Codex:** `codex-acp` offers `fast-mode` (category `speed`: `off`, `fast`, `ultrafast`) only where the account and model have it, and remembers it across models. **[docs]** codex-acp 2.18.0
 - **Codex:** questions have no multi-select, and it can ask without blocking. `codex-acp` turns those into forms. **[docs]**
 - **Codex:** in Code Mode, the model keeps polling a tool call that blocks. **[T3]**
 - **Codex:** a Thread fails if the organisation's requirements forbid full access and the client asks for it. **[T3]**

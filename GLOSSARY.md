@@ -40,6 +40,10 @@ _Avoid_: provider, agent (when you mean the program), CLI
 A named configuration for launching one **Harness**, with its own binary, arguments, environment, home directory, credentials, and model preferences. Every **Thread** runs under exactly one profile at a time, and one harness can have several.
 _Avoid_: provider instance, instance, account
 
+**Model option**:
+A switch or choice that a **Harness** offers for some of its models, such as fast mode or ultracode. Effort, access level and plan mode are separate settings of a **Thread**.
+_Avoid_: model setting, service tier (unless you mean a provider's own term)
+
 **Harness session**:
 A **Harness**'s own record of one conversation, kept in that harness's own storage.
 _Avoid_: transcript (when you mean the record itself)
