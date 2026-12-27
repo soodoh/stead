@@ -16,7 +16,9 @@ use stead_harness::event::{
     PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem, TodoStatus,
     ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
-use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError};
+use stead_harness::launch::{
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, SignInLaunchRequest,
+};
 use stead_harness::request::{
     AnswerError, ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer,
     QuestionDefault, QuestionId, QuestionOption,
@@ -135,6 +137,24 @@ fn the_profile_says_what_to_launch() {
     assert_eq!(spec.args, ["--acp"]);
     assert_eq!(spec.env["FOO"], "1");
     assert_eq!(spec.cwd, PathBuf::from("/work"));
+}
+
+/// The adapter can't tell which agent it has, or how to start that one's TUI: a profile's binary
+/// and arguments start its ACP server.
+#[test]
+fn an_acp_agent_has_no_tui_to_sign_in_with() {
+    let mut request = SignInLaunchRequest {
+        cwd: "/work".into(),
+        profile: LaunchProfile::default(),
+    };
+    let sign_in =
+        |request: &SignInLaunchRequest| adapter(new_session()).sign_in_launch_spec(request);
+    let unsupported = Err(LaunchError::Unsupported("sign-in".to_owned()));
+    assert_eq!(sign_in(&request), unsupported);
+
+    request.profile.binary = Some("some-agent".into());
+    request.profile.extra_args = vec!["--acp".to_owned()];
+    assert_eq!(sign_in(&request), unsupported);
 }
 
 #[test]

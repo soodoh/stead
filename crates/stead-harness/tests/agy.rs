@@ -19,6 +19,7 @@ use stead_harness::event::{
 use stead_harness::launch::{
     AgyAuth, HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile,
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    SignInLaunchRequest,
 };
 use stead_harness::request::{OptionId, QuestionAnswer, QuestionId};
 use stead_harness::time::Timestamp;
@@ -195,6 +196,72 @@ fn static_and_live_capabilities_match_agy_contract() {
         })
         .unwrap();
     assert!(!started.supports(Capability::SystemPrompt));
+}
+
+#[test]
+fn sign_in_opens_the_tui_in_the_profiles_home_with_its_settings() {
+    let adapter = AgyAdapter::new(
+        Path::new("/work"),
+        HeadlessSession::New { session_id: None },
+    )
+    .unwrap();
+    // The sign-in Terminal needn't be where the adapter's session is.
+    let mut request = SignInLaunchRequest {
+        cwd: "/home/dev".into(),
+        profile: LaunchProfile::default(),
+    };
+    let spec = adapter.sign_in_launch_spec(&request).unwrap();
+
+    assert_eq!(spec.binary.as_os_str(), "agy");
+    assert_eq!(spec.cwd, Path::new("/home/dev"));
+    assert!(spec.args.is_empty(), "{:?}", spec.args);
+    assert!(spec.env.is_empty(), "{:?}", spec.env);
+    assert!(spec.home_files.is_empty() && spec.state_files.is_empty());
+
+    request.profile = LaunchProfile {
+        binary: Some("/opt/agy".into()),
+        extra_args: vec!["--sandbox".to_owned()],
+        env: [("FOO".to_owned(), "bar".to_owned())].into(),
+        home_dir: Some("/home/dev/.gemini-work".into()),
+        api_key: Some("secret-gemini-key".to_owned()),
+        auth_method: Some(AgyAuth::ApiKey),
+        gcp_project: None,
+        gcp_location: None,
+    };
+    let spec = adapter.sign_in_launch_spec(&request).unwrap();
+
+    assert_eq!(spec.binary.as_os_str(), "/opt/agy");
+    // The TUI spells the flag another way than `agy acp`, and refuses `--gemini-dir`.
+    assert_eq!(
+        spec.args,
+        ["--sandbox", "--gemini_dir", "/home/dev/.gemini-work"]
+    );
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["GEMINI_API_KEY"], "secret-gemini-key");
+    let [file] = &spec.home_files[..] else {
+        panic!("expected agy's settings, got {:?}", spec.home_files);
+    };
+    assert_eq!(
+        file.relative_path,
+        Path::new("antigravity-cli/settings.json")
+    );
+    assert_eq!(file.mode, Some(0o600));
+    let json: Value = serde_json::from_slice(&file.contents).unwrap();
+    assert_eq!(
+        json,
+        json!({
+            "modelProvider": "gemini",
+            "auth": { "type": "gemini-api-key" },
+            "gcp": { "project": null, "location": null }
+        })
+    );
+
+    // Settings require a home directory.
+    request.profile.home_dir = None;
+    assert!(matches!(
+        adapter.sign_in_launch_spec(&request),
+        Err(LaunchError::InvalidRequest(_))
+    ));
 }
 
 #[test]

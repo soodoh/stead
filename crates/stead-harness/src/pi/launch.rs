@@ -6,7 +6,8 @@ use super::wire::{Message, StopReason, WireEvent};
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, StateFile,
+    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, SignInLaunchRequest,
+    StateFile,
 };
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,11 @@ pub(super) fn headless(
         }
     }
     Ok(spec)
+}
+
+/// The TUI, for signing in. The Stead pi extension does nothing for that, so it gets none.
+pub(super) fn sign_in(request: &SignInLaunchRequest) -> Result<LaunchSpec, LaunchError> {
+    base(&request.cwd, &request.profile)
 }
 
 pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, LaunchError> {

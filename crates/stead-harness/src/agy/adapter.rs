@@ -38,7 +38,7 @@ use crate::event::{
 };
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec, OneShotLaunchRequest,
-    OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use crate::reader::{FlagReason, ReaderError, SessionEvent, SessionReader};
 use crate::request::{AnswerError, QuestionAnswer, RequestId};
@@ -1229,6 +1229,13 @@ impl Adapter for AgyAdapter {
             &self.static_capabilities(),
             request,
         )
+    }
+
+    fn sign_in_launch_spec(
+        &self,
+        request: &SignInLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        launch::sign_in(request)
     }
 
     fn one_shot_launch_spec(
