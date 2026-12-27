@@ -542,6 +542,7 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_IDLE_MS = 3_000;
 const TICK_MS = 10;
 const SCAN_EVERY_MS = 500;
+const EXIT_DRAIN_MS = 200;
 const PASSTHROUGH_ENV_KEYS = ["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
 
 // What Stead sends, so that agy behaves as it does under Stead.
@@ -780,8 +781,12 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 				buffered = lines.pop() ?? "";
 				for (const line of lines) if (line.trim() !== "") receive(line);
 			});
-			agy.on("close", () => {
-				exited = true;
+			// Not `close` alone, which waits for every command that holds agy's output.
+			// The delay lets what agy wrote last arrive.
+			agy.on("exit", () => {
+				setTimeout(() => {
+					exited = true;
+				}, EXIT_DRAIN_MS);
 			});
 		}
 
@@ -789,7 +794,7 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 		let scannedAt = 0;
 		while (!ended) {
 			const next = queue[0];
-			const sessionless = queue.length > options.messages.length;
+			const handshaking = queue.length > options.messages.length;
 			if (interrupted()) {
 				ended = interrupted();
 			} else if (refused) {
@@ -798,7 +803,7 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 				ended = "agy-exited";
 			} else if (next) {
 				if (
-					(sessionless || sessionId !== undefined) &&
+					(handshaking || sessionId !== undefined) &&
 					(triggeredAt !== undefined || isReady(next.on))
 				) {
 					triggeredAt ??= now();

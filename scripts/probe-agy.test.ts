@@ -282,10 +282,9 @@ const orphaner = spawn(process.execPath, ["-e", \`
 	console.log(child.pid);
 	setTimeout(() => process.exit(0), 1500);
 \`], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
-orphaner.stdout.once("data", (data) => {
-	pids.push(Number(String(data)));
-	writeFileSync("state.json", JSON.stringify({ pids, env: process.env, args: process.argv.slice(2) }));
-});
+const orphan = await new Promise((resolve) => orphaner.stdout.once("data", resolve));
+pids.push(Number(String(orphan)));
+writeFileSync("state.json", JSON.stringify({ pids, env: process.env, args: process.argv.slice(2) }));
 
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
 const askModel = async () => {
@@ -367,8 +366,7 @@ describe("runProbe", () => {
 					{ method: "session/prompt", text: "Go" },
 					{ method: "session/cancel", on: "wake" },
 				],
-				// Longer than the fake's orphaner takes to report its daemon.
-				idleMs: 2_500,
+				idleMs: 500,
 			}).finally(() => {
 				delete process.env.PROBE_AGY_AMBIENT;
 			});
@@ -419,7 +417,8 @@ describe("runProbe", () => {
 				cwd: dir,
 				replies: [],
 				messages: [{ method: "session/cancel", on: "request:99" }],
-				timeoutMs: 3_000,
+				// Room for a loaded machine to start the fake and its daemons.
+				timeoutMs: 8_000,
 			});
 
 			expect(result).toMatchObject({
@@ -428,6 +427,30 @@ describe("runProbe", () => {
 				unsent: [{ method: "session/cancel" }],
 			});
 			expectNothingLeft(readState(dir));
+		});
+	}, 30_000);
+});
+
+// Its command keeps stdout open after it is gone.
+const DYING_AGY = `#!/usr/bin/env bun
+import { spawn } from "node:child_process";
+if (process.argv.includes("--version")) process.exit(0);
+spawn("sleep", ["300"], { stdio: ["ignore", "inherit", "inherit"] }).unref();
+setTimeout(() => process.exit(3), 100);
+`;
+
+describe("runProbe, when agy ends by itself", () => {
+	test("reports its exit code, even while a command holds its output", async () => {
+		await withFakeAgy(async (agyBin) => {
+			writeFileSync(agyBin, DYING_AGY);
+			const result = await runProbe({
+				agyBin,
+				replies: [],
+				messages: [],
+				timeoutMs: 10_000,
+			});
+			expect(result).toMatchObject({ ended: "agy-exited", exitCode: 3 });
+			expect(existsSync(result.rootDir)).toBe(false);
 		});
 	}, 30_000);
 });
@@ -445,10 +468,17 @@ describe("probe-agy.ts", () => {
 				],
 				{ stdout: "pipe", stderr: "pipe" },
 			);
-			while (!existsSync(join(dir, "state.json"))) await Bun.sleep(20);
-			probe.kill("SIGINT");
-
-			expect(await probe.exited).toBe(130);
+			try {
+				const state = join(dir, "state.json");
+				while (!existsSync(state) && probe.exitCode === null) {
+					await Bun.sleep(20);
+				}
+				probe.kill("SIGINT");
+				expect(await probe.exited).toBe(130);
+			} finally {
+				// A no-op once it has exited, and it still cleans up if it hasn't.
+				probe.kill("SIGTERM");
+			}
 			const output = await new Response(probe.stdout).text();
 			expect(output).toContain("=== agy --version ===\n9.9.9\n");
 			expect(output).toContain('"method":"session/prompt"');
