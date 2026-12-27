@@ -18,15 +18,15 @@ const DEADLINE: Duration = Duration::from_secs(15);
 /// How often the screen is looked at.
 const INTERVAL: Duration = Duration::from_millis(50);
 
-/// A running command and the terminal that it runs in.
-pub struct Terminal {
+/// A running command and the pseudo-terminal that it runs in.
+pub struct Pty {
     child: Child,
     /// The end that a terminal emulator has.
     controller: File,
     screen: Arc<Mutex<vt100::Parser>>,
 }
 
-impl Terminal {
+impl Pty {
     pub fn start(mut command: Command) -> Result<Self, String> {
         let program = command.get_program().to_string_lossy().into_owned();
         let failed = |err: io::Error| format!("{program} in a terminal: {err}");
@@ -38,7 +38,9 @@ impl Terminal {
         // SAFETY: setsid is async-signal-safe, and touches no memory.
         unsafe {
             command.pre_exec(|| {
-                // It must not find the terminal that the recording was started in.
+                // It must not find the terminal that the recording was started in. Its own
+                // doesn't become its controlling one either, because macOS would take that away
+                // from this process too once the command exits.
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -51,13 +53,13 @@ impl Terminal {
             COLUMNS.try_into().expect("not zero"),
             0,
         )));
-        let terminal = Self {
+        let pty = Self {
             child,
             controller,
             screen,
         };
-        let mut output = terminal.controller.try_clone().map_err(failed)?;
-        let screen = Arc::clone(&terminal.screen);
+        let mut output = pty.controller.try_clone().map_err(failed)?;
+        let screen = Arc::clone(&pty.screen);
         thread::spawn(move || {
             let mut buffer = [0; 4096];
             while let Ok(read @ 1..) = output.read(&mut buffer) {
@@ -65,7 +67,7 @@ impl Terminal {
                 screen.process(&buffer[..read]);
             }
         });
-        Ok(terminal)
+        Ok(pty)
     }
 
     /// Sends `keys`, as the bytes that a terminal sends for them.
@@ -75,18 +77,20 @@ impl Terminal {
             .map_err(|err| format!("typing {keys:?}: {err}"))
     }
 
-    /// Waits until `shows` holds for the text on the screen, which has `wanted` then.
-    pub fn wait_until(&mut self, wanted: &str, shows: impl Fn(&str) -> bool) -> Result<(), String> {
+    /// Waits until `is_so`, which gets the text on the screen. `wanted` names it in the error.
+    pub fn wait_until(&mut self, wanted: &str, is_so: impl Fn(&str) -> bool) -> Result<(), String> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             // Looked up before the screen, which is then no older.
             let has_ended = self.has_exited()? || Instant::now() > deadline;
             let screen = self.contents();
-            if shows(&screen) {
+            if is_so(&screen) {
                 return Ok(());
             }
             if has_ended {
-                return Err(format!("the terminal never showed {wanted}:\n{screen}"));
+                return Err(format!(
+                    "waited in vain for {wanted}, with this on the screen:\n{screen}"
+                ));
             }
             thread::sleep(INTERVAL);
         }
@@ -115,7 +119,7 @@ impl Terminal {
     }
 }
 
-impl Drop for Terminal {
+impl Drop for Pty {
     /// Ends a command left running by an abandoned recording.
     fn drop(&mut self) {
         // It fails only for a command that has already exited.
@@ -164,7 +168,7 @@ fn open_pty() -> io::Result<(File, OwnedFd)> {
 mod tests {
     use std::process::Command;
 
-    use super::Terminal;
+    use super::Pty;
 
     #[test]
     fn what_is_typed_reaches_the_command_and_what_it_prints_shows() {
@@ -173,19 +177,17 @@ mod tests {
             "-c",
             "printf 'Name? '; read name; echo \"Hello $name.\"; read end",
         ]);
-        let mut terminal = Terminal::start(command).unwrap();
+        let mut pty = Pty::start(command).unwrap();
 
-        terminal
-            .wait_until("a question", |screen| screen.contains("Name?"))
+        pty.wait_until("a question", |screen| screen.contains("Name?"))
             .unwrap();
-        terminal.press("Ann\r").unwrap();
-        terminal
-            .wait_until("a greeting", |screen| screen.contains("Hello Ann."))
+        pty.press("Ann\r").unwrap();
+        pty.wait_until("a greeting", |screen| screen.contains("Hello Ann."))
             .unwrap();
-        terminal.press("\r").unwrap();
-        terminal.wait_for_exit().unwrap();
+        pty.press("\r").unwrap();
+        pty.wait_for_exit().unwrap();
 
-        let missing = terminal.wait_until("a farewell", |screen| screen.contains("Bye"));
+        let missing = pty.wait_until("a farewell", |screen| screen.contains("Bye"));
         let error = missing.unwrap_err();
         assert!(
             error.contains("a farewell") && error.contains("Hello Ann."),

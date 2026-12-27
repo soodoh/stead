@@ -5,7 +5,7 @@
 //! - `session` runs headless with a real model. It signs in with `GEMINI_API_KEY`, and
 //!   `GEMINI_MODEL` picks the model, where the default isn't available.
 //! - The other scenarios need no key. A [`ScriptedModel`] answers them, and they run in Gemini
-//!   CLI's interactive UI, in a [`Terminal`], because only that has `/rewind` and `/resume`.
+//!   CLI's interactive UI, in a [`Pty`], because only that has `/rewind` and `/resume`.
 //!
 //! This records one with the Gemini CLI that the fixtures are from, without installing it:
 //!
@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::terminal::Terminal;
+use super::pty::Pty;
 use crate::scripted_model::{Reply, ScriptedModel};
 use crate::scrub::{self, Literal};
 
@@ -75,6 +75,7 @@ const TERN: Step = Step::Prompt(
     "Name a bird that flies from pole to pole.",
     "An arctic tern.",
 );
+const WREN: Step = Step::Prompt("Name a small bird that sings loudly.", "A wren.");
 
 /// The tests of the recordings in `gemini_reader.rs` expect the conversations that these hold.
 const SCENARIOS: &[Scenario] = &[
@@ -101,7 +102,7 @@ const SCENARIOS: &[Scenario] = &[
             CUCKOO,
         ]]),
     },
-    // A checkpoint of a compressed chat, loaded in a fresh session.
+    // A checkpoint of a compressed session, loaded in a fresh session.
     Scenario {
         name: "checkpoint-fresh-session",
         files: &[],
@@ -110,7 +111,7 @@ const SCENARIOS: &[Scenario] = &[
             &[Step::LoadCheckpoint, CUCKOO],
         ]),
     },
-    // The same checkpoint, loaded in the session that saved it, after another Turn.
+    // The same checkpoint, loaded in the session that saved it, after more Turns.
     Scenario {
         name: "checkpoint-same-session",
         files: &[],
@@ -120,8 +121,9 @@ const SCENARIOS: &[Scenario] = &[
             Step::Compress,
             Step::SaveCheckpoint,
             CUCKOO,
-            Step::LoadCheckpoint,
             TERN,
+            Step::LoadCheckpoint,
+            WREN,
         ]]),
     },
     // A request that fails after an answered one, and its prompt again.
@@ -268,7 +270,8 @@ fn record(scenario: &Scenario, scratch: &Path) -> Result<Vec<(String, String)>, 
 
 fn run_headless(prompts: &[&str], work: &Path, home: &Path) -> Result<(), String> {
     for (number, prompt) in prompts.iter().enumerate() {
-        let mut command = gemini_in(work, home);
+        let mut command = Process::new("gemini");
+        set_up(&mut command, work, home);
         command
             .args(["--approval-mode", "yolo", "--prompt", prompt])
             .stdin(Stdio::null());
@@ -286,14 +289,12 @@ fn run_headless(prompts: &[&str], work: &Path, home: &Path) -> Result<(), String
     Ok(())
 }
 
-/// The command line of a Gemini CLI in `work` that keeps everything in `home`.
-fn gemini_in(work: &Path, home: &Path) -> Process {
-    let mut command = Process::new("gemini");
+/// Has a Gemini CLI run in `work` and keep everything in `home`.
+fn set_up(command: &mut Process, work: &Path, home: &Path) {
     command
         .env("GEMINI_CLI_HOME", home)
         .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
         .current_dir(work);
-    command
 }
 
 fn run_interactive(processes: &[&[Step]], work: &Path, home: &Path) -> Result<(), String> {
@@ -304,7 +305,7 @@ fn run_interactive(processes: &[&[Step]], work: &Path, home: &Path) -> Result<()
             model.add([Reply::text("Birds of the shallows and the sky")]);
         }
         let mut ui = Ui::start(&model, work, home)?;
-        ui.terminal
+        ui.pty
             .wait_until("a title being asked for", |_| model.is_spent())?;
         for step in *steps {
             ui.take(step)?;
@@ -328,24 +329,20 @@ const CLEAR_INPUT: &str = "\x15";
 /// of a paste.
 const TYPING_PAUSE: Duration = Duration::from_millis(200);
 
-/// A Gemini CLI in a terminal, and the model that answers it.
+/// A Gemini CLI in a pseudo-terminal, and the model that answers it.
 struct Ui<'a> {
-    terminal: Terminal,
+    pty: Pty,
     model: &'a ScriptedModel,
 }
 
 impl<'a> Ui<'a> {
     fn start(model: &'a ScriptedModel, work: &Path, home: &Path) -> Result<Self, String> {
-        let mut command = gemini_in(work, home);
+        let mut command = Process::new("gemini");
         // Only what it needs, so that no key, proxy or setting of this machine's is used.
-        let gemini_env: Vec<_> = command
-            .get_envs()
-            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
-            .collect();
+        command.env_clear();
+        set_up(&mut command, work, home);
         command
             .args(["--model", "gemini-2.5-flash"])
-            .env_clear()
-            .envs(gemini_env)
             .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
             .env("HOME", home)
             // A request that fails leaves a report there.
@@ -357,7 +354,7 @@ impl<'a> Ui<'a> {
             // Else it runs in a child of its own, which would outlive a recording that fails.
             .env("GEMINI_CLI_NO_RELAUNCH", "true");
         let mut ui = Self {
-            terminal: Terminal::start(command)?,
+            pty: Pty::start(command)?,
             model,
         };
         ui.wait_for(EMPTY_INPUT)?;
@@ -393,7 +390,7 @@ impl<'a> Ui<'a> {
     /// Sends `line` and waits until `answer` shows and nothing is going on.
     fn enter(&mut self, line: &str, answer: &str) -> Result<(), String> {
         self.send(line)?;
-        self.terminal.wait_until(answer, |screen| {
+        self.pty.wait_until(answer, |screen| {
             screen.contains(answer) && screen.contains(EMPTY_INPUT) && !screen.contains(WORKING)
         })
     }
@@ -415,7 +412,7 @@ impl<'a> Ui<'a> {
 
     fn quit(mut self) -> Result<(), String> {
         self.send("/quit")?;
-        self.terminal.wait_for_exit()
+        self.pty.wait_for_exit()
     }
 
     fn send(&mut self, line: &str) -> Result<(), String> {
@@ -426,12 +423,11 @@ impl<'a> Ui<'a> {
 
     fn press(&mut self, keys: &str) -> Result<(), String> {
         thread::sleep(TYPING_PAUSE);
-        self.terminal.press(keys)
+        self.pty.press(keys)
     }
 
     fn wait_for(&mut self, text: &str) -> Result<(), String> {
-        self.terminal
-            .wait_until(text, |screen| screen.contains(text))
+        self.pty.wait_until(text, |screen| screen.contains(text))
     }
 }
 

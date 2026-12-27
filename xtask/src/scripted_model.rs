@@ -246,7 +246,7 @@ struct Script {
 }
 
 pub struct ScriptedModel {
-    /// The base URL of the provider.
+    /// The base URL of the Chat Completions. Gemini's is [`ScriptedModel::gemini_url`].
     pub url: String,
     script: Arc<Mutex<Script>>,
 }

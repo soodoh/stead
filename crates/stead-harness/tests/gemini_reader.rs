@@ -124,45 +124,85 @@ const TERN: [&str; 2] = [
     "gemini An arctic tern.",
 ];
 
+const WREN: [&str; 2] = [
+    "user Name a small bird that sings loudly.",
+    "gemini A wren.",
+];
+
+/// The log of a recorded session, record by record.
+fn log_of(home: &Home, session: &str) -> Vec<Value> {
+    let files = snapshot(home.path()).into_iter();
+    files
+        .filter(|(path, _)| path.extension().is_some_and(|it| it == "jsonl"))
+        .map(|(_, (contents, _))| {
+            let lines = std::str::from_utf8(&contents).unwrap().lines();
+            let records = lines.map(|line| serde_json::from_str(line).unwrap());
+            records.collect::<Vec<Value>>()
+        })
+        .find(|log| log[0]["sessionId"] == session)
+        .unwrap()
+}
+
+/// What a logged message says, as [`said`] has it.
+fn logged_line(message: &Value) -> String {
+    let content = &message["content"];
+    let text = content.as_str().or(content[0]["text"].as_str()).unwrap();
+    format!("{} {text}", message["type"].as_str().unwrap())
+}
+
 /// What happened in a recorded session, by what its scenario in `xtask/src/record/gemini.rs` did.
-/// A prompt and its reply are one Turn, and every one of these Turns completed.
 struct Happened<'a> {
     session: &'a str,
-    /// What is part of the conversation, in order.
+    /// The Turns that are part of the conversation, in order, as a prompt and its reply. Every
+    /// one of them completed.
     told: &'a [[&'a str; 2]],
     /// What the user or Gemini CLI took back.
     taken_back: &'a [&'a str],
 }
 
 impl Happened<'_> {
-    /// Asserts that the session's log holds all this, so that the reader has it to go by.
-    fn assert_logged(&self, home: &Home) {
-        let logs = snapshot(home.path()).into_values();
-        let log = logs
-            .map(|(contents, _)| String::from_utf8(contents).unwrap())
-            .find(|log| log.starts_with(&format!(r#"{{"sessionId":"{}""#, self.session)))
-            .unwrap();
-        let lines = [self.told.as_flattened(), self.taken_back].concat();
-        for line in &lines {
-            let (_, text) = line.split_once(' ').unwrap();
-            let logged = log.matches(&format!("{text:?}")).count();
-            let happened = lines.iter().filter(|other| *other == line).count();
-            assert!(logged >= happened, "{text}: logged {logged} times");
-        }
-    }
-
+    /// Asserts that the reader tells this, and that the log holds what it leaves out.
     fn assert_read(&self, home: &Home) {
-        self.assert_logged(home);
         let events = home.read(self.session);
         assert_eq!(said(&events), self.told.as_flattened());
         let completed = vec![TurnOutcome::Completed; self.told.len()];
         assert_eq!(outcomes(&events), completed);
+
+        let log = log_of(home, self.session);
+        let messages = log.iter().filter(|record| record["id"].is_string());
+        let logged: Vec<String> = messages.map(logged_line).collect();
+        for line in self.taken_back {
+            assert!(logged.iter().any(|logged| logged == line), "{line}");
+        }
     }
 
     /// Asserts that the reader says it doesn't support the session, rather than read it wrong.
-    fn assert_unsupported(&self, home: &Home) {
-        self.assert_logged(home);
+    /// What it would have to tell is checked against the messages that loading the checkpoint left
+    /// in the log: the Turns in `told` but the first `summarized`, for which the summary stands.
+    fn assert_unsupported(&self, home: &Home, summarized: usize) {
         assert_flagged_for_checkpoint(home, self.session, self.session);
+
+        let log = log_of(home, self.session);
+        let patches = log
+            .iter()
+            .filter_map(|record| record["$patch"]["removeIds"].as_array());
+        let removed: Vec<&Value> = patches.flatten().collect();
+        let messages = log
+            .iter()
+            .filter(|record| record["type"] == "user" || record["type"] == "gemini");
+        let (gone, left): (Vec<&Value>, Vec<&Value>) =
+            messages.partition(|message| removed.contains(&&message["id"]));
+        let [gone, left] =
+            [gone, left].map(|messages| messages.into_iter().map(logged_line).collect::<Vec<_>>());
+        // The first two are the environment message, which holds the summary, and its answer.
+        assert!(left[0].starts_with("user <session_context>"), "{left:?}");
+        assert_eq!(left[1], format!("gemini {ANSWER}"));
+        assert_eq!(left[2..], *self.told[summarized..].as_flattened());
+        for line in self.taken_back {
+            assert!(gone.iter().any(|gone| gone == line), "{line}");
+        }
+        // No request failed, so every Turn completed.
+        assert!(log.iter().all(|record| record["type"] != "error"));
     }
 }
 
@@ -182,13 +222,22 @@ fn a_recorded_rewind_takes_back_a_prompt_from_before_the_compression() {
 #[test]
 fn a_recorded_request_that_failed_is_taken_back_and_its_prompt_read_once() {
     let home = Home::scenario(VERSION, "failed-request");
-    // The prompt was logged twice, and what is told is the second one.
+    // The first Turn of the second prompt ended with an error and was taken back whole, so only
+    // the one that answered it is told.
     let session = Happened {
         session: SESSION,
         told: &[HERON, SWIFT],
         taken_back: &SWIFT[..1],
     };
     session.assert_read(&home);
+
+    let log = log_of(&home, SESSION);
+    let errors = log.iter().filter(|record| record["type"] == "error");
+    assert_eq!(errors.count(), 1);
+    let prompts = log
+        .iter()
+        .filter(|record| record["type"] == "user" && logged_line(record) == SWIFT[0]);
+    assert_eq!(prompts.count(), 2);
 }
 
 #[test]
@@ -201,14 +250,14 @@ fn a_recorded_checkpoint_loaded_in_a_fresh_session_leaves_the_one_that_saved_it_
     };
     saved.assert_read(&home);
 
-    // The checkpoint holds a summary of the first Turn, which only the other session has, and a
-    // copy of the second.
+    // The checkpoint holds a summary of the first Turn, which only the other session tells, and
+    // a copy of the second.
     let loaded = Happened {
         session: "00000000-0000-4000-8000-000000000012",
         told: &[SWIFT, CUCKOO],
         taken_back: &[],
     };
-    loaded.assert_unsupported(&home);
+    loaded.assert_unsupported(&home, 0);
 }
 
 #[test]
@@ -217,10 +266,10 @@ fn a_recorded_checkpoint_loaded_in_the_session_that_saved_it_is_reported_as_unsu
     // Loading it took back what was said since it was saved.
     let session = Happened {
         session: SESSION,
-        told: &[HERON, SWIFT, TERN],
-        taken_back: &CUCKOO,
+        told: &[HERON, SWIFT, WREN],
+        taken_back: &[CUCKOO, TERN].concat(),
     };
-    session.assert_unsupported(&home);
+    session.assert_unsupported(&home, 1);
 }
 
 #[test]

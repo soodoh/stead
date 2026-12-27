@@ -1,13 +1,13 @@
-{"timestamp":1798414951265,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000002"},"type":"turn_started"}}
-{"timestamp":1798414951265,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000002"},"type":"user_message","content":[{"type":"text","text":"Name a bird that stands still in shallow water."}]}}
-{"timestamp":1798414951364,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000003"}}
-{"timestamp":1798414951364,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000003","delta":"A heron."}}
-{"timestamp":1798414951364,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000003"}}
-{"timestamp":1798414951364,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"turn_finished","outcome":{"type":"completed"}}}
-{"timestamp":1798414951843,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000004"},"type":"turn_started"}}
-{"timestamp":1798414951843,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000004"},"type":"user_message","content":[{"type":"text","text":"Name a bird that sleeps on the wing."}]}}
-{"timestamp":1798414951869,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000005"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000005"}}
-{"timestamp":1798414951869,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000005"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000005","delta":"A swift."}}
-{"timestamp":1798414951869,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000005"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000005"}}
-{"timestamp":1798414951869,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000005"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798415420904,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000002"},"type":"turn_started"}}
+{"timestamp":1798415420904,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000002"},"type":"user_message","content":[{"type":"text","text":"Name a bird that stands still in shallow water."}]}}
+{"timestamp":1798415420987,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000003"}}
+{"timestamp":1798415420987,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000003","delta":"A heron."}}
+{"timestamp":1798415420987,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000003"}}
+{"timestamp":1798415420987,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798415421500,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000004"},"type":"turn_started"}}
+{"timestamp":1798415421500,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000004"},"type":"user_message","content":[{"type":"text","text":"Name a bird that sleeps on the wing."}]}}
+{"timestamp":1798415421522,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000005"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000005"}}
+{"timestamp":1798415421522,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000005"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000005","delta":"A swift."}}
+{"timestamp":1798415421522,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000005"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000005"}}
+{"timestamp":1798415421522,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000005"},"type":"turn_finished","outcome":{"type":"completed"}}}
 {"session_id":"00000000-0000-4000-8000-000000000012","flagged":{"type":"unsupported","detail":"a saved checkpoint was loaded into it, as with `/resume resume`, or its log can't be told from one where that was done, and such sessions of Gemini CLI 0.65.0 and newer aren't supported"}}

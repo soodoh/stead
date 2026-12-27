@@ -18,7 +18,7 @@
 //! is recorded. Recording Gemini CLI's `session` scenario spends them too, with the user's API key.
 
 mod gemini;
-mod terminal;
+mod pty;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
