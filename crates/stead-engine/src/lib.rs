@@ -6,6 +6,7 @@ mod definition;
 mod js;
 mod load;
 mod modules;
+mod schema;
 mod strip;
 mod version;
 
@@ -13,5 +14,6 @@ pub use definition::{DefinitionError, TriggerSpec, WorkflowDefinition};
 pub use js::JsError;
 pub use load::{LoadError, LoadedEntry, LoadedFolder, RegisteredWorkflow, load_folder};
 pub use modules::ModuleError;
+pub use schema::{Mismatch, SchemaError, validate};
 pub use strip::{StackFrame, StripError};
 pub use version::VersionHash;

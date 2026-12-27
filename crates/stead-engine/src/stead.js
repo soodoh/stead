@@ -20,7 +20,153 @@ function assertNonEmptyString(value, label) {
 	}
 }
 
-export function createSteadRuntime() {
+// `s` only builds JSON Schemas. `findMismatches` is the engine's validator, the same one that
+// checks agent output, so a schema accepts the same values on both sides.
+function createSchemaBuilder(findMismatches) {
+	const schemas = new WeakSet();
+	const optionals = new WeakSet();
+
+	// A string cut through a surrogate pair isn't valid JSON text for the validator.
+	function wellFormed(_key, value) {
+		return typeof value === "string" ? value.toWellFormed() : value;
+	}
+
+	function build(toJSONSchema, { optional = false, anything = false } = {}) {
+		const schema = Object.freeze({
+			toJSONSchema,
+			// Checks the value's JSON form, which is what Steady stores.
+			check(value) {
+				if (value === undefined && (optional || anything)) {
+					return [];
+				}
+				const json = JSON.stringify(value, wellFormed);
+				if (json === undefined) {
+					return [{ path: "$", message: "expected a JSON value" }];
+				}
+				const schemaJson = JSON.stringify(toJSONSchema());
+				return JSON.parse(findMismatches(schemaJson, json));
+			},
+		});
+		schemas.add(schema);
+		if (optional) {
+			optionals.add(schema);
+		}
+		return schema;
+	}
+
+	function assertSchema(value, label) {
+		if (!schemas.has(value)) {
+			throw new TypeError(`${label} must be an s schema`);
+		}
+	}
+
+	// JSON Schema can only say that an object's property may be left out.
+	function assertRequired(value, label) {
+		assertSchema(value, label);
+		if (optionals.has(value)) {
+			throw new TypeError(
+				`${label} can't be s.optional(); only an s.object() property can be left out`,
+			);
+		}
+	}
+
+	const primitive = (type) => () => build(() => ({ type }));
+
+	function literal(...values) {
+		if (values.length === 0) {
+			throw new TypeError("s.literal() needs at least one value");
+		}
+		for (const value of values) {
+			const isLiteral =
+				value === null ||
+				typeof value === "string" ||
+				typeof value === "boolean" ||
+				Number.isFinite(value);
+			if (!isLiteral) {
+				throw new TypeError(
+					"s.literal() takes strings, finite numbers, booleans and null",
+				);
+			}
+		}
+		const distinct = [...new Set(values)];
+		return build(() =>
+			distinct.length === 1 ? { const: distinct[0] } : { enum: [...distinct] },
+		);
+	}
+
+	function object(shape) {
+		if (!isPlainObject(shape)) {
+			throw new TypeError("s.object() takes an object of schemas");
+		}
+		const fields = Object.entries(shape);
+		for (const [name, field] of fields) {
+			assertSchema(field, `s.object() property '${name}'`);
+		}
+		return build(() => ({
+			type: "object",
+			properties: Object.fromEntries(
+				fields.map(([name, field]) => [name, field.toJSONSchema()]),
+			),
+			required: fields
+				.filter(([, field]) => !optionals.has(field))
+				.map(([name]) => name),
+			additionalProperties: false,
+		}));
+	}
+
+	function array(item) {
+		assertRequired(item, "s.array() item");
+		return build(() => ({ type: "array", items: item.toJSONSchema() }));
+	}
+
+	function record(value) {
+		assertRequired(value, "s.record() value");
+		return build(() => ({
+			type: "object",
+			additionalProperties: value.toJSONSchema(),
+		}));
+	}
+
+	function union(...options) {
+		if (options.length === 0) {
+			throw new TypeError("s.union() needs at least one schema");
+		}
+		for (const option of options) {
+			assertRequired(option, "s.union() option");
+		}
+		return build(() => ({
+			anyOf: options.map((option) => option.toJSONSchema()),
+		}));
+	}
+
+	function optional(inner) {
+		assertSchema(inner, "s.optional() argument");
+		return build(() => inner.toJSONSchema(), { optional: true });
+	}
+
+	function nullable(inner) {
+		assertRequired(inner, "s.nullable() argument");
+		return build(() => ({ anyOf: [inner.toJSONSchema(), { type: "null" }] }));
+	}
+
+	return Object.freeze({
+		string: primitive("string"),
+		number: primitive("number"),
+		boolean: primitive("boolean"),
+		null: primitive("null"),
+		unknown: () => build(() => ({}), { anything: true }),
+		literal,
+		object,
+		array,
+		record,
+		union,
+		optional,
+		nullable,
+	});
+}
+
+export function createSteadRuntime(findMismatches) {
+	const s = createSchemaBuilder(findMismatches);
 	const workflows = new WeakSet();
 	const triggers = new WeakSet();
 
@@ -172,7 +318,7 @@ export function createSteadRuntime() {
 	}
 
 	return {
-		exports: { workflow, every, daily },
+		exports: { workflow, every, daily, s },
 		isWorkflow,
 	};
 }
