@@ -164,7 +164,15 @@ impl App {
     fn enter_quick_select(&mut self, on: CopySource, back: Focus) -> bool {
         let size = render::copy_mode_size(&self.view(), self.size, &on);
         match self.lines_of(&on, size, WRAP_REACH) {
-            Some(Ok((lines, start))) => {
+            Some(Ok((lines, mut start))) => {
+                // Without the conversation's cursor, the one that shows is below it.
+                if on == CopySource::Conversation && back != Focus::Conversation {
+                    let bottom = start.top + usize::from(size.height).saturating_sub(1);
+                    start.cursor = Position {
+                        line: bottom.min(lines.line_count().saturating_sub(1)),
+                        column: 0,
+                    };
+                }
                 let quick = QuickSelect::new(&*lines, size, start);
                 if quick.matches().is_empty() {
                     self.set_focus(back);
@@ -185,6 +193,13 @@ impl App {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Ends quick select, if it is on.
+    pub(super) fn end_quick_select(&mut self) {
+        if self.is_quick_selecting() {
+            self.leave_copying();
         }
     }
 
@@ -239,18 +254,21 @@ impl App {
                     Some(_) => effects.extend(self.paste_in_terminal(&text)),
                     None => self.composer_mut().insert(&text),
                 },
-                Outcome::Leave => {
-                    // A Terminal over the View didn't take the focus from what it covers.
-                    if let Some(copying) = self.copying.take()
-                        && !self.is_covered()
-                    {
-                        self.set_focus(copying.back);
-                    }
-                }
+                Outcome::Leave => self.leave_copying(),
                 Outcome::Tell(why) => self.inform(why.to_owned()),
             }
         }
         effects
+    }
+
+    /// Ends copy mode or quick select, and gives the focus back.
+    fn leave_copying(&mut self) {
+        // A Terminal over the View didn't take the focus from what it covers.
+        if let Some(copying) = self.copying.take()
+            && !self.is_covered()
+        {
+            self.set_focus(copying.back);
+        }
     }
 
     /// Writes pasted text in what copy mode searches for.
@@ -268,7 +286,7 @@ impl App {
     }
 
     /// Fits copy mode to the room there is now, or ends it or quick select if what it is on has
-    /// gone.
+    /// gone. Quick select also ends once its labels are no longer those of what shows.
     pub(super) fn fit_copy_mode(&mut self) {
         let Some(copying) = &self.copying else {
             return;
@@ -280,8 +298,23 @@ impl App {
         let size = render::copy_mode_size(&self.view(), self.size, &copying.on);
         if !is_there {
             self.copying = None;
-        } else if let Some((lines, mode)) = self.copy_mode_mut() {
-            mode.resize(lines, size);
+            return;
+        }
+        match &copying.mode {
+            // The conversation also gets lower for live output, which hides only its end.
+            Mode::QuickSelect(quick)
+                if quick.size().width != size.width
+                    || copying.on != CopySource::Conversation
+                        && quick.size().height != size.height =>
+            {
+                self.leave_copying();
+            }
+            Mode::QuickSelect(_) => {}
+            Mode::Copy(_) => {
+                if let Some((lines, mode)) = self.copy_mode_mut() {
+                    mode.resize(lines, size);
+                }
+            }
         }
     }
 }

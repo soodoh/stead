@@ -108,6 +108,29 @@ fn it_finds_absolute_and_relative_paths() {
 }
 
 #[test]
+fn a_path_keeps_its_route_folders_and_escapes_but_not_a_prompts_sign() {
+    assert_found(&[
+        ("dev@box:~/Projects/stead$ ls", &["~/Projects/stead"]),
+        (
+            "app/(auth)/login.tsx:3 src/app/[id]/page.tsx pages/posts/[...slug].tsx",
+            &[
+                "app/(auth)/login.tsx:3",
+                "src/app/[id]/page.tsx",
+                "pages/posts/[...slug].tsx",
+            ],
+        ),
+        ("/tmp/a%20b/c", &["/tmp/a%20b/c"]),
+        // Brackets and parentheses around a path, or a call after it, aren't part of it.
+        (
+            "[src/a.rs] (see ./b) x/y/(z) w/[0]",
+            &["src/a.rs", "./b", "x/y/", "w/"],
+        ),
+        // Nor is an assignment before it.
+        ("PATH=/usr/bin", &["/usr/bin"]),
+    ]);
+}
+
+#[test]
 fn it_finds_references_to_a_line_of_a_file() {
     assert_found(&[
         ("  --> src/main.rs:12:5", &["src/main.rs:12:5"]),
@@ -150,6 +173,10 @@ fn it_finds_ipv4_and_ipv6_addresses() {
         (
             "2001:0db8:0000:0000:0000:ff00:0042:8329: refused",
             &["2001:0db8:0000:0000:0000:ff00:0042:8329"],
+        ),
+        (
+            "inet6 addr:fe80::2 IPv6:2001:db8::1",
+            &["fe80::2", "2001:db8::1"],
         ),
         // Versions, paths of Rust items and MAC addresses aren't.
         ("v1.2.3.4 1.2.3.4.5 999.1.1.1", &[]),

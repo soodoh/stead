@@ -1,8 +1,8 @@
 //! The popup: a Terminal that floats over the View, of which there is at most one. It is
 //! ephemeral, so it is in no layout, and closing it kills its program.
 //!
-//! It takes every key but `stead`'s own for closing, help, copy mode and quitting, and a click
-//! outside it doesn't close it, since that would kill the program.
+//! It takes every key but `stead`'s own for closing, help, copy mode, quick select and quitting,
+//! and a click outside it doesn't close it, since that would kill the program.
 
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};

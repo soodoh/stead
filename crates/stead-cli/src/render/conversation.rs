@@ -70,7 +70,7 @@ pub(crate) fn window(view: &ViewState<'_>, size: Size) -> Vec<Shown> {
     rows
 }
 
-/// All rows of the conversation as they were at one moment, for copy mode.
+/// All rows of the conversation as they were at one moment, for copy mode and quick select.
 #[derive(Debug)]
 pub(crate) struct ConversationLines(Vec<Row>);
 
@@ -85,8 +85,8 @@ impl LineSource for ConversationLines {
     }
 }
 
-/// All rows of the conversation as they are now, for copy mode to start on in an area of this size,
-/// at the block that has the cursor.
+/// All rows of the conversation as they are now, for copy mode or quick select to start on in an
+/// area of this size, at the block that has the cursor.
 pub(crate) fn lines(view: &ViewState<'_>, size: Size) -> (ConversationLines, Start) {
     let shown = window(view, size);
     let conversation = Conversation::new(view, size);

@@ -14,7 +14,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
 use stead_vt::LineMark;
 
-use crate::keymap::{HelpEntry, canonical};
+use crate::keymap::{HelpEntry, canonical, unnamed_keys};
 use crate::text::{matches_of, one_line};
 
 /// What its keys do, for the help. They are vi's, and have no names in `config.toml`.
@@ -38,11 +38,7 @@ const KEYS: &[(&[&str], &str)] = &[
 ];
 
 pub(crate) fn help() -> Vec<HelpEntry> {
-    let entries = KEYS.iter().map(|(keys, description)| HelpEntry {
-        keys: keys.iter().map(|key| (*key).to_owned()).collect(),
-        description: (*description).to_owned(),
-    });
-    entries.collect()
+    unnamed_keys(KEYS)
 }
 
 /// Lines to move through, search and copy from, counted from 0 for the first one.
@@ -202,7 +198,7 @@ pub struct Position {
     pub column: usize,
 }
 
-/// What is on the screen when copy mode starts.
+/// What is on the screen when copy mode or quick select starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Start {
     /// The line at the top.

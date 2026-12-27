@@ -275,6 +275,20 @@ fn a_terminal_without_anything_to_pick_or_with_an_ended_program_says_so() {
     assert_eq!(sent(&steady, 1), ["a"]);
 }
 
+#[test]
+fn a_change_of_size_leaves_quick_select() {
+    let steady = a_steady("");
+    let mut driver = in_pane(&steady);
+    let lines: String = (1..=40).map(|at| format!("/line/{at}\r\n")).collect();
+    write(&steady, &mut driver, &lines);
+    quick_select(&mut driver);
+    assert_shows(&driver, "quick select");
+    // Its labels are for what showed at the old size.
+    driver.resize(SIZES[1]);
+    assert_hides(&driver, "quick select");
+    assert_eq!(driver.copied(), Vec::<String>::new());
+}
+
 const REPLY: &str = "The build failed in `crates/a/src/lib.rs:7`, which 357fd4d broke.\n\n\
                      - See https://a.dev/docs/features/renaming-a-feature-across-a-workspace for \
                      how to rename it\n- Done";
@@ -292,6 +306,35 @@ fn a_conversation<'a>(steady: &'a FakeSteady, log: &mut Log<'a>) -> Driver {
     driver.key(TOGGLE_SIDEBAR);
     driver.tick();
     driver
+}
+
+#[test]
+fn the_first_label_is_nearest_the_cursor_that_shows() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([
+        user("m1", "Where is it?"),
+        started(),
+        set_turn("m1"),
+        text("a1", "assistant_message", "/the/first\n\n/the/last"),
+        completed("end"),
+    ]);
+    let mut driver = open_thread::open(&steady);
+    driver.tick();
+    // The composer's is below the conversation.
+    quick_select(&mut driver);
+    driver.key(KeyCode::Char('a'));
+    assert_eq!(driver.copied().pop().unwrap(), "/the/last");
+
+    // The conversation's is on the first line of its last block.
+    driver.key(KeyCode::Esc);
+    quick_select(&mut driver);
+    // The sidebar takes a part of the width, which the rows were laid out for.
+    driver.key(TOGGLE_SIDEBAR);
+    assert_hides(&driver, "quick select");
+    quick_select(&mut driver);
+    driver.key(KeyCode::Char('a'));
+    assert_eq!(driver.copied().pop().unwrap(), "/the/first");
 }
 
 #[test]

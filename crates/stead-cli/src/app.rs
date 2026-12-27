@@ -1553,10 +1553,17 @@ impl App {
                 effects.extend(self.mouse(mouse));
                 return effects;
             }
-            Event::Resize(width, height) => self.size = Size::new(width, height),
+            Event::Resize(width, height) => self.resize_screen(Size::new(width, height)),
             _ => {}
         }
         Vec::new()
+    }
+
+    fn resize_screen(&mut self, size: Size) {
+        if self.size != size {
+            self.end_quick_select();
+        }
+        self.size = size;
     }
 
     fn toggle(&mut self, toggle: Toggle) -> Vec<Effect> {

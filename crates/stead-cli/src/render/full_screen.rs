@@ -48,7 +48,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     if view.connection != ConnectionState::Connected {
         said.push("  reconnecting".yellow());
     }
-    // As on a Pane's border, copy mode's status takes the place of the size.
+    // As on a Pane's border, the status of copy mode or quick select takes the place of the size.
     if let Some(copying) = copying {
         said.push("  ".into());
         let left_over = room.saturating_sub(width_of(&said));

@@ -536,6 +536,16 @@ impl Keymap {
     }
 }
 
+/// The help's entries for keys that have no names in `config.toml`, from each one's keys and what
+/// they do.
+pub(crate) fn unnamed_keys(keys: &[(&[&str], &str)]) -> Vec<HelpEntry> {
+    let entries = keys.iter().map(|(keys, description)| HelpEntry {
+        keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        description: (*description).to_owned(),
+    });
+    entries.collect()
+}
+
 /// `keys` as `config.toml` writes them, with the prefix key by its own name.
 fn shown(keys: &[Key]) -> String {
     let keys: Vec<String> = keys.iter().map(Key::to_string).collect();

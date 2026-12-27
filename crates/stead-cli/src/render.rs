@@ -394,7 +394,7 @@ pub(crate) fn area_of(view: &ViewState<'_>, size: Size, on: &CopySource) -> Rect
     }
 }
 
-/// How much room copy mode has on a screen of this size.
+/// How much room copy mode or quick select has on a screen of this size.
 pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) -> Size {
     match on {
         CopySource::Conversation => conversation_size(view, size),

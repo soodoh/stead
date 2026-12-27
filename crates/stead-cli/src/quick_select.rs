@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Size;
 
 use crate::copy_mode::{LineSource, Outcome, Position, Start, Unwrapped};
-use crate::keymap::{HelpEntry, canonical};
+use crate::keymap::{HelpEntry, canonical, unnamed_keys};
 use crate::text::address_length;
 
 /// The keys of the home row, which labels are made of.
@@ -27,11 +27,7 @@ const KEYS: &[(&[&str], &str)] = &[
 ];
 
 pub(crate) fn help() -> Vec<HelpEntry> {
-    let entries = KEYS.iter().map(|(keys, description)| HelpEntry {
-        keys: keys.iter().map(|key| (*key).to_owned()).collect(),
-        description: (*description).to_owned(),
-    });
-    entries.collect()
+    unnamed_keys(KEYS)
 }
 
 /// Something on the screen that a label picks out.
@@ -72,6 +68,8 @@ impl Match {
 /// Quick select over the lines that show.
 #[derive(Clone, Debug)]
 pub struct QuickSelect {
+    /// The room it was started in.
+    size: Size,
     /// The line at the top of the screen.
     top: usize,
     /// From the one nearest the cursor.
@@ -124,11 +122,17 @@ impl QuickSelect {
             found.label = label;
         }
         Self {
+            size,
             top,
             matches: found,
             typed: String::new(),
             pastes: false,
         }
+    }
+
+    /// The room it was started in, which its matches are those of.
+    pub(crate) fn size(&self) -> Size {
+        self.size
     }
 
     /// The line at the top of the screen.
@@ -227,8 +231,9 @@ fn addresses(text: &str) -> Vec<Range<usize>> {
     let separators = text.match_indices("://");
     let found = separators.filter_map(|(separator, _)| {
         let before = &text[..separator];
-        let scheme = before.trim_end_matches(in_scheme).len()..separator;
-        let start = scheme.start + before[scheme].find(|it: char| it.is_ascii_alphabetic())?;
+        let from = before.trim_end_matches(in_scheme).len();
+        // A scheme starts with a letter.
+        let start = from + before[from..].find(|it: char| it.is_ascii_alphabetic())?;
         let address = &text[start..];
         // The frame of a box isn't part of it.
         let frame = address.find(|it| ('\u{2500}'..='\u{259f}').contains(&it));
@@ -240,17 +245,52 @@ fn addresses(text: &str) -> Vec<Range<usize>> {
     found.collect()
 }
 
+/// The stretches of `text` that may be paths. A folder or a file whose name is all in brackets or
+/// parentheses, as web frameworks have them for routes, goes with what is around it.
+fn path_runs(text: &str) -> Vec<Range<usize>> {
+    let in_path = |it: char| it.is_alphanumeric() || "_.-~@+$%/".contains(it);
+    let parts: Vec<_> = runs(text, in_path).collect();
+    let mut joined = Vec::new();
+    let mut at = 0;
+    while at < parts.len() {
+        let mut run = parts[at].clone();
+        at += 1;
+        while let [name, rest, ..] = &parts[at..]
+            && text[..run.end].ends_with('/')
+            && matches!(
+                (&text[run.end..name.start], &text[name.end..rest.start]),
+                ("[", "]") | ("(", ")")
+            )
+            && !text[name.clone()].contains('/')
+            && text[rest.clone()].starts_with(['/', '.'])
+        {
+            run.end = rest.end;
+            at += 2;
+        }
+        joined.push(run);
+    }
+    joined
+}
+
 /// Paths, which have a slash, and references to a line of a file, such as `src/main.rs:12:5`.
 fn paths(text: &str) -> Vec<Range<usize>> {
-    let in_path = |it: char| it.is_alphanumeric() || "_.-~@+$/".contains(it);
-    let found = runs(text, in_path).filter_map(|run| {
+    let found = path_runs(text).into_iter().filter_map(|run| {
         let mut path = &text[run.clone()];
-        // A full stop ends a sentence, but `.` and `..` are names.
-        while let Some(shorter) = path.strip_suffix('.') {
-            if ["", "."].contains(&shorter.rsplit('/').next().unwrap_or(shorter)) {
-                break;
+        loop {
+            // A shell's prompt puts a `$` right after the directory.
+            if let Some(shorter) = path.strip_suffix('$') {
+                path = shorter;
+                continue;
             }
-            path = shorter;
+            // A full stop ends a sentence, but `.` and `..` are names.
+            match path.strip_suffix('.') {
+                Some(shorter)
+                    if !["", "."].contains(&shorter.rsplit('/').next().unwrap_or(shorter)) =>
+                {
+                    path = shorter;
+                }
+                _ => break,
+            }
         }
         let end = run.start + path.len();
         // A line, and maybe a column, right after all of the run.
@@ -294,6 +334,7 @@ fn is_file_name(name: &str) -> bool {
     has_extension || name.ends_with("file") && name.starts_with(|it: char| it.is_uppercase())
 }
 
+/// Words that are all hex characters, as many as a git hash has.
 fn hashes(text: &str) -> Vec<Range<usize>> {
     let words = runs(text, |it| it.is_alphanumeric() || it == '_');
     let hashes = words.filter(|word| {
@@ -303,6 +344,7 @@ fn hashes(text: &str) -> Vec<Range<usize>> {
     hashes.collect()
 }
 
+/// IPv4 and IPv6 addresses, without a port or a zone.
 fn ip_addresses(text: &str) -> Vec<Range<usize>> {
     // With all letters, so that a part of a word isn't taken for one.
     let v4 = runs(text, |it| it.is_alphanumeric() || "_.".contains(it)).filter_map(|run| {
@@ -323,7 +365,15 @@ fn ip_addresses(text: &str) -> Vec<Range<usize>> {
             address = &address[1..];
             start += 1;
         }
-        // `::` alone is one too, which code is full of.
+        // What names it, as in `addr:fe80::1`, has characters that no address has.
+        if let Some((name, rest)) = address.split_once(':')
+            && !name.bytes().all(|it| it.is_ascii_hexdigit())
+            && !rest.starts_with(':')
+        {
+            start += name.len() + 1;
+            address = rest;
+        }
+        // `::` alone is an address too, but code is full of it, so it needs a digit.
         address
             .contains(|it: char| it.is_ascii_hexdigit())
             .then_some(())?;
