@@ -240,6 +240,7 @@ agy speaks ACP v1 only.
 - **Instructions:** agy advertises `_meta.antigravity.systemPrompt.append`, not ACP's standard field. **[tested]** 1.6.2. Whether the text survives compaction is unknown.
 - **Instructions:** never write rules into `~/.gemini`. They would apply to every agy session. **[docs]**
 - **Tools:** client MCP servers are lazy since 1.5.26. **[docs]**
+- **Tools:** a `run_command` call without `toolSummary`, or with `toolAction`, fails validation before any permission request. A scripted model has to send the one and not the other. **[tested]** 1.6.4
 - **Tools:** the 10 KB limit is on _results_ of on-demand tools, not on tool lists. **[docs]**
 - **Tools:** models copy a display-only `toolSummary` into the arguments of MCP calls. Ignore it. **[T3]**
 - **Questions:** they arrive as ACP forms. Question `qN` is paired with a text field `qN_other`, and keys are in lexical order, so `q10` comes before `q2`. Answering `q1` with `"1"` and `q1_other` with `"custom"` returns `A1: Yes, custom` to the model. **`agy` requires ACP v1 `initialize` with `clientCapabilities.elicitation.form`:** if a client sends ACP v2 `initialize` (with `capabilities`), `agy` answers `protocolVersion: 1` without failing and skips `elicitation/create`, dumping questions as plain text instead. **[tested]** 1.6.4
