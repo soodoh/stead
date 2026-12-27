@@ -57,6 +57,7 @@ fn create_request(cwd: &str, title: Option<&str>) -> RequestBody {
         cwd: cwd.to_owned(),
         title: title.map(str::to_owned),
         options: None,
+        workspace: None,
     }
 }
 

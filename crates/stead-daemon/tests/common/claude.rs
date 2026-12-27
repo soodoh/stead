@@ -147,6 +147,7 @@ impl Follower {
             cwd: "/".to_owned(),
             title: None,
             options,
+            workspace: None,
         });
         match outcome(&client, request) {
             Outcome::Result(ResponseBody::ThreadCreated { thread }) => {

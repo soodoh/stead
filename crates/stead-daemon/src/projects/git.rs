@@ -742,7 +742,8 @@ fn kill_group(leader: &Child) {
     }
 }
 
-fn git_command(home: Option<&OsStr>) -> Command {
+/// A `git` that never asks for anything, with `home` as `HOME` when given.
+pub(crate) fn git_command(home: Option<&OsStr>) -> Command {
     let mut command = Command::new("git");
     command.stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
     for var in STRIPPED_GIT_ENV {

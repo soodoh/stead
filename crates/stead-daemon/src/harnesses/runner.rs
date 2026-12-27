@@ -50,7 +50,9 @@ use super::replacement::{self, Agenda, Replacement};
 use super::{Context, launch};
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
-use crate::database::{WriteTx, harness_sessions, holders, open_requests, outbox, threads};
+use crate::database::{
+    WriteTx, harness_sessions, holders, open_requests, outbox, threads, worktrees,
+};
 use crate::profile::Profiles;
 use crate::random;
 
@@ -197,9 +199,9 @@ impl Runner {
     /// Connects to the Thread's process and serves it.
     fn attempt(&self, progress: &mut Progress) -> Result<Attempt, Error> {
         let database = &self.context.database;
-        let (running, waiting) = database.read(|connection| {
+        let (running, is_due) = database.read(|connection| {
             if threads::get(connection, &self.thread_id)?.is_none() {
-                return Ok((None, Vec::new()));
+                return Ok((None, false));
             }
             let session = harness_sessions::current(connection, &self.thread_id)?;
             let running = match session.process {
@@ -208,7 +210,10 @@ impl Runner {
                 }
                 None => None,
             };
-            Ok((running, outbox::accepted(connection, &self.thread_id)?))
+            // Until its Worktree is set up, the Thread's messages wait.
+            let is_due = !outbox::accepted(connection, &self.thread_id)?.is_empty()
+                && !worktrees::holds_back(connection, &self.thread_id)?;
+            Ok((running, is_due))
         })?;
         let (process, end_if_gone) = match running {
             Some((holder, process)) => match HarnessAdapter::restore(&process.adapter_state) {
@@ -226,8 +231,11 @@ impl Runner {
                     return self.give_up(holder.id, socket, ProcessEnd::HolderLost, &error);
                 }
             },
-            None if waiting.is_empty() => return Ok(Attempt::Done),
+            None if !is_due => return Ok(Attempt::Done),
             None => {
+                if !self.bring_back_worktree()? {
+                    return Ok(Attempt::Done);
+                }
                 catch_up::check_thread(
                     &self.context.database,
                     &self.context.profiles,
@@ -278,6 +286,44 @@ impl Runner {
             writer.shutdown();
         }
         served
+    }
+
+    /// Makes the Thread's Worktree again before a launch, if it is missing. Returns whether the
+    /// launch can go on: the Worktree may have to be set up first, or the Thread log says why there
+    /// is none.
+    fn bring_back_worktree(&self) -> Result<bool, Error> {
+        let database = &self.context.database;
+        let Some(thread) = database.read(|connection| threads::get(connection, &self.thread_id))?
+        else {
+            return Ok(false);
+        };
+        let brought_back = {
+            let _holding_off = self.context.upgrader.hold_off();
+            let worktrees = &self.context.worktrees;
+            worktrees.bring_back(Some(&self.thread_id), Path::new(&thread.cwd))
+        };
+        if let Err(reason) = brought_back {
+            if self.is_stopping() {
+                return Ok(false);
+            }
+            let problem = format!("Stead couldn't start the Harness: {reason}");
+            ingest::fail_launch(&self.context, &self.thread_id, None, problem)?;
+            return Ok(false);
+        }
+        Ok(!database.read(|connection| worktrees::holds_back(connection, &self.thread_id))?)
+    }
+
+    /// Has the process replaced before its next Turn if the Worktree that it runs in is gone. It
+    /// can't use another one in the same place, and the next launch makes that.
+    fn replace_without_directory(&self) -> Result<(), Error> {
+        let database = &self.context.database;
+        let worktree =
+            database.read(|connection| worktrees::of_thread(connection, &self.thread_id))?;
+        if worktree.is_some_and(|worktree| !Path::new(&worktree.path).exists()) {
+            let thread_id = self.thread_id.clone();
+            database.write(move |tx| harness_sessions::mark_process_stale(tx, &thread_id))?;
+        }
+        Ok(())
     }
 
     /// Connects to a holder, giving one that isn't there `grace` to come up.
@@ -386,6 +432,7 @@ impl Runner {
                     .iter()
                     .any(|command| matches!(command.body, CommandBody::Prompt { .. }))
             {
+                self.replace_without_directory()?;
                 let _ = catch_up::check_thread(
                     &self.context.database,
                     &self.context.profiles,

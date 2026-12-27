@@ -53,6 +53,7 @@ use crate::profile::{ProfileSource, expand_home};
 use crate::random;
 use crate::settings::sections::{Harness as HarnessSettings, Terminal as TerminalSettings};
 use crate::upgrade::Upgrader;
+use crate::worktrees::{Worktrees, worktree_failed};
 
 mod open;
 mod parked;
@@ -96,6 +97,8 @@ pub struct Context {
     pub profiles: ProfileSource,
     /// Held off while a PTY holder is being spawned or restarted.
     pub upgrader: Arc<Upgrader>,
+    /// Makes a missing Worktree again that a Terminal is to open in.
+    pub worktrees: Arc<Worktrees>,
 }
 
 /// Parameters to spawn a new Terminal through a PTY holder.
@@ -130,8 +133,9 @@ pub struct SpawnTerminal {
 pub struct SpawnWorktreeSetup {
     /// The Project this Worktree belongs to.
     pub project_id: ProjectId,
-    /// The Thread whose Worktree is being set up.
-    pub thread_id: ThreadId,
+    /// The Thread whose Worktree is being set up, which gets the new Tab. Without one, the Terminal
+    /// is only among the Project's Open items.
+    pub thread_id: Option<ThreadId>,
     /// The Worktree's absolute directory on disk.
     pub cwd: PathBuf,
     /// The `worktree.setup_command` shell string, run via `<shell> -lc <command>`.
@@ -948,15 +952,19 @@ fn mark_incompatible(
 }
 
 impl Terminals {
-    /// Spawns a Worktree setup command as a non-ephemeral Terminal and opens it as a new Tab in
-    /// its Thread's Open items layout atomically.
+    /// Spawns a Worktree setup command as a non-ephemeral Terminal and, if a Thread is named, opens
+    /// it as a new Tab in that Thread's Open items layout atomically.
     pub fn spawn_worktree_setup(
         &self,
         request: SpawnWorktreeSetup,
     ) -> Result<TerminalRecord, RequestError> {
+        let placement = request
+            .thread_id
+            .is_some()
+            .then(|| TerminalPlacement::worktree_setup(request.tab_name));
         self.spawn(SpawnTerminal {
             project_id: Some(request.project_id),
-            thread_id: Some(request.thread_id),
+            thread_id: request.thread_id,
             cwd: request.cwd,
             kind: TerminalKind::Command,
             command: TerminalCommand::ShellCommand {
@@ -965,7 +973,7 @@ impl Terminals {
             ephemeral: false,
             on_exit: request.on_exit,
             size: request.size,
-            placement: Some(TerminalPlacement::worktree_setup(request.tab_name)),
+            placement,
             on_ended: request.on_ended,
         })
     }
@@ -1476,6 +1484,10 @@ impl Terminals {
         }
 
         let launch_cwd = PathBuf::from(&stored.launch_cwd);
+        let worktrees = &self.inner.context.worktrees;
+        if let Err(reason) = worktrees.bring_back(stored.thread_id.as_ref(), &launch_cwd) {
+            return self.record_outcome(key, now, Outcome::Error(worktree_failed(reason)));
+        }
         if !launch_cwd.is_absolute() || !launch_cwd.is_dir() {
             return self.record_outcome(
                 key,

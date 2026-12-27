@@ -2020,6 +2020,7 @@ impl App {
             cwd: directory,
             title: None,
             options: None,
+            workspace: None,
         });
         left.into_iter().chain([create]).collect()
     }

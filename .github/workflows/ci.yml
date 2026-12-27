@@ -90,6 +90,8 @@ jobs:
             crates/stead-daemon/src/terminals.rs
             crates/stead-daemon/src/upgrade
             crates/stead-daemon/src/upgrade.rs
+            crates/stead-daemon/src/worktrees
+            crates/stead-daemon/src/worktrees.rs
             crates/stead-daemon/tests/approvals_and_subagents.rs
             crates/stead-daemon/tests/catch_up.rs
             crates/stead-daemon/tests/common/process.rs
@@ -108,6 +110,7 @@ jobs:
             crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/terminals.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-daemon/tests/worktrees.rs
             crates/stead-fake-harness/src/mcp.rs
             crates/stead-fake-harness/tests/acp_wire.rs
             crates/stead-fake-harness/tests/claude_wire.rs

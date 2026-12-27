@@ -35,6 +35,7 @@ const SECRETS_NAME: &str = "secrets.json";
 /// Steady's log file name, in the state directory.
 const LOG_NAME: &str = "steady.log";
 /// Directory under runtime holding mode-`0600` `{file}` input files for running Terminals.
+const WORKTREES_DIR: &str = "worktrees";
 const TERMINAL_INPUTS_DIR: &str = "terminal-inputs";
 
 /// The environment variables that place Steady's directories.
@@ -165,6 +166,11 @@ impl Paths {
     /// Steady's log file. Rotated copies sit beside it as `steady.log.1`, `steady.log.2`, …
     pub fn log(&self) -> PathBuf {
         self.state.join(LOG_NAME)
+    }
+
+    /// Where Worktrees go, unless `worktree.dir` says otherwise.
+    pub fn worktrees(&self) -> PathBuf {
+        self.data.join(WORKTREES_DIR)
     }
 
     /// Directory inside Steady's runtime directory for mode-`0600` `{file}` input files passed to

@@ -1309,6 +1309,7 @@ fn thread_index_tracks_titles_commands_usage_limits_projects_and_startup_backfil
             cwd: "/".to_owned(),
             title: Some("User Title".to_owned()),
             options: None,
+            workspace: None,
         }),
     )
     else {
@@ -1345,6 +1346,7 @@ fn thread_index_tracks_titles_commands_usage_limits_projects_and_startup_backfil
             cwd: repo_str.clone(),
             title: None,
             options: None,
+            workspace: None,
         }),
     )
     else {

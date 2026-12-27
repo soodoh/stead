@@ -285,6 +285,7 @@ fn create_thread(client: &Client, cwd: &Path) -> Thread {
             cwd: cwd.to_str().unwrap().to_owned(),
             title: None,
             options: Default::default(),
+            workspace: None,
         },
     ) else {
         panic!("expected ThreadCreated");

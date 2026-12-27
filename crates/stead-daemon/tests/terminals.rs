@@ -102,6 +102,7 @@ fn create_thread(client: &Client, cwd: &Path) -> ThreadId {
         cwd: cwd.to_string_lossy().into_owned(),
         title: Some("terminal test".to_owned()),
         options: None,
+        workspace: None,
     });
     match outcome(client, request) {
         Outcome::Result(ResponseBody::ThreadCreated { thread }) => thread.id,

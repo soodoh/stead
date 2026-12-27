@@ -73,7 +73,9 @@ pub enum ThreadState {
     WaitingOnUser,
     /// The Harness reached a usage limit and waits for it to reset.
     WaitingForReset,
-    /// The Worktree setup command failed.
+    /// The Worktree setup command failed. No Turn starts until the user has it
+    /// [retried](crate::request::RequestBody::ThreadSetupRetry) or
+    /// [passed over](crate::request::RequestBody::ThreadSetupContinue).
     SetupFailed,
     /// A Turn was interrupted before it finished.
     Interrupted,
@@ -216,6 +218,33 @@ pub struct ThreadOptions {
     /// Whether the Thread is in plan mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_mode: Option<bool>,
+}
+
+/// Where a new Thread works.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkspaceStrategy {
+    /// In the Project's own checkout: in the `cwd` itself, unless that is in a Worktree.
+    Checkout,
+    /// In a new Worktree of the Project.
+    NewWorktree {
+        /// The ref it starts from, such as `main`. Without this, it is the default branch of
+        /// `origin`, or else what the Project's checkout is on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        /// What to name its branch after. The branch becomes `<prefix>/<slug>-<4 hex digits>`,
+        /// with `worktree.branch_prefix`. Without this it is named after the Thread's title, and
+        /// `<prefix>/<hex digits>` until the Thread has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+    /// In a Worktree that is there already. One that Steady made may be missing from the disk:
+    /// Steady makes it again from its branch.
+    ExistingWorktree {
+        /// The Worktree's directory: an absolute path on the Environment.
+        path: String,
+    },
 }
 
 /// The longest name of a model or an effort level, in bytes of UTF-8: 1 KiB.

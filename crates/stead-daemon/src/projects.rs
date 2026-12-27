@@ -70,8 +70,8 @@ pub struct ProjectContext {
     pub upgrader: Arc<Upgrader>,
 }
 
-/// The `project_clone` requests under way. A repeat of one, on another connection, waits for it
-/// and gets its outcome, and root discovery skips any active clone's destination until the clone
+/// The `project_clone` and `thread_create` requests under way. A repeat of one, on another
+/// connection, waits for it and gets its outcome, and root discovery skips any active clone's destination until the clone
 /// finishes registering its Project.
 #[derive(Default)]
 pub struct Clones {
@@ -82,13 +82,15 @@ pub struct Clones {
 }
 
 impl Clones {
-    /// Cuts short every clone, those that begin later too, because Steady is stopping. None
-    /// records its outcome, so the client's next try clones again.
+    /// Cuts short every clone and every Worktree that is being made, those that begin later too,
+    /// because Steady is stopping. None records its outcome, so the client's next try starts
+    /// again.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
     }
 
-    fn is_stopping(&self) -> bool {
+    /// Whether Steady is stopping.
+    pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
 
@@ -109,7 +111,9 @@ impl Clones {
         }
     }
 
-    fn begin(&self, key: DedupeKey) -> Cloning<'_> {
+    /// Waits for any earlier copy of the request `key`, and keeps later ones waiting until what it
+    /// returns is dropped.
+    pub(crate) fn begin(&self, key: DedupeKey) -> Cloning<'_> {
         let under_way = self
             .under_way
             .lock()
@@ -146,7 +150,7 @@ impl Drop for CloneTarget<'_> {
 }
 
 /// One of the [`Clones`], until it is dropped.
-struct Cloning<'a> {
+pub(crate) struct Cloning<'a> {
     clones: &'a Clones,
     key: DedupeKey,
 }
