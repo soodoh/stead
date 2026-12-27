@@ -1,7 +1,8 @@
 //! Checks a value against a JSON Schema and returns every mismatch with its JSON path.
 //!
-//! This is the one validator behind the `s` builder's `check()` in the `stead` module and Steady's
-//! own checks of agent output and Workflow payloads, so they can't disagree.
+//! This is the one validator behind the `s` builder's `check()` in the `stead` module and
+//! [`validate`], which Steady checks agent output and Workflow payloads with, so they can't
+//! disagree.
 //!
 //! It knows the keywords `s` exports (`type`, `const`, `enum`, `anyOf`, `properties`, `required`,
 //! `additionalProperties` and `items`) and ignores annotations. Any other keyword is a
@@ -54,8 +55,9 @@ impl std::error::Error for SchemaError {}
 /// Returns every mismatch between `value` and `schema`, so an empty list means the value fits.
 ///
 /// Where a value fits no branch of an `anyOf`, the mismatches are those of the one branch of the
-/// value's type, told apart by its literal properties when several objects are possible. When
-/// more than one branch is still possible, each one's mismatches are listed as `option N`.
+/// value's type. Several objects are told apart by a property that each fixes to literals, such
+/// as `status`. When more than one branch is still possible, each one's mismatches are listed as
+/// `option N`.
 ///
 /// # Errors
 ///
@@ -97,6 +99,7 @@ fn check_usable(schema: &Value, location: &str) -> Result<(), SchemaError> {
             "properties" => match argument.as_object() {
                 Some(properties) => {
                     for (name, property) in properties {
+                        let name = name.replace('~', "~0").replace('/', "~1");
                         check_usable(property, &format!("{location}/{name}"))?;
                     }
                     true
@@ -139,12 +142,12 @@ fn mismatch(path: &str, message: impl Into<String>) -> Mismatch {
     }
 }
 
-/// A value that isn't `expected`. Its type is named too when the type itself is wrong.
-fn unexpected(path: &str, expected: String, value: &Value, right_kind: bool) -> Mismatch {
-    if right_kind {
-        mismatch(path, format!("expected {expected}"))
-    } else {
-        mismatch(path, format!("expected {expected}, got {}", kind(value)))
+/// A value that isn't `expected`. `wrong_type` names the value's type when the type itself is
+/// what's wrong.
+fn unexpected(path: &str, expected: String, wrong_type: Option<&Value>) -> Mismatch {
+    match wrong_type {
+        Some(value) => mismatch(path, format!("expected {expected}, got {}", kind(value))),
+        None => mismatch(path, format!("expected {expected}")),
     }
 }
 
@@ -156,17 +159,18 @@ fn collect(schema: &Value, value: &Value, path: &str, found: &mut Vec<Mismatch>)
         return;
     };
     if !type_allows(object, value) {
-        found.push(unexpected(path, expectation(schema), value, false));
+        found.push(unexpected(path, expectation(schema), Some(value)));
         return;
     }
     if let Some(literals) = literals(object)
         && !literals.iter().any(|literal| json_eq(literal, value))
     {
         let right_kind = literals.iter().any(|literal| kind(literal) == kind(value));
-        found.push(unexpected(path, expectation(schema), value, right_kind));
+        let wrong_type = (!right_kind).then_some(value);
+        found.push(unexpected(path, expectation(schema), wrong_type));
         return;
     }
-    if let Some(branches) = object.get("anyOf").and_then(Value::as_array) {
+    if let Some(branches) = any_of(object) {
         collect_union(branches, value, path, found);
     }
     match value {
@@ -242,15 +246,23 @@ fn collect_union(branches: &[Value], value: &Value, path: &str, found: &mut Vec<
 
     if possible.iter().all(|(_, branch, _)| is_literal(branch)) {
         let expected = alternatives(branches.iter());
-        found.push(unexpected(path, expected, value, !possible.is_empty()));
+        let wrong_type = possible.is_empty().then_some(value);
+        found.push(unexpected(path, expected, wrong_type));
         return;
     }
 
-    if possible
-        .iter()
-        .any(|(_, branch, _)| !ruled_out(branch, value))
-    {
-        possible.retain(|(_, branch, _)| !ruled_out(branch, value));
+    // Each discriminator narrows the branches, unless the value matches none of its literals.
+    let branches: Vec<&Value> = possible.iter().map(|(_, branch, _)| *branch).collect();
+    for name in discriminators(&branches) {
+        let Some(member) = value.get(name) else {
+            continue;
+        };
+        let matches = |branch: &Value| {
+            property(branch, name).is_some_and(|tag| mismatches(tag, member, "$").is_empty())
+        };
+        if possible.iter().any(|(_, branch, _)| matches(branch)) {
+            possible.retain(|(_, branch, _)| matches(branch));
+        }
     }
     if let [(_, _, rejected)] = possible.as_mut_slice() {
         found.append(rejected);
@@ -273,24 +285,36 @@ fn admits_kind(schema: &Value, value: &Value) -> bool {
     type_allows(object, value)
         && literals(object)
             .is_none_or(|literals| literals.iter().any(|literal| kind(literal) == kind(value)))
-        && object
-            .get("anyOf")
-            .and_then(Value::as_array)
+        && any_of(object)
             .is_none_or(|branches| branches.iter().any(|branch| admits_kind(branch, value)))
 }
 
-/// Whether one of an object schema's literal properties says the value was meant for another
-/// branch, such as `status: s.literal("done")` against `{"status": "failed"}`.
-fn ruled_out(schema: &Value, value: &Value) -> bool {
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return false;
+/// The properties that every branch fixes to literals, such as `status: s.literal("done")` in one
+/// and `status: s.literal("failed")` in another.
+fn discriminators<'a>(branches: &[&'a Value]) -> Vec<&'a str> {
+    let Some(first) = branches
+        .first()
+        .and_then(|branch| branch.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
     };
-    properties.iter().any(|(name, property)| {
-        is_literal(property)
-            && value
-                .get(name)
-                .is_some_and(|member| !mismatches(property, member, "$").is_empty())
-    })
+    first
+        .keys()
+        .map(String::as_str)
+        .filter(|name| {
+            branches.iter().all(|branch| {
+                property(branch, name)
+                    .and_then(Value::as_object)
+                    .and_then(literals)
+                    .is_some()
+            })
+        })
+        .collect()
+}
+
+fn property<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
+    schema.get("properties")?.get(name)
 }
 
 /// Whether `schema` accepts only fixed values.
@@ -298,10 +322,7 @@ fn is_literal(schema: &Value) -> bool {
     schema.as_object().is_some_and(|object| {
         literals(object).is_some()
             || object.get("type").and_then(Value::as_str) == Some("null")
-            || object
-                .get("anyOf")
-                .and_then(Value::as_array)
-                .is_some_and(|branches| branches.iter().all(is_literal))
+            || any_of(object).is_some_and(|branches| branches.iter().all(is_literal))
     })
 }
 
@@ -313,6 +334,13 @@ fn literals(schema: &Map<String, Value>) -> Option<&[Value]> {
             .and_then(Value::as_array)
             .map(Vec::as_slice),
     }
+}
+
+fn any_of(schema: &Map<String, Value>) -> Option<&[Value]> {
+    schema
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
 }
 
 fn type_allows(schema: &Map<String, Value>, value: &Value) -> bool {
@@ -338,10 +366,7 @@ fn alternatives<'a>(schemas: impl Iterator<Item = &'a Value>) -> String {
         let object = schema.as_object();
         if let Some(literals) = object.and_then(literals) {
             literals.iter().for_each(|one| push(one.to_string()));
-        } else if let Some(branches) = object
-            .and_then(|object| object.get("anyOf"))
-            .and_then(Value::as_array)
-        {
+        } else if let Some(branches) = object.and_then(any_of) {
             branches.iter().for_each(|branch| add(branch, names));
         } else {
             match object.and_then(|object| object.get("type")) {

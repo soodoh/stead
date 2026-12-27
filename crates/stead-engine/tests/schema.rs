@@ -1,46 +1,48 @@
 use std::fs;
 
 use serde_json::{Value, json};
-use stead_engine::{Mismatch, load_folder, validate};
+use stead_engine::{Mismatch, WorkflowDefinition, load_folder, validate};
 use tempfile::tempdir;
 
-/// Loads a workflow file that imports `s`, and returns what `expression` evaluated to. It's read
-/// back through the Workflow's `payload` JSON Schema.
-async fn eval(expression: &str) -> Value {
+/// Loads `source` as the only workflow file, and returns its definition.
+async fn load(source: &str) -> WorkflowDefinition {
     let dir = tempdir().unwrap();
-    let source = format!(
+    fs::write(dir.path().join("probe.ts"), source).unwrap();
+    let loaded = load_folder(dir.path()).await.expect("folder should load");
+    loaded
+        .workflow("probe")
+        .expect("probe workflow")
+        .definition
+        .clone()
+}
+
+/// Returns what `expression`, which may use `s`, evaluated to in a workflow file. It's read back
+/// through the Workflow's `payload` JSON Schema.
+async fn eval(expression: &str) -> Value {
+    let definition = load(&format!(
         r#"
 import {{ s, workflow }} from "stead";
 const result = {expression};
 export default workflow("probe", {{ payload: {{ toJSONSchema: () => ({{ result }}) }} }}, async () => {{}});
 "#
-    );
-    fs::write(dir.path().join("probe.ts"), source).unwrap();
-    let loaded = load_folder(dir.path()).await.expect("folder should load");
-    let payload = loaded
-        .workflow("probe")
-        .expect("probe workflow")
-        .definition
-        .payload
-        .clone()
-        .expect("payload schema");
-    payload["result"].clone()
+    ))
+    .await;
+    definition.payload.expect("payload schema")["result"].clone()
 }
 
 #[tokio::test]
 async fn a_workflow_takes_s_schemas_for_its_payload_and_return_value() {
-    let dir = tempdir().unwrap();
-    let source = r#"
+    let definition = load(
+        r#"
 import { s, workflow } from "stead";
 export default workflow(
-    "triage",
+    "probe",
     { payload: s.object({ issue: s.string() }), returns: s.literal("done") },
     async () => "done",
 );
-"#;
-    fs::write(dir.path().join("triage.ts"), source).unwrap();
-    let loaded = load_folder(dir.path()).await.expect("folder should load");
-    let definition = &loaded.workflow("triage").expect("triage").definition;
+"#,
+    )
+    .await;
     assert_eq!(
         definition.payload,
         Some(json!({
@@ -220,6 +222,34 @@ async fn a_union_that_cannot_tell_its_branch_lists_each_one() {
 }
 
 #[tokio::test]
+async fn only_a_literal_every_branch_has_tells_a_union_which_one_was_meant() {
+    // `on` is a literal in one branch only, so it rules neither out.
+    let schema = r#"s.union(
+        s.object({ kind: s.literal("a"), on: s.literal(true) }),
+        s.object({ kind: s.string(), n: s.number() }),
+    )"#;
+    assert_eq!(
+        mismatches(schema, &json!({ "kind": "a", "on": false })).await,
+        expected(&[
+            ("$", "matches none of the allowed schemas"),
+            ("$.on", "option 1: expected true"),
+            ("$.n", "option 2: required property is missing"),
+            ("$.on", "option 2: unexpected property"),
+        ])
+    );
+
+    // A literal every branch has still picks one when another literal is wrong in all of them.
+    let schema = r#"s.union(
+        s.object({ kind: s.literal("a"), v: s.literal(1) }),
+        s.object({ kind: s.literal("b"), v: s.literal(1) }),
+    )"#;
+    assert_eq!(
+        mismatches(schema, &json!({ "kind": "a", "v": 2 })).await,
+        expected(&[("$.v", "expected 1")])
+    );
+}
+
+#[tokio::test]
 async fn s_exports_json_schema_for_every_constructor() {
     let schema = eval(
         r#"s.object({
@@ -274,6 +304,12 @@ async fn check_reads_a_value_the_way_it_is_stored() {
             s.string().check(undefined),
             s.number().check(NaN),
             s.string().check("\ud800"),
+            s.record(s.number()).check({ "\ud800": 1 }),
+            s.object({ "\udc00": s.literal("\ud800") }).check({ "\udc00": "\ud800" }),
+            s.string().check("\\ud800 😀"),
+            s.nullable(s.unknown()).check(undefined),
+            s.union(s.string(), s.unknown()).check(undefined),
+            s.record(s.number()).check({ "\\ud800": "1" }),
         ]"#,
     )
     .await;
@@ -286,6 +322,12 @@ async fn check_reads_a_value_the_way_it_is_stored() {
             [{ "path": "$", "message": "expected a JSON value" }],
             [{ "path": "$", "message": "expected number, got null" }],
             [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [{ "path": r#"$["\\ud800"]"#, "message": "expected number, got string" }],
         ])
     );
 }
@@ -351,6 +393,11 @@ fn validate_refuses_a_schema_it_cannot_fully_check() {
             json!({ "anyOf": [{ "type": "string" }, { "$ref": "#" }] }),
             "#/anyOf/1",
             "unsupported keyword `$ref`",
+        ),
+        (
+            json!({ "properties": { "a/b~c": 1 } }),
+            "#/properties/a~1b~0c",
+            "a schema must be an object or a boolean",
         ),
         (json!({ "type": "integr" }), "#", "malformed `type`"),
         (json!({ "anyOf": [] }), "#", "malformed `anyOf`"),

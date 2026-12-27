@@ -20,15 +20,21 @@ function assertNonEmptyString(value, label) {
 	}
 }
 
-// `s` only builds JSON Schemas. `findMismatches` is the engine's validator, the same one that
-// checks agent output, so a schema accepts the same values on both sides.
+// `s` only builds JSON Schemas. `findMismatches` is the engine's Rust validator, so a schema
+// accepts the same values in a workflow and in Steady.
 function createSchemaBuilder(findMismatches) {
 	const schemas = new WeakSet();
 	const optionals = new WeakSet();
+	const anythings = new WeakSet();
 
-	// A string cut through a surrogate pair isn't valid JSON text for the validator.
-	function wellFormed(_key, value) {
-		return typeof value === "string" ? value.toWellFormed() : value;
+	// A string cut through a surrogate pair stringifies to a lone `\udXXX` escape, which the
+	// validator's parser refuses, so it becomes the replacement character. Paired surrogates
+	// are never escaped.
+	function validatorJson(value) {
+		return JSON.stringify(value)?.replace(
+			/\\(?:(u[dD][89a-fA-F][0-9a-fA-F]{2})|.)/g,
+			(match, lone) => (lone ? "\\ufffd" : match),
+		);
 	}
 
 	function build(toJSONSchema, { optional = false, anything = false } = {}) {
@@ -39,17 +45,20 @@ function createSchemaBuilder(findMismatches) {
 				if (value === undefined && (optional || anything)) {
 					return [];
 				}
-				const json = JSON.stringify(value, wellFormed);
+				const json = validatorJson(value);
 				if (json === undefined) {
 					return [{ path: "$", message: "expected a JSON value" }];
 				}
-				const schemaJson = JSON.stringify(toJSONSchema());
+				const schemaJson = validatorJson(toJSONSchema());
 				return JSON.parse(findMismatches(schemaJson, json));
 			},
 		});
 		schemas.add(schema);
 		if (optional) {
 			optionals.add(schema);
+		}
+		if (anything) {
+			anythings.add(schema);
 		}
 		return schema;
 	}
@@ -61,7 +70,7 @@ function createSchemaBuilder(findMismatches) {
 	}
 
 	// JSON Schema can only say that an object's property may be left out.
-	function assertRequired(value, label) {
+	function assertNotOptional(value, label) {
 		assertSchema(value, label);
 		if (optionals.has(value)) {
 			throw new TypeError(
@@ -115,12 +124,12 @@ function createSchemaBuilder(findMismatches) {
 	}
 
 	function array(item) {
-		assertRequired(item, "s.array() item");
+		assertNotOptional(item, "s.array() item");
 		return build(() => ({ type: "array", items: item.toJSONSchema() }));
 	}
 
 	function record(value) {
-		assertRequired(value, "s.record() value");
+		assertNotOptional(value, "s.record() value");
 		return build(() => ({
 			type: "object",
 			additionalProperties: value.toJSONSchema(),
@@ -132,11 +141,12 @@ function createSchemaBuilder(findMismatches) {
 			throw new TypeError("s.union() needs at least one schema");
 		}
 		for (const option of options) {
-			assertRequired(option, "s.union() option");
+			assertNotOptional(option, "s.union() option");
 		}
-		return build(() => ({
-			anyOf: options.map((option) => option.toJSONSchema()),
-		}));
+		return build(
+			() => ({ anyOf: options.map((option) => option.toJSONSchema()) }),
+			{ anything: options.some((option) => anythings.has(option)) },
+		);
 	}
 
 	function optional(inner) {
@@ -145,8 +155,10 @@ function createSchemaBuilder(findMismatches) {
 	}
 
 	function nullable(inner) {
-		assertRequired(inner, "s.nullable() argument");
-		return build(() => ({ anyOf: [inner.toJSONSchema(), { type: "null" }] }));
+		assertNotOptional(inner, "s.nullable() argument");
+		return build(() => ({ anyOf: [inner.toJSONSchema(), { type: "null" }] }), {
+			anything: anythings.has(inner),
+		});
 	}
 
 	return Object.freeze({
