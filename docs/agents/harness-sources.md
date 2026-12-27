@@ -90,7 +90,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
   ```sh
   dir=$(mktemp -d)
   cp "$(mise which agy)" "$dir/agy"
-  env -i PATH="$PATH" HOME="$(mktemp -d)" AGY_CLI_DISABLE_AUTO_UPDATE=true "$dir/agy" --version
+  (cd "$dir" && env -i PATH="$PATH" HOME="$(mktemp -d)" AGY_CLI_DISABLE_AUTO_UPDATE=true ./agy --version)
   ```
 
 - **No login** (1.5.31, 1.6.4): in a throwaway `HOME`, write `{"modelProvider":"gemini","auth":{"type":"gemini-api-key"}}` to `.gemini/antigravity-cli/settings.json`, set any `GEMINI_API_KEY`, and point `GOOGLE_GEMINI_BASE_URL` at a local server that answers `streamGenerateContent` with SSE. A request without `tools` only asks for a title.
