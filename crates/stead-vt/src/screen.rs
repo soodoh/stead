@@ -195,7 +195,7 @@ impl Emulator {
 
     /// Reads the screen, and which of its rows changed since the last read.
     ///
-    /// Every row is read when there was output or a resize since then, which takes about a
+    /// Every row is read when there was output, a resize or a scroll since then, which takes about a
     /// millisecond for a screen of 200 by 60. Otherwise there is nothing to do. So call this once
     /// for each frame, not after each [`Self::feed`].
     pub fn read_screen(&mut self) -> Result<&Screen, Error> {

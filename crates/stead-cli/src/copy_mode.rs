@@ -1,5 +1,5 @@
-//! Copy mode as a state machine: keys go in; the cursor, what of the lines is on the screen, the
-//! selection, the search and [`Outcome`]s come out.
+//! Copy mode as a state machine: keys and places the mouse is at go in; the cursor, what of the
+//! lines is on the screen, the selection, the search and [`Outcome`]s come out.
 //!
 //! It works on any [`LineSource`], such as a Terminal's scrollback and screen or the rows of a
 //! conversation. The lines must stay as they are while it is on. Nothing here touches a terminal
@@ -517,10 +517,27 @@ impl CopyMode {
         }
     }
 
-    /// Selects this much of what is at `at`, which takes the cursor to its end.
+    /// Whether `at` is on nothing: below the last line, or right of the text of its line.
+    pub fn is_blank_at(&self, source: &dyn LineSource, at: Position) -> bool {
+        at.line >= source.line_count() || {
+            let line = source.line(at.line);
+            line.wraps.is_none() && at.column >= line.width()
+        }
+    }
+
+    /// Selects this much of what is at `at`, which takes the cursor to its end. Nothing is there
+    /// for a word right of a line's text, nor for a line below the last one.
     pub fn select_at(&mut self, source: &dyn LineSource, at: Position, unit: Unit) {
+        let is_nothing = match unit {
+            Unit::Character => false,
+            Unit::Word => self.is_blank_at(source, at),
+            Unit::Line => at.line >= source.line_count(),
+        };
         self.go_to(source, at);
         self.selection = None;
+        if is_nothing {
+            return;
+        }
         match unit {
             Unit::Character => self.select(Shape::Characters),
             Unit::Word => {

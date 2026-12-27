@@ -14,7 +14,7 @@ use stead_vt::MouseTracking;
 use super::outline::Move;
 use super::popup::{Choice, PickerKind};
 use super::sidebar::Entry;
-use super::{App, CopySource, Effect, Focus, PaneState, Toggle};
+use super::{App, CopySource, Effect, Focus, Toggle};
 use crate::config::View;
 use crate::copy_mode::{Outcome, Position as LinePosition, Unit};
 use crate::geometry::{Border, Pane};
@@ -79,6 +79,14 @@ const CLICK_TIME: Duration = Duration::from_millis(500);
 /// goes on.
 const DRAG_REACH: u32 = 1000;
 
+/// What of the conversation a press is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pressed {
+    Text,
+    /// A row that opens a block or folds it.
+    Toggle,
+}
+
 /// A press of the left button on what can be selected, which lasts until the button is up.
 #[derive(Debug)]
 pub(super) struct Selecting {
@@ -88,8 +96,19 @@ pub(super) struct Selecting {
     unit: Unit,
     /// Whether the press opened or folded a block, which a drag takes back.
     has_toggled: bool,
-    /// Once something is selected, whether the mouse started copy mode for that.
-    started: Option<bool>,
+    /// The line it was pressed on, if that was on nothing there.
+    blank_line: Option<usize>,
+    /// Once something is selected, the copy mode that it is in.
+    in_copy_mode: Option<Entered>,
+}
+
+/// Which copy mode a selection is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entered {
+    /// One that was on already.
+    Before,
+    /// One that the mouse started, which ends with the selection.
+    ByMouse,
 }
 
 /// The last press on what can be selected.
@@ -124,7 +143,7 @@ impl App {
                 }
                 if button == MouseButton::Left {
                     if self.selecting.is_some() {
-                        self.drag_selection(at);
+                        return self.drag_selection(at);
                     } else {
                         return self.drag_border(at).into_iter().collect();
                     }
@@ -138,8 +157,8 @@ impl App {
                     return self.send_mouse(&terminal, mouse);
                 }
                 if button == MouseButton::Left {
-                    if let Some(selecting) = self.selecting.take() {
-                        return self.end_selection(selecting, at);
+                    if self.selecting.is_some() {
+                        return self.end_selection(at);
                     }
                     return self.drop_border(at).into_iter().collect();
                 }
@@ -155,27 +174,31 @@ impl App {
         // A click that gives a Pane the focus is not its program's.
         let had_focus = terminal.is_some() && terminal.as_ref() == self.focused_terminal();
         let mut effects = Vec::new();
+        // Its release never came, if it is still held.
+        if let Some(press) = &mut self.program_press {
+            press.buttons.retain(|it| *it != button);
+        }
         if button == MouseButton::Left {
             self.notice = None;
             self.quit_asked = None;
             self.resizing = false;
             self.drag = None;
-            self.program_press = None;
-            self.selecting = None;
+            effects.extend(self.cancel_selection());
             let hit = render::hit(&self.view(), self.size, at);
             // Only now, since what is under the search moves up when that goes.
             self.page_state.is_searching = false;
-            let on_conversation = match hit {
-                Some(Hit::Conversation | Hit::Block(_)) => Some(false),
-                Some(Hit::OpenOrFold(_)) => Some(true),
+            let pressed = match &hit {
+                Some(Hit::Conversation | Hit::Block(_)) => Some(Pressed::Text),
+                // A Subagent's row leaves for its View.
+                Some(Hit::OpenOrFold(block)) if !self.is_subagent(block) => Some(Pressed::Toggle),
                 _ => None,
             };
             match hit {
                 Some(Hit::Border(border, pane)) => self.grab_border(border, pane, at),
-                Some(hit) => effects = self.click(hit),
+                Some(hit) => effects.extend(self.click(hit)),
                 None => {}
             }
-            self.start_selecting(mouse, terminal.as_ref(), on_conversation);
+            self.start_selecting(mouse, terminal.as_ref(), pressed);
         }
         if let Some(terminal) = terminal.filter(|it| had_focus && self.wants_mouse(it, mouse)) {
             match &mut self.program_press {
@@ -195,13 +218,12 @@ impl App {
 
     /// Takes a press of the left button on a Terminal's screen or on the conversation, which may
     /// begin a selection. A second one at once selects the word there, and a third the line.
-    /// `on_conversation` says whether it is on the conversation, and if so whether it opened or
-    /// folded a block.
+    /// `pressed` is what of the conversation it is on, if it is on that.
     fn start_selecting(
         &mut self,
         mouse: MouseEvent,
         terminal: Option<&TerminalId>,
-        on_conversation: Option<bool>,
+        pressed: Option<Pressed>,
     ) {
         let at = Position::new(mouse.column, mouse.row);
         let on = match terminal {
@@ -210,11 +232,11 @@ impl App {
                 Some(CopySource::Terminal(id.clone()))
             }
             Some(_) => None,
-            None => on_conversation
-                .and(Some(CopySource::Conversation))
-                .filter(|on| render::copy_mode_area(&self.view(), self.size, on).contains(at)),
+            None => pressed
+                .map(|_| CopySource::Conversation)
+                .filter(|on| render::area_of(&self.view(), self.size, on).contains(at)),
         };
-        let has_toggled = on_conversation == Some(true);
+        let has_toggled = pressed == Some(Pressed::Toggle);
         let before = self.last_click.take();
         let Some(on) = on else {
             return;
@@ -243,31 +265,53 @@ impl App {
             at,
             unit,
             has_toggled,
-            started: None,
+            blank_line: None,
+            in_copy_mode: None,
         };
         if unit != Unit::Character {
-            selecting.started = self.select_from(&selecting);
+            self.select_from(&mut selecting);
         }
         self.selecting = Some(selecting);
     }
 
     /// Selects from where the button was pressed, in copy mode, which it starts if it is not on
-    /// already. Returns whether it did so, or `None` if there is nothing to select.
-    fn select_from(&mut self, selecting: &Selecting) -> Option<bool> {
+    /// already. It does neither where there is nothing to select.
+    fn select_from(&mut self, selecting: &mut Selecting) {
         let on = &selecting.on;
         let is_on = self.copying.as_ref().is_some_and(|it| it.on == *on);
-        if !is_on && !self.enter_copy_mode(on.clone(), self.focus, DRAG_REACH) {
-            return None;
+        if !is_on && !self.enter_copy_mode(on.clone(), self.focus, Some(DRAG_REACH)) {
+            return;
         }
-        let at = self.place_of(on, selecting.at)?;
-        let copying = self.copying.as_mut()?;
+        let Some(at) = self.place_of(on, selecting.at) else {
+            return;
+        };
+        let Some(copying) = &mut self.copying else {
+            return;
+        };
+        let is_blank = copying.mode.is_blank_at(&*copying.lines, at);
+        selecting.blank_line = is_blank.then_some(at.line);
         copying.mode.select_at(&*copying.lines, at, selecting.unit);
-        Some(!is_on)
+        selecting.in_copy_mode = Some(if is_on {
+            Entered::Before
+        } else {
+            Entered::ByMouse
+        });
+    }
+
+    /// Drops the selection that the button holds, and the copy mode that the mouse started for it.
+    fn cancel_selection(&mut self) -> Vec<Effect> {
+        let selecting = self.selecting.take();
+        let ours = selecting.filter(|it| it.in_copy_mode == Some(Entered::ByMouse));
+        let is_on = |on| self.copying.as_ref().is_some_and(|it| it.on == on);
+        if ours.is_some_and(|it| is_on(it.on)) {
+            return self.carry_out_copy_mode(vec![Outcome::Leave]);
+        }
+        Vec::new()
     }
 
     /// The place in copy mode's lines of what is at `at` on the screen, or nearest to it.
     fn place_of(&self, on: &CopySource, at: Position) -> Option<LinePosition> {
-        let area = render::copy_mode_area(&self.view(), self.size, on);
+        let area = render::area_of(&self.view(), self.size, on);
         let copying = self.copying.as_ref().filter(|it| it.on == *on)?;
         if area.is_empty() {
             return None;
@@ -278,24 +322,24 @@ impl App {
     }
 
     /// Takes the end of the selection to where the mouse is now.
-    fn drag_selection(&mut self, at: Position) {
+    fn drag_selection(&mut self, at: Position) -> Vec<Effect> {
         // What has come over it meanwhile takes the mouse.
         if self.popup.is_some() {
-            self.selecting = None;
+            return self.cancel_selection();
         }
         let Some(mut selecting) = self.selecting.take() else {
-            return;
+            return Vec::new();
         };
         self.last_click = None;
         // A word or a line stays as it is.
         if selecting.unit == Unit::Character {
-            if selecting.started.is_none() && at != selecting.at {
+            if selecting.in_copy_mode.is_none() && at != selecting.at {
                 if std::mem::take(&mut selecting.has_toggled) {
                     self.open_or_fold_block();
                 }
-                selecting.started = self.select_from(&selecting);
+                self.select_from(&mut selecting);
             }
-            if selecting.started.is_some()
+            if selecting.in_copy_mode.is_some()
                 && let Some(to) = self.place_of(&selecting.on, at)
                 && let Some(copying) = &mut self.copying
             {
@@ -303,11 +347,18 @@ impl App {
             }
         }
         self.selecting = Some(selecting);
+        Vec::new()
     }
 
     /// Copies what is selected once the button is up, and leaves copy mode.
-    fn end_selection(&mut self, selecting: Selecting, at: Position) -> Vec<Effect> {
-        let Some(entered) = selecting.started else {
+    fn end_selection(&mut self, at: Position) -> Vec<Effect> {
+        if self.popup.is_some() {
+            return self.cancel_selection();
+        }
+        let Some(selecting) = self.selecting.take() else {
+            return Vec::new();
+        };
+        let Some(entered) = selecting.in_copy_mode else {
             return Vec::new();
         };
         let is_dragged = selecting.unit == Unit::Character;
@@ -317,12 +368,24 @@ impl App {
         let Some(copying) = copying else {
             return Vec::new();
         };
+        // A drag from nothing to nothing on the same line selects nothing.
+        let is_nothing = to.is_some_and(|to| {
+            let last = copying.lines.line_count().saturating_sub(1);
+            selecting
+                .blank_line
+                .is_some_and(|line| line.min(last) == to.line.min(last))
+                && copying.mode.is_blank_at(&*copying.lines, to)
+        });
         if let Some(to) = to {
             copying.mode.drag_to(&*copying.lines, to);
         }
-        let mut outcomes = copying.mode.copy_selection(&*copying.lines);
+        let mut outcomes = if is_nothing {
+            Vec::new()
+        } else {
+            copying.mode.copy_selection(&*copying.lines)
+        };
         // One that the mouse started ends even with nothing to copy.
-        if entered && !outcomes.contains(&Outcome::Leave) {
+        if entered == Entered::ByMouse && !outcomes.contains(&Outcome::Leave) {
             outcomes.push(Outcome::Leave);
         }
         self.carry_out_copy_mode(outcomes)
@@ -350,7 +413,7 @@ impl App {
         };
         !mouse.modifiers.contains(KeyModifiers::SHIFT)
             && self.focused_terminal() == Some(id)
-            && !matches!(self.view().pane_state(id), PaneState::Ended { .. })
+            && !self.shows_as_ended(id)
             && self
                 .view()
                 .copying_on(&CopySource::Terminal(id.clone()))
@@ -372,7 +435,7 @@ impl App {
     /// that were held back from it. One outside the Terminal's View is at its edge.
     fn send_mouse(&mut self, id: &TerminalId, mouse: MouseEvent) -> Vec<Effect> {
         let on = CopySource::Terminal(id.clone());
-        let area = render::copy_mode_area(&self.view(), self.size, &on);
+        let area = render::area_of(&self.view(), self.size, &on);
         if area.is_empty() {
             return Vec::new();
         }
@@ -398,7 +461,7 @@ impl App {
             self.scroll_copy_mode(lines);
             // The end of a selection stays under the mouse.
             if self.selecting.is_some() {
-                self.drag_selection(at);
+                return self.drag_selection(at);
             }
         } else if let Some(terminal) = render::terminal_at(&self.view(), self.size, at) {
             return self.wheel_over_terminal(&terminal, mouse, lines);
@@ -431,7 +494,7 @@ impl App {
     ) -> Vec<Effect> {
         let has_focus = self.focused_terminal() == Some(id);
         // Its modes are still those of a program that is gone.
-        let has_ended = matches!(self.view().pane_state(id), PaneState::Ended { .. });
+        let has_ended = self.shows_as_ended(id);
         let Some(mirror) = self.mirror_of(id) else {
             return Vec::new();
         };

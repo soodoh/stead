@@ -6,13 +6,14 @@ mod common;
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{
-    self, Log, TOGGLE_SIDEBAR, assert_hides, assert_shows, completed, control, find, set_turn,
-    started, text, tool, user,
+    self, Log, TOGGLE_SIDEBAR, assert_hides, assert_shows, completed, control, create, find,
+    set_turn, started, text, tool, user,
 };
 use common::terminal_pane::*;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
+use serde_json::json;
 use stead_protocol::terminal::TerminalEndReason;
 
 type Driver = AppDriver<SteadTui>;
@@ -430,6 +431,85 @@ fn a_drag_selects_what_shows_of_a_long_scrollback() {
 }
 
 #[test]
+fn what_is_blank_has_nothing_to_select() {
+    let steady = a_steady("one two\r\nthree");
+    let mut driver = in_pane(&steady);
+    let one = find(&driver, "one two");
+
+    // Right of a line, and below the last one.
+    for (at, millis) in [(off(one, 20, 0), 10_000), (off(one, 0, 4), 20_000)] {
+        driver.tick_at(millis);
+        click(&mut driver, at);
+        click(&mut driver, at);
+        driver.tick_at(millis + 1000);
+        drag(&mut driver, at, off(at, 5, 0), KeyModifiers::NONE);
+    }
+    assert_eq!(driver.copied(), Vec::<String>::new());
+    assert_hides(&driver, "copy mode");
+
+    // A third click anywhere on a line's row takes the line.
+    driver.tick_at(30_000);
+    for _ in 0..3 {
+        click(&mut driver, off(one, 20, 0));
+    }
+    assert_eq!(driver.copied(), ["one two"]);
+}
+
+#[test]
+fn a_view_narrower_than_its_terminal_selects_what_is_under_the_mouse() {
+    let steady = a_steady("");
+    let mut driver = in_pane(&steady);
+    // The cursor is right of what shows.
+    let screen = format!("first words\r\n{}", "x".repeat(100));
+    resync(&steady, &mut driver, size(120, 14), &screen);
+    let at = find(&driver, "words");
+
+    drag(&mut driver, at, off(at, 4, 0), KeyModifiers::NONE);
+    assert_eq!(driver.copied(), ["words"]);
+}
+
+#[test]
+fn what_comes_over_a_drag_ends_it() {
+    let steady = a_steady("some words");
+    let mut driver = in_pane(&steady);
+    let at = find(&driver, "some");
+
+    // The help opens while the button is down.
+    press(&mut driver, at);
+    plain(&mut driver, MouseEventKind::Drag(LEFT), off(at, 3, 0));
+    driver.key(KeyCode::F(1));
+    release(&mut driver, off(at, 3, 0));
+    driver.key(KeyCode::Esc);
+    assert_hides(&driver, "copy mode");
+
+    // The release never comes.
+    press(&mut driver, at);
+    plain(&mut driver, MouseEventKind::Drag(LEFT), off(at, 3, 0));
+    driver.tick_at(10_000);
+    click(&mut driver, off(at, 8, 0));
+    assert_hides(&driver, "copy mode");
+    assert_eq!(driver.copied(), Vec::<String>::new());
+    assert_eq!(sent(&steady, &mut driver), "");
+}
+
+#[test]
+fn buttons_held_together_are_each_released_to_the_program() {
+    let steady = a_steady(&format!("{TRACKING}program"));
+    let mut driver = in_pane(&steady);
+    let at = find(&driver, "program");
+    let right = MouseButton::Right;
+
+    plain(&mut driver, MouseEventKind::Down(right), at);
+    press(&mut driver, at);
+    plain(&mut driver, MouseEventKind::Up(right), at);
+    release(&mut driver, at);
+    assert_eq!(
+        sent(&steady, &mut driver),
+        "\x1b[<2;1;1M\x1b[<0;1;1M\x1b[<2;1;1m\x1b[<0;1;1m"
+    );
+}
+
+#[test]
 fn in_copy_mode_a_drag_selects_copies_and_leaves() {
     let steady = a_steady(&words());
     let mut driver = in_pane(&steady);
@@ -503,6 +583,39 @@ fn assert_screen(driver: &Driver, name: &str, size: Size) {
     insta::with_settings!({ snapshot_suffix => suffix, omit_expression => true }, {
         insta::assert_snapshot!(name, driver.screen());
     });
+}
+
+#[test]
+fn a_drag_from_a_subagents_row_only_opens_it() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let helper = json!({
+        "type": "subagent_started",
+        "subagent_id": "s",
+        "description": "Check the tests",
+        "harness_ids": [],
+        "status": "completed",
+    });
+    let report: Vec<String> = (1..=20).map(|at| format!("finding {at:02}")).collect();
+    let mut reported = text("r1", "assistant_message", &report.join("\n\n"));
+    reported["item"]["scope"] = "s".into();
+    log.append([
+        user("m1", "Why is the build red?"),
+        started(),
+        set_turn("m1"),
+        create("start-s", helper),
+        reported,
+    ]);
+    let mut driver = open_thread::open(&steady);
+    driver.key(TOGGLE_SIDEBAR);
+    driver.tick();
+    let row = find(&driver, "Check the tests");
+
+    drag(&mut driver, row, off(row, 5, 0), KeyModifiers::NONE);
+    assert_shows(&driver, "via parent");
+    assert_hides(&driver, "copy mode");
+    assert_hides(&driver, "nothing to copy");
+    assert_eq!(driver.copied(), Vec::<String>::new());
 }
 
 /// A conversation that is longer than the screen.

@@ -363,14 +363,14 @@ pub(crate) fn terminal_at(view: &ViewState<'_>, size: Size, at: Position) -> Opt
     };
     shown.retain(|id| {
         let on = CopySource::Terminal(id.clone());
-        copy_mode_area(view, size, &on).contains(at)
+        area_of(view, size, &on).contains(at)
     });
     shown.pop()
 }
 
-/// Where copy mode goes on a screen of this size, which for a Terminal is where its screen is. It
-/// is empty for one that doesn't show.
-pub(crate) fn copy_mode_area(view: &ViewState<'_>, size: Size, on: &CopySource) -> Rect {
+/// Where a Terminal's screen or the conversation is on a screen of this size, which is where copy
+/// mode goes and where the mouse is on it. It is empty for one that doesn't show.
+pub(crate) fn area_of(view: &ViewState<'_>, size: Size, on: &CopySource) -> Rect {
     match on {
         CopySource::Conversation => {
             let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
@@ -397,7 +397,7 @@ pub(crate) fn copy_mode_area(view: &ViewState<'_>, size: Size, on: &CopySource) 
 pub(crate) fn copy_mode_size(view: &ViewState<'_>, size: Size, on: &CopySource) -> Size {
     match on {
         CopySource::Conversation => conversation_size(view, size),
-        CopySource::Terminal(_) => copy_mode_area(view, size, on).as_size(),
+        CopySource::Terminal(_) => area_of(view, size, on).as_size(),
     }
 }
 

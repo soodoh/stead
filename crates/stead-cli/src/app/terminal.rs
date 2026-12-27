@@ -476,6 +476,11 @@ impl App {
         focused.is_some_and(|id| has_ended(&self.index, id))
     }
 
+    /// Whether what shows of a Terminal is that its program has ended.
+    pub(super) fn shows_as_ended(&self, id: &TerminalId) -> bool {
+        matches!(self.view().pane_state(id), PaneState::Ended { .. })
+    }
+
     /// The mirror of a Terminal whose View is attached.
     pub(super) fn mirror_of(&self, id: &TerminalId) -> Option<&Mirror> {
         self.terminals.views.get(id)?.mirror.as_ref()
