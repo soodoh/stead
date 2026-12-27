@@ -154,7 +154,7 @@ impl Mirror {
     }
 
     /// The same with only the lines that show and up to `margin` before and after them, which take
-    /// less time than a long scrollback.
+    /// less time than a long scrollback. Quick select starts on these.
     pub(crate) fn lines_around(
         &self,
         height: u16,
@@ -308,7 +308,8 @@ impl Screen {
     }
 }
 
-/// The scrollback and the screen of a Terminal as they were at one moment, for copy mode.
+/// The scrollback and the screen of a Terminal as they were at one moment, for copy mode and quick
+/// select.
 #[derive(Debug)]
 pub struct TerminalLines(Vec<copy_mode::Line>);
 
@@ -322,7 +323,7 @@ impl LineSource for TerminalLines {
     }
 }
 
-/// `line` for copy mode.
+/// `line` for copy mode and quick select.
 fn copy_line(line: &Line) -> copy_mode::Line {
     let cells = line.cells.iter().map(|it| {
         let text = match it.width {

@@ -34,6 +34,7 @@ C-z p                   Previous Tab
 C-z <                   Move the Tab left
 C-z >                   Move the Tab right
 C-z [, C-z Enter        Copy mode, in a Terminal or the conversation
+C-z f                   Quick select, to copy or paste what is on the screen
 C-z E                   Open the scrollback in $EDITOR
 C-z o                   Next Pane
 C-z Tab                 Back to the last Pane

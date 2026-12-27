@@ -291,34 +291,43 @@ fn addresses(text: &str, in_a_sentence: bool) -> Vec<Range<usize>> {
             from = start + "http".len();
             continue;
         };
-        let ends = |c: char| {
-            c.is_whitespace()
-                || c.is_control()
-                || "<>\"`".contains(c)
-                || in_a_sentence && is_cjk_punctuation(c)
-        };
-        let mut url = &url[..url.find(ends).unwrap_or(url.len())];
-        while let Some(last) = url.chars().next_back() {
-            let is_open = |open: char| url.matches(open).count() >= url.matches(last).count();
-            let belongs = match last {
-                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' => false,
-                // An address can have these in it, but hardly ever at its end.
-                c if is_typographic_punctuation(c) => !in_a_sentence,
-                ')' => is_open('('),
-                ']' => is_open('['),
-                _ => true,
-            };
-            if belongs {
-                break;
-            }
-            url = &url[..url.len() - last.len_utf8()];
-        }
-        from = start + url.len().max(scheme.len());
-        if url.len() > scheme.len() {
+        let length = address_length(url, scheme.len(), in_a_sentence);
+        from = start + length.max(scheme.len());
+        if length > scheme.len() {
             urls.push(start..from);
         }
     }
     urls
+}
+
+/// How long the address at the start of `text` is, whose scheme takes its first `scheme` bytes. No
+/// more than that means there is none.
+pub(crate) fn address_length(text: &str, scheme: usize, in_a_sentence: bool) -> usize {
+    let ends = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || "<>\"`".contains(c)
+            || in_a_sentence && is_cjk_punctuation(c)
+    };
+    let mut url = &text[..text.find(ends).unwrap_or(text.len())];
+    while url.len() > scheme
+        && let Some(last) = url.chars().next_back()
+    {
+        let is_open = |open: char| url.matches(open).count() >= url.matches(last).count();
+        let belongs = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' => false,
+            // An address can have these in it, but hardly ever at its end.
+            c if is_typographic_punctuation(c) => !in_a_sentence,
+            ')' => is_open('('),
+            ']' => is_open('['),
+            _ => true,
+        };
+        if belongs {
+            break;
+        }
+        url = &url[..url.len() - last.len_utf8()];
+    }
+    url.len()
 }
 
 /// Whether `c` is a curly quote, an ellipsis or an em dash.

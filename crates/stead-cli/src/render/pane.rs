@@ -81,8 +81,8 @@ pub(super) fn draw(
     draw_inside(frame, view, id, inner, has_cursor);
 }
 
-/// Draws what is inside the borders around a Terminal: its screen or copy mode, and how its program
-/// ended.
+/// Draws what is inside the borders around a Terminal: its screen, copy mode or quick select, and
+/// how its program ended.
 pub(super) fn draw_inside(
     frame: &mut Frame<'_>,
     view: &ViewState<'_>,
