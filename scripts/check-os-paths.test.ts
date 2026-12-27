@@ -194,15 +194,17 @@ const runOnRepository = ({
 	listed?: string[];
 	files: Record<string, string>;
 }): { code: number; stderr: string } => {
+	const root = mkdtempSync(join(tmpdir(), "check-os-paths-"));
 	// Without the caller's git settings, which could point git at another repository or ignore files.
+	// Git reads $XDG_CONFIG_HOME/git/ignore even with no global config.
 	const env = {
 		...Object.fromEntries(
 			Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")),
 		),
 		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_CONFIG_NOSYSTEM: "1",
+		XDG_CONFIG_HOME: root,
 	};
-	const root = mkdtempSync(join(tmpdir(), "check-os-paths-"));
 	try {
 		const git = Bun.spawnSync(["git", "init", "--quiet"], { cwd: root, env });
 		expect(git.exitCode).toBe(0);
