@@ -33,7 +33,7 @@ pub mod catch_up;
 mod ingest;
 pub use ingest::settle_stopped;
 mod launch;
-pub use launch::can_resume;
+pub use launch::{can_resume, sign_in};
 pub mod replacement;
 mod runner;
 

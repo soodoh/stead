@@ -11,7 +11,9 @@ use std::sync::Mutex;
 use serde_json::{Map, Value};
 use stead_harness::agy::{self, AgyReader};
 use stead_harness::catalogue::Harness;
-use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, HomeFile, StateFile};
+use stead_harness::launch::{
+    HeadlessLaunchRequest, HeadlessSession, HomeFile, SignInLaunchRequest, StateFile,
+};
 use stead_harness::reader::{FlagReason, ReaderError};
 use stead_harness::{
     Anchor, AnchorKind, Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec,
@@ -19,6 +21,7 @@ use stead_harness::{
 };
 use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
+use stead_protocol::request::{ErrorCode, RequestError};
 use stead_protocol::thread_log::{HandoffReason, ThreadId};
 
 use super::adapter::{self, HarnessAdapter};
@@ -464,6 +467,33 @@ pub fn can_resume(session: &HarnessSession, key: &ContinuationKey, profiles: &Pr
             Some(own) => own == key,
             None => profiles.first_continuation_key() == *key,
         }
+}
+
+/// How to start the TUI of the Harness of the profile called `slug` in a Terminal, for signing in.
+/// It writes the files that the Harness reads its settings from.
+pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestError> {
+    let profile = profiles.find(slug)?;
+    let name = profile.harness.name;
+    if !adapter::signs_in(profile.harness) {
+        return Err(RequestError {
+            code: ErrorCode::SignInUnsupported,
+            message: format!("Stead can't start a TUI of {name} to sign in with"),
+        });
+    }
+    let request = SignInLaunchRequest {
+        cwd: profiles.user_home(),
+        profile: profiles.resolve(&profile)?,
+    };
+    HarnessAdapter::without_session(profile.harness)
+        .sign_in_launch_spec(&request)
+        .and_then(|launch| spawn_spec(launch, request.profile.home_dir.as_deref()))
+        .map_err(|error| RequestError {
+            code: match error {
+                LaunchError::Unsupported(_) => ErrorCode::SignInUnsupported,
+                _ => ErrorCode::ProfileUnavailable,
+            },
+            message: format!("Stead can't start {name} to sign in: {error}"),
+        })
 }
 
 /// Writes a file of Stead's own into Steady's state directory. A Harness that runs already may be

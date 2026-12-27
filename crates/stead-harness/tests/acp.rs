@@ -17,7 +17,8 @@ use stead_harness::event::{
     ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
-    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, SignInLaunchRequest,
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OutputError, ProbeKind,
+    ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use stead_harness::request::{
     AnswerError, ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer,
@@ -155,6 +156,49 @@ fn an_acp_agent_has_no_tui_to_sign_in_with() {
     request.profile.binary = Some("some-agent".into());
     request.profile.extra_args = vec!["--acp".to_owned()];
     assert_eq!(sign_in(&request), unsupported);
+}
+
+#[test]
+fn the_version_probe_asks_the_profiles_binary_and_takes_dates_too() {
+    let adapter = adapter(new_session());
+    let mut request = ProbeLaunchRequest {
+        cwd: "/tmp".into(),
+        probe: ProbeKind::Version,
+        profile: LaunchProfile::default(),
+    };
+    assert_eq!(
+        adapter.probe_launch_spec(&request),
+        Err(LaunchError::MissingBinary)
+    );
+    request.profile.binary = Some("npx".into());
+    request.profile.extra_args = vec!["some-agent".to_owned()];
+    request.profile.env = [("FOO".to_owned(), "bar".to_owned())].into();
+    let spec = adapter.probe_launch_spec(&request).unwrap();
+    assert_eq!(spec.binary, PathBuf::from("npx"));
+    assert_eq!(spec.args, ["some-agent", "--version"]);
+    assert_eq!(spec.env, request.profile.env);
+    request.probe = ProbeKind::Usage;
+    assert!(matches!(
+        adapter.probe_launch_spec(&request),
+        Err(LaunchError::Unsupported(_))
+    ));
+
+    for (output, version) in [
+        ("0.74.1\n", "0.74.1"),
+        ("kiro-cli 1.20.0\n", "1.20.0"),
+        ("2026.09.23-045d656\n", "2026.09.23-045d656"),
+    ] {
+        assert_eq!(
+            adapter.parse_probe(ProbeKind::Version, output.as_bytes()),
+            Ok(ProbeReport::Version {
+                version: version.to_owned()
+            })
+        );
+    }
+    assert!(matches!(
+        adapter.parse_probe(ProbeKind::Version, b"Usage: agent [options]\n"),
+        Err(OutputError::Malformed(_))
+    ));
 }
 
 #[test]
