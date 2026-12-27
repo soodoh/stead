@@ -99,11 +99,25 @@ impl<'a> ViewState<'a> {
     pub(super) fn terminals_of_tab(&self) -> Vec<&'a TerminalId> {
         match self.tab_id() {
             None => self.conversation_pane().into_iter().collect(),
-            Some(id) => {
-                let tab = self.layout().and_then(|layout| find(layout, id));
-                tab.map(terminals_in).unwrap_or_default()
-            }
+            Some(id) => self.terminals_in_tab(id),
         }
+    }
+
+    /// The Terminals of this terminal Tab, if there is such a Tab.
+    fn terminals_in_tab(&self, id: &TabId) -> Vec<&'a TerminalId> {
+        let tab = self.layout().and_then(|layout| find(layout, id));
+        tab.map(terminals_in).unwrap_or_default()
+    }
+
+    /// The Terminals of this Tab in which a program runs that closing it would end.
+    pub(crate) fn running_in(&self, tab: &TabId) -> Vec<&'a TerminalId> {
+        let terminals = self.terminals_in_tab(tab);
+        let index = self.index;
+        let is_running = |id: &&TerminalId| {
+            let record = index.terminal(id);
+            record.is_some_and(|record| record.is_running_program())
+        };
+        terminals.into_iter().filter(is_running).collect()
     }
 
     /// Whether the zoomed Pane is one of the open Tab's.
@@ -292,6 +306,182 @@ impl App {
         }
     }
 
+    /// Opens the Tab with this number, of which the conversation's is 1.
+    pub(super) fn show_tab(&mut self, number: u8) {
+        let Some(layout) = self.view().layout() else {
+            return;
+        };
+        let id = match usize::from(number).checked_sub(2) {
+            None => None,
+            Some(at) => match layout.tabs.get(at) {
+                Some(tab) => Some(tab.id.clone()),
+                None => return self.inform(format!("There is no Tab {number}")),
+            },
+        };
+        if id != self.tab.id || matches!(self.focus, Focus::Sidebar | Focus::Panel) {
+            self.open_tab(id);
+        }
+    }
+
+    /// Goes back into the open Tab from outside it, such as from the sidebar, and returns whether
+    /// that was so.
+    fn back_into_tab(&mut self) -> bool {
+        let is_outside = matches!(self.focus, Focus::Sidebar | Focus::Panel);
+        if is_outside {
+            self.set_focus(self.last_region());
+        }
+        is_outside
+    }
+
+    /// Gives the focus to the next Pane of the open Tab, around its end.
+    pub(super) fn next_pane(&mut self) {
+        if self.thread.is_none() || self.back_into_tab() {
+            return;
+        }
+        let view = self.view();
+        let conversation = view.tab_id().is_none().then_some(Pane::Conversation);
+        let terminals = view.terminals_of_tab().into_iter().cloned();
+        let terminals = terminals.map(Pane::Terminal);
+        let panes: Vec<Pane> = conversation.into_iter().chain(terminals).collect();
+        let focused = view.focused_pane();
+        let at = panes.iter().position(|pane| *pane == focused);
+        let next = at.and_then(|at| panes.get((at + 1) % panes.len()));
+        if let Some(next) = next.filter(|next| **next != focused).cloned() {
+            self.focus_pane_here(next);
+        }
+    }
+
+    /// Gives the focus back to the Pane of the open Tab that had it before, if it is still there.
+    pub(super) fn last_pane(&mut self) {
+        if self.thread.is_none() || self.back_into_tab() {
+            return;
+        }
+        let view = self.view();
+        let last = view.thread_panes().and_then(|panes| match view.tab_id() {
+            None => panes.conversation.last.clone(),
+            Some(id) => panes.tabs.get(id)?.last.clone(),
+        });
+        let is_there = last.as_ref().is_some_and(|pane| match pane {
+            Pane::Conversation => view.tab_id().is_none(),
+            Pane::Terminal(id) => view.terminals_of_tab().contains(&id),
+            Pane::Placeholder => false,
+        });
+        if let Some(last) = last.filter(|_| is_there) {
+            self.focus_pane_here(last);
+        }
+    }
+
+    /// The Terminal of the focused Pane, for an action that arranges it. Without one, it says why
+    /// with `else_say`, or that the Tab is of an unknown kind.
+    fn pane_to_arrange(&mut self, else_say: &str) -> Option<TerminalId> {
+        self.thread.as_ref()?;
+        let why_not = match self.view().focused_pane() {
+            Pane::Terminal(id) => return Some(id),
+            Pane::Conversation => else_say,
+            Pane::Placeholder => NEEDS_NEWER,
+        };
+        self.inform(why_not.to_owned());
+        None
+    }
+
+    /// Has the focused Pane change places with the one next to it in this direction. The focus
+    /// stays with its Terminal.
+    pub(super) fn swap_pane(&mut self, towards: Direction) -> Option<Effect> {
+        const FIXED: &str = "The conversation can't be swapped";
+        let pane = self.pane_to_arrange(FIXED)?;
+        let view = self.view();
+        let geometry = render::tab_geometry(&view, self.size)?;
+        let from = Pane::Terminal(pane.clone());
+        match geometry.adjacent(view.tab_id(), &from, towards)? {
+            Pane::Terminal(with) => self.edit_layout(LayoutOp::SwapPanes { pane, with }),
+            Pane::Conversation | Pane::Placeholder => {
+                self.inform(FIXED.to_owned());
+                None
+            }
+        }
+    }
+
+    /// Moves the focused Pane to a terminal Tab of its own, which opens.
+    pub(super) fn move_pane_to_new_tab(&mut self) -> Vec<Effect> {
+        let Some(pane) = self.pane_to_arrange("The conversation can't move to a Tab") else {
+            return Vec::new();
+        };
+        let view = self.view();
+        if view.tab_id().is_some() && view.terminals_of_tab().len() < 2 {
+            self.inform("The Pane already has a Tab of its own".to_owned());
+            return Vec::new();
+        }
+        let (Some(layout), Some(thread_id)) = (view.layout(), view.open_thread()) else {
+            return Vec::new();
+        };
+        let tab = unused_tab_id(layout, &pane);
+        let thread_id = thread_id.clone();
+        let move_pane = LayoutOp::MovePaneToNewTab {
+            pane: pane.clone(),
+            tab: tab.clone(),
+        };
+        let was_zoomed = view.is_zoomed();
+        let mut effects: Vec<Effect> = self.edit_layout(move_pane).into_iter().collect();
+        let layout = self.layouts.get(&self.index, &thread_id);
+        if layout.is_some_and(|layout| find(layout, &tab).is_some()) {
+            // It covers its new Tab anyway, and would cover what is split off there later.
+            if was_zoomed {
+                self.in_place(|app| {
+                    effects.push(app.remember(Memory::Zoomed {
+                        thread_id,
+                        pane: None,
+                    }));
+                });
+            }
+            self.focus_pane(Some(tab), Pane::Terminal(pane));
+        }
+        effects
+    }
+
+    /// Asks for a new name for the open terminal Tab.
+    pub(super) fn ask_tab_name(&mut self) {
+        let view = self.view();
+        let Some(layout) = view.layout() else {
+            return;
+        };
+        let Some(tab) = view.tab_id().and_then(|id| find(layout, id)) else {
+            return self.inform("The conversation Tab can't be renamed".to_owned());
+        };
+        let TabKind::Terminal { name, .. } = &tab.kind else {
+            return;
+        };
+        let popup = Popup::RenameTab {
+            tab: tab.id.clone(),
+            name: name.clone().unwrap_or_default(),
+        };
+        self.open_popup(popup);
+    }
+
+    /// Closes the open terminal Tab and its Terminals, after a question if a program would end
+    /// with them.
+    pub(super) fn close_tab(&mut self) -> Vec<Effect> {
+        if self.thread.is_none() {
+            return Vec::new();
+        }
+        let Some(tab) = self.tab.id.clone() else {
+            self.inform("The conversation Tab can't be closed".to_owned());
+            return Vec::new();
+        };
+        let view = self.view();
+        let runs = !view.running_in(&tab).is_empty();
+        if runs && self.loaded.config.confirm_destructive {
+            self.open_popup(Popup::CloseTab(tab));
+            return Vec::new();
+        }
+        self.close_terminals_of(&tab)
+    }
+
+    /// Closes every Terminal of a Tab, which takes it out of the layout.
+    pub(super) fn close_terminals_of(&self, tab: &TabId) -> Vec<Effect> {
+        let terminals = self.view().terminals_in_tab(tab).into_iter().cloned();
+        terminals.filter_map(|id| self.close_terminal(id)).collect()
+    }
+
     /// Moves the open Tab one place.
     pub(super) fn move_tab(&mut self, direction: MoveDirection) -> Option<Effect> {
         self.thread.as_ref()?;
@@ -472,7 +662,10 @@ impl App {
     /// Leaves the Tab, the Pane and the zoom that the layout no longer has.
     pub(super) fn follow_layout(&mut self) -> Option<Effect> {
         let Some(thread) = &self.thread else {
-            if matches!(self.popup, Some(Popup::ClosePane(_))) {
+            if matches!(
+                self.popup,
+                Some(Popup::ClosePane(_) | Popup::RenameTab { .. } | Popup::CloseTab(_))
+            ) {
                 self.close_popup();
             }
             return None;
@@ -484,7 +677,11 @@ impl App {
         let terminals = layout.map(|layout| layout.terminals());
         let has = |id: &TerminalId| terminals.as_ref().is_some_and(|all| all.contains(&id));
 
-        let is_asked_of_gone = matches!(&self.popup, Some(Popup::ClosePane(id)) if !has(id));
+        let is_asked_of_gone = match &self.popup {
+            Some(Popup::ClosePane(id)) => !has(id),
+            Some(Popup::RenameTab { tab, .. } | Popup::CloseTab(tab)) => !tabs.contains(tab),
+            _ => false,
+        };
         let panes = self.state.thread_panes.get(&thread_id);
         let zoomed = panes.and_then(|panes| panes.zoomed.as_ref());
         // Without a layout, it isn't known. The conversation covers nothing once it is alone.
@@ -528,6 +725,17 @@ impl App {
             })
         })
     }
+}
+
+/// An id that no Tab of this layout has, for the one that this Terminal's Pane moves to.
+fn unused_tab_id(layout: &ThreadLayout, terminal: &TerminalId) -> TabId {
+    let first = format!("tab_{}", terminal.as_str());
+    let numbered = (2..).map(|number| format!("{first}_{number}"));
+    let mut ids = std::iter::once(first.clone())
+        .chain(numbered)
+        .map(TabId::new);
+    let unused = ids.find(|id| find(layout, id).is_none());
+    unused.expect("there are more ids than Tabs")
 }
 
 /// Why Steady didn't open a Terminal.

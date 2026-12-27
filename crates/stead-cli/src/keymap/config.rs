@@ -45,6 +45,8 @@ pub struct KeysConfig {
     pub terminal: Bindings,
     /// Keys for a focused Terminal whose program has ended.
     pub ended_terminal: Bindings,
+    /// Keys for resize mode.
+    pub resize: Bindings,
     /// The user's own commands.
     pub command: Vec<KeyCommand>,
 }
@@ -219,7 +221,7 @@ impl JsonSchema for Remap {
 impl KeysConfig {
     /// Every context's table. The one of every page comes before each page's own, which goes over
     /// it.
-    pub(super) fn tables(&self) -> [(Context, &Bindings); 14] {
+    pub(super) fn tables(&self) -> [(Context, &Bindings); 15] {
         let (composer, page) = (&self.composer, &self.page);
         [
             (Context::Global, &self.global),
@@ -236,6 +238,7 @@ impl KeysConfig {
             (Context::Popup, &self.popup),
             (Context::Terminal, &self.terminal),
             (Context::EndedTerminal, &self.ended_terminal),
+            (Context::Resize, &self.resize),
         ]
     }
 }

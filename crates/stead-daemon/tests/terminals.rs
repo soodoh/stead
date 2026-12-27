@@ -69,6 +69,17 @@ fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Resul
     }
 }
 
+/// `stead-size-echo`, which is built beside `steady`.
+fn size_echo() -> PathBuf {
+    let binary = Path::new(env!("CARGO_BIN_EXE_steady")).with_file_name("stead-size-echo");
+    assert!(
+        binary.is_file(),
+        "`stead-size-echo` is not built; build it and run these tests with \
+         `mise run test -- -p stead-daemon`"
+    );
+    binary
+}
+
 fn steady_options(home: &Home) -> Options {
     Options {
         requests: Arc::new(SteadyRequests),
@@ -776,11 +787,8 @@ fn latest_activity_sizing_and_terminal_resync_across_views() {
             cwd: repo,
             kind: TerminalKind::Command,
             command: TerminalCommand::Exec {
-                program: PathBuf::from("/bin/sh"),
-                args: vec![
-                    "-c".to_owned(),
-                    "stty size; got_winch=0; trap 'got_winch=1; stty size' WINCH; echo ready; while :; do got_winch=0; if IFS= read -r line; then echo \"in:$line\"; elif [ \"$got_winch\" -eq 0 ]; then break; fi; done".to_owned(),
-                ],
+                program: size_echo(),
+                args: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,

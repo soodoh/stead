@@ -128,10 +128,12 @@ jobs:
             crates/stead-daemon/tests/upgrade.rs
             crates/stead-daemon/tests/worktrees.rs
             crates/stead-engine/tests/load.rs
+            crates/stead-fake-harness/src/bin/stead-size-echo.rs
             crates/stead-fake-harness/src/mcp.rs
             crates/stead-fake-harness/tests/acp_wire.rs
             crates/stead-fake-harness/tests/claude_wire.rs
             crates/stead-fake-harness/tests/pi_wire.rs
+            crates/stead-fake-harness/tests/size_echo.rs
             crates/stead-fake-harness/tests/support/mod.rs
             crates/stead-harness/src/claude/reader/store.rs
             crates/stead-harness/tests/agy_reader/untouched.rs
