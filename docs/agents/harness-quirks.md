@@ -226,6 +226,7 @@ Seen in the session files of Copilot CLI 1.0.129, with a scripted model. The scr
 
 agy speaks ACP v1 only.
 
+- **Running it by hand:** first read the **Run** line in [Harness sources](harness-sources.md#agy-antigravity).
 - **Instructions:** agy advertises `_meta.antigravity.systemPrompt.append`, not ACP's standard field. **[tested]** 1.6.2. Whether the text survives compaction is unknown.
 - **Instructions:** never write rules into `~/.gemini`. They would apply to every agy session. **[docs]**
 - **Tools:** client MCP servers are lazy since 1.5.26. **[docs]**
