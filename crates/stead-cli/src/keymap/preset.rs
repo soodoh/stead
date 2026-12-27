@@ -147,6 +147,7 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Page], "Right", Action::NextPageTab),
     (&[Context::Page], "S-Tab", Action::PreviousPageTab),
     (&[Context::Page], "Left", Action::PreviousPageTab),
+    (&[Context::Page], "e", Action::EditInEditor),
     (PAGES, "/", Action::SearchPage),
     (PAGES, "F", Action::FilterPage),
     (PAGES, "o", Action::OpenLink),

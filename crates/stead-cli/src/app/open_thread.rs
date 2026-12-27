@@ -46,6 +46,8 @@ pub(super) struct OpenThread {
     pub(super) subagents: Vec<SubagentReading>,
     /// The seq of the last entry of the log.
     pub(super) head: u64,
+    /// The request that the Thread was opened for, until the cursor is on it.
+    pub(super) sought_request: Option<ItemId>,
     /// The seq that the Thread was last marked as read up to.
     marked: u64,
     /// How long a newer head than that has been on the screen.
@@ -97,6 +99,7 @@ impl OpenThread {
             main: Reading::default(),
             subagents: Vec::new(),
             head: 0,
+            sought_request: None,
             marked: 0,
             seen: Duration::ZERO,
         }

@@ -127,6 +127,10 @@ pub(crate) struct NeedsYouRecord {
     /// The Thread it belongs to, if it belongs to one.
     pub(crate) thread_id: Option<ThreadId>,
     pub(crate) created_at: Option<Timestamp>,
+    /// The file that a settings error is in, on the Environment.
+    pub(crate) file: Option<String>,
+    /// The line of the file that it is on, from 1, if it is on one.
+    pub(crate) line: Option<u32>,
 }
 
 /// What the shell shows of a `git_status` record, whose key is a Thread's id or a Project's.
@@ -380,9 +384,9 @@ impl Index {
         }
     }
 
-    /// The Thread that the `needs_you` record with this key belongs to, if it belongs to one.
-    pub(crate) fn needs_you_thread(&self, id: &str) -> Option<&ThreadId> {
-        self.needs_you.get(id)?.thread_id.as_ref()
+    /// The `needs_you` record with this key.
+    pub(crate) fn needs_you_record(&self, id: &str) -> Option<&NeedsYouRecord> {
+        self.needs_you.get(id)
     }
 
     pub(crate) fn thread(&self, id: &ThreadId) -> Option<&ThreadRecord> {

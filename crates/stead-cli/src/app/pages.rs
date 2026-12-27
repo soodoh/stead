@@ -342,7 +342,7 @@ impl App {
         }
     }
 
-    fn outline(&self) -> Option<Outline> {
+    pub(super) fn outline(&self) -> Option<Outline> {
         self.view().outline(render::is_narrow(self.size))
     }
 
@@ -366,12 +366,7 @@ impl App {
     fn page_outcome(&mut self, page: &Outline, outcome: Outcome) -> Vec<Effect> {
         match outcome {
             // Opening never answers anything.
-            Outcome::Open(id) if self.view == Some(View::NeedsYou) => {
-                match self.index.needs_you_thread(&id).cloned() {
-                    Some(thread) => self.open_thread_anywhere(&thread),
-                    None => Vec::new(),
-                }
-            }
+            Outcome::Open(id) if self.view == Some(View::NeedsYou) => self.open_needs_you(&id),
             // On a wide screen, the detail shows already. What else opening a row does comes with
             // each page.
             Outcome::Open(id) => {

@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/needs_you.rs
+---
+" ≡ All Projects / Needs you                                 "
+"────────────────────────────────────────────────────────────"
+"┃   ▾ Approvals                                          1  "
+"┃ ›   ◆ Run `git push --tags`?                  local · 2h  "
+"┃       Publishes the release tags                          "
+"┃                                                           "
+"┃   ▾ Questions                                          1  "
+"┃     ◆ Database                                local · 1h  "
+"┃                                                           "
+"┃   ▾ Settings errors                                    1  "
+"┃     ◆ steady.toml was refused                 local · 3h  "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃   Enter open its Thread                                   "
+" All Projects  ● local  Opened All Projects    ◆ 3  F1 keys "
