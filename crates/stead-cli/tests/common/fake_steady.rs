@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Deserialize;
 use serde_json::Value;
 use stead_cli::build;
 use stead_client::{Backoff, Client, ClientConfig, Connection, Keepalive};
@@ -33,7 +34,8 @@ use stead_protocol::server::{
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{
-    TerminalEndReason, TerminalId, TerminalSize, TerminalState as RecordState,
+    TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId, TerminalRecord, TerminalSize,
+    TerminalState as RecordState,
 };
 use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
@@ -160,10 +162,17 @@ impl RequestHandler for ConnCore {
         if let Some(recorded) = dedupe_key.and_then(|key| storage.recorded_responses.get(&key)) {
             return recorded.outcome.clone();
         }
-        let outcome = storage
-            .responders
-            .iter_mut()
-            .find_map(|respond| respond(&body, &storage.index))
+        let refused = match &body {
+            RequestBody::TerminalRestart { terminal_id } => {
+                restart_refusal(&storage.index, terminal_id).map(Outcome::Error)
+            }
+            _ => None,
+        };
+        let outcome = refused
+            .or_else(|| {
+                let mut responders = storage.responders.iter_mut();
+                responders.find_map(|respond| respond(&body, &storage.index))
+            })
             .unwrap_or_else(|| {
                 Outcome::Error(RequestError {
                     code: ErrorCode::UnknownRequest,
@@ -179,6 +188,33 @@ impl RequestHandler for ConnCore {
         }
         outcome
     }
+}
+
+/// Why real Steady would refuse to restart the Terminal that `index` holds, whatever a test
+/// would answer. It checks what `Terminals::restart` (`crates/stead-daemon/src/terminals.rs`)
+/// checks of a Terminal, in the same order.
+fn restart_refusal(index: &IndexRecords, terminal_id: &TerminalId) -> Option<RequestError> {
+    let record = index
+        .get(TERMINAL_RECORD_KIND, terminal_id.as_str())
+        .map(|value| {
+            TerminalRecord::deserialize(value).expect("a `terminal` record is a TerminalRecord")
+        });
+    // Real Steady keeps no ephemeral Terminal where `restart` looks.
+    let (code, message) = match record.filter(|record| !record.ephemeral) {
+        None => (ErrorCode::UnknownTerminal, "there is no such Terminal"),
+        Some(record) if !record.attachable => (
+            ErrorCode::TerminalNotAttachable,
+            "this Terminal's holder speaks an incompatible protocol version",
+        ),
+        Some(record) if record.state == RecordState::Running => {
+            (ErrorCode::TerminalRunning, "the Terminal is still running")
+        }
+        Some(_) => return None,
+    };
+    Some(RequestError {
+        code,
+        message: message.to_owned(),
+    })
 }
 
 impl TerminalSource for ConnCore {

@@ -1313,6 +1313,15 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
         format!("P=unset;T=unset;ID={};TP=stead", popup.id.as_str())
     );
 
+    // An ephemeral Terminal can't be restarted: to Restart there is no such Terminal.
+    let restart = client.request(RequestBody::TerminalRestart {
+        terminal_id: popup.id.clone(),
+    });
+    match outcome(&client, restart) {
+        Outcome::Error(error) => assert_eq!(error.code, ErrorCode::UnknownTerminal),
+        other => panic!("expected UnknownTerminal, got {other:?}"),
+    }
+
     // Published to Environment index, never persisted to SQLite `terminals`, never in Open items.
     let popup_rec = wait_for_index_record(&client, index_sub, &popup.id, "popup record", |r| {
         r.ephemeral && r.state == TerminalState::Running

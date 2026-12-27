@@ -7,6 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 
 use common::fake_steady::{ENVIRONMENT_ID, FakeSteady, fixture_thread_log};
+use common::terminal_pane::{put, record};
 use common::{PATIENCE, Scratch};
 use serde_json::{Value, json};
 use stead_cli::build;
@@ -16,7 +17,9 @@ use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::Stream;
-use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalSize};
+use stead_protocol::terminal::{
+    TerminalEndReason, TerminalId, TerminalRecord, TerminalSize, TerminalState,
+};
 use stead_protocol::thread_log::{ItemKind, ThreadId};
 
 fn next_event(client: &Client) -> ClientEvent {
@@ -201,6 +204,70 @@ fn a_repeated_mutating_request_gets_its_first_response_again() {
         };
         assert_eq!(outcome, first);
     }
+}
+
+/// What a fake Steady that would accept any restart answers to one of `trm_01`, when its index
+/// holds `record`.
+fn restart(record: Option<TerminalRecord>) -> Outcome {
+    let steady = FakeSteady::new();
+    if let Some(record) = record {
+        put(&steady, &record);
+    }
+    steady.respond_with(|_, _| Some(Outcome::Result(ResponseBody::TerminalRestarted)));
+    let client = steady.client();
+    assert_eq!(next_event(&client), connected());
+    let terminal_id = TerminalId::new("trm_01");
+    ask(&client, RequestBody::TerminalRestart { terminal_id })
+}
+
+fn assert_refused(record: Option<TerminalRecord>, code: ErrorCode) {
+    match restart(record) {
+        Outcome::Error(error) => assert_eq!(error.code, code),
+        outcome => panic!("expected {code:?}, got {outcome:?}"),
+    }
+}
+
+/// A non-ephemeral, attachable Terminal whose program has ended.
+fn an_ended_record() -> TerminalRecord {
+    let reason = TerminalEndReason::Exited { code: 0 };
+    TerminalRecord {
+        state: TerminalState::Ended { reason },
+        ..record("trm_01")
+    }
+}
+
+#[test]
+fn a_restart_of_a_terminal_that_is_unknown_or_ephemeral_is_refused() {
+    assert_refused(None, ErrorCode::UnknownTerminal);
+    // Even one that would be refused for another reason too.
+    let ephemeral = TerminalRecord {
+        ephemeral: true,
+        attachable: false,
+        ..an_ended_record()
+    };
+    assert_refused(Some(ephemeral), ErrorCode::UnknownTerminal);
+}
+
+#[test]
+fn a_restart_of_a_terminal_that_is_not_attachable_is_refused() {
+    let incompatible = TerminalRecord {
+        attachable: false,
+        ..record("trm_01")
+    };
+    assert_refused(Some(incompatible), ErrorCode::TerminalNotAttachable);
+}
+
+#[test]
+fn a_restart_of_a_running_terminal_is_refused() {
+    assert_refused(Some(record("trm_01")), ErrorCode::TerminalRunning);
+}
+
+#[test]
+fn a_restart_of_an_ended_terminal_gets_the_tests_answer() {
+    assert_eq!(
+        restart(Some(an_ended_record())),
+        Outcome::Result(ResponseBody::TerminalRestarted)
+    );
 }
 
 #[test]
