@@ -497,6 +497,24 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX threads_by_worktree ON threads (worktree_id);
 ",
     "
+    -- What waits on the user. Each row is mirrored as a `needs_you` record in the Environment
+    -- index, and goes once it is resolved.
+    CREATE TABLE needs_you (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        -- The object it belongs to (`Owner`), as JSON.
+        owner TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT,
+        -- The fields of the record that only its kind has, as a JSON object.
+        details TEXT NOT NULL,
+        -- Unix time in milliseconds.
+        created_at INTEGER NOT NULL,
+        state TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX needs_you_by_owner ON needs_you (owner);
+",
+    "
     -- The messages that wait until a Thread's Turn ends, from `position` 0. `item_id` is the id that
     -- each one's `user_message` item in the Thread log gets once it is sent.
     CREATE TABLE thread_queue (

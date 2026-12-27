@@ -517,6 +517,7 @@ impl Recovery for Steady {
         database
             .write(move |tx| {
                 crate::threads::index::publish_all(tx, &profiles, now)?;
+                crate::database::open_requests::publish_all(tx, now)?;
                 crate::database::open_items::publish_all(tx, now)
             })
             .map_err(io::Error::other)

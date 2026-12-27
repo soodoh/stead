@@ -155,7 +155,12 @@ pub(super) fn draw_details(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Re
 
 /// Says that the prefix key was pressed, and the space after that.
 pub(super) fn prefix_badge() -> [Span<'static>; 2] {
-    [" PREFIX ".black().on_yellow().bold(), " ".into()]
+    badge(" PREFIX ")
+}
+
+/// Says which keys the next presses are, and the space after that.
+fn badge(mode: &'static str) -> [Span<'static>; 2] {
+    [mode.black().on_yellow().bold(), " ".into()]
 }
 
 /// How a message of this kind looks.
@@ -198,6 +203,8 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     let mut right = Vec::new();
     if view.after_prefix {
         right.push(Segment::new(prefix_badge().into()));
+    } else if view.resizing {
+        right.push(Segment::new(badge(" RESIZE ").into()));
     }
     let needs_you = view.index.needs_you().len();
     if needs_you > 0 {

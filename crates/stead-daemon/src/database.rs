@@ -36,6 +36,7 @@ pub mod holders;
 mod identity;
 mod json;
 mod migrations;
+pub mod needs_you;
 pub mod open_items;
 pub mod open_requests;
 pub mod outbox;

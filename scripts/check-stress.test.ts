@@ -609,6 +609,29 @@ test("the filterset excludes pure binaries and returns null when none remain", (
 	).toBe("(binary_id(daemon::hold))");
 });
 
+test("the filterset excludes the opencode reader and the other single-threaded binaries", () => {
+	const pure = [
+		binary("stead-harness", "opencode"),
+		binary("stead-cli", "keymap"),
+		binary("stead-cli", "schema_form"),
+		binary("stead-protocol", "project_frames"),
+		binary("stead-harness", "acp_catalogue"),
+		binary("stead-vt", "client"),
+		binary("stead-vt", "emulator"),
+		binary("stead-vt", "vt_fixtures"),
+	];
+	// The readers binary shares opencode's fixtures and is still worth repeating.
+	const readers = binary("stead-harness", "readers");
+
+	for (const excluded of pure) {
+		expect(stressFilterset([excluded])).toBeNull();
+	}
+	expect(stressFilterset(pure)).toBeNull();
+	expect(stressFilterset([...pure, readers])).toBe(
+		"(binary_id(stead-harness::readers))",
+	);
+});
+
 test("the iteration count defaults to 20 and never falls back from a bad value", () => {
 	expect(stressCount(undefined)).toBe(20);
 	expect(stressCount("5")).toBe(5);

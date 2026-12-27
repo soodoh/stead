@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, session_after, shape};
-use common::{Home, next_event, outcome, wait_for, write_script};
+use common::{Home, kind_of, next_event, outcome, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::{Database, MIGRATIONS};
@@ -20,7 +20,7 @@ use stead_fake_harness::{Action, Scenario, TurnSpec};
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::IndexChange;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
-use stead_protocol::settings::{SecretText, SettingsEdit};
+use stead_protocol::settings::{SETTINGS_STATUS_KIND, SecretText, SettingsEdit};
 use stead_protocol::thread::{AccessLevel, Thread, ThreadOptions, ThreadState};
 use stead_protocol::thread_log::{
     InterruptReason, Item, ItemKind, NoticeLevel, ThreadId, TurnOutcome,
@@ -48,7 +48,9 @@ fn reconfigure(home: &Home, text: &str) {
     let (client, _) = home.connect();
     client.subscribe_environment_index();
     let next_change = || loop {
-        if let ClientEvent::EnvironmentIndexChange { change, .. } = next_event(&client) {
+        if let ClientEvent::EnvironmentIndexChange { change, .. } = next_event(&client)
+            && kind_of(&change) == SETTINGS_STATUS_KIND
+        {
             break change;
         }
     };

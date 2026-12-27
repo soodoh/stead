@@ -7,7 +7,9 @@ use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{assert_hides, assert_shows, click_on, control, find, is_response};
 use common::terminal_pane::*;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Size;
 use ratatui::style::Color;
 use serde_json::{Value, json};
@@ -1246,4 +1248,663 @@ fn a_long_title_of_the_open_tab_is_cut_before_a_message_takes_its_place() {
     let bar = bar(&driver);
     assert!(bar.contains(" 1 a title of forty"), "{bar}");
     assert!(bar.contains("Closing the Thread: not built yet"), "{bar}");
+}
+
+#[test]
+fn prefix_and_a_number_go_to_that_tab_of_which_the_conversation_is_the_first() {
+    for (config, prefix) in PRESETS {
+        let tabs: Vec<Value> = (2..=9)
+            .map(|number| {
+                let pane = json!({ "pane": format!("trm_{number}") });
+                a_tab(&format!("tab_{number}"), &pane)
+            })
+            .collect();
+        let steady = steady_with(with_tabs(1, &tabs[..7]));
+        let mut driver = open_on(&steady, ClientState::default(), config);
+        // Emacs has the keys of Tabs 2 and 3 for its splits.
+        let first = if config.is_empty() { 2 } else { 4 };
+        for number in first..=8 {
+            let key = char::from_digit(number, 10).unwrap();
+            press(&mut driver, prefix, KeyCode::Char(key));
+            let tab = Some(format!("tab_{number}"));
+            assert_eq!(active(&driver).0, tab, "{config}{number}");
+        }
+        // There is no such Tab.
+        press(&mut driver, prefix, KeyCode::Char('9'));
+        assert_shows(&driver, "There is no Tab 9");
+        assert_eq!(active(&driver).0, Some("tab_8".to_owned()));
+        press(&mut driver, prefix, KeyCode::Char('1'));
+        assert_eq!(active(&driver), on_the_conversation());
+        // And the ninth, once there is one.
+        put_and_tell(&steady, &mut driver, with_tabs(2, &tabs));
+        press(&mut driver, prefix, KeyCode::Char('9'));
+        assert_eq!(active(&driver).0, Some("tab_9".to_owned()));
+    }
+}
+
+/// The document with these weights in the split of [`nested`], and in the split at its right.
+fn weighted(outer: [f64; 2], inner: [f64; 2]) -> Value {
+    let child = |weight: f64, node: Value| json!({ "weight": weight, "node": node });
+    let right = json!({ "split": "below", "children": [
+        child(inner[0], json!({ "pane": TOP })),
+        child(inner[1], json!({ "pane": BELOW })),
+    ] });
+    let root = json!({ "split": "beside", "children": [
+        child(outer[0], json!({ "pane": IN_TAB })),
+        child(outer[1], right),
+    ] });
+    a_tab(TAB, &root)
+}
+
+/// The sizes of the Views of the three Panes of [`nested`] once Steady has been told of them.
+#[track_caller]
+fn assert_told(steady: &FakeSteady, sizes: [(u16, u16); 3]) {
+    let expected = sizes.map(Some);
+    let told = || [IN_TAB, TOP, BELOW].map(|id| told_size(steady, id));
+    let got = common::wait_for(|| (told() == expected).then_some(()));
+    assert!(got.is_some(), "{:?}", told());
+}
+
+/// The Views of [`nested`] on the roomy screen: a Pane of 43 columns, and one of 43 split in rows
+/// of 19 and 18, of which the borders take a column and a row.
+const ROOMY: [(u16, u16); 3] = [(43, 36), (42, 18), (42, 17)];
+
+/// A preset, by its `config.toml`, with its prefix key.
+const PRESETS: [(&str, char); 2] = [("", ' '), ("keys.preset = 'emacs'\n", 'z')];
+
+fn press(driver: &mut Driver, prefix: char, key: impl Into<KeyEvent>) {
+    driver.key(control(prefix));
+    driver.key(key);
+}
+
+#[test]
+fn prefix_tab_goes_back_to_the_pane_that_had_the_focus_before() {
+    for (config, prefix) in PRESETS {
+        let steady = steady_with(with_tabs(1, &[nested()]));
+        let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), config);
+        attach(&mut driver, 3);
+        // There is none yet.
+        press(&mut driver, prefix, KeyCode::Tab);
+        assert_eq!(active(&driver), at(TAB, IN_TAB));
+        click_on(&mut driver, "$ echo trm_below");
+        for expected in [IN_TAB, BELOW, IN_TAB] {
+            press(&mut driver, prefix, KeyCode::Tab);
+            assert_eq!(active(&driver), at(TAB, expected), "{config}");
+        }
+        // One that has gone is not gone back to.
+        let left = split(
+            "beside",
+            &[json!({ "pane": IN_TAB }), json!({ "pane": TOP })],
+        );
+        put_and_tell(&steady, &mut driver, with_tabs(2, &[a_tab(TAB, &left)]));
+        press(&mut driver, prefix, KeyCode::Tab);
+        assert_eq!(active(&driver), at(TAB, IN_TAB));
+    }
+}
+
+#[test]
+fn prefix_tab_goes_between_the_conversation_and_its_pane() {
+    let pane = json!({ "terminal": PANE, "visible": true });
+    let steady = steady_with(with_tabs_and_pane(1, &[], pane));
+    let mut driver = open_on(&steady, ClientState::default(), "");
+    attach(&mut driver, 1);
+    click_on(&mut driver, "$ pane");
+    prefixed(&mut driver, KeyCode::Tab);
+    driver.key(KeyCode::Char('y'));
+    assert_shows(&driver, "› y");
+    prefixed(&mut driver, KeyCode::Tab);
+    assert_eq!(typed_into(&steady, &mut driver), PANE);
+}
+
+#[test]
+fn next_pane_goes_through_the_panes_of_the_tab_and_around() {
+    let remapped = "[keys.global]\n'prefix o' = 'next_pane'\n";
+    for (config, prefix) in [(remapped, ' '), PRESETS[1]] {
+        let steady = steady_with(with_tabs(1, &[nested(), logs()]));
+        let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), config);
+        attach(&mut driver, 3);
+        for expected in [TOP, BELOW, IN_TAB] {
+            press(&mut driver, prefix, KeyCode::Char('o'));
+            assert_eq!(active(&driver), at(TAB, expected), "{config}");
+        }
+    }
+}
+
+#[test]
+fn swapping_changes_places_with_the_neighbour_and_the_focus_stays_with_the_terminal() {
+    for (config, prefix) in PRESETS {
+        let steady = steady_with(with_tabs(1, &[nested(), logs()]));
+        let mut driver = open_at(&steady, TAB, terminal_pane(TOP), config);
+        attach(&mut driver, 3);
+        let swapped = |first: &str, second: &str, third: &str| {
+            let right = split(
+                "below",
+                &[json!({ "pane": second }), json!({ "pane": third })],
+            );
+            a_tab(TAB, &split("beside", &[json!({ "pane": first }), right]))
+        };
+        // Down, left, then right and up again.
+        let steps = [
+            ('J', swapped(IN_TAB, BELOW, TOP)),
+            ('H', swapped(TOP, BELOW, IN_TAB)),
+            ('L', swapped(BELOW, TOP, IN_TAB)),
+            ('K', swapped(BELOW, TOP, IN_TAB)),
+        ];
+        let mut expected = Vec::new();
+        for (revision, (key, tab)) in (1..).zip(steps) {
+            press(&mut driver, prefix, KeyCode::Char(key));
+            // There is nothing above the one at the top, and the key doesn't go to another Tab.
+            if key != 'K' {
+                expected.push(edit(with_tabs(revision, &[tab, logs()])));
+                assert_eq!(asked_until(&steady, expected.len()), expected, "{key}");
+                driver.wait_for(is_response);
+            }
+            assert_eq!(active(&driver), at(TAB, TOP));
+        }
+        press(&mut driver, prefix, KeyCode::Char('n'));
+        press(&mut driver, prefix, KeyCode::Char('H'));
+        assert_eq!(asked(&steady).len(), expected.len());
+    }
+}
+
+#[test]
+fn the_conversation_cannot_be_swapped() {
+    for (config, prefix) in PRESETS {
+        let pane = json!({ "terminal": PANE, "visible": true });
+        let steady = steady_with(with_tabs_and_pane(1, &[], pane));
+        let mut driver = open_on(&steady, ClientState::default(), config);
+        attach(&mut driver, 1);
+        press(&mut driver, prefix, KeyCode::Char('K'));
+        assert_shows(&driver, "The conversation can't be swapped");
+        click_on(&mut driver, "$ pane");
+        press(&mut driver, prefix, KeyCode::Char('K'));
+        assert_shows(&driver, "The conversation can't be swapped");
+        assert_eq!(asked(&steady), []);
+    }
+}
+
+#[test]
+fn a_pane_moves_to_a_tab_of_its_own_after_the_one_it_was_in() {
+    for (config, prefix) in PRESETS {
+        let steady = steady_with(with_tabs(1, &[nested(), logs()]));
+        let mut driver = open_at(&steady, TAB, terminal_pane(TOP), config);
+        attach(&mut driver, 3);
+        // The zoom doesn't go along.
+        press(&mut driver, prefix, KeyCode::Char('z'));
+        if config.is_empty() {
+            driver.key(alt('T'));
+        } else {
+            press(&mut driver, prefix, KeyCode::Char('!'));
+        }
+        let left = split(
+            "beside",
+            &[json!({ "pane": IN_TAB }), json!({ "pane": BELOW })],
+        );
+        let own = a_tab("tab_trm_top", &json!({ "pane": TOP }));
+        let moved = with_tabs(1, &[a_tab(TAB, &left), own, logs()]);
+        assert_eq!(asked_until(&steady, 1), [edit(moved)]);
+        assert_eq!(active(&driver), at("tab_trm_top", TOP));
+        assert_eq!(remembered(&driver).zoomed, None);
+        driver.wait_for(is_response);
+        assert_eq!(typed_into(&steady, &mut driver), TOP);
+
+        press(&mut driver, prefix, KeyCode::Char('!'));
+        assert_shows(&driver, "The Pane already has a Tab of its own");
+        assert_eq!(asked(&steady).len(), 1);
+    }
+}
+
+#[test]
+fn the_conversations_terminal_pane_moves_to_a_tab() {
+    for (config, prefix) in PRESETS {
+        let pane = json!({ "terminal": PANE, "visible": true });
+        let steady = steady_with(with_tabs_and_pane(1, &[logs()], pane));
+        let mut driver = open_on(&steady, ClientState::default(), config);
+        attach(&mut driver, 1);
+        press(&mut driver, prefix, KeyCode::Char('!'));
+        assert_shows(&driver, "The conversation can't move to a Tab");
+        click_on(&mut driver, "$ pane");
+        // What the split key says to do. Only vim has that key.
+        if config.is_empty() {
+            driver.key(alt('s'));
+            assert_shows(&driver, "Can't split here: A-T moves it to a Tab");
+        }
+        press(&mut driver, prefix, KeyCode::Char('!'));
+        let own = a_tab("tab_trm_pane", &json!({ "pane": PANE }));
+        assert_eq!(
+            asked_until(&steady, 1),
+            [edit(with_tabs(1, &[own, logs()]))]
+        );
+        assert_eq!(active(&driver), at("tab_trm_pane", PANE));
+    }
+}
+
+/// The document with one Tab of this name.
+fn named(revision: u64, name: Option<&str>) -> ThreadLayout {
+    with_tabs(revision, &[a_tab_of(TAB, name, IN_TAB)])
+}
+
+#[test]
+fn prefix_t_renames_the_open_tab() {
+    for (config, prefix) in PRESETS {
+        let steady = steady_with(named(1, Some("old")));
+        let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), config);
+        attach(&mut driver, 1);
+        press(&mut driver, prefix, KeyCode::Char('T'));
+        assert_shows(&driver, "Rename the Tab");
+        assert_shows(&driver, "› old");
+        driver.key(control('u'));
+        for key in "logx".chars() {
+            driver.key(KeyCode::Char(key));
+        }
+        driver.key(KeyCode::Backspace);
+        driver.paste("s ");
+        driver.key(KeyCode::Enter);
+        assert_hides(&driver, "Rename the Tab");
+        assert_eq!(asked_until(&steady, 1), [edit(named(1, Some("logs")))]);
+        driver.wait_for(is_response);
+        assert!(bar(&driver).contains("logs"), "{}", driver.screen());
+
+        // Leaving it keeps the name, and no name at all takes it away.
+        press(&mut driver, prefix, KeyCode::Char('T'));
+        driver.key(KeyCode::Esc);
+        assert_hides(&driver, "Rename the Tab");
+        press(&mut driver, prefix, KeyCode::Char('T'));
+        driver.key(control('u'));
+        driver.key(KeyCode::Enter);
+        assert_eq!(asked_until(&steady, 2)[1], edit(named(2, None)));
+        // Nothing that was typed went to the program.
+        assert_eq!(steady.terminal_inputs(), []);
+    }
+}
+
+#[test]
+fn the_conversation_tab_is_neither_renamed_nor_closed() {
+    for (config, prefix) in PRESETS {
+        let steady = steady_with(with_tabs(1, &[one_pane()]));
+        let mut driver = open_on(&steady, ClientState::default(), config);
+        press(&mut driver, prefix, KeyCode::Char('T'));
+        assert_shows(&driver, "The conversation Tab can't be renamed");
+        press(&mut driver, prefix, KeyCode::Char('X'));
+        assert_shows(&driver, "The conversation Tab can't be closed");
+        assert_eq!(asked(&steady), []);
+    }
+}
+
+#[test]
+fn a_tab_of_shells_closes_at_once_with_its_terminals() {
+    for (config, prefix) in PRESETS {
+        let steady = steady_with(with_tabs(1, &[nested(), logs()]));
+        let mut driver = open_at(&steady, TAB, terminal_pane(TOP), config);
+        attach(&mut driver, 3);
+        press(&mut driver, prefix, KeyCode::Char('X'));
+        assert_eq!(
+            asked_until(&steady, 3),
+            [close(IN_TAB), close(TOP), close(BELOW)]
+        );
+    }
+}
+
+#[test]
+fn closing_a_tab_with_programs_asks_first() {
+    let steady = steady_with(with_tabs(1, &[nested(), logs()]));
+    run(&steady, TOP, "nvim", false);
+    let mut driver = open_nested(&steady, IN_TAB);
+    prefix(&mut driver, 'X');
+    assert_shows(&driver, "Close the Tab?");
+    assert_shows(&driver, "nvim is running in it.");
+    run(&steady, BELOW, "cargo", false);
+    driver.wait_for(is_change);
+    assert_shows(&driver, "2 programs are running in it.");
+    let shown = nested_sizes(IN_TAB);
+    assert_at_each_size(&steady, &mut driver, "close_tab_confirmation", &shown);
+    driver.resize(SIZES[0]);
+    attach(&mut driver, 2);
+    for no in [KeyCode::Esc, KeyCode::Char('n')] {
+        driver.key(no);
+        assert_hides(&driver, "Close the Tab?");
+        prefix(&mut driver, 'X');
+    }
+    assert_eq!(asked(&steady), []);
+    driver.key(KeyCode::Char('y'));
+    assert_hides(&driver, "Close the Tab?");
+    assert_eq!(
+        asked_until(&steady, 3),
+        [close(IN_TAB), close(TOP), close(BELOW)]
+    );
+
+    // Another Device closes it while the question is open.
+    prefix(&mut driver, 'X');
+    put_and_tell(&steady, &mut driver, with_tabs(2, &[logs()]));
+    assert_hides(&driver, "Close the Tab?");
+}
+
+#[test]
+fn resize_mode_moves_the_focused_panes_borders_by_one_cell_or_five() {
+    for (config, prefix) in PRESETS {
+        let steady = steady_with(with_tabs(1, &[nested()]));
+        let mut driver = open_at(&steady, TAB, terminal_pane(TOP), config);
+        attach(&mut driver, 3);
+        assert_told(&steady, ROOMY);
+        press(&mut driver, prefix, KeyCode::Char('r'));
+        assert_shows(&driver, " RESIZE ");
+        // TOP is last in its row, so the border at its left moves, and first in its column.
+        let steps = [
+            ('l', [(44, 36), (41, 18), (41, 17)]),
+            ('j', [(44, 36), (41, 19), (41, 16)]),
+            ('H', [(39, 36), (46, 19), (46, 16)]),
+            ('K', [(39, 36), (46, 14), (46, 21)]),
+            ('h', [(38, 36), (47, 14), (47, 21)]),
+            ('k', [(38, 36), (47, 13), (47, 22)]),
+            ('L', [(43, 36), (42, 13), (42, 22)]),
+            ('J', ROOMY),
+        ];
+        for (key, sizes) in steps {
+            driver.key(KeyCode::Char(key));
+            assert_told(&steady, sizes);
+            driver.wait_for(is_response);
+        }
+        // No other key does anything, and none reaches the program.
+        driver.key(KeyCode::Char('x'));
+        driver.paste("pasted");
+        assert_shows(&driver, " RESIZE ");
+        assert_eq!(steady.terminal_inputs(), []);
+        for leave in [KeyCode::Esc, KeyCode::Enter] {
+            driver.key(leave);
+            assert_hides(&driver, " RESIZE ");
+            assert_eq!(typed_into(&steady, &mut driver), TOP);
+            press(&mut driver, prefix, KeyCode::Char('r'));
+        }
+        assert_eq!(asked(&steady).len(), 8);
+    }
+}
+
+#[test]
+fn moving_one_border_leaves_the_weights_of_the_other_splits() {
+    let steady = steady_with(with_tabs(1, &[weighted([1.0, 1.0], [1.0, 1.0])]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    prefix(&mut driver, 'r');
+    driver.key(KeyCode::Char('l'));
+    let moved = weighted([2.0 * 44.0 / 86.0, 2.0 - 2.0 * 44.0 / 86.0], [1.0, 1.0]);
+    assert_eq!(asked_until(&steady, 1), [edit(with_tabs(1, &[moved]))]);
+}
+
+#[test]
+fn resize_mode_says_that_it_is_on() {
+    let steady = steady_with(with_tabs(1, &[nested()]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    let shown = nested_sizes(IN_TAB);
+    prefix(&mut driver, 'r');
+    // On the narrow screen only one Pane shows, so it ends there.
+    assert_at_each_size(&steady, &mut driver, "resize_mode", &shown);
+    driver.resize(SIZES[0]);
+    assert_hides(&driver, " RESIZE ");
+}
+
+#[test]
+fn another_action_ends_resize_mode_and_is_carried_out() {
+    let steady = steady_with(with_tabs(1, &[nested()]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    prefix(&mut driver, 'r');
+    // The keys can be looked up meanwhile.
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Move the border 5 cells left");
+    driver.key(KeyCode::Esc);
+    assert_shows(&driver, " RESIZE ");
+    driver.key(alt('l'));
+    assert_hides(&driver, " RESIZE ");
+    assert_eq!(typed_into(&steady, &mut driver), TOP);
+
+    // Another Device leaves nothing to resize.
+    prefix(&mut driver, 'r');
+    put_and_tell(&steady, &mut driver, with_tabs(2, &[one_pane()]));
+    assert_hides(&driver, " RESIZE ");
+    prefix(&mut driver, 'r');
+    assert_shows(&driver, "There is no border to move");
+}
+
+#[test]
+fn the_keys_of_resize_mode_can_be_remapped() {
+    let config = "[keys.global]\n'A-z' = 'resize_right_by_5'\n\
+                  [keys.resize]\n'l' = 'none'\n'd' = 'resize_right'\n'q' = 'leave_resize_mode'\n";
+    let steady = steady_with(with_tabs(1, &[nested()]));
+    let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), config);
+    attach(&mut driver, 3);
+    // Outside resize mode as well.
+    driver.key(alt('z'));
+    assert_told(&steady, [(48, 36), (37, 18), (37, 17)]);
+    driver.wait_for(is_response);
+    prefix(&mut driver, 'r');
+    driver.key(KeyCode::Char('l'));
+    driver.key(KeyCode::Char('d'));
+    assert_told(&steady, [(49, 36), (36, 18), (36, 17)]);
+    driver.key(KeyCode::Char('q'));
+    assert_hides(&driver, " RESIZE ");
+    assert_eq!(asked(&steady).len(), 2);
+}
+
+#[test]
+fn the_conversations_pane_is_not_resized() {
+    let pane = json!({ "terminal": PANE, "visible": true });
+    let steady = steady_with(with_tabs_and_pane(1, &[], pane));
+    let mut driver = open_on(&steady, ClientState::default(), "");
+    attach(&mut driver, 1);
+    prefix(&mut driver, 'r');
+    assert_shows(&driver, "The conversation's Pane has a fixed size");
+    assert_hides(&driver, " RESIZE ");
+    // Nor by its border.
+    let at = find(&driver, "$ pane");
+    drag(&mut driver, (at.x, at.y - 1), (at.x, at.y - 6));
+    assert_eq!(asked(&steady), []);
+}
+
+fn mouse(driver: &mut Driver, kind: MouseEventKind, (column, row): (u16, u16)) {
+    driver.mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// Presses the left button at one place, moves to another and lets go there.
+fn drag(driver: &mut Driver, from: (u16, u16), to: (u16, u16)) {
+    mouse(driver, MouseEventKind::Down(MouseButton::Left), from);
+    mouse(driver, MouseEventKind::Drag(MouseButton::Left), to);
+    mouse(driver, MouseEventKind::Up(MouseButton::Left), to);
+}
+
+#[test]
+fn dragging_a_border_resizes_the_panes_beside_it() {
+    let steady = steady_with(with_tabs(1, &[nested()]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    assert_told(&steady, ROOMY);
+    let top = find(&driver, "$ echo trm_top");
+    let below = find(&driver, "$ echo trm_below");
+    // The column between the left Pane and the two at its right.
+    let column = top.x - 1;
+    drag(&mut driver, (column, top.y + 3), (column + 5, top.y + 8));
+    assert_told(&steady, [(48, 36), (37, 18), (37, 17)]);
+    driver.wait_for(is_response);
+    // The row between the two at the right, which the mouse may leave on the way.
+    let row = below.y - 1;
+    let right = column + 20;
+    mouse(
+        &mut driver,
+        MouseEventKind::Down(MouseButton::Left),
+        (right, row),
+    );
+    for to in [row - 1, row - 3] {
+        mouse(
+            &mut driver,
+            MouseEventKind::Drag(MouseButton::Left),
+            (2, to),
+        );
+    }
+    mouse(
+        &mut driver,
+        MouseEventKind::Up(MouseButton::Left),
+        (2, row - 3),
+    );
+    assert_told(&steady, [(48, 36), (37, 15), (37, 20)]);
+    // The focus stays where it was.
+    assert_eq!(active(&driver), at(TAB, IN_TAB));
+    // Once the button is up, the mouse moves nothing.
+    mouse(&mut driver, MouseEventKind::Drag(MouseButton::Left), (2, 5));
+    assert_told(&steady, [(48, 36), (37, 15), (37, 20)]);
+}
+
+#[test]
+fn a_border_stops_where_a_pane_would_have_nothing_left_to_show() {
+    let steady = steady_with(with_tabs(1, &[nested()]));
+    let mut driver = open_nested(&steady, TOP);
+    assert_told(&steady, ROOMY);
+    let top = find(&driver, "$ echo trm_top");
+    drag(&mut driver, (top.x - 1, top.y), (0, top.y));
+    assert_told(&steady, [(2, 36), (83, 18), (83, 17)]);
+    driver.wait_for(is_response);
+    // It is as far as it goes.
+    prefix(&mut driver, 'r');
+    driver.key(KeyCode::Char('h'));
+    assert_eq!(asked(&steady).len(), 1);
+    driver.key(KeyCode::Char('l'));
+    assert_told(&steady, [(3, 36), (82, 18), (82, 17)]);
+}
+
+#[test]
+fn a_click_on_a_border_focuses_its_pane() {
+    let steady = steady_with(with_tabs(1, &[nested()]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    let below = find(&driver, "$ echo trm_below");
+    let at_border = (below.x + 3, below.y - 1);
+    drag(&mut driver, at_border, at_border);
+    assert_eq!(active(&driver), at(TAB, BELOW));
+    assert_eq!(asked(&steady), []);
+}
+
+#[test]
+fn swap_resize_and_break_out_need_a_newer_stead_on_a_tab_of_an_unknown_kind() {
+    let steady = steady_with(with_tabs(1, &[future()]));
+    let mut driver = open_at(&steady, FUTURE_TAB, Pane::Placeholder, "");
+    for key in ['H', '!', 'r', 'T', 'X'] {
+        prefix(&mut driver, key);
+        assert_eq!(
+            driver.screen().matches(NEEDS_NEWER).count(),
+            2,
+            "{key}:\n{}",
+            driver.screen()
+        );
+    }
+    assert_eq!(asked(&steady), []);
+}
+
+/// The keys that the tests above press in one preset only, in both, as the prefix table has them,
+/// and in emacs by its own window keys too.
+#[test]
+fn both_presets_move_open_split_zoom_and_close_by_the_prefix_table() {
+    for (config, prefix) in PRESETS {
+        let steady = steady_with(with_tabs(1, &[nested(), logs()]));
+        opening(&steady, |_| Some(ErrorCode::InvalidPlacement));
+        let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), config);
+        attach(&mut driver, 3);
+        for (key, expected) in [
+            (KeyCode::Right, TOP),
+            (KeyCode::Down, BELOW),
+            (KeyCode::Up, TOP),
+            (KeyCode::Left, IN_TAB),
+        ] {
+            press(&mut driver, prefix, key);
+            assert_eq!(active(&driver), at(TAB, expected), "{config}{key:?}");
+        }
+        for (key, views, expected) in [('n', 1, LOGS), ('p', 3, IN_TAB)] {
+            press(&mut driver, prefix, KeyCode::Char(key));
+            attach(&mut driver, views);
+            assert_eq!(typed_into(&steady, &mut driver), expected, "{config}{key}");
+        }
+        // Emacs has the keys of Tabs 2 and 3 for its splits.
+        if config.is_empty() {
+            press(&mut driver, prefix, KeyCode::Char('3'));
+            assert_eq!(active(&driver), at(LOGS_TAB, LOGS));
+            press(&mut driver, prefix, KeyCode::Char('2'));
+            assert_eq!(active(&driver), at(TAB, IN_TAB));
+        }
+        press(&mut driver, prefix, KeyCode::Char('z'));
+        assert_eq!(remembered(&driver).zoomed, Some(terminal_pane(IN_TAB)));
+        press(&mut driver, prefix, KeyCode::Char('z'));
+        assert_eq!(remembered(&driver).zoomed, None);
+
+        let cwd = Some("/work/stead/trm_tab");
+        let beside = new_split(IN_TAB, SplitDirection::Beside, cwd);
+        let below = new_split(IN_TAB, SplitDirection::Below, cwd);
+        let after = NewTabPosition::After {
+            tab_id: TabId::new(TAB),
+        };
+        let mut steps = vec![
+            ('c', new_tab(after)),
+            ('%', beside.clone()),
+            ('"', below.clone()),
+            ('x', close(IN_TAB)),
+        ];
+        if !config.is_empty() {
+            steps.extend([('3', beside), ('2', below), ('0', close(IN_TAB))]);
+        }
+        let mut expected = Vec::new();
+        for (key, request) in steps {
+            press(&mut driver, prefix, KeyCode::Char(key));
+            expected.push(request);
+            assert_eq!(
+                asked_until(&steady, expected.len()),
+                expected,
+                "{config}{key}"
+            );
+            driver.wait_for(is_response);
+        }
+
+        press(&mut driver, prefix, KeyCode::Char('>'));
+        expected.push(edit(with_tabs(1, &[logs(), nested()])));
+        assert_eq!(asked_until(&steady, expected.len()), expected);
+        driver.wait_for(is_response);
+        press(&mut driver, prefix, KeyCode::Char('<'));
+        expected.push(edit(with_tabs(2, &[nested(), logs()])));
+        assert_eq!(asked_until(&steady, expected.len()), expected);
+        driver.wait_for(is_response);
+
+        // The conversation's Pane shows and hides.
+        press(&mut driver, prefix, KeyCode::Char('1'));
+        press(&mut driver, prefix, KeyCode::Char('t'));
+        let conversation = TerminalOpenPlacement::ConversationPane;
+        expected.push(open_in(conversation, None));
+        assert_eq!(asked_until(&steady, expected.len()), expected);
+    }
+}
+
+#[test]
+fn resize_mode_takes_over_from_copy_mode() {
+    let steady = steady_with(with_tabs(1, &[nested()]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    assert_told(&steady, ROOMY);
+    prefix(&mut driver, '[');
+    prefix(&mut driver, 'r');
+    driver.key(KeyCode::Char('l'));
+    assert_told(&steady, [(44, 36), (41, 18), (41, 17)]);
+    driver.key(KeyCode::Esc);
+    assert_eq!(typed_into(&steady, &mut driver), IN_TAB);
+}
+
+#[test]
+fn where_two_borders_cross_the_one_that_is_drawn_is_dragged() {
+    let lower = split(
+        "beside",
+        &[json!({ "pane": TOP }), json!({ "pane": BELOW })],
+    );
+    let tab = a_tab(TAB, &split("below", &[json!({ "pane": IN_TAB }), lower]));
+    let steady = steady_with(with_tabs(1, &[tab]));
+    let mut driver = open_nested(&steady, IN_TAB);
+    let widths = [(86, 18), (43, 17), (42, 17)];
+    assert_told(&steady, widths);
+    // The column between the two at the bottom runs through their row of borders.
+    let at = find(&driver, "$ echo trm_below");
+    let crossing = (at.x - 1, at.y - 1);
+    drag(&mut driver, crossing, (crossing.0 + 4, crossing.1 - 4));
+    assert_told(&steady, [(86, 18), (47, 17), (38, 17)]);
 }

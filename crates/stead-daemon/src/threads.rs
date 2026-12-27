@@ -436,7 +436,7 @@ fn settle_request(
         item_id,
         ..
     } = request;
-    open_requests::resolve(tx, thread_id, &request_id, status, Some(&by))?;
+    open_requests::resolve(tx, thread_id, &request_id, status, Some(&by), now)?;
     let mut mapping = harness_sessions::mapping(tx, thread_id)?;
     mapping.resolve_request(&request_id);
     let resolution = Resolution {

@@ -69,6 +69,17 @@ fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Resul
     }
 }
 
+/// `stead-size-echo`, which is built beside `steady`.
+fn size_echo() -> PathBuf {
+    let binary = Path::new(env!("CARGO_BIN_EXE_steady")).with_file_name("stead-size-echo");
+    assert!(
+        binary.is_file(),
+        "`stead-size-echo` is not built; build it and run these tests with \
+         `mise run test -- -p stead-daemon`"
+    );
+    binary
+}
+
 fn steady_options(home: &Home) -> Options {
     Options {
         requests: Arc::new(SteadyRequests),
@@ -776,11 +787,8 @@ fn latest_activity_sizing_and_terminal_resync_across_views() {
             cwd: repo,
             kind: TerminalKind::Command,
             command: TerminalCommand::Exec {
-                program: PathBuf::from("/bin/sh"),
-                args: vec![
-                    "-c".to_owned(),
-                    "stty size; got_winch=0; trap 'got_winch=1; stty size' WINCH; echo ready; while :; do got_winch=0; if IFS= read -r line; then echo \"in:$line\"; elif [ \"$got_winch\" -eq 0 ]; then break; fi; done".to_owned(),
-                ],
+                program: size_echo(),
+                args: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1304,6 +1312,15 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
         env_line,
         format!("P=unset;T=unset;ID={};TP=stead", popup.id.as_str())
     );
+
+    // An ephemeral Terminal can't be restarted: Steady answers that there is no such Terminal.
+    let restart = client.request(RequestBody::TerminalRestart {
+        terminal_id: popup.id.clone(),
+    });
+    match outcome(&client, restart) {
+        Outcome::Error(error) => assert_eq!(error.code, ErrorCode::UnknownTerminal),
+        other => panic!("expected UnknownTerminal, got {other:?}"),
+    }
 
     // Published to Environment index, never persisted to SQLite `terminals`, never in Open items.
     let popup_rec = wait_for_index_record(&client, index_sub, &popup.id, "popup record", |r| {

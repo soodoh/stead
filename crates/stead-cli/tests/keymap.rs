@@ -19,7 +19,7 @@ const PAGES: [Context; 4] = [
     Context::OnPage(Page::Usage),
 ];
 
-const CONTEXTS: [Context; 14] = [
+const CONTEXTS: [Context; 15] = [
     Context::Global,
     Context::Sidebar,
     Context::Conversation,
@@ -34,6 +34,7 @@ const CONTEXTS: [Context; 14] = [
     Context::Popup,
     Context::Terminal,
     Context::EndedTerminal,
+    Context::Resize,
 ];
 
 fn keymap(config_toml: &str) -> Keymap {
@@ -192,20 +193,7 @@ fn both_presets_have_the_keys_of_stead_terminals_and_reserve_those_not_built_yet
     for (keymap, prefix) in [(vim(), "C-Space"), (emacs(), "C-z")] {
         for (key, action) in PANE_KEYS {
             assert_global(&keymap, &[(&format!("{prefix} {key}"), *action)]);
-            let is_missing = matches!(
-                action,
-                Action::MovePaneToNewTab
-                    | Action::ShowTab(_)
-                    | Action::RenameTab
-                    | Action::CloseTab
-                    | Action::ResizeMode
-                    | Action::QuickSelect
-                    | Action::LastPane
-                    | Action::SwapPaneLeft
-                    | Action::SwapPaneDown
-                    | Action::SwapPaneUp
-                    | Action::SwapPaneRight
-            );
+            let is_missing = *action == Action::QuickSelect;
             assert_eq!(action.is_reserved(), is_missing, "{action:?}");
         }
     }
@@ -294,8 +282,7 @@ fn every_vim_alt_chord_has_a_prefix_form() {
             assert!(has_prefix_form, "{entry:?}");
         }
     }
-    // All but the one that moves a Pane to a new Tab, which isn't built yet.
-    assert_eq!(chords, 28);
+    assert_eq!(chords, 29);
 }
 
 #[test]
@@ -658,6 +645,7 @@ fn the_help_lists_what_each_focus_can_do() {
             Context::Popup,
             Context::Terminal,
             Context::EndedTerminal,
+            Context::Resize,
         ];
         for focus in regions.iter().chain(composers) {
             let help = help(&keymap, *focus);
@@ -672,7 +660,7 @@ fn the_help_lists_what_each_focus_can_do() {
 #[test]
 fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
     let keymap = keymap(
-        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'resize_mode'\n\
+        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'quick_select'\n\
          [keys.composer.normal]\n'Esc' = 'none'\n'Q' = 'stop_turn'\n\
          [[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'",
     );
@@ -698,7 +686,7 @@ fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
     );
     assert_eq!(line("Focus the conversation"), None);
     // Nothing carries this out yet.
-    assert_eq!(line("Resize Panes"), None);
+    assert_eq!(line("Quick select"), None);
 }
 
 #[test]
@@ -772,6 +760,7 @@ fn the_schema_describes_the_keys() {
         "popup",
         "terminal",
         "ended_terminal",
+        "resize",
         "command",
     ] {
         assert!(schema["properties"][table].is_object(), "{table}");
@@ -783,5 +772,27 @@ fn the_schema_describes_the_keys() {
     );
     for own in ["workflows", "pull_requests", "issues", "usage"] {
         assert!(page["properties"][own].is_object(), "{own}");
+    }
+}
+
+#[test]
+fn resize_mode_has_its_own_keys_in_both_presets() {
+    for (keymap, prefix) in [(vim(), "C-Space"), (emacs(), "C-z")] {
+        assert_global(&keymap, &[(&format!("{prefix} r"), Action::ResizeMode)]);
+        for (key, action) in [
+            ("h", Action::ResizeLeft),
+            ("j", Action::ResizeDown),
+            ("k", Action::ResizeUp),
+            ("l", Action::ResizeRight),
+            ("H", Action::ResizeLeftBy5),
+            ("J", Action::ResizeDownBy5),
+            ("K", Action::ResizeUpBy5),
+            ("L", Action::ResizeRightBy5),
+            ("Esc", Action::LeaveResizeMode),
+            ("Enter", Action::LeaveResizeMode),
+        ] {
+            let resolved = resolve(&keymap, Context::Resize, key);
+            assert_eq!(resolved, Resolution::Action(action), "{key}");
+        }
     }
 }

@@ -15,6 +15,7 @@ use stead_protocol::thread_log::ThreadId;
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
 use super::{WriteTx, environment_index, get_timestamp, json, open_items, terminals, worktrees};
+use crate::needs_you::{self, Owner};
 
 /// A Thread together with the Steady-side metadata carried in its Environment index record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,9 +382,10 @@ pub fn delegated_below(
     Ok(below)
 }
 
-/// Permanently deletes a Thread together with its log, queue, open requests, outbox, Harness
-/// sessions and any `thread` record in the Environment index. Its holders stay in the registry until the
-/// Harness supervisor, which this tells, has ended them. Returns whether a Thread was deleted.
+/// Permanently deletes a Thread together with its log, queue, open requests, Needs you items,
+/// outbox, Harness sessions and any `thread` record in the Environment index. Its holders stay in
+/// the registry until the Harness supervisor, which this tells, has ended them. Returns whether a
+/// Thread was deleted.
 pub fn delete(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -411,6 +413,7 @@ pub fn delete(
         environment_index::delete(tx, THREAD_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, GIT_STATUS_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, THREAD_QUEUE_RECORD_KIND, thread_id.as_str(), now)?;
+        needs_you::resolve_all_of(tx, &Owner::Thread(thread_id.clone()), now)?;
         tx.thread_deleted(thread_id);
     }
     Ok(deleted > 0)
