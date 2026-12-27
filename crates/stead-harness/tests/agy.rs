@@ -1016,6 +1016,61 @@ fn promptless_activity_opens_harness_turn_and_ends_at_next_usage_update() {
 }
 
 #[test]
+fn a_message_after_an_interrupted_wake_turn_goes_out_at_once_and_ends_it() {
+    let content = vec![ContentBlock::text("Instead")];
+    for body in [
+        CommandBody::Prompt {
+            content: content.clone(),
+        },
+        CommandBody::Steer { content },
+    ] {
+        let (mut adapter, _) = open_session("1.6.4", None, "s1");
+        feed_json(
+            &mut adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Task done" },
+                        "messageId": "step-5"
+                    }
+                }
+            }),
+        );
+        adapter.handle_command(Command::interrupt(CommandId::new("i1")));
+        drain_events(&mut adapter);
+
+        // No answer is owed for the wake's Turn, and agy leaves out the `usage_update` when
+        // nothing was used, so the message can't wait for either.
+        adapter.handle_command(Command::new(CommandId::new("c1"), body));
+        assert_eq!(adapter.held_commands(), []);
+        let sent = drain_writes(&mut adapter);
+        assert_eq!(sent[0]["method"], "session/prompt");
+        feed_json(
+            &mut adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": sent[0]["id"],
+                "result": { "stopReason": "end_turn" }
+            }),
+        );
+        let events = drain_events(&mut adapter);
+        assert!(events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::UserMessage { command_id: Some(id), .. } if id.as_str() == "c1"
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::TurnFinished { .. }))
+        );
+    }
+}
+
+#[test]
 fn agy_form_pairs_qn_with_qn_other_and_sorts_numerically() {
     let (mut adapter, _) = open_session("1.6.4", None, "s1");
     adapter.handle_command(Command::prompt_text(CommandId::new("c1"), "Ask"));

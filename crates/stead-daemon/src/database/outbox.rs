@@ -173,6 +173,17 @@ pub fn take_back(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Resu
     Ok(removed > 0)
 }
 
+/// Whether the Thread's adapter was given this command and has written nothing for it, so it
+/// [holds](drop_ignored) it.
+pub fn is_held(connection: &Connection, command_id: &CommandId) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM outbox
+             WHERE command_id = ?1 AND given AND bytes IS NULL)",
+        )?
+        .query_row([command_id.as_str()], |row| row.get(0))
+}
+
 /// Whether every one of these commands is still in the outbox, so that nobody took it back.
 pub fn has_all(connection: &Connection, command_ids: &[CommandId]) -> rusqlite::Result<bool> {
     let mut find =

@@ -219,6 +219,13 @@ pub fn withdraw(
     let command_id = match mapping.unread(item_id) {
         Some(Unread::Sent(command_id)) => command_id.clone(),
         Some(Unread::Withdrawing) => return Ok(Withdrawal::Asked),
+        Some(Unread::Requeuing(command_id)) => {
+            // The request takes over from the Stop: the message isn't to go into the queue.
+            let command_id = command_id.clone();
+            mapping.withdraw(command_id);
+            harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+            return Ok(Withdrawal::Asked);
+        }
         Some(Unread::Unknown) => return Ok(Withdrawal::Settled(unsupported())),
         Some(Unread::TooLate) => return settled(WithdrawalOutcome::AlreadyRead),
         None => {
@@ -284,6 +291,29 @@ fn end_unsent(
     Ok(())
 }
 
+/// Ends the messages that the Harness never got, before its process is ended for good. The end of
+/// the process would otherwise give each a Turn, as if the agent had read it.
+pub(super) fn end_never_sent(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+    let unread: Vec<ItemId> = mapping.accepted_items().cloned().collect();
+    for item_id in unread {
+        let Some(Unread::Sent(command_id) | Unread::Requeuing(command_id)) =
+            mapping.unread(&item_id)
+        else {
+            continue;
+        };
+        let command_id = command_id.clone();
+        if outbox::take_back(tx, &command_id)? || outbox::is_held(tx, &command_id)? {
+            end_unsent(tx, thread_id, &mut mapping, &command_id, &item_id, now)?;
+        }
+    }
+    harness_sessions::set_mapping(tx, thread_id, &mapping)
+}
+
 /// Has the messages that the agent hasn't read go back into the Thread's queue, as far as the
 /// Harness gives them back. Otherwise it would start another Turn for them after an interrupt.
 /// Returns the mapper's state as it is saved then.
@@ -305,7 +335,8 @@ pub(super) fn return_unread(
         if outbox::take_back(tx, &command_id)? {
             end_unsent(tx, thread_id, &mut mapping, &command_id, &item_id, now)?;
             queue::put_back(tx, thread_id, &[item_id], now)?;
-        } else if can_withdraw {
+        } else if can_withdraw || outbox::is_held(tx, &command_id)? {
+            // An adapter gives back what it holds, even where its Harness can't.
             mapping.withdraw_to_queue(command_id.clone());
             let withdraw = CommandBody::WithdrawSteer { steer: command_id };
             outbox::push(

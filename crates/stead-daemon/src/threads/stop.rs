@@ -64,6 +64,7 @@ fn end_all(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     queue::hold(tx, thread_id, now)?;
+    messages::end_never_sent(tx, thread_id, now)?;
     outbox::clear(tx, thread_id)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::stop)?;
     if harness_sessions::current(tx, thread_id)?.process.is_some() {

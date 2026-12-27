@@ -85,8 +85,10 @@ pub enum ThreadState {
     Interrupted,
 }
 
-/// The messages to a Thread that Steady holds, because they were sent while it worked and don't
-/// steer its Turn. They go out in order, one whenever a Turn ends, and survive a restart.
+/// The messages to a Thread that Steady holds: those sent while it worked that don't steer its
+/// Turn, those sent to queue while its agent waited for the answer to a question, and those that a
+/// [Stop](crate::request::RequestBody::ThreadStop) took back unread. They go out in order, one
+/// whenever a Turn ends, and survive a restart.
 ///
 /// So a Pending message is in one of these states:
 ///

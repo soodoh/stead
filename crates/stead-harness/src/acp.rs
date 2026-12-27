@@ -63,7 +63,7 @@ use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
     Event, EventKind, HarnessCommand, NativeSessionId, NoticeLevel, SubagentScope, SwitchCause,
-    ToolCallId, ToolKind, TurnCause, TurnOutcome,
+    ToolCallId, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
 use crate::request::{AnswerError, OptionId, QuestionAnswer, RequestId};
@@ -1246,9 +1246,11 @@ impl AcpAdapter {
     }
 
     /// Whether a v1 agent still has to answer for the Turn that the user interrupted. It would take
-    /// a message sent now for a part of that Turn, or answer it as cancelled too.
+    /// a message sent now for a part of that Turn, or answer it as cancelled too. A Turn that agy
+    /// started by itself owes no answer.
     fn awaits_cancelled_turn(&self) -> bool {
-        self.protocol == Protocol::V1 && self.interrupted
+        let owes_answer = !self.open_prompts.is_empty() || !self.in_flight.is_empty();
+        self.protocol == Protocol::V1 && self.interrupted && owes_answer
     }
 
     /// Sends the messages that waited for an interrupted Turn to end.
@@ -1258,6 +1260,27 @@ impl AcpAdapter {
                 self.handle_command(command);
             }
         }
+    }
+
+    /// Answers the withdrawal of a message that the adapter still holds, which it can give back
+    /// although the agent can't, or of one that it has sent meanwhile. Returns whether the message
+    /// is either.
+    fn withdraw_held(&mut self, steer: &CommandId) -> bool {
+        let held = self.waiting.iter().position(|command| command.id == *steer);
+        let outcome = match held {
+            Some(index) => {
+                self.waiting.remove(index);
+                WithdrawalOutcome::Withdrawn
+            }
+            None if self.open_prompts.contains(steer) => WithdrawalOutcome::AlreadyRead,
+            None => return false,
+        };
+        let steer = steer.clone();
+        self.emit(Event::new(EventKind::SteerWithdrawalFinished {
+            steer,
+            outcome,
+        }));
+        true
     }
 
     /// Stops the work of the session or of a Subagent's.
@@ -2061,6 +2084,12 @@ impl Adapter for AcpAdapter {
     fn handle_command(&mut self, command: Command) {
         self.process_id
             .get_or_insert_with(|| command.id.to_string());
+        // Before the session opens too, or the message would go out ahead of its withdrawal.
+        if let CommandBody::WithdrawSteer { steer } = &command.body
+            && self.withdraw_held(steer)
+        {
+            return;
+        }
         let session_id = match (&self.phase, self.session_id.clone()) {
             (Phase::Ready, Some(session_id)) => session_id,
             (Phase::Failed { error }, _) => {
@@ -2092,20 +2121,9 @@ impl Adapter for AcpAdapter {
             CommandBody::Steer { content } if self.flavor == Flavor::Agy => {
                 self.prompt(command_id, content);
             }
+            // It leaves the messages that still wait for the last interrupted Turn: the agent has
+            // never had them, so they are no part of what is interrupted.
             CommandBody::Interrupt => {
-                // It is for the messages that still wait for the last interrupted Turn as well.
-                for waiting in std::mem::take(&mut self.waiting) {
-                    if let CommandBody::Prompt { content } | CommandBody::Steer { content } =
-                        waiting.body
-                    {
-                        let prompt = Prompt {
-                            command_id: waiting.id,
-                            content,
-                            starts_turn: true,
-                        };
-                        self.settle_untaken(prompt, TurnOutcome::Interrupted);
-                    }
-                }
                 self.interrupted = self.turn_active || !self.in_flight.is_empty();
                 self.cancel(command_id, &session_id);
                 self.withdraw_from(&None);

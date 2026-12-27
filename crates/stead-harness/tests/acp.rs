@@ -14,7 +14,7 @@ use stead_harness::event::{
     Anchor, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, Cost,
     Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId, NoticeLevel,
     PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem, TodoStatus,
-    ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
+    ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, SignInLaunchRequest,
@@ -858,27 +858,72 @@ fn a_message_after_an_interrupt_waits_until_a_v1_agent_has_answered_for_the_turn
 }
 
 #[test]
-fn a_second_interrupt_is_for_the_message_that_still_waits_too() {
+fn a_second_interrupt_leaves_the_message_that_still_waits_to_go_out() {
     let mut adapter = ready(&v1_agent());
     let first = prompt(&mut adapter, "cmd-1", "hello");
     interrupt(&mut adapter);
     adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "instead"));
     adapter.handle_command(Command::interrupt(CommandId::new("stop-2")));
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-3"), "and then"));
+    assert_eq!(
+        adapter.held_commands(),
+        [CommandId::new("cmd-2"), CommandId::new("cmd-3")]
+    );
     feed(
         &mut adapter,
         &[result(&first, &json!({"stopReason": "cancelled"}))],
     );
     let drained = drain(&mut adapter);
-    let methods = drained.writes.iter().map(|(_, message)| &message["method"]);
-    assert_eq!(methods.collect::<Vec<_>>(), ["session/cancel"]);
+    let sent = drained.writes.iter().filter_map(|(id, message)| {
+        let is_prompt = message["method"] == "session/prompt";
+        is_prompt.then(|| id.as_ref().unwrap().as_str())
+    });
+    assert_eq!(sent.collect::<Vec<_>>(), ["cmd-2", "cmd-3"]);
+    // Neither is read in the Turn that was interrupted.
     assert!(
-        drained
+        !drained
             .events
-            .contains(&user_message(Some("cmd-2"), "instead"))
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::UserMessage { command_id: Some(ref id), .. } if id.as_str() != "cmd-1"))
     );
     let last = drained.events.last();
     assert_eq!(last, Some(&turn_finished(TurnOutcome::Interrupted)));
     assert_eq!(adapter.held_commands(), []);
+}
+
+#[test]
+fn a_message_that_still_waits_can_be_taken_back() {
+    let mut adapter = ready(&v1_agent());
+    let first = prompt(&mut adapter, "cmd-1", "hello");
+    interrupt(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "instead"));
+    events(&mut adapter);
+    let withdraw = |adapter: &mut AcpAdapter, id: &str, steer: &str| {
+        let steer = CommandId::new(steer);
+        let body = CommandBody::WithdrawSteer { steer };
+        adapter.handle_command(Command::new(CommandId::new(id), body));
+    };
+    let finished = |steer: &str, outcome| {
+        let steer = CommandId::new(steer);
+        Event::new(EventKind::SteerWithdrawalFinished { steer, outcome })
+    };
+    withdraw(&mut adapter, "cmd-3", "cmd-2");
+    assert_eq!(
+        events(&mut adapter),
+        [finished("cmd-2", WithdrawalOutcome::Withdrawn)]
+    );
+    assert_eq!(adapter.held_commands(), []);
+    // One that has gone out can't be.
+    withdraw(&mut adapter, "cmd-4", "cmd-1");
+    assert_eq!(
+        events(&mut adapter),
+        [finished("cmd-1", WithdrawalOutcome::AlreadyRead)]
+    );
+    feed(
+        &mut adapter,
+        &[result(&first, &json!({"stopReason": "cancelled"}))],
+    );
+    assert_eq!(drain(&mut adapter).writes, []);
 }
 
 #[test]

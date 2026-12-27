@@ -172,11 +172,12 @@ pub fn advance(
     index::publish(tx, thread_id, profiles, now)
 }
 
-/// Keeps what is in a Thread's queue there until the user sends something. An empty queue isn't
-/// held, so that what is queued later goes out.
+/// Keeps what is in a Thread's queue there until the user sends something, which releases or adds to
+/// it. An empty queue is held too: the messages that a Stop asks the Harness for come back later,
+/// and the user may have sent something by then.
 pub fn hold(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusqlite::Result<()> {
     let mut queue = thread_queue::get(tx, thread_id)?;
-    if queue.held || queue.messages.is_empty() {
+    if queue.held {
         return Ok(());
     }
     queue.held = true;
@@ -184,8 +185,11 @@ pub fn hold(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusql
 }
 
 /// Puts messages that the agent never read back into a Thread's queue, ahead of all others and in the
-/// order they were sent, and holds it. The log has an end for each of these `items`, and they get
-/// new ones once they are sent.
+/// order they were sent. The log has an end for each of these `items`, and they get new ones once
+/// they are sent.
+///
+/// Only a Stop takes messages back like this, and it [holds](hold) the queue first. So the queue
+/// stays held unless the user has sent something since.
 pub fn put_back(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -203,7 +207,6 @@ pub fn put_back(
             queue.messages.insert(0, QueuedMessage { id, text });
         }
     }
-    queue.held = true;
     save(tx, thread_id, &queue, now)
 }
 

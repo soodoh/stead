@@ -974,8 +974,9 @@ fn an_interrupt_does_not_keep_a_subagent_marked_after_it_leaves_or_is_explicitly
         [finished(vec![work("w", BackgroundWorkKind::Other)])]
     );
 
-    // If an interrupt spared a Subagent (e.g. with per-task stop affordance), stopping it
-    // explicitly via either StopBackgroundWork or StopSubagent clears the interrupt mark.
+    // A process that an older Steady launched is expected to lose a Subagent to an interrupt. If
+    // one runs on nonetheless, stopping it explicitly via either StopBackgroundWork or
+    // StopSubagent clears the interrupt mark.
     for via_subagent in [false, true] {
         let mut adapter = launched_before(&idle_with_background_subagent());
         let answer = interrupt(&mut adapter);

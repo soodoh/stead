@@ -4,7 +4,7 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, shape};
@@ -636,8 +636,8 @@ fn end_holders(home: &Home) {
     }
 }
 
-/// An ACP v1 agent, which can't be steered.
-fn follower_on_acp(home: &Home, scenario: &Scenario) -> (FakeClaude, Follower) {
+/// An ACP v1 agent, which can't be steered, and the options that a Thread on it has.
+fn install_acp(home: &Home, scenario: &Scenario) -> (FakeClaude, ThreadOptions) {
     let program = home.claude().with_file_name("gemini");
     let agent = FakeClaude::install_at(&program, scenario);
     // The fake doesn't know the arguments that turn Gemini CLI into an ACP agent.
@@ -647,6 +647,11 @@ fn follower_on_acp(home: &Home, scenario: &Scenario) -> (FakeClaude, Follower) {
         profile: Some("gemini".to_owned()),
         ..ThreadOptions::default()
     };
+    (agent, options)
+}
+
+fn follower_on_acp(home: &Home, scenario: &Scenario) -> (FakeClaude, Follower) {
+    let (agent, options) = install_acp(home, scenario);
     let thread = Follower::of_a_new_thread_with(home.connect().0, Some(options));
     (agent, thread)
 }
@@ -678,6 +683,211 @@ fn a_harness_that_cannot_be_steered_queues_and_is_interrupted_to_send_now() {
     let turns = turns(&items);
     assert_eq!(item(&items, &second).turn_id.as_ref(), Some(&turns[1]));
     assert_eq!(item(&items, &first).turn_id.as_ref(), Some(&turns[2]));
+}
+
+/// Makes the lines of the fake agent `program` that contain `marker`, and all that follow them,
+/// wait until the returned file is there.
+fn hold_back(program: &Path, marker: &str) -> PathBuf {
+    let release = program.with_file_name("release");
+    let script = fs::read_to_string(program).unwrap();
+    let script = script.replace("\nexec ", "\n");
+    let dir = program.parent().unwrap();
+    fs::write(
+        program,
+        format!(
+            r#"{script} | while IFS= read -r line; do
+    case "$line" in *'{marker}'*)
+        while [ -d '{dir}' ] && [ ! -e '{release}' ]; do sleep 0.02; done;;
+    esac
+    printf '%s\n' "$line"
+done
+"#,
+            script = script.trim_end(),
+            dir = dir.display(),
+            release = release.display(),
+        ),
+    )
+    .unwrap();
+    release
+}
+
+/// An ACP v1 agent that works on "Start" until it is interrupted, and doesn't answer for that
+/// before the returned file is there.
+fn slow_to_cancel(home: &Home) -> (Follower, PathBuf, PathBuf) {
+    let scenario = Scenario::acp_v1()
+        .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
+        .with_turn(says("One"))
+        .with_turn(says("Two"))
+        .with_turn(says("Three"));
+    let (agent, thread) = follower_on_acp(home, &scenario);
+    let program = home.claude().with_file_name("gemini");
+    let release = hold_back(&program, "cancelled");
+    thread.send("Start");
+    wait_for("the prompt", || agent.was_sent("Start").then_some(()));
+    let stdin = program.with_file_name("fake").join("stdin.jsonl");
+    (thread, release, stdin)
+}
+
+/// Waits until the agent has been sent `count` cancels.
+fn wait_for_cancels(stdin: &Path, count: usize) {
+    wait_for("the cancel", || {
+        let sent = fs::read_to_string(stdin).unwrap_or_default();
+        (sent.matches("session/cancel").count() >= count).then_some(())
+    });
+}
+
+fn send_now(thread: &Follower, item_id: &ItemId) {
+    let body = RequestBody::ThreadQueueSendNow {
+        thread_id: thread.thread_id.clone(),
+        item_id: item_id.clone(),
+    };
+    assert!(ask(thread, body).is_ok());
+}
+
+#[test]
+fn a_second_message_sent_now_does_not_drop_the_first() {
+    let home = Home::new();
+    let _steady = home.start(options(&home));
+    let (thread, release, stdin) = slow_to_cancel(&home);
+    let first = enqueue(&thread, "First");
+    let second = enqueue(&thread, "Second");
+    send_now(&thread, &first);
+    send_now(&thread, &second);
+    // Both have reached the adapter, which still waits for the agent.
+    wait_for_cancels(&stdin, 2);
+    fs::write(release, "").unwrap();
+
+    let items = thread.wait_for_turns(3);
+    assert_eq!(outcomes(&items), [INTERRUPTED, COMPLETED, COMPLETED]);
+    assert_eq!(messages(&items), ["Start", "First", "Second"]);
+    let turns = turns(&items);
+    assert_eq!(item(&items, &first).turn_id.as_ref(), Some(&turns[1]));
+    assert_eq!(item(&items, &second).turn_id.as_ref(), Some(&turns[2]));
+}
+
+#[test]
+fn a_stop_takes_back_the_message_that_the_adapter_still_holds() {
+    let home = Home::new();
+    let _steady = home.start(options(&home));
+    let (thread, release, stdin) = slow_to_cancel(&home);
+    let first = enqueue(&thread, "First");
+    enqueue(&thread, "Second");
+    send_now(&thread, &first);
+    wait_for_cancels(&stdin, 1);
+
+    stop(&thread);
+    wait_for("the message in the queue", || {
+        (queued_texts(&home, &thread.thread_id) == ["First", "Second"]).then_some(())
+    });
+    assert!(queue(&home, &thread.thread_id).unwrap().held);
+    fs::write(release, "").unwrap();
+    let items = thread.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [INTERRUPTED]);
+    assert_eq!(item(&items, &first).turn_id, None);
+    assert!(!fs::read_to_string(&stdin).unwrap().contains("First"));
+
+    thread.send("Go on");
+    let items = thread.wait_for_turns(4);
+    let sent = ["Start", "First", "Go on", "First", "Second"];
+    assert_eq!(messages(&items), sent);
+}
+
+#[test]
+fn a_stop_from_above_does_not_record_an_unsent_message_as_read() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(Delegates),
+        ..options(&home)
+    });
+    let scenario =
+        Scenario::acp_v1().with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()));
+    let (agent, acp) = install_acp(&home, &scenario);
+    let program = home.claude().with_file_name("gemini");
+    let release = hold_back(&program, "cancelled");
+    let parent = Follower::of_a_new_thread(&home);
+    let child = delegated_with(&home, &parent, Some(acp));
+    child.send("Start");
+    wait_for("the prompt", || agent.was_sent("Start").then_some(()));
+    let held = enqueue(&child, "Held");
+    send_now(&child, &held);
+    wait_for_cancels(&program.with_file_name("fake").join("stdin.jsonl"), 1);
+
+    stop(&parent);
+    fs::write(release, "").unwrap();
+    let items = child.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [INTERRUPTED]);
+    assert_eq!(item(&items, &held).turn_id, None);
+    let ItemKind::UserMessage { withdrawn, .. } = item(&items, &held).kind else {
+        panic!("not a message");
+    };
+    assert!(withdrawn);
+}
+
+/// Claude with an unread steer and a Stop that asks for it back, which Claude doesn't answer
+/// before the returned file is there.
+fn stopping_with_a_steer(home: &Home) -> (Follower, ItemId, PathBuf) {
+    let scenario = Scenario::claude()
+        .with_turn(held_turn("Never said"))
+        .with_turn(says("One"))
+        .with_turn(says("Two"));
+    let claude = FakeClaude::install(home, &scenario);
+    let release = hold_back(&home.claude(), "cancelled");
+    let thread = Follower::of_a_new_thread(home);
+    start_held(&thread);
+    let (steer, _) = send(&thread, "Steer", None);
+    wait_for("the steer", || claude.was_sent("Steer").then_some(()));
+    stop(&thread);
+    (thread, steer, release)
+}
+
+#[test]
+fn a_steer_withdrawn_while_a_stop_asks_for_it_is_not_queued() {
+    let home = Home::new();
+    let _steady = home.start(options(&home));
+    let (thread, steer, release) = stopping_with_a_steer(&home);
+    let request = thread.client.request(RequestBody::ThreadMessageWithdraw {
+        thread_id: thread.thread_id.clone(),
+        item_id: steer.clone(),
+    });
+    // Nothing that clients see says that Steady has the request, so look at what it keeps.
+    let database = Connection::open(home.paths().database()).unwrap();
+    wait_for("the withdrawal", || {
+        let asked: bool = database
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM harness_sessions
+                 WHERE instr(mapping_state, '\"asked\"') > 0)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        asked.then_some(())
+    });
+    fs::write(release, "").unwrap();
+
+    let withdrawn = ResponseBody::ThreadMessageWithdrawn {
+        outcome: WithdrawalOutcome::Withdrawn,
+    };
+    let answer = outcome(&thread.client, request);
+    assert_eq!(answer, Outcome::Result(withdrawn));
+    thread.wait_for_turns(1);
+    assert_eq!(queue(&home, &thread.thread_id), None);
+    thread.send("Go on");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(messages(&items), ["Start", "Steer", "Go on"]);
+}
+
+#[test]
+fn a_steer_that_comes_back_late_does_not_hold_what_was_sent_since() {
+    let home = Home::new();
+    let _steady = home.start(options(&home));
+    let (thread, _, release) = stopping_with_a_steer(&home);
+    enqueue(&thread, "Since the Stop");
+    fs::write(release, "").unwrap();
+
+    let items = thread.wait_for_turns(3);
+    assert_eq!(outcomes(&items), [INTERRUPTED, COMPLETED, COMPLETED]);
+    let sent = ["Start", "Steer", "Steer", "Since the Stop"];
+    assert_eq!(messages(&items), sent);
 }
 
 #[test]
@@ -935,11 +1145,15 @@ impl Requests for Delegates {
 }
 
 fn delegated_by(home: &Home, parent: &Follower) -> Follower {
+    delegated_with(home, parent, None)
+}
+
+fn delegated_with(home: &Home, parent: &Follower, options: Option<ThreadOptions>) -> Follower {
     let (client, _) = home.connect();
     let request = client.request(RequestBody::ThreadCreate {
         cwd: "/".to_owned(),
         title: Some(parent.thread_id.to_string()),
-        options: None,
+        options,
         workspace: None,
     });
     match outcome(&client, request) {

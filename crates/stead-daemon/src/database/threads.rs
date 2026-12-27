@@ -415,6 +415,8 @@ pub fn delete(
         environment_index::delete(tx, THREAD_QUEUE_RECORD_KIND, thread_id.as_str(), now)?;
         needs_you::resolve_all_of(tx, &Owner::Thread(thread_id.clone()), now)?;
         tx.thread_deleted(thread_id);
+        // A request that waits to take one of its messages back looks again.
+        tx.withdrawal_settled();
     }
     Ok(deleted > 0)
 }

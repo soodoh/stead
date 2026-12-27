@@ -151,6 +151,8 @@ pub enum Unread<'a> {
     Sent(&'a CommandId),
     /// The Harness has been asked to give it back.
     Withdrawing,
+    /// The same, after which it goes back into the Thread's queue. This command sends it.
+    Requeuing(&'a CommandId),
     /// It was too late to give it back, because the agent has read it by now.
     TooLate,
     /// The Harness has taken it, and doesn't say whether the agent has read it.
@@ -603,9 +605,8 @@ impl MappingState {
         if let Some((command_id, _)) = accepted.find(|(_, id)| *id == item_id) {
             return Some(match self.withdrawals.get(command_id) {
                 None => Unread::Sent(command_id),
-                Some(WithdrawalState::Asked | WithdrawalState::AskedToRequeue) => {
-                    Unread::Withdrawing
-                }
+                Some(WithdrawalState::Asked) => Unread::Withdrawing,
+                Some(WithdrawalState::AskedToRequeue) => Unread::Requeuing(command_id),
                 Some(WithdrawalState::TooLate) => Unread::TooLate,
             });
         }
