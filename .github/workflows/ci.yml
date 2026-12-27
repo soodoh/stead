@@ -155,6 +155,8 @@ jobs:
             crates/stead-vt # native code
             scripts/ghostty-src.test.ts
             scripts/ghostty-src.ts
+            scripts/probe-agy.test.ts
+            scripts/probe-agy.ts
             scripts/probe-claude.test.ts
             scripts/probe-claude.ts
           )
