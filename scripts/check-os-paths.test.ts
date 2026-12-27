@@ -16,7 +16,7 @@ const workflow = (...lines: string[]): string =>
 		"",
 	].join("\n");
 
-/** Runs the check on a repository of `sources`, plus the files `os_paths` lists as `listed`. */
+/** Runs the check on a repository that tracks `sources`, with `listed` as its `os_paths`. */
 const check = ({
 	listed = [],
 	sources = {},
@@ -61,6 +61,9 @@ test.each([
 	["std::os::unix", "use std::os::unix::fs::PermissionsExt;"],
 	["std::os::unix", "use std::{fs, os::unix::fs::symlink};"],
 	["std::os::unix", "use std::os::{fd::AsFd, unix::fs::symlink};"],
+	["std::os::unix", "use std::os::{fd::{AsFd, OwnedFd}, unix::fs::symlink};"],
+	["std::os::unix", "use std::{os::{fd::{AsFd}, unix::process::CommandExt}};"],
+	["std::os::unix", "use std::os::{fd::AsFd, unix};"],
 	["cfg(target_os)", '#[cfg(target_os = "macos")]'],
 	["cfg(target_os)", 'if cfg!(any(unix, target_os = "linux")) {}'],
 	["std::process::Command", "use std::process::Command;"],
@@ -70,6 +73,8 @@ test.each([
 		"use std::{\n    process::{\n        Command,\n    },\n};",
 	],
 	["std::process::Command", 'std::process::Command::new("git");'],
+	["std::process::Command", "use std::process::{self::{id}, Command};"],
+	["std::process::Command", "use std::process::*;"],
 ])("an unlisted file using %s fails: %s", (marker, source) => {
 	const errors = check({ sources: { "crates/a/tests/io.rs": source } });
 	expect(errors).toHaveLength(1);

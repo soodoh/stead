@@ -35,13 +35,14 @@ const MARKERS: Marker[] = [
 	},
 	{ name: "UnixStream/UnixListener", pattern: /\bUnix(Stream|Listener)\b/ },
 	{ name: "libc::", pattern: /\blibc::/ },
-	// Also the grouped imports `std::{os::unix::..}` and `std::os::{unix::..}`.
-	{ name: "std::os::unix", pattern: /\bos::(unix\b|\{[^}]*\bunix::)/ },
+	// Also the grouped imports `std::{os::unix::..}` and `std::os::{unix::..}`. A group can nest, so
+	// it is searched up to the end of its statement.
+	{ name: "std::os::unix", pattern: /\bos::(unix\b|\{[^;]*\bunix\b)/ },
 	{ name: "cfg(target_os)", pattern: /\btarget_os\s*=/ },
-	// Also the grouped import `process::{Child, Command}`.
+	// Also the grouped import `process::{Child, Command}` and the glob `process::*`.
 	{
 		name: "std::process::Command",
-		pattern: /\bprocess::(Command\b|\{[^}]*\bCommand\b)/,
+		pattern: /\bprocess::(Command\b|\*|\{[^;]*\bCommand\b)/,
 	},
 ];
 
@@ -64,11 +65,10 @@ const isAtOrUnder = (file: string, path: string): boolean =>
 const matchedMarkers = (file: string, source: string): string[] => {
 	// A comment that only mentions a marker doesn't make the file depend on the OS.
 	const code = source.replace(/^\s*\/\/.*$/gm, "");
-	const names = MARKERS.filter(
+	return MARKERS.filter(
 		({ pattern, under }) =>
 			(under === undefined || file.startsWith(under)) && pattern.test(code),
 	).map(({ name }) => name);
-	return [...new Set(names)];
 };
 
 export const checkOsPaths = ({
