@@ -81,6 +81,8 @@ pub struct PageBindings {
     pub issues: Bindings,
     /// Keys on the Usage page.
     pub usage: Bindings,
+    /// Keys in the Settings View.
+    pub settings: Bindings,
 }
 
 // Not derived: serde's `flatten` would lose the line that a mistake is on.
@@ -103,6 +105,7 @@ impl<'de> Deserialize<'de> for PageBindings {
                         "pull_requests" => bindings.pull_requests = map.next_value()?,
                         "issues" => bindings.issues = map.next_value()?,
                         "usage" => bindings.usage = map.next_value()?,
+                        "settings" => bindings.settings = map.next_value()?,
                         _ => {
                             let remap = map.next_value()?;
                             bindings.every.insert(name, remap);
@@ -221,7 +224,7 @@ impl JsonSchema for Remap {
 impl KeysConfig {
     /// Every context's table. The one of every page comes before each page's own, which goes over
     /// it.
-    pub(super) fn tables(&self) -> [(Context, &Bindings); 15] {
+    pub(super) fn tables(&self) -> [(Context, &Bindings); 16] {
         let (composer, page) = (&self.composer, &self.page);
         [
             (Context::Global, &self.global),
@@ -235,6 +238,7 @@ impl KeysConfig {
             (Context::OnPage(Page::PullRequests), &page.pull_requests),
             (Context::OnPage(Page::Issues), &page.issues),
             (Context::OnPage(Page::Usage), &page.usage),
+            (Context::Settings, &page.settings),
             (Context::Popup, &self.popup),
             (Context::Terminal, &self.terminal),
             (Context::EndedTerminal, &self.ended_terminal),

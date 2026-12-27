@@ -64,7 +64,7 @@ enum State {
 }
 
 impl Revision {
-    pub(super) const MISSING: Self = Self(State::Missing);
+    pub(crate) const MISSING: Self = Self(State::Missing);
     pub(super) const UNREADABLE: Self = Self(State::Unreadable);
 
     /// The revision of a file with this text.

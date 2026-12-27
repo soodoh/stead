@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"╭ threads.default_model ───────────────────────────────────╮"
+"│ The Harness profile and model of a new Thread.           │"
+"│                                                          │"
+"│ profile                                                  │"
+"│  claude                                                  │"
+"│                                                          │"
+"│ model                                                    │"
+"│  opus                                                    │"
+"│                                                          │"
+"│ options                                                  │"
+"│ The model's options, such as `effort`.                   │"
+"│  effort                   = high                         │"
+"│  fast                     = true                         │"
+"│› ultracode                = false                        │"
+"│                           =                              │"
+"╰ Enter saves · Esc cancels ───────────────────────────────╯"
+"┃       ○ default      not set                              "
+"┃   Enter edit · o override · x clear · Tab next tab        "
+" stead  ● local                                     F1 keys "

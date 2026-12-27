@@ -456,7 +456,12 @@ enabled: boolean,
 /**
  * The binary it runs.
  */
-binary: HarnessBinary, };
+binary: HarnessBinary, 
+/**
+ * The text that Stead adds to the Harness's own prompt in the Threads that run under it, for
+ * people to read. It is left out when Stead adds none.
+ */
+instructions?: string | null, };
 
 /**
  * The id the Harness gave an approval request or a question. It stays the same when the

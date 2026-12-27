@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"────────────────────────────────────────────────────────────"
+"┃   Environment   Project   Harness profiles   Conversati…› "
+"┃                                                           "
+"┃   ▾ general                                            3  "
+"┃ ›     listen                           not set · default  "
+"┃       Where Steady listens for paired Devices: an         "
+"┃       address such as `"127.0.0.1:7333"`, or a table      "
+"┃       with that and more. Without an address, Steady      "
+"┃       doesn't listen on the network.                      "
+"┃       ○ Environment  not set                              "
+"┃       ○ default      not set                              "
+"┃       keep_awake                       not set · default  "
+"┃     ● text_generation        claude, haiku · Environment  "
+"┃                                                           "
+"┃   ▾ environment                                        2  "
+"┃       name                             not set · default  "
+"┃       icon                             not set · default  "
+"┃   Enter edit · Tab next tab                               "
+" stead  ● local                                     F1 keys "

@@ -152,6 +152,11 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (PAGES, "F", Action::FilterPage),
     (PAGES, "o", Action::OpenLink),
     (PAGES, "Esc", Action::Close),
+    (&[Context::Settings], "o", Action::OverrideSetting),
+    (&[Context::Settings], "x", Action::ClearSetting),
+    (&[Context::Settings], "a", Action::AddProfile),
+    (&[Context::Settings], "r", Action::RenameProfile),
+    (&[Context::Settings], "s", Action::SignIn),
     (&[Context::Sidebar], "D", Action::ArchiveOrDeleteThread),
     (&[Context::Popup], "Esc", Action::Close),
     (&[Context::Conversation], "g g", Action::SelectFirst),
@@ -200,6 +205,11 @@ const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[
     (VIM_REGIONS, "C-c", Action::Cancel),
     (&[Context::Conversation], "i", Action::FocusComposer),
     (&[Context::Conversation], "Space y", Action::ImplementPlan),
+    (
+        &[Context::Conversation],
+        "Space a",
+        Action::ConversationSettings,
+    ),
     (&[Context::Page], "L", Action::NextPageTab),
     (&[Context::Page], "H", Action::PreviousPageTab),
     (
@@ -215,7 +225,7 @@ const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[
 ];
 
 /// In emacs `C-c` starts sequences (#52), so it can't cancel as well. `C-c C-s` is the prototype's
-/// key to stop a Turn (#37), and `C-c y`, like vim's `Space y`, the one to implement a plan.
+/// key to stop a Turn (#37), and `C-c y` and `C-c a` are vim's `Space y` and `Space a`.
 const EMACS_REGIONAL: &[(Contexts, &str, Action)] = &[
     (EMACS_REGIONS, "C-x o", Action::NextRegion),
     (EMACS_REGIONS, "C-x C-c", Action::Quit),
@@ -224,6 +234,11 @@ const EMACS_REGIONAL: &[(Contexts, &str, Action)] = &[
         &[Context::Conversation, EMACS],
         "C-c y",
         Action::ImplementPlan,
+    ),
+    (
+        &[Context::Conversation, EMACS],
+        "C-c a",
+        Action::ConversationSettings,
     ),
 ];
 

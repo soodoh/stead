@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"────────────────────────────────────────────────────────────"
+"┃ ‹ Conversation   Appearance   Keys   This Device          "
+"┃                                                           "
+"┃   ▾ general                                            1  "
+"┃ ›   ● confirm_destructive              off · config.toml  "
+"┃       Ask before something is closed, archived or         "
+"┃       stopped. Delete always asks.                        "
+"┃       ● config.toml  off                                  "
+"┃       ○ default      on                                   "
+"┃                                                           "
+"┃   ▾ diff                                               3  "
+"┃       layout                           unified · default  "
+"┃       ignore_whitespace                    off · default  "
+"┃       collapse                          *.lock · default  "
+"┃                                                           "
+"┃   ▾ sidebar                                            4  "
+"┃       groups            drafts, active, archi… · default  "
+"┃   Enter turn on or off · x clear · Tab next tab           "
+" stead  ● local                                     F1 keys "

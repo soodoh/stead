@@ -1,14 +1,15 @@
 //! What opens over the shell: the help, the Thread and Project pickers, the Command Palette, a
-//! page's filters, a Tab's new name and the question before a Pane or a Tab closes. A popup takes
-//! every key but the global layer's, and a click outside it closes it.
+//! page's filters, a Tab's new name, the question before a Pane or a Tab closes, and what settings are
+//! edited in. A popup takes every key but the global layer's, and a click outside it closes it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::layout::{LayoutOp, TabId};
 use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
 
+use super::outline::Move;
 use super::pages::{self, route::PageRoute};
-use super::{App, Effect, Sidebar, ViewState};
+use super::{App, Effect, Form, Sidebar, ViewState};
 use crate::config::ProjectKey;
 use crate::keymap::{Action, Context};
 use crate::render;
@@ -37,6 +38,10 @@ pub(crate) enum Popup {
     RenameTab { tab: TabId, name: String },
     /// Whether to close this Tab, in which a program runs.
     CloseTab(TabId),
+    /// The form that a setting is edited in.
+    Form(Box<Form>),
+    /// The settings of the conversation, over it.
+    ConversationSettings,
 }
 
 /// What a picker lists.
@@ -177,7 +182,7 @@ impl App {
             Action::SelectNext => self.move_in_popup(1),
             Action::SelectPrevious => self.move_in_popup(-1),
             Action::Open => return self.choose_selected(),
-            Action::Close => self.close_popup(),
+            Action::Close => self.leave_form(),
             Action::Help => self.toggle_help(),
             action => {
                 self.close_popup();
@@ -239,6 +244,15 @@ impl App {
                 (_, Some('n' | 'N')) => self.close_popup(),
                 _ => {}
             },
+            Some(Popup::Form(_)) if control && key.code == KeyCode::Char('c') => self.leave_form(),
+            Some(Popup::Form(form)) => form.key(key),
+            Some(Popup::ConversationSettings) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (_, Some('j')) => self.move_in_popup(1),
+                (_, Some('k')) => self.move_in_popup(-1),
+                (_, Some('x')) => return self.clear_setting(),
+                _ => {}
+            },
             Some(Popup::RenameTab { name, .. }) => match (key.code, typed) {
                 (KeyCode::Char('c'), _) if control => self.close_popup(),
                 (KeyCode::Char('u'), _) if control => name.clear(),
@@ -285,6 +299,7 @@ impl App {
                 *selected = None;
             }
             Some(Popup::RenameTab { name, .. }) => name.push_str(one_line(text).trim()),
+            Some(Popup::Form(form)) => form.paste(text),
             _ => {}
         }
     }
@@ -317,6 +332,14 @@ impl App {
                 let at = moved(*at, last);
                 self.popup = Some(Popup::Filters { at });
             }
+            Some(Popup::Form(_)) => {
+                if let Some(Popup::Form(form)) = &mut self.popup {
+                    form.move_by(by);
+                }
+            }
+            Some(Popup::ConversationSettings) => {
+                self.move_over_conversation(if by < 0 { Move::Previous } else { Move::Next });
+            }
             Some(Popup::ClosePane(_) | Popup::RenameTab { .. } | Popup::CloseTab(_)) | None => {}
         }
     }
@@ -329,6 +352,12 @@ impl App {
         }
         if let Some(Popup::RenameTab { .. }) = self.popup {
             return self.confirm_name();
+        }
+        if let Some(Popup::Form(_)) = self.popup {
+            return self.save_form();
+        }
+        if let Some(Popup::ConversationSettings) = self.popup {
+            return self.open_over_conversation();
         }
         if let Some(Popup::Filters { at }) = self.popup {
             return self.toggle_filter(at).into_iter().collect();

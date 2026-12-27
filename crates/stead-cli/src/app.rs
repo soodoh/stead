@@ -26,6 +26,7 @@ mod pointer;
 mod popup;
 mod quit;
 mod resize;
+mod settings;
 mod sidebar;
 mod startup;
 mod subagent_view;
@@ -46,6 +47,7 @@ use stead_protocol::handshake::RejectReason;
 use stead_protocol::layout::{MoveDirection, SplitDirection, TabId};
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::settings::{SETTINGS_STATUS_KEY, SETTINGS_STATUS_KIND};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
     TERMINAL_RECORD_KIND, TerminalId, TerminalOpenPlacement, TerminalPalette, TerminalSize,
@@ -57,7 +59,7 @@ use stead_protocol::thread_log::{
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::composer::Composer;
-use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, View};
+use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, Revision, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
 use crate::geometry::{Direction, Pane};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
@@ -83,6 +85,8 @@ use pointer::{Click, ProgramPress, Selecting};
 pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
 use resize::{BorderDrag, resize_of};
+pub use settings::SettingsTab;
+pub(crate) use settings::{Cell, Field, Form, Input, Settings};
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 use subagent_view::ComposerKey;
 use tabs::AwaitedPane;
@@ -126,6 +130,10 @@ pub enum AppInput {
         loaded: Box<LoadedConfig>,
         /// What is wrong with the version on disk, on one line.
         error: Option<String>,
+        /// The text on disk, good or not.
+        text: String,
+        /// The revision of that text, which an edit is for.
+        revision: Revision,
     },
     /// The terminal `stead` itself runs in has these colours, now or since the start.
     Palette(TerminalPalette),
@@ -152,8 +160,14 @@ pub enum Effect {
     TerminalInput(SubscriptionId, Vec<u8>),
     /// Make this change to the client state on disk.
     Remember(Memory),
-    /// Make this change to `config.toml`.
-    Configure(Edit),
+    /// Make these changes to `config.toml`, all or none, then tell the app what came of it with
+    /// [`App::configured`].
+    Configure {
+        /// The version that they are for. Without one, they go on top of whatever the file says.
+        base: Option<Revision>,
+        /// The changes.
+        edits: Vec<Edit>,
+    },
     /// Open this web address in the user's browser.
     OpenUrl(String),
     /// Put this on the user's clipboard.
@@ -194,6 +208,8 @@ pub enum Memory {
     },
     /// This tab of its page was opened.
     Turned(PageTab),
+    /// This tab of the Settings View was opened.
+    TurnedSettings(SettingsTab),
     /// This is what a page's tab is filtered by now.
     Filtered {
         /// The tab.
@@ -247,6 +263,7 @@ impl Memory {
                 let page = pages::name(tab.page());
                 state.page_tabs.insert(page, tab.name().to_owned());
             }
+            Self::TurnedSettings(tab) => tab.turned(state),
             Self::Filtered { tab, filters } if filters.is_empty() => {
                 state.page_filters.remove(tab.name());
             }
@@ -400,6 +417,7 @@ pub struct ViewState<'a> {
     /// What each page's tab lists.
     lists: &'a BTreeMap<PageTab, Vec<Group>>,
     pub(crate) popup: Option<&'a Popup>,
+    settings: &'a Settings,
     /// The note that shows over the View, if one does.
     pub(crate) tip: Option<&'a str>,
     /// What the user is doing on the outline page.
@@ -621,6 +639,7 @@ pub struct App {
     /// The keys of a sequence that isn't complete.
     pending: Pending,
     popup: Option<Popup>,
+    settings: Settings,
     tip: Option<Tip>,
     /// The action whose key asked, just before, to be pressed again to quit, and where that was.
     quit_asked: Option<(Action, Context)>,
@@ -704,6 +723,7 @@ impl App {
             selection: None,
             pending: Pending::default(),
             popup: None,
+            settings: Settings::default(),
             tip: None,
             quit_asked: None,
             recent: [None, None],
@@ -761,6 +781,7 @@ impl App {
             remembered: &self.state,
             lists: &self.lists,
             popup: self.popup.as_ref(),
+            settings: &self.settings,
             tip: self.tip.as_ref().map(|tip| tip.text.as_str()),
             page_state: &self.page_state,
             details: self.details,
@@ -862,7 +883,12 @@ impl App {
                 effects.extend(self.load_older_if_wanted());
                 effects
             }
-            AppInput::Config { loaded, error } => {
+            AppInput::Config {
+                loaded,
+                error,
+                text,
+                revision,
+            } => {
                 // The keys pressed so far may mean something else now, and so may the one that
                 // was asked for.
                 let held = self.type_held_keys();
@@ -877,6 +903,7 @@ impl App {
                     }
                 });
                 self.config_error = error;
+                self.device_settings_changed(&text, revision);
                 held.into_iter().collect()
             }
             AppInput::Palette(palette) => self.palette(palette).into_iter().collect(),
@@ -884,6 +911,7 @@ impl App {
         };
         self.check_quit_question();
         effects.extend(self.sync_terminals());
+        effects.extend(self.sync_settings());
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
@@ -896,6 +924,7 @@ impl App {
     fn after_call(&mut self, mut effects: Vec<Effect>) -> Vec<Effect> {
         self.changed = true;
         effects.extend(self.sync_terminals());
+        effects.extend(self.sync_settings());
         effects
     }
 
@@ -1004,11 +1033,6 @@ impl App {
         self.fail(format!("client-state.json can't be written: {reason}"));
     }
 
-    /// Tells the app that an [`Effect::Configure`] couldn't be carried out, for this reason.
-    pub fn not_configured(&mut self, reason: &str) {
-        self.fail(format!("config.toml wasn't changed: {reason}"));
-    }
-
     /// Tells the app that an [`Effect::Copy`] couldn't be carried out, for this reason.
     pub fn not_copied(&mut self, reason: &str) {
         self.fail(format!("The clipboard can't be written: {reason}"));
@@ -1028,6 +1052,7 @@ impl App {
                 let mut effects: Vec<_> = self.view_activity().into_iter().collect();
                 effects.extend(self.send_palette());
                 self.forget_refusals();
+                self.forget_settings_failure();
                 // The Steady that answers now may be a newer one, which has an index.
                 if first || std::mem::take(&mut self.index_refused) {
                     effects.push(Effect::Subscribe(Topic::EnvironmentIndex));
@@ -1045,6 +1070,8 @@ impl App {
                 }
             }
             ClientEvent::EnvironmentIndexSnapshot { records, .. } => {
+                let status = records.get(SETTINGS_STATUS_KIND, SETTINGS_STATUS_KEY);
+                self.settings_status_changed(status);
                 self.in_place(|app| {
                     app.index.replace(&records);
                     app.layouts_changed(true);
@@ -1067,6 +1094,12 @@ impl App {
                     });
                 } else {
                     self.index.apply(&change);
+                }
+                if kind == SETTINGS_STATUS_KIND {
+                    self.settings_status_changed(match &change {
+                        IndexChange::Upsert { record } => Some(&record.value),
+                        IndexChange::Delete { .. } => None,
+                    });
                 }
                 self.terminals_changed(match &change {
                     IndexChange::Upsert { record } if record.kind == TERMINAL_RECORD_KIND => {
@@ -1223,6 +1256,9 @@ impl App {
                 self.fail(error.message);
                 return Vec::new();
             }
+        }
+        if settings::is_request(&body) {
+            return self.settings_answered(body, outcome);
         }
         match (body, outcome) {
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
@@ -1887,6 +1923,12 @@ impl App {
             Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
                 return self.control_subagent(action).into_iter().collect();
             }
+            Action::ConversationSettings => self.open_conversation_settings(),
+            Action::OverrideSetting => self.override_setting(),
+            Action::ClearSetting => return self.clear_setting(),
+            Action::AddProfile => self.add_profile(),
+            Action::RenameProfile => self.rename_profile(),
+            Action::SignIn => return self.sign_in(),
             Action::ToggleTerminalPane => return self.toggle_terminal_pane(),
             Action::SplitBeside => return self.split(SplitDirection::Beside),
             Action::SplitBelow => return self.split(SplitDirection::Below),
@@ -2206,6 +2248,8 @@ fn is_quiet(body: &RequestBody) -> bool {
         RequestBody::ViewActivity { .. }
             | RequestBody::ThreadMarkRead { .. }
             | RequestBody::TerminalPalette { .. }
+            // It says itself whether there is anything new.
+            | RequestBody::SettingsText
     )
 }
 
