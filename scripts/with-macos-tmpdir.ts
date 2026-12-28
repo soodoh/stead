@@ -11,24 +11,23 @@ const TARGET_TMPDIR_BYTES = 53;
 const DIR_PREFIX = "/tmp/stead-macos-tmpdir-sun-path-budget-check-";
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
-export interface PreparedTmpdir {
-	tmpdir: string | undefined;
-	createdDir: string | undefined;
-}
-
+/**
+ * Returns a fresh 53-byte `/tmp/.../` directory on Linux when `TMPDIR` is unset
+ * or shorter than 53 bytes, or `undefined` to leave `TMPDIR` unchanged.
+ */
 export const prepareTmpdir = (
 	env: Record<string, string | undefined>,
 	platform: NodeJS.Platform = process.platform,
-): PreparedTmpdir => {
-	const current = env.TMPDIR;
+): string | undefined => {
 	if (platform !== "linux") {
-		return { tmpdir: current, createdDir: undefined };
+		return undefined;
 	}
+	const current = env.TMPDIR;
 	if (
 		current !== undefined &&
 		Buffer.byteLength(current, "utf8") >= TARGET_TMPDIR_BYTES
 	) {
-		return { tmpdir: current, createdDir: undefined };
+		return undefined;
 	}
 	const createdDir = `${mkdtempSync(DIR_PREFIX)}/`;
 	const byteLength = Buffer.byteLength(createdDir, "utf8");
@@ -38,7 +37,7 @@ export const prepareTmpdir = (
 			`expected ${TARGET_TMPDIR_BYTES}-byte TMPDIR, created ${byteLength}-byte path: ${createdDir}`,
 		);
 	}
-	return { tmpdir: createdDir, createdDir };
+	return createdDir;
 };
 
 const signalExitCode = (signal: NodeJS.Signals | number): number => {
@@ -56,7 +55,7 @@ if (import.meta.main) {
 		);
 		process.exit(2);
 	}
-	const { createdDir } = prepareTmpdir(process.env);
+	const createdDir = prepareTmpdir(process.env);
 	const env =
 		createdDir === undefined
 			? process.env
@@ -76,17 +75,21 @@ if (import.meta.main) {
 		return { signal, handler };
 	});
 	try {
-		child = Bun.spawn(command, {
-			env,
-			stdio: ["inherit", "inherit", "inherit"],
-		});
-		const exitCode = await child.exited;
 		if (receivedSignal !== undefined) {
 			process.exitCode = signalExitCode(receivedSignal);
-		} else if (child.signalCode !== null) {
-			process.exitCode = signalExitCode(child.signalCode);
 		} else {
-			process.exitCode = exitCode;
+			child = Bun.spawn(command, {
+				env,
+				stdio: ["inherit", "inherit", "inherit"],
+			});
+			const exitCode = await child.exited;
+			if (receivedSignal !== undefined) {
+				process.exitCode = signalExitCode(receivedSignal);
+			} else if (child.signalCode !== null) {
+				process.exitCode = signalExitCode(child.signalCode);
+			} else {
+				process.exitCode = exitCode;
+			}
 		}
 	} catch (error) {
 		console.error(

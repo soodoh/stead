@@ -14,33 +14,24 @@ const envWithoutTmpdir = (
 	return { ...env, ...overrides };
 };
 
+const expectCreatedTmpdir = (dir: string): void => {
+	expect(dir.startsWith("/tmp/")).toBe(true);
+	expect(dir.endsWith("/")).toBe(true);
+	expect(Buffer.byteLength(dir, "utf8")).toBe(53);
+};
+
 test("passes TMPDIR through unchanged on non-Linux platforms", () => {
-	expect(prepareTmpdir({ TMPDIR: "/tmp" }, "darwin")).toEqual({
-		tmpdir: "/tmp",
-		createdDir: undefined,
-	});
-	expect(prepareTmpdir({}, "darwin")).toEqual({
-		tmpdir: undefined,
-		createdDir: undefined,
-	});
-	expect(prepareTmpdir({ TMPDIR: "/tmp" }, "win32")).toEqual({
-		tmpdir: "/tmp",
-		createdDir: undefined,
-	});
+	expect(prepareTmpdir({ TMPDIR: "/tmp" }, "darwin")).toBeUndefined();
+	expect(prepareTmpdir({}, "darwin")).toBeUndefined();
+	expect(prepareTmpdir({ TMPDIR: "/tmp" }, "win32")).toBeUndefined();
 });
 
 test("passes TMPDIR through unchanged on Linux when it is at least 53 bytes", () => {
 	const exact53 = `/${"a".repeat(52)}`;
 	expect(Buffer.byteLength(exact53, "utf8")).toBe(53);
-	expect(prepareTmpdir({ TMPDIR: exact53 }, "linux")).toEqual({
-		tmpdir: exact53,
-		createdDir: undefined,
-	});
+	expect(prepareTmpdir({ TMPDIR: exact53 }, "linux")).toBeUndefined();
 	const longer = `/${"a".repeat(60)}`;
-	expect(prepareTmpdir({ TMPDIR: longer }, "linux")).toEqual({
-		tmpdir: longer,
-		createdDir: undefined,
-	});
+	expect(prepareTmpdir({ TMPDIR: longer }, "linux")).toBeUndefined();
 });
 
 test.each([
@@ -51,18 +42,15 @@ test.each([
 ])(
 	"creates a fresh 53-byte /tmp directory on Linux when TMPDIR is %s",
 	(_, env) => {
-		const result = prepareTmpdir(env, "linux");
+		const createdDir = prepareTmpdir(env, "linux");
 		try {
-			expect(result.createdDir).toBeDefined();
-			expect(result.tmpdir).toBe(result.createdDir);
-			const dir = result.createdDir ?? "";
-			expect(dir.startsWith("/tmp/")).toBe(true);
-			expect(dir.endsWith("/")).toBe(true);
-			expect(Buffer.byteLength(dir, "utf8")).toBe(53);
+			expect(createdDir).toBeDefined();
+			const dir = createdDir ?? "";
+			expectCreatedTmpdir(dir);
 			expect(existsSync(dir)).toBe(true);
 		} finally {
-			if (result.createdDir !== undefined) {
-				rmSync(result.createdDir, { recursive: true, force: true });
+			if (createdDir !== undefined) {
+				rmSync(createdDir, { recursive: true, force: true });
 			}
 		}
 	},
@@ -89,9 +77,7 @@ test.skipIf(process.platform !== "linux")(
 		);
 		expect(result.exitCode).toBe(0);
 		const createdDir = result.stdout.toString();
-		expect(createdDir.startsWith("/tmp/")).toBe(true);
-		expect(createdDir.endsWith("/")).toBe(true);
-		expect(Buffer.byteLength(createdDir, "utf8")).toBe(53);
+		expectCreatedTmpdir(createdDir);
 		expect(existsSync(createdDir)).toBe(false);
 	},
 );
@@ -111,7 +97,7 @@ test.skipIf(process.platform !== "linux")(
 		);
 		expect(result.exitCode).toBe(42);
 		const createdDir = result.stdout.toString();
-		expect(Buffer.byteLength(createdDir, "utf8")).toBe(53);
+		expectCreatedTmpdir(createdDir);
 		expect(existsSync(createdDir)).toBe(false);
 	},
 );
@@ -143,7 +129,7 @@ test.skipIf(process.platform !== "linux")(
 		}
 		reader.releaseLock();
 		const createdDir = output.trim();
-		expect(Buffer.byteLength(createdDir, "utf8")).toBe(53);
+		expectCreatedTmpdir(createdDir);
 		expect(existsSync(createdDir)).toBe(true);
 
 		proc.kill("SIGTERM");
