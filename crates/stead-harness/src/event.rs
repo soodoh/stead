@@ -707,9 +707,10 @@ pub enum EventKind {
     /// [`SetModel`](crate::command::CommandBody::SetModel) and
     /// [`SetEffort`](crate::command::CommandBody::SetEffort) with exactly one of these, in the order
     /// of the commands, also when it refused the change or had that model or effort already. Nothing
-    /// in it says what it answers, so Steady goes by the order. While such a command has no answer,
-    /// an adapter must not send any other for which nothing changed, or that only says how the
-    /// session started.
+    /// in it says what it answers, so Steady goes by the order, and takes any that comes while such a
+    /// command has no answer for the answer to the first one. Until then, an adapter must send no
+    /// other: not one that only says how the session started, and not one for a change that the
+    /// Harness made by itself, which it holds back or puts in the answer.
     ModelChanged {
         /// The Harness's name for the model.
         model: String,

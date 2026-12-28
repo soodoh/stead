@@ -715,6 +715,83 @@ fn a_refused_model_is_not_the_answer_to_the_change_back() {
 }
 
 #[test]
+fn an_option_is_answered_while_an_earlier_answer_names_the_next_model_already() {
+    let report = |fast: bool| switches(&[("fast", fast)]);
+    // The Harness reads the first two changes before it answers either, and refuses to set `fast`,
+    // or does it.
+    for (first, effort) in [(set_effort("high"), "high"), (set_model("small"), "low")] {
+        for now in [true, false] {
+            let (state, _) = step(MappingState::new(0), runs_model_at("large", "low"));
+            let (mut state, _) = step(state, report(true));
+            for change in [&first, &set_model("tiny"), &set_switch("fast", false)] {
+                state.expect_change(change);
+            }
+            let mut answers = vec![runs_model_at("tiny", effort)];
+            if matches!(first, CommandBody::SetModel { .. }) {
+                answers.push(report(true));
+            }
+            answers.extend([report(now), runs_model_at("tiny", effort)]);
+            for answer in answers {
+                let (next, updates) = step(state, answer);
+                assert_eq!(updates, StateUpdates::default(), "{first:?}");
+                assert!(next.options().holds_prompts(), "{first:?}");
+                state = next;
+            }
+            let (state, updates) = step(state, report(now));
+            assert_eq!(settled_by(updates), (vec![], vec![]), "{first:?}");
+            assert!(!state.options().holds_prompts(), "{first:?}");
+            // Whatever comes next is the Harness's own.
+            let (_, updates) = step(state, report(!now));
+            assert!(!updates.model_options.unwrap().is_answer, "{first:?}");
+        }
+    }
+}
+
+#[test]
+fn a_speed_that_was_not_set_back_is_looked_at_again_only_for_another_model() {
+    let report = || switches(&[("fast", true)]);
+    let refused = |state: &MappingState| !state.options().refused.is_empty();
+    let start = |events: Vec<EventKind>, changes: &[CommandBody]| {
+        let mut state = MappingState::new(0);
+        for event in events {
+            state = step(state, event).0;
+        }
+        let fast = ModelOptionValue::Switch(true);
+        let not_set_back = &mut state.options_mut().refused;
+        not_set_back.insert("fast".to_owned(), fast);
+        for change in changes {
+            state.expect_change(change);
+        }
+        state
+    };
+    let effort_and_model = [set_effort("high"), set_model("small")];
+
+    // The answer to the change of effort names the next model already. It can be the first that says
+    // which model the process runs.
+    for events in [
+        vec![report()],
+        vec![runs_model_at("large", "low"), report()],
+    ] {
+        let state = start(events, &effort_and_model);
+        let (state, _) = step(state, runs_model_at("small", "high"));
+        let (state, _) = step(state, runs_model_at("small", "high"));
+        assert!(!refused(&state));
+        let (_, updates) = step(state, report());
+        assert_eq!(settled_by(updates), (vec![], vec![]));
+    }
+
+    // The model stays the same: only the effort changes, or the Harness refuses the other model.
+    let state = start(vec![report()], &effort_and_model[..1]);
+    let (state, _) = step(state, runs_model_at("large", "high"));
+    assert!(refused(&state));
+    let events = vec![runs_model_at("large", "low"), report()];
+    let state = start(events, &effort_and_model);
+    let (state, _) = step(state, runs_model_at("large", "high"));
+    let (state, _) = step(state, runs_model_at("large", "high"));
+    assert!(refused(&state));
+}
+
+#[test]
 fn an_effort_that_comes_with_another_model_is_not_the_threads_while_one_is_asked_for() {
     let (state, _) = step(MappingState::new(0), runs_model_at("large", "low"));
     let (mut state, _) = step(state, switches(&[]));

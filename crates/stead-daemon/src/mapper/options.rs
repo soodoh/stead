@@ -22,18 +22,22 @@ pub struct OptionsState {
     /// What the process was launched with. Its first report answers that.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     launched_with: BTreeMap<String, ModelOptionValue>,
-    /// Whether a report is due, for a new process or another model. Until it is there, nobody
-    /// knows at what speed a Turn would run.
+    /// Whether a report is due, for a new process or after a change of model that was asked for.
+    /// Until it is there, nobody knows at what speed a Turn would run.
     #[serde(skip_serializing_if = "is_false")]
     awaits_report: bool,
     /// Whether the Harness has answered a change of model, so that its next report is the one that
     /// goes with it, and answers no change of an option.
     #[serde(skip_serializing_if = "is_false")]
     is_model_report_next: bool,
+    /// Whether the Harness has named another model already, before it answered the change to it.
+    #[serde(skip_serializing_if = "is_false")]
+    is_next_model_named: bool,
     /// Whether the process has reported its options, for any model.
     #[serde(skip_serializing_if = "is_false")]
     has_report: bool,
-    /// The last report, unless the model has changed since.
+    /// The last report, unless the model has changed since. While a change of model has no answer, it
+    /// can be about the next one already.
     #[serde(skip_serializing_if = "Option::is_none")]
     reported: Option<Vec<ReportedModelOption>>,
     /// The last reason why each option is held back that got a notice.
@@ -110,15 +114,20 @@ impl OptionsState {
         self.awaits_report |= self.has_report;
     }
 
-    /// Records that the Harness has answered a change of model.
-    pub fn model_answered(&mut self) {
-        self.is_model_report_next = self.has_report;
-    }
-
-    /// Records that another model is in force, whose options can't be compared with the last one's.
-    pub fn model_changed(&mut self) {
-        self.reported = None;
-        self.refused.clear();
+    /// Records that the Harness has said which model is in force, and whether that `is_other` than
+    /// the last one. If a change of model `was_asked` for, `answers_model` says whether this is the
+    /// answer to one.
+    ///
+    /// The options of another model can't be compared with the last one's. But the answer to an
+    /// earlier change can name the next model already, and what the Harness reports then can still
+    /// answer a change of an option. So what is known is kept until a change of model is answered.
+    pub fn model_named(&mut self, is_other: bool, was_asked: bool, answers_model: bool) {
+        self.is_model_report_next |= answers_model;
+        self.is_next_model_named |= is_other;
+        if (answers_model || !was_asked) && std::mem::take(&mut self.is_next_model_named) {
+            self.reported = None;
+            self.refused.clear();
+        }
     }
 
     /// Whether the process has reported its options, for any model. Only such a Harness is sure to
@@ -210,11 +219,11 @@ impl OptionsState {
 
     /// How many of the pending changes the report `now` answers, after the one `before`.
     ///
-    /// A Harness reports its options after every change that it was asked for, in order. So a
-    /// report answers the first one, or a later one that it shows to be carried out. A refusal
-    /// changes nothing else, so a report that does, while the first one's option is as it was, is
-    /// about what the Harness did by itself. Unless it `is_current`, though, it can be about another
-    /// model than the one `before`, where the others differ anyway.
+    /// A Harness reports its options after every change of an option, in order. So a report answers
+    /// the first one, or a later one that it shows to be carried out. A refusal changes nothing else,
+    /// so a report that does, while the first one's option is as it was, is about what the Harness
+    /// did by itself. Unless it `is_current`, though, it can be about another model than the one
+    /// `before`, where the others differ anyway.
     fn answers(
         &self,
         before: &[ReportedModelOption],

@@ -1600,11 +1600,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         let was_effort_asked = self.state.awaits_effort();
         let reported = (model.to_owned(), effort.cloned());
         let before = self.state.reported_model.replace(reported);
-        let is_first = before.is_none();
-        if before.as_ref().is_some_and(|(old, _)| old != model) {
-            self.state.options.model_changed();
-        }
-        self.answer_model(model, effort, is_first);
+        // While a change of model has no answer, even the first name can be that of the next one.
+        let is_other = match &before {
+            Some((old, _)) => old != model,
+            None => was_model_asked,
+        };
+        self.answer_model(model, effort, before.is_none(), is_other);
         let Some((old_model, old_effort)) = before else {
             return;
         };
@@ -1620,7 +1621,14 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     }
 
     /// Takes out the changes that a `model_changed` answers, the `is_first` of its process or not.
-    fn answer_model(&mut self, model: &str, effort: Option<&String>, is_first: bool) {
+    /// `is_other` says whether it can name another model than the one before.
+    fn answer_model(
+        &mut self,
+        model: &str,
+        effort: Option<&String>,
+        is_first: bool,
+        is_other: bool,
+    ) {
         let MappingState {
             asked_models: asked,
             options,
@@ -1629,12 +1637,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if options.has_report() {
             // Such a Harness answers each change once and in order. The name can't tell which one
             // it is: a refused model leaves the last one, and an alias has another name.
-            if !asked.is_empty() && matches!(asked.remove(0), AskedModel::Model(_)) {
-                options.model_answered();
-                if is_first {
-                    options.model_changed();
-                }
-            }
+            let is_model = |asked: &AskedModel| matches!(asked, AskedModel::Model(_));
+            let awaits_model = asked.iter().any(is_model);
+            let answers_model = !asked.is_empty() && is_model(&asked.remove(0));
+            options.model_named(is_other, awaits_model, answers_model);
         } else if is_first {
             // It can be how the process started, unless it says what was asked for last.
             let (mut is_model, mut is_effort) = (false, false);
