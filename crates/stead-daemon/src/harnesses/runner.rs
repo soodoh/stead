@@ -3557,16 +3557,15 @@ mod tests {
         let acp_blob = acp.save_state().unwrap();
 
         let cases = [
-            ("claude", "01JFQ0000000000000000000E1", claude_blob, false),
-            ("pi", "01JFQ0000000000000000000E2", pi_blob, true),
-            ("acp", "01JFQ0000000000000000000E3", acp_blob, true),
+            ("claude", "e1", claude_blob, false),
+            ("pi", "e2", pi_blob, true),
+            ("acp", "e3", acp_blob, true),
         ];
 
-        for (name, holder_str, state_blob, is_fork) in cases {
-            let dir = std::env::temp_dir().join(format!(
-                "stead-reconnect-exit-{name}-{}",
-                random::uuid().unwrap()
-            ));
+        for (i, (name, holder_str, state_blob, is_fork)) in cases.into_iter().enumerate() {
+            // Short dir and holder id so Unix socket paths stay under macOS's 104-byte sun_path limit.
+            let dir = std::env::temp_dir().join(format!("srx-{}-{i}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             let config_path = dir.join("steady.toml");
             fs::write(
