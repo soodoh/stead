@@ -35,10 +35,10 @@ const biome = (files: string[], ...flags: string[]): boolean =>
 // given a path, rustfmt also rewrites the modules it declares. `mise exec` picks the toolchain
 // pinned in mise.toml, also where mise isn't activated.
 const rustfmt = (source: Buffer): Buffer | undefined => {
-	const result = Bun.spawnSync(
-		["mise", "exec", "--", "rustfmt", "--edition", "2024"],
-		{ stdin: source, stderr: "inherit" },
-	);
+	const result = Bun.spawnSync(["mise", "exec", "--", "rustfmt"], {
+		stdin: source,
+		stderr: "inherit",
+	});
 	return result.success ? result.stdout : undefined;
 };
 
