@@ -1,4 +1,4 @@
-//! Holder protocol v0 through its public codec: messages to bytes and back, however the
+//! Holder protocol v1 through its public codec: messages to bytes and back, however the
 //! socket's reads split or coalesce them.
 
 use std::ffi::OsStr;
@@ -70,6 +70,10 @@ fn client_messages() -> Vec<ClientMessage> {
             link: 3,
             bytes: Vec::new(),
         },
+        ClientMessage::LinkBroadcast {
+            bytes: b"{\"type\":\"tools_cache\"}\x00\xff".to_vec(),
+        },
+        ClientMessage::LinkBroadcast { bytes: Vec::new() },
         ClientMessage::Attach { request: 1 },
         ClientMessage::Resize {
             size: size(300, 24),
@@ -221,6 +225,16 @@ fn a_record_has_a_fixed_layout() {
     .unwrap();
     // Length 11, tag 2, seq 7, the spool's kind 2 (stderr), then the payload.
     assert_eq!(bytes, [0, 0, 0, 11, 2, 0, 0, 0, 0, 0, 0, 0, 7, 2, b'e']);
+}
+
+#[test]
+fn link_broadcast_has_a_fixed_layout() {
+    let bytes = encode(&ClientMessage::LinkBroadcast {
+        bytes: b"ok".to_vec(),
+    })
+    .unwrap();
+    // Length 3, tag 10, then the frame bytes.
+    assert_eq!(bytes, [0, 0, 0, 3, 10, b'o', b'k']);
 }
 
 #[test]

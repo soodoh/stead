@@ -28,6 +28,7 @@ use crate::harnesses::{self, Harnesses, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
+use crate::mcp::McpServer;
 use crate::paths::{Paths, effective_uid};
 use crate::profile::{self, ProfileSource, Variables};
 use crate::projects::{self, ProjectContext};
@@ -102,6 +103,8 @@ pub struct Options {
     pub status_intervals: git_status::StatusIntervals,
     /// The base URL of GitHub's API.
     pub github_api: String,
+    /// Steady's caller-bound MCP server.
+    pub mcp: Arc<McpServer>,
 }
 
 impl Default for Options {
@@ -117,6 +120,7 @@ impl Default for Options {
             dead_after: keepalive::DEAD_AFTER,
             status_intervals: git_status::StatusIntervals::default(),
             github_api: github::API.to_owned(),
+            mcp: Arc::new(McpServer::v1()),
         }
     }
 }
@@ -513,6 +517,7 @@ impl Recovery for Steady {
             profiles: self.profiles(),
             upgrader: Arc::clone(&self.upgrader),
             worktrees: Arc::clone(&worktrees),
+            mcp: Arc::clone(&self.options.mcp),
         };
         self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
         let notifier = self.notifier.clone();

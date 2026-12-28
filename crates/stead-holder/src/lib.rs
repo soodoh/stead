@@ -3,7 +3,7 @@
 //! - [`paths`] resolves holder ids, Unix socket paths, and spool paths.
 //! - [`spool`] is the durable, append-only record of what the holder's child did, in a
 //!   format frozen from M1.
-//! - [`protocol`] is holder protocol v0: the messages Steady and link shims exchange with a
+//! - [`protocol`] is holder protocol v1: the messages Steady and link shims exchange with a
 //!   holder over its socket, and their framing. It is versioned apart from the spool.
 //! - [`pipe`] runs the detached holder process. A pipe holder owns a headless child's stdio
 //!   pipes. A PTY holder owns a Terminal's PTY, and feeds a `stead-vt` emulator.

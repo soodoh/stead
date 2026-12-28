@@ -57,6 +57,8 @@ pub(crate) struct HolderState<C> {
     links: HashMap<LinkId, Link<C>>,
     /// The id of the newest link shim's connection.
     last_link: LinkId,
+    /// The latest frame Steady broadcast to link shims, delivered to future shims on connect.
+    link_broadcast: Option<Vec<u8>>,
 
     /// `None` in a pipe holder.
     terminal: Option<Terminal>,
@@ -108,8 +110,8 @@ pub(crate) enum Received<C> {
     /// Send the child this signal before releasing the lock on this state, then read the next
     /// message.
     Signal(Signal),
-    /// This link shim fell too far behind: shut it down, then read the next message.
-    CloseLink(C),
+    /// These link shims fell too far behind: shut them down, then read the next message.
+    CloseLinks(Vec<C>),
     /// The exit was acknowledged: end the holder. Leave the socket open.
     End,
     /// Return, and leave the socket alone. Someone else closes it.
@@ -148,6 +150,7 @@ impl<C> HolderState<C> {
             child_running: true,
             links: HashMap::new(),
             last_link: 0,
+            link_broadcast: None,
             terminal: None,
         }
     }
@@ -216,6 +219,7 @@ impl<C> HolderState<C> {
             ClientMessage::Signal { signal } if self.child_running => Received::Signal(signal),
             ClientMessage::Signal { .. } => Received::Continue,
             ClientMessage::LinkReply { link, bytes } => return self.relay_reply(link, bytes),
+            ClientMessage::LinkBroadcast { bytes } => return self.broadcast_link(bytes),
             ClientMessage::Attach { .. }
             | ClientMessage::Resize { .. }
             | ClientMessage::SetPalette { .. } => self.terminal_message(message),
@@ -314,11 +318,17 @@ impl<C> HolderState<C> {
             return None;
         }
         self.last_link += 1;
+        let mut queue = VecDeque::new();
+        if let Some(bytes) = &self.link_broadcast {
+            queue.push_back(HolderMessage::LinkReply {
+                bytes: bytes.clone(),
+            });
+        }
         self.links.insert(
             self.last_link,
             Link {
                 handle,
-                queue: VecDeque::new(),
+                queue,
                 left: false,
             },
         );
@@ -400,12 +410,39 @@ impl<C> HolderState<C> {
             return Received::Continue;
         }
         if shim.get().queue.len() >= LINK_QUEUE_LEN {
-            return Received::CloseLink(shim.remove().handle);
+            return Received::CloseLinks(vec![shim.remove().handle]);
         }
         shim.get_mut()
             .queue
             .push_back(HolderMessage::LinkReply { bytes });
         Received::Continue
+    }
+
+    /// Retains `bytes` for future link shims and queues it to every currently connected shim,
+    /// disconnecting any shim whose queue is full so it can't stall Steady.
+    fn broadcast_link(&mut self, bytes: Vec<u8>) -> Received<C> {
+        self.link_broadcast = Some(bytes.clone());
+        let mut overflowed = Vec::new();
+        for (&link, shim) in &mut self.links {
+            if shim.left {
+                continue;
+            }
+            if shim.queue.len() >= LINK_QUEUE_LEN {
+                overflowed.push(link);
+            } else {
+                shim.queue.push_back(HolderMessage::LinkReply {
+                    bytes: bytes.clone(),
+                });
+            }
+        }
+        if overflowed.is_empty() {
+            return Received::Continue;
+        }
+        let closed = overflowed
+            .into_iter()
+            .filter_map(|link| self.links.remove(&link).map(|shim| shim.handle))
+            .collect();
+        Received::CloseLinks(closed)
     }
 
     /// The child wrote `bytes` to `stream`.

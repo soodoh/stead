@@ -11,7 +11,7 @@ use stead_harness::{
     SwitchCause,
 };
 use stead_holder::paths::HolderId;
-use stead_holder::spool::Seq;
+use stead_holder::spool::{LinkId, Seq};
 use stead_protocol::thread_log::{InterruptReason, ItemId, ThreadId, TurnOutcome};
 use stead_protocol::{Timestamp, Ulid};
 
@@ -57,6 +57,8 @@ pub struct Batch {
     pub events: Vec<Event>,
     /// What the adapter wants written.
     pub inputs: Vec<Input>,
+    /// Link-shim frames spooled in this batch, dispatched to Steady's MCP server after commit.
+    pub link_frames: Vec<(LinkId, Vec<u8>)>,
     /// The adapter's state after all of it.
     pub adapter_state: StateBlob,
     /// Change to a Claude pending Rewind cut during this batch.

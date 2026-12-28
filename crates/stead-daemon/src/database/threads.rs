@@ -511,6 +511,32 @@ pub fn delegated_below(
     Ok(below)
 }
 
+/// How many Delegated thread hops `thread_id` is below a non-delegated Thread.
+///
+/// A Thread started by the user (including a Fork) or a Workflow has depth `0`. A direct
+/// Delegated child of such a Thread has depth `1`, and so on.
+pub fn delegation_depth(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<u32> {
+    let mut depth = 0u32;
+    let mut current = thread_id.clone();
+    let mut visited = std::collections::HashSet::new();
+    let mut stmt = connection.prepare_cached("SELECT parent FROM threads WHERE id = ?1")?;
+    while visited.insert(current.clone()) {
+        let parent: Option<Option<ThreadParent>> = stmt
+            .query_row([current.as_str()], |row| json::get_optional(row, 0))
+            .optional()?;
+        match parent.flatten() {
+            Some(ThreadParent::Delegated {
+                thread_id: parent_id,
+            }) => {
+                depth = depth.saturating_add(1);
+                current = parent_id;
+            }
+            _ => break,
+        }
+    }
+    Ok(depth)
+}
+
 /// Permanently deletes a Thread together with its log, queue, open requests, Needs you items,
 /// outbox, Harness sessions, links and any `thread` record in the Environment index. Its holders
 /// stay in the registry until the Harness supervisor, which this tells, has ended them. Returns
