@@ -1,0 +1,1160 @@
+//! Plays generated orders of what Subagents do through [`AgyAdapter`], and compares what it reports
+//! with a small reference model.
+//!
+//! An order is a list of [`Action`]s. [`Truth`] works out how each run ends from that list alone. A
+//! history is the same order with the steps in which Stead learns of it: live output, transcript
+//! lines and polls come at any point after the action, each in its own order. Everything is
+//! enumerated or drawn from a fixed seed, so each run plays the same histories.
+//!
+//! A failure prints its history as a call of [`play`], to paste into a test here. A history that
+//! runs into a known defect isn't played: the rules that return a [`Defect`] find it. To fix one,
+//! remove what returns it and make the tests pass.
+//!
+//! The model does what agy 1.6.4 was seen to do with nested Subagents (#822):
+//!
+//! - A stop of a Subagent also stops the ones below it.
+//! - The session's own agent can't kill a nested Subagent.
+//! - A Subagent works again when one that it started answers it.
+//! - Once a nested Subagent is stopped, a message from the session's own agent doesn't start it. After
+//!   an interrupt, one from the Subagent that started it does. After a kill, nothing does.
+//!
+//! Every call has arguments of its own. With equal ones, nothing could tell which of two calls live
+//! output left out.
+
+#[allow(dead_code)]
+#[path = "agy_reader/home.rs"]
+mod home;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::Path;
+
+use serde_json::{Value, json};
+use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
+use stead_harness::agy::{AgyAdapter, AgyReader};
+use stead_harness::command::{Command, CommandBody, CommandId};
+use stead_harness::event::{Event, EventKind, SubagentOutcome};
+use stead_harness::launch::HeadlessSession;
+
+use Action::{Answer, Interrupt, Kill, KillAll, Message, Prompt, Start};
+use Actor::{Child, Deep, Nested, Parent};
+use Step::{Do, LeaveOut, Live, Poll, Write};
+
+/// A conversation. Each one starts the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Actor {
+    /// The session's own agent.
+    Parent,
+    Child,
+    Nested,
+    Deep,
+}
+
+const SUBAGENTS: [Actor; 3] = [Child, Nested, Deep];
+
+impl Actor {
+    fn id(self) -> &'static str {
+        ["parent", "child", "nested", "deep"][self as usize]
+    }
+
+    /// The one that started it.
+    fn starter(self) -> Self {
+        [Parent, Parent, Child, Nested][self as usize]
+    }
+}
+
+/// Something that agy or the user does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    /// The Subagent is started, by the actor before it.
+    Start(Actor),
+    /// The first sends a message to the second.
+    Message(Actor, Actor),
+    /// The Subagent answers the one that started it, which ends its run.
+    Answer(Actor),
+    /// The first kills the second.
+    Kill(Actor, Actor),
+    /// The actor kills every Subagent below it.
+    KillAll(Actor),
+    /// The user interrupts the Turn.
+    Interrupt,
+    /// The user sends a prompt. It is a steer unless an interrupt came before it.
+    Prompt,
+}
+
+impl Action {
+    const ALL: [Self; 19] = [
+        Start(Child),
+        Start(Nested),
+        Start(Deep),
+        Message(Parent, Child),
+        Message(Parent, Nested),
+        Message(Parent, Deep),
+        Message(Child, Nested),
+        Message(Nested, Deep),
+        Answer(Child),
+        Answer(Nested),
+        Answer(Deep),
+        Kill(Parent, Child),
+        Kill(Child, Nested),
+        Kill(Nested, Deep),
+        KillAll(Parent),
+        KillAll(Child),
+        KillAll(Nested),
+        Interrupt,
+        Prompt,
+    ];
+
+    /// Whether it ends a run of `who`.
+    fn stops(self, who: Actor) -> bool {
+        match self {
+            Kill(_, target) => who >= target,
+            KillAll(by) => who > by,
+            Interrupt => true,
+            _ => false,
+        }
+    }
+
+    /// The Subagent that it makes work.
+    fn begins(self) -> Option<Actor> {
+        match self {
+            Start(who) | Message(_, who) => Some(who),
+            Answer(who) => Some(who.starter()).filter(|starter| *starter != Parent),
+            _ => None,
+        }
+    }
+
+    /// Whose call it is, if it is one.
+    fn caller(self) -> Option<Actor> {
+        match self {
+            Start(who) => Some(who.starter()),
+            Message(by, _) | Kill(by, _) | KillAll(by) => Some(by),
+            Answer(_) | Interrupt | Prompt => None,
+        }
+    }
+}
+
+/// One step of a history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The action happens. What tells Stead, or agy if it is the user's, comes in later steps.
+    Do(Action),
+    /// Live output reports the next call that it hasn't yet, or Stead sends the prompt or interrupt.
+    Live,
+    /// Live output leaves out the next call, and shows text from after it.
+    LeaveOut,
+    /// Agy writes the next [`Line`].
+    Write,
+    /// Stead polls, and carries the adapter over to a new one through its saved state.
+    Poll,
+}
+
+/// What Steady is told of a Subagent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Report {
+    Started,
+    Completed(String),
+    Stopped,
+}
+
+/// The reference model: what is true after some actions, whoever knows of it.
+#[derive(Debug, Clone, Default)]
+struct Truth {
+    started: [bool; 4],
+    running: [bool; 4],
+    killed: [bool; 4],
+    /// The nested ones that a message from the session's own agent doesn't start.
+    cut_off: [bool; 4],
+    /// Nothing works until the next prompt.
+    is_interrupted: bool,
+    /// What there is to tell of each Subagent.
+    reports: [Vec<Report>; 4],
+    answers: usize,
+}
+
+impl Truth {
+    fn after(order: &[Action]) -> Self {
+        let mut truth = Self::default();
+        order.iter().for_each(|action| truth.apply(*action));
+        truth
+    }
+
+    fn allows(&self, action: Action) -> bool {
+        let is_working = match action.caller() {
+            Some(Parent) => !self.is_interrupted,
+            Some(by) => self.running[by as usize],
+            None => true,
+        };
+        let is_there = |who: Actor| self.started[who as usize] && !self.killed[who as usize];
+        is_working
+            && match action {
+                Start(who) => !self.started[who as usize],
+                Message(Parent, to @ (Nested | Deep)) => self.started[to as usize],
+                Message(_, to) | Kill(_, to) => is_there(to),
+                Answer(who) => self.running[who as usize],
+                KillAll(by) => SUBAGENTS.into_iter().any(|who| who > by && is_there(who)),
+                Interrupt => !self.is_interrupted,
+                Prompt => true,
+            }
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Start(who) => {
+                self.started[who as usize] = true;
+                self.running[who as usize] = true;
+                self.reports[who as usize].push(Report::Started);
+            }
+            Message(Parent, to) if self.cut_off[to as usize] => {}
+            Message(_, to) => {
+                self.running[to as usize] = true;
+                self.cut_off[to as usize] = false;
+            }
+            Answer(who) => {
+                self.answers += 1;
+                self.running[who as usize] = false;
+                let answer = Report::Completed(format!("Answer {}", self.answers));
+                self.reports[who as usize].push(answer);
+                self.running[who.starter() as usize] |= who.starter() != Parent;
+            }
+            Kill(..) | KillAll(_) | Interrupt => {
+                for who in SUBAGENTS.into_iter().filter(|who| action.stops(*who)) {
+                    let is_started = self.started[who as usize];
+                    self.killed[who as usize] |= is_started && action != Interrupt;
+                    self.cut_off[who as usize] |= is_started && who != Child;
+                    if std::mem::take(&mut self.running[who as usize]) {
+                        self.reports[who as usize].push(Report::Stopped);
+                    }
+                }
+                self.is_interrupted |= action == Interrupt;
+            }
+            Prompt => self.is_interrupted = false,
+        }
+    }
+}
+
+/// A known defect that makes some histories fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Defect {
+    /// <https://github.com/soodoh/stead/issues/812>: a message to a nested Subagent begins no run if
+    /// the same poll first reads its start.
+    MessageWithStart,
+    /// <https://github.com/soodoh/stead/issues/813>: a nested Subagent that the session's own agent
+    /// messaged still counts as running after it answered. If one poll reads the message and an
+    /// earlier answer, the new run counts as finished instead.
+    MessagedNestedAnswer,
+    /// <https://github.com/soodoh/stead/issues/814>: a stop that only a transcript tells of does
+    /// nothing if its target isn't running as far as that transcript says. That one can be idle, or
+    /// have work from a message or answer that is in another transcript. The stop can also be a
+    /// `kill_all` of the session's own agent that live output left out.
+    StopOfIdle,
+    /// Found for <https://github.com/soodoh/stead/issues/822> and reported by its PR, #828: the
+    /// adapter doesn't see that a Subagent works again when one that it started answers it.
+    WokenByAnswer,
+    /// Found and reported there too: the adapter takes a message from the session's own agent to a
+    /// stopped nested Subagent for the start of a run.
+    MessageToStopped,
+    /// <https://github.com/soodoh/stead/issues/830>: a stop drops the answer of a nested Subagent that
+    /// Stead reads only after the stop, also if only a transcript tells of the stop.
+    NestedAnswerAfterStop,
+    /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
+    /// lost or told twice".
+    RunAfterStop,
+}
+
+/// How live output deals with an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveReport {
+    /// Only a transcript tells of it.
+    None,
+    Waiting,
+    Reported,
+    LeftOut,
+}
+
+/// An action that happened.
+#[derive(Debug, Clone, Copy)]
+struct Act {
+    index: usize,
+    action: Action,
+    /// The lines it adds, counted over all transcripts.
+    start: usize,
+    end: usize,
+    was_running: [bool; 4],
+    live: LiveReport,
+    /// How many lines Stead had read when live output reported it.
+    read_before: usize,
+}
+
+/// Something that live output reports, or that Stead sends.
+#[derive(Debug, Clone)]
+enum LiveItem {
+    /// A call of the session's own agent.
+    Call {
+        name: &'static str,
+        args: Value,
+        /// The transcript step of its result.
+        result: usize,
+    },
+    Interrupt,
+    Prompt(String),
+}
+
+/// What agy writes at once: a line of one transcript, and with it one of another in some cases.
+#[derive(Debug, Clone)]
+struct Line {
+    records: Vec<(Actor, Value)>,
+    /// How many prompts Stead must have sent before.
+    prompts: usize,
+}
+
+/// What has happened, and what of it has reached Stead.
+#[derive(Debug, Clone, Default)]
+struct World {
+    truth: Truth,
+    acts: Vec<Act>,
+    live: VecDeque<LiveItem>,
+    lines: VecDeque<Line>,
+    /// How many lines there have been, with those still in `lines`.
+    line_count: usize,
+    /// How many records those have for the parent's transcript.
+    parent_len: usize,
+    written: usize,
+    /// How many lines had been read after each poll that waited for nothing.
+    reads: Vec<usize>,
+    prompts: usize,
+    prompts_sent: usize,
+    is_polled: bool,
+    /// The first known defect that this history runs into.
+    defect: Option<Defect>,
+}
+
+impl World {
+    fn allows(&self, step: Step) -> bool {
+        match step {
+            Do(action) => self.truth.allows(action),
+            Live => !self.live.is_empty(),
+            LeaveOut => matches!(self.live.front(), Some(LiveItem::Call { .. })),
+            Write => {
+                let line = self.lines.front();
+                line.is_some_and(|line| line.prompts <= self.prompts_sent)
+            }
+            Poll => !self.is_polled,
+        }
+    }
+
+    /// How many runs of `who` a stop came after, of those since the answer that is its report number
+    /// `report`, with the run which that answer ended.
+    fn runs_stopped_since(&self, who: Actor, report: usize) -> usize {
+        let reports = &self.truth.reports[who as usize][..report];
+        let is_answer = |report: &&Report| matches!(report, Report::Completed(_));
+        let earlier = reports.iter().filter(is_answer).count();
+        let mut acts = self.acts.iter();
+        acts.by_ref()
+            .filter(|act| act.action == Answer(who))
+            .nth(earlier);
+        let stops = acts.filter(|act| act.action.stops(who));
+        let runs = stops.filter_map(|stop| self.last_run(who, stop));
+        runs.map(|run| run.index).collect::<BTreeSet<_>>().len()
+    }
+
+    /// Whether nothing is on its way to Stead.
+    fn is_settled(&self) -> bool {
+        self.live.is_empty() && self.lines.is_empty()
+    }
+
+    /// Moves on by a `step`, and returns what it delivers.
+    fn step(&mut self, step: Step) -> (Option<LiveItem>, Option<Line>) {
+        assert!(self.allows(step), "{step:?} can't come here");
+        self.is_polled = step == Poll;
+        let (mut item, mut line) = (None, None);
+        let mut defect = None;
+        match step {
+            Do(action) => {
+                if let Message(Parent, to) = action
+                    && self.truth.cut_off[to as usize]
+                {
+                    defect = Some(Defect::MessageToStopped);
+                }
+                self.act(action);
+            }
+            Live | LeaveOut => {
+                item = self.live.pop_front();
+                self.prompts_sent += usize::from(matches!(item, Some(LiveItem::Prompt(_))));
+                let read = self.read();
+                let mut acts = self.acts.iter_mut();
+                let act = acts.find(|act| act.live == LiveReport::Waiting).unwrap();
+                if step == Live {
+                    act.live = LiveReport::Reported;
+                    act.read_before = read;
+                    let act = *act;
+                    defect = self.defect_of_stop(&act, read, true);
+                } else {
+                    act.live = LiveReport::LeftOut;
+                }
+            }
+            Write => {
+                line = self.lines.pop_front();
+                self.written += 1;
+            }
+            Poll if self.can_read() => {
+                let before = self.read();
+                self.reads.push(self.written);
+                defect = self.defect_of_poll(before);
+            }
+            Poll => {}
+        }
+        self.defect = self.defect.or(defect);
+        (item, line)
+    }
+
+    fn read(&self) -> usize {
+        self.reads.last().copied().unwrap_or_default()
+    }
+
+    /// Whether a poll reads anything. It doesn't while the parent's transcript has a call without
+    /// its result, or one that live output has yet to report.
+    fn can_read(&self) -> bool {
+        !self.acts.iter().any(|act| {
+            act.action.caller() == Some(Parent)
+                && self.written > act.start
+                && (self.written < act.end || act.live == LiveReport::Waiting)
+        })
+    }
+
+    /// What began the last run of `who` before `act`.
+    fn last_run(&self, who: Actor, act: &Act) -> Option<&Act> {
+        let mut before = self.acts[..act.index].iter();
+        before.rfind(|it| it.action.begins() == Some(who) && !it.was_running[who as usize])
+    }
+
+    /// The defect that `stop` runs into when Stead learns of it, having read `read` lines before.
+    fn defect_of_stop(&self, stop: &Act, read: usize, is_live: bool) -> Option<Defect> {
+        let before = &self.acts[..stop.index];
+        let by = stop.action.caller().unwrap_or(Parent);
+        let stopped = SUBAGENTS.into_iter().filter(|who| stop.action.stops(*who));
+        for who in stopped {
+            let is_running = stop.was_running[who as usize];
+            let run = self.last_run(who, stop).filter(|_| is_running);
+            match run.map(|run| run.action) {
+                Some(Answer(_)) => return Some(Defect::WokenByAnswer),
+                Some(Message(Parent, _)) if by != Parent && who.starter() == by => {
+                    return Some(Defect::StopOfIdle);
+                }
+                _ => {}
+            }
+            // This transcript also has the starts, messages and answers of `who`, in order.
+            if by != Parent && who.starter() == by {
+                continue;
+            }
+            let is_read = |action| has(before, action, |act| act.end <= read);
+            let is_unread = |action| has(before, action, |act| act.end > read);
+            if who == Child {
+                continue;
+            }
+            if is_read(Start(who)) && is_unread(Answer(who)) {
+                return Some(Defect::NestedAnswerAfterStop);
+            }
+            let starter = who.starter();
+            let stops_starter = stop.action.stops(starter) && stop.was_running[starter as usize];
+            let is_starter_known = self.last_run(starter, stop).is_some_and(|run| {
+                is_read(Start(starter)) && (run.end <= read || run.live == LiveReport::Reported)
+            });
+            // The message begins a run that the stop ends, or seems to begin one after it.
+            if has(before, Message(starter, who), |sent| {
+                sent.end > read && !(is_starter_known && sent.was_running[who as usize])
+            }) {
+                return Some(Defect::RunAfterStop);
+            }
+            // The parent's transcript is read first, so the answer seems to end the later run.
+            let answers = || before.iter().filter(|act| act.action == Answer(who));
+            if !is_live
+                && has(before, Message(Parent, who), |sent| {
+                    answers().any(|answer| answer.index < sent.index && self.one_read(answer, sent))
+                })
+            {
+                return Some(Defect::MessagedNestedAnswer);
+            }
+            if !is_running {
+                // The session's own agent messaged it in the run that its last answer ended.
+                let is_messaged = answers().next_back().is_some_and(|answer| {
+                    let earlier = &before[..answer.index];
+                    let last_stop = earlier.iter().rposition(|act| act.action.stops(who));
+                    let since = &earlier[last_stop.unwrap_or_default()..];
+                    has(since, Message(Parent, who), |_| true)
+                });
+                if is_live && is_messaged {
+                    return Some(Defect::MessagedNestedAnswer);
+                }
+            } else if !stops_starter && !is_live {
+                return Some(Defect::StopOfIdle);
+            } else if !stops_starter && is_unread(Start(who)) {
+                return Some(Defect::RunAfterStop);
+            }
+        }
+        None
+    }
+
+    /// Whether the same poll read both, the first of which came earlier.
+    fn one_read(&self, first: &Act, second: &Act) -> bool {
+        let mut reads = self.reads.iter();
+        !reads.any(|read| (first.end..second.end).contains(read))
+    }
+
+    /// The defect that a poll runs into that read on from line `before`.
+    fn defect_of_poll(&self, before: usize) -> Option<Defect> {
+        let read = self.read();
+        let is_new = |act: &Act| act.end > before && act.end <= read;
+        for act in &self.acts {
+            let earlier = &self.acts[..act.index];
+            let defect = match (act.action, act.live) {
+                (_, LiveReport::Reported) if act.start >= read => self.defect_of_overtaking(act),
+                (_, LiveReport::None | LiveReport::LeftOut) if is_new(act) => {
+                    self.defect_of_stop(act, before, false)
+                }
+                _ => None,
+            };
+            if defect.is_some() {
+                return defect;
+            }
+            if let Message(Parent, who @ (Nested | Deep)) = act.action
+                && is_new(act)
+                && !act.was_running[who as usize]
+                && has(earlier, Start(who), is_new)
+            {
+                return Some(Defect::MessageWithStart);
+            }
+            if act.live == LiveReport::Reported
+                && act.end > before
+                && SUBAGENTS.into_iter().any(|who| self.is_undone(act, who))
+            {
+                return Some(Defect::RunAfterStop);
+            }
+        }
+        None
+    }
+
+    /// Whether Stead hadn't read all that made `who` work when live output reported `stop`, and now
+    /// knows of a later message that made it or one above it work again.
+    fn is_undone(&self, stop: &Act, who: Actor) -> bool {
+        let (before, after) = self.acts.split_at(stop.index);
+        let is_unread = |act: &Act| act.live == LiveReport::None && act.end > stop.read_before;
+        let is_known = |act: &Act| act.live == LiveReport::Reported || act.end <= self.read();
+        stop.action.stops(who)
+            && before
+                .iter()
+                .any(|act| act.action.begins() == Some(who) && is_unread(act))
+            && after
+                .iter()
+                .any(|act| matches!(act.action, Message(Parent, to) if to <= who) && is_known(act))
+    }
+
+    /// The defect that a poll runs into that has yet to read lines from before `stop`, which live
+    /// output reported.
+    fn defect_of_overtaking(&self, stop: &Act) -> Option<Defect> {
+        let before = &self.acts[..stop.index];
+        let read = self.read();
+        for who in SUBAGENTS.into_iter().filter(|who| stop.action.stops(*who)) {
+            let is_started = has(before, Start(who), |act| act.end <= read);
+            let is_unread = |action| has(before, action, |act| act.end > read);
+            let is_interrupt = stop.action == Interrupt;
+            if is_started && is_unread(Answer(who)) && who != Child {
+                return Some(Defect::NestedAnswerAfterStop);
+            }
+            // The adapter is done with an interrupt when it finds no unread call before it.
+            let is_run_left_out = before.iter().any(|act| {
+                act.end > read
+                    && act.live == LiveReport::LeftOut
+                    && act.action.begins() == Some(who)
+            });
+            // The message seems to begin another run, which the stop then ends too.
+            let is_message_unread = who != Child && is_unread(Message(Parent, who));
+            if is_interrupt && is_run_left_out || is_started && is_message_unread {
+                return Some(Defect::RunAfterStop);
+            }
+        }
+        None
+    }
+
+    fn act(&mut self, action: Action) {
+        let is_first_after_stop = self.truth.is_interrupted;
+        let was_running = self.truth.running;
+        let start = self.line_count;
+        self.truth.apply(action);
+        match action {
+            Start(who) => {
+                let args = json!({ "Role": who.id(), "Prompt": "Go" });
+                let output = format!("Started {{\"conversationId\":\"{}\"}}.", who.id());
+                let task = (who, message(who.starter().id(), "Go"));
+                self.call(who.starter(), "invoke_subagent", args, &output, Some(task));
+            }
+            Message(by, to) => {
+                let args = json!({ "Recipient": to.id(), "Message": "More" });
+                let received = (to, message(by.id(), "More"));
+                let received = self.truth.running[to as usize].then_some(received);
+                self.call(by, "send_message", args, "Sent.", received);
+            }
+            Answer(who) => {
+                let text = format!("Answer {}", self.truth.answers);
+                self.line(vec![(who.starter(), message(who.id(), &text))]);
+            }
+            Kill(by, target) => {
+                let args = json!({ "Action": "kill", "ConversationIds": [target.id()] });
+                self.call(by, "manage_subagents", args, "Killed.", None);
+            }
+            KillAll(by) => {
+                let args = json!({ "Action": "kill_all" });
+                self.call(by, "manage_subagents", args, "Killed.", None);
+            }
+            Interrupt => self.live.push_back(LiveItem::Interrupt),
+            Prompt => {
+                self.prompts += 1;
+                let text = format!("Prompt {}", self.prompts);
+                let content = format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>");
+                let record = json!({ "type": "USER_INPUT", "status": "DONE", "content": content });
+                self.line(vec![(Parent, record)]);
+                if is_first_after_stop {
+                    let notice = message("system", "All your subagents were stopped.");
+                    self.line(vec![(Parent, notice)]);
+                }
+                self.live.push_back(LiveItem::Prompt(text));
+            }
+        }
+        let is_live = action.caller() == Some(Parent) || matches!(action, Interrupt | Prompt);
+        let act = Act {
+            index: self.acts.len(),
+            action,
+            start,
+            end: self.line_count,
+            was_running,
+            live: if is_live {
+                LiveReport::Waiting
+            } else {
+                LiveReport::None
+            },
+            read_before: 0,
+        };
+        self.acts.push(act);
+    }
+
+    fn line(&mut self, records: Vec<(Actor, Value)>) {
+        self.line_count += 1;
+        self.parent_len += records.iter().filter(|(of, _)| *of == Parent).count();
+        self.lines.push_back(Line {
+            records,
+            prompts: self.prompts,
+        });
+    }
+
+    /// `with_result` is what another transcript gets along with the result.
+    fn call(
+        &mut self,
+        by: Actor,
+        name: &'static str,
+        mut args: Value,
+        output: &str,
+        with_result: Option<(Actor, Value)>,
+    ) {
+        args["toolSummary"] = json!(format!("Call {}", self.line_count));
+        if by == Parent {
+            let result = self.parent_len + 1;
+            let args = args.clone();
+            self.live.push_back(LiveItem::Call { name, args, result });
+        }
+        let calls = json!([{ "name": name, "args": args }]);
+        let response = json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls });
+        self.line(vec![(by, response)]);
+        let result = json!({ "type": "GENERIC", "status": "DONE", "content": output });
+        let mut records = vec![(by, result)];
+        records.extend(with_result);
+        self.line(records);
+    }
+}
+
+/// Whether `acts` have an `action` that `is_match` accepts.
+fn has(acts: &[Act], action: Action, is_match: impl Fn(&Act) -> bool) -> bool {
+    acts.iter().any(|act| act.action == action && is_match(act))
+}
+
+fn message(sender: &str, text: &str) -> Value {
+    let content =
+        format!("<SYSTEM_MESSAGE>[Message] sender={sender} content={text}</SYSTEM_MESSAGE>");
+    json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": content })
+}
+
+/// An adapter with an open session in which no prompt was sent yet.
+fn open_session() -> AgyAdapter {
+    let session = HeadlessSession::New { session_id: None };
+    let mut adapter = AgyAdapter::new(Path::new("/work"), session).unwrap();
+    for result in [
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": { "loadSession": true },
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+            "authMethods": []
+        }),
+        json!({ "sessionId": "parent" }),
+    ] {
+        let id = drain(&mut adapter).1[0]["id"].clone();
+        feed(&mut adapter, &json!({ "id": id, "result": result }));
+    }
+    let _ = drain(&mut adapter);
+    adapter
+}
+
+fn feed(adapter: &mut AgyAdapter, message: &Value) {
+    let mut message = message.clone();
+    message["jsonrpc"] = json!("2.0");
+    adapter.feed_output(OutputStream::Stdout, format!("{message}\n").as_bytes());
+}
+
+fn feed_update(adapter: &mut AgyAdapter, update: &Value) {
+    let params = json!({ "sessionId": "parent", "update": update });
+    feed(
+        adapter,
+        &json!({ "method": "session/update", "params": params }),
+    );
+}
+
+/// The events that the adapter has ready, and the messages it sends to agy.
+fn drain(adapter: &mut AgyAdapter) -> (Vec<Event>, Vec<Value>) {
+    let (mut events, mut sent) = (Vec::new(), Vec::new());
+    while let Some(output) = adapter.poll_output() {
+        match output {
+            AdapterOutput::Event { event } => events.push(event),
+            AdapterOutput::WriteBytes(write) => {
+                sent.push(serde_json::from_slice(&write.bytes).unwrap());
+            }
+            _ => {}
+        }
+    }
+    (events, sent)
+}
+
+/// Plays a history through an adapter.
+struct Player {
+    home: home::Home,
+    reader: AgyReader,
+    adapter: AgyAdapter,
+    world: World,
+    /// How many records each transcript has.
+    written: [usize; 4],
+    open_prompts: Vec<Value>,
+    /// How many of the reports in [`Truth::reports`] Steady was told of.
+    told: [usize; 4],
+    /// How often Steady was told that a Subagent stopped before it was told of an earlier answer.
+    early_stops: [usize; 4],
+}
+
+impl Player {
+    fn new() -> Self {
+        let home = home::Home::empty();
+        for who in [Parent, Child, Nested, Deep] {
+            let path = home.transcript(who.id());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        Self {
+            reader: home.reader(),
+            home,
+            adapter: open_session(),
+            world: World::default(),
+            written: [0; 4],
+            open_prompts: Vec::new(),
+            told: [0; 4],
+            early_stops: [0; 4],
+        }
+    }
+
+    fn step(&mut self, step: Step) -> Result<(), String> {
+        let (item, line) = self.world.step(step);
+        if let Some(item) = item {
+            self.live(item, step == LeaveOut);
+            let (events, _) = drain(&mut self.adapter);
+            self.check(&events)?;
+        }
+        for (of, record) in line.into_iter().flat_map(|line| line.records) {
+            self.write(of, record);
+        }
+        if step == Poll {
+            let events = self.adapter.poll_child_work(&self.reader).unwrap();
+            let blob = self.adapter.save_state().unwrap();
+            self.adapter = AgyAdapter::restore_state(&blob).unwrap();
+            self.check(&events)?;
+            if self.world.is_settled() {
+                self.check_settled()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn live(&mut self, item: LiveItem, is_left_out: bool) {
+        let adapter = &mut self.adapter;
+        match item {
+            LiveItem::Call { result, .. } if is_left_out => feed_update(
+                adapter,
+                &json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Text." },
+                    "messageId": format!("step-{}", result + 1)
+                }),
+            ),
+            LiveItem::Call { name, args, result } => {
+                let id = format!("call-{result}");
+                feed_update(
+                    adapter,
+                    &json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": id,
+                        "name": name,
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": name,
+                        "rawInput": args
+                    }),
+                );
+                feed_update(
+                    adapter,
+                    &json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": id,
+                        "status": "completed",
+                        "rawOutput": { "output": "" }
+                    }),
+                );
+            }
+            LiveItem::Interrupt => {
+                let id = CommandId::new(format!("interrupt-{}", self.world.prompts_sent));
+                adapter.handle_command(Command::new(id, CommandBody::Interrupt));
+                for prompt in self.open_prompts.drain(..) {
+                    let result = json!({ "stopReason": "cancelled" });
+                    feed(adapter, &json!({ "id": prompt, "result": result }));
+                }
+            }
+            LiveItem::Prompt(text) => {
+                let id = CommandId::new(text.clone());
+                adapter.handle_command(Command::prompt_text(id, text));
+                let (_, sent) = drain(adapter);
+                self.open_prompts.push(sent[0]["id"].clone());
+            }
+        }
+    }
+
+    fn write(&mut self, of: Actor, mut record: Value) {
+        record["step_index"] = json!(self.written[of as usize]);
+        self.written[of as usize] += 1;
+        let path = self.home.transcript(of.id());
+        let mut options = OpenOptions::new();
+        let mut file = options.create(true).append(true).open(path).unwrap();
+        file.write_all(format!("{record}\n").as_bytes()).unwrap();
+    }
+
+    /// Checks that each report is the next one there is to tell.
+    fn check(&mut self, events: &[Event]) -> Result<(), String> {
+        for event in events {
+            let (subagent, report) = match &event.kind {
+                EventKind::SubagentStarted { subagent, .. } => (subagent, Report::Started),
+                EventKind::SubagentFinished {
+                    subagent,
+                    outcome,
+                    result,
+                } => {
+                    let report = match outcome {
+                        SubagentOutcome::Completed => {
+                            Report::Completed(result.clone().unwrap_or_default())
+                        }
+                        SubagentOutcome::Stopped => Report::Stopped,
+                        other => return Err(format!("{subagent} is {other:?}")),
+                    };
+                    (subagent, report)
+                }
+                _ => continue,
+            };
+            let mut subagents = SUBAGENTS.into_iter();
+            let who = subagents.find(|who| who.id() == subagent.as_str());
+            let who = who.unwrap();
+            if report != Report::Stopped {
+                self.skip_stops(who);
+            }
+            let told = &mut self.told[who as usize];
+            let next = self.world.truth.reports[who as usize].get(*told);
+            let early_stops = &mut self.early_stops[who as usize];
+            // Steady shows a stop at once, and an answer from before it then replaces it.
+            if report == Report::Stopped
+                && matches!(next, Some(Report::Completed(_)))
+                && *early_stops < self.world.runs_stopped_since(who, *told)
+            {
+                *early_stops += 1;
+                continue;
+            }
+            *early_stops = 0;
+            if next != Some(&report) {
+                return Err(format!("{who:?} is {report:?} instead of {next:?}"));
+            }
+            *told += 1;
+        }
+        Ok(())
+    }
+
+    /// Checks that nothing is left to tell.
+    fn check_settled(&mut self) -> Result<(), String> {
+        for who in SUBAGENTS {
+            self.skip_stops(who);
+            let told = self.told[who as usize];
+            if let Some(next) = self.world.truth.reports[who as usize].get(told) {
+                return Err(format!("nothing says that {who:?} is {next:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Passes the stops right after one that Steady was told of. If it learns of the later run's
+    /// stop first, it isn't told of the earlier one anymore, which would change nothing.
+    fn skip_stops(&mut self, who: Actor) {
+        let reports = &self.world.truth.reports[who as usize];
+        let told = &mut self.told[who as usize];
+        while *told > 0 && reports[*told - 1] == Report::Stopped {
+            if reports.get(*told) != Some(&Report::Stopped) {
+                break;
+            }
+            *told += 1;
+        }
+    }
+}
+
+/// Plays `history` in a session whose first Turn is open, and panics at the first step after which
+/// a report is wrong or missing.
+fn play(history: &[Step]) {
+    if let Err(Failure { steps, reason }) = try_play(history) {
+        let history = &history[..steps];
+        panic!("{reason} after the last step of this history:\n\nplay(&{history:?});\n");
+    }
+}
+
+/// How many steps a history took to fail, and why it did.
+struct Failure {
+    steps: usize,
+    reason: String,
+}
+
+fn try_play(history: &[Step]) -> Result<(), Failure> {
+    let mut player = Player::new();
+    for step in FIRST_PROMPT {
+        player.step(step).unwrap();
+    }
+    for (index, step) in history.iter().enumerate() {
+        let _guard = PrintOnPanic(&history[..=index]);
+        player.step(*step).map_err(|reason| Failure {
+            steps: index + 1,
+            reason,
+        })?;
+    }
+    Ok(())
+}
+
+/// Prints a history if the adapter panics or returns an error at its last step.
+struct PrintOnPanic<'a>(&'a [Step]);
+
+impl Drop for PrintOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!(
+                "panicked at the last step of this history:\n\nplay(&{:?});\n",
+                self.0
+            );
+        }
+    }
+}
+
+/// What comes before every history.
+const FIRST_PROMPT: [Step; 3] = [Do(Prompt), Live, Write];
+
+/// Numbers that are the same in each run (SplitMix64).
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        usize::try_from((mixed ^ (mixed >> 31)) >> 33).unwrap() % end
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+}
+
+/// Every order that begins with `first` and has `more` actions after it.
+fn every_order(first: &[Action], more: usize) -> Vec<Vec<Action>> {
+    let mut orders = vec![first.to_vec()];
+    for _ in 0..more {
+        let longer = |order: Vec<Action>| {
+            let truth = Truth::after(&order);
+            let next = Action::ALL.into_iter().filter(move |it| truth.allows(*it));
+            next.map(move |action| [order.as_slice(), &[action]].concat())
+        };
+        orders = orders.into_iter().flat_map(longer).collect();
+    }
+    orders
+}
+
+/// An order of `len` actions with fewer stops and prompts than others.
+fn some_order(len: usize, numbers: &mut Numbers) -> Vec<Action> {
+    let mut order = Vec::new();
+    for _ in 0..len {
+        let truth = Truth::after(&order);
+        let next: Vec<Action> = Action::ALL
+            .into_iter()
+            // Nothing much can come after this one.
+            .filter(|action| truth.allows(*action) && *action != KillAll(Parent))
+            .flat_map(|action| {
+                let is_work = matches!(action, Start(_) | Message(..) | Answer(_));
+                vec![action; if is_work { 3 } else { 1 }]
+            })
+            .collect();
+        order.push(numbers.pick(&next));
+    }
+    order
+}
+
+/// A history in which `order` happens, or the known defect that it runs into.
+///
+/// If `keeps_up`, Stead knows of everything before the next action.
+fn some_history(
+    order: &[Action],
+    keeps_up: bool,
+    numbers: &mut Numbers,
+) -> Result<Vec<Step>, Defect> {
+    let mut world = World::default();
+    for step in FIRST_PROMPT {
+        world.step(step);
+    }
+    let mut history = Vec::new();
+    let mut order = order.iter().peekable();
+    while order.peek().is_some() || !world.is_settled() || !world.is_polled {
+        let is_known = world.is_settled() && (world.is_polled || history.is_empty());
+        let next = order.peek().filter(|_| is_known || !keeps_up);
+        let steps: Vec<Step> = [Live, LeaveOut, Write, Poll]
+            .into_iter()
+            .filter(|step| world.allows(*step))
+            .chain(next.map(|action| Do(**action)))
+            .collect();
+        let step = numbers.pick(&steps);
+        if matches!(step, Do(_)) {
+            order.next();
+        }
+        world.step(step);
+        history.push(step);
+    }
+    world.defect.map_or(Ok(history), Err)
+}
+
+/// Plays each of `orders` in some histories, half of which keep up.
+fn play_orders(orders: &[Vec<Action>], histories: usize) {
+    /// How often to look for another history of an order when one runs into a known defect.
+    const TRIES: usize = 20;
+    let mut played = 0;
+    let mut left_out: BTreeMap<Defect, usize> = BTreeMap::new();
+    // Played, but only without the stop at the end.
+    let mut without_stop: BTreeMap<Defect, usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    for (index, order) in orders.iter().enumerate() {
+        // A stop at the end shows what the adapter believes to be running.
+        let mut stopped = order.clone();
+        if Truth::after(order).allows(KillAll(Parent)) {
+            stopped.push(KillAll(Parent));
+        }
+        for number in 0..histories {
+            // Its own numbers keep a history the same when a rule for another one is removed.
+            let mut numbers = Numbers((index * histories + number) as u64);
+            let mut find = |order: &[Action]| {
+                let mut defect = None;
+                let history = (0..TRIES).find_map(|_| {
+                    let history = some_history(order, (index + number) % 2 == 0, &mut numbers);
+                    history.map_err(|it| defect = Some(it)).ok()
+                });
+                history.ok_or_else(|| defect.unwrap())
+            };
+            let history = find(&stopped).or_else(|defect| {
+                let history = find(order)?;
+                if stopped.len() > order.len() {
+                    *without_stop.entry(defect).or_default() += 1;
+                }
+                Ok(history)
+            });
+            let history = match history {
+                Ok(history) => history,
+                Err(defect) => {
+                    *left_out.entry(defect).or_default() += 1;
+                    continue;
+                }
+            };
+            played += 1;
+            if let Err(Failure { steps, .. }) = try_play(&history) {
+                failures.push(history[..steps].to_vec());
+            }
+        }
+    }
+    println!("played {played} histories, left out {left_out:?}");
+    println!("played only without the stop at the end: {without_stop:?}");
+    if let Some(shortest) = failures.iter().min_by_key(|history| history.len()) {
+        println!("{} fail, and this is the shortest:", failures.len());
+        play(shortest);
+    }
+    let left_out: usize = left_out.values().sum();
+    assert!(played > left_out, "the known defects leave out too much");
+}
+
+#[test]
+fn every_order_of_three_actions_after_a_start() {
+    play_orders(&every_order(&[Start(Child)], 3), 4);
+}
+
+#[test]
+fn every_order_of_two_actions_after_two_starts() {
+    play_orders(&every_order(&[Start(Child), Start(Nested)], 2), 8);
+}
+
+#[test]
+fn every_order_of_two_actions_after_three_starts() {
+    play_orders(
+        &every_order(&[Start(Child), Start(Nested), Start(Deep)], 2),
+        4,
+    );
+}
+
+/// The session's own agent has messaged `nested`, which the adapter then counts as one of its own
+/// Subagents too.
+#[test]
+fn every_order_of_three_actions_after_a_message_to_a_nested_subagent() {
+    let first = [Start(Child), Start(Nested), Message(Parent, Nested)];
+    play_orders(&every_order(&first, 3), 1);
+}
+
+/// The interrupt ends the run that such a message was for.
+#[test]
+fn every_order_of_three_actions_after_an_interrupt() {
+    let first = [
+        Start(Child),
+        Start(Nested),
+        Message(Parent, Nested),
+        Interrupt,
+    ];
+    play_orders(&every_order(&first, 3), 16);
+}
+
+#[test]
+fn some_orders_of_six_actions() {
+    let mut numbers = Numbers(6);
+    let orders: Vec<_> = (0..400).map(|_| some_order(6, &mut numbers)).collect();
+    play_orders(&orders, 2);
+}
+
+#[test]
+fn some_orders_of_ten_actions() {
+    let mut numbers = Numbers(10);
+    let orders: Vec<_> = (0..300).map(|_| some_order(10, &mut numbers)).collect();
+    play_orders(&orders, 2);
+}
