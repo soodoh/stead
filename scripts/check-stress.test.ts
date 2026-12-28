@@ -632,6 +632,28 @@ test("the filterset excludes the opencode reader and the other single-threaded b
 	);
 });
 
+test("the filterset excludes deterministic agy binaries and claude_background", () => {
+	const pure = [
+		binary("stead-harness", "agy"),
+		binary("stead-harness", "agy_orders"),
+		binary("stead-harness", "agy_replay"),
+		binary("stead-harness", "claude_background"),
+	];
+	const nonPure = [
+		binary("stead-harness", "agy_reader"),
+		binary("stead-harness", "readers"),
+		binary("stead-harness", "driver"),
+	];
+
+	for (const excluded of pure) {
+		expect(stressFilterset([excluded])).toBeNull();
+	}
+	expect(stressFilterset(pure)).toBeNull();
+	expect(stressFilterset([...pure, ...nonPure])).toBe(
+		"(binary_id(stead-harness::agy_reader) + binary_id(stead-harness::readers) + binary_id(stead-harness::driver))",
+	);
+});
+
 test("the iteration count defaults to 20 and never falls back from a bad value", () => {
 	expect(stressCount(undefined)).toBe(20);
 	expect(stressCount("5")).toBe(5);
