@@ -1,16 +1,16 @@
-// Starts an implement Run for each issue that is ready, and cancels the Runs that a newer edit of
-// an issue has replaced.
+// Starts an implement Run for each issue that is ready, and cancels the held Runs that a newer
+// edit of an issue has replaced.
 import {
 	cancel,
 	daily,
 	env,
 	every,
-	exec,
 	fetch,
 	fs,
 	hash,
 	os,
 	path,
+	paths,
 	runs,
 	s,
 	skip,
@@ -19,13 +19,18 @@ import {
 	store,
 	workflow,
 } from "stead";
-import {
-	claimSchema,
-	type Issue,
-	issueSchema,
-	tickSchema,
-} from "./_lib/schemas.ts";
+import { claims } from "./_lib/claims.ts";
+import { output } from "./_lib/commands.ts";
+import { type Issue, issueSchema, tickSchema } from "./_lib/schemas.ts";
 import implement from "./implement.ts";
+
+/** An issue as `gh` lists it, before the repository is added. */
+const rowSchema = s.object({
+	number: s.number(),
+	url: s.string(),
+	title: s.string(),
+	updatedAt: s.string(),
+});
 
 export default workflow(
 	"dispatcher",
@@ -50,7 +55,7 @@ export default workflow(
 				retry: { times: 3, backoff: "3 seconds" },
 			},
 			async () => {
-				const listed = await exec(
+				const listed = await output(
 					"gh",
 					[
 						"issue",
@@ -60,13 +65,14 @@ export default workflow(
 						"--json",
 						"number,url,title,updatedAt",
 					],
-					{ cwd: os.homedir(), env: { GH_REPO: repo }, input: "" },
+					{ cwd: os.homedir(), env: { GH_REPO: repo } },
 				);
-				if (listed.code !== 0) {
-					throw new Error(`gh exited with ${listed.signal ?? listed.code}`);
+				const rows: s.Infer<typeof rowSchema>[] = JSON.parse(listed);
+				const mismatches = s.array(rowSchema).check(rows);
+				if (mismatches.length > 0) {
+					console.error(mismatches, rowSchema.toJSONSchema());
 				}
-				const rows: Omit<Issue, "repo">[] = JSON.parse(listed.stdout);
-				return rows.map((row) => ({ ...row, repo }));
+				return rows.map((row): Issue => ({ ...row, repo }));
 			},
 		);
 
@@ -74,8 +80,8 @@ export default workflow(
 			"start runs",
 			{ returns: s.array(s.string()) },
 			async () => {
-				const claims = await store.entries(`claim/${repo}#`, claimSchema);
-				console.info(`${claims.length} issues are claimed`);
+				const claimed = await claims(repo);
+				console.info(`${claimed.length} issues are claimed`);
 
 				const ids: string[] = [];
 				for (const issue of issues) {
@@ -105,7 +111,7 @@ export default workflow(
 			},
 		);
 
-		await step.try("heartbeat", { returns: s.boolean() }, async () => {
+		await step.try("heartbeat", { returns: s.unknown() }, async () => {
 			const response = await fetch("https://example.com/heartbeat", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
@@ -120,7 +126,7 @@ export default workflow(
 			if (!response.ok) {
 				console.warn(response.status, await response.text());
 			}
-			return response.ok;
+			return response.json();
 		});
 
 		await step("prune logs", { returns: s.null() }, async () => {
@@ -133,6 +139,9 @@ export default workflow(
 					}
 				}
 			}
+			const folder = path.join(paths.state, "dispatcher");
+			await fs.mkdir(folder);
+			await fs.writeText(path.join(folder, "last-pass"), scheduledAt);
 			console.debug(`Run ${run.id} (${run.key ?? "no key"}) is done`);
 			return null;
 		});

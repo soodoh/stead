@@ -13,11 +13,6 @@ export type Issue = s.Infer<typeof issueSchema>;
 /** What a Trigger's Run gets. */
 export const tickSchema = s.object({ scheduledAt: s.string() });
 
-export const claimSchema = s.object({
-	runId: s.string(),
-	worktreePath: s.optional(s.string()),
-});
-
 export const implementationSchema = s.union(
 	s.object({
 		outcome: s.literal("implemented"),
@@ -27,7 +22,6 @@ export const implementationSchema = s.union(
 	}),
 	s.object({ outcome: s.literal("needs_info"), question: s.string() }),
 );
-export type Implementation = s.Infer<typeof implementationSchema>;
 
 export const reviewSchema = s.object({
 	verdict: s.literal("approve", "reject"),

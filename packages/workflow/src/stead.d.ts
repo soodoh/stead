@@ -96,7 +96,7 @@ declare module "stead" {
 		nullable<T>(inner: RequiredSchema<T>): Schema<T | null>;
 	}
 
-	/** Builds schemas for Payloads, Step results, agent output and Store entries. */
+	/** Builds schemas for payloads, Step results, agent output and Store entries. */
 	export const s: SchemaBuilder;
 
 	export namespace s {
@@ -107,9 +107,9 @@ declare module "stead" {
 
 	// Constraining a type parameter to this keeps `"done"` returned by a function from widening to
 	// `string`, and leaves arrays mutable.
-	type Result =
+	type Returnable =
 		// biome-ignore lint/complexity/noBannedTypes: `{}` is any value but `null` and `undefined`.
-		{} | null | undefined | Result[] | { [property: string]: Result };
+		{} | null | undefined | Returnable[] | { [property: string]: Returnable };
 
 	// Workflows and Triggers
 
@@ -123,14 +123,14 @@ declare module "stead" {
 	export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
 
 	/**
-	 * Starts a Run at each `interval`. The Run's Payload is `{ scheduledAt }`, and its key is
+	 * Starts a Run at each `interval`. The Run's payload is `{ scheduledAt }`, and its key is
 	 * `<workflow>/<due time>`.
 	 */
 	export function every(interval: Duration): Trigger;
 
 	/**
 	 * Starts a Run once a day at `time`, as `"HH:MM"` in the Environment's local time. The Run's
-	 * Payload and key are as for {@link every}.
+	 * payload and key are as for {@link every}.
 	 */
 	export function daily(
 		time: string,
@@ -193,7 +193,7 @@ declare module "stead" {
 	 */
 	export function workflow<
 		Payload = unknown,
-		const Returns extends Result = unknown,
+		const Returns extends Returnable = unknown,
 	>(
 		name: string,
 		options: WorkflowOptions<Payload, Returns>,
@@ -217,16 +217,17 @@ declare module "stead" {
 
 	export interface Step {
 		/**
-		 * Runs `fn` once and records its result, so it is never done twice. Steps can't hold other
-		 * durable calls.
+		 * Runs `fn` and records its result, and a recorded Step never runs again. `fn` may run again
+		 * after a failure, or a crash before the result was recorded. Steps can't hold other durable
+		 * calls.
 		 */
-		<const T extends Result>(
+		<const T extends Returnable>(
 			name: string,
 			options: StepOptions<T>,
 			fn: () => NoInfer<T> | Promise<NoInfer<T>>,
 		): Promise<T>;
 		/** As `step`, but hands back a failure instead of throwing it. */
-		try<const T extends Result>(
+		try<const T extends Returnable>(
 			name: string,
 			options: StepOptions<T>,
 			fn: () => NoInfer<T> | Promise<NoInfer<T>>,
@@ -237,7 +238,7 @@ declare module "stead" {
 
 	// Durable waits
 
-	/** Waits for `duration`, holding nothing, even across restarts. */
+	/** Waits for `duration` on a durable timer. A Pool place held around it stays held. */
 	export function sleep(name: string, duration: Duration): Promise<void>;
 
 	/**
@@ -253,7 +254,7 @@ declare module "stead" {
 
 	// Run metadata
 
-	/** A Thread, as agent steps return it. It is plain data, so a Payload or the Store can hold it. */
+	/** A Thread, as agent steps return it. It is plain data, so a payload or the Store can hold it. */
 	export interface ThreadRef {
 		readonly threadId: string;
 	}
@@ -261,8 +262,11 @@ declare module "stead" {
 	/** What a Run is about: an issue or pull request URL, or a Thread. */
 	export type Subject = string | ThreadRef;
 
+	/** Sets the Run's title. */
 	export function title(text: string): Promise<void>;
+	/** Sets the Run's tags. */
 	export function tags(list: readonly string[]): Promise<void>;
+	/** Sets what the Run is about. */
 	export function subject(target: Subject): Promise<void>;
 
 	/** Ends the Run as `stopped`: a give-up that the Workflow handled. */
@@ -323,6 +327,7 @@ declare module "stead" {
 	/** Run summaries, newest first. */
 	export function runs(filter?: RunsFilter): Promise<RunSummary[]>;
 
+	/** Cancels a Run, stopping its agents. Its `onEnd` still runs. */
 	export function cancel(runId: string, reason: string): Promise<void>;
 
 	// The Store, inside Steps and `onEnd`
@@ -350,6 +355,16 @@ declare module "stead" {
 
 	// Agent steps
 
+	/** How to make a new Worktree. */
+	export interface WorktreeOptions {
+		/** The ref it starts from. */
+		base?: string;
+		/** The branch it checks out. */
+		branch?: string;
+		/** Whether to fetch the base first. */
+		fetch?: boolean;
+	}
+
 	export interface AgentOptions {
 		/** The first message. */
 		brief: string;
@@ -368,7 +383,7 @@ declare module "stead" {
 		workspace?:
 			| { checkout: true; worktree?: never; worktreePath?: never }
 			| {
-					worktree: { base?: string; branch?: string; fetch?: boolean };
+					worktree: WorktreeOptions;
 					checkout?: never;
 					worktreePath?: never;
 			  }
@@ -411,8 +426,8 @@ declare module "stead" {
 
 	export interface Agent {
 		/**
-		 * Starts a Thread on `brief`, once, and waits for the agent to submit a value that fits
-		 * `returns`.
+		 * Starts a Thread on `brief`, or sends `brief` to `thread`, once. Waits for the agent to
+		 * submit a value that fits `returns`.
 		 */
 		<A>(
 			name: string,
@@ -460,7 +475,7 @@ declare module "stead" {
 		choice: C;
 		reason?: string;
 		answeredAt: string;
-		/** The device that answered. */
+		/** The Device that answered. */
 		answeredBy: string;
 	}
 
@@ -533,6 +548,7 @@ declare module "stead" {
 		},
 	): Promise<ExecResult>;
 
+	/** The file system of the machine Steady runs on. */
 	export const fs: {
 		readText(path: string): Promise<string>;
 		writeText(path: string, text: string): Promise<void>;
@@ -545,6 +561,7 @@ declare module "stead" {
 			size: number;
 			modifiedAt: string;
 		}>;
+		/** Makes a folder and any missing parents. One that exists is left as it is. */
 		mkdir(path: string): Promise<void>;
 		remove(path: string): Promise<void>;
 	};
@@ -557,6 +574,7 @@ declare module "stead" {
 		json(): Promise<unknown>;
 	}
 
+	/** Makes an HTTP request. */
 	export function fetch(
 		url: string,
 		options?: {
@@ -567,6 +585,7 @@ declare module "stead" {
 		},
 	): Promise<FetchResponse>;
 
+	/** Works on path strings, without touching the file system. */
 	export const path: {
 		join(...parts: string[]): string;
 		resolve(...parts: string[]): string;
@@ -576,6 +595,7 @@ declare module "stead" {
 		isAbsolute(path: string): boolean;
 	};
 
+	/** The machine Steady runs on. */
 	export const os: {
 		homedir(): string;
 		hostname(): string;
@@ -604,12 +624,9 @@ declare module "stead" {
 
 	export const worktrees: {
 		/** Makes a Worktree and runs the Project's setup command. Throws if that fails. */
-		create(options: {
-			project: string;
-			base?: string;
-			branch?: string;
-			fetch?: boolean;
-		}): Promise<{ path: string; branch: string }>;
+		create(
+			options: WorktreeOptions & { project: string },
+		): Promise<{ path: string; branch: string }>;
 		/** Removes a Worktree that this Run made. */
 		remove(path: string): Promise<void>;
 	};
@@ -636,6 +653,7 @@ declare module "stead" {
 		profiles: string[];
 	}
 
+	/** Steady's quota records, one for each billing account. */
 	export function quota(): Promise<QuotaRecord[]>;
 }
 

@@ -3,11 +3,11 @@
 import {
 	agent,
 	ask,
+	env,
 	exec,
 	fs,
 	os,
 	path,
-	paths,
 	pr,
 	projects,
 	quota,
@@ -15,7 +15,6 @@ import {
 	sleep,
 	step,
 	stop,
-	store,
 	subject,
 	tags,
 	threads,
@@ -24,14 +23,22 @@ import {
 	workflow,
 	worktrees,
 } from "stead";
+import { claim } from "./_lib/claims.ts";
+import { output } from "./_lib/commands.ts";
 import {
-	claimSchema,
 	implementationSchema,
 	issueSchema,
 	reviewSchema,
 } from "./_lib/schemas.ts";
 
-const claimKey = (repo: string, number: number) => `claim/${repo}#${number}`;
+/** A Harness profile whose account has quota left in every window, or `null`. */
+async function freeProfile(): Promise<string | null> {
+	const records = await quota();
+	const free = records.find((record) =>
+		record.windows.every((window) => window.used < window.limit),
+	);
+	return free?.profiles[0] ?? null;
+}
 
 export default workflow(
 	"implement",
@@ -46,16 +53,13 @@ export default workflow(
 		},
 		onEnd: async (issue, { id, outcome, reason }) => {
 			await step("clean up", { returns: s.null() }, async () => {
-				const claim = store.entry(
-					claimKey(issue.repo, issue.number),
-					claimSchema,
-				);
-				const held = await claim.get();
+				const entry = claim(issue.repo, issue.number);
+				const held = await entry.get();
 				if (held?.runId === id) {
 					if (held.worktreePath !== undefined) {
 						await worktrees.remove(held.worktreePath);
 					}
-					await claim.delete();
+					await entry.delete();
 				}
 				console.log(`Run ${id} ${outcome}: ${reason ?? "no reason"}`);
 				return null;
@@ -71,22 +75,15 @@ export default workflow(
 			projects.resolve(issue.repo),
 		);
 
-		return within(`implement:${issue.repo}`, { limit: 1 }, async () => {
-			const profile = await step(
-				"route",
-				{ returns: s.nullable(s.string()) },
-				async () => {
-					const records = await quota();
-					const free = records.find((record) =>
-						record.windows.every((window) => window.used < window.limit),
-					);
-					return free?.profiles[0] ?? null;
-				},
-			);
-			if (profile === null) {
-				await sleep("wait for quota", "30 minutes");
-			}
+		// Routed before the Pool, so a wait for quota doesn't hold up the repository.
+		const routed = { returns: s.nullable(s.string()) };
+		let profile = await step("route", routed, freeProfile);
+		if (profile === null) {
+			await sleep("wait for quota", "30 minutes");
+			profile = await step("route again", routed, freeProfile);
+		}
 
+		return within(`implement:${issue.repo}`, { limit: 1 }, async () => {
 			const worktree = await step(
 				"worktree",
 				{ returns: s.object({ path: s.string(), branch: s.string() }) },
@@ -97,18 +94,28 @@ export default workflow(
 						branch: `issue-${issue.number}`,
 						fetch: true,
 					});
-					await store
-						.entry(claimKey(issue.repo, issue.number), claimSchema)
-						.set({ runId: run.id, worktreePath: made.path });
+					await claim(issue.repo, issue.number).set({
+						runId: run.id,
+						worktreePath: made.path,
+					});
 					return made;
 				},
 			);
 
+			// Without `returns`, the value is the agent's last message.
+			const plan = await agent("plan", {
+				brief: `Plan the change for ${issue.url}.`,
+				project,
+				plan: true,
+				workspace: { checkout: true },
+			});
+
 			const first = await agent("implement", {
-				brief: `Implement ${issue.url} and commit your work.`,
+				brief: `Implement ${issue.url} and commit your work.\n\n${plan.value}`,
 				returns: implementationSchema,
 				project,
 				profile: profile ?? undefined,
+				model: env.IMPLEMENT_MODEL,
 				effort: "high",
 				options: { fast: false },
 				access: "full",
@@ -160,22 +167,32 @@ export default workflow(
 				},
 				async () => {
 					const cwd = worktree.path;
-					const folder = path.join(paths.state, "implement", run.id);
-					await fs.mkdir(folder);
-					const body = path.join(folder, "body.md");
-					await fs.writeText(body, [summary, ...notes].join("\n\n"));
-
-					await exec("git", ["push", "-u", "origin", worktree.branch], { cwd });
-					const created = await exec(
+					await output("git", ["push", "-u", "origin", worktree.branch], {
+						cwd,
+					});
+					// An earlier attempt may have opened it already.
+					const existing = await exec(
 						"gh",
-						["pr", "create", "--title", prTitle, "--body-file", body],
-						{ cwd, env: { GH_PROMPT_DISABLED: "1" }, timeout: "2 minutes" },
+						["pr", "view", worktree.branch, "--json", "url", "--jq", ".url"],
+						{ cwd },
 					);
-					if (created.code !== 0) {
-						throw new Error(created.stderr);
-					}
-					const head = await exec("git", ["rev-parse", "HEAD"], { cwd });
-					return { url: created.stdout.trim(), head: head.stdout.trim() };
+					const url =
+						existing.code === 0
+							? existing.stdout.trim()
+							: await output(
+									"gh",
+									["pr", "create", "--title", prTitle, "--body-file", "-"],
+									{
+										cwd,
+										env: { GH_PROMPT_DISABLED: "1" },
+										input: [summary, ...notes].join("\n\n"),
+										timeout: "2 minutes",
+									},
+								);
+					return {
+						url,
+						head: await output("git", ["rev-parse", "HEAD"], { cwd }),
+					};
 				},
 			);
 			if (opened.outcome === "failed") {
@@ -218,7 +235,7 @@ export default workflow(
 				project,
 				plan: true,
 				access: "supervised",
-				workspace: { checkout: true },
+				workspace: { worktree: { base: worktree.branch, fetch: true } },
 				links: [prUrl],
 			});
 			if (review.outcome === "failed") {
@@ -244,10 +261,16 @@ export default workflow(
 				},
 			});
 			if (approval?.choice !== "merge") {
-				return { prUrl, merged: false };
+				const number = Number(prUrl.split("/").at(-1));
+				const closed = await pr.wait(
+					"closed",
+					{ repo: issue.repo, number },
+					{ until: "closed", timeout: "7 days" },
+				);
+				return { prUrl, merged: closed?.state === "merged" };
 			}
 
-			await step("merge", { returns: s.null() }, async () => {
+			await step("squash merge", { returns: s.null() }, async () => {
 				await pr.merge(prUrl, { method: "squash", head });
 				return null;
 			});
@@ -255,6 +278,13 @@ export default workflow(
 				until: "merged",
 				timeout: "10 minutes",
 			});
+			const lesson = await agent.try("lesson", {
+				brief: "In one sentence, what would have made this easier?",
+				thread: first.thread,
+			});
+			if (lesson.outcome === "done") {
+				console.log(lesson.value);
+			}
 			return { prUrl, merged: merged?.state === "merged" };
 		});
 	},
