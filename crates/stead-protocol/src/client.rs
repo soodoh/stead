@@ -528,6 +528,11 @@ impl ClientSession {
         }
         if self.state != State::Disconnected {
             self.disconnected();
+        } else {
+            // Clear any undrained connection-scoped outputs (such as `EnvironmentMismatch` or
+            // `Close`) before starting a fresh connection.
+            self.outputs
+                .retain(|output| matches!(output, Output::Event(_)));
         }
         self.connection_auth = auth;
         self.state = State::AwaitingServerHello;
@@ -539,7 +544,12 @@ impl ClientSession {
     /// attached again.
     pub fn disconnected(&mut self) {
         match self.state {
-            State::Disconnected | State::Stopped => return,
+            State::Stopped => return,
+            State::Disconnected => {
+                self.outputs
+                    .retain(|output| matches!(output, Output::Event(_)));
+                return;
+            }
             State::Open => self.event(ClientEvent::Disconnected),
             State::AwaitingServerHello | State::AwaitingWelcome(_) => {}
         }

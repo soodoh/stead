@@ -731,10 +731,11 @@ fn failover_moves_on_when_a_route_hangs_past_handshake_timeout() {
     };
     let config =
         ClientConfig::local(build(), ClientKind::Stead).with_pinned_environment_id(env_a());
+    let started = Instant::now();
     let client = Client::with_routes(
         config,
         huge_backoff,
-        Some(Duration::from_millis(150)),
+        Some(Duration::from_millis(500)),
         vec![route0, route1],
     );
 
@@ -749,6 +750,10 @@ fn failover_moves_on_when_a_route_hangs_past_handshake_timeout() {
         ClientEvent::Connected {
             environment_id: env_a(),
         }
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "failover waited for backoff instead of failing over immediately"
     );
     assert_eq!(hung.try_receive(), None, "hung Route was shut down");
     assert_eq!(*attempts.lock().unwrap(), [0, 1]);

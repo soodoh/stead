@@ -74,10 +74,6 @@ pub struct SshRoute {
 }
 
 impl SshRoute {
-    /// What an SSH Route runs on the remote machine unless overridden with
-    /// [`with_remote_command`](Self::with_remote_command).
-    pub const DEFAULT_REMOTE_COMMAND: &str = DEFAULT_REMOTE_COMMAND;
-
     /// A Route to `dest`, which is what `ssh` takes: a host or an alias from the ssh config,
     /// optionally with a user, or an `ssh://` URL.
     pub fn new(dest: impl Into<String>) -> Self {

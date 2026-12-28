@@ -38,7 +38,8 @@ mod ssh;
 mod uuid;
 mod websocket;
 
-use std::io::{self, Read, Write};
+use std::ffi::OsString;
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -228,7 +229,10 @@ impl Retry {
 
 /// How long one Route attempt has to complete the handshake when [`Client::connect_environment`]
 /// has more than one Route to try before failing over to the next Route.
-pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// This is longer than one WebSocket address's 10 s TCP connect timeout (so dual-stack address
+/// fallback still gets a turn) and much shorter than [`keepalive::DEAD_AFTER`] (45 s).
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long a dropped client may take to send what it has queued, before it closes the connection
 /// all the same.
@@ -628,6 +632,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Resolves an XDG-placed file (`$STEAD_HOME/<subdir>/<file>`, `$<xdg_var>/stead/<file>`, or
+/// `$HOME/<home_rel>/stead/<file>`). A variable that is set but empty counts as unset.
+pub(crate) fn xdg_file_path(
+    var: impl Fn(&str) -> Option<OsString>,
+    stead_home_subdir: &str,
+    xdg_var: &str,
+    home_rel: &str,
+    file_name: &str,
+) -> io::Result<PathBuf> {
+    let var = |name: &str| {
+        var(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(stead_home) = var("STEAD_HOME") {
+        return Ok(stead_home.join(stead_home_subdir).join(file_name));
+    }
+    if let Some(xdg_dir) = var(xdg_var) {
+        return Ok(xdg_dir.join("stead").join(file_name));
+    }
+    if let Some(home) = var("HOME") {
+        return Ok(home.join(home_rel).join("stead").join(file_name));
+    }
+    Err(io::Error::new(
+        ErrorKind::NotFound,
+        format!("neither {xdg_var} nor HOME is set"),
+    ))
+}
+
 /// The connection the background thread has open.
 struct Live {
     writer: Box<dyn Write + Send>,
@@ -715,6 +748,10 @@ struct Worker {
 impl Worker {
     fn run(mut self) {
         loop {
+            // Drain session outputs from the previous input before checking timers or dialing, so
+            // a frame that arrived right at `handshake_deadline` (such as `Welcome` or a
+            // mismatched `ServerHello`) is always applied to the Route that received it.
+            self.do_outputs();
             if self.next_handshake_timeout() == Some(Duration::ZERO) {
                 self.lose_connection();
             }

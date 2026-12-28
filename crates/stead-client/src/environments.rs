@@ -38,7 +38,7 @@ use serde::{Deserialize, Deserializer};
 use stead_protocol::Ulid;
 use toml_edit::de::Deserializer as TomlDeserializer;
 
-use crate::{SshRoute, WebSocketRoute};
+use crate::{SshRoute, WebSocketRoute, xdg_file_path};
 
 /// The catalog's file name inside the config directory.
 const ENVIRONMENTS_FILE_NAME: &str = "environments.toml";
@@ -53,27 +53,13 @@ pub fn environments_path() -> io::Result<PathBuf> {
 }
 
 fn environments_path_from(var: impl Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
-    let var = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(stead_home) = var("STEAD_HOME") {
-        return Ok(stead_home.join("config").join(ENVIRONMENTS_FILE_NAME));
-    }
-    if let Some(config_home) = var("XDG_CONFIG_HOME") {
-        return Ok(config_home.join("stead").join(ENVIRONMENTS_FILE_NAME));
-    }
-    if let Some(home) = var("HOME") {
-        return Ok(home
-            .join(".config")
-            .join("stead")
-            .join(ENVIRONMENTS_FILE_NAME));
-    }
-    Err(io::Error::new(
-        ErrorKind::NotFound,
-        "neither XDG_CONFIG_HOME nor HOME is set",
-    ))
+    xdg_file_path(
+        var,
+        "config",
+        "XDG_CONFIG_HOME",
+        ".config",
+        ENVIRONMENTS_FILE_NAME,
+    )
 }
 
 /// One way to reach a remote Environment.
@@ -493,11 +479,9 @@ fn parse_shorthand_route(text: &str) -> Result<Route, String> {
         return Ok(Route::WebSocket(WebSocketRoute::new(text)));
     }
     if text.starts_with("ssh://") {
-        validate_ssh_dest(text)?;
         return Ok(Route::Ssh(SshRoute::new(text)));
     }
     if let Some(dest) = text.strip_prefix("ssh:") {
-        validate_ssh_dest(dest)?;
         return Ok(Route::Ssh(SshRoute::new(dest)));
     }
     Err(format!(
@@ -513,12 +497,8 @@ fn parse_table_route(table: RawRouteTable) -> Result<Route, String> {
             if table.proxy.is_some() {
                 return Err("an SSH Route cannot set `proxy`".to_owned());
             }
-            validate_ssh_dest(&dest)?;
             let mut route = SshRoute::new(dest);
             if let Some(remote_command) = table.remote_command {
-                if remote_command.trim().is_empty() {
-                    return Err("SSH `remote_command` cannot be empty".to_owned());
-                }
                 route = route.with_remote_command(remote_command);
             }
             Ok(Route::Ssh(route))

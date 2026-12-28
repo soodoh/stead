@@ -813,3 +813,35 @@ fn connected_with_auth_overrides_auth_for_one_connection_only() {
         "{outputs:?}"
     );
 }
+
+#[test]
+fn undrained_environment_mismatch_outputs_are_cleared_on_disconnect_or_reconnect() {
+    let env_a: Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    let env_b: Ulid = "01KCRT0000ENVB000000000002".parse().unwrap();
+    let mut session = ClientSession::new(
+        ClientConfig::local(build(), ClientKind::Stead).with_pinned_environment_id(env_a),
+    );
+
+    // Mismatch queues EnvironmentMismatch + Close, but owner calls disconnected() before draining.
+    session.connected();
+    session.handle_frame(server_hello_for(env_b, Nonce::from_bytes([1; Nonce::LEN])));
+    session.disconnected();
+    assert_eq!(drain(&mut session), []);
+
+    // Same when owner calls connected() directly without draining first.
+    session.connected();
+    session.handle_frame(server_hello_for(env_b, Nonce::from_bytes([2; Nonce::LEN])));
+    session.connected();
+    assert_eq!(drain(&mut session), []);
+
+    // Next connection to env_a completes cleanly without stale outputs.
+    session.handle_frame(server_hello_for(env_a, Nonce::from_bytes([3; Nonce::LEN])));
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [Output::Send(Frame::Control(ControlFrame::Hello(_)))]
+        ),
+        "{outputs:?}"
+    );
+}
