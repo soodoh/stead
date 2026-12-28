@@ -7,8 +7,8 @@
 //! enumerated or drawn from a fixed seed, so each run plays the same histories.
 //!
 //! A failure prints its history as a call of [`play`], to paste into a test here. A history that
-//! runs into a known defect isn't played: the rules that return a [`Defect`] find it. To fix one,
-//! remove what returns it and make the tests pass.
+//! runs into a known defect isn't played: the rules that record a [`Defect`] find it. To fix one,
+//! remove what records it and make the tests pass.
 //!
 //! The model does what agy 1.6.4 was seen to do with nested Subagents (#822):
 //!
@@ -1100,57 +1100,80 @@ fn some_history(
 /// How often to look for another history of an order when one runs into a known defect.
 const TRIES: usize = 20;
 
-/// Plays each of `orders` in some histories, half of which keep up.
-fn play_orders(orders: &[Vec<Action>], histories: usize) {
-    let mut played = 0;
-    let mut left_out: BTreeMap<Defect, usize> = BTreeMap::new();
-    // Played, but only without the stop at the end.
-    let mut without_stop: BTreeMap<Defect, usize> = BTreeMap::new();
-    let mut failures = Vec::new();
-    for (index, order) in orders.iter().enumerate() {
+struct Suite {
+    orders: Vec<Vec<Action>>,
+    histories: usize,
+}
+
+fn for_each_case(
+    suite: &Suite,
+    mut visit: impl FnMut(&[Action], &[Action], bool, &mut Numbers) -> bool,
+) {
+    for (index, order) in suite.orders.iter().enumerate() {
         // A stop at the end shows what the adapter believes to be running.
         let mut stopped = order.clone();
         if Truth::after(order).allows(KillAll(Parent)) {
             stopped.push(KillAll(Parent));
         }
-        for number in 0..histories {
+        for number in 0..suite.histories {
+            let keeps_up = (index + number) % 2 == 0;
             // Its own numbers keep a history the same when a rule for another one is removed.
-            let mut numbers = Numbers((index * histories + number) as u64);
-            let mut find = |order: &[Action]| {
-                let mut defect = None;
-                let history = (0..TRIES).find_map(|_| {
-                    let (history, defects) =
-                        some_history(order, (index + number) % 2 == 0, &mut numbers);
-                    match defects.first().copied() {
-                        None => Some(history),
-                        Some(first) => {
-                            defect = Some(first);
-                            None
-                        }
-                    }
-                });
-                history.ok_or_else(|| defect.unwrap())
-            };
-            let history = find(&stopped).or_else(|defect| {
-                let history = find(order)?;
-                if stopped.len() > order.len() {
-                    *without_stop.entry(defect).or_default() += 1;
-                }
-                Ok(history)
-            });
-            let history = match history {
-                Ok(history) => history,
-                Err(defect) => {
-                    *left_out.entry(defect).or_default() += 1;
-                    continue;
-                }
-            };
-            played += 1;
-            if let Err(Failure { steps, .. }) = try_play(&history) {
-                failures.push(history[..steps].to_vec());
+            let mut numbers = Numbers((index * suite.histories + number) as u64);
+            if !visit(order, &stopped, keeps_up, &mut numbers) {
+                return;
             }
         }
     }
+}
+
+/// Draws up to `TRIES` histories of `order`, calling `on_defect` for each defective one.
+fn find_history(
+    order: &[Action],
+    keeps_up: bool,
+    numbers: &mut Numbers,
+    on_defect: &mut impl FnMut(&[Step], &BTreeSet<Defect>),
+) -> Result<Vec<Step>, Defect> {
+    let mut defect = None;
+    for _ in 0..TRIES {
+        let (history, defects) = some_history(order, keeps_up, numbers);
+        let Some(first) = defects.first().copied() else {
+            return Ok(history);
+        };
+        on_defect(&history, &defects);
+        defect = Some(first);
+    }
+    Err(defect.unwrap())
+}
+
+/// Plays each order in `suite` in some histories, half of which keep up.
+fn play_orders(suite: &Suite) {
+    let mut played = 0;
+    let mut left_out: BTreeMap<Defect, usize> = BTreeMap::new();
+    // Played, but only without the stop at the end.
+    let mut without_stop: BTreeMap<Defect, usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    for_each_case(suite, |order, stopped, keeps_up, numbers| {
+        let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
+        let history = find_history(stopped, keeps_up, numbers, &mut ignore).or_else(|defect| {
+            let history = find_history(order, keeps_up, numbers, &mut ignore)?;
+            if stopped.len() > order.len() {
+                *without_stop.entry(defect).or_default() += 1;
+            }
+            Ok(history)
+        });
+        let history = match history {
+            Ok(history) => history,
+            Err(defect) => {
+                *left_out.entry(defect).or_default() += 1;
+                return true;
+            }
+        };
+        played += 1;
+        if let Err(Failure { steps, .. }) = try_play(&history) {
+            failures.push(history[..steps].to_vec());
+        }
+        true
+    });
     println!("played {played} histories, left out {left_out:?}");
     println!("played only without the stop at the end: {without_stop:?}");
     if let Some(shortest) = failures.iter().min_by_key(|history| history.len()) {
@@ -1161,91 +1184,102 @@ fn play_orders(orders: &[Vec<Action>], histories: usize) {
     assert!(played > left_out, "the known defects leave out too much");
 }
 
-fn orders_after_a_start() -> (Vec<Vec<Action>>, usize) {
-    (every_order(&[Start(Child)], 3), 4)
+fn orders_after_a_start() -> Suite {
+    Suite {
+        orders: every_order(&[Start(Child)], 3),
+        histories: 4,
+    }
 }
 
-fn orders_after_two_starts() -> (Vec<Vec<Action>>, usize) {
-    (every_order(&[Start(Child), Start(Nested)], 2), 8)
+fn orders_after_two_starts() -> Suite {
+    Suite {
+        orders: every_order(&[Start(Child), Start(Nested)], 2),
+        histories: 8,
+    }
 }
 
-fn orders_after_three_starts() -> (Vec<Vec<Action>>, usize) {
-    (
-        every_order(&[Start(Child), Start(Nested), Start(Deep)], 2),
-        4,
-    )
+fn orders_after_three_starts() -> Suite {
+    Suite {
+        orders: every_order(&[Start(Child), Start(Nested), Start(Deep)], 2),
+        histories: 4,
+    }
 }
 
-fn orders_after_a_message_to_a_nested_subagent() -> (Vec<Vec<Action>>, usize) {
+fn orders_after_a_message_to_a_nested_subagent() -> Suite {
     let first = [Start(Child), Start(Nested), Message(Parent, Nested)];
-    (every_order(&first, 3), 1)
+    Suite {
+        orders: every_order(&first, 3),
+        histories: 1,
+    }
 }
 
-fn orders_after_an_interrupt() -> (Vec<Vec<Action>>, usize) {
+fn orders_after_an_interrupt() -> Suite {
     let first = [
         Start(Child),
         Start(Nested),
         Message(Parent, Nested),
         Interrupt,
     ];
-    (every_order(&first, 3), 16)
+    Suite {
+        orders: every_order(&first, 3),
+        histories: 16,
+    }
 }
 
-fn orders_of_six_actions() -> (Vec<Vec<Action>>, usize) {
+fn orders_of_six_actions() -> Suite {
     let mut numbers = Numbers(6);
-    let orders: Vec<_> = (0..400).map(|_| some_order(6, &mut numbers)).collect();
-    (orders, 2)
+    let orders = (0..400).map(|_| some_order(6, &mut numbers)).collect();
+    Suite {
+        orders,
+        histories: 2,
+    }
 }
 
-fn orders_of_ten_actions() -> (Vec<Vec<Action>>, usize) {
+fn orders_of_ten_actions() -> Suite {
     let mut numbers = Numbers(10);
-    let orders: Vec<_> = (0..300).map(|_| some_order(10, &mut numbers)).collect();
-    (orders, 2)
+    let orders = (0..300).map(|_| some_order(10, &mut numbers)).collect();
+    Suite {
+        orders,
+        histories: 2,
+    }
 }
 
 #[test]
 fn every_order_of_three_actions_after_a_start() {
-    let (orders, histories) = orders_after_a_start();
-    play_orders(&orders, histories);
+    play_orders(&orders_after_a_start());
 }
 
 #[test]
 fn every_order_of_two_actions_after_two_starts() {
-    let (orders, histories) = orders_after_two_starts();
-    play_orders(&orders, histories);
+    play_orders(&orders_after_two_starts());
 }
 
 #[test]
 fn every_order_of_two_actions_after_three_starts() {
-    let (orders, histories) = orders_after_three_starts();
-    play_orders(&orders, histories);
+    play_orders(&orders_after_three_starts());
 }
 
 /// The session's own agent has messaged `nested`, which the adapter then counts as one of its own
 /// Subagents too.
 #[test]
 fn every_order_of_three_actions_after_a_message_to_a_nested_subagent() {
-    let (orders, histories) = orders_after_a_message_to_a_nested_subagent();
-    play_orders(&orders, histories);
+    play_orders(&orders_after_a_message_to_a_nested_subagent());
 }
 
 /// The interrupt ends the run that such a message was for.
 #[test]
 fn every_order_of_three_actions_after_an_interrupt() {
-    let (orders, histories) = orders_after_an_interrupt();
-    play_orders(&orders, histories);
+    play_orders(&orders_after_an_interrupt());
 }
 
 #[test]
 fn some_orders_of_six_actions() {
-    let (orders, histories) = orders_of_six_actions();
-    play_orders(&orders, histories);
+    play_orders(&orders_of_six_actions());
 }
 
 #[test]
 fn some_orders_of_ten_actions() {
-    let (orders, histories) = orders_of_ten_actions();
-    play_orders(&orders, histories);
+    play_orders(&orders_of_ten_actions());
 }
 
 #[test]
@@ -1263,48 +1297,31 @@ fn every_defect_reproduces_a_failure() {
     ];
     let mut reproduced = BTreeSet::new();
     let mut attempts: BTreeMap<Defect, usize> = BTreeMap::new();
-    'search: for suite in suites {
-        let (orders, histories) = suite();
-        for (index, order) in orders.iter().enumerate() {
-            let mut stopped = order.clone();
-            if Truth::after(order).allows(KillAll(Parent)) {
-                stopped.push(KillAll(Parent));
-            }
-            for number in 0..histories {
-                let keeps_up = (index + number) % 2 == 0;
-                let mut numbers = Numbers((index * histories + number) as u64);
-                let candidates: &[&[Action]] = if stopped.len() > order.len() {
-                    &[&stopped, order]
-                } else {
-                    &[order]
-                };
-                for candidate in candidates {
-                    for _ in 0..TRIES {
-                        let (history, defects) = some_history(candidate, keeps_up, &mut numbers);
-                        if defects.is_empty() {
-                            break;
-                        }
-                        if defects.len() != 1 {
-                            continue;
-                        }
-                        let defect = *defects.first().unwrap();
-                        if reproduced.contains(&defect) {
-                            continue;
-                        }
-                        let tried = attempts.entry(defect).or_default();
-                        if *tried >= MAX_SAMPLES {
-                            continue;
-                        }
-                        *tried += 1;
-                        if try_play(&history).is_err() {
-                            reproduced.insert(defect);
-                            if reproduced.len() == Defect::ALL.len() {
-                                break 'search;
-                            }
-                        }
-                    }
+    for suite in suites {
+        for_each_case(&suite(), |order, stopped, keeps_up, numbers| {
+            let mut record = |history: &[Step], defects: &BTreeSet<Defect>| {
+                if reproduced.len() == Defect::ALL.len() || defects.len() != 1 {
+                    return;
                 }
-            }
+                let defect = *defects.first().unwrap();
+                if reproduced.contains(&defect) {
+                    return;
+                }
+                let tried = attempts.entry(defect).or_default();
+                if *tried >= MAX_SAMPLES {
+                    return;
+                }
+                *tried += 1;
+                if try_play(history).is_err() {
+                    reproduced.insert(defect);
+                }
+            };
+            let _ = find_history(stopped, keeps_up, numbers, &mut record)
+                .or_else(|_| find_history(order, keeps_up, numbers, &mut record));
+            reproduced.len() < Defect::ALL.len()
+        });
+        if reproduced.len() == Defect::ALL.len() {
+            break;
         }
     }
     println!("reproduced {reproduced:?}, attempts {attempts:?}");
