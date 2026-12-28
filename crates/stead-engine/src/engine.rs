@@ -409,6 +409,8 @@ enum Recorded {
     /// An unsettled `within` Pool that already acquired a place before restart, re-entering at its
     /// original `entered_order`.
     PoolLiveStart(String),
+    /// A waiting `within` Pool whose place was just acquired in [`Drive::poll_waiting_pools`].
+    PoolAcquiredStart(String, u64),
     PoolEnd(String),
 }
 
@@ -416,6 +418,10 @@ enum Recorded {
 struct Made {
     spec: CallSpec,
     pools: Vec<String>,
+    /// Highest journal order of any event delivered while this call waited in `self.called`, used
+    /// to avoid preserving a stale `entered_order` when a Pool runs after a higher-order event
+    /// bypassed it while it was pending.
+    seen_order: Option<u64>,
 }
 
 /// Outcome of one transaction trying to acquire a Workflow's `concurrency` slot.
@@ -433,8 +439,14 @@ enum ConcurrencyStep {
 /// Outcome of one transaction trying to acquire a `within` Pool place.
 enum PoolStart {
     Upgrade,
-    Acquired { wake: Vec<RunId> },
-    Waiting,
+    Acquired {
+        record: CallRecord,
+        next_order: u64,
+        wake: Vec<RunId>,
+    },
+    Waiting {
+        record: Option<CallRecord>,
+    },
 }
 
 /// Result of [`Drive::acquire_pool_place`].
@@ -464,6 +476,9 @@ enum PoolState {
         reacquiring: bool,
         pending_end: Option<Option<Thrown>>,
     },
+    /// Acquired a Pool place while polling waiting Pools; awaiting `Event::StartPool` delivery in
+    /// `entered_order`.
+    Starting { entered_order: u64 },
     /// Holds a Pool place while `fn` runs (`reacquiring` is true when promoted from `Replaying`).
     Held { reacquiring: bool },
     /// `fn` ended while holding a Pool place; awaiting commit to release the place and settle.
@@ -575,9 +590,6 @@ struct Drive<H: WorkflowHost> {
     /// Every durable call in the journal that this part of the Run made.
     records: BTreeMap<String, CallRecord>,
     next_order: u64,
-    /// Highest journal order already delivered during this drive, used to avoid preserving an
-    /// outdated `entered_order` when a Pool runs after a higher-order event already settled.
-    replayed_order: Option<u64>,
     /// Every durable call the code made.
     made: BTreeMap<String, Made>,
     /// Those that haven't started or been answered, in order.
@@ -602,6 +614,8 @@ struct Drive<H: WorkflowHost> {
     waits: FuturesUnordered<WaitFuture<H::JournalError>>,
     /// How many host calls haven't ended.
     open_host_calls: usize,
+    /// How many top-level (`onEnd`) host calls outside Steps haven't ended.
+    open_top_level_host_calls: usize,
     /// How many of them each Step waits for.
     host_calls_of: BTreeMap<String, usize>,
     /// What each running Step changed outside the Run.
@@ -640,7 +654,6 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 .map(|call| (call.name.clone(), call))
                 .collect(),
             next_order: loaded.next_order,
-            replayed_order: None,
             made: BTreeMap::new(),
             called: VecDeque::new(),
             running: BTreeSet::new(),
@@ -653,6 +666,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             metadata,
             waits: FuturesUnordered::new(),
             open_host_calls: 0,
+            open_top_level_host_calls: 0,
             host_calls_of: BTreeMap::new(),
             writes: BTreeMap::new(),
             upgrading: false,
@@ -756,8 +770,10 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                         // Run cannot AB-BA deadlock against a Run holding concurrency and waiting
                         // on the same Pool.
                         let wake = release_run_pools(tx, &run.id, false)?;
+                        let on_end = run.end.is_some();
                         for mut call in tx.calls(&run.id)? {
-                            if call.kind == CallKind::Pool
+                            if call.on_end == on_end
+                                && call.kind == CallKind::Pool
                                 && call.settled.is_none()
                                 && call.entered_order.is_some()
                             {
@@ -921,7 +937,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     match recorded {
                         Recorded::Call(name, outcome) => {
                             if let Some(o) = self.records.get(&name).and_then(order) {
-                                self.note_replayed_order(o);
+                                self.note_seen_order(o);
                             }
                             inbox.extend(self.settle(js, name, outcome).await?);
                         }
@@ -931,7 +947,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                                 .get(&name)
                                 .and_then(|c| c.entered_order.or_else(|| order(c)))
                             {
-                                self.note_replayed_order(o);
+                                self.note_seen_order(o);
                             }
                             self.pools
                                 .insert(name.clone(), PoolState::Replaying { ended: false });
@@ -940,9 +956,15 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                         Recorded::PoolLiveStart(name) => {
                             inbox.extend(self.start_call(js, name).await?);
                         }
+                        Recorded::PoolAcquiredStart(name, entered) => {
+                            self.note_seen_order(entered);
+                            self.pools
+                                .insert(name.clone(), PoolState::Held { reacquiring: false });
+                            inbox.extend(js.deliver(Event::StartPool { name }).await?);
+                        }
                         Recorded::PoolEnd(name) => {
                             if let Some(o) = self.records.get(&name).and_then(order) {
-                                self.note_replayed_order(o);
+                                self.note_seen_order(o);
                             }
                             self.pools.remove(&name);
                             inbox.extend(js.deliver(Event::FinishPool { name }).await?);
@@ -971,7 +993,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 }
             }
             if !closed && !self.upgrading {
-                if !self.unentered_held_pools.is_empty() {
+                if !self.unentered_held_pools.is_empty() && self.open_top_level_host_calls == 0 {
                     self.release_dropped_held_pools().await?;
                 }
                 if let Some(name) = self.next_runnable_call() {
@@ -1007,6 +1029,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     self.open_host_calls -= 1;
                     if let Some(step) = &step {
                         *self.host_calls_of.entry(step.clone()).or_default() -= 1;
+                    } else {
+                        self.open_top_level_host_calls -= 1;
                     }
                     let result = match result {
                         Ok(answer) => self.take_answer(step, answer).await?,
@@ -1032,7 +1056,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 // The Run's state is checked with every commit, and waiting Pools may now be free.
                 Wake::Interrupted => {
                     if !closed && !self.upgrading && self.has_waiting_pools() {
-                        inbox.extend(self.poll_waiting_pools(js).await?);
+                        self.poll_waiting_pools().await?;
                     } else {
                         self.commit(|_, _| Ok(())).await?;
                     }
@@ -1083,7 +1107,9 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             || self.pools.values().any(|state| {
                 matches!(
                     state,
-                    PoolState::Ending { .. } | PoolState::Replaying { ended: true }
+                    PoolState::Starting { .. }
+                        | PoolState::Ending { .. }
+                        | PoolState::Replaying { ended: true }
                 )
             })
             || self.called.iter().any(|name| {
@@ -1106,10 +1132,12 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             || !self.running.is_empty()
             || !self.backing_off.is_empty()
             || !self.sleeping.is_empty()
-            || self
-                .pools
-                .values()
-                .any(|state| matches!(state, PoolState::Waiting { .. } | PoolState::Held { .. }))
+            || self.pools.values().any(|state| {
+                matches!(
+                    state,
+                    PoolState::Waiting { .. } | PoolState::Starting { .. } | PoolState::Held { .. }
+                )
+            })
     }
 
     fn is_blocked_by_waiting_pool(&self, name: &str) -> bool {
@@ -1120,8 +1148,18 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         })
     }
 
-    fn note_replayed_order(&mut self, order: u64) {
-        self.replayed_order = Some(self.replayed_order.map_or(order, |max| max.max(order)));
+    fn note_seen_order(&mut self, order: u64) {
+        for name in &self.called {
+            if let Some(made) = self.made.get_mut(name) {
+                made.seen_order = Some(made.seen_order.map_or(order, |max| max.max(order)));
+            }
+        }
+    }
+
+    fn preserved_entered_order(&self, name: &str, call: &CallRecord) -> Option<u64> {
+        let entered = call.entered_order?;
+        let seen = self.made.get(name).and_then(|made| made.seen_order);
+        seen.is_none_or(|max| entered > max).then_some(entered)
     }
 
     fn take_ending_pool(&mut self) -> Option<(String, Option<Thrown>, bool)> {
@@ -1174,7 +1212,14 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         if let Some(record) = self.records.get_mut(&name) {
             record.kind = spec.kind();
         }
-        self.made.insert(name.clone(), Made { spec, pools });
+        self.made.insert(
+            name.clone(),
+            Made {
+                spec,
+                pools,
+                seen_order: None,
+            },
+        );
         self.called.push_back(name);
     }
 
@@ -1218,33 +1263,41 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     ) -> Result<PoolAcquire, Halt<H::JournalError>> {
         let name = record.name.clone();
         let now = self.host.now();
-        let next_order = self.next_order;
+        let mut next_order = self.next_order;
         let enter_waiting = !self.has_active_work_excluding(Some(&name));
-        let mut journaled = record.clone();
         let step = self
             .commit(move |tx, run| {
                 if run.upgrade_to.is_some() {
                     return Ok(PoolStart::Upgrade);
                 }
-                let outcome =
-                    try_acquire_pool(tx, &journaled.name, &run.id, &journaled.name, limit)?;
+                let outcome = try_acquire_pool(tx, &record.name, &run.id, &record.name, limit)?;
                 if outcome.acquired {
-                    journaled.settled = None;
-                    journaled.entered_order.get_or_insert(next_order);
-                    tx.put_call(&run.id, &journaled)?;
-                    ensure_running(tx, run, now)?;
-                    Ok(PoolStart::Acquired { wake: outcome.wake })
-                } else {
-                    if !reacquiring {
-                        journaled.settled = None;
-                        journaled.entered_order = None;
-                        tx.put_call(&run.id, &journaled)?;
+                    record.settled = None;
+                    if record.entered_order.is_none() {
+                        record.entered_order = Some(next_order);
+                        next_order += 1;
                     }
+                    tx.put_call(&run.id, &record)?;
+                    ensure_running(tx, run, now)?;
+                    Ok(PoolStart::Acquired {
+                        record,
+                        next_order,
+                        wake: outcome.wake,
+                    })
+                } else {
+                    let record = if !reacquiring {
+                        record.settled = None;
+                        record.entered_order = None;
+                        tx.put_call(&run.id, &record)?;
+                        Some(record)
+                    } else {
+                        None
+                    };
                     if enter_waiting && run.state != RunState::Waiting {
                         run.state = RunState::Waiting;
                         tx.put_run(run)?;
                     }
-                    Ok(PoolStart::Waiting)
+                    Ok(PoolStart::Waiting { record })
                 }
             })
             .await?;
@@ -1253,15 +1306,15 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 self.upgrading = true;
                 Ok(PoolAcquire::Upgrade)
             }
-            PoolStart::Acquired { wake } => {
+            PoolStart::Acquired {
+                record,
+                next_order,
+                wake,
+            } => {
                 self.unentered_held_pools.remove(&name);
-                record.settled = None;
-                if record.entered_order.is_none() {
-                    record.entered_order = Some(next_order);
-                    self.next_order += 1;
-                }
-                if let Some(entered) = record.entered_order {
-                    self.note_replayed_order(entered);
+                self.next_order = next_order;
+                if !reacquiring && let Some(entered) = record.entered_order {
+                    self.note_seen_order(entered);
                 }
                 self.records.insert(name.clone(), record);
                 self.pools.insert(name, PoolState::Held { reacquiring });
@@ -1269,10 +1322,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 self.wake(&wake);
                 Ok(PoolAcquire::Acquired)
             }
-            PoolStart::Waiting => {
-                if !reacquiring {
-                    record.settled = None;
-                    record.entered_order = None;
+            PoolStart::Waiting { record } => {
+                if let Some(record) = record {
                     self.records.insert(name.clone(), record);
                 }
                 self.pools.insert(
@@ -1320,9 +1371,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             .records
             .get(&name)
             .filter(|call| call.settled.is_none() || failed(call, true));
-        let preserved_entered = earlier
-            .and_then(|call| call.entered_order)
-            .filter(|&entered| self.replayed_order.is_none_or(|max| entered > max));
+        let preserved_entered = earlier.and_then(|call| self.preserved_entered_order(&name, call));
         let record = CallRecord {
             name: name.clone(),
             kind: CallKind::Pool,
@@ -1347,10 +1396,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     }
 
     /// Retries acquiring every Pool this Run is currently queued in.
-    async fn poll_waiting_pools(
-        &mut self,
-        js: &JsRun<PinnedModules>,
-    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+    async fn poll_waiting_pools(&mut self) -> Result<(), Halt<H::JournalError>> {
         let waiting: Vec<(String, u32, CallRecord)> = self
             .pools
             .iter()
@@ -1400,11 +1446,10 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         } = outcome
         else {
             self.upgrading = true;
-            return Ok(Vec::new());
+            return Ok(());
         };
         self.next_order = new_next_order;
         self.wake(&wake);
-        let mut requests = Vec::new();
         for (pool, record) in acquired {
             let Some(PoolState::Waiting {
                 reacquiring,
@@ -1415,23 +1460,23 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 continue;
             };
             self.unentered_held_pools.remove(&pool);
-            if let Some(entered) = record.entered_order {
-                self.note_replayed_order(entered);
-            }
+            let entered_order = record
+                .entered_order
+                .expect("acquired Pool always has an entered_order");
             self.records.insert(pool.clone(), record);
             self.run.state = RunState::Running;
             if let Some(error) = pending_end {
                 self.pools
                     .insert(pool, PoolState::Ending { error, reacquiring });
+            } else if reacquiring {
+                self.pools
+                    .insert(pool, PoolState::Held { reacquiring: true });
             } else {
                 self.pools
-                    .insert(pool.clone(), PoolState::Held { reacquiring });
-                if !reacquiring {
-                    requests.extend(js.deliver(Event::StartPool { name: pool }).await?);
-                }
+                    .insert(pool, PoolState::Starting { entered_order });
             }
         }
-        Ok(requests)
+        Ok(())
     }
 
     /// Releases a Pool place and settles its `within` call once `fn` finishes.
@@ -1454,8 +1499,9 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             },
         };
         let mut record = self.records[&name].clone();
+        let settled_order = self.next_order;
         record.settled = Some(Settled {
-            order: self.next_order,
+            order: settled_order,
             at: now,
             outcome: outcome.clone(),
         });
@@ -1473,6 +1519,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             .await?;
         self.next_order += 1;
         self.records.insert(name.clone(), record);
+        self.note_seen_order(settled_order);
         if made_progress {
             self.finished.insert(name.clone());
         } else if !done && self.has_other_open_calls() {
@@ -1574,8 +1621,9 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     ) -> Result<Vec<Request>, Halt<H::JournalError>> {
         let now = self.host.now();
         let outcome = CallOutcome::Done { value: None };
+        let settled_order = self.next_order;
         record.settled = Some(Settled {
-            order: self.next_order,
+            order: settled_order,
             at: now,
             outcome: outcome.clone(),
         });
@@ -1607,6 +1655,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         self.run.state = RunState::Running;
         self.next_order += 1;
         self.records.insert(name.clone(), record);
+        self.note_seen_order(settled_order);
         self.finished.insert(name.clone());
         self.settle(js, name, outcome).await
     }
@@ -1731,8 +1780,9 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 retry: closed && record.kind != CallKind::StepTry,
             },
         };
+        let settled_order = self.next_order;
         record.settled = Some(Settled {
-            order: self.next_order,
+            order: settled_order,
             at: self.host.now(),
             outcome: outcome.clone(),
         });
@@ -1764,6 +1814,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         };
         self.next_order += 1;
         self.records.insert(name.clone(), record);
+        self.note_seen_order(settled_order);
         if further {
             self.finished.insert(name.clone());
         }
@@ -1829,6 +1880,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             Call(usize, u64),
             PoolReplayStart(usize, u64),
             PoolLiveStart(usize, u64),
+            PoolAcquiredStart(String, u64),
             PoolEnd(String, u64),
         }
         impl Candidate {
@@ -1837,6 +1889,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     Self::Call(_, o)
                     | Self::PoolReplayStart(_, o)
                     | Self::PoolLiveStart(_, o)
+                    | Self::PoolAcquiredStart(_, o)
                     | Self::PoolEnd(_, o) => *o,
                 }
             }
@@ -1859,9 +1912,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             );
             if failed(call, true) {
                 if is_pool && !self.upgrading && !self.is_blocked_by_waiting_pool(name) {
-                    let order = call
-                        .entered_order
-                        .or_else(|| order(call))
+                    let order = self
+                        .preserved_entered_order(name, call)
                         .unwrap_or(self.next_order);
                     consider(Candidate::PoolLiveStart(index, order));
                 }
@@ -1879,16 +1931,25 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             } else if is_pool
                 && !self.upgrading
                 && !self.is_blocked_by_waiting_pool(name)
-                && let Some(entered) = call.entered_order
+                && call.entered_order.is_some()
             {
-                consider(Candidate::PoolLiveStart(index, entered));
+                let order = self
+                    .preserved_entered_order(name, call)
+                    .unwrap_or(self.next_order);
+                consider(Candidate::PoolLiveStart(index, order));
             }
         }
         for (name, state) in &self.pools {
-            if matches!(state, PoolState::Replaying { ended: true })
-                && let Some(settled) = self.records.get(name).and_then(|c| c.settled.as_ref())
-            {
-                consider(Candidate::PoolEnd(name.clone(), settled.order));
+            match state {
+                PoolState::Replaying { ended: true } => {
+                    if let Some(settled) = self.records.get(name).and_then(|c| c.settled.as_ref()) {
+                        consider(Candidate::PoolEnd(name.clone(), settled.order));
+                    }
+                }
+                PoolState::Starting { entered_order } if !self.upgrading => {
+                    consider(Candidate::PoolAcquiredStart(name.clone(), *entered_order));
+                }
+                _ => {}
             }
         }
 
@@ -1903,6 +1964,9 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             }
             Candidate::PoolLiveStart(index, _) => {
                 Some(Recorded::PoolLiveStart(self.called.remove(index)?))
+            }
+            Candidate::PoolAcquiredStart(name, entered) => {
+                Some(Recorded::PoolAcquiredStart(name, entered))
             }
             Candidate::PoolEnd(name, _) => Some(Recorded::PoolEnd(name)),
         }
@@ -2005,6 +2069,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         self.open_host_calls += 1;
         if let Some(step) = &step {
             *self.host_calls_of.entry(step.clone()).or_default() += 1;
+        } else {
+            self.open_top_level_host_calls += 1;
         }
         self.waits.push(Box::pin(async move {
             let result = answer.await;

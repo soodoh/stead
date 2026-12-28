@@ -3138,3 +3138,539 @@ async fn crash_while_reacquiring_pool_is_waiting_preserves_replay_order_and_fifo
     assert_eq!(steady.printed(), ["fast", "a", "b", "r3"]);
     assert!(pool_places(&steady, "repo").await.is_empty());
 }
+
+#[tokio::test]
+async fn restarting_on_end_with_direct_host_call_before_held_within_preserves_pool_fifo_and_order()
+{
+    // 1) Normal restart (no upgrade) with direct store + exec host calls before a held `within`
+    // beside a settled sibling preserves the held Pool place, FIFO order ahead of r2, and
+    // entered_order.
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "r1:s" {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&arg))
+    });
+    let v1 = load(
+        r#"import { workflow, step, within, title, store, exec, s } from "stead";
+const marker = store.entry("cleanup/marker", s.string());
+export default workflow("example", {
+    async onEnd(payload: any) {
+        if (payload === "r2") {
+            await within("cleanup", { limit: 1 }, async () => {
+                await step("r2-s", { returns: s.string() }, async () =>
+                    (await exec("print", ["r2:s"])).stdout,
+                );
+            });
+            return;
+        }
+        await marker.set("ready");
+        const m = await marker.get();
+        await exec("print", [`prep:${m}`]);
+        let seen = "";
+        await Promise.all([
+            within("cleanup", { limit: 1 }, async () => {
+                const t = Date.now();
+                await title(`${t}:${seen}`);
+                await step("s", { returns: s.string() }, async () =>
+                    (await exec("print", ["r1:s"])).stdout,
+                );
+            }),
+            step("fast", { returns: s.string() }, async () =>
+                (await exec("print", ["fast"])).stdout,
+            ).then((v) => {
+                seen = v;
+            }),
+        ]);
+    },
+}, async (payload: any) => payload);
+"#,
+    )
+    .await;
+
+    let r1 = start_run(&steady, &v1, "r1", json!("r1")).await;
+    let r2 = start_run(&steady, &v1, "r2", json!("r2")).await;
+    let t0 = steady.host.now();
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        let mut d2 = pin!(steady.engine.drive(&r2));
+        assert_waits(d1.as_mut());
+        assert_waits(d2.as_mut());
+    }
+    steady.restart();
+    assert_eq!(steady.call(&r1, "cleanup").await.entered_order, Some(0));
+    assert_eq!(
+        pool_places(&steady, "cleanup").await,
+        vec![
+            PoolPlace {
+                pool: "cleanup".to_owned(),
+                run: r1.clone(),
+                call: "cleanup".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "cleanup".to_owned(),
+                run: r2.clone(),
+                call: "cleanup".to_owned(),
+                held: false,
+            },
+        ]
+    );
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t0}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 1);
+
+    // Advance clock and restart both Runs while the direct `exec("print", ["prep:ready"])` in r1's
+    // onEnd stays in flight behind `prep_gate`. While the top-level host call is open, r1 must NOT
+    // prematurely release "cleanup" or clear its entered_order, and r2 must NOT jump ahead.
+    steady.host.advance(Duration::from_mins(5));
+    let prep_gate = ExecGate::default();
+    let wait_prep = prep_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_prep = wait_prep.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "prep:ready" {
+                wait_prep.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let mut d1 = pin!(steady.engine.drive(&r1));
+    let mut d2 = pin!(steady.engine.drive(&r2));
+    assert_waits(d1.as_mut());
+    assert_eq!(steady.call(&r1, "cleanup").await.entered_order, Some(0));
+    assert_eq!(
+        pool_places(&steady, "cleanup").await,
+        vec![
+            PoolPlace {
+                pool: "cleanup".to_owned(),
+                run: r1.clone(),
+                call: "cleanup".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "cleanup".to_owned(),
+                run: r2.clone(),
+                call: "cleanup".to_owned(),
+                held: false,
+            },
+        ]
+    );
+    assert_waits(d2.as_mut());
+
+    // Opening the prep gate lets r1 re-enter "cleanup" before "fast", preserve t0 and its title,
+    // finish step("s"), release "cleanup", and then let r2 acquire "cleanup" and finish.
+    prep_gate.open();
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert_eq!(d2.await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t0}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 1);
+    assert_eq!(
+        steady.printed(),
+        ["prep:ready", "fast", "r1:s", "prep:ready", "r1:s", "r2:s"]
+    );
+    assert!(pool_places(&steady, "cleanup").await.is_empty());
+
+    // 2) An upgraded onEnd that drops `within("cleanup")` after a direct host call still releases
+    // the held Pool once the direct host call finishes, unblocking r2 before sleeping.
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "r1:s" {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&arg))
+    });
+    let r1 = start_run(&steady, &v1, "r1", json!("r1")).await;
+    let r2 = start_run(&steady, &v1, "r2", json!("r2")).await;
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        let mut d2 = pin!(steady.engine.drive(&r2));
+        assert_waits(d1.as_mut());
+        assert_waits(d2.as_mut());
+    }
+    steady.restart();
+
+    let v2 = load(
+        r#"import { workflow, sleep, exec } from "stead";
+export default workflow("example", {
+    async onEnd(payload: any) {
+        if (payload === "r1") {
+            await exec("print", ["v2-prep"]);
+            await sleep("v2-wait", "1 hour");
+        }
+    },
+}, async (payload: any) => payload);
+"#,
+    )
+    .await;
+    steady.repin(&r1, &v2).await;
+
+    let prep_gate = ExecGate::default();
+    let wait_prep = prep_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_prep = wait_prep.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "v2-prep" {
+                wait_prep.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let mut d1 = pin!(steady.engine.drive(&r1));
+    let mut d2 = pin!(steady.engine.drive(&r2));
+    assert_waits(d1.as_mut());
+    assert_waits(d2.as_mut());
+
+    // Once v2-prep finishes and v2 reaches sleep("v2-wait"), dropped "cleanup" is released and r2
+    // completes immediately without waiting for r1's 1-hour sleep.
+    prep_gate.open();
+    assert_waits(d1.as_mut());
+    assert_eq!(d2.await, Ok(RunState::Completed));
+    assert!(pool_places(&steady, "cleanup").await.is_empty());
+
+    steady.host.advance(Duration::from_hours(1));
+    assert_eq!(d1.await, Ok(RunState::Completed));
+}
+
+#[tokio::test]
+async fn nested_and_post_higher_order_retried_pools_preserve_replay_order_on_restart() {
+    // 1) Nested retried `within("inner")` beside a settled sibling inside an outer `within("outer")`
+    // that had to wait on resume: inner preserves entered_order 1 across crash-restart in Drive 3.
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "slow" {
+            return Err(stead_engine::HostError::new("slow failed"));
+        }
+        Ok(common::printed(&arg))
+    });
+    let nested = load_with(
+        "resumeAfter: []",
+        r#"
+        if (payload === "holder") {
+            return await within("outer", { limit: 1 }, async () => {
+                await sleep("hold", "5 minutes");
+                return "held";
+            });
+        }
+        let seen = "";
+        await within("outer", { limit: 1 }, async () => {
+            await Promise.all([
+                within("inner", { limit: 1 }, async () => {
+                    const t = Date.now();
+                    await title(`${t}:${seen}`);
+                    await step("slow", { returns: s.string() }, async () =>
+                        (await exec("print", ["slow"])).stdout,
+                    );
+                }),
+                step("fast", { returns: s.string() }, async () =>
+                    (await exec("print", ["fast"])).stdout,
+                ).then((v) => {
+                    seen = v;
+                }),
+            ]);
+        });
+        return seen;
+        "#,
+    )
+    .await;
+
+    let r1 = start_run(&steady, &nested, "r1", json!("r1")).await;
+    let t0 = steady.host.now();
+    assert_eq!(steady.engine.drive(&r1).await, Ok(RunState::Held));
+    assert_eq!(steady.call(&r1, "outer").await.entered_order, Some(0));
+    assert_eq!(steady.call(&r1, "inner").await.entered_order, Some(1));
+    assert_eq!(steady.call(&r1, "fast").await.settled.unwrap().order, 2);
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t0}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 1);
+
+    // Drive 2: holder holds "outer" while "inner" is free, and "slow" hangs.
+    let holder = start_run(&steady, &nested, "holder", json!("holder")).await;
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "slow" {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&arg))
+    });
+    {
+        let mut dh = pin!(steady.engine.drive(&holder));
+        assert_waits(dh.as_mut());
+
+        steady.engine.resume(&r1).await.unwrap();
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        assert_eq!(steady.call(&r1, "outer").await.entered_order, None);
+
+        // Holder finishes: r1 acquires "outer" at entered_order 6, then enters "inner" before
+        // "fast" (preserving inner.entered_order == 1), and hangs in "slow".
+        steady.host.advance(Duration::from_mins(5));
+        assert_eq!(dh.await, Ok(RunState::Completed));
+        assert_waits(d1.as_mut());
+    }
+    steady.restart();
+    assert_eq!(steady.call(&r1, "outer").await.entered_order, Some(6));
+    assert_eq!(steady.call(&r1, "inner").await.entered_order, Some(1));
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t0}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 1);
+
+    // Drive 3: advance clock and let "slow" succeed; replay must still enter "inner" (1) before
+    // settling "fast" (2), preserving t0 and writing no duplicate metadata update.
+    steady.host.advance(Duration::from_mins(5));
+    steady
+        .host
+        .script_exec(|request| async move { Ok(common::printed(&request.args.join(" "))) });
+    assert_eq!(steady.engine.drive(&r1).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&r1).await.result, Some(json!("fast")));
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t0}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 1);
+    assert!(pool_places(&steady, "outer").await.is_empty());
+    assert!(pool_places(&steady, "inner").await.is_empty());
+
+    // 2) Sequential higher-order step added before `Promise.all([within("repo"), step("fast")])`
+    // via resume_latest does not overwrite repo.entered_order across multiple crash-restarts.
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "slow" {
+            return Err(stead_engine::HostError::new("slow failed"));
+        }
+        Ok(common::printed(&arg))
+    });
+    let v1 = load_with(
+        "resumeAfter: []",
+        r#"
+        let seen = "";
+        await Promise.all([
+            within("repo", { limit: 1 }, async () => {
+                const t = Date.now();
+                await title(`${t}:${seen}`);
+                await step("slow", { returns: s.string() }, async () =>
+                    (await exec("print", ["slow"])).stdout,
+                );
+            }),
+            step("fast", { returns: s.string() }, async () =>
+                (await exec("print", ["fast"])).stdout,
+            ).then((v) => {
+                seen = v;
+            }),
+        ]);
+        return seen;
+        "#,
+    )
+    .await;
+    let id = steady.start(&v1, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Held));
+    assert_eq!(steady.call(&id, "repo").await.entered_order, Some(0));
+    assert_eq!(metadata_updates(&steady, &id).await.len(), 1);
+
+    let v2 = load_with(
+        "resumeAfter: []",
+        r#"
+        await step("prep", { returns: s.string() }, async () =>
+            (await exec("print", ["prep"])).stdout,
+        );
+        let seen = "";
+        await Promise.all([
+            within("repo", { limit: 1 }, async () => {
+                const t = Date.now();
+                await title(`${t}:${seen}`);
+                await step("slow", { returns: s.string() }, async () =>
+                    (await exec("print", ["slow"])).stdout,
+                );
+            }),
+            step("fast", { returns: s.string() }, async () =>
+                (await exec("print", ["fast"])).stdout,
+            ).then((v) => {
+                seen = v;
+            }),
+        ]);
+        return seen;
+        "#,
+    )
+    .await;
+    steady.host.set_workflows(v2);
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "slow" {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&arg))
+    });
+    steady.host.advance(Duration::from_mins(5));
+    let t2 = steady.host.now();
+    steady.engine.resume_latest(&id).await.unwrap();
+    // Drive 2: prep settles at order 4 (setting after = "prep"), repo enters at 0 with t2, crashes
+    // in slow.
+    steady.crash_while_waiting(&id);
+    assert_eq!(steady.call(&id, "prep").await.settled.unwrap().order, 4);
+    assert_eq!(steady.call(&id, "repo").await.entered_order, Some(0));
+    assert_eq!(
+        steady.run(&id).await.title.as_deref(),
+        Some(format!("{t2}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &id).await.len(), 2);
+
+    // Drive 3: replays prep (order 4), enters repo (must STILL keep entered_order 0), crashes again.
+    steady.host.advance(Duration::from_mins(5));
+    steady.crash_while_waiting(&id);
+    assert_eq!(steady.call(&id, "repo").await.entered_order, Some(0));
+    assert_eq!(
+        steady.run(&id).await.title.as_deref(),
+        Some(format!("{t2}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &id).await.len(), 2);
+
+    // Drive 4: finishes slow with repo replayed before fast, keeping t2 and zero duplicate updates.
+    steady.host.advance(Duration::from_mins(5));
+    steady
+        .host
+        .script_exec(|request| async move { Ok(common::printed(&request.args.join(" "))) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.run(&id).await.title.as_deref(),
+        Some(format!("{t2}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &id).await.len(), 2);
+
+    // 3) Live settlement (`end_attempt`) while a retried Pool is blocked in `self.called` updates
+    // its per-call `seen_order`, so it stamps a fresh `entered_order` after the live settlement
+    // rather than keeping a stale lower `entered_order`.
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "slow" || arg == "live" {
+            return Err(stead_engine::HostError::new(format!("{arg} failed")));
+        }
+        Ok(common::printed(&arg))
+    });
+    let blocked = load_with(
+        "resumeAfter: []",
+        r#"
+        if (payload === "holder") {
+            return await within("outer", { limit: 1 }, async () => {
+                await sleep("hold", "5 minutes");
+                return "held";
+            });
+        }
+        let seen = "";
+        let failed = false;
+        await Promise.all([
+            within("outer", { limit: 1 }, async () => {
+                try {
+                    await within("inner", { limit: 1 }, async () => {
+                        const t = Date.now();
+                        await title(`${t}:${seen}`);
+                        await step("slow", { returns: s.string() }, async () =>
+                            (await exec("print", ["slow"])).stdout,
+                        );
+                    });
+                } catch {
+                    failed = true;
+                }
+            }),
+            step("live", { returns: s.string() }, async () =>
+                (await exec("print", ["live"])).stdout,
+            ).then((v) => {
+                seen = v;
+            }).catch(() => {
+                failed = true;
+            }),
+        ]);
+        if (failed) {
+            throw new Error("unclear retry");
+        }
+        return seen;
+        "#,
+    )
+    .await;
+
+    let r1 = start_run(&steady, &blocked, "r1", json!("r1")).await;
+    let t0 = steady.host.now();
+    assert_eq!(steady.engine.drive(&r1).await, Ok(RunState::Held));
+    assert_eq!(steady.call(&r1, "outer").await.entered_order, Some(0));
+    assert!(steady.call(&r1, "outer").await.settled.is_some());
+    assert_eq!(steady.call(&r1, "inner").await.entered_order, Some(1));
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t0}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 1);
+
+    // Drive 2: holder holds "outer"; "live" succeeds immediately while "inner" is blocked waiting
+    // for "outer" to reacquire; then holder releases "outer" and "slow" hangs -> crash.
+    let holder = start_run(&steady, &blocked, "holder", json!("holder")).await;
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "slow" {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&arg))
+    });
+    let t2;
+    {
+        let mut dh = pin!(steady.engine.drive(&holder));
+        assert_waits(dh.as_mut());
+
+        steady.engine.resume(&r1).await.unwrap();
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        // "live" settled live while "inner" was blocked in self.called waiting for "outer"!
+        assert!(matches!(
+            steady.call(&r1, "live").await.settled.unwrap().outcome,
+            CallOutcome::Done { .. }
+        ));
+
+        steady.host.advance(Duration::from_mins(5));
+        t2 = steady.host.now();
+        assert_eq!(dh.await, Ok(RunState::Completed));
+        assert_waits(d1.as_mut());
+    }
+    steady.restart();
+    let live_order = steady.call(&r1, "live").await.settled.unwrap().order;
+    let inner_order = steady.call(&r1, "inner").await.entered_order.unwrap();
+    assert!(
+        inner_order > live_order,
+        "expected inner.entered_order ({inner_order}) > live.settled.order ({live_order})"
+    );
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t2}:live").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 2);
+
+    // Drive 3: advance clock and finish "slow"; replay must settle "live" before entering "inner",
+    // reading journaled t2 and producing zero duplicate metadata updates.
+    steady.host.advance(Duration::from_mins(5));
+    steady
+        .host
+        .script_exec(|request| async move { Ok(common::printed(&request.args.join(" "))) });
+    assert_eq!(steady.engine.drive(&r1).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&r1).await.result, Some(json!("live")));
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t2}:live").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 2);
+    assert!(pool_places(&steady, "outer").await.is_empty());
+    assert!(pool_places(&steady, "inner").await.is_empty());
+}
