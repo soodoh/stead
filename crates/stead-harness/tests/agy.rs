@@ -6506,6 +6506,98 @@ fn a_nested_subagent_resumed_twice_before_its_start_was_read_is_stopped_once() {
     }
 }
 
+/// One poll reads all that `child` and the parent did with `nested`, so only the number of answers,
+/// and who was stopped, tell whether the last stop came after the last answer.
+#[test]
+fn a_poll_that_reads_a_messaged_nested_subagents_whole_life_ends_it_as_its_last_run_did() {
+    // The first answers of `nested`, what `child`'s transcript has after them, whether the parent
+    // resumes `child` after the stop, and what comes of it.
+    type Life<'a> = (&'a [&'a str], &'a [Value], bool, &'a [&'a str]);
+    let more = |id| json!({ "Recipient": id, "Message": "More" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    let send = |id| tool_steps("send_message", &more(id), "Sent.");
+    let kill_by_child = tool_steps("manage_subagents", &kill_nested, "Killed.");
+    let new = message_step("nested", "New");
+    for stop in LiveStop::ALL {
+        let resumed = [&send("nested")[..], std::slice::from_ref(&new)].concat();
+        let killed = [&kill_by_child[..], std::slice::from_ref(&new)].concat();
+        let answered_twice = [&send("nested")[..], &[new.clone(), new.clone()]].concat();
+        let answered_first = [std::slice::from_ref(&new), &send("nested")].concat();
+        let cases: [Life; 5] = [
+            // The message from `child` came while `nested` still ran, so it began no other run.
+            (
+                &[],
+                &answered_twice,
+                false,
+                &[
+                    "nested completed: New",
+                    "nested completed: New",
+                    "child stopped",
+                ],
+            ),
+            (
+                &["Done"],
+                &answered_first,
+                false,
+                &[
+                    "nested completed: Done",
+                    "nested completed: New",
+                    "nested stopped",
+                    "child stopped",
+                ],
+            ),
+            (&[], &killed, false, &["nested stopped", "child stopped"]),
+            (
+                &["Done"],
+                &resumed,
+                false,
+                &[
+                    "nested completed: Done",
+                    "nested completed: New",
+                    "nested stopped",
+                    "child stopped",
+                ],
+            ),
+            (
+                &["Done"],
+                &resumed,
+                true,
+                &[
+                    "nested completed: Done",
+                    "nested completed: New",
+                    "child stopped",
+                ],
+            ),
+        ];
+        for (answers, by_child, resumes_child, ended) in cases {
+            let case = format!("{stop:?}, {answers:?}, resumes child {resumes_child}, {ended:?}");
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = session_with_unread_message(&temp, answers, true);
+            append_steps(&temp, "child", by_child);
+            assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+            if resumes_child {
+                send_prompt(&mut adapter, "next", "Go on");
+            }
+            append_steps(&temp, "parent", &stop.steps());
+            if resumes_child {
+                message_from_parent(&mut adapter, &temp, "child");
+            }
+            let expected = [&["child started", "nested started"], ended].concat();
+            assert_eq!(poll_and_restore(&mut adapter, &reader), expected, "{case}");
+            let left: &[&str] = if resumes_child {
+                &["child stopped"]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                LiveStop::KillAll.feed(&mut adapter, "again"),
+                left,
+                "{case}"
+            );
+        }
+    }
+}
+
 /// The parent kills `nested` itself. One poll reads that, the message before it and every start.
 #[test]
 fn a_stop_of_a_messaged_nested_subagent_read_with_its_start_ends_what_it_started() {
