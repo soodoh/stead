@@ -234,9 +234,21 @@ impl Truth {
     }
 }
 
-/// A known defect or untellable order that makes some histories fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Defect {
+macro_rules! defects {
+    ($( $(#[$meta:meta])* $variant:ident ),+ $(,)?) => {
+        /// A known defect or untellable order that makes some histories fail.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Defect {
+            $( $(#[$meta])* $variant, )+
+        }
+
+        impl Defect {
+            const ALL: &[Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+defects! {
     /// <https://github.com/soodoh/stead/issues/813>: a nested Subagent that the session's own agent
     /// messaged still counts as running after it answered. If one poll reads the message and an
     /// earlier answer, the new run counts as finished instead.
@@ -263,46 +275,6 @@ enum Defect {
     /// lost or told twice".
     RunAfterStop,
 }
-
-impl Defect {
-    const ALL: [Self; 7] = [
-        Self::MessagedNestedAnswer,
-        Self::UntellableOrder,
-        Self::StopOfIdle,
-        Self::WokenByAnswer,
-        Self::MessageToStopped,
-        Self::NestedAnswerAfterStop,
-        Self::RunAfterStop,
-    ];
-}
-
-// Compile-time check: adding, removing, or duplicating a variant must also update `Defect::ALL`.
-const _: () = {
-    const fn slot(defect: Defect) -> usize {
-        match defect {
-            Defect::MessagedNestedAnswer => 0,
-            Defect::UntellableOrder => 1,
-            Defect::StopOfIdle => 2,
-            Defect::WokenByAnswer => 3,
-            Defect::MessageToStopped => 4,
-            Defect::NestedAnswerAfterStop => 5,
-            Defect::RunAfterStop => 6,
-        }
-    }
-    let mut seen = [false; Defect::ALL.len()];
-    let mut i = 0;
-    while i < Defect::ALL.len() {
-        let index = slot(Defect::ALL[i]);
-        assert!(!seen[index], "duplicate variant in Defect::ALL");
-        seen[index] = true;
-        i += 1;
-    }
-    let mut j = 0;
-    while j < seen.len() {
-        assert!(seen[j], "missing variant in Defect::ALL");
-        j += 1;
-    }
-};
 
 /// How live output deals with an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1326,7 +1298,8 @@ fn every_defect_reproduces_a_failure() {
     }
     println!("reproduced {reproduced:?}, attempts {attempts:?}");
     let stale: Vec<_> = Defect::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|defect| !reproduced.contains(defect))
         .map(|defect| {
             let tried = attempts.get(&defect).copied().unwrap_or(0);
