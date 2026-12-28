@@ -721,9 +721,10 @@ impl MappingState {
     /// message without one is still `waiting` to be given to it.
     pub fn is_between_turns(&self, waiting: &[Command]) -> bool {
         let is_waiting = |id: &CommandId| waiting.iter().any(|command| command.id == *id);
-        let probe_in_flight = self.scheduled_resume.as_ref().is_some_and(|probe| {
-            !is_waiting(&probe.command_id) && !(probe.cancelled && self.turn_id.is_none())
-        });
+        let probe_in_flight = self
+            .scheduled_resume
+            .as_ref()
+            .is_some_and(|probe| !is_waiting(&probe.command_id));
         self.turn_id.is_none()
             && self.echoed.is_empty()
             && !probe_in_flight
@@ -1071,7 +1072,7 @@ impl MappingState {
         } else if self.scheduled_resume.is_some() {
             if self.usage_limited {
                 ThreadState::WaitingForReset
-            } else if self.is_working() {
+            } else if self.is_message_waiting() {
                 ThreadState::Working
             } else {
                 ThreadState::Idle

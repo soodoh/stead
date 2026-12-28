@@ -76,11 +76,22 @@ fn wait_for_index(
     what: &str,
     predicate: impl Fn(&Value) -> bool,
 ) -> Value {
-    wait_for(what, || {
+    let deadline = std::time::Instant::now() + common::PATIENCE;
+    let mut last = None;
+    loop {
         while client.events().try_recv().is_ok() {}
-        let record = thread_index_record(client, index_sub, thread_id)?;
-        predicate(&record).then_some(record)
-    })
+        if let Some(record) = thread_index_record(client, index_sub, thread_id) {
+            if predicate(&record) {
+                return record;
+            }
+            last = Some(record);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} never came (last = {last:#?})"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn usage_limit_turn(limit: Option<&str>, resets_at_secs: Option<i64>) -> TurnSpec {
@@ -961,6 +972,14 @@ fn cancelling_in_flight_scheduled_resume_probe_with_new_message_and_profile_swit
                     && r.get("usage_limit_resume").is_none()
             },
         );
+        // Wait for the old process to finish unwinding and be replaced cleanly, then send on `alt`.
+        home.wait_for_no_process();
+        claude.script(&Scenario::claude().with_turn(ok_turn("Answered on alt profile")));
+        thread.send("Now on alt");
+        let items = thread.wait_for_turns(2);
+        assert!(items.iter().any(
+            |i| matches!(&i.kind, ItemKind::AssistantMessage { text } if text == "Answered on alt profile")
+        ));
         assert!(facts.snapshot().is_empty());
     }
 }
