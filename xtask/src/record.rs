@@ -20,7 +20,6 @@
 mod gemini;
 mod pty;
 
-use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as Process, Stdio};
@@ -974,8 +973,6 @@ struct Recording<'a> {
     working: Option<SubagentScope>,
     /// What runs in the background.
     background: Vec<BackgroundWork>,
-    /// Commands whose bytes have been written to Claude's stdin.
-    written: BTreeSet<CommandId>,
 }
 
 impl<'a> Recording<'a> {
@@ -1050,7 +1047,6 @@ impl<'a> Recording<'a> {
             running: 0,
             working: None,
             background: Vec::new(),
-            written: BTreeSet::new(),
         };
         recording.drain()?;
         Ok(recording)
@@ -1081,7 +1077,7 @@ impl<'a> Recording<'a> {
         };
         let is_model_option = matches!(setting, Setting::ModelOption(..));
         let mut events = self.send(Command::new(id.clone(), body))?;
-        let mut was_written = false;
+        let mut was_released = !self.adapter.held_commands().contains(&id);
         let is_report = |event: &EventKind| {
             if is_model_option {
                 matches!(event, EventKind::ModelOptionsChanged { .. })
@@ -1093,16 +1089,16 @@ impl<'a> Recording<'a> {
             }
         };
         loop {
-            if was_written && events.iter().any(is_report) {
+            if was_released && events.iter().any(is_report) {
                 return Ok(());
             }
-            was_written = self.written.contains(&id);
             if let Some(notice) = events
                 .iter()
                 .find(|event| matches!(event, EventKind::Notice { .. }))
             {
                 return Err(format!("a setting was refused: {notice:?}"));
             }
+            was_released = !self.adapter.held_commands().contains(&id);
             events = self
                 .read()?
                 .ok_or("claude's output ended while a setting changed")?;
@@ -1130,9 +1126,6 @@ impl<'a> Recording<'a> {
                     events.push(event.kind);
                 }
                 AdapterOutput::WriteBytes(write) => {
-                    if let Some(command_id) = write.command_id {
-                        self.written.insert(command_id);
-                    }
                     let stdin = self.stdin.as_mut().expect("open until the process ends");
                     stdin
                         .write_all(&write.bytes)

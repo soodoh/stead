@@ -201,8 +201,10 @@ struct Settings {
     startup_clear_needed: bool,
     reasons: BTreeMap<String, SettingsReason>,
     last_model: Option<(String, Option<String>)>,
+    /// Whether this process has emitted `EventKind::ModelChanged`, so `stead-daemon` has a
+    /// reported model to compare against on later `Observed` switches.
+    model_reported: bool,
     ultracode: bool,
-    ultracode_available: bool,
     reported_options: Option<Vec<ReportedModelOption>>,
 }
 
@@ -800,19 +802,20 @@ impl ClaudeAdapter {
                 let options_changed =
                     self.settings.reported_options.as_deref() != Some(options.as_slice());
                 let model_changed = self.settings.last_model.as_ref() != Some(&model_pair);
-                if matches!(reason, SettingsReason::Observed | SettingsReason::Clear)
+                let model_name_changed = self
+                    .settings
+                    .last_model
+                    .as_ref()
+                    .is_none_or(|(old, _)| old != &model);
+                if reason == SettingsReason::Observed
                     && (self.settings.is_waiting_for_startup()
                         || self.has_settings_command_in_flight())
                 {
-                    if reason == SettingsReason::Clear {
-                        self.flush_deferred();
-                    }
                     return;
                 }
                 if reason == SettingsReason::Startup {
                     self.settings.last_model = Some(model_pair);
                     self.settings.ultracode = applied.ultracode;
-                    self.settings.ultracode_available = applied.ultracode_available;
                     self.settings.reported_options = Some(options);
                     self.settings.startup_settings_answered = true;
                     self.settings.startup_clear_needed = should_clear;
@@ -821,15 +824,16 @@ impl ClaudeAdapter {
                 }
                 self.settings.last_model = Some(model_pair);
                 self.settings.ultracode = applied.ultracode;
-                self.settings.ultracode_available = applied.ultracode_available;
                 let emit_model = matches!(reason, SettingsReason::Model | SettingsReason::Effort)
                     || (reason == SettingsReason::Observed && model_changed);
                 let emit_options = matches!(reason, SettingsReason::Model | SettingsReason::Option)
-                    || (matches!(
-                        reason,
-                        SettingsReason::Effort | SettingsReason::Observed | SettingsReason::Clear
-                    ) && options_changed);
+                    || (reason == SettingsReason::Observed
+                        && (options_changed
+                            || (model_name_changed && self.settings.model_reported)))
+                    || (matches!(reason, SettingsReason::Effort | SettingsReason::Clear)
+                        && options_changed);
                 if emit_model {
+                    self.settings.model_reported = true;
                     self.emit(None, None, EventKind::ModelChanged { model, effort });
                 }
                 if emit_options {
@@ -860,6 +864,7 @@ impl ClaudeAdapter {
                     return;
                 }
                 if matches!(reason, SettingsReason::Model | SettingsReason::Effort) {
+                    self.settings.model_reported = true;
                     self.emit(None, None, EventKind::ModelChanged { model, effort });
                 }
                 if matches!(reason, SettingsReason::Model | SettingsReason::Option) {

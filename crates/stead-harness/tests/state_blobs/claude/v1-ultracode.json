@@ -87,8 +87,8 @@
 				"stead-9": "clear"
 			},
 			"last_model": ["claude-opus-5-5", "high"],
+			"model_reported": true,
 			"ultracode": true,
-			"ultracode_available": true,
 			"reported_options": [
 				{
 					"id": "ultracode",

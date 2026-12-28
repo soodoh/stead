@@ -2298,3 +2298,97 @@ fn an_interrupt_follows_a_prompt_held_at_launch() {
     assert_eq!(writes[0]["type"], "user");
     assert_eq!(writes[1]["request"], json!({"subtype": "interrupt"}));
 }
+
+#[test]
+fn observed_model_switch_with_unchanged_options_re_reports_options_after_first_model_change() {
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "ultracode": false,
+        "ultracodeRequested": false,
+        "ultracodeAvailable": true,
+    }));
+    let typed = |name: &str| {
+        format!("<command-name>/{name}</command-name>\n<command-message>{name}</command-message>")
+    };
+
+    // Before any ModelChanged has been emitted, an observed model switch does not repeat options.
+    feed(
+        &mut adapter,
+        &[common::replay("u-1", json!(typed("model")))],
+    );
+    let (requests, _) = requested(&mut adapter);
+    assert_eq!(requests.len(), 1);
+    feed(
+        &mut adapter,
+        &[accepted(
+            &requests[0],
+            json!({"applied": {
+                "model": "claude-sonnet-5-6",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("claude-sonnet-5-6", Some("high"))]
+    );
+
+    // After a ModelChanged (including across a Steady restart), an observed switch to another
+    // model with unchanged options must follow ModelChanged with ModelOptionsChanged.
+    let mut adapter = restart(&adapter);
+    feed(
+        &mut adapter,
+        &[common::replay("u-2", json!(typed("model")))],
+    );
+    let (requests, _) = requested(&mut adapter);
+    assert_eq!(requests.len(), 1);
+    feed(
+        &mut adapter,
+        &[accepted(
+            &requests[0],
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-opus-5-5", Some("high")),
+            ultracode_reported(false),
+        ]
+    );
+
+    // An observed effort change on the same model still omits an unchanged ModelOptionsChanged.
+    feed(
+        &mut adapter,
+        &[common::replay("u-3", json!(typed("effort")))],
+    );
+    let (requests, _) = requested(&mut adapter);
+    assert_eq!(requests.len(), 1);
+    feed(
+        &mut adapter,
+        &[accepted(
+            &requests[0],
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("claude-opus-5-5", Some("low"))]
+    );
+}
