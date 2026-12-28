@@ -8,10 +8,10 @@
 //!
 //! It speaks no TLS, which is up to a proxy in front of it. Anyone who can reach it can ask it
 //! for things, so a [session](crate::connections) on it takes no `local` auth, and a request from a
-//! web page has to come from an [origin] that is allowed.
+//! web page has to come from an origin that is allowed.
 //!
 //! Each request has a thread and a connection of its own. The one for `/ws` turns into a session,
-//! and what every other path gets is up to [`page`].
+//! and what every other path gets is up to `page`.
 
 use std::borrow::Cow;
 use std::io::{self, ErrorKind, Read, Write};
@@ -32,7 +32,7 @@ use tungstenite::http::header::{
 };
 use tungstenite::http::{HeaderValue, Response, StatusCode};
 
-use crate::connections::Sessions;
+use crate::connections::{Sessions, tcp};
 use crate::listener::is_transient;
 use crate::settings::sections::Listen;
 use crate::settings::watch::LiveSettings;
@@ -42,8 +42,6 @@ mod origin;
 
 /// How long a client may take to send its request, and then to take the answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long Steady waits for a client to close a connection that is done with.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The longest head of a request that is read.
 const MAX_HEAD_LEN: usize = 32 * 1024;
 /// How long until an address that couldn't be bound is tried again.
@@ -169,6 +167,7 @@ impl Acceptor {
                 self.accept();
             }
         }
+        self.address.set(None);
         for (stream, thread) in self.requests.drain(..) {
             if let Some(stream) = stream.upgrade() {
                 // It fails only when the client has gone already.
@@ -209,8 +208,8 @@ impl Acceptor {
     /// Moves to the address in the settings, if it isn't there.
     fn follow_settings(&mut self) {
         let wanted = self.settings.current().get::<Listen>().listen.address;
-        let is_retry = wanted == self.wanted;
-        if is_retry && (self.listener.is_some() || wanted.is_none()) {
+        let is_same = wanted == self.wanted;
+        if is_same && (self.listener.is_some() || wanted.is_none()) {
             return;
         }
         // First, because the new address can be another way to say the old one, such as
@@ -225,7 +224,8 @@ impl Acceptor {
                 self.listener = Some(listener);
                 bound = Some(address);
             }
-            Some(Err(_)) if is_retry => {}
+            // It was tried before, and the log says so.
+            Some(Err(_)) if is_same => {}
             Some(Err(error)) => {
                 let address = wanted.map(tracing::field::display);
                 tracing::error!(address, %error, "cannot listen on the network; trying again until it works");
@@ -303,7 +303,9 @@ fn serve(stream: Arc<TcpStream>, settings: &LiveSettings, sessions: &Sessions) -
     bytes.extend_from_slice(response.body());
     (&*stream).write_all(&bytes)?;
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-        return finish(&stream);
+        // The client may have sent more than was read, such as the body of a refused request.
+        tcp::finish(&stream);
+        return Ok(());
     }
     // The session has its own ways to tell that a client is gone.
     stream.set_read_timeout(None)?;
@@ -322,7 +324,7 @@ fn read_request(stream: &TcpStream) -> io::Result<Result<Request, Response<Body>
     let mut head = Vec::new();
     let mut buf = [0; 4096];
     loop {
-        let read = read_before(deadline, stream, &mut buf)?;
+        let read = tcp::read_before(deadline, stream, &mut buf)?;
         if read == 0 {
             return Err(ErrorKind::UnexpectedEof.into());
         }
@@ -343,30 +345,6 @@ fn read_request(stream: &TcpStream) -> io::Result<Result<Request, Response<Body>
             Ok(Some(_)) | Err(_) => text(StatusCode::BAD_REQUEST, "Not a request Steady takes.\n"),
         };
         return Ok(Err(refusal));
-    }
-}
-
-/// Closes `stream` once the client has the answer. Closing it at once could take back an answer
-/// that is still on its way, if the client had sent more than was read.
-fn finish(stream: &TcpStream) -> io::Result<()> {
-    stream.shutdown(Shutdown::Write)?;
-    let deadline = Instant::now() + CLOSE_TIMEOUT;
-    while read_before(deadline, stream, &mut [0; 4096])? > 0 {}
-    Ok(())
-}
-
-/// Reads what there is, and fails when nothing comes before `deadline`.
-fn read_before(deadline: Instant, mut stream: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(left))?;
-        match stream.read(buf) {
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            result => return result,
-        }
     }
 }
 

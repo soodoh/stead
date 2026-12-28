@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::thread;
 use std::time::Duration;
 
 use common::process::{Scratch, restart, restarted};
@@ -18,6 +19,7 @@ use stead_protocol::handshake::{
     Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, RejectReason,
 };
 use tungstenite::client::IntoClientRequest;
+use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket};
 
 /// A port that the system picks, on loopback.
@@ -187,6 +189,60 @@ fn ws_answers_pings_and_a_close_and_names_a_broken_frame() {
         ControlFrame::ProtocolError { .. }
     ));
     assert!(matches!(client.0.read(), Ok(Message::Close(_))));
+}
+
+/// The client sends more than Steady reads, and must still learn why the connection ends.
+#[test]
+fn a_message_that_is_too_large_is_refused_with_the_reason() {
+    let home = Home::new();
+    home.configure(ANY_PORT);
+    let steady = home.start(home.options());
+    let mut client = ByHand::connect(address(&steady), &[]).ok().unwrap();
+    client.receive();
+    // A binary message, masked with zeros. Steady refuses it at its head, and the rest is more than
+    // the system holds for a connection, so sending it fails when nobody reads that.
+    let len = 24 << 20;
+    let mut message = vec![0x82, 0xff];
+    message.extend(u64::to_be_bytes(len));
+    message.resize(message.len() + 4 + len as usize, 0);
+    client.0.get_mut().write_all(&message).unwrap();
+    assert!(matches!(
+        client.receive(),
+        ControlFrame::ProtocolError { .. }
+    ));
+    assert!(matches!(client.0.read(), Ok(Message::Close(_))));
+}
+
+#[test]
+fn what_breaks_the_rules_of_web_sockets_is_answered_with_their_own_error() {
+    let home = Home::new();
+    home.configure(ANY_PORT);
+    let steady = home.start(home.options());
+    let mut client = ByHand::connect(address(&steady), &[]).ok().unwrap();
+    client.receive();
+    // Not masked, as only a server's may be.
+    client.0.get_mut().write_all(b"\x81\x02hi").unwrap();
+    let Ok(Message::Close(Some(close))) = client.0.read() else {
+        panic!("Steady closes the WebSocket");
+    };
+    assert_eq!(close.code, CloseCode::Protocol);
+}
+
+#[test]
+fn a_client_that_only_pings_and_never_says_hello_is_closed() {
+    let home = Home::new();
+    home.configure(ANY_PORT);
+    let steady = home.start(Options {
+        dead_after: Duration::from_millis(500),
+        ..home.options()
+    });
+    let mut client = ByHand::connect(address(&steady), &[]).ok().unwrap();
+    client.receive();
+    wait_for("the end of the connection", || {
+        let sent = client.0.send(Message::Ping("1".into()));
+        thread::sleep(Duration::from_millis(50));
+        (sent.is_err() || client.0.read().is_err()).then_some(())
+    });
 }
 
 #[test]

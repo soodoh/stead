@@ -40,6 +40,7 @@ use crate::view_activity::ViewActivityTracker;
 use crate::worktrees::Worktrees;
 
 mod framing;
+pub(crate) mod tcp;
 
 use framing::{Decoder, Encoder, End, Received};
 
@@ -102,6 +103,14 @@ impl Socket {
             Self::Unix(stream) => stream.shutdown(Shutdown::Both),
             Self::Tcp(stream) => stream.shutdown(Shutdown::Both),
         };
+    }
+
+    /// Lets the client read what it was sent last, before the connection is closed.
+    fn finish(&self) {
+        // Closing a Unix socket never takes anything back.
+        if let Self::Tcp(stream) = self {
+            tcp::finish(stream);
+        }
     }
 }
 
@@ -280,31 +289,27 @@ impl Sessions {
 
     /// Starts a session on a connection from this Steady's own user.
     pub fn start(&self, stream: UnixStream) -> io::Result<()> {
-        self.run(
-            Socket::Unix(stream),
-            Listener::Local,
-            Encoder::LengthPrefixed,
-            Decoder::length_prefixed(),
-        )
+        self.run(Socket::Unix(stream))
     }
 
     /// Starts a session on a connection to `/ws`, whose opening handshake is done.
     pub fn start_web_socket(&self, stream: TcpStream) -> io::Result<()> {
-        self.run(
-            Socket::Tcp(stream),
-            Listener::WebSocket,
-            Encoder::web_socket(),
-            Decoder::web_socket(),
-        )
+        self.run(Socket::Tcp(stream))
     }
 
-    fn run(
-        &self,
-        socket: Socket,
-        listener: Listener,
-        encoder: Encoder,
-        decoder: Decoder,
-    ) -> io::Result<()> {
+    fn run(&self, socket: Socket) -> io::Result<()> {
+        let (listener, encoder, decoder) = match &socket {
+            Socket::Unix(_) => (
+                Listener::Local,
+                Encoder::LengthPrefixed,
+                Decoder::length_prefixed(),
+            ),
+            Socket::Tcp(_) => (
+                Listener::WebSocket,
+                Encoder::web_socket(),
+                Decoder::web_socket(),
+            ),
+        };
         let context = &self.context;
         let config = ServerConfig {
             environment_id: context.database.environment_id(),
@@ -391,6 +396,7 @@ impl Sessions {
                 };
                 let session = ServerSession::new(config, nonce, core);
                 let ended = run_session(session, encoder, &failure, &clock, &inbox, &peer);
+                registered.socket.finish();
                 drop(registered);
                 match ended {
                     Ok(()) => tracing::debug!("connection closed"),
@@ -485,7 +491,10 @@ fn run_session(
     // What the WebSocket itself has to answer. The reader waits until it goes out, so a client
     // that pings and never reads can't make it grow.
     let mut reply = Vec::new();
+    let started = Instant::now();
+    let mut has_opened = false;
     loop {
+        has_opened |= session.is_open();
         if !writing {
             let mut batch = mem::take(&mut reply);
             if end.is_none() {
@@ -518,6 +527,9 @@ fn run_session(
         let last_active = match reader {
             // Only taking what is left matters now.
             _ if end.is_some() => taken,
+            // Until the handshake is done, the client can be anyone, and mustn't stay for as long
+            // as it likes by sending something else.
+            _ if !has_opened => started,
             Reader::Reading => heard,
             Reader::Held | Reader::Done => heard.max(taken),
         };

@@ -81,6 +81,7 @@ jobs:
             crates/stead-client/tests/ssh_bridge.rs
             crates/stead-client/tests/unix_socket.rs
             crates/stead-client/tests/websocket.rs
+            crates/stead-daemon/src/connections
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database.rs
             crates/stead-daemon/src/database/identity.rs

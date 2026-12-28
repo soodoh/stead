@@ -45,12 +45,8 @@ impl Encoder {
         let Self::WebSocket(socket) = self else {
             return Vec::new();
         };
-        let normal = CloseFrame {
-            code: CloseCode::Normal,
-            reason: "".into(),
-        };
         // It can't fail to go into a buffer.
-        let _ = socket.close(Some(normal));
+        let _ = socket.close(Some(goodbye(CloseCode::Normal)));
         socket.get_mut().take_outgoing()
     }
 }
@@ -131,11 +127,19 @@ fn next_message(socket: &mut WebSocket<Buffers>) -> Result<Option<Received>, End
             }
             Err(error) => {
                 tracing::debug!(%error, "a client broke the rules of WebSocket");
-                return Err(End::Closed(Vec::new()));
+                let _ = socket.close(Some(goodbye(CloseCode::Protocol)));
+                return Err(End::Closed(socket.get_mut().take_outgoing()));
             }
         };
         let frame = websocket::decode(message).map_err(End::Broken)?;
         return Ok(Some(Received::Frame(frame)));
+    }
+}
+
+fn goodbye(code: CloseCode) -> CloseFrame {
+    CloseFrame {
+        code,
+        reason: "".into(),
     }
 }
 
