@@ -175,6 +175,10 @@ struct PollScratch {
     /// The Subagents whose start this poll reads from another Subagent's transcript alongside a
     /// message from the parent.
     started_with_message: BTreeSet<NativeSessionId>,
+    /// In-poll parent stops of a nested Subagent reached before the parent messaged it in this
+    /// poll, recording for each stop whether it queued a deferred `Stopped` event. Consumed when
+    /// [`ChildPollState::begin_run`] seeds its [`RunCount`].
+    stopped_before_message: BTreeMap<NativeSessionId, Vec<bool>>,
     /// The Subagents that a `kill` of the parent named and that it hasn't messaged since, as far
     /// as the current poll has read. Agy lets no message resume those, so a message to one, or to
     /// one that it started, is from before the kill.
@@ -237,6 +241,14 @@ impl PollScratch {
     }
 }
 
+/// Parent messages read after one in-poll parent stop for a nested Subagent.
+#[derive(Debug, Clone, Copy, Default)]
+struct PostStopEpoch {
+    begun: usize,
+    /// Whether this stop queued a deferred `Stopped` event in `parent_finished`.
+    queued_stop: bool,
+}
+
 /// How many runs of a Subagent one poll reads of, and how many answers. The parent's messages to it
 /// are in another transcript than its answers, with only times in whole seconds to order them by,
 /// so counting tells whether the last run has ended.
@@ -247,15 +259,13 @@ struct RunCount {
     /// Whether the transcript that holds the answers has a start or message after the last one. A
     /// further message there begins no other run.
     is_awaited: bool,
-    /// Whether a stop in the parent transcript ended the runs counted in `begun` in this poll.
-    /// Subsequent parent messages in the same poll count in `begun_after_stop` until the child
-    /// transcript's post-stop resume settles the boundary.
-    stopped_in_parent: bool,
-    /// Parent messages read after the latest in-poll parent stop for this Subagent.
-    begun_after_stop: usize,
-    /// Whether the runs before every in-poll parent stop had all been answered by the time the
-    /// child transcript resumed this Subagent after that stop.
-    pre_stop_over: Option<bool>,
+    /// Parent messages read in each post-stop epoch after an in-poll parent stop for this
+    /// Subagent, and whether that stop queued a deferred `Stopped` event. Each child-transcript
+    /// post-stop resume pops the oldest epoch.
+    after_stops: VecDeque<PostStopEpoch>,
+    /// Number of queued deferred `Stopped` events from in-poll parent stops that still had an
+    /// unanswered run when the child transcript resumed this Subagent after that stop.
+    retained_stops: usize,
 }
 
 impl RunCount {
@@ -268,20 +278,21 @@ impl RunCount {
         }
     }
 
-    fn is_stopped_in_parent(&self) -> bool {
-        self.stopped_in_parent
+    fn has_pending_stop(&self) -> bool {
+        !self.after_stops.is_empty()
     }
 
-    fn note_parent_stop(&mut self) {
-        self.begun += self.begun_after_stop;
-        self.begun_after_stop = 0;
-        self.stopped_in_parent = true;
+    fn note_parent_stop(&mut self, queued_stop: bool) {
+        self.after_stops.push_back(PostStopEpoch {
+            begun: 0,
+            queued_stop,
+        });
     }
 
     /// Counts a message from the parent, whose order with the answers is unknown.
     fn begin_from_parent(&mut self) {
-        if self.stopped_in_parent {
-            self.begun_after_stop += 1;
+        if let Some(epoch) = self.after_stops.back_mut() {
+            epoch.begun += 1;
         } else {
             self.begun += 1;
         }
@@ -297,11 +308,13 @@ impl RunCount {
 
     /// Counts a message there that came after a stop, which ended every run before it.
     fn begin_after_stop(&mut self) {
-        self.pre_stop_over = Some(self.is_pre_stop_over() && self.answered >= self.begun);
-        self.begun = self.answered + 1 + self.begun_after_stop;
+        let had_unanswered = self.answered < self.begun;
+        let epoch = self.after_stops.pop_front().unwrap_or_default();
+        if had_unanswered && epoch.queued_stop {
+            self.retained_stops += 1;
+        }
+        self.begun = self.answered + 1 + epoch.begun;
         self.is_awaited = true;
-        self.stopped_in_parent = false;
-        self.begun_after_stop = 0;
     }
 
     fn answer(&mut self) {
@@ -310,11 +323,12 @@ impl RunCount {
     }
 
     fn is_over(&self) -> bool {
-        self.answered >= self.begun + self.begun_after_stop
+        let after: usize = self.after_stops.iter().map(|epoch| epoch.begun).sum();
+        self.answered >= self.begun + after
     }
 
-    fn is_pre_stop_over(&self) -> bool {
-        self.pre_stop_over.unwrap_or(true)
+    fn retained_stops(&self) -> usize {
+        self.retained_stops
     }
 }
 
@@ -653,15 +667,36 @@ impl ChildPollState {
         true
     }
 
+    fn is_nested(&self, id: &NativeSessionId) -> bool {
+        self.subagent_parents
+            .get(id)
+            .is_some_and(|by| self.subagent_parents.contains_key(by))
+    }
+
+    fn note_parent_stop_for(&mut self, id: NativeSessionId, queued_stop: bool) {
+        if let Some(count) = self.scratch.messaged_nested_runs.get_mut(&id) {
+            count.note_parent_stop(queued_stop);
+        } else if self.is_nested(&id) {
+            self.scratch
+                .stopped_before_message
+                .entry(id)
+                .or_default()
+                .push(queued_stop);
+        }
+    }
+
     /// Records that the parent transcript reached a run of the Subagent `id`.
     fn begin_run(&mut self, id: NativeSessionId) {
         let was_running =
             self.running_nested.contains(&id) || self.transcript_running.contains(&id);
-        let parents = &self.subagent_parents;
-        let is_nested = parents.get(&id).is_some_and(|by| parents.contains_key(by));
+        let is_nested = self.is_nested(&id);
         // If a stop that live output already reported comes after this run, a later live stop
         // isn't for it.
-        if !self.unread_live.iter().any(|step| step.ends(&id, parents)) {
+        if !self
+            .unread_live
+            .iter()
+            .any(|step| step.ends(&id, &self.subagent_parents))
+        {
             // An earlier stop isn't for this run either.
             self.suppress_nested_completed.remove(&id);
             if is_nested {
@@ -671,11 +706,18 @@ impl ChildPollState {
         }
         self.scratch.note_resumed(&id);
         if is_nested || self.scratch.messaged_nested_runs.contains_key(&id) {
+            let stops = self.scratch.stopped_before_message.remove(&id);
             self.scratch
                 .messaged_nested_runs
                 .entry(id.clone())
                 .or_insert_with(|| {
-                    if was_running {
+                    if let Some(stops) = stops {
+                        let mut count = RunCount::running();
+                        for queued_stop in stops {
+                            count.note_parent_stop(queued_stop);
+                        }
+                        count
+                    } else if was_running {
                         RunCount::running()
                     } else {
                         RunCount::default()
@@ -796,17 +838,23 @@ impl ChildPollState {
             .extract_if(.., |id| step.ends(id, parents))
             .collect();
         sort_deepest_first(&mut ended, parents);
+        let mut stopped_in_step = BTreeMap::new();
         for id in ended {
             // Steady may know of this stop, or of one that live output reported for a later run.
             let is_told = step.is_told(&id) || self.is_told_later(&id);
             // An answer emitted since then replaced what Steady was told.
-            if self.answered_since_told.remove(&id) || !is_told {
+            let queued_stop = self.answered_since_told.remove(&id) || !is_told;
+            if queued_stop {
                 step.stopped.insert(id.clone());
                 finished.push(stopped_event(&id));
             }
-            if let Some(count) = self.scratch.messaged_nested_runs.get_mut(&id) {
-                count.note_parent_stop();
-            }
+            stopped_in_step.insert(id, queued_stop);
+        }
+        for id in &step.stopped_nested {
+            stopped_in_step.entry(id.clone()).or_insert(false);
+        }
+        for (id, queued_stop) in stopped_in_step {
+            self.note_parent_stop_for(id, queued_stop);
         }
         step.apply_to(&mut self.stopped_subagents);
         if let Some(live) = step.call.as_ref().filter(|live| live.succeeded) {
@@ -1281,6 +1329,12 @@ impl AgyAdapter {
                                                     })
                                                     .collect();
                                                 next.drop_stopped_nested(&nested);
+                                                for nested_id in &nested {
+                                                    next.note_parent_stop_for(
+                                                        nested_id.clone(),
+                                                        true,
+                                                    );
+                                                }
                                                 // This poll still has to emit the start and the
                                                 // earlier answers of some, and then their stop.
                                                 let (mut unread, read): (Vec<_>, Vec<_>) =
@@ -1418,16 +1472,12 @@ impl AgyAdapter {
                             let is_pre_stop = is_sender_stopped
                                 || next.is_killed_or_under(&recipient)
                                 || next.scratch.is_unresumed_after_stop_all(&sender);
-                            let is_after_stop = !is_pre_stop
-                                && (stopped_by_parent.contains(&recipient)
-                                    || next
-                                        .scratch
-                                        .messaged_nested_runs
-                                        .get(&recipient)
-                                        .is_some_and(RunCount::is_stopped_in_parent));
                             if let Some(count) =
                                 next.scratch.messaged_nested_runs.get_mut(&recipient)
                             {
+                                let is_after_stop = !is_pre_stop
+                                    && (stopped_by_parent.contains(&recipient)
+                                        || count.has_pending_stop());
                                 if is_after_stop {
                                     count.begin_after_stop();
                                 } else {
@@ -1523,13 +1573,27 @@ impl AgyAdapter {
                 }
                 next.transcript_running.remove(&id);
                 // A stopped Subagent sends nothing, so a stop came only after its last run.
-                // Keep a pre-stop `Stopped` for an already-started nested Subagent whose pre-stop
+                // Keep only deferred `Stopped` events from in-poll parent stops whose pre-stop
                 // runs were not answered before the post-stop resume; preserve existing whole-poll
                 // behavior for `started_with_message`.
-                if scratch.started_with_message.contains(&id) || count.is_pre_stop_over() {
-                    for finished in &mut deferred_finished {
-                        finished.retain(|event| *event != stopped_event(&id));
-                    }
+                let mut keep = if scratch.started_with_message.contains(&id) {
+                    0
+                } else {
+                    count.retained_stops()
+                };
+                let stop = stopped_event(&id);
+                for finished in &mut deferred_finished {
+                    finished.retain(|event| {
+                        if *event != stop {
+                            return true;
+                        }
+                        if keep > 0 {
+                            keep -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
             } else if next.transcript_running.contains(&id)
                 && next.is_under_stopped(&id, &stopped_by_child)
