@@ -36,6 +36,9 @@ pub(super) struct Mapper<'a> {
     /// Subagents whose latest completion was a direct message from the Subagent, so a trailing
     /// idle report for that same run is ignored.
     completed_by_message: BTreeSet<SubagentScope>,
+    /// Whether the preceding `UserInput` already ended the previous Turn using trailing stop
+    /// notice(s) in the current run of `SystemMessage` records.
+    stop_handled_by_prompt: bool,
     usage: Usage,
     /// The anchor and time of the current record's events.
     anchor: Option<Anchor>,
@@ -69,6 +72,7 @@ impl<'a> Mapper<'a> {
             subagents: BTreeSet::new(),
             running: BTreeSet::new(),
             completed_by_message: BTreeSet::new(),
+            stop_handled_by_prompt: false,
             usage: Usage::default(),
             anchor: None,
             timestamp: None,
@@ -80,12 +84,16 @@ impl<'a> Mapper<'a> {
     pub fn map(&mut self, record: Record, later: &[Record]) -> Vec<SessionEvent> {
         self.anchor = Some(anchor(record.step_index));
         self.timestamp = happened_at(&record);
+        if record.kind != RecordKind::SystemMessage {
+            self.stop_handled_by_prompt = false;
+        }
         self.fail_calls_without_result(&record);
         match record.kind {
             RecordKind::UserInput => {
                 if is_first_after_stop(later) {
                     self.stop_subagents(|_| true);
                     self.finish_turn(TurnOutcome::Interrupted);
+                    self.stop_handled_by_prompt = true;
                 }
                 self.user_message(user_request(&record.content));
             }
@@ -327,10 +335,14 @@ impl<'a> Mapper<'a> {
             // The conversation that started this one, giving it its task.
             self.user_message(text);
         } else {
-            if stops_everything(sender, text) {
+            let is_stop = stops_everything(sender, text);
+            if is_stop {
                 self.stop_subagents(|_| true);
             }
             self.notice(NoticeLevel::Info, text);
+            if is_stop && !self.stop_handled_by_prompt {
+                self.finish_turn(TurnOutcome::Interrupted);
+            }
         }
     }
 
@@ -465,8 +477,9 @@ pub(super) fn starts_as_subagent(records: &[Record]) -> bool {
     first.is_some_and(|(sender, _)| is_conversation(sender))
 }
 
-/// Whether a prompt with the records `later` after it is the first one since everything agy did
-/// was stopped. Agy notes that right after such a prompt, not before it.
+/// Whether a prompt with the records `later` after it is followed immediately by agy's notice
+/// that everything it did was stopped. When a Subagent's report was waiting at the stop, agy
+/// writes the notice before the prompt instead, which `system_message` handles directly.
 fn is_first_after_stop(later: &[Record]) -> bool {
     later
         .iter()

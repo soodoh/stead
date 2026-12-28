@@ -25,10 +25,11 @@
 //!   anchor. A Subagent finishes with every report, so one that is sent another message finishes
 //!   again.
 //! - **A Turn** ends when agy answers and no Subagent is running, or when the user cancels a step.
-//!   When agy was killed, or the user stopped everything, it ends as interrupted at the next
-//!   prompt: agy then notes right after that prompt that everything was stopped. Until then the
-//!   Turn has no end, as while agy is still working. The end of Background work can wake agy
-//!   after its answer, which starts another Turn.
+//!   When agy was killed, or the user stopped everything, it ends as interrupted when agy notes
+//!   with the next prompt that everything was stopped (before that prompt when a Subagent's
+//!   report was waiting after a cancel, or right after it otherwise). Until then the Turn has no
+//!   end, as while agy is still working. The end of Background work can wake agy after its
+//!   answer, which starts another Turn.
 //! - **A message** from another conversation is the user's message only in a Subagent's own
 //!   conversation, where it is the task. Elsewhere it is the report of a Subagent or a notice.
 //!   Agy's `sender=system` Subagent idle reports finish the Subagent; its other messages are
@@ -41,9 +42,9 @@
 //! The reader takes every record of the transcript as part of the conversation, and
 //! can't tell an anchor from before a rewind from the new step with the same index.
 //!
-//! Agy writes the note that everything was stopped just after the prompt it belongs to. A
-//! conversation read between the two shows that prompt as part of the old Turn, and a catch-up
-//! from that prompt doesn't correct it.
+//! When agy writes the note that everything was stopped after the prompt it belongs to (rather
+//! than before it), a conversation read between the two shows that prompt as part of the old
+//! Turn, and a catch-up from that prompt doesn't correct it.
 
 use std::collections::BTreeSet;
 use std::fs;
