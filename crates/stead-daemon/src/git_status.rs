@@ -29,11 +29,23 @@ use crate::settings::sections::Git;
 use crate::upgrade::Upgrader;
 use crate::view_activity::ViewActivityTracker;
 
-/// How often local `git status` refreshes for a Project or Thread directory that is viewed.
-const VIEWED_STATUS_INTERVAL: Duration = Duration::from_secs(1);
+/// How often local `git status` refreshes for Project and Thread directories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusIntervals {
+    /// For a directory that is viewed.
+    pub viewed: Duration,
+    /// For every directory, viewed or not.
+    pub unviewed: Duration,
+}
 
-/// How often local `git status` refreshes for an unviewed Project or Thread directory.
-const UNVIEWED_STATUS_INTERVAL: Duration = Duration::from_secs(5);
+impl Default for StatusIntervals {
+    fn default() -> Self {
+        Self {
+            viewed: Duration::from_secs(1),
+            unviewed: Duration::from_secs(5),
+        }
+    }
+}
 
 /// Maximum number of concurrent background `git fetch` threads so one slow remote cannot stall
 /// other viewed repositories.
@@ -106,12 +118,17 @@ pub struct Monitor {
 
 impl Monitor {
     /// Starts the git status monitor thread.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate dependency or setting of the monitor"
+    )]
     pub fn start(
         database: Arc<Database>,
         clock: Clock,
         profiles: ProfileSource,
         view_activity: Arc<ViewActivityTracker>,
         upgrader: Arc<Upgrader>,
+        status_intervals: StatusIntervals,
         notifier: &Notifier,
         notifications: Notifications,
     ) -> std::io::Result<Self> {
@@ -150,6 +167,7 @@ impl Monitor {
                     profiles,
                     view_activity,
                     upgrader,
+                    status_intervals,
                     event_tx: loop_tx,
                     stopping: loop_stopping,
                     last_fetch_attempt: BTreeMap::new(),
@@ -220,30 +238,30 @@ impl Target {
 }
 
 struct StatusTimers {
+    intervals: StatusIntervals,
     next_unviewed: Instant,
     next_viewed: Option<Instant>,
 }
 
 impl StatusTimers {
-    fn new(now: Instant, has_viewed: bool) -> Self {
+    fn new(intervals: StatusIntervals, now: Instant, has_viewed: bool) -> Self {
         Self {
-            next_unviewed: now + UNVIEWED_STATUS_INTERVAL,
+            intervals,
+            next_unviewed: now + intervals.unviewed,
             next_viewed: has_viewed
-                .then(|| now.checked_add(VIEWED_STATUS_INTERVAL))
+                .then(|| now.checked_add(intervals.viewed))
                 .flatten(),
         }
     }
 
     fn reset_all(&mut self, after: Instant, has_viewed: bool) {
-        self.next_unviewed = after + UNVIEWED_STATUS_INTERVAL;
-        self.next_viewed = has_viewed
-            .then(|| after.checked_add(VIEWED_STATUS_INTERVAL))
-            .flatten();
+        self.next_unviewed = after + self.intervals.unviewed;
+        self.reset_viewed(after, has_viewed);
     }
 
     fn reset_viewed(&mut self, after: Instant, has_viewed: bool) {
         self.next_viewed = has_viewed
-            .then(|| after.checked_add(VIEWED_STATUS_INTERVAL))
+            .then(|| after.checked_add(self.intervals.viewed))
             .flatten();
     }
 
@@ -262,6 +280,7 @@ struct MonitorState {
     profiles: ProfileSource,
     view_activity: Arc<ViewActivityTracker>,
     upgrader: Arc<Upgrader>,
+    status_intervals: StatusIntervals,
     event_tx: Sender<Event>,
     stopping: Arc<AtomicBool>,
     /// When the last fetch attempt was dispatched per resolved repository key.
@@ -276,7 +295,7 @@ struct MonitorState {
 impl MonitorState {
     fn run(&mut self, rx: mpsc::Receiver<Event>) {
         let mut targets = self.load_targets();
-        let mut timers = StatusTimers::new(Instant::now(), false);
+        let mut timers = StatusTimers::new(self.status_intervals, Instant::now(), false);
         self.refresh_all(&targets, &mut timers);
         let mut next_fetch = self.dispatch_due_fetches(&targets);
 
