@@ -4,7 +4,7 @@
 //! A session's last [`Report`] counts while the Thread still runs on the profile and model that it
 //! is for. Until then, and after that, there is only what the adapter
 //! [declares](stead_harness::Adapter::model_options), which may be nothing: a value is then kept
-//! as it is, and [takes its form](ModelOptions::accept) once a session has said what the option is.
+//! as it is, and [takes its form](accept) once a session has said what the option is.
 
 use std::collections::BTreeMap;
 
