@@ -287,7 +287,7 @@ fn plan_native_fork(
         && is_at_session_tip(items, fork_pos, session_index);
     let (at, needs_anchor_translation) = match (profile.harness.id, profile.harness.protocol) {
         ("agy", _) => {
-            if !at_tip {
+            if !at_tip || has_rewound_conversation_in_session(items, fork_pos, session_index) {
                 return None;
             }
             (None, false)
@@ -378,15 +378,58 @@ fn requires_own_anchor(kind: &ItemKind) -> bool {
     )
 }
 
+/// Whether `kind` represents conversation or Turn content recorded in the Harness session.
+fn is_conversation_item(kind: &ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::TurnStarted { .. }
+            | ItemKind::TurnFinished { .. }
+            | ItemKind::UserMessage {
+                withdrawn: false,
+                ..
+            }
+            | ItemKind::AssistantMessage { .. }
+            | ItemKind::Reasoning { .. }
+            | ItemKind::ToolCall { .. }
+            | ItemKind::Plan { .. }
+            | ItemKind::TodoList { .. }
+            | ItemKind::SubagentStarted { .. }
+    )
+}
+
+/// Whether `items[..=pos]` contains any rewound unscoped conversation/Turn item in `session_index`.
+fn has_rewound_conversation_in_session(items: &[Item], pos: usize, session_index: u32) -> bool {
+    items[..=pos].iter().any(|item| {
+        item.scope.is_none()
+            && item.session_index == session_index
+            && item.rewound_by.is_some()
+            && is_conversation_item(&item.kind)
+    })
+}
+
 /// Whether `items[pos]` is at the completed tip of `session_index`:
+/// - `items[pos]` is kept and no live unscoped user message is waiting for a Turn in
+///   `session_index` at or before `pos`.
 /// - No Turn in `session_index` at or before `pos` (including `items[pos]`'s own Turn, if any) is
 ///   still open without a closing `TurnFinished` in `session_index` (so a whole-session native
 ///   Fork never races an active Turn).
-/// - No unscoped conversation item exists in `session_index` after `pos` (including items marked
-///   rewound, because a Handoff Rewind leaves those Turns in the parent session on disk), except
-///   a trailing `TurnFinished` that closes `items[pos]`'s own Turn.
+/// - Walking backward from `pos` through unscoped items in `session_index` reaches a kept
+///   conversation/Turn item before hitting any rewound conversation/Turn item or kept
+///   `FreshSession` boundary (so forking at a `Rewind` marker, post-rewind `Notice`, or pre-Turn
+///   item never launches a whole-session native Fork containing rewound Turns).
+/// - No unscoped conversation/Turn item exists in `session_index` after `pos` (including items
+///   marked rewound, because a Handoff Rewind leaves those Turns in the parent session on disk),
+///   except a kept trailing `TurnFinished` that closes `items[pos]`'s own Turn.
 pub(crate) fn is_at_session_tip(items: &[Item], pos: usize, session_index: u32) -> bool {
-    if is_waiting_user_message(&items[pos]) {
+    if items[pos].rewound_by.is_some() {
+        return false;
+    }
+    let has_waiting_message = items[..=pos].iter().any(|item| {
+        item.rewound_by.is_none()
+            && item.session_index == session_index
+            && is_waiting_user_message(item)
+    });
+    if has_waiting_message {
         return false;
     }
     let has_turn_finished = |turn_id: &TurnId| {
@@ -415,26 +458,37 @@ pub(crate) fn is_at_session_tip(items: &[Item], pos: usize, session_index: u32) 
     if has_open_turn {
         return false;
     }
+    let mut has_kept_conversation = false;
+    for item in items[..=pos].iter().rev() {
+        if item.scope.is_some() || item.session_index != session_index {
+            continue;
+        }
+        if item.rewound_by.is_none() && matches!(item.kind, ItemKind::FreshSession) {
+            return false;
+        }
+        if is_conversation_item(&item.kind) {
+            if item.rewound_by.is_some() {
+                return false;
+            }
+            has_kept_conversation = true;
+            break;
+        }
+    }
+    if !has_kept_conversation {
+        return false;
+    }
     !items[pos + 1..].iter().any(|item| {
         if item.scope.is_some() || item.session_index != session_index {
             return false;
         }
         match &item.kind {
             ItemKind::TurnFinished { .. } => {
-                // Allow only the closing `TurnFinished` of `items[pos]`'s own Turn.
-                target_turn.is_none() || item.turn_id.as_ref() != target_turn
+                // Allow only the kept closing `TurnFinished` of `items[pos]`'s own Turn.
+                item.rewound_by.is_some()
+                    || target_turn.is_none()
+                    || item.turn_id.as_ref() != target_turn
             }
-            ItemKind::UserMessage {
-                withdrawn: false, ..
-            }
-            | ItemKind::AssistantMessage { .. }
-            | ItemKind::Reasoning { .. }
-            | ItemKind::ToolCall { .. }
-            | ItemKind::TurnStarted { .. }
-            | ItemKind::Plan { .. }
-            | ItemKind::TodoList { .. }
-            | ItemKind::SubagentStarted { .. } => true,
-            _ => false,
+            kind => is_conversation_item(kind),
         }
     })
 }
@@ -601,5 +655,451 @@ mod tests {
         let mut across_sessions = completed;
         across_sessions.extend(completed_turn("t2", 1, "turn-2"));
         assert!(is_at_session_tip(&across_sessions, 2, 0));
+    }
+
+    #[test]
+    fn is_at_session_tip_rejects_rewound_and_pre_turn_markers() {
+        use stead_protocol::thread_log::{ProfileSlug, ProfileSwitch};
+
+        let rw = RewindId::new("rw-1");
+
+        // 1. Same-session rewind followed by `Rewind` marker and kept post-rewind non-conversation
+        //    items (`Notice`, `ContextUsage`, `ProfileChanged`): none are at session tip.
+        let mut same_session = completed_turn("t1", 0, "turn-1");
+        let mut turn2 = completed_turn("t2", 0, "turn-2");
+        for entry in &mut turn2 {
+            entry.rewound_by = Some(rw.clone());
+        }
+        same_session.extend(turn2);
+        let rewind_pos = same_session.len();
+        same_session.push(item(
+            "rw-marker",
+            0,
+            None,
+            ItemKind::Rewind {
+                rewind_id: rw.clone(),
+                target_item_id: ItemId::new("t1-tf"),
+            },
+        ));
+        let notice_pos = same_session.len();
+        same_session.push(item(
+            "rw-notice",
+            0,
+            None,
+            ItemKind::Notice {
+                level: NoticeLevel::Error,
+                text: "rewind refused".to_owned(),
+            },
+        ));
+        let usage_pos = same_session.len();
+        same_session.push(item(
+            "rw-usage",
+            0,
+            None,
+            ItemKind::ContextUsage {
+                used_tokens: 100,
+                window_tokens: Some(1_000),
+            },
+        ));
+        let profile_pos = same_session.len();
+        same_session.push(item(
+            "rw-profile",
+            0,
+            None,
+            ItemKind::ProfileChanged {
+                from_profile: ProfileSlug::new("a"),
+                to_profile: ProfileSlug::new("b"),
+                switch: ProfileSwitch::Native,
+            },
+        ));
+        for (label, pos) in [
+            ("Rewind", rewind_pos),
+            ("Notice", notice_pos),
+            ("ContextUsage", usage_pos),
+            ("ProfileChanged", profile_pos),
+        ] {
+            assert!(
+                !is_at_session_tip(&same_session, pos, 0),
+                "same-session rewind + trailing {label} must not count as session tip"
+            );
+        }
+
+        // After a subsequent completed kept Turn 3 on an in-place-rewound ACP v2 session,
+        // Turn 3's tip IS at the session tip again.
+        let turn3_start = same_session.len();
+        same_session.extend(completed_turn("t3", 0, "turn-3"));
+        assert!(
+            is_at_session_tip(&same_session, turn3_start + 2, 0),
+            "subsequent completed Turn after in-place rewind is at session tip"
+        );
+        assert!(
+            is_at_session_tip(&same_session, turn3_start + 3, 0),
+            "TurnFinished of subsequent completed Turn after in-place rewind is at session tip"
+        );
+
+        // 2. Cross-session rewind from Session 1 back to Session 0: `Rewind` marker and trailing
+        //    `Notice` written on Session 1 must not count as Session 1's tip (neither when Session
+        //    1 had rewound Turns nor when Session 1 was empty).
+        let mut cross_session = completed_turn("t1", 0, "turn-1");
+        let mut s1_turn = completed_turn("t2", 1, "turn-2");
+        for entry in &mut s1_turn {
+            entry.rewound_by = Some(rw.clone());
+        }
+        cross_session.extend(s1_turn);
+        let cross_rw_pos = cross_session.len();
+        cross_session.push(item(
+            "cross-rw",
+            1,
+            None,
+            ItemKind::Rewind {
+                rewind_id: rw.clone(),
+                target_item_id: ItemId::new("t1-tf"),
+            },
+        ));
+        let cross_notice_pos = cross_session.len();
+        cross_session.push(item(
+            "cross-notice",
+            1,
+            None,
+            ItemKind::Notice {
+                level: NoticeLevel::Info,
+                text: "switched".to_owned(),
+            },
+        ));
+        assert!(!is_at_session_tip(&cross_session, cross_rw_pos, 1));
+        assert!(!is_at_session_tip(&cross_session, cross_notice_pos, 1));
+        // Session 0 itself was never rewound and remains at tip at `t1-tf`.
+        assert!(is_at_session_tip(&cross_session, 3, 0));
+
+        let mut cross_empty_s1 = completed_turn("t1", 0, "turn-1");
+        let empty_s1_rw_pos = cross_empty_s1.len();
+        cross_empty_s1.push(item(
+            "empty-s1-rw",
+            1,
+            None,
+            ItemKind::Rewind {
+                rewind_id: rw.clone(),
+                target_item_id: ItemId::new("t1-tf"),
+            },
+        ));
+        assert!(!is_at_session_tip(&cross_empty_s1, empty_s1_rw_pos, 1));
+
+        // 3. Full-session rewind on Session 0 back to a pre-Turn `Notice` or `ForkOrigin`:
+        //    neither the pre-Turn marker nor the `Rewind` marker is at session tip.
+        for pre_turn in [
+            item(
+                "pre-notice",
+                0,
+                None,
+                ItemKind::Notice {
+                    level: NoticeLevel::Info,
+                    text: "settings warning".to_owned(),
+                },
+            ),
+            item(
+                "pre-origin",
+                0,
+                None,
+                ItemKind::ForkOrigin {
+                    parent_thread_id: ThreadId::new("parent"),
+                    parent_item_id: ItemId::new("p-1"),
+                },
+            ),
+        ] {
+            let mut full_rewind = vec![pre_turn];
+            assert!(
+                !is_at_session_tip(&full_rewind, 0, 0),
+                "pre-Turn marker alone has no kept conversation item"
+            );
+            let mut turn1 = completed_turn("t1", 0, "turn-1");
+            for entry in &mut turn1 {
+                entry.rewound_by = Some(rw.clone());
+            }
+            full_rewind.extend(turn1);
+            let full_rw_pos = full_rewind.len();
+            full_rewind.push(item(
+                "full-rw",
+                0,
+                None,
+                ItemKind::Rewind {
+                    rewind_id: rw.clone(),
+                    target_item_id: full_rewind[0].id.clone(),
+                },
+            ));
+            assert!(!is_at_session_tip(&full_rewind, full_rw_pos, 0));
+        }
+
+        // 4. Rewound `TurnFinished` alone (rewinding to `a1` inside Turn 1) rejects both `a1` and
+        //    the `Rewind` marker.
+        let mut rewound_tf = completed_turn("t1", 0, "turn-1");
+        rewound_tf[3].rewound_by = Some(rw.clone());
+        rewound_tf.push(item(
+            "rw-tf",
+            0,
+            None,
+            ItemKind::Rewind {
+                rewind_id: rw.clone(),
+                target_item_id: ItemId::new("t1-a"),
+            },
+        ));
+        assert!(!is_at_session_tip(&rewound_tf, 2, 0));
+        assert!(!is_at_session_tip(&rewound_tf, 4, 0));
+
+        // 5. Waiting user message followed by a trailing `Notice` is not at session tip.
+        let mut waiting = completed_turn("t1", 0, "turn-1");
+        waiting.push(item(
+            "u-wait",
+            0,
+            None,
+            ItemKind::UserMessage {
+                text: "pending".to_owned(),
+                attachments: Vec::new(),
+                withdrawn: false,
+                sender: None,
+            },
+        ));
+        waiting.push(item(
+            "after-wait",
+            0,
+            None,
+            ItemKind::Notice {
+                level: NoticeLevel::Info,
+                text: "note".to_owned(),
+            },
+        ));
+        assert!(!is_at_session_tip(&waiting, waiting.len() - 1, 0));
+
+        // 6. Un-rewound completed Turn followed by a trailing `Notice` or no-op `Rewind` stays at
+        //    session tip.
+        let mut unrewound = completed_turn("t1", 0, "turn-1");
+        unrewound.push(item(
+            "tip-notice",
+            0,
+            None,
+            ItemKind::Notice {
+                level: NoticeLevel::Info,
+                text: "done".to_owned(),
+            },
+        ));
+        assert!(is_at_session_tip(&unrewound, unrewound.len() - 1, 0));
+        unrewound.push(item(
+            "noop-rw",
+            0,
+            None,
+            ItemKind::Rewind {
+                rewind_id: rw,
+                target_item_id: ItemId::new("tip-notice"),
+            },
+        ));
+        assert!(is_at_session_tip(&unrewound, unrewound.len() - 1, 0));
+    }
+
+    #[test]
+    fn plan_native_fork_rejects_whole_session_fork_at_rewound_markers() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::sync::Arc;
+
+        use stead_harness::Capabilities;
+        use stead_protocol::thread::{AccessLevel, BackgroundWorkReport};
+        use stead_protocol::thread_log::HarnessAnchor;
+
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-fork-plan-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("steady.toml");
+        fs::write(
+            &config_path,
+            "[profiles.agy]\nharness = \"agy\"\n\n[profiles.codex]\nharness = \"codex\"\n",
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            config_path,
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = source.current();
+
+        let make_thread = |profile: &str| Thread {
+            id: ThreadId::new("parent"),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: profile.to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: None,
+        };
+        let make_session = |profile_slug: &str, index: u32, native_id: &str| {
+            let profile = profiles.find(profile_slug).unwrap();
+            let mut caps = Capabilities::empty();
+            caps.insert(Capability::Fork);
+            caps.insert(Capability::Resume);
+            HarnessSession {
+                index,
+                start: None,
+                native_id: Some(NativeSessionId::new(native_id)),
+                resumable: true,
+                continuation_key: Some(profiles.continuation_key(&profile)),
+                capabilities: Some(caps),
+                commands: Vec::new(),
+                model_options: None,
+                background_work: BackgroundWorkReport::default(),
+                last_anchor: None,
+                pending_rewind: None,
+                fork_anchor_limit: None,
+                process: None,
+            }
+        };
+
+        let agy_thread = make_thread("agy");
+        let acp_thread = make_thread("codex");
+        let agy_s0 = make_session("agy", 0, "agy-s0");
+        let acp_s0 = make_session("codex", 0, "acp-s0");
+        let agy_s1 = make_session("agy", 1, "agy-s1");
+        let acp_s1 = make_session("codex", 1, "acp-s1");
+        let rw = RewindId::new("rw-1");
+
+        // 1. Same-session rewind + fork at `Rewind` / trailing `Notice`:
+        //    - `agy` falls back to Handoff (`None`) instead of whole-session fork.
+        //    - ACP falls back to anchored `at: Some(a1)` (not whole-session `at: None`).
+        let mut same_session = completed_turn("t1", 0, "turn-1");
+        same_session[2].anchor = Some(HarnessAnchor::new("msg-1"));
+        let mut turn2 = completed_turn("t2", 0, "turn-2");
+        for entry in &mut turn2 {
+            entry.rewound_by = Some(rw.clone());
+        }
+        same_session.extend(turn2);
+        let rw_pos = same_session.len();
+        same_session.push(item(
+            "rw-1",
+            0,
+            None,
+            ItemKind::Rewind {
+                rewind_id: rw.clone(),
+                target_item_id: ItemId::new("t1-tf"),
+            },
+        ));
+        let notice_pos = same_session.len();
+        same_session.push(item(
+            "n-1",
+            0,
+            None,
+            ItemKind::Notice {
+                level: NoticeLevel::Error,
+                text: "rewind refused".to_owned(),
+            },
+        ));
+        for pos in [rw_pos, notice_pos] {
+            assert!(
+                plan_native_fork(&agy_thread, Some(&agy_s0), &same_session, pos, &profiles)
+                    .is_none(),
+                "agy must not plan native fork at rewound marker pos {pos}"
+            );
+            let acp_plan =
+                plan_native_fork(&acp_thread, Some(&acp_s0), &same_session, pos, &profiles)
+                    .expect("ACP resolves kept anchor when anchored");
+            assert_eq!(acp_plan.at, Some(Anchor::acp_message_id("msg-1")));
+        }
+
+        // Subsequent completed Turn 3 on Session 0: ACP v2 allows whole-session tip fork again,
+        // while `agy` (which never rewinds in place) still falls back to Handoff.
+        let t3_start = same_session.len();
+        same_session.extend(completed_turn("t3", 0, "turn-3"));
+        assert!(
+            plan_native_fork(
+                &agy_thread,
+                Some(&agy_s0),
+                &same_session,
+                t3_start + 2,
+                &profiles
+            )
+            .is_none()
+        );
+        let acp_t3 = plan_native_fork(
+            &acp_thread,
+            Some(&acp_s0),
+            &same_session,
+            t3_start + 2,
+            &profiles,
+        )
+        .expect("ACP v2 allows whole-session tip fork after post-rewind Turn");
+        assert_eq!(acp_t3.at, None);
+
+        // 2. Cross-session rewind from Session 1 back to Session 0 + fork at `Rewind` on Session 1:
+        //    both `agy` and ACP fall back to Handoff (`None`).
+        let mut cross = completed_turn("t1", 0, "turn-1");
+        cross[2].anchor = Some(HarnessAnchor::new("msg-1"));
+        let mut s1_turn = completed_turn("t2", 1, "turn-2");
+        s1_turn[2].anchor = Some(HarnessAnchor::new("msg-2"));
+        for entry in &mut s1_turn {
+            entry.rewound_by = Some(rw.clone());
+        }
+        cross.extend(s1_turn);
+        let cross_rw = cross.len();
+        cross.push(item(
+            "rw-cross",
+            1,
+            None,
+            ItemKind::Rewind {
+                rewind_id: rw.clone(),
+                target_item_id: ItemId::new("t1-tf"),
+            },
+        ));
+        assert!(
+            plan_native_fork(&agy_thread, Some(&agy_s1), &cross, cross_rw, &profiles).is_none()
+        );
+        assert!(
+            plan_native_fork(&acp_thread, Some(&acp_s1), &cross, cross_rw, &profiles).is_none()
+        );
+
+        // 3. Full-session rewind on Session 0 back to pre-Turn `Notice` + fork at `Rewind`:
+        //    both `agy` and ACP fall back to Handoff (`None`).
+        let mut full = vec![item(
+            "pre",
+            0,
+            None,
+            ItemKind::Notice {
+                level: NoticeLevel::Info,
+                text: "warning".to_owned(),
+            },
+        )];
+        let mut s0_turn = completed_turn("t1", 0, "turn-1");
+        s0_turn[2].anchor = Some(HarnessAnchor::new("msg-1"));
+        for entry in &mut s0_turn {
+            entry.rewound_by = Some(rw.clone());
+        }
+        full.extend(s0_turn);
+        let full_rw = full.len();
+        full.push(item(
+            "rw-full",
+            0,
+            None,
+            ItemKind::Rewind {
+                rewind_id: rw,
+                target_item_id: ItemId::new("pre"),
+            },
+        ));
+        assert!(plan_native_fork(&agy_thread, Some(&agy_s0), &full, full_rw, &profiles).is_none());
+        assert!(plan_native_fork(&acp_thread, Some(&acp_s0), &full, full_rw, &profiles).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

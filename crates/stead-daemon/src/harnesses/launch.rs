@@ -2146,6 +2146,331 @@ mod tests {
     }
 
     #[test]
+    fn parent_still_at_fork_tip_rejects_rewound_session_markers() {
+        use std::collections::BTreeMap;
+
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadParent, ThreadState};
+        use stead_protocol::thread_log::{
+            EntryBody, Item, ItemId, ItemKind, NoticeLevel, Origin, Patch, RewindId, ThreadId,
+            TurnCause, TurnId, TurnOutcome,
+        };
+
+        use crate::database::thread_log::NewEntry;
+        use crate::database::{Database, MIGRATIONS, harness_sessions, thread_log, threads};
+        use crate::mapper::SessionUpdate;
+
+        #[derive(Clone, Copy)]
+        struct LogWriter {
+            now: Timestamp,
+        }
+
+        impl LogWriter {
+            fn item(
+                self,
+                tx: &mut crate::database::WriteTx<'_>,
+                thread_id: &ThreadId,
+                session_index: u32,
+                turn: Option<&str>,
+                id: &str,
+                kind: ItemKind,
+            ) -> rusqlite::Result<ItemId> {
+                let item_id = ItemId::new(id);
+                thread_log::append(
+                    tx,
+                    thread_id,
+                    NewEntry {
+                        timestamp: self.now,
+                        turn_id: turn.map(TurnId::new),
+                        body: EntryBody::Create {
+                            item: Item {
+                                id: item_id.clone(),
+                                turn_id: None,
+                                scope: None,
+                                session_index,
+                                anchor: None,
+                                origin: Origin::Live,
+                                rewound_by: None,
+                                resolution: None,
+                                kind,
+                            },
+                        },
+                    },
+                )?;
+                Ok(item_id)
+            }
+
+            fn turn(
+                self,
+                tx: &mut crate::database::WriteTx<'_>,
+                thread_id: &ThreadId,
+                session_index: u32,
+                prefix: &str,
+                turn: &str,
+                rewound_by: Option<&str>,
+            ) -> rusqlite::Result<()> {
+                for (suffix, kind) in [
+                    (
+                        "u",
+                        ItemKind::UserMessage {
+                            text: prefix.to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    ),
+                    (
+                        "ts",
+                        ItemKind::TurnStarted {
+                            cause: TurnCause::Message,
+                        },
+                    ),
+                    (
+                        "a",
+                        ItemKind::AssistantMessage {
+                            text: format!("reply {prefix}"),
+                        },
+                    ),
+                    (
+                        "tf",
+                        ItemKind::TurnFinished {
+                            outcome: TurnOutcome::Completed,
+                        },
+                    ),
+                ] {
+                    let item_id = self.item(
+                        tx,
+                        thread_id,
+                        session_index,
+                        Some(turn),
+                        &format!("{prefix}-{suffix}"),
+                        kind,
+                    )?;
+                    if let Some(rewind_id) = rewound_by {
+                        thread_log::append(
+                            tx,
+                            thread_id,
+                            NewEntry {
+                                timestamp: self.now,
+                                turn_id: None,
+                                body: EntryBody::Patch {
+                                    item_id,
+                                    patch: Patch::MarkRewound {
+                                        rewind_id: RewindId::new(rewind_id),
+                                    },
+                                },
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-launch-fork-rewound-markers-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let writer = LogWriter { now };
+
+        let make_thread = |id: &str, parent: Option<Box<ThreadParent>>| Thread {
+            id: ThreadId::new(id),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent,
+        };
+        let fork_at = |fork_id: &str, parent_id: &str, item_id: &str| {
+            make_thread(
+                fork_id,
+                Some(Box::new(ThreadParent::Fork {
+                    thread_id: ThreadId::new(parent_id),
+                    item_id: ItemId::new(item_id),
+                })),
+            )
+        };
+
+        let same_native = NativeSessionId::new("sess-same-0");
+        let cross_s0 = NativeSessionId::new("sess-cross-0");
+        let cross_s1 = NativeSessionId::new("sess-cross-1");
+        let full_native = NativeSessionId::new("sess-full-0");
+
+        db.write({
+            let same_native = same_native.clone();
+            let cross_s0 = cross_s0.clone();
+            let cross_s1 = cross_s1.clone();
+            let full_native = full_native.clone();
+            move |tx| {
+                // 1. Same-session rewind on resumable Session 0 + trailing `Rewind` and `Notice`.
+                let p_same = make_thread("parent-same", None);
+                threads::create(tx, &p_same, now)?;
+                harness_sessions::create_first(tx, &p_same.id)?;
+                harness_sessions::report(
+                    tx,
+                    &p_same.id,
+                    &SessionUpdate {
+                        native_session_id: same_native,
+                        harness_version: None,
+                        capabilities: stead_harness::Capabilities::default(),
+                    },
+                )?;
+                harness_sessions::set_resumable(tx, &p_same.id)?;
+                writer.turn(tx, &p_same.id, 0, "t1", "turn-1", None)?;
+                writer.turn(tx, &p_same.id, 0, "t2", "turn-2", Some("rw-same"))?;
+                writer.item(
+                    tx,
+                    &p_same.id,
+                    0,
+                    None,
+                    "rw-same-marker",
+                    ItemKind::Rewind {
+                        rewind_id: RewindId::new("rw-same"),
+                        target_item_id: ItemId::new("t1-tf"),
+                    },
+                )?;
+                writer.item(
+                    tx,
+                    &p_same.id,
+                    0,
+                    None,
+                    "rw-same-notice",
+                    ItemKind::Notice {
+                        level: NoticeLevel::Error,
+                        text: "rewind refused".to_owned(),
+                    },
+                )?;
+
+                // 2. Cross-session rewind from resumable Session 1 back to Session 0 + `Rewind`
+                //    marker written on Session 1.
+                let p_cross = make_thread("parent-cross", None);
+                threads::create(tx, &p_cross, now)?;
+                harness_sessions::create_first(tx, &p_cross.id)?;
+                harness_sessions::report(
+                    tx,
+                    &p_cross.id,
+                    &SessionUpdate {
+                        native_session_id: cross_s0,
+                        harness_version: None,
+                        capabilities: stead_harness::Capabilities::default(),
+                    },
+                )?;
+                harness_sessions::set_resumable(tx, &p_cross.id)?;
+                writer.turn(tx, &p_cross.id, 0, "t1", "turn-1", None)?;
+                harness_sessions::follow(tx, &p_cross.id, &cross_s1, true)?;
+                writer.turn(tx, &p_cross.id, 1, "t2", "turn-2", Some("rw-cross"))?;
+                writer.item(
+                    tx,
+                    &p_cross.id,
+                    1,
+                    None,
+                    "rw-cross-marker",
+                    ItemKind::Rewind {
+                        rewind_id: RewindId::new("rw-cross"),
+                        target_item_id: ItemId::new("t1-tf"),
+                    },
+                )?;
+
+                // 3. Full-session rewind on resumable Session 0 back to pre-Turn `Notice`.
+                let p_full = make_thread("parent-full", None);
+                threads::create(tx, &p_full, now)?;
+                harness_sessions::create_first(tx, &p_full.id)?;
+                harness_sessions::report(
+                    tx,
+                    &p_full.id,
+                    &SessionUpdate {
+                        native_session_id: full_native,
+                        harness_version: None,
+                        capabilities: stead_harness::Capabilities::default(),
+                    },
+                )?;
+                harness_sessions::set_resumable(tx, &p_full.id)?;
+                writer.item(
+                    tx,
+                    &p_full.id,
+                    0,
+                    None,
+                    "pre-notice",
+                    ItemKind::Notice {
+                        level: NoticeLevel::Info,
+                        text: "warning".to_owned(),
+                    },
+                )?;
+                writer.turn(tx, &p_full.id, 0, "t1", "turn-1", Some("rw-full"))?;
+                writer.item(
+                    tx,
+                    &p_full.id,
+                    0,
+                    None,
+                    "rw-full-marker",
+                    ItemKind::Rewind {
+                        rewind_id: RewindId::new("rw-full"),
+                        target_item_id: ItemId::new("pre-notice"),
+                    },
+                )?;
+
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let same_rw_fork = fork_at("f-same-rw", "parent-same", "rw-same-marker");
+        let same_notice_fork = fork_at("f-same-notice", "parent-same", "rw-same-notice");
+        let cross_rw_fork = fork_at("f-cross-rw", "parent-cross", "rw-cross-marker");
+        let full_rw_fork = fork_at("f-full-rw", "parent-full", "rw-full-marker");
+
+        assert!(
+            !db.read(|conn| parent_still_at_fork_tip(conn, &same_rw_fork, &same_native))
+                .unwrap(),
+            "same-session rewind marker must not count as parent fork tip"
+        );
+        assert!(
+            !db.read(|conn| parent_still_at_fork_tip(conn, &same_notice_fork, &same_native))
+                .unwrap(),
+            "post-rewind Notice must not count as parent fork tip"
+        );
+        assert!(
+            !db.read(|conn| parent_still_at_fork_tip(conn, &cross_rw_fork, &cross_s1))
+                .unwrap(),
+            "cross-session rewind marker on Session 1 must not count as parent fork tip"
+        );
+        assert!(
+            !db.read(|conn| parent_still_at_fork_tip(conn, &full_rw_fork, &full_native))
+                .unwrap(),
+            "full-session rewind marker must not count as parent fork tip"
+        );
+
+        // Once a subsequent completed kept Turn 3 finishes on an in-place-rewound Session 0,
+        // whole-session fork at Turn 3's AssistantMessage is allowed.
+        db.write(move |tx| writer.turn(tx, &ThreadId::new("parent-same"), 0, "t3", "turn-3", None))
+            .unwrap();
+        let same_t3_fork = fork_at("f-same-t3", "parent-same", "t3-a");
+        assert!(
+            db.read(|conn| parent_still_at_fork_tip(conn, &same_t3_fork, &same_native))
+                .unwrap(),
+            "completed kept Turn after in-place rewind is at parent fork tip"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prepare_classifies_recovery_handoff_on_resumable_native_fork_as_recovery_not_fork() {
         use std::collections::BTreeMap;
         use std::sync::Arc;
