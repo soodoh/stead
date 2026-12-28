@@ -998,7 +998,7 @@ impl ClaudeAdapter {
                 self.rewind_to(anchor)?;
                 return Ok(None);
             }
-            CommandBody::SteerSubagent { .. } => {
+            CommandBody::SetModelOption { .. } | CommandBody::SteerSubagent { .. } => {
                 return Err("Stead can't do that with Claude yet.".to_owned());
             }
         }))
@@ -1387,6 +1387,7 @@ impl Adapter for ClaudeAdapter {
         LaunchSettings {
             model: true,
             effort: true,
+            model_options: false,
         }
     }
 

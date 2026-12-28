@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::LaunchSettings;
 use crate::capabilities::{AccessLevel, Capabilities};
 use crate::event::{Anchor, NativeSessionId};
+use crate::model_option::ModelOptionValue;
 use crate::time::Timestamp;
 
 /// How Antigravity signs in, matching `settings.json`'s `auth.type` / `modelProvider`.
@@ -118,6 +119,10 @@ pub struct HeadlessLaunchRequest {
     /// The Harness's name for the effort level, as for the `model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The values of the [model options](crate::model_option) that were chosen, by the options'
+    /// ids, as for the `model`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_options: BTreeMap<String, ModelOptionValue>,
     /// Steady's state directory, where a Harness that needs files of Stead's own gets them, or
     /// `None` when the caller has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +167,7 @@ impl HeadlessLaunchRequest {
             access_level: AccessLevel::FullAccess,
             model: None,
             effort: None,
+            model_options: BTreeMap::new(),
             state_dir: None,
             profile: LaunchProfile::default(),
         }
@@ -218,12 +224,16 @@ impl HeadlessLaunchRequest {
         Err(LaunchError::Unsupported(format!("{level:?} access")))
     }
 
-    /// Refuses a model or an effort that isn't among an adapter's launch `settings`. A Harness
+    /// Refuses a model, an effort or a model option that isn't among an adapter's launch `settings`. A Harness
     /// launched anyway would use another.
     pub fn check_settings(&self, settings: LaunchSettings) -> Result<(), LaunchError> {
         let refused = [
             (self.model.is_some() && !settings.model, "a model"),
             (self.effort.is_some() && !settings.effort, "an effort"),
+            (
+                !self.model_options.is_empty() && !settings.model_options,
+                "a model option",
+            ),
         ];
         match refused.into_iter().find(|(is_refused, _)| *is_refused) {
             Some((_, what)) => Err(LaunchError::Unsupported(format!("{what} at launch"))),

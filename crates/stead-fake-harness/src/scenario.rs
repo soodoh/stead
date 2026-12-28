@@ -80,6 +80,70 @@ impl Default for InitializeSpec {
     }
 }
 
+/// A model option that a [`Scenario`] offers, on the wire of the fake Harnesses in
+/// `stead-harness`'s `fake` module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOptionSpec {
+    /// Its id.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// What it does.
+    pub description: String,
+    /// What sort of option it is, such as `speed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The `value` and `name` of each value of a choice. A switch has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<Value>,
+    /// The value in force until another is set: text for a choice, and a boolean for a switch.
+    pub value: Value,
+    /// Why it is held back, if it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<String>,
+}
+
+impl ModelOptionSpec {
+    /// Creates a switch that is off.
+    pub fn switch(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            name: id.clone(),
+            description: String::new(),
+            category: None,
+            choices: Vec::new(),
+            value: Value::Bool(false),
+            held_back: None,
+            id,
+        }
+    }
+
+    /// Creates a choice of these values, set to the first.
+    pub fn choice(id: impl Into<String>, values: &[&str]) -> Self {
+        let choice = |value: &&str| json!({"value": value, "name": value});
+        Self {
+            choices: values.iter().map(choice).collect(),
+            value: json!(values.first()),
+            ..Self::switch(id)
+        }
+    }
+
+    /// Sets the category.
+    #[must_use]
+    pub fn in_category(mut self, category: impl Into<String>) -> Self {
+        self.category = Some(category.into());
+        self
+    }
+
+    /// Whether it can be set to `value`.
+    pub(crate) fn takes(&self, value: &Value) -> bool {
+        if self.choices.is_empty() {
+            return value.is_boolean();
+        }
+        self.choices.iter().any(|choice| choice["value"] == *value)
+    }
+}
+
 /// Scripted outcome of a Turn's terminal `result` frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -994,6 +1058,10 @@ pub struct Scenario {
     /// Configuration for the `initialize` control handshake.
     #[serde(default)]
     pub initialize: InitializeSpec,
+    /// The model options that each model offers, by the model's name. A model that isn't here offers
+    /// the ones of `""`. Without any, the fake harness never mentions options, as Claude does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_options: BTreeMap<String, Vec<ModelOptionSpec>>,
     /// Whether to emit Claude's `system` `subtype: "init"` frame at Turn start.
     #[serde(default = "default_true")]
     pub emit_system_init: bool,
@@ -1045,6 +1113,7 @@ impl Default for Scenario {
             claude_code_version: default_claude_version(),
             model: default_claude_model(),
             initialize: InitializeSpec::default(),
+            model_options: BTreeMap::new(),
             emit_system_init: true,
             include_partial_messages: None,
             replay_user_messages: None,
@@ -1104,6 +1173,17 @@ impl Scenario {
     #[must_use]
     pub fn with_turn(mut self, turn: TurnSpec) -> Self {
         self.turns.push(turn);
+        self
+    }
+
+    /// Has `model` offer these model options. The model `""` stands for any other.
+    #[must_use]
+    pub fn with_model_options(
+        mut self,
+        model: impl Into<String>,
+        options: Vec<ModelOptionSpec>,
+    ) -> Self {
+        self.model_options.insert(model.into(), options);
         self
     }
 

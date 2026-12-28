@@ -16,8 +16,8 @@ use crate::cli::CliOptions;
 use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger};
 use crate::mcp;
 use crate::scenario::{
-    Action, ApprovalSpec, HoldSpec, McpCallSpec, Scenario, SubagentSpec, TurnOutcomeSpec,
-    TurnResultSpec, TurnSpec, TurnUsageSpec, WireProtocol,
+    Action, ApprovalSpec, HoldSpec, McpCallSpec, ModelOptionSpec, Scenario, SubagentSpec,
+    TurnOutcomeSpec, TurnResultSpec, TurnSpec, TurnUsageSpec, WireProtocol,
 };
 
 /// Default timeout in milliseconds for [`Action::WaitForInterrupt`] when unspecified.
@@ -386,6 +386,10 @@ struct EngineContext<'a, W, E> {
     /// The model and effort that `apply_flag_settings` last set.
     model: Option<String>,
     effort: Option<String>,
+    /// The model options that were set, by their ids.
+    model_options: BTreeMap<String, Value>,
+    /// Whether the model has changed since its options were last reported.
+    model_changed: bool,
     permission_mode: String,
     active_subagent: Option<SubagentScopeFrame>,
     turn_usage: Option<TurnUsageSpec>,
@@ -525,7 +529,53 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             self.resumed,
             &self.permission_mode,
         );
-        self.write_stdout_json(&frame)
+        self.write_stdout_json(&frame)?;
+        self.report_model_options()
+    }
+
+    /// The options that the model in force offers, as they are set now. It is `None` when the
+    /// scenario has nothing about them.
+    fn offered_model_options(&self) -> Option<Vec<ModelOptionSpec>> {
+        let by_model = &self.scenario.model_options;
+        let model = self.model.as_ref().or(self.cli.model.as_ref());
+        let model = model.unwrap_or(&self.scenario.model);
+        let mut offered = by_model.get(model).or_else(|| by_model.get(""))?.clone();
+        for option in &mut offered {
+            let set = self.model_options.get(&option.id);
+            if let Some(value) = set.filter(|value| option.takes(value)) {
+                option.value = value.clone();
+            }
+        }
+        Some(offered)
+    }
+
+    fn report_model_options(&mut self) -> Result<(), RunError> {
+        self.model_changed = false;
+        match self.offered_model_options() {
+            Some(options) => {
+                self.write_stdout_json(&json!({"type": "stead_model_options", "options": options}))
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn set_model_option(&mut self, request_id: &str, request: &Value) -> Result<(), RunError> {
+        let (id, value) = (&request["option"], &request["value"]);
+        let offered = self.offered_model_options().unwrap_or_default();
+        let option = offered.into_iter().find(|option| *id == option.id);
+        let response = match option.filter(|option| option.takes(value)) {
+            Some(option) => {
+                self.model_options.insert(option.id, value.clone());
+                json!({"subtype": "success", "request_id": request_id, "response": {}})
+            }
+            None => json!({
+                "subtype": "error",
+                "request_id": request_id,
+                "error": format!("{id} can't be set to {value}"),
+            }),
+        };
+        self.write_stdout_json(&json!({"type": "control_response", "response": response}))?;
+        self.report_model_options()
     }
 
     fn send_interrupt_ack(&mut self, interrupt: &InterruptRequest) -> Result<(), RunError> {
@@ -652,6 +702,10 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     Ok(ControlOutcome::Handled)
                 }
             }
+            Some("set_model_option") => {
+                self.set_model_option(req_id, &entry.raw["request"])?;
+                Ok(ControlOutcome::Handled)
+            }
             // What Stead's Claude adapter opens every session with, and changes its settings with.
             Some(
                 subtype @ ("apply_flag_settings"
@@ -679,6 +733,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         let set = |setting: &str| request["settings"][setting].as_str();
                         if let Some(model) = set("model") {
                             self.model = Some(model.to_owned());
+                            self.model_changed = true;
                         }
                         if let Some(effort) = set("effortLevel") {
                             self.effort = Some(effort.to_owned());
@@ -695,6 +750,10 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         "response": response,
                     }
                 }))?;
+                // The adapter says which model it is once it has this answer.
+                if subtype == "get_settings" && self.model_changed {
+                    self.report_model_options()?;
+                }
                 Ok(ControlOutcome::Handled)
             }
             Some(other) => {
@@ -2031,6 +2090,8 @@ where
         last_text: None,
         model,
         effort,
+        model_options: cli.model_options.clone(),
+        model_changed: false,
         permission_mode,
         active_subagent: None,
         turn_usage: None,

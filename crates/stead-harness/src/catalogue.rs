@@ -54,7 +54,11 @@ pub struct HomeDir {
 
 /// The Harness with this id, if Stead knows it.
 pub fn harness(id: &str) -> Option<&'static Harness> {
-    HARNESSES.iter().find(|harness| harness.id == id)
+    let mut known = HARNESSES.iter();
+    let found = known.find(|harness| harness.id == id);
+    #[cfg(feature = "test-support")]
+    let found = found.or_else(|| crate::fake::HARNESSES.iter().find(|fake| fake.id == id));
+    found
 }
 
 /// Every Harness that Stead knows: the ones with an adapter of their own, then the agents that

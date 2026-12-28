@@ -1928,6 +1928,7 @@ impl Usage {
                 nanos,
                 currency: "USD".to_owned(),
             }),
+            speed: None,
         })
     }
 }

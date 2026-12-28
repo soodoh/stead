@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::capabilities::AccessLevel;
 use crate::event::{Anchor, BackgroundWorkId, SubagentScope};
 use crate::id::string_id;
+use crate::model_option::ModelOptionValue;
 use crate::request::{OptionId, QuestionAnswer, RequestId};
 
 string_id!(
@@ -214,6 +215,17 @@ pub enum CommandBody {
     SetEffort {
         /// The Harness's name for the effort level.
         effort: String,
+    },
+    /// Sets one of the options of the model.
+    ///
+    /// It can come before the session has said which options its model offers, so an adapter
+    /// takes the value through [`ModelOption::accept`](crate::model_option::ModelOption::accept)
+    /// once it knows the option.
+    SetModelOption {
+        /// The [id](crate::model_option::ModelOption::id) of the option.
+        option: String,
+        /// The new value.
+        value: ModelOptionValue,
     },
     /// Compacts the model's context.
     Compact {
