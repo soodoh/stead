@@ -1,0 +1,722 @@
+[
+	{
+		"name": "archived caller refused for own_records tool",
+		"input": {
+			"tool_name": "link",
+			"kind": "own_records",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": true,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "archived_caller",
+			"reason": "archived Threads cannot call MCP tools"
+		}
+	},
+	{
+		"name": "archived caller refused for read tool",
+		"input": {
+			"tool_name": "thread_read",
+			"kind": "read",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": true,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "archived_caller",
+			"reason": "archived Threads cannot call MCP tools"
+		}
+	},
+	{
+		"name": "archived caller refused for write tool",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": true,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "archived_caller",
+			"reason": "archived Threads cannot call MCP tools"
+		}
+	},
+	{
+		"name": "archived check takes precedence over visibility and depth",
+		"input": {
+			"tool_name": "submit_output",
+			"kind": "own_records",
+			"visibility": "workflow_only",
+			"caller": {
+				"origin": "delegated",
+				"archived": true,
+				"access_level": "supervised",
+				"plan_mode": true,
+				"delegation_depth": 3
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "archived_caller",
+			"reason": "archived Threads cannot call MCP tools"
+		}
+	},
+	{
+		"name": "submit_output allowed for workflow Thread at supervised plan mode",
+		"input": {
+			"tool_name": "submit_output",
+			"kind": "own_records",
+			"visibility": "workflow_only",
+			"caller": {
+				"origin": "workflow",
+				"archived": false,
+				"access_level": "supervised",
+				"plan_mode": true,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "allow"
+		}
+	},
+	{
+		"name": "submit_output refused for user Thread",
+		"input": {
+			"tool_name": "submit_output",
+			"kind": "own_records",
+			"visibility": "workflow_only",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "tool_not_available_for_thread",
+			"reason": "`submit_output` is only available to Threads started by a workflow"
+		}
+	},
+	{
+		"name": "submit_output refused for delegated Thread",
+		"input": {
+			"tool_name": "submit_output",
+			"kind": "own_records",
+			"visibility": "workflow_only",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 1
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "tool_not_available_for_thread",
+			"reason": "`submit_output` is only available to Threads started by a workflow"
+		}
+	},
+	{
+		"name": "send_to_user allowed for user Thread at supervised plan mode",
+		"input": {
+			"tool_name": "send_to_user",
+			"kind": "own_records",
+			"visibility": "user_only",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "supervised",
+				"plan_mode": true,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "allow"
+		}
+	},
+	{
+		"name": "send_to_user refused for workflow Thread",
+		"input": {
+			"tool_name": "send_to_user",
+			"kind": "own_records",
+			"visibility": "user_only",
+			"caller": {
+				"origin": "workflow",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "tool_not_available_for_thread",
+			"reason": "`send_to_user` is only available to Threads started by the user; Delegated threads and workflow steps return their final reply or submitted output to their parent"
+		}
+	},
+	{
+		"name": "send_to_user refused for delegated Thread",
+		"input": {
+			"tool_name": "send_to_user",
+			"kind": "own_records",
+			"visibility": "user_only",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 1
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "tool_not_available_for_thread",
+			"reason": "`send_to_user` is only available to Threads started by the user; Delegated threads and workflow steps return their final reply or submitted output to their parent"
+		}
+	},
+	{
+		"name": "own_records allowed at supervised in plan mode",
+		"input": {
+			"tool_name": "request_secret",
+			"kind": "own_records",
+			"visibility": "all",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "supervised",
+				"plan_mode": true,
+				"delegation_depth": 3
+			}
+		},
+		"expected": {
+			"decision": "allow"
+		}
+	},
+	{
+		"name": "own_records allowed at auto_accept_edits",
+		"input": {
+			"tool_name": "task_cancel",
+			"kind": "own_records",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "auto_accept_edits",
+				"plan_mode": false,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "allow"
+		}
+	},
+	{
+		"name": "own_records allowed at auto in plan mode",
+		"input": {
+			"tool_name": "task_answer",
+			"kind": "own_records",
+			"visibility": "all",
+			"caller": {
+				"origin": "workflow",
+				"archived": false,
+				"access_level": "auto",
+				"plan_mode": true,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "allow"
+		}
+	},
+	{
+		"name": "read allowed at supervised in plan mode at depth 3",
+		"input": {
+			"tool_name": "thread_read",
+			"kind": "read",
+			"visibility": "all",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "supervised",
+				"plan_mode": true,
+				"delegation_depth": 3
+			}
+		},
+		"expected": {
+			"decision": "allow"
+		}
+	},
+	{
+		"name": "read allowed at auto_accept_edits without plan mode",
+		"input": {
+			"tool_name": "task_status",
+			"kind": "read",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "auto_accept_edits",
+				"plan_mode": false,
+				"delegation_depth": 0
+			}
+		},
+		"expected": {
+			"decision": "allow"
+		}
+	},
+	{
+		"name": "write capped at supervised caller level",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "supervised",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "supervised",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "write capped at auto_accept_edits caller level",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "auto_accept_edits",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": true,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "auto_accept_edits",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "write capped at auto caller level",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "workflow",
+				"archived": false,
+				"access_level": "auto",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "auto",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "write capped at full_access caller level",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": true,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "full_access",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "write requesting broader access level is capped down to caller level",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "supervised",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true,
+				"requested_access_level": "full_access"
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "supervised",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "write requesting auto from auto_accept_edits is capped down to auto_accept_edits",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "auto_accept_edits",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true,
+				"requested_access_level": "auto"
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "auto_accept_edits",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "write requesting narrower access level keeps narrower level",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true,
+				"requested_access_level": "supervised",
+				"requested_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "supervised",
+				"plan_mode": true
+			}
+		}
+	},
+	{
+		"name": "delegate_task in plan mode without worktree caps child to plan mode",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": true,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true,
+				"requested_plan_mode": false
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "full_access",
+				"plan_mode": true
+			}
+		}
+	},
+	{
+		"name": "delegate_task with worktree isolation refused in plan mode",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": true,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": true,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "worktree_disallowed_in_plan_mode",
+			"reason": "cannot use isolation \"worktree\" in plan mode; delegate without isolation \"worktree\" instead"
+		}
+	},
+	{
+		"name": "non-delegation write tool refused in plan mode",
+		"input": {
+			"tool_name": "pull_request_merge",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": true,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": false,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": false
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "write_disallowed_in_plan_mode",
+			"reason": "write tool `pull_request_merge` cannot run in plan mode"
+		}
+	},
+	{
+		"name": "non-delegation write tool allowed outside plan mode capped at caller level",
+		"input": {
+			"tool_name": "pull_request_merge",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "user",
+				"archived": false,
+				"access_level": "supervised",
+				"plan_mode": false,
+				"delegation_depth": 0
+			},
+			"write": {
+				"delegates": false,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": false
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "supervised",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "delegation allowed at depth 1 producing depth 2",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "auto",
+				"plan_mode": false,
+				"delegation_depth": 1
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "auto",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "delegation allowed at depth 2 producing depth 3",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 2
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "full_access",
+				"plan_mode": false
+			}
+		}
+	},
+	{
+		"name": "delegation refused at depth 3 because child would exceed depth 3",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 3
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "delegation_depth_exceeded",
+			"reason": "delegation depth limit of 3 reached; cannot start another Delegated thread"
+		}
+	},
+	{
+		"name": "delegation refused above depth 3",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "full_access",
+				"plan_mode": false,
+				"delegation_depth": 4
+			},
+			"write": {
+				"delegates": true,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "refuse",
+			"code": "delegation_depth_exceeded",
+			"reason": "delegation depth limit of 3 reached; cannot start another Delegated thread"
+		}
+	},
+	{
+		"name": "delegate_task follow-up does not increase depth and is capped at caller mode",
+		"input": {
+			"tool_name": "delegate_task",
+			"kind": "write",
+			"visibility": "all",
+			"caller": {
+				"origin": "delegated",
+				"archived": false,
+				"access_level": "supervised",
+				"plan_mode": true,
+				"delegation_depth": 3
+			},
+			"write": {
+				"delegates": false,
+				"creates_worktree": false,
+				"allowed_in_plan_mode": true
+			}
+		},
+		"expected": {
+			"decision": "allow",
+			"cap": {
+				"access_level": "supervised",
+				"plan_mode": true
+			}
+		}
+	}
+]

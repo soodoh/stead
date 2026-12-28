@@ -998,6 +998,71 @@ fn steady_replies_reach_the_shim_that_sent_the_frame() {
 }
 
 #[test]
+fn steady_link_broadcast_reaches_existing_and_later_shims() {
+    let mut scratch = Scratch::new("bcast");
+    let req = scratch.spawn_request("bcast-1", sh_spec(&scratch.root, "exec sleep 60"));
+    let (steady, spawned) = HolderClient::spawn(&req).unwrap();
+    scratch.track(spawned.pid);
+    steady.read_from(0).unwrap();
+
+    // Shim connected before broadcast receives it once Steady sends it.
+    let mut early = LinkClient::connect(&spawned.paths.socket).unwrap();
+    steady.broadcast_link(b"cache-1").unwrap();
+    assert_eq!(
+        early.next_frame_timeout(TIMEOUT).unwrap().unwrap(),
+        b"cache-1"
+    );
+
+    // Shim connected later receives the retained latest broadcast right away.
+    let mut late = LinkClient::connect(&spawned.paths.socket).unwrap();
+    assert_eq!(
+        late.next_frame_timeout(TIMEOUT).unwrap().unwrap(),
+        b"cache-1"
+    );
+
+    // An updated broadcast reaches both connected shims and replaces the retained frame.
+    steady.broadcast_link(b"cache-2").unwrap();
+    assert_eq!(
+        early.next_frame_timeout(TIMEOUT).unwrap().unwrap(),
+        b"cache-2"
+    );
+    assert_eq!(
+        late.next_frame_timeout(TIMEOUT).unwrap().unwrap(),
+        b"cache-2"
+    );
+
+    // Even while Steady is away, a newly connecting shim gets the last retained broadcast.
+    steady.close();
+    let mut while_away = LinkClient::connect(&spawned.paths.socket).unwrap();
+    assert_eq!(
+        while_away.next_frame_timeout(TIMEOUT).unwrap().unwrap(),
+        b"cache-2"
+    );
+
+    // Reconnecting Steady broadcasts a fresh frame to all connected shims.
+    let mut steady = HolderClient::connect(&spawned.paths.socket).unwrap();
+    steady.read_from(0).unwrap();
+    steady.broadcast_link(b"cache-3").unwrap();
+    assert_eq!(
+        early.next_frame_timeout(TIMEOUT).unwrap().unwrap(),
+        b"cache-3"
+    );
+    assert_eq!(
+        late.next_frame_timeout(TIMEOUT).unwrap().unwrap(),
+        b"cache-3"
+    );
+    assert_eq!(
+        while_away.next_frame_timeout(TIMEOUT).unwrap().unwrap(),
+        b"cache-3"
+    );
+
+    steady.signal(Signal::Kill).unwrap();
+    let (_, _, _, exit_seq, _) = read_until_exit(&mut steady);
+    steady.acknowledge(exit_seq).unwrap();
+    assert_eq!(steady.next_message_timeout(TIMEOUT).unwrap(), None);
+}
+
+#[test]
 fn a_link_shim_with_no_holder_to_reach_fails() {
     let scratch = Scratch::new("nohold");
     let error = LinkClient::connect(scratch.root.join("gone.sock"))

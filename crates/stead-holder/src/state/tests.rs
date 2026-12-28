@@ -545,6 +545,12 @@ fn reply(link: LinkId, bytes: &[u8]) -> ClientMessage {
     }
 }
 
+fn broadcast(bytes: &[u8]) -> ClientMessage {
+    ClientMessage::LinkBroadcast {
+        bytes: bytes.to_vec(),
+    }
+}
+
 fn relayed(bytes: &[u8]) -> Step<HolderMessage> {
     Step::Ready(HolderMessage::LinkReply {
         bytes: bytes.to_vec(),
@@ -651,6 +657,7 @@ fn a_link_shim_can_send_only_link_frames() {
         write_input("1"),
         KILL,
         reply(1, b"to itself"),
+        broadcast(b"to all"),
     ];
     for message in from_steady {
         let mut holder = Holder::new();
@@ -748,7 +755,7 @@ fn a_link_shim_too_far_behind_for_a_reply_is_disconnected() {
     }
     assert_eq!(
         state.steady_message(conn, reply(link, b"b")),
-        Received::CloseLink("shim")
+        Received::CloseLinks(vec!["shim"])
     );
     assert_eq!(state.next_for_link(link), Step::Close);
     assert_eq!(state.link_message(link, &frame(b"c")), Step::Stop);
@@ -794,6 +801,79 @@ fn a_link_that_closed_is_sent_nothing_more() {
     );
     // Its id is not used again.
     assert_ne!(state.link_connected("next"), Some(link));
+}
+
+#[test]
+fn a_link_broadcast_reaches_connected_and_later_shims_with_the_latest_frame() {
+    let mut holder = Holder::new();
+    let conn = holder.steady();
+    let state = &mut holder.state;
+
+    // A shim connected before the broadcast receives it when Steady sends it.
+    let early = state.link_connected("early").unwrap();
+    assert_eq!(state.next_for_link(early), Step::Wait);
+    assert_eq!(
+        state.steady_message(conn, broadcast(b"cache-v1")),
+        Received::Continue
+    );
+    assert_eq!(state.next_for_link(early), relayed(b"cache-v1"));
+    assert_eq!(state.next_for_link(early), Step::Wait);
+
+    // A shim connecting later immediately receives the retained latest broadcast.
+    let late = state.link_connected("late").unwrap();
+    assert_eq!(state.next_for_link(late), relayed(b"cache-v1"));
+    assert_eq!(state.next_for_link(late), Step::Wait);
+
+    // A newer broadcast reaches every connected shim and replaces what later shims receive.
+    let leaving = state.link_connected("leaving").unwrap();
+    assert_eq!(state.next_for_link(leaving), relayed(b"cache-v1"));
+    state.link_left(leaving);
+    assert_eq!(
+        state.steady_message(conn, broadcast(b"cache-v2")),
+        Received::Continue
+    );
+    assert_eq!(state.next_for_link(early), relayed(b"cache-v2"));
+    assert_eq!(state.next_for_link(late), relayed(b"cache-v2"));
+    assert_eq!(state.next_for_link(leaving), Step::Close);
+
+    let after = state.link_connected("after").unwrap();
+    assert_eq!(state.next_for_link(after), relayed(b"cache-v2"));
+}
+
+#[test]
+fn a_link_broadcast_disconnects_slow_shims_without_stalling_fast_ones() {
+    let mut holder = Holder::new();
+    let conn = holder.steady();
+    let state = &mut holder.state;
+
+    let slow = state.link_connected("slow").unwrap();
+    let fast = state.link_connected("fast").unwrap();
+    for _ in 0..64 {
+        assert_eq!(
+            state.steady_message(conn, reply(slow, b"fill")),
+            Received::Continue
+        );
+    }
+    assert_eq!(
+        state.steady_message(conn, broadcast(b"fresh")),
+        Received::CloseLinks(vec!["slow"])
+    );
+    assert_eq!(state.next_for_link(slow), Step::Close);
+    assert_eq!(state.next_for_link(fast), relayed(b"fresh"));
+}
+
+#[test]
+fn a_replaced_steady_connection_cannot_broadcast_to_links() {
+    let mut holder = Holder::new();
+    let old = holder.steady();
+    holder.steady();
+    let state = &mut holder.state;
+    let shim = state.link_connected("shim").unwrap();
+    assert_eq!(
+        state.steady_message(old, broadcast(b"stale")),
+        Received::Stop
+    );
+    assert_eq!(state.next_for_link(shim), Step::Wait);
 }
 
 fn size(columns: u16, rows: u16) -> PtySize {

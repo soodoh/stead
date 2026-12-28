@@ -40,6 +40,7 @@
 //! | 7 | `Attach` | request (u64) |
 //! | 8 | `Resize` | columns (u16), rows (u16), neither of them 0, request (u64) |
 //! | 9 | `SetPalette` | scheme (u8: `0` dark, `1` light), foreground, background, whether the cursor has a colour of its own (u8: `0` or `1`), that colour, then the 256 colours of the table, each colour as red, green and blue (u8 each) |
+//! | 10 | `LinkBroadcast` | the frame (the rest) |
 //!
 //! From the holder ([`HolderMessage`]):
 //!
@@ -59,8 +60,9 @@
 //!
 //! # Roles
 //!
-//! Steady sends `ReadFrom`, `Acknowledge`, `WriteInput`, `Signal` and `LinkReply`, and to a
-//! PTY holder also `Attach`, `Resize` and `SetPalette`. A link shim sends only `LinkFrame`.
+//! Steady sends `ReadFrom`, `Acknowledge`, `WriteInput`, `Signal`, `LinkReply` and
+//! `LinkBroadcast`, and to a PTY holder also `Attach`, `Resize` and `SetPalette`. A link shim
+//! sends only `LinkFrame`.
 //! The holder closes a connection that sends anything else. Any number of link shims may be
 //! connected beside Steady.
 //!
@@ -115,6 +117,10 @@
 //!
 //! Steady sends `LinkReply` only for a link that a record named, so it never reaches a
 //! holder that predates the relay.
+//!
+//! `LinkBroadcast` sends a frame as a `LinkReply` to every currently connected link shim, and
+//! keeps that latest frame in memory so any link shim that connects later receives it right
+//! after `Welcome`, even while Steady is away. It is never spooled.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -246,6 +252,11 @@ pub enum ClientMessage {
     LinkReply {
         /// The link a [`Record::LinkFrame`] named.
         link: LinkId,
+        /// The frame.
+        bytes: Vec<u8>,
+    },
+    /// Steady's frame for every connected link shim, also retained for shims that connect later.
+    LinkBroadcast {
         /// The frame.
         bytes: Vec<u8>,
     },
@@ -398,6 +409,7 @@ const LINK_REPLY: u8 = 6;
 const ATTACH: u8 = 7;
 const RESIZE: u8 = 8;
 const SET_PALETTE: u8 = 9;
+const LINK_BROADCAST: u8 = 10;
 
 const WELCOME: u8 = 0;
 const REJECTED: u8 = 1;
@@ -511,6 +523,10 @@ impl sealed::Wire for ClientMessage {
                 out.extend_from_slice(&link.to_be_bytes());
                 out.extend_from_slice(bytes);
             }
+            Self::LinkBroadcast { bytes } => {
+                out.push(LINK_BROADCAST);
+                out.extend_from_slice(bytes);
+            }
             Self::Attach { request } => {
                 out.push(ATTACH);
                 out.extend_from_slice(&request.to_be_bytes());
@@ -562,6 +578,9 @@ impl sealed::Wire for ClientMessage {
             },
             LINK_REPLY => Self::LinkReply {
                 link: body.u64()?,
+                bytes: body.rest().to_vec(),
+            },
+            LINK_BROADCAST => Self::LinkBroadcast {
                 bytes: body.rest().to_vec(),
             },
             ATTACH => Self::Attach {

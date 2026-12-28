@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use stead_harness::agy::{self, AgyReader};
@@ -39,7 +39,7 @@ use stead_harness::{
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{HolderMessage, Signal};
-use stead_holder::spool::{self, OutputStream, Record, Seq, SpooledRecord};
+use stead_holder::spool::{self, LinkId, OutputStream, Record, Seq, SpooledRecord};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::ThreadId;
 
@@ -53,6 +53,10 @@ use crate::database::outbox::Input;
 use crate::database::{
     WriteTx, harness_sessions, holders, open_requests, outbox, threads, worktrees,
 };
+use crate::mcp::link::{ShimMessage, decode_shim_frame, encode_server_frame};
+use crate::mcp::policy::{CallerContext, ThreadOrigin};
+use crate::mcp::tools::ProfileSummary;
+use crate::mcp::{CallServices, IncomingCall};
 use crate::profile::Profiles;
 use crate::{handoff, random};
 
@@ -103,6 +107,7 @@ enum Wake {
 pub struct Control {
     wakes: SyncSender<Wake>,
     stopping: Arc<AtomicBool>,
+    settings_dirty: Arc<AtomicBool>,
 }
 
 impl Control {
@@ -110,6 +115,13 @@ impl Control {
     /// again anyway once it gets to what is queued.
     pub fn nudge(&self) {
         let _ = self.wakes.try_send(Wake::Nudge);
+    }
+
+    /// Marks settings as changed so the runner refreshes its MCP `tools_cache` if the list
+    /// changed, and wakes the runner.
+    pub fn settings_changed(&self) {
+        self.settings_dirty.store(true, Ordering::Release);
+        self.nudge();
     }
 
     /// Has the runner end soon, leaving its holder running.
@@ -142,15 +154,18 @@ pub struct Runner {
     wakes: SyncSender<Wake>,
     inbox: Receiver<Wake>,
     stopping: Arc<AtomicBool>,
+    settings_dirty: Arc<AtomicBool>,
 }
 
 impl Runner {
     pub fn new(context: Arc<Context>, thread_id: ThreadId) -> (Self, Control) {
         let (wakes, inbox) = mpsc::sync_channel(QUEUED_MESSAGES);
         let stopping = Arc::<AtomicBool>::default();
+        let settings_dirty = Arc::<AtomicBool>::default();
         let control = Control {
             wakes: wakes.clone(),
             stopping: Arc::clone(&stopping),
+            settings_dirty: Arc::clone(&settings_dirty),
         };
         let runner = Self {
             context,
@@ -158,6 +173,7 @@ impl Runner {
             wakes,
             inbox,
             stopping,
+            settings_dirty,
         };
         (runner, control)
     }
@@ -409,6 +425,18 @@ impl Runner {
         progress: &mut Progress,
     ) -> Result<Attempt, Error> {
         let database = &self.context.database;
+        let mut mcp_workers = JoinOnDrop::default();
+        let thread_origin = database
+            .read(|connection| threads::get(connection, &self.thread_id))?
+            .map(|thread| ThreadOrigin::from_parent(thread.parent.as_deref()));
+        let mut last_tools_cache = Vec::new();
+        self.settings_dirty.swap(false, Ordering::AcqRel);
+        if let Some(origin) = thread_origin
+            && let Some(encoded) = self.encode_tools_cache(origin)
+        {
+            let _ = writer.broadcast_link(&encoded);
+            last_tools_cache = encoded;
+        }
         let _ = writer.read_from(process.cursor);
         for input in database.read(|connection| outbox::unwritten(connection, &self.thread_id))? {
             send(writer, &input);
@@ -434,6 +462,16 @@ impl Runner {
                 let end = ProcessEnd::HolderLost;
                 return self.give_up(process.holder_id, &process.socket, end, &reason);
             }
+            if self.settings_dirty.swap(false, Ordering::AcqRel)
+                && !arrived.exited
+                && process.ending.is_none()
+                && let Some(origin) = thread_origin
+                && let Some(next) = self.encode_tools_cache(origin)
+                && next != last_tools_cache
+            {
+                let _ = writer.broadcast_link(&next);
+                last_tools_cache = next;
+            }
             let mut agenda = if arrived.exited || process.ending.is_some() {
                 // What there is to do is for the next process.
                 Agenda::default()
@@ -450,7 +488,14 @@ impl Runner {
             {
                 let before_message = agenda.commands.drain(..first_message).collect();
                 let records = std::mem::take(&mut arrived.records);
-                self.ingest(&mut process, records, before_message, writer, None, false)?;
+                self.ingest(
+                    &mut process,
+                    records,
+                    before_message,
+                    writer,
+                    None,
+                    &mut mcp_workers,
+                )?;
                 progress.retry = FIRST_RETRY;
                 if arrived.disconnected {
                     return Ok(Attempt::Disconnected);
@@ -507,8 +552,11 @@ impl Runner {
                     arrived.records,
                     commands,
                     writer,
-                    agy_reader.as_ref().filter(|_| poll_agy),
-                    only_if_changed,
+                    agy_reader
+                        .as_ref()
+                        .filter(|_| poll_agy)
+                        .map(|reader| (reader, only_if_changed)),
+                    &mut mcp_workers,
                 )? {
                     IngestOutcome::Committed => progress.retry = FIRST_RETRY,
                     IngestOutcome::Aborted => {
@@ -606,9 +654,13 @@ impl Runner {
         records: Vec<SpooledRecord>,
         mut commands: Vec<Command>,
         writer: &HolderWriter,
-        agy_reader: Option<&AgyReader>,
-        only_if_changed: bool,
+        agy_poll: Option<(&AgyReader, bool)>,
+        mcp_workers: &mut JoinOnDrop,
     ) -> Result<IngestOutcome, Error> {
+        let (agy_reader, only_if_changed) = match agy_poll {
+            Some((reader, only_if_changed)) => (Some(reader), only_if_changed),
+            None => (None, false),
+        };
         let database = &self.context.database;
         let now = (self.context.clock)();
         let read = !records.is_empty();
@@ -627,6 +679,7 @@ impl Runner {
         if let Some(before) = state_before
             && batch.events.is_empty()
             && batch.inputs.is_empty()
+            && batch.link_frames.is_empty()
             && batch.end.is_none()
             && batch.exit_request.is_none()
             && batch.adapter_state == before
@@ -646,7 +699,7 @@ impl Runner {
             )
         })?;
         let batch = match outcome {
-            IngestTx::Committed(batch) => batch,
+            IngestTx::Committed(batch) => *batch,
             IngestTx::Aborted(saved_adapter) => {
                 process.adapter = HarnessAdapter::restore(&saved_adapter)?;
                 process.cursor = cursor_before;
@@ -662,11 +715,105 @@ impl Runner {
         for input in &batch.inputs {
             send(writer, input);
         }
+        for (link, bytes) in batch.link_frames {
+            self.dispatch_link_frame(link, bytes, writer, mcp_workers);
+        }
         if let Some(ExitRequest { reason, force }) = batch.exit_request {
             tracing::info!(thread_id = %self.thread_id, reason, force, "ending a Harness");
             process.end(writer, force, ProcessEnd::Exited);
         }
         Ok(IngestOutcome::Committed)
+    }
+
+    fn encode_tools_cache(&self, origin: ThreadOrigin) -> Option<Vec<u8>> {
+        let profiles = ProfileSummary::from_profiles(&self.context.profiles.current());
+        let cache = self.context.mcp.tools_cache(origin, &profiles);
+        match encode_server_frame(&cache) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                tracing::error!(thread_id = %self.thread_id, %error, "cannot encode MCP tools_cache");
+                None
+            }
+        }
+    }
+
+    fn dispatch_link_frame(
+        &self,
+        link: LinkId,
+        bytes: Vec<u8>,
+        writer: &HolderWriter,
+        workers: &mut JoinOnDrop,
+    ) {
+        workers.prune();
+        let message = match decode_shim_frame(&bytes) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(thread_id = %self.thread_id, link, %error, "ignored malformed MCP link frame");
+                return;
+            }
+        };
+        let ShimMessage::ToolsCall { deadline, request } = message;
+        let context = Arc::clone(&self.context);
+        let thread_id = self.thread_id.clone();
+        let writer = writer.clone();
+        let stopping = Arc::clone(&self.stopping);
+        let handle = thread::Builder::new()
+            .name("steady-mcp-call".to_owned())
+            .spawn(move || {
+                let services = CallServices {
+                    database: Arc::clone(&context.database),
+                    clock: Arc::clone(&context.clock),
+                    paths: context.paths.clone(),
+                    profiles: context.profiles.clone(),
+                    upgrader: Arc::clone(&context.upgrader),
+                    worktrees: Arc::clone(&context.worktrees),
+                };
+                let db = Arc::clone(&context.database);
+                let reply = context.mcp.handle_call(
+                    IncomingCall {
+                        thread_id: thread_id.clone(),
+                        deadline,
+                        request,
+                        stopping,
+                        services: Some(services),
+                    },
+                    &context.clock,
+                    move |caller_id| {
+                        db.read(|connection| {
+                            let Some(thread) = threads::get(connection, caller_id)? else {
+                                return Ok(None);
+                            };
+                            let archived = threads::is_archived(connection, caller_id)?;
+                            let delegation_depth =
+                                threads::delegation_depth(connection, caller_id)?;
+                            Ok(Some(CallerContext {
+                                origin: ThreadOrigin::from_parent(thread.parent.as_deref()),
+                                archived,
+                                access_level: thread.access_level,
+                                plan_mode: thread.plan_mode,
+                                delegation_depth,
+                            }))
+                        })
+                        .map_err(|err| err.to_string())
+                    },
+                );
+                match encode_server_frame(&reply) {
+                    Ok(encoded) => {
+                        if let Err(error) = writer.reply_link(link, &encoded) {
+                            tracing::debug!(%thread_id, link, %error, "cannot send MCP reply to holder");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(%thread_id, link, %error, "cannot encode MCP tools_call_response");
+                    }
+                }
+            });
+        match handle {
+            Ok(handle) => workers.push(handle),
+            Err(error) => {
+                tracing::error!(thread_id = %self.thread_id, link, %error, "cannot spawn MCP call worker");
+            }
+        }
     }
 
     /// Waits for something to arrive, for as long as `wait` if there is a limit, and takes what
@@ -731,7 +878,7 @@ enum IngestOutcome {
 
 /// Internal result of [`apply_batch`] inside `database.write_unpublished`.
 enum IngestTx {
-    Committed(Batch),
+    Committed(Box<Batch>),
     Aborted(StateBlob),
     ProcessGone,
 }
@@ -809,7 +956,7 @@ fn apply_batch(
         batch.inputs.clear();
     }
     ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
-    Ok(IngestTx::Committed(batch))
+    Ok(IngestTx::Committed(Box::new(batch)))
 }
 
 /// Polling interval for `AgyReader` child work: 250ms while Subagents are tracked or a started one
@@ -858,6 +1005,28 @@ impl AgyPollSchedule {
             self.next_poll = max_next;
         }
         Some(self.next_poll.saturating_duration_since(now))
+    }
+}
+
+/// Tracks spawned MCP call worker threads for one runner connection and joins them on drop.
+#[derive(Default)]
+struct JoinOnDrop(Vec<JoinHandle<()>>);
+
+impl JoinOnDrop {
+    fn prune(&mut self) {
+        self.0.retain(|handle| !handle.is_finished());
+    }
+
+    fn push(&mut self, handle: JoinHandle<()>) {
+        self.0.push(handle);
+    }
+}
+
+impl Drop for JoinOnDrop {
+    fn drop(&mut self) {
+        for handle in std::mem::take(&mut self.0) {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1063,6 +1232,7 @@ impl Process {
         let mut end = None;
         let mut events = Vec::new();
         let mut inputs = Vec::new();
+        let mut link_frames = Vec::new();
         let mut exit_request = None;
         let mut polled_agy = false;
         for SpooledRecord { seq, record } in records {
@@ -1091,9 +1261,8 @@ impl Process {
                     self.adapter
                         .finish_output(stead_harness::OutputStream::Stderr);
                 }
-                // No launch gives a Harness a link shim yet.
-                Record::LinkFrame { link, .. } => {
-                    tracing::warn!(holder_id = %self.holder_id, link, "left out a link frame");
+                Record::LinkFrame { link, bytes } => {
+                    link_frames.push((link, bytes));
                 }
                 Record::Unknown { kind, .. } => {
                     tracing::warn!(kind, "a spool record of an unknown kind");
@@ -1134,6 +1303,7 @@ impl Process {
             saves_session: self.adapter.has_saved_session(),
             events,
             inputs,
+            link_frames,
             adapter_state: self.adapter.save_state()?,
             pending_rewind,
             end,

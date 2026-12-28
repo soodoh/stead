@@ -303,6 +303,12 @@ impl HolderClient {
         self.writer.reply_link(link, bytes)
     }
 
+    /// Sends a frame to every currently connected link shim and has the holder retain it for
+    /// link shims that connect later.
+    pub fn broadcast_link(&self, bytes: &[u8]) -> Result<(), ClientError> {
+        self.writer.broadcast_link(bytes)
+    }
+
     /// Asks a PTY holder for a [`HolderMessage::Snapshot`] of its Terminal, and for the output
     /// from there on. The snapshot names this `request`, or a later one: each has a higher number
     /// than the one before it on the connection.
@@ -381,6 +387,14 @@ impl HolderWriter {
     pub fn reply_link(&self, link: LinkId, bytes: &[u8]) -> Result<(), ClientError> {
         self.send(&ClientMessage::LinkReply {
             link,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// Sends a frame to every currently connected link shim and has the holder retain it for
+    /// link shims that connect later.
+    pub fn broadcast_link(&self, bytes: &[u8]) -> Result<(), ClientError> {
+        self.send(&ClientMessage::LinkBroadcast {
             bytes: bytes.to_vec(),
         })
     }

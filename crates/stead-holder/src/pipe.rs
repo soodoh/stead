@@ -1005,8 +1005,10 @@ fn serve_steady(
         shared.wake_terminal();
         match received {
             Received::Continue | Received::Signal(_) => {}
-            Received::CloseLink(shim) => {
-                let _ = shim.shutdown(Shutdown::Both);
+            Received::CloseLinks(shims) => {
+                for shim in shims {
+                    let _ = shim.shutdown(Shutdown::Both);
+                }
             }
             Received::End => {
                 // The main thread closes the socket once it has deleted the spool.
