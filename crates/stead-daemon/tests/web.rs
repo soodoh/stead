@@ -1,16 +1,20 @@
 //! The network listener of a real Steady, over real TCP connections: `/ws`, the origins it takes,
-//! `/pair`, and what it does when `steady.toml` changes.
+//! `/pair`, the web UI, and what it does when `steady.toml` changes.
 
 mod common;
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use common::process::{Scratch, restart, restarted};
 use common::{Home, PATIENCE, build, next_event, wait_for};
+use sha2::{Digest, Sha256};
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, WebSocketRoute};
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_protocol::ControlFrame;
@@ -295,13 +299,287 @@ fn pair_is_always_served_and_nothing_else_is_while_the_web_ui_is_off() {
 
     let (status, page) = get(address, "/pair");
     assert_eq!(status, 200);
-    assert!(page.contains("content-type: text/html"), "{page}");
+    assert_eq!(header(&page, "content-type"), "text/html; charset=utf-8");
     assert!(page.contains("paste it into the Stead app"), "{page}");
-    for path in ["/", "/index.html", "/pair/", "/ws/"] {
+    assert!(page.contains(">Copy link</button>"), "{page}");
+    for path in [
+        "/",
+        "/index.html",
+        "/sw.js",
+        "/manifest.webmanifest",
+        "/threads",
+        "/pair/",
+        "/ws/",
+    ] {
         assert_eq!(get(address, path).0, 404, "{path}");
     }
     // A request for the WebSocket that isn't one.
     assert_eq!(get(address, "/ws").0, 400);
+    let mut client = ByHand::connect(address, &[]).ok().unwrap();
+    client.receive();
+}
+
+/// The value of the header `name` in an answer.
+fn header<'a>(answer: &'a str, name: &str) -> &'a str {
+    let head = answer.split("\r\n\r\n").next().unwrap();
+    head.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+        .unwrap_or_else(|| panic!("no {name} header:\n{answer}"))
+}
+
+fn body(answer: &str) -> &str {
+    answer.split_once("\r\n\r\n").unwrap().1
+}
+
+/// Where `bun run build:web` puts the web UI.
+fn dist() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/web/dist")
+}
+
+/// Passes both with the web UI built and without, since Steady embeds what there was when it was
+/// built. CI's jobs have it without. A `mise run check` also has it with, for the musl tests.
+#[test]
+fn the_web_ui_turns_on_and_off_without_a_restart() {
+    let home = Home::new();
+    home.configure(ANY_PORT);
+    let steady = home.start(home.options());
+    let address = address(&steady);
+    assert_eq!(get(address, "/").0, 404);
+
+    home.configure(&format!("{ANY_PORT}web.enabled = true\n"));
+    let app = wait_for("the web UI", || {
+        Some(get(address, "/")).filter(|(status, _)| *status == 200)
+    })
+    .1;
+    assert_eq!(header(&app, "content-type"), "text/html; charset=utf-8");
+    assert_eq!(header(&app, "cache-control"), "no-cache");
+    match fs::read_to_string(dist().join("index.html")) {
+        Ok(built) => assert_eq!(body(&app), built),
+        Err(_) => assert!(body(&app).contains("The web UI wasn't built"), "{app}"),
+    }
+    // The app has its own `/pair`, and routes of its own for every path that is no file.
+    for path in [
+        "/index.html",
+        "/pair",
+        "/threads",
+        "/e/1/t/2?item=3",
+        "/assets/gone.js",
+    ] {
+        let (status, answer) = get(address, path);
+        assert_eq!((status, body(&answer)), (200, body(&app)), "{path}");
+        assert_eq!(header(&answer, "cache-control"), "no-cache", "{path}");
+    }
+    // What the build names by its content.
+    for entry in fs::read_dir(dist().join("assets")).into_iter().flatten() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let (status, answer) = get(address, &format!("/assets/{name}"));
+        assert_eq!(status, 200, "{name}");
+        let cache = header(&answer, "cache-control");
+        assert_eq!(cache, "public, max-age=31536000, immutable", "{name}");
+    }
+    let mut client = ByHand::connect(address, &[]).ok().unwrap();
+    client.receive();
+
+    home.configure(ANY_PORT);
+    wait_for("the end of the web UI", || {
+        (get(address, "/").0 == 404).then_some(())
+    });
+    assert!(get(address, "/pair").1.contains(">Copy link</button>"));
+}
+
+/// Writes these files into `dir`.
+fn write_files(dir: &Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// `steady.toml` with the web UI on, served from `dir`.
+fn web_dir(dir: &str) -> String {
+    format!("{ANY_PORT}[web]\nenabled = true\ndir = \"{dir}\"\n")
+}
+
+#[test]
+fn web_dir_is_served_instead_of_the_built_in_files_and_each_kind_is_cached_its_way() {
+    let home = Home::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("web");
+    write_files(
+        &dir,
+        &[
+            ("index.html", "the app"),
+            ("sw.js", "worker"),
+            ("manifest.webmanifest", "{}"),
+            ("icon.png", "icon"),
+            ("assets/index-0a1b2c3d.js", "script"),
+            ("assets/index-0a1b2c3d.css", "style"),
+            (".env", "secret"),
+        ],
+    );
+    write_files(scratch.path(), &[("outside", "secret")]);
+    home.configure(&web_dir(dir.to_str().unwrap()));
+    let steady = home.start(home.options());
+    let address = address(&steady);
+
+    let immutable = "public, max-age=31536000, immutable";
+    for (path, content_type, cache, text) in [
+        ("/", "text/html; charset=utf-8", "no-cache", "the app"),
+        (
+            "/sw.js",
+            "text/javascript; charset=utf-8",
+            "no-cache",
+            "worker",
+        ),
+        (
+            "/manifest.webmanifest",
+            "application/manifest+json",
+            "no-cache",
+            "{}",
+        ),
+        ("/icon.png", "image/png", "no-cache", "icon"),
+        (
+            "/assets/index-0a1b2c3d.js",
+            "text/javascript; charset=utf-8",
+            immutable,
+            "script",
+        ),
+        (
+            "/assets/index-0a1b2c3d.css?v=1",
+            "text/css; charset=utf-8",
+            immutable,
+            "style",
+        ),
+    ] {
+        let (status, answer) = get(address, path);
+        assert_eq!((status, body(&answer)), (200, text), "{path}");
+        assert_eq!(header(&answer, "content-type"), content_type, "{path}");
+        assert_eq!(header(&answer, "cache-control"), cache, "{path}");
+    }
+    // Neither a directory nor what is outside it or hidden in it is a file of the web UI.
+    let outside = scratch.path().join("outside");
+    let absolute = format!("/{}", outside.display());
+    for path in [
+        "/assets",
+        "/../outside",
+        "/assets/../../outside",
+        "/.env",
+        &absolute,
+    ] {
+        let (status, answer) = get(address, path);
+        assert_eq!((status, body(&answer)), (200, "the app"), "{path}");
+    }
+
+    // A change to a file, and then to the setting, count from the next request.
+    write_files(&dir, &[("index.html", "the new app")]);
+    assert_eq!(body(&get(address, "/").1), "the new app");
+    let other = home.paths().config.parent().unwrap().join("user/web");
+    write_files(&other, &[("index.html", "another app")]);
+    // As the other settings that are paths do, it takes `~`.
+    home.configure(&web_dir("~/web"));
+    wait_for("the other directory", || {
+        (body(&get(address, "/").1) == "another app").then_some(())
+    });
+
+    // A directory without an `index.html` is no web UI, such as one that was named by mistake:
+    // nothing in it is served. `/pair` still is.
+    fs::remove_file(other.join("index.html")).unwrap();
+    write_files(&other, &[("notes.txt", "secret")]);
+    for (dir, why) in [
+        ("web", "`web.dir` must be an absolute path.\n"),
+        (other.to_str().unwrap(), "`web.dir` has no index.html.\n"),
+    ] {
+        home.configure(&web_dir(dir));
+        wait_for(why, || (body(&get(address, "/").1) == why).then_some(()));
+        for path in ["/", "/notes.txt"] {
+            let (status, answer) = get(address, path);
+            assert_eq!((status, body(&answer)), (404, why), "{path}");
+        }
+        let (status, page) = get(address, "/pair");
+        assert_eq!(status, 200);
+        assert!(page.contains(">Copy link</button>"), "{page}");
+    }
+}
+
+/// What a browser is told to hold every page to, whatever the answer is.
+#[test]
+fn every_answer_has_the_security_headers() {
+    let home = Home::new();
+    home.configure(ANY_PORT);
+    let steady = home.start(home.options());
+    let address = address(&steady);
+    let upgrade = "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                   Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    stream.write_all(upgrade.as_bytes()).unwrap();
+    let mut switched = Vec::new();
+    while !switched.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        switched.push(byte[0]);
+    }
+    let long = format!("GET / HTTP/1.1\r\nCookie: {}", "x".repeat(40_000));
+    let elsewhere = "GET / HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example.com\r\n\r\n";
+
+    let check = |status: u16, answer: &str| {
+        let policy = header(answer, "content-security-policy");
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self' ",
+            "style-src 'self' ",
+            "connect-src 'self' wss:",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(policy.contains(directive), "{status}: {policy}");
+        }
+        assert!(!policy.contains("unsafe"), "{policy}");
+        assert_eq!(header(answer, "referrer-policy"), "no-referrer", "{status}");
+    };
+    check(101, &String::from_utf8(switched).unwrap());
+    for (expected, (status, answer)) in [
+        (200, get(address, "/pair")),
+        (400, get(address, "/ws")),
+        (403, ask(address, elsewhere)),
+        (404, get(address, "/")),
+        (405, ask(address, "POST / HTTP/1.1\r\nHost: x\r\n\r\n")),
+        (431, ask(address, &long)),
+    ] {
+        assert_eq!(status, expected);
+        check(status, &answer);
+    }
+    home.configure(&format!("{ANY_PORT}web.enabled = true\n"));
+    let (status, answer) = wait_for("the web UI", || {
+        Some(get(address, "/")).filter(|(status, _)| *status == 200)
+    });
+    check(status, &answer);
+}
+
+/// What is between `<tag>` and `</tag>` in `page`.
+fn inside<'a>(page: &'a str, tag: &str) -> &'a str {
+    let after = page.split_once(&format!("<{tag}>")).unwrap().1;
+    after.split_once(&format!("</{tag}>")).unwrap().0
+}
+
+/// The built-in pages have their style and script in them, which the policy names by their
+/// hashes. A browser runs neither when a hash is wrong.
+#[test]
+fn the_policy_lets_the_built_in_page_have_its_style_and_script() {
+    let home = Home::new();
+    home.configure(ANY_PORT);
+    let steady = home.start(home.options());
+    let (_, page) = get(address(&steady), "/pair");
+    let policy = header(&page, "content-security-policy");
+    for tag in ["style", "script"] {
+        let hash = BASE64_STANDARD.encode(Sha256::digest(inside(&page, tag)));
+        let allowed = format!("{tag}-src 'self' 'sha256-{hash}'");
+        assert!(policy.contains(&allowed), "{allowed} isn't in {policy}");
+    }
+    // The placeholder page looks the same.
+    let placeholder = include_str!("../src/web/placeholder.html");
+    assert_eq!(inside(placeholder, "style"), inside(&page, "style"));
+    assert!(!placeholder.contains("<script"));
 }
 
 #[test]

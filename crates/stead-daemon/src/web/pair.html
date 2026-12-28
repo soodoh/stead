@@ -7,11 +7,28 @@
 <style>
 :root { color-scheme: light dark; }
 body { max-width: 32rem; margin: 15vh auto 0; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
+input { box-sizing: border-box; width: 100%; margin-bottom: 0.5rem; }
 </style>
 </head>
 <body>
 <h1>Pair with Stead</h1>
-<p>Copy this page's whole link from the address bar, and paste it into the Stead app on the device you want to pair.</p>
+<p>Copy this page's whole link, and paste it into the Stead app on the device you want to pair.</p>
+<p><input id="link" aria-label="This page's link" readonly> <button id="copy" type="button">Copy link</button></p>
 <p>The link works once, and only for a short time.</p>
+<script>
+const link = document.getElementById("link");
+const copy = document.getElementById("copy");
+link.value = location.href;
+copy.addEventListener("click", async () => {
+  link.select();
+  try {
+    await navigator.clipboard.writeText(link.value);
+  } catch {
+    // Only a page from HTTPS or from this machine has the clipboard API.
+    if (!document.execCommand("copy")) return;
+  }
+  copy.textContent = "Copied";
+});
+</script>
 </body>
 </html>

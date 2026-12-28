@@ -7,6 +7,6 @@
 	"type": "module",
 	"scripts": {
 		"typecheck": "tsc -p .",
-		"build": "bun build ./src/index.html --outdir dist"
+		"build": "rm -rf dist && bun build ./src/index.html --outdir dist --public-path=/ --chunk-naming 'assets/[name]-[hash].[ext]' --asset-naming 'assets/[name]-[hash].[ext]'"
 	}
 }
