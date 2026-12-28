@@ -492,10 +492,6 @@ fn idle_reports_keep_the_turn_open_until_every_subagent_is_idle() {
 #[test]
 fn only_strict_system_idle_reports_for_known_subagents_complete_them() {
     let [start, started] = start_subagent();
-    let newline = message(
-        "system",
-        "Subagent child has gone idle. This was the subagent's most recent response:\nNext line.",
-    );
     let empty = idle("child", "");
     let bare_colon = message(
         "system",
@@ -505,6 +501,8 @@ fn only_strict_system_idle_reports_for_known_subagents_complete_them() {
         "Note: Subagent child has gone idle. This was the subagent's most recent response: Hi";
     let missing_separator =
         "Subagent child has gone idle. This was the subagent's most recent response:Hi";
+    let newline_separator =
+        "Subagent child has gone idle. This was the subagent's most recent response:\nNext line.";
     let unknown_id =
         "Subagent other has gone idle. This was the subagent's most recent response: Hi";
     let spaced_id = "Subagent a b has gone idle. This was the subagent's most recent response: Hi";
@@ -517,10 +515,10 @@ fn only_strict_system_idle_reports_for_known_subagents_complete_them() {
         started,
         message("system", prefix_mismatch),
         message("system", missing_separator),
+        message("system", newline_separator),
         message("system", unknown_id),
         message("system", spaced_id),
         message("other", wrong_sender),
-        newline,
         empty,
         bare_colon,
         answer("Done."),
@@ -540,6 +538,7 @@ fn only_strict_system_idle_reports_for_known_subagents_complete_them() {
         [
             prefix_mismatch,
             missing_separator,
+            newline_separator,
             unknown_id,
             spaced_id,
             wrong_sender,
@@ -548,7 +547,6 @@ fn only_strict_system_idle_reports_for_known_subagents_complete_them() {
     assert_eq!(
         finished_subagents(&events),
         [
-            ("child", SubagentOutcome::Completed, Some("Next line.")),
             ("child", SubagentOutcome::Completed, Some("")),
             ("child", SubagentOutcome::Completed, Some("")),
         ]

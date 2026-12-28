@@ -315,13 +315,13 @@ impl<'a> Mapper<'a> {
         let subagent = SubagentScope::new(sender);
         if self.subagents.contains(&subagent) {
             self.completed_by_message.insert(subagent.clone());
-            self.finish_subagent(subagent, text);
+            self.complete_subagent(subagent, text);
         } else if let Some((subagent, response)) = idle_report(sender, text)
             .map(|(id, response)| (SubagentScope::new(id), response))
             .filter(|(subagent, _)| self.subagents.contains(subagent))
         {
             if !self.completed_by_message.remove(&subagent) {
-                self.finish_subagent(subagent, response);
+                self.complete_subagent(subagent, response);
             }
         } else if self.scope.is_some() && is_conversation(sender) {
             // The conversation that started this one, giving it its task.
@@ -334,7 +334,7 @@ impl<'a> Mapper<'a> {
         }
     }
 
-    fn finish_subagent(&mut self, subagent: SubagentScope, result: &str) {
+    fn complete_subagent(&mut self, subagent: SubagentScope, result: &str) {
         self.ensure_turn();
         self.running.remove(&subagent);
         let finished = EventKind::SubagentFinished {
@@ -541,7 +541,7 @@ fn idle_report<'a>(sender: &str, text: &'a str) -> Option<(&'a str, &'a str)> {
     let response = if rest.is_empty() {
         ""
     } else {
-        rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\n'))?
+        rest.strip_prefix(' ')?
     };
     Some((id, response))
 }
