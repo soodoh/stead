@@ -10,10 +10,10 @@ use stead_harness::{
 };
 use stead_holder::paths::HolderId;
 use stead_holder::spool::Seq;
-use stead_protocol::thread_log::{InterruptReason, ThreadId, TurnOutcome};
+use stead_protocol::thread_log::{InterruptReason, ItemId, ThreadId, TurnOutcome};
 use stead_protocol::{Timestamp, Ulid};
 
-use super::Context;
+use super::{Context, recovery};
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
@@ -75,6 +75,9 @@ pub enum ProcessEnd {
     Replaced,
     /// Its holder went away first, or Steady could no longer go on with it.
     HolderLost,
+    /// Steady stopped it because its holder speaks another protocol version, and read what it had
+    /// spooled.
+    Incompatible,
     /// It couldn't be started.
     NeverStarted,
     /// Steady never recorded that it had started, and its holder isn't there. It was sent
@@ -145,6 +148,10 @@ pub fn record_events(
     for event in events {
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
+        let mut ended = mapped.entries.iter().filter_map(MappedEntry::turn_outcome);
+        if ended.any(|outcome| outcome == TurnOutcome::Completed) {
+            threads::set_recoveries(tx, thread_id, 0)?;
+        }
         append(tx, thread_id, mapped.entries, now)?;
         is_record_changed |= mapped.session.is_some() || !mapped.updates.is_empty();
         if let Some(update) = mapped.session {
@@ -422,9 +429,8 @@ fn settle(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let lost = TurnOutcome::Interrupted {
-        reason: InterruptReason::HolderLost,
-    };
+    let interrupted = |reason| TurnOutcome::Interrupted { reason };
+    let lost = interrupted(InterruptReason::HolderLost);
     let mut state = harness_sessions::mapping(tx, thread_id)?;
     if end == ProcessEnd::NeverStarted {
         state.keep_stead_message();
@@ -433,13 +439,18 @@ fn settle(
         ProcessEnd::Exited => (HolderState::Exited, Keep::Unwritten, TurnOutcome::Failed),
         ProcessEnd::Replaced => (HolderState::Exited, Keep::Everything, TurnOutcome::Failed),
         ProcessEnd::HolderLost => (HolderState::Lost, Keep::Unsent, lost),
+        ProcessEnd::Incompatible => (
+            HolderState::Exited,
+            Keep::Unwritten,
+            interrupted(InterruptReason::SteadyRestart),
+        ),
         ProcessEnd::NeverCameUp => (HolderState::Lost, Keep::Everything, lost),
         ProcessEnd::NeverStarted => (HolderState::Lost, Keep::Nothing, TurnOutcome::Failed),
     };
+    let can_go_on = state.can_go_on();
     let (keep, outcome) = if state.is_stopping() && end != ProcessEnd::NeverStarted {
         // However it ended, the user wanted it to. What was in its outbox then is gone already.
-        let reason = InterruptReason::User;
-        (Keep::Everything, TurnOutcome::Interrupted { reason })
+        (Keep::Everything, interrupted(InterruptReason::User))
     } else {
         (keep, outcome)
     };
@@ -452,9 +463,19 @@ fn settle(
         outbox::remove(tx, command_id)?;
     }
     let kept = outbox::settle(tx, thread_id, keep)?;
+    let given_up: Vec<ItemId> = state.given_up(&kept).cloned().collect();
     let mut ids = Ids::new(now);
     let mapped = mapper::process_ended(state, outcome, &kept, problem, || ids.next());
     ids.check()?;
+    let goes_on = can_go_on
+        && mapped.entries.iter().any(|entry| {
+            matches!(
+                entry.turn_outcome(),
+                Some(TurnOutcome::Interrupted {
+                    reason: InterruptReason::HolderLost | InterruptReason::SteadyRestart
+                })
+            )
+        });
     append(tx, thread_id, mapped.entries, now)?;
     apply_updates(tx, thread_id, mapped.updates, now)?;
     save(tx, thread_id, &mapped.state)?;
@@ -464,6 +485,9 @@ fn settle(
         queue::hold(tx, thread_id, now)?;
     }
     index::publish(tx, thread_id, profiles, now)?;
+    if goes_on {
+        recovery::go_on(tx, thread_id, &given_up, profiles, now)?;
+    }
     let state = harness_sessions::mapping(tx, thread_id)?;
     queue::advance(tx, thread_id, &state, profiles, now)
 }
