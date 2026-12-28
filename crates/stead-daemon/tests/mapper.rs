@@ -2265,6 +2265,192 @@ fn scheduled_resume_probe_stays_silent_on_refusal_and_commits_on_real_work() {
     );
     assert!(!echoed.state.has_scheduled_resume());
     assert!(echoed.updates.owner_activity);
+
+    // Case 4 (Finding 1A): SteerWithdrawalFinished(Withdrawn) for a cancelled probe clears
+    // `scheduled_resume` so `is_between_turns` is true and the Thread never wedges.
+    let (mut state, mut new_id) = make_probe_state();
+    state.cancel_scheduled_resume();
+    state.clear_usage_limit();
+    let withdrawn = map_event(
+        state,
+        &Event::new(EventKind::SteerWithdrawalFinished {
+            steer: CommandId::new("cmd-probe"),
+            outcome: WithdrawalOutcome::Withdrawn,
+        }),
+        &mut new_id,
+    );
+    assert!(!withdrawn.state.has_scheduled_resume());
+    assert!(withdrawn.state.is_between_turns(&[]));
+    assert_eq!(
+        withdrawn.state.thread_state(),
+        stead_protocol::thread::ThreadState::Idle
+    );
+
+    // Case 5 (Finding 1B): When TurnStarted precedes UserMessage for an accepted command after a
+    // cancelled probe, TurnStarted is emitted with the live turn_id, SetTurn binds the item, and
+    // TurnFinished returns the Thread to Idle instead of wedging in Working.
+    let (mut state, mut new_id) = make_probe_state();
+    state.cancel_scheduled_resume();
+    state.user_message_accepted(CommandId::new("cmd-next"), ItemId::new("item-next"));
+    let started = map_event(state, &turn_started(), &mut new_id);
+    let live_turn_id = started
+        .state
+        .current_turn_id()
+        .expect("turn_id opened")
+        .clone();
+    let echoed = map_event(
+        started.state,
+        &Event::new(EventKind::UserMessage {
+            command_id: Some(CommandId::new("cmd-next")),
+            content: vec![ContentBlock::text("Hello")],
+        }),
+        &mut new_id,
+    );
+    assert!(!echoed.state.has_scheduled_resume());
+    assert_eq!(echoed.state.current_turn_id(), Some(&live_turn_id));
+    assert!(echoed.entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::Create { item } if matches!(item.kind, ItemKind::TurnStarted { .. })
+    )));
+    assert!(echoed.entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::Patch { item_id, patch: Patch::SetTurn { turn_id } }
+            if item_id.as_str() == "item-next" && *turn_id == live_turn_id
+    )));
+    let finished = map_event(
+        echoed.state,
+        &Event::new(EventKind::TurnFinished {
+            outcome: stead_harness::TurnOutcome::Completed,
+        }),
+        &mut new_id,
+    );
+    assert_eq!(
+        finished.state.thread_state(),
+        stead_protocol::thread::ThreadState::Idle
+    );
+    assert!(finished.state.is_between_turns(&[]));
+
+    // Case 6 (Finding 2): Stale UsageLimit + TurnFinished for a cancelled probe does NOT re-set
+    // `usage_limited` or trap the next session in WaitingForReset, while still reporting quota.
+    let (mut state, mut new_id) = make_probe_state();
+    state.cancel_scheduled_resume();
+    state.clear_usage_limit();
+    let stale_limit = map_event(
+        state,
+        &Event::new(EventKind::UsageLimit {
+            limit: Some("five_hour".to_owned()),
+            resets_at: None,
+        }),
+        &mut new_id,
+    );
+    assert!(!stale_limit.state.is_usage_limited());
+    assert!(stale_limit.updates.usage_limit.is_some());
+    let finished = map_event(
+        stale_limit.state,
+        &Event::new(EventKind::TurnFinished {
+            outcome: stead_harness::TurnOutcome::Failed {
+                error: "limit".to_owned(),
+            },
+        }),
+        &mut new_id,
+    );
+    assert!(!finished.state.is_usage_limited());
+    assert_eq!(
+        finished.state.thread_state(),
+        stead_protocol::thread::ThreadState::Idle
+    );
+    assert!(!finished.state.into_next_session().is_usage_limited());
+
+    // Case 7 (Finding 5): Background Subagent events during a tentative scheduled-resume probe
+    // write straight to the log (turn_id: None), never prematurely commit ResumedAtReset, and
+    // survive when the main probe is refused.
+    let (state, mut new_id) = make_probe_state();
+    let sub = SubagentScope::new("bg-sub-1");
+    let m0 = map_event(state, &turn_started(), &mut new_id);
+    // Simulate a background Subagent already tracked on the session before the probe started
+    // (and scoped work + approval arriving during the tentative probe).
+    let mut state = m0.state;
+    let mut sub_start = Event::new(EventKind::SubagentStarted {
+        subagent: sub.clone(),
+        call_id: None,
+        description: "bg worker".to_owned(),
+        agent_type: None,
+        prompt: None,
+    });
+    sub_start.scope = Some(SubagentScope::new("parent-bg"));
+    let m1 = map_event(state, &sub_start, &mut new_id);
+    assert!(
+        m1.updates.scheduled_resume.is_none(),
+        "scoped SubagentStarted must not commit main probe"
+    );
+    assert!(
+        m1.state.has_scheduled_resume(),
+        "main probe stays tentative"
+    );
+    assert!(
+        !m1.entries.is_empty() && m1.entries.iter().all(|e| e.turn_id.is_none()),
+        "scoped Subagent entries write directly with turn_id: None"
+    );
+    state = m1.state;
+
+    let mut sub_msg = Event::new(EventKind::AssistantMessageStarted {
+        message_id: MessageId::new("bg-msg"),
+    });
+    sub_msg.scope = Some(sub.clone());
+    let m2 = map_event(state, &sub_msg, &mut new_id);
+    assert!(m2.updates.scheduled_resume.is_none());
+    assert!(m2.state.has_scheduled_resume());
+    assert!(!m2.entries.is_empty());
+
+    let mut sub_approval = Event::new(EventKind::ApprovalRequested {
+        request_id: stead_harness::request::RequestId::new("bg-req"),
+        call_id: None,
+        title: "Run check".to_owned(),
+        reason: None,
+        input: serde_json::json!({}),
+        options: vec![],
+    });
+    sub_approval.scope = Some(sub.clone());
+    let m3 = map_event(m2.state, &sub_approval, &mut new_id);
+    assert!(m3.updates.scheduled_resume.is_none());
+    assert!(m3.state.has_scheduled_resume());
+    assert!(m3.state.has_blocking_request());
+
+    // Now the main probe is refused: Subagent's open approval and SubagentFinished survive!
+    let m4 = map_event(
+        m3.state,
+        &Event::new(EventKind::UsageLimit {
+            limit: Some("five_hour".to_owned()),
+            resets_at: None,
+        }),
+        &mut new_id,
+    );
+    let m5 = map_event(
+        m4.state,
+        &Event::new(EventKind::SubagentFinished {
+            subagent: sub,
+            outcome: stead_harness::SubagentOutcome::Completed,
+            result: Some("subagent result".to_owned()),
+        }),
+        &mut new_id,
+    );
+    assert!(
+        !m5.entries.is_empty(),
+        "SubagentFinished must write directly even while main probe is refused"
+    );
+    let m6 = map_event(
+        m5.state,
+        &Event::new(EventKind::TurnFinished {
+            outcome: stead_harness::TurnOutcome::Failed {
+                error: "limit".to_owned(),
+            },
+        }),
+        &mut new_id,
+    );
+    assert!(
+        m6.state.has_blocking_request(),
+        "refusing the main probe must not wipe background Subagent open requests"
+    );
 }
 
 fn step_with(

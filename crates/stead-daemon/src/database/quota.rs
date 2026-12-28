@@ -168,7 +168,9 @@ pub fn merge_windows(
             updated_at: Some(incoming.updated_at),
         })
         .collect();
-    merge_stored_window_list(&mut windows, incoming_stored);
+    merge_by_name(&mut windows, incoming_stored, |item| {
+        item.window.name.as_str()
+    });
     let stored = StoredReading {
         account: incoming.account.clone(),
         source: incoming.source.clone(),
@@ -547,7 +549,9 @@ fn aggregate(
     });
     let mut windows = Vec::new();
     for reading in &active {
-        merge_window_list(&mut windows, reading.windows.clone());
+        merge_by_name(&mut windows, reading.windows.clone(), |window| {
+            window.name.as_str()
+        });
     }
     let latest = active.last()?;
     Some(QuotaRecord {
@@ -573,34 +577,19 @@ fn billing_profiles(profiles: &Profiles, account: &str) -> Vec<String> {
     slugs.into_iter().collect()
 }
 
-fn merge_stored_window_list(target: &mut Vec<StoredWindow>, incoming: Vec<StoredWindow>) {
+fn merge_by_name<T>(target: &mut Vec<T>, incoming: Vec<T>, name: impl Fn(&T) -> &str) {
     let mut positions: BTreeMap<String, usize> = target
         .iter()
         .enumerate()
-        .map(|(index, item)| (item.window.name.clone(), index))
+        .map(|(index, item)| (name(item).to_owned(), index))
         .collect();
     for item in incoming {
-        if let Some(&index) = positions.get(&item.window.name) {
+        let key = name(&item).to_owned();
+        if let Some(&index) = positions.get(&key) {
             target[index] = item;
         } else {
-            positions.insert(item.window.name.clone(), target.len());
+            positions.insert(key, target.len());
             target.push(item);
-        }
-    }
-}
-
-fn merge_window_list(target: &mut Vec<QuotaWindow>, incoming: Vec<QuotaWindow>) {
-    let mut positions: BTreeMap<String, usize> = target
-        .iter()
-        .enumerate()
-        .map(|(index, window)| (window.name.clone(), index))
-        .collect();
-    for window in incoming {
-        if let Some(&index) = positions.get(&window.name) {
-            target[index] = window;
-        } else {
-            positions.insert(window.name.clone(), target.len());
-            target.push(window);
         }
     }
 }

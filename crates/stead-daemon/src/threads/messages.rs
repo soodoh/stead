@@ -32,7 +32,7 @@ pub(super) enum Path {
 
 /// How the Harness gets a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Delivery {
+pub(crate) enum Delivery {
     /// To start a Turn.
     Prompt,
     /// Into the running Turn.
@@ -40,7 +40,7 @@ pub(super) enum Delivery {
 }
 
 /// A message, with the id that its item gets.
-pub(super) struct Message {
+pub(crate) struct Message {
     pub id: ItemId,
     pub text: String,
     /// Who sent it, or `None` for the user.
@@ -93,6 +93,18 @@ pub(super) fn path(
     Ok(path)
 }
 
+/// Whether cancelling a currently armed scheduled-resume probe will leave it suppressed while
+/// unwinding on the Harness (rather than taking it back cleanly from the outbox).
+pub(super) fn probe_will_be_suppressed(
+    connection: &Connection,
+    mapping: &MappingState,
+) -> rusqlite::Result<bool> {
+    let Some(cmd_id) = mapping.scheduled_resume_command() else {
+        return Ok(false);
+    };
+    Ok(mapping.is_scheduled_resume_suppressed() || !outbox::can_take_back(connection, cmd_id)?)
+}
+
 /// Answers a `thread_send` that passed [`check`](super::check). One that isn't queued is written
 /// to the Thread log, for clients to see before the Harness has it, together with the command that
 /// gives it to the Harness. When none runs for the Thread, the command starts one.
@@ -107,20 +119,40 @@ pub fn send(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
-    usage_limits::cancel(tx, thread_id, true, now)?;
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     let follow_up = follow_up.unwrap_or(match profiles.threads().follow_up {
         sections::FollowUp::Steer => FollowUp::Steer,
         sections::FollowUp::Queue => FollowUp::Queue,
     });
-    let delivery = match path(tx, thread_id, &mapping, follow_up, profiles)? {
-        Path::Queue => return queue::add(tx, thread_id, text, profiles, now),
-        _ if mapping.has_blocking_question() => return Ok(question_pending()),
-        Path::Harness(delivery) => delivery,
+    let will_be_suppressed = probe_will_be_suppressed(tx, &mapping)?;
+    let effective_path = if will_be_suppressed {
+        Path::Queue
+    } else if mapping.has_scheduled_resume() {
+        // The probe will be taken back cleanly before delivery.
+        if follow_up == FollowUp::Queue && mapping.has_blocking_question() {
+            Path::Queue
+        } else {
+            Path::Harness(Delivery::Prompt)
+        }
+    } else {
+        path(tx, thread_id, &mapping, follow_up, profiles)?
     };
-    let id = ItemId::new(fresh_id(now)?.to_string());
-    let message = Message::from_user(id, text);
-    deliver(tx, thread_id, message, delivery, profiles, now)
+    match effective_path {
+        Path::Queue => {
+            if !queue::fits_new(tx, thread_id, &text, now)? {
+                return Ok(queue::queue_full());
+            }
+            usage_limits::cancel(tx, thread_id, true, now)?;
+            queue::add(tx, thread_id, text, profiles, now)
+        }
+        Path::Harness(_) if mapping.has_blocking_question() => Ok(question_pending()),
+        Path::Harness(delivery) => {
+            usage_limits::cancel(tx, thread_id, true, now)?;
+            let id = ItemId::new(fresh_id(now)?.to_string());
+            let message = Message::from_user(id, text);
+            deliver(tx, thread_id, message, delivery, profiles, now)
+        }
+    }
 }
 
 /// Answers a `thread_interrupt_and_send` that passed [`check`](super::check).
@@ -138,12 +170,23 @@ pub fn interrupt_and_send(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
-    usage_limits::cancel(tx, thread_id, true, now)?;
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if mapping.is_working() && !mapping.is_scheduled_resume_suppressed() {
-        interrupt_turn(tx, thread_id, now)?;
-    } else if mapping.has_blocking_question() {
+    let will_be_suppressed = probe_will_be_suppressed(tx, &mapping)?;
+    let working_ordinary = mapping.is_working() && !mapping.has_scheduled_resume();
+    if !working_ordinary && mapping.has_blocking_question() {
         return Ok(question_pending());
+    }
+    if will_be_suppressed && !queue::fits_new(tx, thread_id, &text, now)? {
+        return Ok(queue::queue_full());
+    }
+    usage_limits::cancel(tx, thread_id, true, now)?;
+    if will_be_suppressed {
+        // The cancelled probe is unwinding on the Harness; place this message at the front of
+        // the queue so `queue::advance` dispatches it immediately once the probe settles.
+        return queue::add_front(tx, thread_id, text, profiles, now);
+    }
+    if working_ordinary {
+        interrupt_turn(tx, thread_id, now)?;
     }
     let id = ItemId::new(fresh_id(now)?.to_string());
     let message = Message::from_user(id, text);
@@ -183,7 +226,7 @@ pub(super) fn deliver(
 }
 
 /// Writes a message to the Thread log, and queues the command that gives it to the Harness.
-pub(super) fn write_and_send(
+pub(crate) fn write_and_send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     Message { id, text, sender }: Message,

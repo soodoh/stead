@@ -35,6 +35,7 @@ use crate::profile::{HarnessProfile, ProfileSource, Profiles};
 use crate::projects::git;
 use crate::settings::sections::{SecretValue, Usage, UsageSource};
 use crate::upgrade::Upgrader;
+use crate::usage_limits::after;
 
 /// Default interval between periodic `agy usage` probes while an `agy` profile is enabled.
 pub const DEFAULT_AGY_USAGE_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -622,11 +623,15 @@ fn parse_http_payload(bytes: &[u8]) -> Result<Vec<(String, Vec<QuotaWindow>)>, S
     if payload.version != 1 {
         return Err(format!("unsupported version {}", payload.version));
     }
+    let mut seen_accounts = BTreeSet::new();
     let mut accounts = Vec::with_capacity(payload.accounts.len());
     for account in payload.accounts {
         let id = account.id.trim().to_owned();
         if id.is_empty() {
             return Err("account id must not be empty".to_owned());
+        }
+        if !seen_accounts.insert(id.clone()) {
+            return Err(format!("duplicate account id `{id}`"));
         }
         let mut windows = Vec::with_capacity(account.windows.len());
         for window in account.windows {
@@ -667,11 +672,6 @@ fn parse_http_payload(bytes: &[u8]) -> Result<Vec<(String, Vec<QuotaWindow>)>, S
         accounts.push((id, windows));
     }
     Ok(accounts)
-}
-
-fn after(at: Timestamp, delay: Duration) -> Timestamp {
-    let millis = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
-    Timestamp::from_unix_millis(at.unix_millis().saturating_add(millis)).unwrap_or(at)
 }
 
 #[cfg(test)]
@@ -720,6 +720,7 @@ mod tests {
             r#"{"version": 1, "accounts": [{"id": "a", "windows": [{"name": "5h", "used": -1, "limit": 100}]}]}"#,
             r#"{"version": 1, "accounts": [{"id": "a", "windows": [{"name": "5h", "used": 10, "limit": 0}]}]}"#,
             r#"{"version": 1, "accounts": [{"id": "a", "windows": [{"name": "5h", "used": 10, "limit": 100, "resets_at": "not-a-date"}]}]}"#,
+            r#"{"version": 1, "accounts": [{"id": "dup", "windows": []}, {"id": "dup", "windows": []}]}"#,
         ] {
             assert!(parse_http_payload(bad.as_bytes()).is_err(), "{bad}");
         }

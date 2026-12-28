@@ -885,6 +885,14 @@ fn save(tx: &mut WriteTx<'_>, thread_id: &ThreadId, state: &MappingState) -> rus
     // The limit comes before the end of the Turn, which can be in a later batch.
     if !state.is_usage_limited() {
         threads::set_resets_at(tx, thread_id, None)?;
+    } else if !state.has_scheduled_resume()
+        && !state.is_working()
+        && !state.has_blocking_request()
+        && usage_limit_resumes::get(tx, thread_id)?.is_some()
+    {
+        // A blocking Turn or open request just cleared while a scheduled timer exists; wake the
+        // monitor so any due timer fires without busy-polling while blocked.
+        tx.usage_limits_changed();
     }
     Ok(())
 }

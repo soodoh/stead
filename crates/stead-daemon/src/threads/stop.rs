@@ -51,7 +51,10 @@ pub fn stop(
             has_stopped = true;
         }
         let mapping = harness_sessions::mapping(tx, &delegated)?;
-        if mapping.is_working() || mapping.has_background_work() || mapping.has_open_requests() {
+        if (mapping.is_working() && !mapping.is_scheduled_resume_suppressed())
+            || mapping.has_background_work()
+            || mapping.has_open_requests()
+        {
             end_all(tx, &delegated, profiles, now)?;
             has_stopped = true;
         }

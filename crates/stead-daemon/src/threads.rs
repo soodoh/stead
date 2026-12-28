@@ -43,7 +43,7 @@ use crate::{handoff, random};
 
 mod fork;
 pub mod index;
-mod messages;
+pub(crate) mod messages;
 mod options;
 pub mod queue;
 mod rewind;
@@ -207,7 +207,7 @@ pub fn interrupt(
         return Ok(unknown_thread());
     }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if !mapping.is_working() {
+    if !mapping.is_working() || mapping.has_scheduled_resume() {
         return Ok(refuse(
             ErrorCode::ThreadNotWorking,
             "the Thread has no Turn to interrupt",
@@ -229,7 +229,7 @@ pub fn start_fresh_session(
         return Ok(unknown_thread());
     }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if mapping.is_working() || mapping.has_open_requests() {
+    if (mapping.is_working() && !mapping.has_scheduled_resume()) || mapping.has_open_requests() {
         return Ok(refuse(
             ErrorCode::ThreadWorking,
             "the Thread is working; interrupt it or wait for it first",
@@ -488,6 +488,9 @@ fn settle_request(
     )?;
     harness_sessions::set_mapping(tx, thread_id, &mapping)?;
     threads::set_state(tx, thread_id, mapping.thread_state())?;
+    if !mapping.has_blocking_request() && mapping.is_usage_limited() {
+        tx.usage_limits_changed();
+    }
     if !matches!(by, ResolvedBy::Thread { .. }) {
         threads::touch_activity(tx, thread_id, now)?;
     }

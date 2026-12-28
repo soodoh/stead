@@ -983,3 +983,375 @@ fn cancelling_in_flight_scheduled_resume_probe_with_new_message_and_profile_swit
         assert!(facts.snapshot().is_empty());
     }
 }
+
+#[test]
+fn in_flight_probe_refuses_interrupt_allows_fresh_session_and_double_stop_is_idempotent() {
+    // Part A: While an in-flight probe is running, `thread_interrupt` is refused with
+    // `ThreadNotWorking` (never leaking hidden probe entries), a second `thread_stop` returns
+    // `ThreadNotWorking` without a duplicate Interrupt, and `thread_fresh_session` succeeds.
+    let home = Home::new();
+    let facts = FactRecorder::new();
+    let reset_secs = unix_secs(home.now()) + 5 * 60;
+    let scenario = Scenario::claude()
+        .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+        .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
+        .with_turn(ok_turn("Fresh turn"));
+    let claude = FakeClaude::install(&home, &scenario);
+
+    let _steady = home.start(facts.options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+
+    thread.send("Start");
+    let before_items = thread.wait_for_turns(1);
+    let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+        thread_id: thread.thread_id.clone(),
+    });
+    assert!(matches!(
+        outcome(&thread.client, req),
+        Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+    ));
+    facts.clear();
+
+    home.advance_clock(5 * MINUTE);
+    wait_for("in-flight probe received", || {
+        claude.was_sent("The usage limit has reset").then_some(())
+    });
+
+    // `thread_interrupt` must refuse the invisible probe rather than leaking it to the log.
+    let req = thread.client.request(RequestBody::ThreadInterrupt {
+        thread_id: thread.thread_id.clone(),
+    });
+    assert!(matches!(
+        outcome(&thread.client, req),
+        Outcome::Error(err) if err.code == ErrorCode::ThreadNotWorking
+    ));
+    assert_eq!(thread.items().len(), before_items.len());
+
+    // First `thread_stop` cancels the probe; a second `thread_stop` immediately after must NOT
+    // send a duplicate Interrupt and must return `ThreadNotWorking`.
+    let stop1 = thread.client.request(RequestBody::ThreadStop {
+        thread_id: thread.thread_id.clone(),
+    });
+    assert_eq!(
+        outcome(&thread.client, stop1),
+        Outcome::Result(ResponseBody::ThreadStopRequested)
+    );
+    let stop2 = thread.client.request(RequestBody::ThreadStop {
+        thread_id: thread.thread_id.clone(),
+    });
+    assert!(matches!(
+        outcome(&thread.client, stop2),
+        Outcome::Error(err) if err.code == ErrorCode::ThreadNotWorking
+    ));
+    assert_eq!(thread.items().len(), before_items.len());
+
+    // `thread_fresh_session` succeeds even while the cancelled probe unwinds.
+    let fresh = thread.client.request(RequestBody::ThreadFreshSession {
+        thread_id: thread.thread_id.clone(),
+    });
+    assert_eq!(
+        outcome(&thread.client, fresh),
+        Outcome::Result(ResponseBody::ThreadFreshSessionStarted)
+    );
+    assert!(facts.snapshot().is_empty());
+}
+
+#[test]
+fn profile_switch_and_fresh_session_do_not_unhold_held_queue() {
+    let home = Home::new();
+    let facts = FactRecorder::new();
+    let alt_home = home.claude().parent().unwrap().join("alt-held");
+    home.configure(&format!(
+        r#"
+        [profiles.alt]
+        harness = "claude"
+        home = "{}"
+        "#,
+        alt_home.display()
+    ));
+    let reset_secs = unix_secs(home.now()) + 5 * 60;
+    let scenario = Scenario::claude()
+        .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+        .with_turn(ok_turn("should never auto-send held queue"));
+    let claude = FakeClaude::install(&home, &scenario);
+
+    let steady = home.start(facts.options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+
+    thread.send("Start");
+    thread.wait_for_turns(1);
+
+    // Put a held message in the Thread's queue (as happens when a queued message hits a usage
+    // limit or after Stop).
+    let tid = thread.thread_id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            let queue = stead_protocol::thread::ThreadQueue {
+                held: true,
+                messages: vec![stead_protocol::thread::QueuedMessage {
+                    id: stead_protocol::thread_log::ItemId::new("held-msg-1"),
+                    text: "stale queued message".to_owned(),
+                }],
+            };
+            stead_daemon::database::thread_queue::set(tx, &tid, &queue)
+        })
+        .unwrap();
+
+    // Switch profile -> held queue must stay held and NOT auto-send into the new profile!
+    let updated = thread.set(on_profile("alt"));
+    assert_eq!(updated.profile, "alt");
+    std::thread::sleep(Duration::from_millis(150));
+    let queue_after = steady
+        .database()
+        .read(|conn| stead_daemon::database::thread_queue::get(conn, &thread.thread_id))
+        .unwrap();
+    assert!(
+        queue_after.held,
+        "profile switch must not unhold a held queue"
+    );
+    assert_eq!(queue_after.messages.len(), 1);
+    assert!(!claude.was_sent("stale queued message"));
+}
+
+#[test]
+fn blocked_due_timer_does_not_busy_loop_and_fires_once_unblocked() {
+    let home = Home::new();
+    let facts = FactRecorder::new();
+    let reset_secs = unix_secs(home.now()) + 5 * 60;
+    let scenario = Scenario::claude()
+        .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+        .with_turn(ok_turn("Resumed after approval cleared"));
+    FakeClaude::install(&home, &scenario);
+
+    let steady = home.start(facts.options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+
+    thread.send("Start");
+    thread.wait_for_turns(1);
+    let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+        thread_id: thread.thread_id.clone(),
+    });
+    assert!(matches!(
+        outcome(&thread.client, req),
+        Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+    ));
+
+    // Simulate a blocking background Subagent approval request opening while WaitingForReset.
+    let now = home.now();
+    let tid = thread.thread_id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            let req_id = stead_harness::request::RequestId::new("bg-approval");
+            let item_id = stead_protocol::thread_log::ItemId::new("bg-approval-item");
+            let allow_opt = stead_harness::request::ApprovalOption {
+                id: stead_harness::request::OptionId::new("allow"),
+                label: "Allow".to_owned(),
+                kind: stead_harness::request::ApprovalOptionKind::AllowOnce,
+            };
+            stead_daemon::database::open_requests::record_open(
+                tx,
+                &tid,
+                &stead_daemon::mapper::OpenedRequest::Approval {
+                    request_id: req_id.clone(),
+                    item_id: item_id.clone(),
+                    options: vec![allow_opt.clone()],
+                },
+                now,
+            )?;
+            stead_daemon::database::harness_sessions::update_mapping(tx, &tid, |mapping| {
+                let mut ev =
+                    stead_harness::Event::new(stead_harness::EventKind::ApprovalRequested {
+                        request_id: req_id,
+                        call_id: None,
+                        title: "Approve bg".to_owned(),
+                        reason: None,
+                        input: serde_json::json!({}),
+                        options: vec![allow_opt],
+                    });
+                ev.scope = Some(stead_harness::SubagentScope::new("bg"));
+                let mut ids = 0u128;
+                let mapped = stead_daemon::mapper::map_event(std::mem::take(mapping), &ev, || {
+                    ids += 1;
+                    stead_protocol::Ulid::from_u128(ids)
+                });
+                *mapping = mapped.state;
+            })
+        })
+        .unwrap();
+
+    // Advance past `resets_at` while the blocking approval is open: `fire_due` must return `None`
+    // (sleeping instead of busy-looping on `due <= now`).
+    home.advance_clock(6 * MINUTE);
+    let profiles = stead_daemon::profile::ProfileSource {
+        settings: stead_daemon::settings::watch::Watcher::start(
+            Arc::new(stead_daemon::settings::files::SettingsFiles::new(
+                home.paths().settings(),
+                home.paths().secrets(),
+                stead_daemon::settings::registry(),
+            )),
+            |_| {},
+        )
+        .unwrap()
+        .settings()
+        .clone(),
+        files: Arc::new(stead_daemon::settings::files::SettingsFiles::new(
+            home.paths().settings(),
+            home.paths().secrets(),
+            stead_daemon::settings::registry(),
+        )),
+        variables: home.variables(),
+    };
+    let next =
+        stead_daemon::usage_limits::fire_due(steady.database(), &profiles, home.now()).unwrap();
+    assert_eq!(
+        next, None,
+        "blocked due timer must not return a past wake time that busy-loops the monitor"
+    );
+
+    // Answering the approval wakes `usage_limits::Monitor`, which immediately fires the due timer!
+    let answer = thread.client.request(RequestBody::ApprovalAnswer {
+        thread_id: thread.thread_id.clone(),
+        request_id: stead_protocol::thread_log::HarnessRequestId::new("bg-approval"),
+        option_id: stead_protocol::thread_log::ApprovalOptionId::new("allow"),
+        message: None,
+    });
+    assert_eq!(
+        outcome(&thread.client, answer),
+        Outcome::Result(ResponseBody::ApprovalAnswered)
+    );
+    let items = thread.wait_for_turns(2);
+    assert!(items.iter().any(
+        |i| matches!(&i.kind, ItemKind::AssistantMessage { text } if text == "Resumed after approval cleared")
+    ));
+}
+
+#[test]
+fn refused_send_leaves_usage_limit_schedule_untouched_and_rewind_succeeds_during_in_flight_probe() {
+    // Part A: `thread_send` refused by a pending blocking question does not cancel or clear the
+    // Thread's `usage_limit_resumes` schedule.
+    {
+        let home = Home::new();
+        let facts = FactRecorder::new();
+        let reset_secs = unix_secs(home.now()) + 5 * 60;
+        let scenario =
+            Scenario::claude().with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)));
+        FakeClaude::install(&home, &scenario);
+
+        let steady = home.start(facts.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Start");
+        thread.wait_for_turns(1);
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+
+        // Open a blocking question on the Thread's mapping so `thread_send` is refused.
+        let tid = thread.thread_id.clone();
+        steady
+            .database()
+            .write(move |tx| {
+                stead_daemon::database::harness_sessions::update_mapping(tx, &tid, |mapping| {
+                    let mut ev =
+                        stead_harness::Event::new(stead_harness::EventKind::QuestionAsked {
+                            request_id: stead_harness::request::RequestId::new("bg-q"),
+                            call_id: None,
+                            questions: vec![stead_harness::request::Question {
+                                id: stead_harness::request::QuestionId::new("q1"),
+                                header: Some("Confirm".to_owned()),
+                                text: "Proceed?".to_owned(),
+                                options: vec![],
+                                multi_select: false,
+                                free_text: true,
+                                required: false,
+                                default: None,
+                                min_selected: None,
+                                max_selected: None,
+                            }],
+                            blocking: true,
+                        });
+                    ev.scope = Some(stead_harness::SubagentScope::new("bg"));
+                    let mut ids = 0u128;
+                    let mapped =
+                        stead_daemon::mapper::map_event(std::mem::take(mapping), &ev, || {
+                            ids += 1;
+                            stead_protocol::Ulid::from_u128(100 + ids)
+                        });
+                    *mapping = mapped.state;
+                })
+            })
+            .unwrap();
+
+        let send_req = thread.client.request(RequestBody::ThreadSend {
+            thread_id: thread.thread_id.clone(),
+            text: "Refused message".to_owned(),
+            follow_up: Some(stead_protocol::request::FollowUp::Steer),
+        });
+        assert!(matches!(
+            outcome(&thread.client, send_req),
+            Outcome::Error(err) if err.code == ErrorCode::QuestionPending
+        ));
+
+        let schedule = steady
+            .database()
+            .read(|conn| stead_daemon::database::usage_limit_resumes::get(conn, &thread.thread_id))
+            .unwrap();
+        assert!(
+            matches!(schedule, Some(UsageLimitResume::Scheduled { retry: 0, .. })),
+            "refused send must not clear usage_limit_resumes: {schedule:?}"
+        );
+    }
+
+    // Part B: `thread_rewind` while an in-flight probe is running cancels the probe cleanly
+    // instead of failing with `ThreadWorking` or racing native `RewindTo`.
+    {
+        let home = Home::new();
+        let facts = FactRecorder::new();
+        let reset_secs = unix_secs(home.now()) + 5 * 60;
+        let scenario = Scenario::claude()
+            .with_turn(ok_turn("First answer"))
+            .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+            .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
+            .with_turn(ok_turn("After rewind"));
+        let claude = FakeClaude::install(&home, &scenario);
+
+        let _steady = home.start(facts.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("First");
+        let after_first = thread.wait_for_turns(1);
+        let rewind_target = after_first
+            .iter()
+            .find(|i| matches!(i.kind, ItemKind::AssistantMessage { .. }))
+            .unwrap()
+            .id
+            .clone();
+
+        thread.send("Second");
+        thread.wait_for_turns(2);
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+        facts.clear();
+
+        home.advance_clock(5 * MINUTE);
+        wait_for("in-flight probe received before rewind", || {
+            claude.was_sent("The usage limit has reset").then_some(())
+        });
+
+        let rewind = thread.try_rewind(rewind_target);
+        assert!(
+            matches!(rewind, Outcome::Result(ResponseBody::ThreadRewound { .. })),
+            "rewind during in-flight probe must succeed, got {rewind:?}"
+        );
+        assert!(facts.snapshot().is_empty());
+    }
+}

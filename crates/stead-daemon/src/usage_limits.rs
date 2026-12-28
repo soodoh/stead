@@ -34,7 +34,8 @@ use crate::database::{Database, WriteTx, harness_sessions, outbox, threads, usag
 use crate::mapper::MappedEntry;
 use crate::notifications::NotificationFact;
 use crate::profile::{ProfileSource, Profiles};
-use crate::threads::stead_messages::OPENING;
+use crate::threads::messages::{self, Delivery, Message};
+use crate::threads::stead_messages::{self, OPENING, SteadMessage};
 use crate::threads::{self as thread_requests, index, queue};
 
 /// Fixed retry delays (2, 5, then 15 minutes) when a scheduled resume hits the usage limit again
@@ -219,56 +220,47 @@ pub fn resume_now(
     }
 
     if !promoted {
-        let item_id = ItemId::new(thread_requests::fresh_id(now)?.to_string());
-        let text = format!("{OPENING}\n\n{RESUME_NOW_TEXT}");
-        let sender = Some(MessageSender::Stead {
-            reasons: vec![SteadReason {
-                kind: SteadReasonKind::UsageLimitReset,
-                threads: Vec::new(),
-            }],
-        });
-        let session_index = thread_requests::next_message_session(tx, thread_id)?;
-        let kind = ItemKind::UserMessage {
-            text: text.clone(),
-            attachments: Vec::new(),
-            withdrawn: false,
-            sender,
-        };
-        let item = Item {
-            id: item_id.clone(),
-            turn_id: None,
-            scope: None,
-            session_index,
-            anchor: None,
-            origin: Origin::Live,
-            rewound_by: None,
-            resolution: None,
-            kind,
-        };
-        crate::database::thread_log::append(
-            tx,
-            thread_id,
-            crate::database::thread_log::NewEntry {
-                timestamp: now,
-                turn_id: None,
-                body: EntryBody::Create { item },
-            },
-        )?;
-        let command = Command::new(
-            CommandId::new(thread_requests::fresh_id(now)?.to_string()),
-            CommandBody::Prompt {
-                content: vec![ContentBlock::text(text)],
-            },
-        );
-        outbox::push(tx, thread_id, &command)?;
-        let mut mapping = harness_sessions::mapping(tx, thread_id)?;
-        mapping.stead_message_accepted(command.id, item_id);
-        harness_sessions::set_mapping(tx, thread_id, &mapping)?;
-        threads::set_state(tx, thread_id, mapping.thread_state())?;
-        threads::set_resets_at(tx, thread_id, None)?;
+        if mapping.is_scheduled_resume_suppressed() {
+            // The prior refused/cancelled probe is still unwinding; queue the Resume now Stead
+            // message so `queue::advance` dispatches it once the probe settles instead of pushing
+            // a competing Prompt into the outbox.
+            mapping.clear_usage_limit();
+            harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+            threads::set_state(tx, thread_id, mapping.thread_state())?;
+            threads::set_resets_at(tx, thread_id, None)?;
+            queue::release(tx, thread_id, now)?;
+            stead_messages::queue(
+                tx,
+                thread_id,
+                SteadMessage {
+                    text: RESUME_NOW_TEXT.to_owned(),
+                    reasons: vec![SteadReason {
+                        kind: SteadReasonKind::UsageLimitReset,
+                        threads: Vec::new(),
+                    }],
+                },
+                profiles,
+                now,
+            )?;
+        } else {
+            let item_id = ItemId::new(thread_requests::fresh_id(now)?.to_string());
+            let message = Message {
+                id: item_id,
+                text: format!("{OPENING}\n\n{RESUME_NOW_TEXT}"),
+                sender: Some(MessageSender::Stead {
+                    reasons: vec![SteadReason {
+                        kind: SteadReasonKind::UsageLimitReset,
+                        threads: Vec::new(),
+                    }],
+                }),
+            };
+            messages::write_and_send(tx, thread_id, message, Delivery::Prompt, now)?;
+            queue::release(tx, thread_id, now)?;
+        }
+    } else {
+        queue::release(tx, thread_id, now)?;
     }
 
-    queue::release(tx, thread_id, now)?;
     threads::touch_activity(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadResumed))
@@ -339,14 +331,19 @@ pub fn cancel(
     let existing = usage_limit_resumes::get(tx, thread_id)?;
     let had_scheduled = matches!(existing, Some(UsageLimitResume::Scheduled { .. }));
     let mut mapping = harness_sessions::mapping(tx, thread_id)?;
-    let had_probe = mapping.has_scheduled_resume();
+    let had_uncancelled_probe =
+        mapping.has_scheduled_resume() && !mapping.is_scheduled_resume_cancelled();
 
     if clear_waiting_for_reset || had_scheduled {
         usage_limit_resumes::clear(tx, thread_id)?;
     }
 
-    if let Some(cmd_id) = mapping.scheduled_resume_command().cloned() {
-        if outbox::take_back(tx, &cmd_id)? {
+    if had_uncancelled_probe && let Some(cmd_id) = mapping.scheduled_resume_command().cloned() {
+        if mapping.is_scheduled_resume_suppressed() {
+            // Already refused by a UsageLimit event and awaiting TurnFinished: mark cancelled
+            // without sending a redundant Interrupt so TurnFinished does not re-arm retries.
+            mapping.cancel_scheduled_resume();
+        } else if outbox::take_back(tx, &cmd_id)? {
             mapping.discard_scheduled_resume();
         } else {
             mapping.cancel_scheduled_resume();
@@ -361,15 +358,14 @@ pub fn cancel(
     if clear_waiting_for_reset {
         mapping.clear_usage_limit();
         threads::set_resets_at(tx, thread_id, None)?;
-        queue::release(tx, thread_id, now)?;
     }
 
-    if had_probe || clear_waiting_for_reset {
+    if had_uncancelled_probe || clear_waiting_for_reset {
         harness_sessions::set_mapping(tx, thread_id, &mapping)?;
         threads::set_state(tx, thread_id, mapping.thread_state())?;
     }
 
-    Ok(had_scheduled || had_probe)
+    Ok(had_scheduled || had_uncancelled_probe)
 }
 
 /// Called from `ingest` when an in-flight scheduled resume probe was refused by the usage limit.
@@ -416,18 +412,35 @@ pub fn fire_due(
     profiles: &ProfileSource,
     now: Timestamp,
 ) -> rusqlite::Result<Option<Timestamp>> {
-    let due = database.read(|connection| usage_limit_resumes::due(connection, now))?;
+    let due = database.read(|connection| {
+        let mut ready = Vec::new();
+        for timer in usage_limit_resumes::due(connection, now)? {
+            let mapping = harness_sessions::mapping(connection, &timer.thread_id)?;
+            if mapping.has_scheduled_resume()
+                || mapping.is_working()
+                || mapping.has_blocking_request()
+            {
+                continue;
+            }
+            ready.push(timer);
+        }
+        Ok(ready)
+    })?;
     for timer in due {
         let thread_id = timer.thread_id;
         let current_profiles = profiles.current();
         database.write(move |tx| fire_one(tx, &thread_id, &current_profiles, now))?;
     }
-    // Find the earliest remaining scheduled timer whose probe is not already in flight.
+    // Find the earliest remaining scheduled timer that isn't already running or blocked on a
+    // live Turn or approval/question; clearing any of those wakes the monitor directly.
     database.read(|connection| {
         let mut next: Option<Timestamp> = None;
         for timer in usage_limit_resumes::all_scheduled(connection)? {
             let mapping = harness_sessions::mapping(connection, &timer.thread_id)?;
-            if mapping.has_scheduled_resume() {
+            if mapping.has_scheduled_resume()
+                || mapping.is_working()
+                || mapping.has_blocking_request()
+            {
                 continue;
             }
             next = Some(next.map_or(timer.resume_at, |cur| cur.min(timer.resume_at)));
@@ -508,7 +521,8 @@ fn fire_one(
     )
 }
 
-fn after(at: Timestamp, delay: Duration) -> Timestamp {
+/// Returns `at + delay`, clamped to the maximum representable [`Timestamp`].
+pub(crate) fn after(at: Timestamp, delay: Duration) -> Timestamp {
     let millis = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
     Timestamp::from_unix_millis(at.unix_millis().saturating_add(millis)).unwrap_or(at)
 }

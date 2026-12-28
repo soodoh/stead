@@ -216,6 +216,12 @@ impl LiveItems {
     fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    fn clear_root(&mut self) {
+        self.plans.root = None;
+        self.todos.root = None;
+        self.context_usage.root = None;
+    }
 }
 
 /// One live item id per scope (root Thread or nested Subagent), JSON-safe because the root
@@ -907,6 +913,13 @@ impl MappingState {
             .is_some_and(|probe| probe.refused || probe.cancelled)
     }
 
+    /// Whether an armed scheduled-resume probe has already been cancelled by the user.
+    pub fn is_scheduled_resume_cancelled(&self) -> bool {
+        self.scheduled_resume
+            .as_ref()
+            .is_some_and(|probe| probe.cancelled)
+    }
+
     /// Discards an armed scheduled-resume probe whose command was taken back before reaching the
     /// Harness (or that was already refused).
     pub fn discard_scheduled_resume(&mut self) {
@@ -1371,7 +1384,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.state.messages.insert(message_id.clone(), open);
             }
             EventKind::AssistantTextDelta { message_id, delta } => {
-                if self.state.is_scheduled_resume_suppressed() {
+                if self.suppresses_current_event() {
                     return;
                 }
                 let open = self.state.messages.get_mut(message_id);
@@ -1379,7 +1392,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.push_if_any(patch);
             }
             EventKind::AssistantMessageFinished { message_id } => {
-                if self.state.is_scheduled_resume_suppressed() {
+                if self.suppresses_current_event() {
                     self.state.messages.remove(message_id);
                     return;
                 }
@@ -1399,7 +1412,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 reasoning_id,
                 delta,
             } => {
-                if self.state.is_scheduled_resume_suppressed() {
+                if self.suppresses_current_event() {
                     return;
                 }
                 let open = self.state.reasoning.get_mut(reasoning_id);
@@ -1407,7 +1420,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.push_if_any(patch);
             }
             EventKind::ReasoningFinished { reasoning_id } => {
-                if self.state.is_scheduled_resume_suppressed() {
+                if self.suppresses_current_event() {
                     self.state.reasoning.remove(reasoning_id);
                     return;
                 }
@@ -1619,7 +1632,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 used_tokens,
                 window_tokens,
             } => {
-                if self.state.is_scheduled_resume_suppressed() {
+                if self.suppresses_current_event() {
                     return;
                 }
                 let scope = self.event.scope.as_ref();
@@ -1645,7 +1658,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     resets_at: resets_at
                         .and_then(|ts| Timestamp::from_unix_millis(ts.unix_millis())),
                 };
-                self.state.usage_limited = true;
+                if !self.state.is_scheduled_resume_cancelled() {
+                    self.state.usage_limited = true;
+                }
                 if let Some(probe) = &mut self.state.scheduled_resume {
                     probe.refused = true;
                     probe.refusal = Some(update.clone());
@@ -1701,7 +1716,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 }
             }
             EventKind::Notice { level, text } => {
-                if self.state.is_scheduled_resume_suppressed() {
+                if self.suppresses_current_event() {
                     return;
                 }
                 self.create(ItemKind::Notice {
@@ -1726,7 +1741,19 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             EventKind::SteerWithdrawalFinished { steer, outcome } => {
                 self.updates.withdrawal_settled = true;
                 match outcome {
-                    WithdrawalOutcome::Withdrawn => self.end_withdrawn(steer),
+                    WithdrawalOutcome::Withdrawn => {
+                        if self
+                            .state
+                            .scheduled_resume
+                            .as_ref()
+                            .is_some_and(|probe| probe.command_id == *steer)
+                        {
+                            let probe = self.state.scheduled_resume.take().expect("checked above");
+                            self.clear_probe_turn_state(Some(&probe.item_id));
+                            return;
+                        }
+                        self.end_withdrawn(steer);
+                    }
                     WithdrawalOutcome::AlreadyRead => {
                         if self.state.accepted.contains_key(steer) {
                             let state = WithdrawalState::TooLate;
@@ -1745,7 +1772,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 cost,
                 speed,
             } => {
-                if self.event.scope.is_none() && !self.state.is_scheduled_resume_suppressed() {
+                if self.event.scope.is_none() && !self.suppresses_current_event() {
                     self.updates.turn_usage = Some(TurnUsageUpdate {
                         turn_id: self.state.turn_id.clone(),
                         input_tokens: *input_tokens,
@@ -2060,10 +2087,18 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 },
             };
             let (item, _) = cut_new_item(item);
-            self.push(EntryBody::Create { item });
-            self.set_status(msg_id, ItemStatus::Completed);
+            self.push_direct(EntryBody::Create { item });
+            self.push_direct(EntryBody::Patch {
+                item_id: msg_id,
+                patch: Patch::SetStatus {
+                    status: ItemStatus::Completed,
+                },
+            });
         }
-        self.set_status(item_id, status);
+        self.push_direct(EntryBody::Patch {
+            item_id,
+            patch: Patch::SetStatus { status },
+        });
     }
 
     fn close_open_items(&mut self) {
@@ -2121,14 +2156,17 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             device_id: None,
             thread_id: None,
         };
-        self.patch(open.item_id, Patch::Resolve { resolution });
+        self.push_direct(EntryBody::Patch {
+            item_id: open.item_id,
+            patch: Patch::Resolve { resolution },
+        });
     }
 
     fn start_turn(&mut self, cause: TurnCause) {
         if self.state.scheduled_resume.is_some() {
             self.state.turn_due = false;
             self.state.last_turn_interrupted = false;
-            self.state.live = LiveItems::default();
+            self.state.live.clear_root();
             self.state.is_stead_turn = true;
             self.state.turn_cause = Some(cause.clone());
             self.state.turn_id = Some(TurnId::new(self.id()));
@@ -2138,8 +2176,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 for item_id in std::mem::take(&mut self.state.echoed) {
                     self.set_turn(item_id);
                 }
-            } else {
-                self.state.echoed.clear();
+            } else if let Some(probe) = &self.state.scheduled_resume {
+                let probe_item = probe.item_id.clone();
+                self.state.echoed.retain(|id| *id != probe_item);
             }
             return;
         }
@@ -2160,9 +2199,20 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
     }
 
-    /// Commits a tentative scheduled-resume probe once real model work starts. Returns `false`
-    /// when the probe was already refused or cancelled so the caller drops the work silently.
+    /// Whether the current event belongs to the main Thread and should be dropped because its
+    /// scheduled-resume probe was already refused or cancelled. Scoped Subagent events are never
+    /// suppressed by the main probe.
+    fn suppresses_current_event(&self) -> bool {
+        self.event.scope.is_none() && self.state.is_scheduled_resume_suppressed()
+    }
+
+    /// Commits a tentative scheduled-resume probe once real unscoped model work starts. Returns
+    /// `false` when the probe was already refused or cancelled so the caller drops the work
+    /// silently. Scoped background Subagent events never commit or get dropped by the main probe.
     fn commit_probe_on_work(&mut self) -> bool {
+        if self.event.scope.is_some() {
+            return true;
+        }
         let Some(probe) = &self.state.scheduled_resume else {
             return true;
         };
@@ -2176,20 +2226,36 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         true
     }
 
-    /// Clears ephemeral Turn state left behind by a silent scheduled-resume probe that never
-    /// committed to the Thread log.
-    fn clear_probe_turn_state(&mut self) {
-        self.state.messages.clear();
-        self.state.reasoning.clear();
-        self.state.tool_calls.clear();
-        self.state.open_requests.clear();
+    /// Clears only the ephemeral root Turn state left behind by an uncommitted scheduled-resume
+    /// probe, leaving any running background Subagent items, tool calls, messages, and open
+    /// requests intact.
+    fn clear_probe_turn_state(&mut self, probe_item_id: Option<&ItemId>) {
         self.state.unconfirmed.clear();
-        self.state.echoed.clear();
-        self.state.live = LiveItems::default();
+        if let Some(probe_item_id) = probe_item_id {
+            self.state.echoed.retain(|id| id != probe_item_id);
+        } else {
+            self.state.echoed.clear();
+        }
+        self.state.live.clear_root();
         self.state.turn_id = None;
         self.state.turn_cause = None;
         self.state.is_stead_turn = false;
         self.state.interrupt_requested = false;
+    }
+
+    /// Settles a refused scheduled-resume probe silently, keeping the Thread in
+    /// `waiting_for_reset` and surfacing the refusal to `ingest`.
+    fn settle_refused_probe(&mut self, probe_item_id: &ItemId, refusal: Option<UsageLimitUpdate>) {
+        self.clear_probe_turn_state(Some(probe_item_id));
+        self.state.usage_limited = true;
+        let refusal = refusal.unwrap_or(UsageLimitUpdate {
+            limit: None,
+            resets_at: None,
+        });
+        self.updates.scheduled_resume = Some(ScheduledResumeEvent::UsageLimited {
+            limit: refusal.limit,
+            resets_at: refusal.resets_at,
+        });
     }
 
     /// Settles `TurnFinished` when a tentative scheduled-resume probe is still active.
@@ -2199,28 +2265,16 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return false;
         };
         if probe.cancelled {
-            self.clear_probe_turn_state();
+            self.clear_probe_turn_state(Some(&probe.item_id));
             return true;
         }
         if probe.refused {
-            self.clear_probe_turn_state();
-            self.state.usage_limited = true;
-            let refusal = probe.refusal.unwrap_or(UsageLimitUpdate {
-                limit: None,
-                resets_at: None,
-            });
-            self.updates.scheduled_resume = Some(ScheduledResumeEvent::UsageLimited {
-                limit: refusal.limit,
-                resets_at: refusal.resets_at,
-            });
+            self.settle_refused_probe(&probe.item_id, probe.refusal);
             return true;
         }
-        self.state.messages.clear();
-        self.state.reasoning.clear();
-        self.state.tool_calls.clear();
         self.state.unconfirmed.clear();
-        self.state.echoed.clear();
-        self.state.live = LiveItems::default();
+        self.state.echoed.retain(|id| id != &probe.item_id);
+        self.state.live.clear_root();
         let log_outcome = self.outcome(outcome);
         self.entries.extend(probe.buffered);
         self.state.usage_limited = false;
@@ -2287,18 +2341,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 // The probe command was kept for the replacement process; preserve it intact.
                 self.state.scheduled_resume = Some(probe);
             } else if probe.cancelled {
-                self.clear_probe_turn_state();
+                self.clear_probe_turn_state(Some(&probe.item_id));
             } else if probe.refused {
-                self.clear_probe_turn_state();
-                self.state.usage_limited = true;
-                let refusal = probe.refusal.unwrap_or(UsageLimitUpdate {
-                    limit: None,
-                    resets_at: None,
-                });
-                self.updates.scheduled_resume = Some(ScheduledResumeEvent::UsageLimited {
-                    limit: refusal.limit,
-                    resets_at: refusal.resets_at,
-                });
+                self.settle_refused_probe(&probe.item_id, probe.refusal);
             } else {
                 // Non-usage-limit launch or process failure during a scheduled resume: flush
                 // buffered entries and fail as usual with no retry.
@@ -2405,7 +2450,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             .map(|probe| probe.cancelled)
         {
             if cancelled {
-                self.state.scheduled_resume = None;
+                let probe = self.state.scheduled_resume.take().expect("checked above");
+                self.clear_probe_turn_state(Some(&probe.item_id));
                 return;
             }
             let again = Command::new(CommandId::new(self.id()), command.body.clone());
@@ -2478,10 +2524,23 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         {
             // The Harness moved on to a newer user/resume_now command after a cancelled probe
             // (for example when Interrupt dropped the probe without emitting TurnFinished).
-            self.state.scheduled_resume = None;
-            self.clear_probe_turn_state();
+            let probe = self.state.scheduled_resume.take().expect("checked above");
+            if self.state.turn_id.is_some() {
+                // `start_turn` already opened the new Turn's `turn_id` while swallowing
+                // `TurnStarted`; keep that live `turn_id` and emit the missing `TurnStarted`
+                // entry before processing the accepted command.
+                let cause = self.state.turn_cause.clone().unwrap_or(TurnCause::Message);
+                self.state.is_stead_turn =
+                    self.state.from_stead.as_ref() == self.state.accepted.get(command_id);
+                if cause.is_message() && !self.state.is_stead_turn {
+                    self.updates.owner_activity = true;
+                }
+                self.create(ItemKind::TurnStarted { cause });
+            } else {
+                self.clear_probe_turn_state(Some(&probe.item_id));
+            }
         }
-        if self.state.is_scheduled_resume_suppressed() {
+        if self.suppresses_current_event() {
             return;
         }
         if let Some(command_id) = command_id
@@ -2624,6 +2683,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     }
 
     fn push(&mut self, body: EntryBody) {
+        if self.event.scope.is_some() {
+            self.push_direct(body);
+            return;
+        }
         let entry = MappedEntry {
             turn_id: self.state.turn_id.clone(),
             body,
@@ -2635,6 +2698,17 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return;
         }
         self.entries.push(entry);
+    }
+
+    /// Appends an entry directly to `self.entries` (never buffering or suppressing into the main
+    /// Thread's tentative scheduled-resume probe), omitting an uncommitted probe's `turn_id`.
+    fn push_direct(&mut self, body: EntryBody) {
+        let turn_id = if self.state.scheduled_resume.is_some() {
+            None
+        } else {
+            self.state.turn_id.clone()
+        };
+        self.entries.push(MappedEntry { turn_id, body });
     }
 
     /// The Subagent id of a Harness scope, assigned when the scope is first seen.

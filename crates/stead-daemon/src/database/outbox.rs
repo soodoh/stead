@@ -180,6 +180,16 @@ pub fn remove(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Result<
     Ok(())
 }
 
+/// Whether [`take_back`] can still remove `command_id` without mutating the outbox.
+pub fn can_take_back(connection: &Connection, command_id: &CommandId) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM outbox
+             WHERE command_id = ?1 AND bytes IS NULL AND NOT given)",
+        )?
+        .query_row([command_id.as_str()], |row| row.get(0))
+}
+
 /// Takes out a command that the Thread's adapter hasn't been given. Returns whether there was one.
 pub fn take_back(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Result<bool> {
     let removed = tx
