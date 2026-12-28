@@ -86,6 +86,8 @@ struct AttachedView {
 enum Attachment {
     /// It is about to be asked for.
     Due,
+    /// Its subscription id was reused after a queued `SubscribeFailed` that has not arrived yet.
+    Refusing,
     Subscribed(SubscriptionId, TerminalSize),
     /// Steady refused, and said why.
     Refused(String),
@@ -144,12 +146,15 @@ impl AttachedView {
     fn subscription(&self) -> Option<SubscriptionId> {
         match self.attachment {
             Attachment::Subscribed(id, _) => Some(id),
-            Attachment::Due | Attachment::Refused(_) => None,
+            Attachment::Due | Attachment::Refusing | Attachment::Refused(_) => None,
         }
     }
 
     fn is_refused(&self) -> bool {
-        matches!(self.attachment, Attachment::Refused(_))
+        matches!(
+            self.attachment,
+            Attachment::Refused(_) | Attachment::Refusing
+        )
     }
 }
 
@@ -343,15 +348,19 @@ impl App {
         shown.retain(|(id, _)| self.index.terminal(id).is_none_or(|it| it.attachable));
         // First, since a Pane that loses the focus may no longer show.
         effects.extend(self.tell_focus());
+        let mut unsubscribed = Vec::new();
         self.terminals.views.retain(|id, view| {
             let is_shown = shown.iter().any(|(it, _)| it == id);
             // One that is due gets its subscription first, so that it can be ended.
             if is_shown || matches!(view.attachment, Attachment::Due) {
                 return true;
             }
-            effects.extend(view.subscription().map(Effect::Unsubscribe));
+            unsubscribed.extend(view.subscription());
             false
         });
+        for id in unsubscribed {
+            effects.push(self.unsubscribe(id));
+        }
         for (id, size) in shown {
             if let Some(view) = self.terminals.views.get_mut(&id) {
                 if let Attachment::Subscribed(subscription_id, its_size) = &mut view.attachment
@@ -436,25 +445,57 @@ impl App {
         }
     }
 
+    /// Detaches the View holding `id` so its id can go to a new subscription while waiting for
+    /// the queued `SubscribeFailed`.
+    pub(super) fn retire_terminal_subscription(
+        &mut self,
+        id: SubscriptionId,
+    ) -> Option<TerminalId> {
+        let (terminal, view) = self.terminals.by_subscription(id)?;
+        let terminal = terminal.clone();
+        view.attachment = Attachment::Refusing;
+        view.mirror = None;
+        Some(terminal)
+    }
+
     /// Takes Steady's refusal to attach a View, if it is about one.
     pub(super) fn attach_refused(&mut self, id: SubscriptionId, error: &RequestError) -> bool {
-        let Some((terminal, view)) = self.terminals.by_subscription(id) else {
+        let Some((terminal, _)) = self.terminals.by_subscription(id) else {
             return false;
         };
-        view.attachment = Attachment::Refused(error.message.clone());
-        view.mirror = None;
+        let terminal = terminal.clone();
+        self.mark_refused(&terminal, error);
+        true
+    }
+
+    /// Applies a queued `SubscribeFailed` to a View retired when its subscription id was reused,
+    /// if that View has not already been replaced or removed.
+    pub(super) fn retire_refused(&mut self, terminal: &TerminalId, error: &RequestError) {
+        let is_refusing = self
+            .terminals
+            .views
+            .get(terminal)
+            .is_some_and(|view| matches!(view.attachment, Attachment::Refusing));
+        if is_refusing {
+            self.mark_refused(terminal, error);
+        }
+    }
+
+    fn mark_refused(&mut self, terminal: &TerminalId, error: &RequestError) {
+        if let Some(view) = self.terminals.views.get_mut(terminal) {
+            view.attachment = Attachment::Refused(error.message.clone());
+            view.mirror = None;
+        }
         // It ended before the index could tell of it.
         if error.code == ErrorCode::UnknownTerminal {
-            let terminal = terminal.clone();
             let full = self.full_screen.as_ref();
             let popup = self.terminal_popup.as_ref();
-            if full.is_some_and(|full| full.terminal == terminal) {
+            if full.is_some_and(|full| full.terminal == *terminal) {
                 self.close_full_screen();
-            } else if popup.and_then(|popup| popup.terminal()) == Some(&terminal) {
+            } else if popup.and_then(|popup| popup.terminal()) == Some(terminal) {
                 self.forget_terminal_popup();
             }
         }
-        true
     }
 
     /// Has what was refused tried again: another Steady may answer now.
