@@ -1294,8 +1294,8 @@ fn link_frame_with_same_batch_disconnect_replays_on_reconnect() {
 #[test]
 fn mid_turn_widening_exiting_holder_signals_stopping_and_never_escalates() {
     let delegate_calls = Arc::new(AtomicUsize::new(0));
-    let observed_stopping = Arc::new(AtomicBool::new(false));
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
     let mut registry = v1_registry();
     {
         let delegate_calls = Arc::clone(&delegate_calls);
@@ -1308,8 +1308,8 @@ fn mid_turn_widening_exiting_holder_signals_stopping_and_never_escalates() {
         );
     }
     {
-        let observed_stopping = Arc::clone(&observed_stopping);
         let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let stopped_tx = std::sync::Mutex::new(Some(stopped_tx));
         registry.set_handler(
             "thread_read",
             fn_handler(move |ctx, _| {
@@ -1319,10 +1319,15 @@ fn mid_turn_widening_exiting_holder_signals_stopping_and_never_escalates() {
                 let deadline = std::time::Instant::now() + PATIENCE;
                 while std::time::Instant::now() < deadline {
                     if ctx.stopping.load(Ordering::Acquire) {
-                        observed_stopping.store(true, Ordering::SeqCst);
+                        if let Some(tx) = stopped_tx.lock().unwrap().take() {
+                            let _ = tx.send(true);
+                        }
                         return ToolResult::error("stopped");
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if let Some(tx) = stopped_tx.lock().unwrap().take() {
+                    let _ = tx.send(false);
                 }
                 ToolResult::text("timed-out-waiting-for-stop")
             }),
@@ -1430,10 +1435,16 @@ fn mid_turn_widening_exiting_holder_signals_stopping_and_never_escalates() {
         session.process.is_none().then_some(())
     });
 
+    // Must observe stopping=true from the holder exit itself (before shutting down Steady).
     assert!(
-        observed_stopping.load(Ordering::SeqCst),
+        stopped_rx
+            .recv_timeout(PATIENCE)
+            .expect("in-flight worker finished after holder exit"),
         "in-flight worker must observe stopping=true when the holder exits"
     );
+
+    // Join Steady's runner and every MCP worker before asserting delegate_task never ran.
+    let _thread_id = thread.stop_with(steady);
     assert_eq!(
         delegate_calls.load(Ordering::SeqCst),
         0,
