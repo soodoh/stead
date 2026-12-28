@@ -70,12 +70,13 @@ fn idle(subagent: &str, response: &str) -> Value {
     message("system", &text)
 }
 
+fn stopped_text(reason: &str) -> String {
+    format!("[Notice] All your subagents and background tasks have been stopped due to {reason}.")
+}
+
 /// What agy writes when it starts again, or when the user stopped everything.
 fn stopped(reason: &str) -> Value {
-    let text = format!(
-        "[Notice] All your subagents and background tasks have been stopped due to {reason}."
-    );
-    message("system", &text)
+    message("system", &stopped_text(reason))
 }
 
 fn start_subagent() -> [Value; 2] {
@@ -192,6 +193,39 @@ fn a_message_during_a_turn_belongs_to_it() {
     assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
 }
 
+fn notices(events: &[EventKind]) -> Vec<EventKind> {
+    events
+        .iter()
+        .filter(|event| matches!(event, EventKind::Notice { .. }))
+        .cloned()
+        .collect()
+}
+
+fn assert_clean_second_turn(events: &[EventKind]) -> usize {
+    let second_turn = events
+        .iter()
+        .rposition(|event| {
+            *event
+                == EventKind::TurnStarted {
+                    cause: TurnCause::Message,
+                }
+        })
+        .unwrap();
+    assert!(matches!(
+        events[second_turn + 1],
+        EventKind::UserMessage { .. }
+    ));
+    // What the stopped process was doing ends with its Turn.
+    let ends = |event: &EventKind| {
+        matches!(
+            event,
+            EventKind::ToolCallFinished { .. } | EventKind::SubagentFinished { .. }
+        )
+    };
+    assert!(!events[second_turn..].iter().any(ends));
+    second_turn
+}
+
 /// The notice that everything was stopped comes right after the first prompt that the new process
 /// got, and is all that tells this prompt from one sent during the Turn.
 #[test]
@@ -221,27 +255,7 @@ fn a_prompt_after_agy_was_killed_starts_its_own_turn() {
                     Some(TurnOutcome::Completed)
                 ]
             );
-            let second_turn = events
-                .iter()
-                .rposition(|event| {
-                    *event
-                        == EventKind::TurnStarted {
-                            cause: TurnCause::Message,
-                        }
-                })
-                .unwrap();
-            assert!(matches!(
-                events[second_turn + 1],
-                EventKind::UserMessage { .. }
-            ));
-            // What the killed process was doing ends with its Turn.
-            let ends = |event: &EventKind| {
-                matches!(
-                    event,
-                    EventKind::ToolCallFinished { .. } | EventKind::SubagentFinished { .. }
-                )
-            };
-            assert!(!events[second_turn..].iter().any(ends));
+            assert_clean_second_turn(&events);
         }
     }
 }
@@ -262,8 +276,9 @@ fn a_stop_notice_before_a_prompt_interrupts_the_turn() {
             &["user force cancellation"][..],
             &["user force cancellation", "server restart"],
         ] {
-            let notices: Vec<Value> = reasons.iter().map(|reason| stopped(reason)).collect();
-            let events = events(&[&[user()], work, &notices, &[user(), answer("Done.")]].concat());
+            let stop_records: Vec<Value> = reasons.iter().map(|reason| stopped(reason)).collect();
+            let events =
+                events(&[&[user()], work, &stop_records, &[user(), answer("Done.")]].concat());
             assert_eq!(
                 turns(&events),
                 [
@@ -273,15 +288,7 @@ fn a_stop_notice_before_a_prompt_interrupts_the_turn() {
                     Some(TurnOutcome::Completed),
                 ]
             );
-            let second_turn = events
-                .iter()
-                .rposition(|event| {
-                    *event
-                        == EventKind::TurnStarted {
-                            cause: TurnCause::Message,
-                        }
-                })
-                .unwrap();
+            let second_turn = assert_clean_second_turn(&events);
             let first_end = events
                 .iter()
                 .position(|event| {
@@ -296,36 +303,13 @@ fn a_stop_notice_before_a_prompt_interrupts_the_turn() {
                 .iter()
                 .map(|reason| EventKind::Notice {
                     level: NoticeLevel::Info,
-                    text: format!(
-                        "[Notice] All your subagents and background tasks have been stopped due to {reason}."
-                    ),
+                    text: stopped_text(reason),
                 })
-                .collect();
-            let first_turn_notices: Vec<EventKind> = events[..first_end]
-                .iter()
-                .filter(|event| matches!(event, EventKind::Notice { .. }))
-                .cloned()
                 .collect();
             // The first stop notice ends Turn 1 immediately (no lookahead); any consecutive stop
             // notice sits between Turn 1 and Turn 2 rather than inside Turn 2.
-            assert_eq!(first_turn_notices, &expected_notices[..1]);
-            let before_second_turn: Vec<EventKind> = events[..second_turn]
-                .iter()
-                .filter(|event| matches!(event, EventKind::Notice { .. }))
-                .cloned()
-                .collect();
-            assert_eq!(before_second_turn, expected_notices);
-            assert!(matches!(
-                events[second_turn + 1],
-                EventKind::UserMessage { .. }
-            ));
-            let ends = |event: &EventKind| {
-                matches!(
-                    event,
-                    EventKind::ToolCallFinished { .. } | EventKind::SubagentFinished { .. }
-                )
-            };
-            assert!(!events[second_turn..].iter().any(ends));
+            assert_eq!(notices(&events[..first_end]), &expected_notices[..1]);
+            assert_eq!(notices(&events[..second_turn]), expected_notices);
         }
     }
 }

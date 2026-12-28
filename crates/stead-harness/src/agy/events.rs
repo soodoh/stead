@@ -38,7 +38,7 @@ pub(super) struct Mapper<'a> {
     completed_by_message: BTreeSet<SubagentScope>,
     /// Whether the preceding `UserInput` already ended the previous Turn using trailing stop
     /// notice(s) in the current run of `SystemMessage` records.
-    after_stop_prompt: bool,
+    stop_handled_by_prompt: bool,
     usage: Usage,
     /// The anchor and time of the current record's events.
     anchor: Option<Anchor>,
@@ -72,7 +72,7 @@ impl<'a> Mapper<'a> {
             subagents: BTreeSet::new(),
             running: BTreeSet::new(),
             completed_by_message: BTreeSet::new(),
-            after_stop_prompt: false,
+            stop_handled_by_prompt: false,
             usage: Usage::default(),
             anchor: None,
             timestamp: None,
@@ -85,7 +85,7 @@ impl<'a> Mapper<'a> {
         self.anchor = Some(anchor(record.step_index));
         self.timestamp = happened_at(&record);
         if record.kind != RecordKind::SystemMessage {
-            self.after_stop_prompt = false;
+            self.stop_handled_by_prompt = false;
         }
         self.fail_calls_without_result(&record);
         match record.kind {
@@ -93,7 +93,7 @@ impl<'a> Mapper<'a> {
                 if is_first_after_stop(later) {
                     self.stop_subagents(|_| true);
                     self.finish_turn(TurnOutcome::Interrupted);
-                    self.after_stop_prompt = true;
+                    self.stop_handled_by_prompt = true;
                 }
                 self.user_message(user_request(&record.content));
             }
@@ -334,14 +334,15 @@ impl<'a> Mapper<'a> {
         } else if self.scope.is_some() && is_conversation(sender) {
             // The conversation that started this one, giving it its task.
             self.user_message(text);
-        } else if stops_everything(sender, text) {
-            self.stop_subagents(|_| true);
+        } else {
+            let is_stop = stops_everything(sender, text);
+            if is_stop {
+                self.stop_subagents(|_| true);
+            }
             self.notice(NoticeLevel::Info, text);
-            if !self.after_stop_prompt {
+            if is_stop && !self.stop_handled_by_prompt {
                 self.finish_turn(TurnOutcome::Interrupted);
             }
-        } else {
-            self.notice(NoticeLevel::Info, text);
         }
     }
 

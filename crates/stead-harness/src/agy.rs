@@ -27,9 +27,9 @@
 //! - **A Turn** ends when agy answers and no Subagent is running, or when the user cancels a step.
 //!   When agy was killed, or the user stopped everything, it ends as interrupted when agy notes
 //!   with the next prompt that everything was stopped (before that prompt when a Subagent's
-//!   report was waiting, or right after it otherwise). Until then the Turn has no end, as while
-//!   agy is still working. The end of Background work can wake agy after its answer, which starts
-//!   another Turn.
+//!   report was waiting after a cancel, or right after it otherwise). Until then the Turn has no
+//!   end, as while agy is still working. The end of Background work can wake agy after its
+//!   answer, which starts another Turn.
 //! - **A message** from another conversation is the user's message only in a Subagent's own
 //!   conversation, where it is the task. Elsewhere it is the report of a Subagent or a notice.
 //!   Agy's `sender=system` Subagent idle reports finish the Subagent; its other messages are
