@@ -192,6 +192,13 @@ impl JournalStore for MemoryTx {
         Ok(())
     }
 
+    fn remove_clock_reads(&mut self, run: &RunId, after: &str) -> Result<(), Self::Error> {
+        if let Some(reads) = self.clock.get_mut(run) {
+            reads.retain(|key, _| key.after.as_deref() != Some(after));
+        }
+        Ok(())
+    }
+
     fn pool_places(&mut self, pool: &str) -> Result<Vec<PoolPlace>, Self::Error> {
         Ok(self.pools.get(pool).cloned().unwrap_or_default())
     }

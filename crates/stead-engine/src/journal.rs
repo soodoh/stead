@@ -43,6 +43,8 @@ pub trait JournalStore {
     fn clock_reads(&mut self, run: &RunId) -> Result<Vec<ClockRead>, Self::Error>;
     /// Writes a clock or random value, by its Run and [`ClockRead::key`].
     fn put_clock_read(&mut self, run: &RunId, read: &ClockRead) -> Result<(), Self::Error>;
+    /// Deletes a Run's values whose [`ClockKey::after`] is this call.
+    fn remove_clock_reads(&mut self, run: &RunId, after: &str) -> Result<(), Self::Error>;
 
     /// Reads the places in a Pool, held and waited for, in the order they were first written.
     fn pool_places(&mut self, pool: &str) -> Result<Vec<PoolPlace>, Self::Error>;
@@ -134,7 +136,10 @@ pub enum CallOutcome {
     Failed {
         /// The error, which replay throws again.
         error: JsError,
-        /// Whether it paused the Run. The next replay then runs the call again.
+        /// The failed calls whose errors it was made from. A retry runs them again, too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        calls: Vec<String>,
+        /// Whether the next replay runs the call again, because the failure paused the Run.
         retry: bool,
     },
 }

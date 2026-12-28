@@ -26,7 +26,7 @@ use crate::strip::{MappedStack, StackFrame};
 
 mod run;
 
-pub(crate) use run::{Event, HostCall, JsRun, Request, RunObserver, Uncaught};
+pub(crate) use run::{Event, HostCall, JsRun, Request, RunObserver, Thrown};
 
 const STEAD_INTERNAL_MODULE: &str = "stead:internal";
 const STEAD_INTERNAL_SOURCE: &str = include_str!("stead.js");
@@ -142,10 +142,20 @@ impl RecordedModuleError {
     }
 }
 
-/// Tracks promises that rejected without a handler during module evaluation.
+/// A promise that rejected without a handler.
+struct UnhandledRejection {
+    promise: Persistent<Value<'static>>,
+    reason: Persistent<Value<'static>>,
+    /// The Step whose code was running.
+    step: Option<String>,
+}
+
+/// Tracks promises that rejected without a handler.
 #[derive(Default)]
 struct UnhandledRejections {
-    pending: Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)>,
+    pending: Vec<UnhandledRejection>,
+    /// The Step whose code is running, if a Run's is.
+    step: Option<String>,
 }
 
 impl UnhandledRejections {
@@ -157,8 +167,9 @@ impl UnhandledRejections {
         handled: bool,
     ) {
         if handled {
-            if let Some(pos) = self.pending.iter().position(|(saved_promise, _)| {
-                saved_promise
+            if let Some(pos) = self.pending.iter().position(|rejection| {
+                rejection
+                    .promise
                     .clone()
                     .restore(ctx)
                     .is_ok_and(|p| p == promise)
@@ -166,18 +177,26 @@ impl UnhandledRejections {
                 self.pending.remove(pos);
             }
         } else {
-            self.pending.push((
-                Persistent::save(ctx, promise),
-                Persistent::save(ctx, reason),
-            ));
+            self.pending.push(UnhandledRejection {
+                promise: Persistent::save(ctx, promise),
+                reason: Persistent::save(ctx, reason),
+                step: self.step.clone(),
+            });
         }
     }
 
-    fn take_first(&mut self) -> Option<Persistent<Value<'static>>> {
-        self.pending.drain(..).next().map(|(_, reason)| reason)
+    fn take_first(&mut self) -> Option<UnhandledRejection> {
+        self.pending.drain(..).next()
     }
 
-    fn take_all(&mut self) -> Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)> {
+    /// Takes the rejections of one Step's code, in order.
+    fn take_step(&mut self, step: &str) -> Vec<UnhandledRejection> {
+        self.pending
+            .extract_if(.., |rejection| rejection.step.as_deref() == Some(step))
+            .collect()
+    }
+
+    fn take_all(&mut self) -> Vec<UnhandledRejection> {
         std::mem::take(&mut self.pending)
     }
 }
@@ -441,11 +460,11 @@ async fn run_entry<H: ModuleHost + 'static>(
     }
 
     let first_unhandled = unhandled.0.borrow_mut().take_first();
-    if let Some(reason) = first_unhandled {
+    if let Some(first) = first_unhandled {
         let err = ctx
             .with(|ctx| {
                 let eval = EvalCtx::new(&ctx, host, recorded);
-                match reason.restore(&ctx) {
+                match first.reason.restore(&ctx) {
                     Ok(val) => eval.map_thrown_value(val),
                     Err(err) => EngineError::Runtime(err.to_string()),
                 }

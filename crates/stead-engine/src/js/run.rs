@@ -44,25 +44,29 @@ pub(crate) enum Request {
     /// It made a durable call. Its name is new in this Run.
     Call { name: String },
     /// It made a host call from a Step or `onEnd`.
-    HostCall { id: u32, call: HostCall },
+    HostCall {
+        id: u32,
+        step: Option<String>,
+        call: HostCall,
+    },
     /// A Step's function ended.
     StepEnded {
         name: String,
-        result: Result<Option<JsonValue>, JsError>,
+        result: Result<Option<JsonValue>, Thrown>,
     },
     /// The body, or `onEnd`, ended.
-    CodeEnded(Result<Option<JsonValue>, Uncaught>),
+    CodeEnded(Result<Option<JsonValue>, Thrown>),
 }
 
-/// An error that the body or `onEnd` didn't catch.
+/// An error that the body, `onEnd` or a Step's function threw.
 #[derive(Clone)]
-pub(crate) struct Uncaught {
+pub(crate) struct Thrown {
     pub(crate) error: JsError,
-    /// The durable calls that threw it, or an error it was made from.
+    /// The durable calls that threw it, or an error it names as its cause.
     pub(crate) calls: Vec<String>,
 }
 
-impl From<JsError> for Uncaught {
+impl From<JsError> for Thrown {
     fn from(error: JsError) -> Self {
         Self {
             error,
@@ -198,18 +202,46 @@ impl<H: ModuleHost + 'static> JsRun<H> {
     }
 
     /// Looks for an error that a promise was rejected with and that nothing has handled. If there is
-    /// one, the code ends with it.
+    /// one, the code ends with it, and the Step whose code it was counts as failed.
     pub(crate) async fn end_with_unhandled(&self) -> Result<Vec<Request>, EngineError> {
-        let reason = self.realm.unhandled.0.borrow_mut().take_first();
-        if let Some(reason) = reason {
-            self.with_events(|eval, events| {
-                let reason = eval.catch(reason.restore(eval.ctx))?;
-                let end: Function<'_> = eval.catch(events.get("endWithError"))?;
-                eval.catch(end.call::<_, ()>((reason,)))
-            })
-            .await?;
+        let first = self.realm.unhandled.0.borrow_mut().take_first();
+        let Some(first) = first else {
+            return Ok(Vec::new());
+        };
+        self.with_events(|eval, events| {
+            let reason = eval.catch(first.reason.restore(eval.ctx))?;
+            let end: Function<'_> = eval.catch(events.get("endWithError"))?;
+            eval.catch(end.call::<_, ()>((reason,)))
+        })
+        .await?;
+        let mut requests = self.outbox.take();
+        for request in &mut requests {
+            if let Request::CodeEnded(Err(thrown)) = request {
+                thrown.calls.extend(first.step.clone());
+            }
         }
-        Ok(self.outbox.take())
+        Ok(requests)
+    }
+
+    /// Takes the errors that nothing has handled in a Step's code, and returns the first.
+    pub(crate) async fn take_unhandled_in(
+        &self,
+        step: &str,
+    ) -> Result<Option<Thrown>, EngineError> {
+        let rejections = self.realm.unhandled.0.borrow_mut().take_step(step);
+        let Some(first) = rejections.into_iter().next() else {
+            return Ok(None);
+        };
+        self.with_events(|eval, events| {
+            let reason = eval.catch(first.reason.restore(eval.ctx))?;
+            let fail: Function<'_> = eval.catch(events.get("failStep"))?;
+            eval.catch(fail.call::<_, ()>((step, reason)))
+        })
+        .await?;
+        match self.outbox.borrow_mut().pop() {
+            Some(Request::StepEnded { result, .. }) => Ok(result.err()),
+            _ => Ok(None),
+        }
     }
 
     async fn with_events<T>(
@@ -260,17 +292,23 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
         }
     };
 
+    bridge.set("enter", {
+        let unhandled = Rc::clone(&realm.unhandled.0);
+        Func::from(move |step: Option<String>| unhandled.borrow_mut().step = step)
+    })?;
     bridge.set("call", {
         let send = send.clone();
         Func::from(move |name: String| send(Request::Call { name }))
     })?;
     bridge.set("callHost", {
         let send = send.clone();
-        Func::from(move |ctx: Ctx<'js>, id: u32, json: String| {
-            let call = from_json(&ctx, &json)?;
-            send(Request::HostCall { id, call });
-            rquickjs::Result::Ok(())
-        })
+        Func::from(
+            move |ctx: Ctx<'js>, id: u32, step: Option<String>, json: String| {
+                let call = from_json(&ctx, &json)?;
+                send(Request::HostCall { id, step, call });
+                rquickjs::Result::Ok(())
+            },
+        )
     })?;
     bridge.set("stepReturned", {
         let send = send.clone();
@@ -284,8 +322,13 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
         let send = send.clone();
         let describe = describe.clone();
         Func::from(
-            move |ctx: Ctx<'js>, name: String, error: Value<'js>, journaled: Option<String>| {
-                let result = Err(describe(&ctx, error, journaled));
+            move |ctx: Ctx<'js>,
+                  name: String,
+                  error: Value<'js>,
+                  journaled: Option<String>,
+                  calls: Vec<String>| {
+                let error = describe(&ctx, error, journaled);
+                let result = Err(Thrown { error, calls });
                 send(Request::StepEnded { name, result });
             },
         )
@@ -305,7 +348,7 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
                   journaled: Option<String>,
                   calls: Vec<String>| {
                 let error = describe(&ctx, error, journaled);
-                send(Request::CodeEnded(Err(Uncaught { error, calls })));
+                send(Request::CodeEnded(Err(Thrown { error, calls })));
             },
         )
     })?;

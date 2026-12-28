@@ -1382,3 +1382,275 @@ export default workflow("example", {{}}, async (payload: any) => {{ {body} }});"
         assert!(error.contains("example.ts:2:"), "{body}: {error}");
     }
 }
+
+/// Runs a body whose programs in `failing` fail, which has to pause the Run. Then they work, and
+/// the Run has to complete within `resumes` drives. Returns its result and every program that ran.
+async fn recover(body: &str, failing: &'static [&'static str], resumes: usize) -> (Value, String) {
+    let steady = Steady::new();
+    steady.host.script_exec(move |request| async move {
+        let name = request.args.concat();
+        if failing.contains(&name.as_str()) {
+            return Err(HostError::new(format!("{name} broke")));
+        }
+        if name == "slow" {
+            polls(4).await;
+        }
+        Ok(printed(&name))
+    });
+    let id = steady.start(&load_body(body).await, json!(null)).await;
+    // The programs stay broken for one resume, too.
+    for _ in 0..2 {
+        assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    }
+    steady
+        .host
+        .script_exec(|request| async move { Ok(printed(&request.args.concat())) });
+    let mut state = RunState::Paused;
+    for _ in 0..resumes {
+        state = steady.engine.drive(&id).await.unwrap();
+        if state != RunState::Paused {
+            break;
+        }
+    }
+    let run = steady.run(&id).await;
+    assert_eq!(state, RunState::Completed, "{:?}", run.error);
+    (run.result.unwrap(), steady.printed().join(" "))
+}
+
+#[tokio::test]
+async fn a_new_error_after_a_later_call_retries_the_failed_one() {
+    let (result, ran) = recover(
+        r#"
+        try {
+            await step("push", {}, () => exec("print", ["push"]));
+        } catch (error: any) {
+            await step("cleanup", {}, () => exec("print", ["cleanup"]));
+            throw new Error(`push: ${error.message}`);
+        }
+        return "pushed";
+        "#,
+        &["push"],
+        1,
+    )
+    .await;
+    assert_eq!(result, json!("pushed"));
+    assert_eq!(ran, "push cleanup push push");
+}
+
+#[tokio::test]
+async fn failures_that_all_settled_collected_are_retried() {
+    let body = r#"
+        const go = (name: string) => step(name, {}, () => exec("print", [name]));
+        const results = await Promise.allSettled([go("a"), go("slow")]);
+        if (results.some((result) => result.status === "rejected")) {
+            throw new Error("some failed");
+        }
+        return results.length;
+    "#;
+    let (result, ran) = recover(body, &["a"], 1).await;
+    assert_eq!(result, json!(2));
+    assert_eq!(ran, "a slow a a");
+    let (_, ran) = recover(body, &["a", "slow"], 1).await;
+    assert_eq!(ran, "a slow a slow a slow");
+}
+
+#[tokio::test]
+async fn a_step_that_failed_with_another_calls_error_retries_both() {
+    let (result, ran) = recover(
+        r#"
+        const download = step("download", {}, () => exec("print", ["download"]));
+        const unpack = step("unpack", {}, async () => { await download; });
+        await step("process", {}, async () => {
+            try { await unpack; } catch (cause) { throw new Error("no input", { cause }); }
+        });
+        return "processed";
+        "#,
+        &["download"],
+        1,
+    )
+    .await;
+    assert_eq!(result, json!("processed"));
+    assert_eq!(ran, "download download download");
+}
+
+/// Nothing links these errors to the call that really failed.
+#[tokio::test]
+async fn a_call_that_fails_again_after_a_retry_retries_earlier_failures_too() {
+    let (result, ran) = recover(
+        r#"
+        let built = true;
+        try {
+            await step("build", {}, () => exec("print", ["build"]));
+        } catch {
+            built = false;
+        }
+        await step("check", {}, () => { if (!built) throw new Error("nothing to check"); });
+        return "checked";
+        "#,
+        &["build"],
+        1,
+    )
+    .await;
+    assert_eq!(result, json!("checked"));
+    assert_eq!(ran, "build build");
+}
+
+#[tokio::test]
+async fn a_step_fails_with_the_host_calls_it_did_not_wait_for() {
+    for floating in [
+        r#"exec("print", ["x"]);"#,
+        r#"exec("print", ["x"]).then(() => 1);"#,
+        r#"(async () => { await exec("print", ["first"]); await exec("print", ["x"]); })();"#,
+        r#"quick.then(() => exec("print", ["x"])); return exec("print", ["slow"]);"#,
+    ] {
+        let body = format!(
+            r#"
+            const quick = step("quick", {{}}, () => 1);
+            await step("a", {{}}, () => {{ {floating} }});
+            return "done";
+            "#
+        );
+        let (result, ran) = recover(&body, &["x"], 1).await;
+        assert_eq!(result, json!("done"));
+        assert_eq!(ran.matches('x').count(), 3, "{floating}: {ran}");
+    }
+
+    // The workflow can handle that failure like any other.
+    let result = result_of(
+        r#"
+        try {
+            await step("a", {}, () => { exec("print", []).then(() => { throw new Error("late"); }); });
+        } catch (error: any) {
+            return error.message;
+        }
+        "#,
+    )
+    .await;
+    assert_eq!(result, json!("late"));
+}
+
+#[tokio::test]
+async fn a_body_that_lost_a_failed_call_retries_it() {
+    let (result, ran) = recover(
+        r#"
+        return await new Promise((resolve) => {
+            step("lost", {}, async () => (await exec("print", ["lost"])).stdout).then(resolve);
+        });
+        "#,
+        &["lost"],
+        1,
+    )
+    .await;
+    assert_eq!(result, json!("lost"));
+    assert_eq!(ran, "lost lost lost");
+}
+
+#[tokio::test]
+async fn an_error_in_on_end_keeps_the_failures_the_body_handled() {
+    let steady = Steady::new();
+    steady
+        .host
+        .script_exec(|_| async { Err(HostError::new("offline")) });
+    let folder = load(
+        r#"import { workflow, step, exec } from "stead";
+export default workflow("example", {
+    async onEnd() {
+        const clean = step("clean", {}, () => exec("print", ["clean"]));
+        if ((await Promise.allSettled([clean]))[0].status === "rejected") throw new Error("not clean");
+    },
+}, async () => {
+    try { await step("merge", {}, () => exec("print", ["merge"])); } catch { return "commented"; }
+});"#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "not clean");
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&id).await.result, Some(json!("commented")));
+    assert_eq!(steady.printed(), ["merge", "clean", "clean"]);
+}
+
+#[tokio::test]
+async fn a_retried_call_drops_the_clock_values_read_after_its_failure() {
+    let steady = Steady::new();
+    steady
+        .host
+        .script_exec(|_| async { Err(HostError::new("offline")) });
+    let folder = load_body(
+        r#"
+        const started = Date.now();
+        try {
+            await step("a", {}, () => exec("print", ["a"]));
+        } catch (error) {
+            Date.now();
+            throw error;
+        }
+        return [started, Date.now()];
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    let started = steady.host.now();
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    steady.host.advance(Duration::from_secs(3600));
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.run(&id).await.result,
+        Some(json!([started, started + 3_600_000]))
+    );
+}
+
+#[tokio::test]
+async fn an_awaited_thenable_runs_where_it_is_awaited() {
+    let steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let name = request.args.concat();
+        if name == "slow" {
+            polls(8).await;
+        }
+        Ok(printed(&name))
+    });
+    let folder = load_body(
+        r#"
+        const first = step("first", {}, () => exec("print", ["slow"]));
+        const lazy = () => ({ then(resolve: any) { resolve(exec("print", ["lazy"])); } });
+        const second = step("second", {}, async () => { await first; await lazy(); });
+        // The body then goes on after "second" when "first" ends, before `lazy` is called.
+        await step("quick", {}, () => 1);
+        await first;
+        await second;
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    let state = steady.engine.drive(&id).await.unwrap();
+    let error = steady.run(&id).await.error;
+    assert_eq!(state, RunState::Completed, "{error:?}");
+    assert_eq!(steady.printed(), ["slow", "lazy"]);
+}
+
+#[tokio::test]
+async fn a_step_whose_code_fails_after_its_end_runs_again() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        const download = step("download", {}, () => exec("print", ["download"]));
+        // Not awaited, so the Step ends before the download does, and can't make calls any more.
+        await step("a", {}, () => { download.then(() => exec("print", ["x"])); });
+        return "done";
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(
+        steady.error(&id).await,
+        "exec() can only be called inside a Step or onEnd"
+    );
+    assert_eq!(steady.printed(), ["download"]);
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.printed(), ["download", "x"]);
+}

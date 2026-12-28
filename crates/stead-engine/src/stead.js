@@ -208,6 +208,13 @@ function createRun(bridge) {
 	// `name` and whether it is still `open`. Code can stop at an await or register a callback, and
 	// run on after other code did, so both restore the scope they were made in.
 	let scope = LOADING;
+
+	// Steady keeps the Step's name with every rejected promise that nothing handles.
+	function enter(next) {
+		scope = next;
+		bridge?.enter(next.name);
+	}
+
 	// The name of the durable call that ended last. Calls end in the same order in a replay.
 	let after;
 	const usedNames = new Set();
@@ -220,15 +227,16 @@ function createRun(bridge) {
 	let workflow;
 
 	function inScope(callback) {
-		if (typeof callback !== "function") {
-			return callback;
-		}
 		const own = scope;
 		return (...args) => {
-			scope = own;
+			enter(own);
 			return callback(...args);
 		};
 	}
+
+	const passOn = (error) => {
+		throw error;
+	};
 
 	function installScopes() {
 		const { then } = Promise.prototype;
@@ -239,7 +247,11 @@ function createRun(bridge) {
 				writable: true,
 			});
 		define(Promise.prototype, "then", function (onFulfilled, onRejected) {
-			return then.call(this, inScope(onFulfilled), inScope(onRejected));
+			return then.call(
+				this,
+				typeof onFulfilled === "function" ? inScope(onFulfilled) : undefined,
+				inScope(typeof onRejected === "function" ? onRejected : passOn),
+			);
 		});
 		const { queueMicrotask } = globalThis;
 		define(globalThis, "queueMicrotask", (callback) =>
@@ -248,17 +260,26 @@ function createRun(bridge) {
 		// It awaits on its own before it calls back.
 		delete Array.fromAsync;
 
+		// QuickJS calls the `then` of an object that isn't a Promise in a job of its own. This only
+		// covers an awaited one: one that a promise is resolved with runs in whatever scope is left.
+		const settled = (value) =>
+			value instanceof Promise || typeof value?.then !== "function"
+				? Promise.resolve(value)
+				: Promise.resolve().then(
+						() => new Promise((resolve, reject) => value.then(resolve, reject)),
+					);
+
 		// The engine wraps every `await x` as `__steadResume(await __steadSuspend(x))`.
 		define(globalThis, "__steadSuspend", (awaited) => {
 			const own = scope;
 			return then.call(
-				Promise.resolve(awaited),
+				settled(awaited),
 				(value) => ({ own, value }),
 				(error) => ({ own, error, threw: true }),
 			);
 		});
 		define(globalThis, "__steadResume", ({ own, value, error, threw }) => {
-			scope = own;
+			enter(own);
 			if (threw) {
 				throw error;
 			}
@@ -283,7 +304,7 @@ function createRun(bridge) {
 		}
 		usedNames.add(name);
 		return new Promise((resolve, reject) => {
-			calls.set(name, { ...call, resolve, reject });
+			calls.set(name, { ...call, scope, resolve, reject });
 			bridge.call(name);
 		});
 	}
@@ -295,8 +316,8 @@ function createRun(bridge) {
 		}
 		return new Promise((resolve, reject) => {
 			const id = nextHostCall++;
-			hostCalls.set(id, { resolve, reject });
-			bridge.callHost(id, toJson(request));
+			hostCalls.set(id, { scope, resolve, reject });
+			bridge.callHost(id, scope.name, toJson(request));
 		});
 	}
 
@@ -462,14 +483,31 @@ function createRun(bridge) {
 
 	const parse = (json) => (json === undefined ? undefined : JSON.parse(json));
 
+	function endCall(name) {
+		const call = calls.get(name);
+		if (call.step) {
+			call.step.open = false;
+		}
+		after = name;
+		enter(call.scope);
+		return call;
+	}
+
+	function endHostCall(id) {
+		const call = hostCalls.get(id);
+		hostCalls.delete(id);
+		enter(call.scope);
+		return call;
+	}
+
 	const events = {
 		startBody(payload, run) {
-			scope = BODY;
+			enter(BODY);
 			startCode(workflow.body, parse(payload), parse(run));
 		},
 
 		startOnEnd(payload, end) {
-			scope = ON_END;
+			enter(ON_END);
 			startCode(workflow.options.onEnd, parse(payload), parse(end));
 		},
 
@@ -477,9 +515,11 @@ function createRun(bridge) {
 		endWithError,
 
 		startStep(name) {
-			const { fn, returns } = calls.get(name);
-			const own = { kind: "step", name, open: true };
-			scope = own;
+			const call = calls.get(name);
+			const { fn, returns } = call;
+			// It stays open until Steady ends the Step, which waits for its host calls.
+			call.step = { kind: "step", name, open: true };
+			enter(call.step);
 			invoke(fn)
 				.then((value) => {
 					const mismatches = returns?.check(value) ?? [];
@@ -489,39 +529,35 @@ function createRun(bridge) {
 							`Step '${name}' returned a value its schema refuses: ${list.join("; ")}`,
 						);
 					}
-					const json = toJson(value);
-					own.open = false;
-					bridge.stepReturned(name, json);
+					bridge.stepReturned(name, toJson(value));
 				})
-				.catch((error) => {
-					own.open = false;
-					bridge.stepThrew(
-						name,
-						withUsableMessage(error),
-						journaledForm(error),
-					);
-				});
+				.catch((error) => events.failStep(name, error));
+		},
+
+		failStep(name, error) {
+			bridge.stepThrew(
+				name,
+				withUsableMessage(error),
+				journaledForm(error),
+				failedCalls(error),
+			);
 		},
 
 		// A result always comes from its journaled form, so a replay sees what the first run saw.
 		resolveCall(name, json) {
-			after = name;
-			calls.get(name).resolve(parse(json));
+			endCall(name).resolve(parse(json));
 		},
 
 		rejectCall(name, error) {
-			after = name;
-			calls.get(name).reject(fromJournal(name, parse(error)));
+			endCall(name).reject(fromJournal(name, parse(error)));
 		},
 
 		resolveHostCall(id, json) {
-			hostCalls.get(id).resolve(parse(json));
-			hostCalls.delete(id);
+			endHostCall(id).resolve(parse(json));
 		},
 
 		rejectHostCall(id, message) {
-			hostCalls.get(id).reject(new Error(message));
-			hostCalls.delete(id);
+			endHostCall(id).reject(new Error(message));
 		},
 	};
 
