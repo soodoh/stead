@@ -145,6 +145,16 @@ struct ChildPollState {
     /// [`running_subagents`](Self::running_subagents).
     #[serde(default)]
     transcript_running: BTreeSet<NativeSessionId>,
+    /// Subagents whose answer was emitted after Steady was told of a live stop that the parent
+    /// transcript has only after that answer. Steady shows the answer now, so if the stop also
+    /// ends a later run, it must be told again.
+    #[serde(default)]
+    answered_since_told: BTreeSet<NativeSessionId>,
+    /// Those of [`stopped_subagents`](Self::stopped_subagents) that an interrupt stopped whose
+    /// place in the parent transcript hasn't been read yet. No step stands for an interrupt, so
+    /// what they answer before the next Turn's first step still came before it.
+    #[serde(default)]
+    interrupted_subagents: BTreeSet<NativeSessionId>,
     /// Open `send_message` tool calls seen in child transcripts whose result step has not been
     /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, recipient)`.
     #[serde(default)]
@@ -394,6 +404,7 @@ impl ChildPollState {
         nested.retain(|id| !direct.contains(id));
         let mut killed: Vec<NativeSessionId> = direct.union(&nested).cloned().collect();
         sort_deepest_first(&mut killed, &self.subagent_parents);
+        self.answered_since_told.retain(|id| !killed.contains(id));
         out.extend(killed.iter().map(stopped));
         LiveStopped { direct, nested }
     }
@@ -518,12 +529,19 @@ impl ChildPollState {
             // Steady may know of this stop, or of one that live output reported for a later run.
             let is_told =
                 step.is_told(&id) || self.unread_live.iter().any(|later| later.is_told(&id));
-            if !is_told {
+            // An answer emitted since then replaced what Steady was told.
+            if self.answered_since_told.remove(&id) || !is_told {
                 step.stopped.insert(id.clone());
                 finished.push(stopped_event(&id));
             }
         }
         step.apply_to(&mut self.stopped_subagents);
+        if step.is_interrupt() {
+            self.interrupted_subagents
+                .extend(step.stopped.iter().cloned());
+        } else {
+            self.interrupted_subagents.clear();
+        }
         if let Some(id) = step.resumed().map(NativeSessionId::new)
             && self.started_subagents.contains(&id)
         {
@@ -578,6 +596,8 @@ impl ChildPollState {
     /// transcript. No step in it is their counterpart. The prompts before them then have nothing
     /// left to tell.
     fn reach_interrupts(&mut self, finished: &mut Vec<Event>) {
+        // The transcript itself hasn't reached those prompts, so they end no wait for an answer.
+        let mut interrupted = std::mem::take(&mut self.interrupted_subagents);
         while let Some(position) = self
             .unread_live
             .iter()
@@ -585,7 +605,9 @@ impl ChildPollState {
             && self.unread_live[position].is_interrupt()
         {
             self.reach_through(position, finished);
+            interrupted.append(&mut self.interrupted_subagents);
         }
+        self.interrupted_subagents = interrupted;
     }
 
     /// Records that a transcript shows a new stop of `id`, which also ends the runs that a message
@@ -950,14 +972,15 @@ impl AgyAdapter {
                                             &mut visited,
                                             &mut queue,
                                         );
-                                        let stopped_later = next
-                                            .unread_live
-                                            .iter()
-                                            .any(|live| live.stopped.contains(&id));
                                         let resumed_later =
                                             next.unread_live.iter().any(|live| live.resumes(&id));
                                         if *outcome == SubagentOutcome::Stopped {
+                                            let stopped_later = next
+                                                .unread_live
+                                                .iter()
+                                                .any(|live| live.stopped.contains(&id));
                                             next.stopped_subagents.insert(id.clone());
+                                            next.interrupted_subagents.remove(&id);
                                             next.end_resumed_under(&id);
                                             // Live output emitted the stop of anything it knew to
                                             // be running, so this is left only for a stop it
@@ -982,10 +1005,15 @@ impl AgyAdapter {
                                             }
                                             continue;
                                         }
-                                        // A report from before a stop that Steady already knows
-                                        // of must not replace it.
-                                        if stopped_later || next.stopped_subagents.contains(&id) {
+                                        // A report from after a stop must not replace it, but
+                                        // one from before a stop that Steady was told of does.
+                                        if next.stopped_subagents.contains(&id)
+                                            && !next.interrupted_subagents.contains(&id)
+                                        {
                                             continue;
+                                        }
+                                        if next.unread_live.iter().any(|live| live.is_told(&id)) {
+                                            next.answered_since_told.insert(id.clone());
                                         }
                                         next.transcript_running.remove(&id);
                                         if !resumed_later {
