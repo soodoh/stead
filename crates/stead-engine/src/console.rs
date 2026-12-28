@@ -50,6 +50,12 @@ pub(crate) struct ConsoleCapture {
 }
 
 impl ConsoleCapture {
+    /// Goes on after what an earlier attempt of the Step wrote.
+    pub(crate) fn after(log: ConsoleLog) -> Self {
+        let used = log.lines.iter().map(|line| line.text.len() + 1).sum();
+        Self { log, used }
+    }
+
     pub(crate) fn push(&mut self, level: ConsoleLevel, mut text: String) {
         if self.log.truncated {
             return;
