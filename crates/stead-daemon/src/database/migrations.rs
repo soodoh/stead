@@ -677,13 +677,27 @@ mod tests {
     /// it passes over comments and string literals but looks inside macro calls.
     fn subtractions(source: &str) -> Vec<usize> {
         let mut lines = Vec::new();
-        scan(source.parse().expect("Rust that lexes"), &mut lines);
+        find_in(source.parse().expect("Rust that lexes"), &mut lines);
         lines
     }
 
-    /// Adds to `lines` those of the subtractions in `stream`. Returns whether all of `stream` is
-    /// the count, which parentheses around it or a conversion of it then are too.
-    fn scan(stream: TokenStream, lines: &mut Vec<usize>) -> bool {
+    /// Where the count is among the tokens between a pair of delimiters.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Inside {
+        /// They are the count and nothing else.
+        Count,
+        /// They start with the count, as the first of several arguments.
+        CountFirst,
+        Elsewhere,
+    }
+
+    /// Whether the method or function `name` subtracts.
+    fn is_sub(name: &str) -> bool {
+        name == "sub" || name.ends_with("_sub")
+    }
+
+    /// Adds to `lines` those of the subtractions in `stream`, and says where the count is in it.
+    fn find_in(stream: TokenStream, lines: &mut Vec<usize>) -> Inside {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
         let texts: Vec<String> = tokens.iter().map(ToString::to_string).collect();
         let text = |at: usize| texts.get(at).map_or("", String::as_str);
@@ -694,22 +708,63 @@ mod tests {
                 _ => false,
             })
         };
-        let mut is_whole = false;
+        // Whether the `>` at `close` ends a turbofish, as in `pending::<u32>`.
+        let ends_turbofish = |close: usize| {
+            let mut depth = 0;
+            for at in (0..=close).rev() {
+                match text(at) {
+                    "<" => depth -= 1,
+                    // Not the end of a `->` or a `=>`.
+                    ">" if !matches!(text(at.wrapping_sub(1)), "-" | "=") => depth += 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    return at >= 2 && text(at - 1) == ":" && text(at - 2) == ":";
+                }
+            }
+            false
+        };
+        // Whether a binary `-` takes away what starts at `at`, its path included.
+        let is_taken_away = |mut at: usize| {
+            while at >= 3 && text(at - 1) == ":" && text(at - 2) == ":" {
+                at -= 3;
+            }
+            at >= 2
+                && text(at - 1) == "-"
+                // After another operator, the `-` would be a negation.
+                && match &tokens[at - 2] {
+                    TokenTree::Punct(punct) => punct.as_char() == '?',
+                    _ => true,
+                }
+        };
+        let mut inside = Inside::Elsewhere;
         for (at, token) in tokens.iter().enumerate() {
-            // Where the count that starts here ends.
-            let mut end = match token {
-                TokenTree::Group(group) if scan(group.stream(), lines) => {
-                    // Another function's result, given the count, isn't the count.
-                    let is_other_call = match at.checked_sub(1).map(|before| &tokens[before]) {
-                        Some(TokenTree::Ident(name)) => name != "from" && name != "try_from",
-                        // The end of a turbofish, as in `pending::<u32>(..)`.
-                        Some(TokenTree::Punct(punct)) => punct.as_char() == '>',
-                        _ => false,
-                    };
-                    if group.delimiter() != Delimiter::Parenthesis || is_other_call {
+            // Where the expression that is the count starts and ends.
+            let (start, mut end) = match token {
+                TokenTree::Group(group) => {
+                    let found = find_in(group.stream(), lines);
+                    if group.delimiter() != Delimiter::Parenthesis {
                         continue;
                     }
-                    at + 1
+                    let before = at.checked_sub(1).map_or("", text);
+                    let is_call = match at.checked_sub(1).map(|before| &tokens[before]) {
+                        Some(TokenTree::Ident(_)) => {
+                            !["break", "if", "in", "match", "mut", "return", "while"]
+                                .contains(&before)
+                        }
+                        Some(TokenTree::Punct(_)) => before == ">" && ends_turbofish(at - 1),
+                        _ => false,
+                    };
+                    // As in `usize::checked_sub(MIGRATIONS.len(), 1)`.
+                    if found == Inside::CountFirst && is_sub(before) {
+                        lines.push(token.span().start().line);
+                    }
+                    // Another function's result, given the count, isn't the count.
+                    let is_conversion = before == "from" || before == "try_from";
+                    if found != Inside::Count || is_call && !is_conversion {
+                        continue;
+                    }
+                    (if is_conversion { at - 1 } else { at }, at + 1)
                 }
                 TokenTree::Ident(name)
                     if name == "MIGRATIONS"
@@ -717,7 +772,7 @@ mod tests {
                         && text(at + 2) == "len"
                         && text(at + 3) == "()" =>
                 {
-                    at + 4
+                    (at, at + 4)
                 }
                 _ => continue,
             };
@@ -730,14 +785,22 @@ mod tests {
                     _ => break,
                 };
             }
-            is_whole |= end == tokens.len() && only_path_before(at);
-            let method = text(end + 1);
-            if text(end) == "-" || text(end) == "." && (method == "sub" || method.ends_with("_sub"))
-            {
+            if only_path_before(at) {
+                let is_last = end == tokens.len() || end + 1 == tokens.len() && text(end) == ",";
+                if is_last {
+                    inside = Inside::Count;
+                } else if text(end) == "," {
+                    inside = Inside::CountFirst;
+                }
+            }
+            // `total - count - 1` takes from `total - count`, not from the count. A method binds
+            // tighter than the `-` before the count, so it does take from the count.
+            let is_minus = text(end) == "-" && !is_taken_away(start);
+            if is_minus || text(end) == "." && is_sub(text(end + 1)) {
                 lines.push(token.span().start().line);
             }
         }
-        is_whole
+        inside
     }
 
     #[test]
@@ -755,6 +818,12 @@ mod tests {
             "fn f() -> R { Ok(i64::try_from(MIGRATIONS.len())? - 1) }",
             "fn f() { MIGRATIONS.len().try_into().expect(\"fits\") - 1; }",
             "fn f() { MIGRATIONS.len().sub(1); }",
+            "fn f() { match x { Some(_) => (MIGRATIONS.len() as u32) - 1 } }",
+            "fn f() { v > (MIGRATIONS.len() as u32) - 1; }",
+            "fn f() -> u32 { return (MIGRATIONS.len()) - 1; }",
+            "fn f() { usize::saturating_sub(MIGRATIONS.len(), 1); }",
+            "fn f() { Sub::sub(database::MIGRATIONS.len(), 1); }",
+            "fn f() { total - MIGRATIONS.len().saturating_sub(1); }",
         ] {
             assert!(!subtractions(source).is_empty(), "{source}");
         }
@@ -771,6 +840,11 @@ mod tests {
             "fn f() { later.len() - 1; }",
             "fn f() { pending(MIGRATIONS.len()) - 1; }",
             "fn f() { x.pending::<u32>(MIGRATIONS.len()).saturating_sub(1); }",
+            "fn f() { pending::<Vec<u32>>(MIGRATIONS.len()) - 1; }",
+            "fn f() { total - MIGRATIONS.len() - 1; }",
+            "fn f() { total? - database::MIGRATIONS.len() as u32 - 1; }",
+            "fn f() { total - u32::try_from(MIGRATIONS.len()).unwrap() - 1; }",
+            "fn f() { total.saturating_sub(MIGRATIONS.len()); }",
             "// MIGRATIONS.len() - 1\nfn f() {}",
             "/* /* MIGRATIONS.len() - 1 */ */ fn f() {}",
             "/// MIGRATIONS.len() - 1\nfn f() {}",
