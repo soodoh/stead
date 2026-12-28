@@ -526,14 +526,7 @@ impl ClientSession {
         if self.state == State::Stopped {
             return;
         }
-        if self.state != State::Disconnected {
-            self.disconnected();
-        } else {
-            // Clear any undrained connection-scoped outputs (such as `EnvironmentMismatch` or
-            // `Close`) before starting a fresh connection.
-            self.outputs
-                .retain(|output| matches!(output, Output::Event(_)));
-        }
+        self.disconnected();
         self.connection_auth = auth;
         self.state = State::AwaitingServerHello;
     }

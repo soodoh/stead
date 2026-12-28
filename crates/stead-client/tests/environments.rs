@@ -435,6 +435,40 @@ url = "wss://steady.example.com"
 proxy = "http://me:{secret}@proxy.corp:3128
 "#
         ),
+        // Mistyped/schemeless proxy values where `://` follows credentials.
+        format!(
+            r#"
+[environments.vps]
+environment_id = "{ENV_A}"
+device_id = "{DEVICE_A}"
+
+[[environments.vps.routes]]
+url = "wss://steady.example.com"
+proxy = "me:{secret}@http://proxy.corp:3128"
+"#
+        ),
+        format!(
+            r#"
+[environments.vps]
+environment_id = "{ENV_A}"
+device_id = "{DEVICE_A}"
+
+[[environments.vps.routes]]
+url = "wss://steady.example.com"
+proxy = "me:{secret}://x@proxy.corp:3128"
+"#
+        ),
+        format!(
+            r#"
+[environments.vps]
+environment_id = "{ENV_A}"
+device_id = "{DEVICE_A}"
+
+[[environments.vps.routes]]
+url = "wss://steady.example.com"
+proxy = "://me:{secret}@proxy.corp:3128"
+"#
+        ),
     ];
 
     for toml in cases {
@@ -447,6 +481,59 @@ proxy = "http://me:{secret}@proxy.corp:3128
         );
         assert!(!debug.contains(secret), "debug leaked secret: {debug}");
     }
+
+    // Programmatic `Client::connect_environment` and `Client::connect_websocket` errors must also
+    // keep credentials out of `InvalidRoute` and `ClientEvent::Unreachable`.
+    let base = ClientConfig::local(build(), ClientKind::Stead);
+    let signer: Arc<dyn DeviceSigner> = Arc::new(Ed25519SigningKey::from_seed(
+        [0x44; Ed25519SigningKey::SEED_LEN],
+    ));
+    for proxy in [
+        format!("me:{secret}@http://proxy.corp:3128"),
+        format!("me:{secret}://x@proxy.corp:3128"),
+    ] {
+        let env = Environment {
+            name: "vps".to_owned(),
+            environment_id: env_a(),
+            device_id: Some(device_a()),
+            notify: true,
+            routes: vec![Route::WebSocket(
+                WebSocketRoute::new("wss://steady.example.com").with_proxy(proxy.clone()),
+            )],
+        };
+        let err = Client::connect_environment(base.clone(), &env, Some(Arc::clone(&signer)))
+            .err()
+            .expect("invalid proxy must fail");
+        assert!(
+            !err.to_string().contains(secret) && !format!("{err:?}").contains(secret),
+            "connect_environment leaked secret: {err:?}"
+        );
+
+        let ws_client = Client::connect_websocket(
+            base.clone(),
+            WebSocketRoute::new("wss://steady.example.com").with_proxy(proxy),
+        );
+        let ClientEvent::Unreachable { reason } = next_event(&ws_client) else {
+            panic!("expected Unreachable");
+        };
+        assert!(
+            !reason.contains(secret),
+            "ClientEvent::Unreachable leaked secret: {reason}"
+        );
+    }
+
+    // Rejected Environment names with control characters must escape them in error text.
+    let escape_toml = format!(
+        r#"
+[environments."\u001b[31mred"]
+environment_id = "{ENV_A}"
+routes = ["ssh:vps"]
+"#
+    );
+    let err = escape_toml.parse::<Environments>().unwrap_err();
+    let text = err.to_string();
+    assert!(!text.contains('\u{001b}'), "raw ESC leaked in `{text}`");
+    assert!(text.contains("control characters"), "{text}");
 }
 
 fn build() -> Build {

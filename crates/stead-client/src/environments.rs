@@ -420,7 +420,7 @@ fn validate_environment(
     }
     if name != name.trim() || name.chars().any(char::is_control) {
         return Err(EnvironmentsError::invalid(
-            Some(name),
+            Some(name.escape_debug().to_string()),
             "Environment name cannot have leading/trailing whitespace or control characters",
         ));
     }
