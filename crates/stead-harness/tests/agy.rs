@@ -5514,7 +5514,7 @@ impl LiveStop {
 
 /// Live output doesn't name `child`, so that it can't say what the stop ended. The transcript says
 /// that `child` had already answered. A run that a message resumed is stopped once the transcript
-/// reaches the stop: the message and, but for an interrupt, the stop's own call.
+/// has the message and, unless the stop is an interrupt, the stop's call.
 #[test]
 fn a_stop_after_an_unnamed_subagent_finished_keeps_its_result() {
     let start = json!({ "Role": "W", "Prompt": "Go" });
@@ -5828,6 +5828,59 @@ fn an_earlier_stop_that_the_transcript_reaches_late_is_not_reported_again() {
 fn a_nested_subagent_that_the_parent_messaged_is_stopped_once() {
     let start = json!({ "Role": "W", "Prompt": "Go" });
     let more = json!({ "Recipient": "nested", "Message": "More" });
+    for stop in [LiveStop::Kill, LiveStop::KillAll] {
+        let temp = home::Home::empty();
+        let reader = temp.reader();
+        let (mut adapter, _) = open_session("1.6.4", None, "parent");
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "call",
+            "invoke_subagent",
+            &start,
+            "",
+        );
+        let _ = drain_events(&mut adapter);
+        let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+        append_steps(&temp, "parent", &start_steps);
+        append_steps(&temp, "child", &[message_step("parent", "Go")]);
+        let nested_steps = tool_steps("invoke_subagent", &start, &started_output("nested"));
+        append_steps(&temp, "child", &nested_steps);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started"]
+        );
+
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send",
+            "send_message",
+            &more,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        assert_eq!(
+            stop.feed(&mut adapter, "kill"),
+            ["nested stopped", "child stopped"],
+            "{stop:?}"
+        );
+        append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{stop:?}");
+
+        assert_eq!(LiveStop::KillAll.feed(&mut adapter, "again"), [""; 0]);
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{stop:?}");
+    }
+}
+
+/// Live output leaves out the parent's message to a finished nested Subagent, so only the
+/// transcript says that a later stop ends its new run.
+#[test]
+fn a_nested_run_that_live_output_never_reported_is_stopped_with_the_rest() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "nested", "Message": "More" });
     let temp = home::Home::empty();
     let reader = temp.reader();
     let (mut adapter, _) = open_session("1.6.4", None, "parent");
@@ -5845,27 +5898,21 @@ fn a_nested_subagent_that_the_parent_messaged_is_stopped_once() {
     append_steps(&temp, "child", &[message_step("parent", "Go")]);
     let nested_steps = tool_steps("invoke_subagent", &start, &started_output("nested"));
     append_steps(&temp, "child", &nested_steps);
+    append_steps(&temp, "child", &[message_step("nested", "Done")]);
     assert_eq!(
         poll_and_restore(&mut adapter, &reader),
-        ["child started", "nested started"]
+        ["child started", "nested started", "nested completed: Done"]
     );
 
-    feed_live_tool(
-        &mut adapter,
-        "parent",
-        "send",
-        "send_message",
-        &more,
-        "Sent.",
-    );
-    let _ = drain_events(&mut adapter);
     assert_eq!(
         LiveStop::KillAll.feed(&mut adapter, "kill"),
-        ["nested stopped", "child stopped"]
+        ["child stopped"]
     );
     append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
     append_steps(&temp, "parent", &LiveStop::KillAll.steps());
-    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    // Live text of a later step says that the message won't be reported anymore.
+    feed_live_text(&mut adapter, "parent", 20);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["nested stopped"]);
 }
 
 /// A canceled planner response holds its calls together with their failure, and live text of that

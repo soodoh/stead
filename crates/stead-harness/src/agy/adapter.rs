@@ -129,9 +129,9 @@ struct ChildPollState {
     /// reports are stale until `send_message` resumes them.
     #[serde(default)]
     stopped_subagents: BTreeSet<NativeSessionId>,
-    /// Direct Subagents in a run as far as the parent transcript has been read. A [`LiveStep`]
-    /// that stops one ends its run only when the transcript reaches that step, as the run can
-    /// report before then.
+    /// Subagents that the parent started or messaged and that are in a run, as far as the
+    /// transcripts have been read. A [`LiveStep`] that stops one ends its run only when the
+    /// parent transcript reaches that step, as the run can report before then.
     #[serde(default)]
     transcript_running: BTreeSet<NativeSessionId>,
     /// Open `send_message` tool calls seen in child transcripts whose result step has not been
@@ -427,18 +427,13 @@ impl ChildPollState {
     /// Records that the parent transcript reached a run of the Subagent `id`.
     fn begin_run(&mut self, id: NativeSessionId) {
         // If a stop that live output already reported comes after this run, a later live stop
-        // isn't for it.
-        if !self.unread_live.iter().any(|step| step.stops(&id)) {
+        // isn't for it. A nested one can also have been stopped along with its ancestor.
+        if !self.suppress_nested_completed.contains(&id)
+            && !self.unread_live.iter().any(|step| step.stops(&id))
+        {
             self.running_subagents.insert(id.clone());
         }
-        // Child transcripts follow the runs of nested ones.
-        let is_nested = self
-            .subagent_parents
-            .get(&id)
-            .is_some_and(|parent| self.subagent_parents.contains_key(parent));
-        if !is_nested {
-            self.transcript_running.insert(id);
-        }
+        self.transcript_running.insert(id);
     }
 
     /// Does what `step`, just taken from [`unread_live`](Self::unread_live), did to the runs that
@@ -453,11 +448,13 @@ impl ChildPollState {
             .extract_if(.., |id| step.stops(id))
             .collect();
         for id in ended {
-            // Steady may know of this stop, or of one that live output reported for a later run.
+            // Steady may know of this stop, of one that live output reported for a later run, or
+            // of the stop of a nested one along with its ancestor.
             let is_told = self
                 .unread_live
                 .iter()
-                .any(|later| later.stopped.contains(&id));
+                .any(|later| later.stopped.contains(&id))
+                || self.suppress_nested_completed.contains(&id);
             if !is_told && step.stopped.insert(id.clone()) {
                 finished.push(stopped_event(&id));
             }
@@ -876,8 +873,9 @@ impl AgyAdapter {
                                         next.claim_parent_anchor(&mut event);
                                         parent_finished.push(event);
                                     }
-                                    // The calls before a leading interrupt are read, so a prompt
-                                    // from here on is of a later Turn.
+                                    // No unread call comes before a leading interrupt, so nothing
+                                    // that this prompt leads to is a run that it stops, even if
+                                    // the prompt is the interrupted Turn's own.
                                     EventKind::UserMessage { .. } => {
                                         next.reach_interrupts(&mut parent_finished);
                                     }
@@ -978,6 +976,7 @@ impl AgyAdapter {
                         let id = NativeSessionId::new(subagent.as_str());
                         next.register_child(id.clone(), &conversation, &mut visited, &mut queue);
                         next.running_nested.remove(&id);
+                        next.transcript_running.remove(&id);
                         if next.suppress_nested_completed.contains(&id) {
                             continue;
                         }
