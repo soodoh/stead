@@ -23,8 +23,11 @@ pub(super) struct Asset {
 
 /// What a `GET` of `path` is answered with: the file there, or else `index.html`. The files are
 /// those in `dir`, which are read each time, or the built-in ones without it. `None` when `dir`
-/// has no `index.html`.
+/// has no `index.html`: it is no web UI then, and nothing in it is served.
 pub(super) fn get(dir: Option<&Path>, path: &str) -> Option<Asset> {
+    if dir.is_some_and(|dir| !dir.join(INDEX).is_file()) {
+        return None;
+    }
     let name = path.strip_prefix('/').unwrap_or(path);
     let (name, bytes) = match read(dir, name) {
         Some(bytes) => (name, bytes),
@@ -46,7 +49,8 @@ fn read(dir: Option<&Path>, name: &str) -> Option<Cow<'static, [u8]>> {
         let (_, bytes) = BUILT_IN.iter().find(|(built, _)| *built == name)?;
         return Some(Cow::Borrowed(bytes));
     };
-    // The name is from the network: it may lead neither out of `dir` nor to a hidden file.
+    // The name is from the network: it may neither climb out of `dir` nor name a hidden file.
+    // Links in `dir` are followed, wherever its owner made them lead.
     if name
         .split('/')
         .any(|part| part.is_empty() || part.starts_with('.'))

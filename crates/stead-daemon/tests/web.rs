@@ -337,7 +337,7 @@ fn dist() -> PathBuf {
 }
 
 /// Passes both with the web UI built and without, since Steady embeds what there was when it was
-/// built. CI tests Steady without it first, and again with it for musl.
+/// built. CI's jobs have it without. A `mise run check` also has it with, for the musl tests.
 #[test]
 fn the_web_ui_turns_on_and_off_without_a_restart() {
     let home = Home::new();
@@ -482,15 +482,23 @@ fn web_dir_is_served_instead_of_the_built_in_files_and_each_kind_is_cached_its_w
         (body(&get(address, "/").1) == "another app").then_some(())
     });
 
+    // A directory without an `index.html` is no web UI, such as one that was named by mistake:
+    // nothing in it is served. `/pair` still is.
+    fs::remove_file(other.join("index.html")).unwrap();
+    write_files(&other, &[("notes.txt", "secret")]);
     for (dir, why) in [
         ("web", "`web.dir` must be an absolute path.\n"),
-        ("/nowhere", "`web.dir` has no index.html.\n"),
+        (other.to_str().unwrap(), "`web.dir` has no index.html.\n"),
     ] {
         home.configure(&web_dir(dir));
-        wait_for(why, || {
-            (body(&get(address, "/pair").1) == why).then_some(())
-        });
-        assert_eq!(get(address, "/pair").0, 404);
+        wait_for(why, || (body(&get(address, "/").1) == why).then_some(()));
+        for path in ["/", "/notes.txt"] {
+            let (status, answer) = get(address, path);
+            assert_eq!((status, body(&answer)), (404, why), "{path}");
+        }
+        let (status, page) = get(address, "/pair");
+        assert_eq!(status, 200);
+        assert!(page.contains(">Copy link</button>"), "{page}");
     }
 }
 
@@ -548,6 +556,12 @@ fn every_answer_has_the_security_headers() {
     check(status, &answer);
 }
 
+/// What is between `<tag>` and `</tag>` in `page`.
+fn inside<'a>(page: &'a str, tag: &str) -> &'a str {
+    let after = page.split_once(&format!("<{tag}>")).unwrap().1;
+    after.split_once(&format!("</{tag}>")).unwrap().0
+}
+
 /// The built-in pages have their style and script in them, which the policy names by their
 /// hashes. A browser runs neither when a hash is wrong.
 #[test]
@@ -558,24 +572,13 @@ fn the_policy_lets_the_built_in_page_have_its_style_and_script() {
     let (_, page) = get(address(&steady), "/pair");
     let policy = header(&page, "content-security-policy");
     for tag in ["style", "script"] {
-        let text = page.split_once(&format!("<{tag}>")).unwrap().1;
-        let text = text.split_once(&format!("</{tag}>")).unwrap().0;
-        let hash = BASE64_STANDARD.encode(Sha256::digest(text));
+        let hash = BASE64_STANDARD.encode(Sha256::digest(inside(&page, tag)));
         let allowed = format!("{tag}-src 'self' 'sha256-{hash}'");
         assert!(policy.contains(&allowed), "{allowed} isn't in {policy}");
     }
     // The placeholder page looks the same.
     let placeholder = include_str!("../src/web/placeholder.html");
-    let style = |page: &str| {
-        page.split_once("<style>")
-            .unwrap()
-            .1
-            .split_once("</style>")
-            .unwrap()
-            .0
-            .to_owned()
-    };
-    assert_eq!(style(placeholder), style(&page));
+    assert_eq!(inside(placeholder, "style"), inside(&page, "style"));
     assert!(!placeholder.contains("<script"));
 }
 

@@ -402,34 +402,43 @@ fn answer(request: &Request, settings: &Settings, variables: &Variables) -> Resp
 
 /// What every path but `/ws` gets.
 ///
-/// While the web UI is off, there is only the built-in page at `/pair`. While it is on, it has
-/// every path, `/pair` among them.
+/// While the web UI is on, it has every path, `/pair` among them. While it is off, or `web.dir`
+/// holds none, there is only the built-in page at `/pair`.
 fn page(path: &str, web: &Web, variables: &Variables) -> Response<Body> {
-    if !web.enabled {
-        return match path {
-            "/pair" => response(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                PAIR_PAGE.as_bytes(),
-            ),
-            _ => text(StatusCode::NOT_FOUND, "Not found.\n"),
-        };
-    }
-    let dir = web.dir.as_deref().filter(|dir| !dir.trim().is_empty());
-    let dir = dir.map(|dir| expand_home(dir, variables));
-    if !dir.as_deref().is_none_or(Path::is_absolute) {
-        return text(
-            StatusCode::NOT_FOUND,
-            "`web.dir` must be an absolute path.\n",
-        );
-    }
-    let Some(asset) = assets::get(dir.as_deref(), path) else {
-        return text(StatusCode::NOT_FOUND, "`web.dir` has no index.html.\n");
+    let missing = if web.enabled {
+        match web_ui(path, web.dir.as_deref(), variables) {
+            Ok(response) => return response,
+            Err(why) => why,
+        }
+    } else {
+        "Not found.\n"
     };
+    match path {
+        "/pair" => response(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            PAIR_PAGE.as_bytes(),
+        ),
+        _ => text(StatusCode::NOT_FOUND, missing),
+    }
+}
+
+/// The web UI's answer to `path`, from `dir` if that is set, or why `dir` can't give one.
+fn web_ui(
+    path: &str,
+    dir: Option<&str>,
+    variables: &Variables,
+) -> Result<Response<Body>, &'static str> {
+    let dir = dir.filter(|dir| !dir.trim().is_empty());
+    let dir = dir.map(|dir| expand_home(dir, variables));
+    if dir.as_deref().is_some_and(Path::is_relative) {
+        return Err("`web.dir` must be an absolute path.\n");
+    }
+    let asset = assets::get(dir.as_deref(), path).ok_or("`web.dir` has no index.html.\n")?;
     let mut response = response(StatusCode::OK, asset.content_type, asset.bytes);
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static(asset.cache_control));
-    response
+    Ok(response)
 }
 
 fn text(status: StatusCode, body: &'static str) -> Response<Body> {
