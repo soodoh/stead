@@ -1,0 +1,12 @@
+{"timestamp":1798415074166,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000002"},"type":"turn_started"}}
+{"timestamp":1798415074166,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000002"},"type":"user_message","content":[{"type":"text","text":"Name a bird that stands still in shallow water."}]}}
+{"timestamp":1798415074291,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000003"}}
+{"timestamp":1798415074291,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000003","delta":"A heron."}}
+{"timestamp":1798415074291,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000003"}}
+{"timestamp":1798415074291,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000003"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798415075295,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000007"},"type":"turn_started"}}
+{"timestamp":1798415075295,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000007"},"type":"user_message","content":[{"type":"text","text":"Name a bird that sleeps on the wing."}]}}
+{"timestamp":1798415075318,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000008"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000008"}}
+{"timestamp":1798415075318,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000008"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000008","delta":"A swift."}}
+{"timestamp":1798415075318,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000008"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000008"}}
+{"timestamp":1798415075318,"event":{"anchor":{"kind":"gemini_message_id","value":"00000000-0000-4000-8000-000000000008"},"type":"turn_finished","outcome":{"type":"completed"}}}

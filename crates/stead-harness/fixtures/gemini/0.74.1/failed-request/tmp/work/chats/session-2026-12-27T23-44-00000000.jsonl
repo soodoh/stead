@@ -1,0 +1,19 @@
+{"sessionId":"00000000-0000-4000-8000-000000000001","projectHash":"85c177d08e3f397596f2a542ac2208d00a569baf72e3913de0dbec7f28c3f59d","startTime":"2026-12-27T23:44:33.953Z","lastUpdated":"2026-12-27T23:44:33.953Z","kind":"main"}
+{"id":"d04923d38bb0f6017037e74183378ef4","timestamp":"2026-12-27T23:44:33.954Z","type":"user","content":[{"text":"<session_context>\nThis is the Gemini CLI. We are setting up the context for our chat.\nToday's date is Sunday, December 27, 2026 (formatted according to the user's locale).\nMy operating system is: linux\nThe project's temporary directory is: /home/user/.gemini/tmp/work\n- **Workspace Directories:**\n  - /work\n- **Directory Structure:**\n\nShowing up to 200 items (files + folders).\n\n/work/\n\n\n\n</session_context>"}]}
+{"$set":{"lastUpdated":"2026-12-27T23:44:33.955Z"}}
+{"id":"00000000-0000-4000-8000-000000000002","timestamp":"2026-12-27T23:44:34.166Z","type":"user","content":[{"text":"Name a bird that stands still in shallow water."}]}
+{"$set":{"lastUpdated":"2026-12-27T23:44:34.166Z"}}
+{"id":"00000000-0000-4000-8000-000000000003","timestamp":"2026-12-27T23:44:34.291Z","type":"gemini","content":"A heron.","thoughts":[],"tokens":{"input":10000,"output":5,"cached":0,"thoughts":0,"tool":0,"total":10005},"model":"gemini-2.5-flash"}
+{"$set":{"lastUpdated":"2026-12-27T23:44:34.291Z"}}
+{"id":"00000000-0000-4000-8000-000000000004","timestamp":"2026-12-27T23:44:34.805Z","type":"user","content":[{"text":"Name a bird that sleeps on the wing."}]}
+{"$set":{"lastUpdated":"2026-12-27T23:44:34.805Z"}}
+{"$patch":{"updates":[{"id":"00000000-0000-4000-8000-000000000003","content":[{"text":"A heron."}]}],"removeIds":["00000000-0000-4000-8000-000000000004"]}}
+{"$set":{"lastUpdated":"2026-12-27T23:44:34.833Z"}}
+{"id":"00000000-0000-4000-8000-000000000005","timestamp":"2026-12-27T23:44:34.834Z","type":"error","content":"[API Error: {\"error\":{\"code\":400,\"message\":\"The script refuses.\",\"status\":\"INVALID_ARGUMENT\"}}]"}
+{"$set":{"lastUpdated":"2026-12-27T23:44:34.835Z"}}
+{"id":"00000000-0000-4000-8000-000000000006","timestamp":"2026-12-27T23:44:34.835Z","type":"info","content":"This request failed. Press F12 for diagnostics, or run /settings and change \"Error Verbosity\" to full for full details."}
+{"$set":{"lastUpdated":"2026-12-27T23:44:34.835Z"}}
+{"id":"00000000-0000-4000-8000-000000000007","timestamp":"2026-12-27T23:44:35.295Z","type":"user","content":[{"text":"Name a bird that sleeps on the wing."}]}
+{"$set":{"lastUpdated":"2026-12-27T23:44:35.295Z"}}
+{"id":"00000000-0000-4000-8000-000000000008","timestamp":"2026-12-27T23:44:35.318Z","type":"gemini","content":"A swift.","thoughts":[],"tokens":{"input":10000,"output":5,"cached":0,"thoughts":0,"tool":0,"total":10005},"model":"gemini-2.5-flash"}
+{"$set":{"lastUpdated":"2026-12-27T23:44:35.318Z"}}
