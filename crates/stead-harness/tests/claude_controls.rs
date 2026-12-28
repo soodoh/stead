@@ -1823,20 +1823,7 @@ fn ultracode_is_declared_with_its_description_and_capability() {
 fn launch_holds_option_and_prompt_until_initialize_and_get_settings_answer_across_restart() {
     use stead_harness::model_option::ModelOptionValue;
     let mut adapter = adapter();
-    let outputs = adapter.drain_outputs();
-    let startup: Vec<Value> = outputs
-        .into_iter()
-        .map(|output| match output {
-            AdapterOutput::WriteBytes(write) => {
-                assert_eq!(write.command_id, None);
-                serde_json::from_slice(&write.bytes).unwrap()
-            }
-            other => panic!("expected only writes, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(startup.len(), 4, "{startup:?}");
-    let init_req = &startup[0];
-    let settings_req = &startup[3];
+    let [init_req, _, _, settings_req] = common::startup(&mut adapter);
     assert_eq!(init_req["request"]["subtype"], "initialize");
     assert_eq!(settings_req["request"], json!({"subtype": "get_settings"}));
 

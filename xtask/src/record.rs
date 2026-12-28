@@ -106,7 +106,7 @@ enum Background {
 }
 
 enum Control {
-    /// Only applies the turn's settings, without sending a prompt or command.
+    /// Only applies the Turn's settings, without sending a prompt or command.
     None,
     Compact(&'static str),
     /// Takes no Turn.

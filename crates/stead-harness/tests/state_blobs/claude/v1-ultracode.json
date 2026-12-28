@@ -74,12 +74,17 @@
 		"session_saved": false,
 		"settings": {
 			"gating_startup": true,
-			"init_answered": false,
-			"startup_settings_answered": false,
-			"startup_done": false,
-			"startup_clear_needed": false,
+			"init_answered": true,
+			"startup_settings_answered": true,
+			"startup_done": true,
+			"startup_clear_needed": true,
 			"reasons": {
-				"stead-4": "startup"
+				"stead-4": "startup",
+				"stead-5": "model",
+				"stead-6": "effort",
+				"stead-7": "option",
+				"stead-8": "observed",
+				"stead-9": "clear"
 			},
 			"last_model": ["claude-opus-5-5", "high"],
 			"ultracode": true,

@@ -791,80 +791,47 @@ impl ClaudeAdapter {
                 let model_pair = (model.clone(), effort.clone());
                 let options_changed =
                     self.settings.reported_options.as_deref() != Some(options.as_slice());
-                let update_state = |settings: &mut Settings| {
-                    settings.last_model = Some(model_pair.clone());
-                    settings.ultracode = applied.ultracode;
-                    settings.ultracode_available = applied.ultracode_available;
-                };
-                match reason {
-                    SettingsReason::Startup => {
-                        update_state(&mut self.settings);
-                        self.settings.reported_options = Some(options);
-                        self.settings.startup_settings_answered = true;
-                        self.settings.startup_clear_needed = should_clear;
-                        self.maybe_finish_startup();
-                    }
-                    SettingsReason::Model => {
-                        update_state(&mut self.settings);
-                        self.settings.reported_options = Some(options.clone());
-                        self.emit(None, None, EventKind::ModelChanged { model, effort });
-                        self.emit(None, None, EventKind::ModelOptionsChanged { options });
-                        if should_clear {
-                            self.clear_ultracode();
-                        } else {
-                            self.flush_deferred();
-                        }
-                    }
-                    SettingsReason::Effort => {
-                        update_state(&mut self.settings);
-                        self.emit(None, None, EventKind::ModelChanged { model, effort });
-                        if options_changed {
-                            self.settings.reported_options = Some(options.clone());
-                            self.emit(None, None, EventKind::ModelOptionsChanged { options });
-                        }
-                        if should_clear {
-                            self.clear_ultracode();
-                        } else {
-                            self.flush_deferred();
-                        }
-                    }
-                    SettingsReason::Option => {
-                        update_state(&mut self.settings);
-                        self.settings.reported_options = Some(options.clone());
-                        self.emit(None, None, EventKind::ModelOptionsChanged { options });
-                        if should_clear {
-                            self.clear_ultracode();
-                        } else {
-                            self.flush_deferred();
-                        }
-                    }
-                    SettingsReason::Observed => {
-                        if !self.has_settings_command_in_flight() {
-                            let model_changed =
-                                self.settings.last_model.as_ref() != Some(&model_pair);
-                            update_state(&mut self.settings);
-                            if model_changed {
-                                self.emit(None, None, EventKind::ModelChanged { model, effort });
-                            }
-                            if options_changed {
-                                self.settings.reported_options = Some(options.clone());
-                                self.emit(None, None, EventKind::ModelOptionsChanged { options });
-                            }
-                            if should_clear {
-                                self.clear_ultracode();
-                            }
-                        }
-                    }
-                    SettingsReason::Clear => {
-                        if !self.has_settings_command_in_flight() {
-                            update_state(&mut self.settings);
-                            if options_changed {
-                                self.settings.reported_options = Some(options.clone());
-                                self.emit(None, None, EventKind::ModelOptionsChanged { options });
-                            }
-                        }
+                let model_changed = self.settings.last_model.as_ref() != Some(&model_pair);
+                if matches!(reason, SettingsReason::Observed | SettingsReason::Clear)
+                    && (self.settings.is_waiting_for_startup()
+                        || self.has_settings_command_in_flight())
+                {
+                    if reason == SettingsReason::Clear {
                         self.flush_deferred();
                     }
+                    return;
+                }
+                if reason == SettingsReason::Startup {
+                    self.settings.last_model = Some(model_pair);
+                    self.settings.ultracode = applied.ultracode;
+                    self.settings.ultracode_available = applied.ultracode_available;
+                    self.settings.reported_options = Some(options);
+                    self.settings.startup_settings_answered = true;
+                    self.settings.startup_clear_needed = should_clear;
+                    self.maybe_finish_startup();
+                    return;
+                }
+                self.settings.last_model = Some(model_pair);
+                self.settings.ultracode = applied.ultracode;
+                self.settings.ultracode_available = applied.ultracode_available;
+                let emit_model = matches!(reason, SettingsReason::Model | SettingsReason::Effort)
+                    || (reason == SettingsReason::Observed && model_changed);
+                let emit_options = matches!(reason, SettingsReason::Model | SettingsReason::Option)
+                    || (matches!(
+                        reason,
+                        SettingsReason::Effort | SettingsReason::Observed | SettingsReason::Clear
+                    ) && options_changed);
+                if emit_model {
+                    self.emit(None, None, EventKind::ModelChanged { model, effort });
+                }
+                if emit_options {
+                    self.settings.reported_options = Some(options.clone());
+                    self.emit(None, None, EventKind::ModelOptionsChanged { options });
+                }
+                if should_clear {
+                    self.clear_ultracode();
+                } else if reason != SettingsReason::Observed {
+                    self.flush_deferred();
                 }
             }
             _ => {
@@ -878,27 +845,20 @@ impl ClaudeAdapter {
                     .clone()
                     .unwrap_or_else(|| (self.usage.selected_model().unwrap_or_default(), None));
                 let options = self.settings.reported_options.clone().unwrap_or_default();
-                match reason {
-                    SettingsReason::Startup => {
-                        self.settings.reported_options = Some(options);
-                        self.settings.startup_settings_answered = true;
-                        self.maybe_finish_startup();
-                    }
-                    SettingsReason::Model => {
-                        self.emit(None, None, EventKind::ModelChanged { model, effort });
-                        self.emit(None, None, EventKind::ModelOptionsChanged { options });
-                        self.flush_deferred();
-                    }
-                    SettingsReason::Effort => {
-                        self.emit(None, None, EventKind::ModelChanged { model, effort });
-                        self.flush_deferred();
-                    }
-                    SettingsReason::Option => {
-                        self.emit(None, None, EventKind::ModelOptionsChanged { options });
-                        self.flush_deferred();
-                    }
-                    SettingsReason::Observed => {}
-                    SettingsReason::Clear => self.flush_deferred(),
+                if reason == SettingsReason::Startup {
+                    self.settings.reported_options = Some(options);
+                    self.settings.startup_settings_answered = true;
+                    self.maybe_finish_startup();
+                    return;
+                }
+                if matches!(reason, SettingsReason::Model | SettingsReason::Effort) {
+                    self.emit(None, None, EventKind::ModelChanged { model, effort });
+                }
+                if matches!(reason, SettingsReason::Model | SettingsReason::Option) {
+                    self.emit(None, None, EventKind::ModelOptionsChanged { options });
+                }
+                if reason != SettingsReason::Observed {
+                    self.flush_deferred();
                 }
             }
         }
@@ -1423,7 +1383,10 @@ impl ClaudeAdapter {
             if let Some(command_id) = command_id.filter(|_| is_withdrawing) {
                 self.finish_withdrawal(command_id, WithdrawalOutcome::AlreadyRead);
             }
-            if changes_settings && !self.has_settings_command_in_flight() {
+            if changes_settings
+                && !self.settings.is_waiting_for_startup()
+                && !self.has_settings_command_in_flight()
+            {
                 self.request_settings_for(SettingsReason::Observed);
             }
             return;

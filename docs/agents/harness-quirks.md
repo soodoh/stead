@@ -91,8 +91,8 @@ All of these are **[docs]**.
 - `set_permission_mode` refuses `bypassPermissions` unless the launch passed `--allow-dangerously-skip-permissions`. With that flag, plan mode still asks. **[tested]** 2.1.348
 - In plan mode, the suggestions of a `can_use_tool` request can still include a broader mode. Taking it ends plan mode without an approved plan. **[tested]** 2.1.348
 - `apply_flag_settings` reports success for an effort it doesn't know, and ignores it. `get_settings` says what applies, next to all of the user's settings. **[tested]** 2.1.348
-- Changing `effortLevel` alone turns ultracode off, so send both. `effective.ultracode` still says `true`; read `applied`. **[tested]** 2.1.354
-- Ultracode goes off on Haiku 4.5 and comes back by itself on Opus 5.6, unless `ultracode: false` was sent. **[tested]** 2.1.354
+- Changing `effortLevel` alone turns ultracode off, so send both. `effective.ultracode` still says `true`; read `applied` (`ultracode`, `ultracodeRequested`, `ultracodeAvailable`). **[tested]** 2.1.348, 2.1.354
+- Ultracode goes off on Haiku 4.5 and comes back by itself on Opus 5.6 (2.1.354) and Opus 5.5 (2.1.348), unless `ultracode: false` was sent. `/clear` keeps it (2.1.348). **[tested]** 2.1.348, 2.1.354
 - `models` has the default models plus the current one, so it's out of date after a model change. `list_models` or a second `initialize` gives the new one. **[tested]** 2.1.354
 - `supportsFastMode` is left out for a model without it, but is `true` for Opus 4.8, whose fast mode Anthropic removed. **[tested]** 2.1.354. The removal is **[docs]**
 - `apply_flag_settings` reports success for `fastMode: true` even when fast mode is refused. `fast_mode_state` and `fast_mode_disabled_reason` say what applies, and a second `initialize` reads them without a Turn. **[tested]** 2.1.354, without a prompt and with the organisation check skipped
