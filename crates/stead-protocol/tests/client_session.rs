@@ -4,12 +4,15 @@
 //! overtakes a page of older items, a load that asks for nothing, a resync in the middle of a
 //! Terminal's snapshot, an empty snapshot, input too long for one frame, and keepalive pings.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde_json::{Value, json};
-use stead_protocol::client::{ClientConfig, ClientEvent, ClientSession, Output};
+use stead_protocol::client::{ClientAuth, ClientConfig, ClientEvent, ClientSession, Output};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::handshake::{
-    Auth, Build, Capabilities, ClientKind, Ed25519SigningKey, Hello, PROTOCOL_MAJOR, RejectReason,
-    ServerHello, device_auth_challenge,
+    Auth, Build, Capabilities, ClientKind, DeviceSigner, Ed25519SigningKey, Hello, PROTOCOL_MAJOR,
+    RejectReason, ServerHello, device_auth_challenge,
 };
 use stead_protocol::request::{
     ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
@@ -19,7 +22,7 @@ use stead_protocol::stream::{
 };
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, Items, Origin, ThreadId, TurnCause};
-use stead_protocol::{ControlFrame, Nonce, Ulid};
+use stead_protocol::{ControlFrame, Ed25519PublicKey, Ed25519Signature, Nonce, Ulid};
 
 fn build() -> Build {
     Build {
@@ -636,5 +639,177 @@ fn device_revoked_stops_the_client_session() {
             }),
             Output::Close,
         ]
+    );
+}
+
+#[derive(Debug)]
+struct CountingSigner {
+    inner: Ed25519SigningKey,
+    signs: Arc<AtomicUsize>,
+}
+
+impl DeviceSigner for CountingSigner {
+    fn public_key(&self) -> Ed25519PublicKey {
+        self.inner.public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Ed25519Signature {
+        self.signs.fetch_add(1, Ordering::Relaxed);
+        self.inner.sign(message)
+    }
+}
+
+fn server_hello_for(environment_id: Ulid, nonce: Nonce) -> Frame {
+    Frame::Control(ControlFrame::ServerHello(ServerHello {
+        protocol_major: PROTOCOL_MAJOR,
+        build: build(),
+        environment_id,
+        capabilities: Capabilities::new(),
+        nonce,
+    }))
+}
+
+#[test]
+fn pinned_environment_id_rejects_a_mismatched_server_before_sending_hello_and_allows_failover() {
+    let env_a: Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    let env_b: Ulid = "01KCRT0000ENVB000000000002".parse().unwrap();
+    let device_id: Ulid = "01KCRT0000DEVC000000000001".parse().unwrap();
+    let signs = Arc::new(AtomicUsize::new(0));
+    let signer = CountingSigner {
+        inner: Ed25519SigningKey::from_seed([0x55; Ed25519SigningKey::SEED_LEN]),
+        signs: Arc::clone(&signs),
+    };
+
+    let config = ClientConfig::device(build(), ClientKind::Stead, device_id, signer)
+        .with_pinned_environment_id(env_a);
+    let mut session = ClientSession::new(config);
+    let queued_ping = session.request(RequestBody::Ping, None);
+
+    // First Route reaches a different Steady: no hello is sent and nothing is signed.
+    session.connected();
+    session.handle_frame(server_hello_for(
+        env_b,
+        Nonce::from_bytes([0x11; Nonce::LEN]),
+    ));
+    assert_eq!(
+        drain(&mut session),
+        [
+            Output::EnvironmentMismatch {
+                expected: env_a,
+                actual: env_b,
+            },
+            Output::Close,
+        ]
+    );
+    assert_eq!(signs.load(Ordering::Relaxed), 0);
+    assert!(!session.is_open());
+    assert!(!session.is_stopped());
+
+    // Any further frame from the rejected server is ignored until a new transport connects.
+    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    assert_eq!(drain(&mut session), []);
+    assert!(!session.is_open());
+
+    // Failover to another Route that reaches the pinned Environment succeeds and sends the queued
+    // request.
+    session.connected();
+    session.handle_frame(server_hello_for(
+        env_a,
+        Nonce::from_bytes([0x22; Nonce::LEN]),
+    ));
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [Output::Send(Frame::Control(ControlFrame::Hello(Hello {
+                auth: Auth::Device { .. },
+                ..
+            })))]
+        ),
+        "{outputs:?}"
+    );
+    assert_eq!(signs.load(Ordering::Relaxed), 1);
+
+    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [
+                Output::Event(ClientEvent::Connected { environment_id }),
+                Output::Send(Frame::Control(ControlFrame::Request(Request {
+                    id: 1,
+                    body: RequestBody::Ping,
+                    ..
+                }))),
+            ] if *environment_id == env_a
+        ),
+        "{outputs:?}"
+    );
+
+    session.handle_frame(Frame::Control(ControlFrame::Response(Response {
+        id: 1,
+        outcome: Outcome::Result(ResponseBody::Pong),
+    })));
+    assert_eq!(
+        drain(&mut session),
+        [Output::Event(ClientEvent::Response {
+            request_id: queued_ping,
+            outcome: Outcome::Result(ResponseBody::Pong),
+        })]
+    );
+}
+
+#[test]
+fn connected_with_auth_overrides_auth_for_one_connection_only() {
+    let env_a: Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    let device_id: Ulid = "01KCRT0000DEVC000000000001".parse().unwrap();
+    let key = Arc::new(Ed25519SigningKey::from_seed(
+        [0x66; Ed25519SigningKey::SEED_LEN],
+    ));
+
+    let mut session = ClientSession::new(
+        ClientConfig::local(build(), ClientKind::Stead).with_pinned_environment_id(env_a),
+    );
+
+    // Network Route authenticates with Device auth.
+    session.connected_with_auth(ClientAuth::Device {
+        device_id,
+        signer: Arc::clone(&key) as Arc<dyn DeviceSigner>,
+    });
+    session.handle_frame(server_hello_for(
+        env_a,
+        Nonce::from_bytes([0x10; Nonce::LEN]),
+    ));
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [Output::Send(Frame::Control(ControlFrame::Hello(Hello {
+                auth: Auth::Device { device_id: id, .. },
+                ..
+            })))] if *id == device_id
+        ),
+        "{outputs:?}"
+    );
+    session.disconnected();
+    drain(&mut session);
+
+    // SSH Route falls back to Local auth when connected with Local or default connected().
+    session.connected();
+    session.handle_frame(server_hello_for(
+        env_a,
+        Nonce::from_bytes([0x20; Nonce::LEN]),
+    ));
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [Output::Send(Frame::Control(ControlFrame::Hello(Hello {
+                auth: Auth::Local,
+                ..
+            })))]
+        ),
+        "{outputs:?}"
     );
 }

@@ -68,6 +68,23 @@ impl WebSocketRoute {
         }
     }
 
+    /// The WebSocket URL this Route connects to.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The per-Route `proxy` override (`"none"` or an `http://` proxy URL), if set.
+    ///
+    /// A proxy URL can contain credentials, so avoid logging or displaying it raw.
+    pub fn proxy(&self) -> Option<&str> {
+        self.proxy.as_deref()
+    }
+
+    /// Whether this Route uses TLS (`wss://`).
+    pub fn is_tls(&self) -> bool {
+        self.url.starts_with("wss://")
+    }
+
     /// The same Route through `proxy`, such as `http://proxy.example.com:3128`, whatever the
     /// environment says. With `none`, it goes through no proxy.
     #[must_use]
@@ -75,6 +92,41 @@ impl WebSocketRoute {
         Self {
             proxy: Some(proxy.into()),
             ..self
+        }
+    }
+
+    /// Checks this Route's URL and per-Route `proxy` without doing DNS or network I/O.
+    ///
+    /// Error messages never repeat the `proxy` URL, which can hold a password.
+    pub(crate) fn validate_config(&self) -> Result<(), String> {
+        let target = Target::parse(&self.url).map_err(Failure::into_message)?;
+        if !target.tls
+            && let Ok(address) = without_brackets(&target.host).parse::<IpAddr>()
+            && !may_go_unencrypted(address)
+        {
+            return Err(format!(
+                "`ws://` isn't encrypted, so it only goes to loopback and tailnet addresses, and \
+                 {} isn't one: use `wss://`",
+                target.host
+            ));
+        }
+        match self.proxy.as_deref() {
+            None | Some("none") => Ok(()),
+            Some(url) => {
+                let proxy =
+                    Proxy::parse(url).map_err(|why| format!("this Route's `proxy` {why}"))?;
+                if !target.tls
+                    && let Ok(address) = without_brackets(&proxy.host).parse::<IpAddr>()
+                    && !may_go_unencrypted(address)
+                {
+                    return Err(
+                        "`ws://` isn't encrypted, so it only goes to loopback and tailnet \
+                         addresses, and this Route's `proxy` isn't one: use `wss://`"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            }
         }
     }
 
@@ -179,6 +231,15 @@ enum Failure {
     Passing,
     /// No other try would, for this reason.
     Final(String),
+}
+
+impl Failure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Final(message) => message,
+            Self::Passing => "connection failed".to_owned(),
+        }
+    }
 }
 
 impl From<io::Error> for Failure {

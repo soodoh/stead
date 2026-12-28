@@ -88,6 +88,9 @@ pub struct ClientConfig {
     pub client_kind: ClientKind,
     /// How the client proves who it is.
     pub auth: ClientAuth,
+    /// When set, the client rejects any connection whose `server_hello` carries another
+    /// Environment id, closing before sending `hello`.
+    pub pinned_environment_id: Option<Ulid>,
 }
 
 impl ClientConfig {
@@ -100,6 +103,7 @@ impl ClientConfig {
             capabilities: Capabilities::new(),
             client_kind,
             auth: ClientAuth::Local,
+            pinned_environment_id: None,
         }
     }
 
@@ -120,11 +124,19 @@ impl ClientConfig {
                 device_id,
                 signer: Arc::new(signer),
             },
+            pinned_environment_id: None,
         }
     }
 
-    fn hello(&self, server_hello: &ServerHello) -> Hello {
-        let auth = match &self.auth {
+    /// Pins the Environment id this client expects in every `server_hello`.
+    #[must_use]
+    pub fn with_pinned_environment_id(mut self, environment_id: Ulid) -> Self {
+        self.pinned_environment_id = Some(environment_id);
+        self
+    }
+
+    fn hello(&self, server_hello: &ServerHello, auth: &ClientAuth) -> Hello {
+        let auth = match auth {
             ClientAuth::Local => Auth::Local,
             ClientAuth::Device { device_id, signer } => {
                 let challenge = device_auth_challenge(
@@ -321,6 +333,16 @@ pub enum Output {
     Send(Frame),
     /// Close the connection, after sending every frame before this one.
     Close,
+    /// The server's `server_hello` carried another Environment id than the pinned one. No
+    /// `hello` was sent, and [`Output::Close`] follows so the owner can close this transport
+    /// and either fail over to another Route or stop the session with
+    /// [`ClientSession::unreachable`].
+    EnvironmentMismatch {
+        /// The pinned Environment id the client expected.
+        expected: Ulid,
+        /// The Environment id the server sent in `server_hello`.
+        actual: Ulid,
+    },
     /// Tell the app.
     Event(ClientEvent),
 }
@@ -454,6 +476,8 @@ enum InFlight {
 #[derive(Debug)]
 pub struct ClientSession {
     config: ClientConfig,
+    /// Per-connection auth override set by [`connected_with_auth`](Self::connected_with_auth).
+    connection_auth: Option<ClientAuth>,
     state: State,
     outputs: VecDeque<Output>,
     next_request_id: u64,
@@ -472,6 +496,7 @@ impl ClientSession {
     pub fn new(config: ClientConfig) -> Self {
         Self {
             config,
+            connection_auth: None,
             state: State::Disconnected,
             outputs: VecDeque::new(),
             next_request_id: 1,
@@ -484,15 +509,27 @@ impl ClientSession {
     }
 
     /// A new transport is up. The server speaks first, so the session waits for its
-    /// `server_hello`. A call while a transport is already up first treats that one as
-    /// dropped.
+    /// `server_hello`, then authenticates with [`ClientConfig::auth`]. A call while a
+    /// transport is already up first treats that one as dropped.
     pub fn connected(&mut self) {
+        self.begin_connection(None);
+    }
+
+    /// Like [`connected`](Self::connected), using `auth` for this connection's handshake
+    /// instead of [`ClientConfig::auth`], such as when one Environment fails over between
+    /// WebSocket and SSH Routes.
+    pub fn connected_with_auth(&mut self, auth: ClientAuth) {
+        self.begin_connection(Some(auth));
+    }
+
+    fn begin_connection(&mut self, auth: Option<ClientAuth>) {
         if self.state == State::Stopped {
             return;
         }
         if self.state != State::Disconnected {
             self.disconnected();
         }
+        self.connection_auth = auth;
         self.state = State::AwaitingServerHello;
     }
 
@@ -506,6 +543,7 @@ impl ClientSession {
             State::Open => self.event(ClientEvent::Disconnected),
             State::AwaitingServerHello | State::AwaitingWelcome(_) => {}
         }
+        self.connection_auth = None;
         self.state = State::Disconnected;
         self.next_wire_id = 1;
         self.in_flight.clear();
@@ -558,7 +596,20 @@ impl ClientSession {
         };
         match (self.state, frame) {
             (State::AwaitingServerHello, ControlFrame::ServerHello(server_hello)) => {
-                self.send(ControlFrame::Hello(self.config.hello(&server_hello)));
+                if let Some(expected) = self.config.pinned_environment_id
+                    && server_hello.environment_id != expected
+                {
+                    self.disconnected();
+                    self.outputs.push_back(Output::EnvironmentMismatch {
+                        expected,
+                        actual: server_hello.environment_id,
+                    });
+                    self.outputs.push_back(Output::Close);
+                    return;
+                }
+                let auth = self.connection_auth.take();
+                let auth = auth.as_ref().unwrap_or(&self.config.auth);
+                self.send(ControlFrame::Hello(self.config.hello(&server_hello, auth)));
                 self.state = State::AwaitingWelcome(server_hello.environment_id);
             }
             (State::AwaitingWelcome(environment_id), ControlFrame::Welcome {}) => {

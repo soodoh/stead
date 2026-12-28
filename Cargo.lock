@@ -3122,6 +3122,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stead-protocol",
+ "toml_edit",
  "tungstenite",
  "zeroize",
 ]
