@@ -5,7 +5,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt::Debug;
-use stead_protocol::{Nonce, Timestamp, Ulid, UuidV7};
+use stead_protocol::{Ed25519PublicKey, Ed25519Signature, Nonce, Timestamp, Ulid, UuidV7};
 
 /// Asserts that `value` is the JSON string `text`, both ways.
 fn assert_json_string<T>(value: &T, text: &str)
@@ -183,5 +183,56 @@ fn nonces_in_any_other_form_are_rejected() {
         &NONCE.replace('0', "g"),
     ] {
         assert_rejected::<Nonce>(bad);
+    }
+}
+
+const PUBLIC_KEY: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+#[test]
+fn ed25519_public_keys_are_64_lowercase_hex_digits() {
+    let key: Ed25519PublicKey = PUBLIC_KEY.parse().unwrap();
+    assert_eq!(key.as_bytes()[0], 0xd7);
+    assert_eq!(key.as_bytes()[31], 0x1a);
+    assert_eq!(Ed25519PublicKey::from_bytes(*key.as_bytes()), key);
+    assert_eq!(key.to_string(), PUBLIC_KEY);
+    assert_json_string(&key, PUBLIC_KEY);
+}
+
+#[test]
+fn ed25519_public_keys_in_any_other_form_are_rejected() {
+    for bad in [
+        &PUBLIC_KEY[..62],
+        &format!("{PUBLIC_KEY}00"),
+        &PUBLIC_KEY.to_uppercase(),
+        &PUBLIC_KEY.replace('d', "g"),
+    ] {
+        assert_rejected::<Ed25519PublicKey>(bad);
+    }
+}
+
+const SIGNATURE: &str = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+
+#[test]
+fn ed25519_signatures_are_128_lowercase_hex_digits() {
+    let signature: Ed25519Signature = SIGNATURE.parse().unwrap();
+    assert_eq!(signature.as_bytes()[0], 0xe5);
+    assert_eq!(signature.as_bytes()[63], 0x0b);
+    assert_eq!(
+        Ed25519Signature::from_bytes(*signature.as_bytes()),
+        signature
+    );
+    assert_eq!(signature.to_string(), SIGNATURE);
+    assert_json_string(&signature, SIGNATURE);
+}
+
+#[test]
+fn ed25519_signatures_in_any_other_form_are_rejected() {
+    for bad in [
+        &SIGNATURE[..126],
+        &format!("{SIGNATURE}00"),
+        &SIGNATURE.to_uppercase(),
+        &SIGNATURE.replace('e', "g"),
+    ] {
+        assert_rejected::<Ed25519Signature>(bad);
     }
 }

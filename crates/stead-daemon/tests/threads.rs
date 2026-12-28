@@ -25,10 +25,23 @@ use stead_protocol::thread::{AccessLevel, RunId, Thread, ThreadParent, ThreadSta
 use stead_protocol::thread_log::{Entry, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, UuidV7};
 
-/// How the tests' Steady runs, answering the requests a released one does. Its Harness takes
-/// what it is sent and never says a word, so whatever is in a Thread log is Steady's own.
+/// How the tests' Steady runs, answering the requests a released one does. Its Harness logs
+/// everything it is sent, answers only the launch `initialize` and `get_settings` handshake so
+/// prompts leave the adapter, and says nothing about Turns, so whatever is in a Thread log is
+/// Steady's own.
 fn options(home: &Home) -> Options {
-    home.install(r#"exec cat >> "$0.stdin""#);
+    home.install(
+        r#"while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$0.stdin"
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.348","commands":[],"models":[]}}}\n' "$id";;
+        *'"subtype":"get_settings"'*)
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"applied":{"model":"claude-haiku-5-5","effort":"high"}}}}\n' "$id";;
+    esac
+done"#,
+    );
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -136,7 +149,7 @@ fn logged(home: &Home, thread_id: &ThreadId) -> Vec<Item> {
     }
 }
 
-/// The first `count` things the Harness was sent after the three requests it is opened with,
+/// The first `count` things the Harness was sent after the four requests it is opened with,
 /// once they are there:
 /// each prompt's text, or a control request's subtype.
 fn received(home: &Home, count: usize) -> Vec<String> {
@@ -144,7 +157,7 @@ fn received(home: &Home, count: usize) -> Vec<String> {
     wait_for("what the Harness is sent", || {
         let sent = std::fs::read_to_string(&stdin).unwrap_or_default();
         let whole = &sent[..sent.rfind('\n')?];
-        let received: Vec<String> = whole.lines().skip(3).map(prompt_or_control).collect();
+        let received: Vec<String> = whole.lines().skip(4).map(prompt_or_control).collect();
         (received.len() >= count).then_some(received)
     })
 }

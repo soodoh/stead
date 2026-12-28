@@ -58,6 +58,9 @@ use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
     ProbeLaunchRequest, SignInLaunchRequest,
 };
+use crate::model_option::{
+    DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption,
+};
 use crate::request::{OptionId, RequestId};
 use crate::retry::Retry;
 use crate::tool_output::output_text;
@@ -76,8 +79,8 @@ pub use reader::ClaudeReader;
 /// Drives one Claude Code process.
 ///
 /// Create a new adapter for every process, including one that resumes a session. It opens
-/// with `initialize`, `apply_flag_settings` (turning off `autoContinueAtUsageLimit`), and
-/// `get_usage`, ready to be written.
+/// with `initialize`, `apply_flag_settings` (turning off `autoContinueAtUsageLimit`), `get_usage`,
+/// and `get_settings`, ready to be written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaudeAdapter {
     session_id: NativeSessionId,
@@ -141,6 +144,74 @@ pub struct ClaudeAdapter {
     /// file on disk). Defaults to `true` for blobs saved before this field existed.
     #[serde(default = "saved_by_default")]
     session_saved: bool,
+    /// State for launch gating, `get_settings` correlation, and Claude's `ultracode` option.
+    #[serde(default)]
+    settings: Settings,
+    /// Commands waiting for launch handshake or an in-flight settings round trip.
+    #[serde(default)]
+    deferred_commands: VecDeque<Command>,
+}
+
+const ULTRACODE_ID: &str = "ultracode";
+const ULTRACODE_DESCRIPTION: &str =
+    "Claude may run larger workflows on its own. Uses more tokens and time per task.";
+
+fn ultracode_option() -> ModelOption {
+    ModelOption {
+        id: ULTRACODE_ID.to_owned(),
+        name: "Ultracode".to_owned(),
+        description: ULTRACODE_DESCRIPTION.to_owned(),
+        category: None,
+        choices: Vec::new(),
+    }
+}
+
+fn ultracode_options(available: bool, on: bool) -> Vec<ReportedModelOption> {
+    if !available {
+        return Vec::new();
+    }
+    vec![ReportedModelOption {
+        option: ultracode_option(),
+        value: ModelOptionValue::Switch(on),
+        held_back: None,
+    }]
+}
+
+/// Why an `apply_flag_settings` or `get_settings` request was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SettingsReason {
+    Startup,
+    Model,
+    Effort,
+    Option,
+    Observed,
+    Clear,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// Whether this process gates option and prompt commands until `initialize` and the launch
+    /// `get_settings` are answered. `false` for blobs saved before launch gating existed.
+    gating_startup: bool,
+    init_answered: bool,
+    startup_settings_answered: bool,
+    startup_done: bool,
+    startup_clear_needed: bool,
+    reasons: BTreeMap<String, SettingsReason>,
+    last_model: Option<(String, Option<String>)>,
+    /// Whether this process has emitted `EventKind::ModelChanged`, so `stead-daemon` has a
+    /// reported model to compare against on later `Observed` switches.
+    model_reported: bool,
+    ultracode: bool,
+    reported_options: Option<Vec<ReportedModelOption>>,
+}
+
+impl Settings {
+    fn is_waiting_for_startup(&self) -> bool {
+        self.gating_startup && !self.startup_done
+    }
 }
 
 fn saved_by_default() -> bool {
@@ -169,6 +240,8 @@ enum ControlRequest {
     GetSettings,
     /// The settings Stead always sets, which change nothing that is reported.
     ApplyFixedSettings,
+    /// Turns `ultracode` off when the current model lacks it and `ultracodeRequested` is `true`.
+    ClearUltracode,
     GetUsage,
     StopTask,
     BackgroundTasks,
@@ -182,7 +255,9 @@ impl ControlRequest {
             Self::Initialize => "initialize",
             Self::Interrupt => "interrupt",
             Self::SetPermissionMode => "set_permission_mode",
-            Self::ApplyFlagSettings | Self::ApplyFixedSettings => "apply_flag_settings",
+            Self::ApplyFlagSettings | Self::ApplyFixedSettings | Self::ClearUltracode => {
+                "apply_flag_settings"
+            }
             Self::GetSettings => "get_settings",
             Self::GetUsage => "get_usage",
             Self::StopTask => "stop_task",
@@ -228,7 +303,8 @@ impl ClaudeAdapter {
     ///
     /// The caller chooses a new session's id, which must be a UUID. Besides `initialize`, the
     /// adapter opens with what has to apply before the first prompt: Claude may not continue by
-    /// itself after a usage limit, and says what the session has cost so far.
+    /// itself after a usage limit, says what the session has cost so far, and reports the
+    /// settings in force.
     pub fn new(session_id: NativeSessionId) -> Self {
         let mut adapter = Self {
             session_id,
@@ -257,6 +333,11 @@ impl ClaudeAdapter {
             held_commands: Vec::new(),
             held_messages: BTreeSet::new(),
             session_saved: false,
+            settings: Settings {
+                gating_startup: true,
+                ..Settings::default()
+            },
+            deferred_commands: VecDeque::new(),
         };
         // Without this, an interrupt would end the background Subagents along with the Turn.
         let initialize = json!({"perTaskStopAffordance": true});
@@ -267,6 +348,7 @@ impl ClaudeAdapter {
         adapter.write_protocol(settings);
         let usage = adapter.control_request(ControlRequest::GetUsage, json!({}));
         adapter.write_protocol(usage);
+        adapter.request_settings_for(SettingsReason::Startup);
         adapter
     }
 
@@ -298,25 +380,124 @@ impl ClaudeAdapter {
         self.identity.pending_rewind()
     }
 
-    /// Registers a control request with these `fields` and returns its bytes.
-    fn control_request(&mut self, kind: ControlRequest, fields: Value) -> Vec<u8> {
+    /// Registers a control request with these `fields` and returns its id and bytes.
+    fn control_request_with_id(
+        &mut self,
+        kind: ControlRequest,
+        fields: Value,
+    ) -> (String, Vec<u8>) {
         let mut request = fields;
         request["subtype"] = kind.subtype().into();
         self.requests_sent += 1;
         let request_id = format!("stead-{}", self.requests_sent);
         let bytes = jsonl::line(&wire::control_request(&request_id, &request));
-        self.pending_requests.insert(request_id, kind);
-        bytes
+        self.pending_requests.insert(request_id.clone(), kind);
+        (request_id, bytes)
+    }
+
+    /// Registers a control request with these `fields` and returns its bytes.
+    fn control_request(&mut self, kind: ControlRequest, fields: Value) -> Vec<u8> {
+        self.control_request_with_id(kind, fields).1
     }
 
     fn permission_mode_request(&mut self, mode: &str) -> Vec<u8> {
         self.control_request(ControlRequest::SetPermissionMode, json!({"mode": mode}))
     }
 
-    /// Asks which model and effort are in force. Claude doesn't say so when they change.
-    fn request_settings(&mut self) {
-        let request = self.control_request(ControlRequest::GetSettings, json!({}));
+    /// Asks which model, effort, and model options are in force. Claude doesn't say so when they
+    /// change.
+    fn request_settings_for(&mut self, reason: SettingsReason) {
+        let (request_id, request) =
+            self.control_request_with_id(ControlRequest::GetSettings, json!({}));
+        self.settings.reasons.insert(request_id, reason);
         self.write_protocol(request);
+    }
+
+    fn has_settings_command_in_flight(&self) -> bool {
+        self.pending_requests.values().any(|kind| {
+            matches!(
+                kind,
+                ControlRequest::ApplyFlagSettings | ControlRequest::ClearUltracode
+            )
+        }) || self
+            .settings
+            .reasons
+            .values()
+            .any(|reason| !matches!(reason, SettingsReason::Observed | SettingsReason::Startup))
+    }
+
+    fn should_defer(&self, body: &CommandBody) -> bool {
+        if matches!(body, CommandBody::Interrupt) {
+            return self.deferred_commands.iter().any(|command| {
+                matches!(
+                    command.body,
+                    CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+                )
+            });
+        }
+        let waitable = matches!(
+            body,
+            CommandBody::Prompt { .. }
+                | CommandBody::Steer { .. }
+                | CommandBody::Compact { .. }
+                | CommandBody::FreshSession
+                | CommandBody::SetModel { .. }
+                | CommandBody::SetEffort { .. }
+                | CommandBody::SetModelOption { .. }
+        );
+        if !waitable {
+            return false;
+        }
+        self.settings.is_waiting_for_startup()
+            || self.has_settings_command_in_flight()
+            || !self.deferred_commands.is_empty()
+    }
+
+    fn clear_ultracode(&mut self) {
+        let request = self.control_request(
+            ControlRequest::ClearUltracode,
+            json!({"settings": {ULTRACODE_ID: false}}),
+        );
+        self.write_protocol(request);
+    }
+
+    fn maybe_finish_startup(&mut self) {
+        if !self.settings.gating_startup
+            || self.settings.startup_done
+            || !self.settings.init_answered
+            || !self.settings.startup_settings_answered
+        {
+            return;
+        }
+        self.settings.startup_done = true;
+        let options = self.settings.reported_options.clone().unwrap_or_default();
+        self.emit(None, None, EventKind::ModelOptionsChanged { options });
+        if std::mem::take(&mut self.settings.startup_clear_needed) {
+            self.clear_ultracode();
+        } else {
+            self.flush_deferred();
+        }
+    }
+
+    fn flush_deferred(&mut self) {
+        while !self.settings.is_waiting_for_startup() && !self.has_settings_command_in_flight() {
+            let Some(command) = self.deferred_commands.pop_front() else {
+                break;
+            };
+            match self.carry_out(&command.id, command.body) {
+                Ok(Some(bytes)) => self
+                    .outputs
+                    .push_back(AdapterOutput::write_for_command(command.id, bytes)),
+                Ok(None) => {}
+                Err(problem) => self.emit_notice(NoticeLevel::Warning, problem),
+            }
+        }
+    }
+
+    fn emit_last_options(&mut self) {
+        let options = self.settings.reported_options.clone().unwrap_or_default();
+        self.settings.reported_options = Some(options.clone());
+        self.emit(None, None, EventKind::ModelOptionsChanged { options });
     }
 
     fn write_protocol(&mut self, bytes: Vec<u8>) {
@@ -524,12 +705,40 @@ impl ClaudeAdapter {
                 }
                 return;
             }
-            (Some(ControlRequest::Initialize), Ok(answer)) => {
-                if let Ok(answer) = wire::InitializeResponse::deserialize(answer) {
-                    return self.start_session(answer);
+            (Some(ControlRequest::Initialize), answer) => {
+                self.settings.init_answered = true;
+                match answer {
+                    Ok(answer) => match wire::InitializeResponse::deserialize(answer) {
+                        Ok(answer) => self.start_session(answer),
+                        Err(_) => self.emit_unrecognized(wire::wire_type(&raw), raw),
+                    },
+                    Err(_) => self.emit_unrecognized(wire::wire_type(&raw), raw),
                 }
+                self.maybe_finish_startup();
+                return;
             }
-            (Some(ControlRequest::ApplyFlagSettings), Ok(_)) => return self.request_settings(),
+            (Some(ControlRequest::ApplyFlagSettings), answer) => {
+                let reason = self
+                    .settings
+                    .reasons
+                    .remove(&request_id)
+                    .unwrap_or(SettingsReason::Model);
+                if let Err(error) = answer {
+                    self.emit_notice(NoticeLevel::Error, format!("Claude refused: {error}"));
+                }
+                self.request_settings_for(reason);
+                return;
+            }
+            (Some(ControlRequest::ClearUltracode), answer) => {
+                match answer {
+                    Ok(_) => self.request_settings_for(SettingsReason::Clear),
+                    Err(error) => {
+                        self.emit_notice(NoticeLevel::Error, format!("Claude refused: {error}"));
+                        self.flush_deferred();
+                    }
+                }
+                return;
+            }
             (Some(ControlRequest::CancelAsyncMessage), Ok(answer)) => {
                 if let Ok(answer) = wire::CancelResponse::deserialize(answer) {
                     if let Some(uuid) = answer.message_uuid.filter(|_| answer.cancelled) {
@@ -540,12 +749,17 @@ impl ClaudeAdapter {
                 }
             }
             (Some(ControlRequest::GetSettings), answer) => {
-                return self.report_settings(answer.ok());
+                let reason = self
+                    .settings
+                    .reasons
+                    .remove(&request_id)
+                    .unwrap_or(SettingsReason::Model);
+                self.report_settings(reason, answer.ok());
+                return;
             }
             (
                 Some(
                     request @ (ControlRequest::SetPermissionMode
-                    | ControlRequest::ApplyFlagSettings
                     | ControlRequest::ApplyFixedSettings
                     | ControlRequest::StopTask
                     | ControlRequest::BackgroundTasks
@@ -567,27 +781,99 @@ impl ClaudeAdapter {
             }
             (None, _) if self.unechoed_answers.remove(&request_id) => return,
             // An answer nobody waits for, or a refusal.
-            (None, _) | (Some(ControlRequest::Initialize | ControlRequest::Interrupt), Err(_)) => {}
+            (None, _) | (Some(ControlRequest::Interrupt), Err(_)) => {}
         }
         self.emit_unrecognized(wire::wire_type(&raw), raw);
     }
 
-    /// Reports the model and effort in force. An answer that can't be read isn't passed on,
-    /// because the rest of it is the user's settings, secrets included.
-    fn report_settings(&mut self, answer: Option<Value>) {
+    /// Reports the model, effort, and model options in force. An answer that can't be read isn't
+    /// passed on, because the rest of it is the user's settings, secrets included.
+    fn report_settings(&mut self, reason: SettingsReason, answer: Option<Value>) {
         match answer.map(wire::SettingsResponse::deserialize) {
             Some(Ok(wire::SettingsResponse { applied })) => {
                 self.usage.select(applied.model.clone());
-                let changed = EventKind::ModelChanged {
-                    model: applied.model,
-                    effort: applied.effort,
-                };
-                self.emit(None, None, changed);
+                let model = applied.model;
+                let effort = applied.effort;
+                let options = ultracode_options(applied.ultracode_available, applied.ultracode);
+                let should_clear = reason != SettingsReason::Clear
+                    && !applied.ultracode_available
+                    && applied.ultracode_requested;
+                let model_pair = (model.clone(), effort.clone());
+                let options_changed =
+                    self.settings.reported_options.as_deref() != Some(options.as_slice());
+                let model_changed = self.settings.last_model.as_ref() != Some(&model_pair);
+                let model_name_changed = self
+                    .settings
+                    .last_model
+                    .as_ref()
+                    .is_none_or(|(old, _)| old != &model);
+                if reason == SettingsReason::Observed
+                    && (self.settings.is_waiting_for_startup()
+                        || self.has_settings_command_in_flight())
+                {
+                    return;
+                }
+                if reason == SettingsReason::Startup {
+                    self.settings.last_model = Some(model_pair);
+                    self.settings.ultracode = applied.ultracode;
+                    self.settings.reported_options = Some(options);
+                    self.settings.startup_settings_answered = true;
+                    self.settings.startup_clear_needed = should_clear;
+                    self.maybe_finish_startup();
+                    return;
+                }
+                self.settings.last_model = Some(model_pair);
+                self.settings.ultracode = applied.ultracode;
+                let emit_model = matches!(reason, SettingsReason::Model | SettingsReason::Effort)
+                    || (reason == SettingsReason::Observed && model_changed);
+                let emit_options = matches!(reason, SettingsReason::Model | SettingsReason::Option)
+                    || (reason == SettingsReason::Observed
+                        && (options_changed
+                            || (model_name_changed && self.settings.model_reported)))
+                    || (matches!(reason, SettingsReason::Effort | SettingsReason::Clear)
+                        && options_changed);
+                if emit_model {
+                    self.settings.model_reported = true;
+                    self.emit(None, None, EventKind::ModelChanged { model, effort });
+                }
+                if emit_options {
+                    self.settings.reported_options = Some(options.clone());
+                    self.emit(None, None, EventKind::ModelOptionsChanged { options });
+                }
+                if should_clear {
+                    self.clear_ultracode();
+                } else if reason != SettingsReason::Observed {
+                    self.flush_deferred();
+                }
             }
-            _ => self.emit_notice(
-                NoticeLevel::Warning,
-                "Claude didn't say which model and effort it uses now".to_owned(),
-            ),
+            _ => {
+                self.emit_notice(
+                    NoticeLevel::Warning,
+                    "Claude didn't say which model and effort it uses now".to_owned(),
+                );
+                let (model, effort) = self
+                    .settings
+                    .last_model
+                    .clone()
+                    .unwrap_or_else(|| (self.usage.selected_model().unwrap_or_default(), None));
+                let options = self.settings.reported_options.clone().unwrap_or_default();
+                if reason == SettingsReason::Startup {
+                    self.settings.reported_options = Some(options);
+                    self.settings.startup_settings_answered = true;
+                    self.maybe_finish_startup();
+                    return;
+                }
+                if matches!(reason, SettingsReason::Model | SettingsReason::Effort) {
+                    self.settings.model_reported = true;
+                    self.emit(None, None, EventKind::ModelChanged { model, effort });
+                }
+                if matches!(reason, SettingsReason::Model | SettingsReason::Option) {
+                    self.emit(None, None, EventKind::ModelOptionsChanged { options });
+                }
+                if reason != SettingsReason::Observed {
+                    self.flush_deferred();
+                }
+            }
         }
     }
 
@@ -850,6 +1136,15 @@ impl ClaudeAdapter {
             self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
             return None;
         }
+        if let Some(index) = self
+            .deferred_commands
+            .iter()
+            .position(|command| command.id == steer)
+        {
+            self.deferred_commands.remove(index);
+            self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
+            return None;
+        }
         let uuid = wire::prompt_uuid(&steer);
         if self.pending_prompts.contains_key(&uuid) {
             let message = self.sent_messages.entry(uuid.clone()).or_default();
@@ -894,11 +1189,13 @@ impl ClaudeAdapter {
         }
     }
 
-    fn apply_settings(&mut self, settings: &Value) -> Vec<u8> {
-        self.control_request(
+    fn apply_settings(&mut self, reason: SettingsReason, settings: &Value) -> Vec<u8> {
+        let (request_id, bytes) = self.control_request_with_id(
             ControlRequest::ApplyFlagSettings,
             json!({"settings": settings}),
-        )
+        );
+        self.settings.reasons.insert(request_id, reason);
+        bytes
     }
 
     /// Whether a command must wait for the rewound process rather than run on this one.
@@ -915,6 +1212,7 @@ impl ClaudeAdapter {
                     | CommandBody::SetPlanMode { .. }
                     | CommandBody::SetModel { .. }
                     | CommandBody::SetEffort { .. }
+                    | CommandBody::SetModelOption { .. }
             )
     }
 
@@ -976,9 +1274,36 @@ impl ClaudeAdapter {
                 Some(mode) => self.permission_mode_request(mode),
                 None => return Ok(None),
             },
-            CommandBody::SetModel { model } => self.apply_settings(&json!({"model": model})),
+            CommandBody::SetModel { model } => {
+                self.apply_settings(SettingsReason::Model, &json!({"model": model}))
+            }
             CommandBody::SetEffort { effort } => {
-                self.apply_settings(&json!({"effortLevel": effort}))
+                // Claude drops ultracode when effortLevel is sent alone.
+                let settings = if self.settings.ultracode {
+                    json!({"effortLevel": effort, ULTRACODE_ID: true})
+                } else {
+                    json!({"effortLevel": effort})
+                };
+                self.apply_settings(SettingsReason::Effort, &settings)
+            }
+            CommandBody::SetModelOption { option, value } => {
+                if option != ULTRACODE_ID {
+                    self.emit_notice(
+                        NoticeLevel::Warning,
+                        format!("Claude doesn't offer the model option `{option}`."),
+                    );
+                    self.emit_last_options();
+                    return Ok(None);
+                }
+                let Some(ModelOptionValue::Switch(on)) = ultracode_option().accept(&value) else {
+                    self.emit_notice(
+                        NoticeLevel::Warning,
+                        "Claude's `ultracode` option is true or false.".to_owned(),
+                    );
+                    self.emit_last_options();
+                    return Ok(None);
+                };
+                self.apply_settings(SettingsReason::Option, &json!({ULTRACODE_ID: on}))
             }
             CommandBody::Compact { instructions } => {
                 let compact = match instructions.filter(|text| !text.is_empty()) {
@@ -998,7 +1323,7 @@ impl ClaudeAdapter {
                 self.rewind_to(anchor)?;
                 return Ok(None);
             }
-            CommandBody::SetModelOption { .. } | CommandBody::SteerSubagent { .. } => {
+            CommandBody::SteerSubagent { .. } => {
                 return Err("Stead can't do that with Claude yet.".to_owned());
             }
         }))
@@ -1071,8 +1396,11 @@ impl ClaudeAdapter {
             if let Some(command_id) = command_id.filter(|_| is_withdrawing) {
                 self.finish_withdrawal(command_id, WithdrawalOutcome::AlreadyRead);
             }
-            if changes_settings {
-                self.request_settings();
+            if changes_settings
+                && !self.settings.is_waiting_for_startup()
+                && !self.has_settings_command_in_flight()
+            {
+                self.request_settings_for(SettingsReason::Observed);
             }
             return;
         }
@@ -1372,6 +1700,7 @@ impl Adapter for ClaudeAdapter {
             Capability::PlanMode,
             Capability::SetModel,
             Capability::SetEffort,
+            Capability::SetModelOption,
             Capability::Compact,
             Capability::Rename,
             Capability::FreshSession,
@@ -1389,6 +1718,10 @@ impl Adapter for ClaudeAdapter {
             effort: true,
             model_options: false,
         }
+    }
+
+    fn model_options(&self) -> DeclaredModelOptions {
+        DeclaredModelOptions::Known(vec![ultracode_option()])
     }
 
     fn tested_versions(&self) -> TestedVersionRange {
@@ -1464,6 +1797,10 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn handle_command(&mut self, command: Command) {
+        if !self.holds_for_rewind(&command.body) && self.should_defer(&command.body) {
+            self.deferred_commands.push_back(command);
+            return;
+        }
         match self.carry_out(&command.id, command.body) {
             Ok(Some(bytes)) => self
                 .outputs
@@ -1474,7 +1811,11 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn held_commands(&self) -> Vec<CommandId> {
-        self.held_commands.clone()
+        let deferred = self
+            .deferred_commands
+            .iter()
+            .map(|command| command.id.clone());
+        self.held_commands.iter().cloned().chain(deferred).collect()
     }
 
     fn has_saved_session(&self) -> bool {

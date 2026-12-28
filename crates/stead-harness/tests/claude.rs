@@ -244,6 +244,7 @@ fn all_capabilities() -> Capabilities {
         Capability::PlanMode,
         Capability::SetModel,
         Capability::SetEffort,
+        Capability::SetModelOption,
         Capability::Compact,
         Capability::Rename,
         Capability::FreshSession,
@@ -1665,8 +1666,17 @@ fn a_resumed_adapter_keeps_its_pending_rewind_until_a_turn_persists_on_disk() {
     ));
 
     // Handshake alone writes nothing to the transcript, so the cut stays pending across restarts.
-    let [request, ..] = startup(&mut resumed);
-    feed(&mut resumed, &[initialize_response(&request["request_id"])]);
+    let [request, _, _, settings] = startup(&mut resumed);
+    feed(
+        &mut resumed,
+        &[
+            initialize_response(&request["request_id"]),
+            common::settings_response(
+                &settings["request_id"],
+                json!({"model": "claude-haiku-5-5", "effort": "high"}),
+            ),
+        ],
+    );
     resumed.drain_outputs();
     let mut resumed = restart(&resumed);
     assert_eq!(resumed.pending_rewind(), Some(&cut));

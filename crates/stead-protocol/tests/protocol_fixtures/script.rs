@@ -10,6 +10,9 @@
 //!   set up the in-memory hooks and storage traits, the clock, and the client:
 //!   - `build_mismatch_policy` (`refuse` or `re_exec`, by default `refuse`) is what the
 //!     build-mismatch hook answers;
+//!   - `devices` (by default none) are the paired Devices Steady knows, each with its
+//!     `device_id`, its Ed25519 `public_key` (64 lowercase hex digits) and `revoked` (by default
+//!     `false`);
 //!   - `now` is the time the script starts at, by default `2026-01-01T00:00:00.000Z`;
 //!   - `thread_logs` (by default none) are the Threads Steady has, each with its
 //!     `thread_id`, its log's `epoch` (a ULID), its `entries` in seq order, and
@@ -32,19 +35,21 @@
 //!     Steady core's features with, in order: each a response's `result` or `error`.
 //!   - `client` configures the client that the client run plays: the `protocol_major` it
 //!     speaks (by default this build's), its `build` (by default the server's), its
-//!     `capabilities` (by default none) and its `client_kind` (by default `stead`). It always
-//!     authenticates as `local`.
+//!     `capabilities` (by default none), its `client_kind` (by default `stead`) and its `auth`
+//!     (by default `local`, or `device` with a `device_id` and raw 32-byte Ed25519 `private_key`
+//!     seed as 64 lowercase hex digits).
 //!   - `skip_client_run`, when set, says why the client run skips the script: its client
 //!     side sends something a conforming client of this build never sends, such as a frame
 //!     out of turn, or a request, stream or auth kind this build doesn't know. Only the
 //!     server run plays it, so it doesn't count towards the script that every request and
 //!     response needs the client runs to play.
 //!
-//!   `server` may also set `snapshot_chunk_bytes`, the session's snapshot chunk budget; 1
-//!   puts each item in a chunk of its own. And it may set `outbound_queue_bytes`, how many
-//!   bytes of frames may wait for the client before a subscription falls behind. A frame counts
-//!   for one byte more than its JSON, and a binary one for five more than its bytes, but each
-//!   for at least 256.
+//!   `server` may also set `next_nonces` (fresh nonces for each connection after the first;
+//!   when omitted or exhausted, later connections reuse `nonce`), `snapshot_chunk_bytes`, the
+//!   session's snapshot chunk budget (1 puts each item in a chunk of its own), and
+//!   `outbound_queue_bytes`, how many bytes of frames may wait for the client before a
+//!   subscription falls behind. A frame counts for one byte more than its JSON, and a binary
+//!   one for five more than its bytes, but each for at least 256.
 //!
 //!   Apart from the Thread logs and the Terminals, the in-memory storage starts empty. Its
 //!   request handler answers `test_increment` by adding one to a counter, and any other
@@ -127,7 +132,7 @@ use stead_protocol::request::Outcome;
 use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ThreadId};
-use stead_protocol::{Nonce, Timestamp, Ulid, UuidV7};
+use stead_protocol::{Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
 
 /// One parsed script.
 #[derive(Debug)]
@@ -143,6 +148,8 @@ pub struct Setup {
     pub server: ServerSetup,
     #[serde(default)]
     pub build_mismatch_policy: PolicyAnswer,
+    #[serde(default)]
+    pub devices: Vec<DeviceSetup>,
     #[serde(default = "default_now")]
     pub now: Timestamp,
     #[serde(default)]
@@ -159,6 +166,15 @@ pub struct Setup {
     pub skip_client_run: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSetup {
+    pub device_id: Ulid,
+    pub public_key: Ed25519PublicKey,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientSetup {
@@ -170,6 +186,19 @@ pub struct ClientSetup {
     pub capabilities: Capabilities,
     #[serde(default)]
     pub client_kind: Option<ClientKind>,
+    #[serde(default)]
+    pub auth: ClientAuthSetup,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClientAuthSetup {
+    #[default]
+    Local,
+    Device {
+        device_id: Ulid,
+        private_key: Hex,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -238,6 +267,8 @@ pub struct ServerSetup {
     pub build: Build,
     pub capabilities: Capabilities,
     pub nonce: Nonce,
+    #[serde(default)]
+    pub next_nonces: Vec<Nonce>,
     pub listener: ListenerSetup,
     #[serde(default)]
     pub snapshot_chunk_bytes: Option<usize>,

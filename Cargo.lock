@@ -3123,6 +3123,7 @@ dependencies = [
  "serde_json",
  "stead-protocol",
  "tungstenite",
+ "zeroize",
 ]
 
 [[package]]
@@ -3224,6 +3225,7 @@ dependencies = [
 name = "stead-protocol"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "proptest",
  "schemars 1.2.3",

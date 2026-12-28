@@ -17,6 +17,8 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs
 rustls-native-certs = "0.8.5"
 # Only the WebSocket protocol. Its own TLS and connecting can't go through a proxy.
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+# Clears temporary copies of the Device private key seed when reading or writing `device.key`.
+zeroize = "1.9.2"
 
 [dev-dependencies]
 # The conformance fixtures send `test_increment`, which only `test-support` has.

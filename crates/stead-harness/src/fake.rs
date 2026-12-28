@@ -115,11 +115,18 @@ impl FakeAdapter {
     /// Queues what Claude's adapter has to say, and what this one can do.
     fn take_outputs(&mut self) {
         while let Some(mut output) = self.claude.poll_output() {
-            if let AdapterOutput::Event { event } = &mut output
-                && let EventKind::SessionStarted { capabilities, .. } = &mut event.kind
-                && self.kind.is_live()
-            {
-                capabilities.insert(Capability::SetModelOption);
+            if let AdapterOutput::Event { event } = &mut output {
+                // This fake Harness reports its own options through `stead_model_options`.
+                if matches!(event.kind, EventKind::ModelOptionsChanged { .. }) {
+                    continue;
+                }
+                if let EventKind::SessionStarted { capabilities, .. } = &mut event.kind {
+                    if self.kind.is_live() {
+                        capabilities.insert(Capability::SetModelOption);
+                    } else {
+                        capabilities.remove(Capability::SetModelOption);
+                    }
+                }
             }
             self.outputs.push_back(output);
         }
@@ -190,6 +197,8 @@ impl Adapter for FakeAdapter {
         let mut capabilities = self.claude.static_capabilities();
         if self.kind.is_live() {
             capabilities.insert(Capability::SetModelOption);
+        } else {
+            capabilities.remove(Capability::SetModelOption);
         }
         capabilities
     }

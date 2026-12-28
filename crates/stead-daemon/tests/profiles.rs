@@ -444,18 +444,29 @@ fn a_harness_that_can_change_its_settings_does_so_at_once() {
         // The adapter asks for these by itself.
         .filter(|what| *what != "get_settings")
         .collect();
-    assert_eq!(
-        received,
-        [
-            "initialize",
-            "Go",
-            r#"apply_flag_settings {"model":"opus"}"#,
-            r#"apply_flag_settings {"effortLevel":"high"}"#,
-            "set_permission_mode default",
-            "set_permission_mode plan",
-            "interrupt",
-            "Again"
-        ]
+    let model = r#"apply_flag_settings {"model":"opus"}"#;
+    let effort = r#"apply_flag_settings {"effortLevel":"high"}"#;
+    let supervised = "set_permission_mode default";
+    let plan = "set_permission_mode plan";
+    let at = |want: &str| {
+        received
+            .iter()
+            .position(|it| *it == want)
+            .unwrap_or_else(|| panic!("missing {want} in {received:?}"))
+    };
+    assert_eq!(received.len(), 8, "{received:?}");
+    assert_eq!((received[0], received[1]), ("initialize", "Go"));
+    assert_eq!(received.last(), Some(&"Again"));
+    // `SetEffort` waits for `SetModel`'s `get_settings`, so it can land on either side of
+    // `set_permission_mode` or `interrupt`.
+    assert!(
+        at("Go") < at(model) && at(model) < at(effort),
+        "{received:?}"
+    );
+    assert!(at(effort) < at("Again"), "{received:?}");
+    assert!(
+        at("Go") < at(supervised) && at(supervised) < at(plan) && at(plan) < at("interrupt"),
+        "{received:?}"
     );
     assert_eq!(claude.launches().len(), 1);
 

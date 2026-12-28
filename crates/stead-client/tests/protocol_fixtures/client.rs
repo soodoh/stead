@@ -1,13 +1,15 @@
 //! Plays a script against `stead-client`'s public API, over the in-memory transport.
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use stead_client::{Backoff, Client, ClientConfig};
-use stead_protocol::handshake::{Auth, ClientKind, PROTOCOL_MAJOR};
+use stead_protocol::client::ClientAuth;
+use stead_protocol::handshake::{ClientKind, Ed25519SigningKey, PROTOCOL_MAJOR};
 use stead_protocol::request::RequestBody;
 
-use crate::script::{Action, Script, Step};
+use crate::script::{Action, ClientAuthSetup, Script, Step};
 use crate::transport::{self, Received, ServerEnd};
 
 /// How long the runner waits for a frame or an event the script expects.
@@ -18,6 +20,23 @@ const QUIET_FOR: Duration = Duration::from_millis(50);
 /// Plays `script` against a fresh client, or says where it diverged.
 pub fn run(script: &Script) -> Result<(), String> {
     let setup = &script.setup.client;
+    let auth = match &setup.auth {
+        ClientAuthSetup::Local => ClientAuth::Local,
+        ClientAuthSetup::Device {
+            device_id,
+            private_key,
+        } => {
+            let seed: [u8; Ed25519SigningKey::SEED_LEN] = private_key
+                .0
+                .as_slice()
+                .try_into()
+                .map_err(|_| "setup.client.auth.private_key must be 32 bytes".to_owned())?;
+            ClientAuth::Device {
+                device_id: *device_id,
+                signer: Arc::new(Ed25519SigningKey::from_seed(seed)),
+            }
+        }
+    };
     let config = ClientConfig {
         protocol_major: setup.protocol_major.unwrap_or(PROTOCOL_MAJOR),
         build: setup
@@ -26,7 +45,7 @@ pub fn run(script: &Script) -> Result<(), String> {
             .unwrap_or_else(|| script.setup.server.build.clone()),
         capabilities: setup.capabilities.clone(),
         client_kind: setup.client_kind.unwrap_or(ClientKind::Stead),
-        auth: Auth::Local,
+        auth,
     };
     let (dial, connections) = transport::dialer();
     // The script's reconnects shouldn't wait.
