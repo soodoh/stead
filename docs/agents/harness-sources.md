@@ -95,7 +95,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
   ```
 
 - **No login** (1.5.31, 1.6.4): in a throwaway `HOME`, write `{"modelProvider":"gemini","auth":{"type":"gemini-api-key"}}` to `.gemini/antigravity-cli/settings.json`, set any `GEMINI_API_KEY`, and point `GOOGLE_GEMINI_BASE_URL` at a local server that answers `streamGenerateContent` with SSE. A request without `tools` only asks for a title.
-- **Probe:** to see what `agy acp` sends, `bun scripts/probe-agy.ts` does both of the above: it runs a copy of the `agy` that `mise which agy` names against a fake Gemini server, takes scripted model replies and timed ACP client messages, and prints the version and the wire in both directions (see `--help`). With no options it runs a prompt with a tool call; `--scenario wake-cancel` and `wake-cancel-stream` send `session/cancel` during a promptless wake.
+- **Probe:** to see what `agy acp` sends, `bun scripts/probe-agy.ts` does both of the above: it runs a copy of the `agy` that `mise which agy` names against a fake Gemini server, takes scripted model replies and timed ACP client messages, and prints the version, the wire in both directions and each conversation's `transcript_full.jsonl` (see `--help`). A reply's `to` gives a Subagent its own script, and `{{id:…}}` names its conversation. With no options it runs a prompt with a tool call; `--scenario wake-cancel` and `wake-cancel-stream` send `session/cancel` during a promptless wake, and the `nested-*` scenarios message and stop a Subagent that another Subagent started.
 
 ## ACP
 

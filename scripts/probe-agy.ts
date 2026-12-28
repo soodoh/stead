@@ -2,6 +2,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -22,6 +23,11 @@ export type ProbePart =
 	| { usage: Record<string, number> };
 
 export interface ProbeReply {
+	/**
+	 * Answers only the conversation whose first message holds this, which is a
+	 * Subagent's prompt. Without it, the reply is for any other conversation.
+	 */
+	to?: string;
 	text?: string;
 	parts?: ProbePart[];
 	error?: { code: number; message: string; status?: string };
@@ -95,12 +101,15 @@ function checkReply(value: unknown, index: number): ProbeReply {
 	const where = `Reply #${index + 1}`;
 	const reply = checkKeys(
 		value,
-		["text", "parts", "error", "delayMs", "finishReason"],
+		["to", "text", "parts", "error", "delayMs", "finishReason"],
 		where,
 	);
 	const bodies = ["text", "parts", "error"].filter((key) => key in reply);
 	if (bodies.length !== 1) {
 		throw new Error(`${where} needs one of "text", "parts" or "error"`);
+	}
+	if ("to" in reply && (typeof reply.to !== "string" || reply.to === "")) {
+		throw new Error(`${where}: "to" must be a non-empty string`);
 	}
 	if ("text" in reply && typeof reply.text !== "string") {
 		throw new Error(`${where}: "text" must be a string`);
@@ -184,6 +193,8 @@ export interface ModelRequest {
 	kind: "main" | "title" | "other";
 	method: string;
 	path: string;
+	/** The id of the conversation that asked, from its system prompt. */
+	conversation: string | null;
 	/** The index of the scripted reply that answered it. */
 	reply: number | null;
 	status: number;
@@ -230,9 +241,42 @@ function sseChunk(
 	);
 }
 
+const textOf = (content: unknown): string =>
+	isObject(content) && Array.isArray(content.parts)
+		? content.parts
+				.map((part) => (isObject(part) ? String(part.text ?? "") : ""))
+				.join("")
+		: "";
+
+/** Which conversation a request is from, and the message that started it. */
+function conversationOf(body: Record<string, unknown>): {
+	id: string | null;
+	task: string;
+} {
+	const system = textOf(body.systemInstruction);
+	const contents = Array.isArray(body.contents) ? body.contents : [];
+	return {
+		id: system.match(/^Conversation ID: (\S+)$/m)?.[1] ?? null,
+		task: textOf(contents[0]),
+	};
+}
+
+/** Replaces each `{{id:<text>}}` in the strings of `parts`. */
+function fillIds(
+	parts: ProbePart[],
+	idOf: (task: string) => string,
+): ProbePart[] {
+	return JSON.parse(JSON.stringify(parts), (_, value: unknown) =>
+		typeof value === "string"
+			? value.replace(/\{\{id:(.+?)\}\}/g, (_match, task) => idOf(task))
+			: value,
+	) as ProbePart[];
+}
+
 /**
  * Starts a localhost server answering Gemini's `streamGenerateContent` with
- * SSE from `replies`, one reply per request that offers tools.
+ * SSE from `replies`, one reply per request that offers tools. Each reply goes
+ * to the conversation its `to` names, in the order they are given.
  */
 export function startFakeGeminiServer(
 	replies: ProbeReply[],
@@ -240,7 +284,28 @@ export function startFakeGeminiServer(
 ): FakeGeminiServer {
 	const requests: ModelRequest[] = [];
 	const open = new Set<AbortController>();
-	let cursor = 0;
+	const used = new Set<number>();
+	/** The first message of each conversation seen, by its id. */
+	const tasks = new Map<string, string>();
+	const idOf = (text: string): string => {
+		for (const [id, task] of tasks) if (task.includes(text)) return id;
+		throw new Error(`probe-agy: no conversation for {{id:${text}}}`);
+	};
+
+	/** The next unused reply for the conversation that `task` started. */
+	const nextReply = (task: string): number | null => {
+		const names = replies.flatMap(({ to }) =>
+			to !== undefined && task.includes(to) ? [to] : [],
+		);
+		const index = replies.findIndex(
+			({ to }, i) =>
+				!used.has(i) &&
+				(names.length > 0 ? names.includes(to ?? "") : to === undefined),
+		);
+		if (index < 0) return null;
+		used.add(index);
+		return index;
+	};
 
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -262,16 +327,22 @@ export function startFakeGeminiServer(
 
 			let reply: ProbeReply = { text: "Probe session" };
 			let index: number | null = null;
-			if (kind === "main") {
-				const scripted = replies[cursor];
-				if (scripted) index = cursor++;
-				reply = scripted ?? { text: "done" };
+			let conversation: string | null = null;
+			if (kind === "main" && isObject(body)) {
+				const { id, task } = conversationOf(body);
+				conversation = id;
+				if (id !== null && !tasks.has(id)) tasks.set(id, task);
+				index = nextReply(task);
+				reply = (index === null ? undefined : replies[index]) ?? {
+					text: "done",
+				};
 			}
 
 			const seq = requests.length + 1;
 			const request: ModelRequest = {
 				seq,
 				kind,
+				conversation,
 				method: req.method,
 				path: `${url.pathname}${url.search}`,
 				reply: index,
@@ -306,7 +377,18 @@ export function startFakeGeminiServer(
 				);
 			}
 
-			const parts = reply.parts ?? [{ text: reply.text ?? "" }];
+			let parts: ProbePart[];
+			try {
+				parts = fillIds(reply.parts ?? [{ text: reply.text ?? "" }], idOf);
+			} catch (error) {
+				const { message } = error as Error;
+				request.status = 400;
+				finish("done");
+				return Response.json(
+					{ error: { status: "INVALID_ARGUMENT", code: 400, message } },
+					{ status: 400 },
+				);
+			}
 			const stream = new ReadableStream<Uint8Array>({
 				async start(out) {
 					for (const part of parts) {
@@ -506,7 +588,10 @@ export interface WireLine {
 	/** A line on agy's stdout that is not JSON. */
 	stdoutText?: string;
 	/** What the fake model server saw. */
-	model?: Pick<ModelRequest, "seq" | "kind" | "reply" | "status"> & {
+	model?: Pick<
+		ModelRequest,
+		"seq" | "kind" | "conversation" | "reply" | "status"
+	> & {
 		event: ModelEvent;
 	};
 }
@@ -534,6 +619,8 @@ export interface ProbeResult {
 	rootDir: string;
 	wire: WireLine[];
 	requests: ModelRequest[];
+	/** Each conversation's `transcript_full.jsonl`, by its id. */
+	transcripts: Record<string, string>;
 	stderr: string;
 	unsent: ProbeMessage[];
 }
@@ -594,6 +681,20 @@ function isolatedEnv(rootDir: string, baseUrl: string): Record<string, string> {
 	return env;
 }
 
+function readTranscripts(rootDir: string): Record<string, string> {
+	const brain = join(rootDir, "home", ".gemini", "antigravity-cli", "brain");
+	const transcripts: Record<string, string> = {};
+	if (!existsSync(brain)) return transcripts;
+	for (const id of readdirSync(brain).sort()) {
+		const logs = join(brain, id, ".system_generated", "logs");
+		const transcript = join(logs, "transcript_full.jsonl");
+		if (existsSync(transcript)) {
+			transcripts[id] = readFileSync(transcript, "utf8");
+		}
+	}
+	return transcripts;
+}
+
 /** The answer to a request agy makes of its client. */
 function answer(method: string, params: unknown): Record<string, unknown> {
 	if (method === "session/request_permission" && isObject(params)) {
@@ -652,11 +753,11 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 		chmodSync(binary, 0o755);
 
 		server = startFakeGeminiServer(options.replies, (request, event) => {
-			const { seq, kind, reply, status } = request;
+			const { seq, kind, conversation, reply, status } = request;
 			lastActivity = now();
 			wire.push({
 				ms: lastActivity,
-				model: { seq, kind, reply, status, event },
+				model: { seq, kind, conversation, reply, status, event },
 			});
 			if (kind !== "main" || event !== "request") return;
 			mainRequests++;
@@ -844,6 +945,7 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 			rootDir,
 			wire,
 			requests: server.requests,
+			transcripts: readTranscripts(rootDir),
 			stderr,
 			unsent: queue.slice(Math.max(0, queue.length - options.messages.length)),
 		};
@@ -882,6 +984,152 @@ const CANCEL_DURING_WAKE: ProbeMessage[] = [
 	{ method: "session/cancel", on: "wake", delayMs: 2_000 },
 ];
 
+// The nested scenarios: the root agent starts a child, which starts a nested
+// Subagent. The words in capitals tell each conversation apart, for `to` and
+// `{{id:…}}`. `docs/agents/harness-quirks.md` records what agy 1.6.4 does.
+const callTool = (name: string, args: Record<string, unknown>): ProbeReply => ({
+	parts: [{ toolCall: { name, args } }],
+});
+
+const invoke = (task: string): ProbeReply =>
+	callTool("invoke_subagent", { TypeName: "self", Role: task, Prompt: task });
+
+const sendTo = (task: string, Message: string): ProbeReply =>
+	callTool("send_message", { Recipient: `{{id:${task}}}`, Message });
+
+const killOf = (task: string): ProbeReply =>
+	callTool("manage_subagents", {
+		Action: "kill",
+		ConversationIds: [`{{id:${task}}}`],
+	});
+
+const to = (task: string, ...replies: ProbeReply[]): ProbeReply[] =>
+	replies.map((reply) => ({ to: task, ...reply }));
+
+const texts = (...all: string[]): ProbeReply[] => all.map((text) => ({ text }));
+
+/** Long enough that the request is still open when it is stopped. */
+const busy = (text: string): ProbeReply => ({ delayMs: 60_000, text });
+
+/** Long enough for the Subagents to reach where the script needs them. */
+const later = (reply: ProbeReply): ProbeReply => ({ delayMs: 5_000, ...reply });
+
+const CHILD = to("CHILD-TASK", invoke("NESTED-TASK"), ...texts("Waiting."));
+
+const ROOT_PROMPT: ProbeMessage = {
+	method: "session/prompt",
+	text: "ROOT-TASK",
+};
+
+// The nested Subagent is at work when the root agent kills. Then the root agent
+// messages it and the child.
+const killScenario = (...kills: ProbeReply[]) => ({
+	replies: [
+		invoke("CHILD-TASK"),
+		...kills,
+		sendTo("NESTED-TASK", "PING-NESTED"),
+		sendTo("CHILD-TASK", "PING-CHILD"),
+		...texts("Done."),
+		...CHILD,
+		...to("NESTED-TASK", busy("Too late.")),
+	],
+	messages: [ROOT_PROMPT],
+});
+
+const cancelAt = (request: number): ProbeMessage[] => [
+	ROOT_PROMPT,
+	{ method: "session/cancel", on: `request:${request}`, delayMs: 1_000 },
+	{ method: "session/prompt", text: "Go on.", delayMs: 1_000 },
+];
+
+const NESTED_SCENARIOS = {
+	// The nested Subagent answers the root agent's message with plain text, and
+	// then with a message of its own.
+	"nested-message": {
+		replies: [
+			invoke("CHILD-TASK"),
+			...texts("Waiting.", "The child is done."),
+			sendTo("NESTED-TASK", "FOLLOWUP"),
+			...texts("Waiting.", "The child is done."),
+			sendTo("NESTED-TASK", "ANSWER-ME"),
+			...texts("Waiting."),
+			...CHILD,
+			...to("CHILD-TASK", ...texts("CHILD-1", "CHILD-2", "CHILD-3")),
+			...to(
+				"NESTED-TASK",
+				{ delayMs: 2_000, text: "NESTED-1" },
+				{ delayMs: 2_000, text: "NESTED-2" },
+				sendTo("ROOT-TASK", "NESTED-TO-ROOT"),
+				...texts("NESTED-3"),
+			),
+		],
+		messages: [
+			ROOT_PROMPT,
+			{ method: "session/prompt", text: "Message it.", delayMs: 1_000 },
+			{ method: "session/prompt", text: "Ask it.", delayMs: 1_000 },
+		],
+	},
+	// agy refuses the first kill, which names the nested Subagent.
+	"nested-kill": killScenario(
+		later(killOf("NESTED-TASK")),
+		killOf("CHILD-TASK"),
+	),
+	"nested-kill-all": killScenario(
+		later(callTool("manage_subagents", { Action: "kill_all" })),
+	),
+	// The nested Subagent has answered before its parent is killed.
+	"nested-kill-finished": {
+		replies: [
+			invoke("CHILD-TASK"),
+			later(killOf("CHILD-TASK")),
+			sendTo("NESTED-TASK", "PING-NESTED"),
+			later({ text: "Done." }),
+			...CHILD,
+			...to("NESTED-TASK", ...texts("NESTED-1", "NESTED-2")),
+		],
+		messages: [ROOT_PROMPT],
+	},
+	// The cancel stops every conversation, the nested Subagent with one of its
+	// own. Then the root agent messages the nested one, the child, which messages
+	// it too, and the nested one again.
+	"nested-cancel": {
+		replies: [
+			invoke("CHILD-TASK"),
+			busy("Too late."),
+			sendTo("NESTED-TASK", "PING-HELD"),
+			sendTo("CHILD-TASK", "PING-CHILD"),
+			later(sendTo("NESTED-TASK", "PING-AFTER")),
+			later({ text: "Done." }),
+			...CHILD,
+			...to(
+				"CHILD-TASK",
+				sendTo("NESTED-TASK", "PING-FROM-PARENT"),
+				...texts("Sent."),
+			),
+			...to(
+				"NESTED-TASK",
+				invoke("DEEP-TASK"),
+				...texts("Waiting.", "NESTED-1", "NESTED-2"),
+			),
+			...to("DEEP-TASK", busy("Too late.")),
+		],
+		messages: cancelAt(7),
+	},
+	// The child and the nested Subagent have both finished before the cancel.
+	"nested-cancel-finished": {
+		replies: [
+			invoke("CHILD-TASK"),
+			busy("Too late."),
+			sendTo("NESTED-TASK", "PING-NESTED"),
+			later({ text: "Done." }),
+			...CHILD,
+			...to("CHILD-TASK", ...texts("CHILD-1")),
+			...to("NESTED-TASK", ...texts("NESTED-1", "NESTED-2")),
+		],
+		messages: cancelAt(6),
+	},
+};
+
 export const SCENARIOS: Record<
 	string,
 	{ replies: ProbeReply[]; messages: ProbeMessage[] }
@@ -910,6 +1158,7 @@ export const SCENARIOS: Record<
 		],
 		messages: CANCEL_DURING_WAKE,
 	},
+	...NESTED_SCENARIOS,
 };
 
 const USAGE = `Usage: bun scripts/probe-agy.ts [options] [-- <agy-acp-args...>]
@@ -919,9 +1168,14 @@ local fake Gemini server, and print the ACP messages in both directions.
 
   bun scripts/probe-agy.ts                          a prompt with a tool call
   bun scripts/probe-agy.ts --scenario wake-cancel   session/cancel in a promptless wake
+  bun scripts/probe-agy.ts --scenario nested-cancel --out <dir>
+                                                    a cancel with a nested Subagent
+
+Scenarios: ${Object.keys(SCENARIOS).join(", ")}.
+The nested ones are about a Subagent that another Subagent started.
 
 Options:
-  --scenario <name>  ${Object.keys(SCENARIOS).join(", ")} (default: tool)
+  --scenario <name>  One of those below (default: tool)
   --replies <file>   Model replies, instead of the scenario's
   --messages <file>  ACP client messages, instead of the scenario's
   --prompt <text>    One session/prompt, instead of the scenario's messages
@@ -929,7 +1183,8 @@ Options:
   --agy-bin <path>   agy to copy (default: \`mise which agy\`, or agy on PATH)
   --timeout <ms>     Stop after this long (default: ${DEFAULT_TIMEOUT_MS})
   --idle <ms>        End once agy is quiet this long (default: ${DEFAULT_IDLE_MS})
-  --out <dir>        Write wire.jsonl, requests.jsonl (with bodies) and stderr.log
+  --out <dir>        Write wire.jsonl, requests.jsonl (with bodies), stderr.log
+                     and each conversation's transcript under transcripts/
   --keep-home        Keep the temporary directory, without the copy of agy
   -h, --help         Show this help and exit
 
@@ -937,9 +1192,14 @@ Both files are a JSON array or JSONL.
 
 A reply answers one request that offers tools; a request without tools only asks
 for a title and takes none. Once they run out, the answer is "done". A retried
-request takes the next reply. Each has one of "text", "parts" or "error":
+request takes the next reply. "to" keeps a reply for the conversation whose first
+message holds that text, such as a Subagent's prompt; the others share the
+replies without it. "{{id:<text>}}" in a reply becomes the id of the conversation
+whose first message holds <text>, once that one has asked the model. Each reply
+has one of "text", "parts" or "error":
 
   {"text": "Done.", "delayMs": 500, "finishReason": "MAX_TOKENS"}
+  {"to": "CHILD-TASK", "text": "Child done."}
   {"parts": [{"thought": "Hmm."},
              {"toolCall": {"name": "run_command",
                "args": {"CommandLine": "ls", "toolSummary": "List"}}},
@@ -1067,6 +1327,12 @@ function report(result: ProbeResult, options: CliOptions): string {
 		writeFileSync(join(outDir, "wire.jsonl"), jsonl(result.wire));
 		writeFileSync(join(outDir, "requests.jsonl"), jsonl(result.requests));
 		writeFileSync(join(outDir, "stderr.log"), result.stderr);
+		const transcripts = join(outDir, "transcripts");
+		rmSync(transcripts, { recursive: true, force: true });
+		mkdirSync(transcripts);
+		for (const [id, text] of Object.entries(result.transcripts)) {
+			writeFileSync(join(transcripts, `${id}.jsonl`), text);
+		}
 		return `agy ${result.version}\n${outDir}\n${summary}\n`;
 	}
 	// The bodies hold agy's whole system prompt, so only --out writes them.
@@ -1077,6 +1343,9 @@ function report(result: ProbeResult, options: CliOptions): string {
 		`=== agy --version ===\n${result.version}\n`,
 		`=== wire.jsonl ===\n${jsonl(result.wire)}`,
 		`=== requests.jsonl ===\n${jsonl(requests)}`,
+		...Object.entries(result.transcripts).map(
+			([id, text]) => `=== transcript ${id} ===\n${text.trimEnd()}\n`,
+		),
 		stderr,
 		`=== result ===\n${summary}\n`,
 	].join("");
