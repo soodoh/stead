@@ -337,7 +337,9 @@ fn dist() -> PathBuf {
 }
 
 /// Passes both with the web UI built and without, since Steady embeds what there was when it was
-/// built. CI's jobs have it without. A `mise run check` also has it with, for the musl tests.
+/// built. `check:test` (CI's Linux and macOS test jobs, and a local `mise run check`) builds it
+/// first. CI's musl and stress jobs, or a bare `cargo nextest` with no `dist/`, get the
+/// placeholder.
 #[test]
 fn the_web_ui_turns_on_and_off_without_a_restart() {
     let home = Home::new();
