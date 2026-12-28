@@ -120,7 +120,7 @@ impl Monitor {
     /// Starts the git status monitor thread.
     #[expect(
         clippy::too_many_arguments,
-        reason = "each argument is a separate part of the running Steady"
+        reason = "each argument is a separate dependency or setting of the monitor"
     )]
     pub fn start(
         database: Arc<Database>,

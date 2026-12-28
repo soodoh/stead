@@ -321,8 +321,8 @@ fn configure(home: &Home, text: &str) {
     fs::rename(unfinished, config.join("steady.toml")).unwrap();
 }
 
-/// The tests' options, with status refreshes short enough that no test waits out the default
-/// cadence.
+/// The tests' options, but answering with [`SteadyRequests`], and with status refreshes short
+/// enough that no test waits out the default cadence.
 fn polling_options(home: &Home) -> Options {
     Options {
         requests: Arc::new(SteadyRequests),
@@ -340,6 +340,18 @@ fn request_ok(client: &Client, body: RequestBody) -> ResponseBody {
         Outcome::Result(result) => result,
         Outcome::Error(error) => panic!("unexpected error: {error:?}"),
     }
+}
+
+fn view(client: &Client, object: ViewedObject, focused: bool) {
+    let noted = request_ok(
+        client,
+        RequestBody::ViewActivity {
+            object,
+            focused,
+            last_input: ts(1_700_000_000),
+        },
+    );
+    assert_eq!(noted, ResponseBody::ViewActivityNoted);
 }
 
 fn add_project(client: &Client, path: &Path) -> ProjectId {
@@ -570,18 +582,6 @@ impl FetchWorld {
     }
 }
 
-fn view(client: &Client, object: ViewedObject, focused: bool) {
-    let noted = request_ok(
-        client,
-        RequestBody::ViewActivity {
-            object,
-            focused,
-            last_input: ts(1_700_000_000),
-        },
-    );
-    assert_eq!(noted, ResponseBody::ViewActivityNoted);
-}
-
 #[test]
 fn git_fetch_does_not_run_while_unviewed() {
     let world = FetchWorld::new("seam1-unviewed");
@@ -695,15 +695,12 @@ fn hot_reloading_fetch_interval_wakes_periodic_fetch_without_restart() {
     wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(0));
 
     let _commit1 = push_commit(&seed, "c1.txt");
-    request_ok(
+    view(
         &client,
-        RequestBody::ViewActivity {
-            object: ViewedObject::Project {
-                project_id: project_id.clone(),
-            },
-            focused: true,
-            last_input: ts(1_700_000_000),
+        ViewedObject::Project {
+            project_id: project_id.clone(),
         },
+        true,
     );
     wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(1));
 
@@ -727,15 +724,12 @@ fn fetch_interval_overflowing_instant_does_not_loop() {
     wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(0));
 
     let commit1 = push_commit(&seed, "c1.txt");
-    request_ok(
+    view(
         &client,
-        RequestBody::ViewActivity {
-            object: ViewedObject::Project {
-                project_id: project_id.clone(),
-            },
-            focused: true,
-            last_input: ts(1_700_000_000),
+        ViewedObject::Project {
+            project_id: project_id.clone(),
         },
+        true,
     );
     wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(1));
     assert_eq!(run_git(&work, &["rev-parse", "origin/main"]), commit1);
@@ -821,25 +815,19 @@ fn multi_remote_viewed_project_and_worktree_thread_fetch_both_remotes() {
     });
 
     // View both Project and worktree Thread, then push to both remotes.
-    request_ok(
+    view(
         &client,
-        RequestBody::ViewActivity {
-            object: ViewedObject::Project {
-                project_id: project_id.clone(),
-            },
-            focused: true,
-            last_input: ts(1_700_000_000),
+        ViewedObject::Project {
+            project_id: project_id.clone(),
         },
+        true,
     );
-    request_ok(
+    view(
         &client,
-        RequestBody::ViewActivity {
-            object: ViewedObject::Thread {
-                thread_id: thread_id.clone(),
-            },
-            focused: false,
-            last_input: ts(1_700_000_000),
+        ViewedObject::Thread {
+            thread_id: thread_id.clone(),
         },
+        false,
     );
 
     push_commit(&seed_upstream, "up1.txt");
@@ -864,15 +852,12 @@ fn viewing_non_git_thread_recovers_after_git_init() {
     let (client, _) = home.connect();
     let index = subscribe_index(&client);
     let thread_id = create_thread(&client, &plain);
-    request_ok(
+    view(
         &client,
-        RequestBody::ViewActivity {
-            object: ViewedObject::Thread {
-                thread_id: thread_id.clone(),
-            },
-            focused: true,
-            last_input: ts(1_700_000_000),
+        ViewedObject::Thread {
+            thread_id: thread_id.clone(),
         },
+        true,
     );
     thread::sleep(Duration::from_millis(1_200));
     assert!(read_git_status(&client, index, thread_id.as_str()).is_none());
