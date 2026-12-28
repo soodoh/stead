@@ -139,7 +139,8 @@ pub enum CallOutcome {
         /// The failed calls whose errors it was made from. A retry runs them again, too.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         calls: Vec<String>,
-        /// Whether the next replay runs the call again, because the failure paused the Run.
+        /// Whether the next replay runs the call again. A pause marks the failures that caused it,
+        /// and those that may have, which can include ones the workflow handled.
         retry: bool,
     },
 }

@@ -177,11 +177,12 @@ impl<H: WorkflowHost + 'static> Engine<H> {
             ending: Vec::new(),
             host_calls_of: BTreeMap::new(),
             calls: BTreeSet::new(),
+            failed_beside_others: BTreeSet::new(),
             host_calls: FuturesUnordered::new(),
         };
         let ended = match drive.execute(loaded.source).await {
             Ok(result) => drive.complete(result).await,
-            Err(Halt::Failed(error)) => drive.pause(error).await,
+            Err(Halt::Failed(error)) => drive.pause(*error).await,
             Err(halt) => Err(halt),
         };
         match ended {
@@ -254,6 +255,10 @@ fn order(call: &CallRecord) -> Option<u64> {
     call.settled.as_ref().map(|settled| settled.order)
 }
 
+fn is_failure(call: &CallRecord) -> bool {
+    failed(call, true) || failed(call, false)
+}
+
 /// Whether a call ended with a failure that a replay runs again (`retry`) or throws again.
 fn failed(call: &CallRecord, retry: bool) -> bool {
     call.settled.as_ref().is_some_and(|settled| {
@@ -264,7 +269,7 @@ fn failed(call: &CallRecord, retry: bool) -> bool {
 /// Why a Run stopped before its end.
 enum Halt<E> {
     /// Its code threw.
-    Failed(Thrown),
+    Failed(Box<Thrown>),
     /// Someone else changed its state.
     Moved(RunState),
     /// The engine can't go on.
@@ -273,7 +278,7 @@ enum Halt<E> {
 
 impl<E> From<EngineError> for Halt<E> {
     fn from(err: EngineError) -> Self {
-        Self::Failed(JsError::from(err).into())
+        Self::Failed(Box::new(JsError::from(err).into()))
     }
 }
 
@@ -307,8 +312,10 @@ struct Drive<H: WorkflowHost> {
     host_calls_of: BTreeMap<String, usize>,
     /// The durable calls the body made, or `onEnd` once that runs.
     calls: BTreeSet<String>,
-    /// The calls this drive runs again after they paused the Run.
+    /// The calls whose failures the last pause marked to run again.
     retried: BTreeSet<String>,
+    /// The calls that failed while others that the code had made were still open.
+    failed_beside_others: BTreeSet<String>,
 }
 
 impl<H: WorkflowHost + 'static> Drive<H> {
@@ -368,11 +375,24 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 continue;
             }
 
+            let code_failed = matches!(ended, Some(Err(_)));
+            if !code_failed {
+                // A result from the journal may end the code, so the calls to retry start first.
+                if let Some(name) = self.next_retry() {
+                    inbox.extend(self.start_step(js, name).await?);
+                    continue;
+                }
+                // It comes before what ends now, as it does in the journal's order.
+                if let Some((name, outcome)) = self.next_recorded() {
+                    inbox.extend(self.settle(js, name, outcome).await?);
+                    continue;
+                }
+            }
+
             if let Some((name, result)) = self.next_ended_step(js).await? {
                 // After the code failed, nothing in it can still handle this failure.
-                let retry = matches!(ended, Some(Err(_)));
-                let outcome = self.record_end(&name, result, retry).await?;
-                inbox.extend(js.deliver(Event::SettleCall { name, outcome }).await?);
+                let outcome = self.record_end(&name, result, code_failed).await?;
+                inbox.extend(self.settle(js, name, outcome).await?);
                 continue;
             }
 
@@ -382,7 +402,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 // No other call starts after an error.
                 Some(Err(thrown)) => {
                     if at_rest {
-                        return Err(Halt::Failed(thrown.clone()));
+                        return Err(Halt::Failed(Box::new(thrown.clone())));
                     }
                 }
                 Some(Ok(value)) if at_rest && self.called.is_empty() => {
@@ -393,13 +413,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     continue;
                 }
                 _ => {
-                    if let Some((name, outcome)) = self.next_recorded() {
-                        inbox.extend(js.deliver(Event::SettleCall { name, outcome }).await?);
-                        continue;
-                    }
                     if let Some(name) = self.called.pop_front() {
-                        self.record_start(&name).await?;
-                        inbox.extend(js.deliver(Event::StartStep { name }).await?);
+                        inbox.extend(self.start_step(js, name).await?);
                         continue;
                     }
                 }
@@ -407,13 +422,13 @@ impl<H: WorkflowHost + 'static> Drive<H> {
 
             let Some(EndedHostCall { id, step, result }) = self.host_calls.next().await else {
                 if let Some(Err(thrown)) = ended {
-                    return Err(Halt::Failed(thrown));
+                    return Err(Halt::Failed(Box::new(thrown)));
                 }
                 // An error that got lost says more than that the code is stuck.
                 inbox.extend(js.end_with_unhandled().await?);
                 if inbox.is_empty() {
                     let stuck = "the workflow waits for a promise that nothing can settle";
-                    return Err(Halt::Failed(JsError::without_stack(stuck).into()));
+                    return Err(Halt::Failed(Box::new(JsError::without_stack(stuck).into())));
                 }
                 continue;
             };
@@ -425,18 +440,47 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         }
     }
 
+    /// Runs a Step's function.
+    async fn start_step(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+        name: String,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        self.record_start(&name).await?;
+        Ok(js.deliver(Event::StartStep { name }).await?)
+    }
+
+    /// Hands the code the end of a durable call.
+    async fn settle(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+        name: String,
+        outcome: CallOutcome,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        let others = !self.called.is_empty() || !self.running.is_empty();
+        if others && matches!(outcome, CallOutcome::Failed { .. }) {
+            self.failed_beside_others.insert(name.clone());
+        }
+        Ok(js.deliver(Event::SettleCall { name, outcome }).await?)
+    }
+
+    /// Takes the next call that the code made and that the last pause marked to run again.
+    fn next_retry(&mut self) -> Option<String> {
+        let index = self.called.iter().position(|name| {
+            let record = self.records.get(name);
+            record.is_some_and(|call| failed(call, true))
+        })?;
+        self.called.remove(index)
+    }
+
     /// Takes the call to answer from the journal next: of those the code made, the one that ended
-    /// first.
+    /// first. [`Self::next_retry`] has taken the calls to run again.
     fn next_recorded(&mut self) -> Option<(String, CallOutcome)> {
         let (index, settled) = self
             .called
             .iter()
             .enumerate()
-            .filter_map(|(index, name)| {
-                let settled = self.records.get(name)?.settled.as_ref()?;
-                let retry = matches!(settled.outcome, CallOutcome::Failed { retry: true, .. });
-                (!retry).then_some((index, settled))
-            })
+            .filter_map(|(index, name)| Some((index, self.records.get(name)?.settled.as_ref()?)))
             .min_by_key(|(_, settled)| settled.order)?;
         let outcome = settled.outcome.clone();
         Some((self.called.remove(index)?, outcome))
@@ -456,11 +500,11 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             return Ok(None);
         };
         let (name, result) = self.ending.remove(ready);
-        let lost = js.take_unhandled_in(&name).await?;
-        Ok(Some((
-            name,
-            result.and_then(|value| lost.map_or(Ok(value), Err)),
-        )))
+        let result = match (result, js.take_unhandled_in(&name).await?) {
+            (Ok(_), Some(lost)) => Err(lost),
+            (result, _) => result,
+        };
+        Ok(Some((name, result)))
     }
 
     async fn call_host(
@@ -508,7 +552,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         self.running.remove(name);
         let outcome = match result {
             Ok(value) => CallOutcome::Done { value },
-            Err(Thrown { error, calls }) => CallOutcome::Failed {
+            Err(Thrown { error, calls, .. }) => CallOutcome::Failed {
                 error,
                 calls,
                 retry,
@@ -577,27 +621,51 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         .await
     }
 
-    /// The calls to run again after an error.
+    /// The calls to run again after an error: those it came from, and the failed calls whose errors
+    /// those failed with. A call that returned is only one of them if it is the error's
+    /// [`late_step`](Thrown::late_step).
     ///
-    /// A failure that the workflow handled stays, because later calls may depend on it. That needs
-    /// an error that names the calls it came from. If it names none, any failure can be behind it.
-    /// The same goes if a call it names has failed again after a retry, as that call may depend on a
-    /// failure that was handled, and would then fail the same way for ever.
+    /// A failure that the workflow handled stays, because later calls may depend on it. There are
+    /// three cases where that can't be told, and it runs again, too:
+    ///
+    /// - The error names no call, so any failure can be behind it. For an error in `onEnd`, that is
+    ///   any failure in `onEnd`, or in the body if `onEnd` had none.
+    /// - A call it names has failed again after a retry. That call may depend on a failure that was
+    ///   handled, and would then fail the same way for ever.
+    /// - The failure came after that of a call to run again, which had others beside it. The
+    ///   journal would hand it to the code before the retry ends, and the code may fail with it.
     fn culprits(&self, thrown: &Thrown) -> BTreeSet<String> {
         let mut found = thrown.calls.clone();
+        found.extend(thrown.late_step.clone());
         let unclear = found.is_empty() || found.iter().any(|name| self.retried.contains(name));
-        for (name, call) in &self.records {
-            if failed(call, true) || (unclear && self.calls.contains(name) && failed(call, false)) {
-                found.push(name.clone());
-            }
+        let failures = || self.records.values().filter(|call| is_failure(call));
+        found.extend(
+            failures()
+                .filter(|call| self.calls.contains(&call.name) && (unclear || failed(call, true)))
+                .map(|call| call.name.clone()),
+        );
+        if found.is_empty() {
+            found.extend(failures().map(|call| call.name.clone()));
         }
+
         let mut culprits = BTreeSet::new();
         while let Some(name) = found.pop() {
-            let settled = self.records[&name].settled.as_ref();
-            if culprits.insert(name)
-                && let Some(CallOutcome::Failed { calls, .. }) = settled.map(|end| &end.outcome)
+            let call = &self.records[&name];
+            if !is_failure(call) && thrown.late_step.as_ref() != Some(&name) {
+                // It has worked since the failure that names it.
+                continue;
+            }
+            if !culprits.insert(name.clone()) {
+                continue;
+            }
+            if let Some(CallOutcome::Failed { calls, .. }) =
+                call.settled.as_ref().map(|end| &end.outcome)
             {
                 found.extend(calls.iter().cloned());
+            }
+            if self.failed_beside_others.contains(&name) {
+                let later = failures().filter(|other| order(other) > order(call));
+                found.extend(later.map(|other| other.name.clone()));
             }
         }
         culprits

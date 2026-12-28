@@ -62,8 +62,10 @@ pub(crate) enum Request {
 #[derive(Clone)]
 pub(crate) struct Thrown {
     pub(crate) error: JsError,
-    /// The durable calls that threw it, or an error it names as its cause.
+    /// The durable calls that threw it, or an error that it was made from with `cause` or `errors`.
     pub(crate) calls: Vec<String>,
+    /// The Step whose code left it unhandled, if that Step had ended by then.
+    pub(crate) late_step: Option<String>,
 }
 
 impl From<JsError> for Thrown {
@@ -71,6 +73,7 @@ impl From<JsError> for Thrown {
         Self {
             error,
             calls: Vec::new(),
+            late_step: None,
         }
     }
 }
@@ -217,7 +220,7 @@ impl<H: ModuleHost + 'static> JsRun<H> {
         let mut requests = self.outbox.take();
         for request in &mut requests {
             if let Request::CodeEnded(Err(thrown)) = request {
-                thrown.calls.extend(first.step.clone());
+                thrown.late_step.clone_from(&first.step);
             }
         }
         Ok(requests)
@@ -328,7 +331,11 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
                   journaled: Option<String>,
                   calls: Vec<String>| {
                 let error = describe(&ctx, error, journaled);
-                let result = Err(Thrown { error, calls });
+                let result = Err(Thrown {
+                    error,
+                    calls,
+                    late_step: None,
+                });
                 send(Request::StepEnded { name, result });
             },
         )
@@ -348,7 +355,11 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
                   journaled: Option<String>,
                   calls: Vec<String>| {
                 let error = describe(&ctx, error, journaled);
-                send(Request::CodeEnded(Err(Thrown { error, calls })));
+                send(Request::CodeEnded(Err(Thrown {
+                    error,
+                    calls,
+                    late_step: None,
+                })));
             },
         )
     })?;

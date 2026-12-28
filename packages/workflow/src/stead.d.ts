@@ -221,9 +221,14 @@ declare module "stead" {
 
 	export interface Step {
 		/**
-		 * Runs `fn` and records its result, and a recorded Step never runs again. `fn` may run again
-		 * after a failure, or a crash before the result was recorded. Steps can't hold other durable
-		 * calls.
+		 * Runs `fn` and records its result, and a replay then returns that instead of running `fn`
+		 * again. `fn` may run again after a failure, or a crash before the result was recorded.
+		 *
+		 * The Step ends once `fn` and every host call it made have ended, awaited or not. An error
+		 * that its code leaves unhandled fails it. If its code fails after the Step has ended, the
+		 * Run pauses and the Step runs again.
+		 *
+		 * Steps can't hold other durable calls.
 		 */
 		<const T extends Returnable>(
 			name: string,

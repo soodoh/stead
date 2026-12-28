@@ -1572,6 +1572,224 @@ export default workflow("example", {
     assert_eq!(steady.printed(), ["merge", "clean", "clean"]);
 }
 
+/// Drives one Run of `folder` once for each entry of `failing`, which lists the programs that fail
+/// in that drive. The last drive has to complete the Run, and the others have to pause it. Returns
+/// the programs that each drive ran. A program with a longer name takes longer.
+async fn drives(folder: &LoadedFolder, failing: &[&'static [&'static str]]) -> Vec<String> {
+    let steady = Steady::new();
+    let id = steady.start(folder, json!(null)).await;
+    let mut ran = Vec::new();
+    let mut before = 0;
+    for (index, &failing_now) in failing.iter().enumerate() {
+        steady.host.script_exec(move |request| async move {
+            let name = request.args.concat();
+            polls(u32::try_from(name.len()).unwrap()).await;
+            if failing_now.contains(&name.as_str()) {
+                return Err(HostError::new(format!("{name} broke")));
+            }
+            Ok(printed(&name))
+        });
+        let state = steady.engine.drive(&id).await.unwrap();
+        let printed = steady.printed();
+        ran.push(printed[before..].join(" "));
+        before = printed.len();
+        let expected = if index + 1 == failing.len() {
+            RunState::Completed
+        } else {
+            RunState::Paused
+        };
+        let error = steady.run(&id).await.error;
+        assert_eq!(state, expected, "drive {index}: {error:?}, ran {ran:?}");
+    }
+    ran
+}
+
+#[tokio::test]
+async fn a_failure_that_a_later_drive_did_not_reach_leaves_finished_steps_alone() {
+    let folder = load_body(
+        r#"
+        try {
+            await step("push", {}, () => exec("print", ["push"]));
+        } catch (cause) {
+            await step("report", {}, () => { throw new Error("push failed", { cause }); });
+        }
+        await step("open-pr", {}, () => exec("print", ["open-pr"]));
+        "#,
+    )
+    .await;
+    assert_eq!(
+        drives(&folder, &[&["push"], &["open-pr"], &["open-pr"], &[]]).await,
+        ["push", "push open-pr", "open-pr", "open-pr"]
+    );
+}
+
+/// "report" replays its failure, which came from "push", long after "push" has worked.
+#[tokio::test]
+async fn a_replayed_failure_leaves_the_finished_step_it_came_from_alone() {
+    let folder = load_body(
+        r#"
+        let cause: any;
+        try { await step("push", {}, () => exec("print", ["push"])); } catch (error) { cause = error; }
+        try {
+            await step("report", {}, () => { if (cause) throw new Error("no push", { cause }); });
+        } catch {}
+        if (cause) throw cause;
+        await step("open-pr", {}, () => exec("print", ["open-pr"]));
+        "#,
+    )
+    .await;
+    // The second failure of "open-pr" in a row has the handled failure of "report" retried, too.
+    assert_eq!(
+        drives(&folder, &[&["push"], &["open-pr"], &["open-pr"], &[]]).await,
+        ["push", "push open-pr", "open-pr", "open-pr"]
+    );
+}
+
+#[tokio::test]
+async fn a_later_failure_that_the_workflow_handled_stays_when_nothing_ran_beside_the_first() {
+    let folder = load_body(
+        r#"
+        const go = (name: string) => step(name, {}, () => exec("print", [name]));
+        let first: any;
+        try { await go("test"); } catch (error) { first = error; }
+        try { await go("merge"); } catch { await go("comment"); }
+        if (first) throw first;
+        "#,
+    )
+    .await;
+    assert_eq!(
+        drives(&folder, &[&["test", "merge"], &[]]).await,
+        ["test merge comment", "test"]
+    );
+}
+
+#[tokio::test]
+async fn calls_that_fail_while_the_first_failure_is_handled_are_retried_with_it() {
+    let folder = load_body(
+        r#"
+        const go = (name: string) => step(name, {}, () => exec("print", [name]));
+        try {
+            await Promise.all([go("a"), go("bb"), go("ccc")]);
+        } catch (error) {
+            await go("cleanup");
+            throw error;
+        }
+        "#,
+    )
+    .await;
+    assert_eq!(
+        drives(&folder, &[&["a", "bb", "ccc"], &[]]).await,
+        ["a bb ccc cleanup", "a bb ccc"]
+    );
+    // One of them stays broken for longer.
+    assert_eq!(
+        drives(&folder, &[&["a", "bb", "ccc"], &["bb"], &[]]).await,
+        ["a bb ccc cleanup", "a bb ccc", "bb"]
+    );
+}
+
+/// "b" is made only after the first failure, by code that has nothing to do with it.
+#[tokio::test]
+async fn a_call_that_fails_later_in_a_parallel_chain_is_retried_with_the_first() {
+    let folder = load_body(
+        r#"
+        const go = (name: string) => step(name, {}, () => exec("print", [name]));
+        try {
+            await Promise.all([go("a"), go("xx").then(() => go("b"))]);
+        } catch (error) {
+            await go("cleanup");
+            throw error;
+        }
+        "#,
+    )
+    .await;
+    assert_eq!(
+        drives(&folder, &[&["a", "b"], &[]]).await,
+        ["a xx cleanup b", "a b"]
+    );
+}
+
+#[tokio::test]
+async fn a_retry_starts_before_a_journaled_result_can_end_the_body() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        const go = (name: string) => step(name, {}, () => exec("print", [name]));
+        const check = go("slow").then(() => { throw new Error("too late"); });
+        await Promise.race([go("work"), check]);
+        "#,
+    )
+    .await;
+    steady.host.script_exec(|request| async move {
+        if request.args == ["slow"] {
+            polls(4).await;
+            return Ok(printed(""));
+        }
+        Err(HostError::new("offline"))
+    });
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "offline");
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "too late");
+    assert_eq!(steady.printed(), ["slow", "work", "work"]);
+}
+
+/// The retried Step ends at once, and its result still comes after those the journal has.
+#[tokio::test]
+async fn a_replay_keeps_the_order_that_a_resume_handed_results_back_in() {
+    let mut steady = Steady::new();
+    let folder = load_body(
+        r#"
+        const order: string[] = [];
+        const other = step("other", {}, () => exec("print", ["other"]));
+        const flaky = step("flaky", {}, () => { if (Date.now() < payload) throw new Error("early"); });
+        await Promise.all([
+            other.then(() => order.push("other")),
+            flaky.then(() => order.push("flaky")),
+        ]);
+        await step("wait", {}, () => exec("print", order));
+        return order.join(" ");
+        "#,
+    )
+    .await;
+    let works_at = steady.host.now() + 1000;
+    let id = steady.start(&folder, json!(works_at)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "early");
+
+    steady.host.advance(Duration::from_secs(1));
+    steady.host.script_exec(|_| pending());
+    steady.crash_while_waiting(&id);
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&id).await.result, Some(json!("other flaky")));
+    assert_eq!(steady.printed(), ["other", "other flaky", "other flaky"]);
+}
+
+#[tokio::test]
+async fn an_error_in_on_end_about_a_failure_in_the_body_retries_that() {
+    let folder = load(
+        r#"import { workflow, step, exec } from "stead";
+let failed: string | undefined;
+export default workflow("example", {
+    onEnd() { if (failed) throw new Error(failed); },
+}, async () => {
+    try {
+        await step("merge", {}, () => exec("print", ["merge"]));
+    } catch (error: any) {
+        failed = error.message;
+    }
+});"#,
+    )
+    .await;
+    assert_eq!(
+        drives(&folder, &[&["merge"], &["merge"], &[]]).await,
+        ["merge", "merge", "merge"]
+    );
+}
+
 #[tokio::test]
 async fn a_retried_call_drops_the_clock_values_read_after_its_failure() {
     let steady = Steady::new();
