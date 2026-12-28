@@ -129,6 +129,11 @@ struct ChildPollState {
     /// reports are stale until `send_message` resumes them.
     #[serde(default)]
     stopped_subagents: BTreeSet<NativeSessionId>,
+    /// Direct Subagents in a run as far as the parent transcript has been read. A [`LiveStep`]
+    /// that stops one ends its run only when the transcript reaches that step, as the run can
+    /// report before then.
+    #[serde(default)]
+    transcript_running: BTreeSet<NativeSessionId>,
     /// Open `send_message` tool calls seen in child transcripts whose result step has not been
     /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, recipient)`.
     #[serde(default)]
@@ -278,38 +283,6 @@ impl LiveStep {
     }
 }
 
-/// The direct Subagents with a run that live output didn't tell of when it began, because it
-/// doesn't name a Subagent it started or left the call out. A poll learns of these runs from the
-/// parent transcript, and so takes what followed in its order: the transcript's steps, and the
-/// [`LiveStep`]s as their calls are passed.
-#[derive(Debug, Default)]
-struct LateRuns {
-    ids: BTreeSet<NativeSessionId>,
-    /// The `SubagentFinished` events of the parent, in order.
-    finished: Vec<Event>,
-}
-
-impl LateRuns {
-    fn begin(&mut self, id: NativeSessionId, running: &mut BTreeSet<NativeSessionId>) {
-        running.insert(id.clone());
-        self.ids.insert(id);
-    }
-
-    /// Does what `step` did to these Subagents.
-    fn follow(&mut self, step: &mut LiveStep, running: &mut BTreeSet<NativeSessionId>) {
-        for id in &self.ids {
-            if step.stops(id) {
-                // Steady already knows of the ones in `stopped`.
-                if running.remove(id) && step.stopped.insert(id.clone()) {
-                    self.finished.push(stopped_event(id));
-                }
-            } else if step.resumes(id) {
-                running.insert(id.clone());
-            }
-        }
-    }
-}
-
 impl ChildPollState {
     fn register_child(
         &mut self,
@@ -362,6 +335,8 @@ impl ChildPollState {
         let mut killed: Vec<NativeSessionId> = nested;
         killed.extend(direct.iter().cloned());
         sort_deepest_first(&mut killed, &self.subagent_parents);
+        // A message from the parent puts a nested one in both sets.
+        killed.dedup();
         out.extend(killed.iter().map(stopped));
         direct
     }
@@ -449,6 +424,53 @@ impl ChildPollState {
         true
     }
 
+    /// Records that the parent transcript reached a run of the Subagent `id`.
+    fn begin_run(&mut self, id: NativeSessionId) {
+        // If a stop that live output already reported comes after this run, a later live stop
+        // isn't for it.
+        if !self.unread_live.iter().any(|step| step.stops(&id)) {
+            self.running_subagents.insert(id.clone());
+        }
+        // Child transcripts follow the runs of nested ones.
+        let is_nested = self
+            .subagent_parents
+            .get(&id)
+            .is_some_and(|parent| self.subagent_parents.contains_key(parent));
+        if !is_nested {
+            self.transcript_running.insert(id);
+        }
+    }
+
+    /// Does what `step`, just taken from [`unread_live`](Self::unread_live), did to the runs that
+    /// the transcript has reached. Adds the stops that Steady doesn't know of to `finished`.
+    fn reach_live_step(
+        &mut self,
+        mut step: LiveStep,
+        finished: &mut Vec<Event>,
+    ) -> Option<LiveCall> {
+        let ended: Vec<NativeSessionId> = self
+            .transcript_running
+            .extract_if(.., |id| step.stops(id))
+            .collect();
+        for id in ended {
+            // Steady may know of this stop, or of one that live output reported for a later run.
+            let is_told = self
+                .unread_live
+                .iter()
+                .any(|later| later.stopped.contains(&id));
+            if !is_told && step.stopped.insert(id.clone()) {
+                finished.push(stopped_event(&id));
+            }
+        }
+        step.apply_to(&mut self.stopped_subagents);
+        if let Some(id) = step.resumed().map(NativeSessionId::new)
+            && self.started_subagents.contains(&id)
+        {
+            self.begin_run(id);
+        }
+        step.call
+    }
+
     /// Moves past the live report of a call that ended with `status` in the parent transcript, and
     /// returns it. There is none for a call that live output left out, or if the process ended
     /// first.
@@ -456,32 +478,25 @@ impl ChildPollState {
         &mut self,
         call: &SubagentCall,
         status: ToolCallStatus,
-        late: &mut LateRuns,
+        finished: &mut Vec<Event>,
     ) -> Option<LiveCall> {
         let position = self
             .unread_live
             .iter()
             .position(|live| live.reports(call, status))?;
-        let passed: Vec<LiveStep> = self.unread_live.drain(..=position).collect();
-        let mut call = None;
-        for mut step in passed {
-            late.follow(&mut step, &mut self.running_subagents);
-            step.apply_to(&mut self.stopped_subagents);
-            call = step.call;
+        let mut passed = None;
+        for _ in 0..=position {
+            let step = self.unread_live.pop_front()?;
+            passed = self.reach_live_step(step, finished);
         }
-        call
+        passed
     }
 
-    /// Brings `late` up to date with live output, after the parent transcript was read as far as
-    /// it goes.
-    fn catch_up_with_live(&mut self, late: &mut LateRuns) {
-        for step in &mut self.unread_live {
-            late.follow(step, &mut self.running_subagents);
-        }
-        // No step in the transcript is the counterpart of an interrupt, so it's done once the
-        // calls before it are.
+    /// Reaches the interrupts that no unread call comes before. No step in the transcript is
+    /// their counterpart.
+    fn reach_interrupts(&mut self, finished: &mut Vec<Event>) {
         while let Some(interrupt) = self.unread_live.pop_front_if(|step| step.call.is_none()) {
-            interrupt.apply_to(&mut self.stopped_subagents);
+            self.reach_live_step(interrupt, finished);
         }
     }
 
@@ -731,7 +746,7 @@ impl AgyAdapter {
                 next.register_child(child, &conversation, &mut visited, &mut queue);
             }
             if conversation == parent {
-                let mut late = LateRuns::default();
+                let mut parent_finished = Vec::new();
                 let mut open_calls = BTreeMap::new();
                 match reader.read(&parent, next.parent_cursor.as_ref()) {
                     Ok(read) => {
@@ -759,8 +774,11 @@ impl AgyAdapter {
                                         call_id, status, ..
                                     } => {
                                         if let Some(call) = open_calls.remove(call_id) {
-                                            live_call =
-                                                next.pass_live_call(&call, *status, &mut late);
+                                            live_call = next.pass_live_call(
+                                                &call,
+                                                *status,
+                                                &mut parent_finished,
+                                            );
                                             if live_call.is_none()
                                                 && *status == ToolCallStatus::Completed
                                                 && let Some(recipient) = call.recipient()
@@ -768,7 +786,7 @@ impl AgyAdapter {
                                                 let id = NativeSessionId::new(recipient);
                                                 next.stopped_subagents.remove(&id);
                                                 if next.started_subagents.contains(&id) {
-                                                    late.begin(id, &mut next.running_subagents);
+                                                    next.begin_run(id);
                                                 }
                                             }
                                         }
@@ -787,6 +805,9 @@ impl AgyAdapter {
                                             None => next.started_subagents.contains(&id),
                                         };
                                         if is_known {
+                                            if live.is_some() {
+                                                next.begin_run(id);
+                                            }
                                             continue;
                                         }
                                         let mut event = event.clone();
@@ -798,7 +819,7 @@ impl AgyAdapter {
                                         next.claim_parent_anchor(&mut event);
                                         events.push(event);
                                         next.started_subagents.insert(id.clone());
-                                        late.begin(id, &mut next.running_subagents);
+                                        next.begin_run(id);
                                     }
                                     EventKind::SubagentFinished {
                                         subagent, outcome, ..
@@ -814,12 +835,8 @@ impl AgyAdapter {
                                             .unread_live
                                             .iter()
                                             .any(|live| live.stopped.contains(&id));
-                                        // A late run follows the live steps one by one instead.
-                                        let resumed_later = !late.ids.contains(&id)
-                                            && next
-                                                .unread_live
-                                                .iter()
-                                                .any(|live| live.resumes(&id));
+                                        let resumed_later =
+                                            next.unread_live.iter().any(|live| live.resumes(&id));
                                         if *outcome == SubagentOutcome::Stopped {
                                             next.stopped_subagents.insert(id.clone());
                                             // Live output emitted the stop of anything it knew to
@@ -841,7 +858,8 @@ impl AgyAdapter {
                                                 next.suppress_nested_completed
                                                     .extend(nested.iter().cloned());
                                                 killed_descendants.extend(nested);
-                                                late.finished.push(stopped_event(&id));
+                                                next.transcript_running.remove(&id);
+                                                parent_finished.push(stopped_event(&id));
                                             }
                                             continue;
                                         }
@@ -850,12 +868,18 @@ impl AgyAdapter {
                                         if stopped_later || next.stopped_subagents.contains(&id) {
                                             continue;
                                         }
+                                        next.transcript_running.remove(&id);
                                         if !resumed_later {
                                             next.running_subagents.remove(&id);
                                         }
                                         let mut event = event.clone();
                                         next.claim_parent_anchor(&mut event);
-                                        late.finished.push(event);
+                                        parent_finished.push(event);
+                                    }
+                                    // The calls before a leading interrupt are read, so a prompt
+                                    // from here on is of a later Turn.
+                                    EventKind::UserMessage { .. } => {
+                                        next.reach_interrupts(&mut parent_finished);
                                     }
                                     _ => {}
                                 }
@@ -874,11 +898,17 @@ impl AgyAdapter {
                 if !live_ended && !open_calls.is_empty() {
                     return Ok(Vec::new());
                 }
-                next.catch_up_with_live(&mut late);
+                if live_ended {
+                    // No transcript step is left to wait for.
+                    while let Some(step) = next.unread_live.pop_front() {
+                        next.reach_live_step(step, &mut parent_finished);
+                    }
+                }
+                next.reach_interrupts(&mut parent_finished);
                 // Their unpolled descendants were stopped with them.
                 stopped_in_poll.extend(next.stopped_live());
-                if !late.finished.is_empty() {
-                    deferred_finished.push(late.finished);
+                if !parent_finished.is_empty() {
+                    deferred_finished.push(parent_finished);
                 }
                 is_start_pending = self
                     .pending_calls
@@ -911,8 +941,9 @@ impl AgyAdapter {
                         tool_name,
                         input,
                         ..
-                    } if tool_name == "send_message" => {
-                        if let Some(recipient) = input["Recipient"].as_str() {
+                    } => {
+                        let call = SubagentCall::new(tool_name, input);
+                        if let Some(recipient) = call.as_ref().and_then(SubagentCall::recipient) {
                             next.child_transcript_send_calls.insert(
                                 call_id.clone(),
                                 (conversation.clone(), NativeSessionId::new(recipient)),
