@@ -17,7 +17,7 @@ use stead_harness::launch::{
 use stead_harness::reader::{FlagReason, ReaderError};
 use stead_harness::{
     Anchor, AnchorKind, Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec,
-    NativeSessionId,
+    ModelOptionValue, NativeSessionId,
 };
 use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -31,6 +31,7 @@ use super::{Context, ingest};
 use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, SessionStart};
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::{outbox, thread_log, threads, untested_notices};
+use crate::model_options::ModelOptions;
 use crate::profile::{ContinuationKey, Profiles};
 use crate::settings::atomic;
 use crate::{handoff, model_options, random};
@@ -64,12 +65,17 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         let paths =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
         let Prepared {
-            adapter,
-            spawn,
+            built:
+                Built {
+                    adapter,
+                    spawn,
+                    opening: bodies,
+                    launched_with,
+                },
             native_id,
             continuation_key,
             runs_with,
-            opening: bodies,
+            awaits_options,
             profile_slug,
             harness,
             expected_session,
@@ -132,6 +138,9 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                     &session_process,
                 )?;
                 harness_sessions::update_mapping(tx, &thread_id, |mapping| {
+                    mapping
+                        .options_mut()
+                        .launched(launched_with, awaits_options);
                     changes
                         .iter()
                         .for_each(|change| mapping.expect_change(change));
@@ -230,17 +239,27 @@ struct ExpectedSession {
 
 /// What a launch needs.
 struct Prepared {
-    adapter: HarnessAdapter,
-    spawn: SpawnSpec,
+    built: Built,
     /// The session's id, unless the Harness is to choose it.
     native_id: Option<NativeSessionId>,
     continuation_key: ContinuationKey,
     runs_with: RunsWith,
-    /// The commands to start with.
-    opening: Vec<CommandBody>,
+    /// Whether the Harness is sure to report its model options before its first Turn, and any of
+    /// them changes the speed.
+    awaits_options: bool,
     profile_slug: String,
     harness: &'static Harness,
     expected_session: ExpectedSession,
+}
+
+/// The part of [`Prepared`] that can fail for a reason that is the user's to know.
+struct Built {
+    adapter: HarnessAdapter,
+    spawn: SpawnSpec,
+    /// The commands to start with.
+    opening: Vec<CommandBody>,
+    /// The model options that are given at launch.
+    launched_with: BTreeMap<String, ModelOptionValue>,
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
@@ -357,6 +376,9 @@ fn prepare(
     } else {
         None
     };
+    let known = ModelOptions::of(profile.harness, session.model_options.as_ref());
+    let awaits_options = known.declares_speed();
+    let options_at_launch = known.at_launch(&thread);
     let session = match session.native_id {
         Some(session_id) if session.resumable => HeadlessSession::Resume { session_id },
         // The Harness may have kept the id of a session it never started a Turn in, and
@@ -365,7 +387,7 @@ fn prepare(
     };
     let native_id = session.session_id().cloned();
 
-    let build = || -> Result<(HarnessAdapter, SpawnSpec, Vec<CommandBody>), Error> {
+    let build = || -> Result<Built, Error> {
         let cwd = PathBuf::from(&thread.cwd);
         let access_level = adapter::access_level(thread.access_level);
         let mut adapter = HarnessAdapter::new(profile.harness, &cwd, &session)?
@@ -401,15 +423,17 @@ fn prepare(
             opening.extend(effort.map(|effort| CommandBody::SetEffort { effort }));
         }
         let chosen = thread.model_options.iter();
-        let mut model_options: BTreeMap<_, _> = chosen
-            .map(|(id, value)| (id.clone(), model_options::to_harness(value)))
-            .collect();
-        if !at_launch.model_options && capabilities.supports(Capability::SetModelOption) {
-            let options = std::mem::take(&mut model_options).into_iter();
+        let chosen = chosen.map(|(id, value)| (id.clone(), model_options::to_harness(value)));
+        let launched_with: BTreeMap<_, _> = if at_launch.model_options {
+            options_at_launch
+        } else if capabilities.supports(Capability::SetModelOption) {
             opening.extend(
-                options.map(|(option, value)| CommandBody::SetModelOption { option, value }),
+                chosen.map(|(option, value)| CommandBody::SetModelOption { option, value }),
             );
-        }
+            BTreeMap::new()
+        } else {
+            chosen.collect()
+        };
         if thread.plan_mode {
             opening.push(CommandBody::SetPlanMode { enabled: true });
         }
@@ -418,7 +442,7 @@ fn prepare(
             access_level,
             model,
             effort,
-            model_options,
+            model_options: launched_with.clone(),
             state_dir: Some(context.paths.state.clone()),
             profile: profiles.resolve(&profile)?,
             ..HeadlessLaunchRequest::new_session(cwd)
@@ -438,15 +462,19 @@ fn prepare(
         if oom_score_adj > 0 {
             spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
         }
-        Ok((adapter, spawn, opening))
+        Ok(Built {
+            adapter,
+            spawn,
+            opening,
+            launched_with,
+        })
     };
-    Ok(build().map(|(adapter, spawn, opening)| Prepared {
-        adapter,
-        spawn,
+    Ok(build().map(|built| Prepared {
+        built,
         native_id,
         continuation_key,
         runs_with: RunsWith::of(&thread, &profile),
-        opening,
+        awaits_options,
         profile_slug: profile.slug,
         harness: profile.harness,
         expected_session,
@@ -971,7 +999,7 @@ mod tests {
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
-        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+        let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
         assert_eq!(
@@ -1279,7 +1307,7 @@ mod tests {
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AG").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
-        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+        let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
         while adapter.poll_output().is_some() {}
@@ -1737,7 +1765,7 @@ mod tests {
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AH").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
-        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+        let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
         assert_eq!(

@@ -2455,8 +2455,10 @@ model?: string | null,
  */
 effort?: string | null, 
 /**
- * The values of the [model options](ModelOption) that were chosen, by the options' ids. The
- * others are left to the Harness.
+ * The values of the [model options](ModelOption) that were chosen, by the options' ids. Steady
+ * asks for standard for a speed that isn't here, and leaves any other option to the Harness. An
+ * option goes when the model no longer offers it. A change that the Harness makes by itself is
+ * added, unless it is to a faster speed.
  */
 model_options?: { [key in string]: ModelOptionValue } | null, 
 /**
