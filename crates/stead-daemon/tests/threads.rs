@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -177,6 +178,7 @@ fn a_new_thread_is_idle_under_the_implicit_claude_profile() {
             profile: "claude".to_owned(),
             model: None,
             effort: None,
+            model_options: BTreeMap::new(),
             access_level: AccessLevel::FullAccess,
             plan_mode: false,
             parent: None,
@@ -338,6 +340,7 @@ impl Requests for CreatesChildren {
                 profile: "claude".to_owned(),
                 model: None,
                 effort: None,
+                model_options: BTreeMap::new(),
                 access_level: AccessLevel::Supervised,
                 plan_mode: false,
                 parent: Some(Box::new(parent)),

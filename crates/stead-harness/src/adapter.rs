@@ -26,6 +26,7 @@ use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
     ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
+use crate::model_option::DeclaredModelOptions;
 use crate::pi::PiEntries;
 use crate::request::{self, AnswerError, QuestionAnswer, RequestId};
 
@@ -109,6 +110,8 @@ pub struct LaunchSettings {
     pub model: bool,
     /// [`HeadlessLaunchRequest::effort`].
     pub effort: bool,
+    /// [`HeadlessLaunchRequest::model_options`].
+    pub model_options: bool,
 }
 
 /// A request from an [`Adapter`] to end the running Harness process.
@@ -368,6 +371,16 @@ pub trait Adapter: Sized {
     /// process to change.
     fn launch_settings(&self) -> LaunchSettings {
         LaunchSettings::default()
+    }
+
+    /// The options that this Harness can have, over all its models, for use before a session has
+    /// [reported](crate::event::EventKind::ModelOptionsChanged) those of its own.
+    ///
+    /// An adapter that has any takes them [at launch](LaunchSettings::model_options), or during a
+    /// session with
+    /// [`Capability::SetModelOption`](crate::capabilities::Capability::SetModelOption).
+    fn model_options(&self) -> DeclaredModelOptions {
+        DeclaredModelOptions::default()
     }
 
     /// Range of upstream Harness versions this adapter has been tested against.

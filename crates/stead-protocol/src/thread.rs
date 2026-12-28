@@ -1,6 +1,8 @@
 //! What Steady tells clients about a Thread, apart from its
 //! [Thread log](crate::thread_log).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
@@ -51,6 +53,14 @@ pub struct Thread {
     /// uses by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The values of the [model options](ModelOption) that were chosen, by the options' ids. The
+    /// others are left to the Harness.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(
+        feature = "ts",
+        ts(optional = nullable, as = "Option<BTreeMap<String, ModelOptionValue>>")
+    )]
+    pub model_options: BTreeMap<String, ModelOptionValue>,
     /// What its agent may do without asking.
     pub access_level: AccessLevel,
     /// Whether it is in plan mode, where the agent proposes a plan instead of making changes.
@@ -198,6 +208,56 @@ pub enum HarnessCommandKind {
     Skill,
 }
 
+/// A switch or choice that a Harness offers for some of its models, such as fast mode. A Thread's
+/// Environment index record lists the ones on offer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ModelOption {
+    /// The Harness's own id for it, such as `fast`.
+    pub id: String,
+    /// Its name, to show.
+    pub name: String,
+    /// What it does, and what it costs if that differs. It can be empty.
+    pub description: String,
+    /// What sort of option it is. `speed` is one that changes how fast the model runs, and may
+    /// change what it costs: find it by this, not by its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The values of a choice, in the Harness's order. A switch has none. The first is a speed's
+    /// standard one, as `false` is for a switch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<ModelOptionChoice>>"))]
+    pub choices: Vec<ModelOptionChoice>,
+    /// The value in force, or `None` while no session has said that the Thread's model has the
+    /// option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<ModelOptionValue>,
+    /// Why the Harness holds back what was chosen, while it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<String>,
+}
+
+/// One value of a [`ModelOption`] that is a choice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ModelOptionChoice {
+    /// The Harness's own id for it.
+    pub value: String,
+    /// Its name, to show.
+    pub name: String,
+}
+
+/// The value of a [`ModelOption`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(untagged)]
+pub enum ModelOptionValue {
+    /// Whether a switch is on.
+    Switch(bool),
+    /// One of a choice's [values](ModelOptionChoice::value).
+    Choice(String),
+}
+
 /// How much an agent may do without asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -254,6 +314,16 @@ pub struct ThreadOptions {
     /// The Harness's name for an effort level, as for the `model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The values of [model options](ModelOption), by the options' ids, at most
+    /// [`MAX_MODEL_OPTIONS`]. An option that isn't here stays as it is, and `null` leaves it to the
+    /// Harness again. `null` for a speed means standard. An id, and a value that is text, is at most
+    /// [`MAX_OPTION_LEN`] long.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(
+        feature = "ts",
+        ts(optional = nullable, as = "Option<BTreeMap<String, Option<ModelOptionValue>>>")
+    )]
+    pub model_options: BTreeMap<String, Option<ModelOptionValue>>,
     /// What the agent may do without asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_level: Option<AccessLevel>,
@@ -290,5 +360,9 @@ pub enum WorkspaceStrategy {
     },
 }
 
-/// The longest name of a model or an effort level, in bytes of UTF-8: 1 KiB.
+/// The longest name of a model or an effort level, and the longest id or value of a
+/// [`ModelOption`], in bytes of UTF-8: 1 KiB.
 pub const MAX_OPTION_LEN: usize = 1024;
+
+/// The most [model options](ModelOption) that a Thread can have chosen.
+pub const MAX_MODEL_OPTIONS: usize = 64;

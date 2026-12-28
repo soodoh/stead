@@ -499,6 +499,7 @@ fn usage(responses: u64) -> Event {
             nanos: 250_000_000 * responses,
             currency: "USD".to_owned(),
         }),
+        speed: None,
     })
 }
 

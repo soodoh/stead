@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::capabilities::{AccessLevel, Capabilities};
 use crate::command::{Command, CommandId, ContentBlock};
 use crate::id::string_id;
+use crate::model_option::ReportedModelOption;
 use crate::request::{ApprovalOption, Question, RequestId};
 use crate::time::Timestamp;
 
@@ -708,6 +709,18 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
+    /// The options that the current model offers changed, or how they are set.
+    ///
+    /// It comes at the start of a session, and again after every
+    /// [`SetModelOption`](crate::command::CommandBody::SetModelOption) that was carried out or
+    /// refused. When Steady asked for another model, it comes after the
+    /// [`ModelChanged`](Self::ModelChanged) that says which one is in force now, also if that or the
+    /// options are the same. Until then, Steady takes a report for one about the last model, and
+    /// ignores it.
+    ModelOptionsChanged {
+        /// All of them, which replaces the previous list. Empty means that the model has none.
+        options: Vec<ReportedModelOption>,
+    },
     /// The slash commands and skills the Harness offers changed.
     CommandsChanged {
         /// All of them, which replaces the previous list.
@@ -738,6 +751,10 @@ pub enum EventKind {
         /// What the Turn cost, when the Harness reports it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost: Option<Cost>,
+        /// The Harness's name for the speed that the Turn ran at, when it is known, such as
+        /// `standard` or `fast`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<String>,
     },
     /// A wire message this adapter does not recognize; Steady logs and ignores it.
     Unrecognized {

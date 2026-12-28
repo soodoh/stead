@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
 use crate::scenario::Scenario;
 
 /// Environment variable pointing to a scenario JSON file on disk.
@@ -68,6 +70,10 @@ pub struct CliOptions {
     pub fork_from: Option<String>,
     /// Optional `--mcp-config <path-or-inline-json>` value.
     pub mcp_config: Option<String>,
+    /// The model from `--model`, which decides only which model options are offered.
+    pub model: Option<String>,
+    /// The model options set at launch, from each `--model-option <id>=<value as JSON>`.
+    pub model_options: BTreeMap<String, Value>,
     /// Whether `--sign-in` was passed to run the interactive sign-in screen.
     pub sign_in: bool,
     /// Explicit scenario file path from `--scenario`.
@@ -170,6 +176,18 @@ impl CliOptions {
                 opts.fork_from = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--mcp-config")? {
                 opts.mcp_config = Some(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--model")? {
+                opts.model = Some(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--model-option")? {
+                let set = val.split_once('=').and_then(|(id, value)| {
+                    Some((id.to_owned(), serde_json::from_str(value).ok()?))
+                });
+                let Some((id, value)) = set else {
+                    return Err(ConfigError::InvalidArgs(format!(
+                        "--model-option takes <id>=<value as JSON>, not {val:?}"
+                    )));
+                };
+                opts.model_options.insert(id, value);
             } else if let Some(val) = take_opt(&args, &mut i, "--session-id")? {
                 if val.is_empty() {
                     return Err(ConfigError::InvalidArgs(
@@ -371,7 +389,6 @@ fn is_known_harness_value_flag(arg: &str) -> bool {
             | "--permission-prompt-tool"
             | "--permission-prompts"
             | "--resume-session-at"
-            | "--model"
             | "--fallback-model"
             | "--effort"
             | "--thinking"

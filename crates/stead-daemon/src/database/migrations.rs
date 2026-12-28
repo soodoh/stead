@@ -576,6 +576,13 @@ pub const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX stead_messages_by_thread ON stead_messages (thread_id, id);
 ",
+    "
+    -- The values of the model options that a Thread chose, by the options' ids, as a JSON object.
+    ALTER TABLE threads ADD COLUMN model_options TEXT NOT NULL DEFAULT '{}';
+    -- The model options that the Harness last said it offers (a `Report`), as JSON, or NULL when it
+    -- has said nothing. It outlasts the process, and says which profile and model it is for.
+    ALTER TABLE harness_sessions ADD COLUMN model_options TEXT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

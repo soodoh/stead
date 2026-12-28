@@ -102,6 +102,10 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
                     {
                         Some(settings.to_string())
                     }
+                    Some("set_model_option") => {
+                        let option = request["option"].as_str().unwrap();
+                        Some(format!("{option}={}", request["value"]))
+                    }
                     Some("set_permission_mode") => request["mode"].as_str().map(str::to_owned),
                     _ => None,
                 };
@@ -146,7 +150,7 @@ impl Follower {
         let request = client.request(RequestBody::ThreadCreate {
             cwd: "/".to_owned(),
             title: None,
-            options,
+            options: options.map(Box::new),
             workspace: None,
         });
         match outcome(&client, request) {

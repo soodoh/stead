@@ -116,7 +116,7 @@ fn a_project_replaces_a_whole_setting_even_when_that_is_a_table() {
         text_generation = { profile = "claude", model = "haiku" }
 
         [threads.default_model]
-        profile = "claude"
+        profile = "fake"
         model = "opus"
         options = { effort = "high", fast = true }
 
@@ -133,7 +133,7 @@ fn a_project_replaces_a_whole_setting_even_when_that_is_a_table() {
         ("fast", OptionValue::Switch(true)),
     ];
     let model = DefaultModel {
-        profile: "claude".to_owned(),
+        profile: "fake".to_owned(),
         model: Some("opus".to_owned()),
         options: options.map(|(name, value)| (name.to_owned(), value)).into(),
     };
@@ -403,6 +403,50 @@ fn settings_in_the_wrong_scope_are_warned_of_and_ignored() {
     assert_eq!(settings.get::<Worktree>().setup_command, None);
     let log = settings.for_project::<Log>("/code/stead");
     assert_eq!(log.level, LogLevel::Info);
+}
+
+#[test]
+fn an_option_that_the_default_models_harness_cannot_have_is_warned_of() {
+    let settings = load_with_projects(
+        r#"
+        [threads.default_model]
+        profile = "work"
+        options = { effort = true, fast = true, turbo = "yes", "a b" = true }
+
+        [profiles.work]
+        harness = "fake"
+
+        [projects."/code/stead"]
+        threads.default_model = { profile = "claude", options = { effort = "high", fast = true } }
+
+        [projects."/code/other"]
+        threads.default_access = "supervised"
+
+        [projects."/code/unknown".threads.default_model]
+        profile = "fake-unknown"
+        options = { fast = "yes" }
+        "#,
+        &["/code/stead", "/code/other", "/code/unknown"],
+    );
+    let valid = "`fast` (true or false), `tier` (\"standard\", \"quick\"), `deep` (true or false), \
+                 `style` (\"plain\", \"true\")";
+    let expected = [
+        format!(
+            "`threads.default_model.options.\"a b\"` is ignored, because Fake doesn't offer the \
+             model option `a b`; the valid ones are {valid}"
+        ),
+        "`threads.default_model.options.effort` is ignored, because the effort is text, such as \
+         \"high\""
+            .to_owned(),
+        format!(
+            "`threads.default_model.options.turbo` is ignored, because Fake doesn't offer the \
+             model option `turbo`; the valid ones are {valid}"
+        ),
+        "`projects.\"/code/stead\".threads.default_model.options.fast` is ignored, because Claude \
+         Code offers no model options, so not `fast`"
+            .to_owned(),
+    ];
+    assert_eq!(warnings(&settings), expected);
 }
 
 #[test]

@@ -8,6 +8,7 @@
 //! - [`request`]: Approval requests and questions, and their answers.
 //! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, sign-in
 //!   TUIs, one-shot text generation and probes.
+//! - [`model_option`]: The switches and choices that a Harness offers for some of its models.
 //! - [`capabilities`]: Static and live-narrowed capabilities, access levels, tested version
 //!   ranges, and the native session synthesis declaration seam.
 //! - [`version_notice`]: Notices about Harness versions Stead wasn't tested with.
@@ -27,6 +28,7 @@
 //! - [`codex`]: The [`CodexReader`] of Codex's rollout files, for Migration.
 //! - [`gemini`]: The read-only [`GeminiReader`] of Gemini CLI's chat files, for Migration.
 //! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
+//! - `fake`: The fake Harnesses that offer model options, only with the feature `test-support`.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -43,10 +45,13 @@ pub mod command;
 pub mod copilot;
 pub mod driver;
 pub mod event;
+#[cfg(feature = "test-support")]
+pub mod fake;
 pub mod gemini;
 mod id;
 mod jsonl;
 pub mod launch;
+pub mod model_option;
 pub mod opencode;
 pub mod pi;
 pub mod reader;
@@ -84,6 +89,9 @@ pub use launch::{
     AgyAuth, HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile,
     LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
     SignInLaunchRequest, StateFile, UsageWindow,
+};
+pub use model_option::{
+    DeclaredModelOptions, ModelOption, ModelOptionChoice, ModelOptionValue, ReportedModelOption,
 };
 pub use opencode::OpencodeReader;
 pub use pi::{PiAdapter, PiEntries, PiReader};

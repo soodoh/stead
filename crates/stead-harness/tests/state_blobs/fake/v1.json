@@ -1,0 +1,159 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "fake",
+	"state_version": 1,
+	"payload": {
+		"kind": "unknown",
+		"claude": {
+			"session_id": "92f49b02-96ed-4b03-bedf-f4a0a01f89ec",
+			"session_started": false,
+			"turn_active": false,
+			"lines": {
+				"text": "",
+				"rest": []
+			},
+			"requests_sent": 3,
+			"pending_requests": {
+				"stead-1": "initialize",
+				"stead-2": "apply_fixed_settings",
+				"stead-3": "get_usage"
+			},
+			"pending_prompts": {},
+			"streams": [],
+			"open_calls": [],
+			"outputs": [],
+			"open_requests": [
+				{
+					"id": "r-approval",
+					"asked": {
+						"type": "approval_requested",
+						"request_id": "r-approval",
+						"call_id": "toolu_1",
+						"title": "touch made.txt",
+						"input": {
+							"command": "touch made.txt"
+						},
+						"options": [
+							{
+								"id": "allow",
+								"kind": "allow_once",
+								"label": "Allow once"
+							},
+							{
+								"id": "deny",
+								"kind": "deny_once",
+								"label": "Deny"
+							}
+						]
+					},
+					"ask": {
+						"approval": {
+							"choices": [["allow", "allow"], ["deny", "deny"]]
+						}
+					}
+				}
+			],
+			"unechoed_answers": [],
+			"modes": {
+				"reported": null,
+				"plan_mode": false,
+				"level": null,
+				"asked": null,
+				"deferred": null
+			},
+			"marks_unanswered": false,
+			"unsorted_commands": null,
+			"skills": [],
+			"subagents": {},
+			"tasks": {
+				"items": [],
+				"complete": true,
+				"first_id": 1
+			},
+			"usage": {
+				"model": null,
+				"selected": null,
+				"requested": null,
+				"total_cost": null,
+				"windows": {},
+				"context": null
+			},
+			"identity": {
+				"title": null,
+				"fresh_prompts": [],
+				"switching": null,
+				"fork_origin": null,
+				"pending_rewind": null,
+				"restart_for_held": false,
+				"exit_requested": false
+			},
+			"version_notice": {
+				"checked": false
+			},
+			"sent_messages": {},
+			"background": {
+				"entries": null,
+				"monitors": [],
+				"ended": [],
+				"wake_ups": [],
+				"next_cause": null,
+				"is_spared_by_interrupts": true,
+				"interrupted": []
+			},
+			"held_commands": [],
+			"held_messages": [],
+			"session_saved": false
+		},
+		"lines": {
+			"text": "{\"type\":\"sys",
+			"rest": []
+		},
+		"requests_sent": 0,
+		"pending_requests": [],
+		"offered": null,
+		"waiting": [
+			{
+				"id": "c-option",
+				"type": "set_model_option",
+				"option": "fast",
+				"value": true
+			},
+			{
+				"id": "c-prompt",
+				"type": "prompt",
+				"content": [
+					{
+						"type": "text",
+						"text": "Go"
+					}
+				]
+			}
+		],
+		"outputs": [
+			{
+				"type": "event",
+				"event": {
+					"type": "approval_requested",
+					"request_id": "r-approval",
+					"call_id": "toolu_1",
+					"title": "touch made.txt",
+					"input": {
+						"command": "touch made.txt"
+					},
+					"options": [
+						{
+							"id": "allow",
+							"kind": "allow_once",
+							"label": "Allow once"
+						},
+						{
+							"id": "deny",
+							"kind": "deny_once",
+							"label": "Deny"
+						}
+					]
+				}
+			}
+		]
+	}
+}

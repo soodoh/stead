@@ -17,9 +17,10 @@ use stead_daemon::mapper::{
 };
 use stead_harness::{
     AccessLevel, Anchor, Capabilities, Capability, Command, CommandBody, CommandId, ContentBlock,
-    Event, EventKind, MessageId, NativeSessionId, ReasoningId, SessionEvent, SubagentOutcome,
-    SubagentScope, SwitchCause, Timestamp as HarnessTimestamp, ToolCallId, ToolCallStatus,
-    ToolKind, TurnCause, TurnOutcome as HarnessOutcome, WithdrawalOutcome,
+    Event, EventKind, MessageId, ModelOption, ModelOptionValue, NativeSessionId, ReasoningId,
+    ReportedModelOption, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
+    Timestamp as HarnessTimestamp, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
+    TurnOutcome as HarnessOutcome, WithdrawalOutcome,
 };
 use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::thread::{self as wire, BackgroundWorkReport, ThreadState};
@@ -333,6 +334,52 @@ fn a_level_the_harness_refused_or_swapped_for_another_gives_way_to_the_one_in_fo
     state.expect_change(&set_level(AccessLevel::Auto));
     let (_, updates) = step(state, mode(AccessLevel::Supervised, false));
     assert_eq!(updates, mode_update(Some(Supervised), Some(false)));
+}
+
+#[test]
+fn the_options_of_the_last_model_are_left_out_while_the_model_changes() {
+    let model = |model: &str| EventKind::ModelChanged {
+        model: model.to_owned(),
+        effort: None,
+    };
+    let options = |value: bool| {
+        vec![ReportedModelOption {
+            option: ModelOption {
+                id: "fast".to_owned(),
+                name: "Fast mode".to_owned(),
+                description: String::new(),
+                category: Some("speed".to_owned()),
+                choices: Vec::new(),
+            },
+            value: ModelOptionValue::Switch(value),
+            held_back: None,
+        }]
+    };
+    let report = |value| EventKind::ModelOptionsChanged {
+        options: options(value),
+    };
+    let set_model = |model: &str| CommandBody::SetModel {
+        model: model.to_owned(),
+    };
+
+    let (state, updates) = step(MappingState::new(0), report(false));
+    assert_eq!(updates.model_options, Some(options(false)));
+    let (mut state, _) = step(state, model("large"));
+    state.expect_change(&set_model("small"));
+    let (state, updates) = step(state, report(true));
+    assert_eq!(updates, StateUpdates::default());
+    let (state, _) = step(state, model("claude-small"));
+    let (mut state, updates) = step(state, report(true));
+    assert_eq!(updates.model_options, Some(options(true)));
+    // The Harness doesn't answer a change to the model that it has already.
+    state.expect_change(&set_model("claude-small"));
+    let (state, updates) = step(state, report(false));
+    assert_eq!(updates.model_options, Some(options(false)));
+
+    // What a Subagent runs on isn't the Thread's.
+    let scoped = Event::new(report(true)).with_scope(SubagentScope::new("s1"));
+    let mapped = map_event(state, &scoped, sequential_ids());
+    assert_eq!(mapped.updates, StateUpdates::default());
 }
 
 #[test]

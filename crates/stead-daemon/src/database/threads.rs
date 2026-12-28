@@ -36,7 +36,7 @@ macro_rules! select {
     ($rest:literal) => {
         concat!(
             "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
-                 plan_mode, parent
+                 plan_mode, parent, model_options
              FROM threads ",
             $rest
         )
@@ -51,8 +51,8 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread, now: Timestamp) -> rusqlite
     tx.prepare_cached(
         "INSERT INTO threads
          (id, project_id, cwd, title, state, profile, model, effort, access_level, plan_mode,
-          parent, title_user_set, worktree_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+          parent, title_user_set, worktree_id, model_options)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?
     .execute(params![
         thread.id.as_str(),
@@ -68,6 +68,7 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread, now: Timestamp) -> rusqlite
         json::encode_optional(thread.parent.as_deref())?,
         thread.title.is_some(),
         worktree.map(|worktree| worktree.id),
+        json::encode(&thread.model_options)?,
     ])?;
     if let Some(project_id) = &thread.project_id
         && let Err(error) = open_items::open_thread(tx, project_id, &thread.id, now)?
@@ -110,14 +111,14 @@ pub fn metadata(
     connection
         .prepare_cached(
             "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
-                 plan_mode, parent, owner_activity_at, resets_at
+                 plan_mode, parent, model_options, owner_activity_at, resets_at
              FROM threads WHERE id = ?1",
         )?
         .query_row([thread_id.as_str()], |row| {
             Ok(ThreadMetadata {
                 thread: decode(row)?,
-                owner_activity_at: get_optional_timestamp(row, 11)?,
-                resets_at: get_optional_timestamp(row, 12)?,
+                owner_activity_at: get_optional_timestamp(row, 12)?,
+                resets_at: get_optional_timestamp(row, 13)?,
             })
         })
         .optional()
@@ -219,11 +220,13 @@ pub fn set_state(
     Ok(())
 }
 
-/// Records what a Thread runs on: its profile, model, effort, access level and plan mode.
+/// Records what a Thread runs on: its profile, model, effort, model options, access level and
+/// plan mode.
 pub fn set_options(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "UPDATE threads
-         SET profile = ?2, model = ?3, effort = ?4, access_level = ?5, plan_mode = ?6
+         SET profile = ?2, model = ?3, effort = ?4, access_level = ?5, plan_mode = ?6,
+             model_options = ?7
          WHERE id = ?1",
     )?
     .execute(params![
@@ -233,6 +236,7 @@ pub fn set_options(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()
         thread.effort,
         json::encode(&thread.access_level)?,
         thread.plan_mode,
+        json::encode(&thread.model_options)?,
     ])?;
     Ok(())
 }
@@ -545,5 +549,6 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<Thread> {
         access_level: json::get(row, 8)?,
         plan_mode: row.get(9)?,
         parent: json::get_optional(row, 10)?,
+        model_options: json::get(row, 11)?,
     })
 }
