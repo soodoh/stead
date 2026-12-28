@@ -34,7 +34,7 @@ mod tabs;
 mod terminal;
 mod terminal_popup;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use ratatui::crossterm::event::{
@@ -592,6 +592,10 @@ pub struct App {
     /// What this Device remembers, as of the start and the changes made since.
     state: ClientState,
     index: Index,
+    /// Subscriptions that ended on the app side while their trailing events may still sit queued.
+    pending_endings: BTreeMap<SubscriptionId, VecDeque<PendingEnd>>,
+    /// Monotonic token distinguishing consecutive retirements of the same terminal or thread.
+    next_retirement: u64,
     index_subscription: Option<SubscriptionId>,
     /// Whether Steady refused to stream its Environment index.
     index_refused: bool,
@@ -696,6 +700,8 @@ impl App {
             config_error: None,
             state,
             index: Index::default(),
+            pending_endings: BTreeMap::new(),
+            next_retirement: 1,
             index_subscription: None,
             index_refused: false,
             layouts: Layouts::default(),
@@ -910,7 +916,7 @@ impl App {
             AppInput::Tick(now) => self.tick(now),
         };
         self.check_quit_question();
-        effects.extend(self.sync_terminals());
+        merge_terminal_effects(&mut effects, self.sync_terminals());
         effects.extend(self.sync_settings());
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
@@ -923,7 +929,7 @@ impl App {
     /// What a public call does besides what it asked for, as after an input.
     fn after_call(&mut self, mut effects: Vec<Effect>) -> Vec<Effect> {
         self.changed = true;
-        effects.extend(self.sync_terminals());
+        merge_terminal_effects(&mut effects, self.sync_terminals());
         effects.extend(self.sync_settings());
         effects
     }
@@ -1015,6 +1021,13 @@ impl App {
 
     /// Records the id of the subscription that an [`Effect::Subscribe`] asked for.
     pub fn subscribed(&mut self, topic: &Topic, id: SubscriptionId) {
+        if let Some(retired) = self.retire_subscription(id) {
+            // The worker can reuse an id without an unsubscribe only after queueing SubscribeFailed.
+            self.pending_endings
+                .entry(id)
+                .or_default()
+                .push_back(PendingEnd::SubscribeFailed(retired));
+        }
         match topic {
             Topic::EnvironmentIndex => self.index_subscription = Some(id),
             Topic::ThreadLog(thread_id) => {
@@ -1022,10 +1035,38 @@ impl App {
                     && thread.id == *thread_id
                 {
                     thread.subscription = Some(id);
+                    thread.retired_subscription = None;
                 }
             }
             Topic::Terminal(terminal, size) => self.attached(terminal, *size, id),
         }
+    }
+
+    pub(super) fn next_retirement(&mut self) -> u64 {
+        let token = self.next_retirement;
+        self.next_retirement += 1;
+        token
+    }
+
+    /// Detaches any live owner of `id` when `ClientSession` reassigns it to a new subscription.
+    fn retire_subscription(&mut self, id: SubscriptionId) -> Option<RetiredSubscription> {
+        if self.index_subscription == Some(id) {
+            self.index_subscription = None;
+            return Some(RetiredSubscription::Index);
+        }
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.subscription == Some(id))
+        {
+            let token = self.next_retirement();
+            let thread = self.thread.as_mut()?;
+            thread.subscription = None;
+            thread.retired_subscription = Some(token);
+            return Some(RetiredSubscription::Thread(thread.id.clone(), token));
+        }
+        self.retire_terminal_subscription(id)
+            .map(|(terminal, token)| RetiredSubscription::Terminal(terminal, token))
     }
 
     /// Tells the app that an [`Effect::Remember`] couldn't be carried out, for this reason.
@@ -1043,7 +1084,55 @@ impl App {
         self.fail(format!("The browser can't be opened: {reason}"));
     }
 
+    /// Ends `id` and drops any queued events for it until the ending event arrives.
+    pub(super) fn unsubscribe(&mut self, id: SubscriptionId) -> Effect {
+        self.pending_endings
+            .entry(id)
+            .or_default()
+            .push_back(PendingEnd::Unsubscribe);
+        Effect::Unsubscribe(id)
+    }
+
+    /// Consumes `event` when `subscription_id` has an earlier ending still queued.
+    fn take_stale_event<'a>(
+        &mut self,
+        subscription_id: SubscriptionId,
+        event: &'a ClientEvent,
+    ) -> StaleEvent<'a> {
+        let Some(endings) = self.pending_endings.get_mut(&subscription_id) else {
+            return StaleEvent::NotStale;
+        };
+        let error = match (endings.front(), event) {
+            (
+                Some(PendingEnd::Unsubscribe),
+                ClientEvent::Unsubscribed { .. } | ClientEvent::UnsubscribeFailed { .. },
+            ) => None,
+            (Some(PendingEnd::SubscribeFailed(_)), ClientEvent::SubscribeFailed { error, .. }) => {
+                Some(error)
+            }
+            _ => return StaleEvent::Dropped,
+        };
+        let ended = endings.pop_front();
+        if endings.is_empty() {
+            self.pending_endings.remove(&subscription_id);
+        }
+        if let (Some(PendingEnd::SubscribeFailed(owner)), Some(error)) = (ended, error) {
+            StaleEvent::RetiredRefusal(owner, error)
+        } else {
+            StaleEvent::Dropped
+        }
+    }
+
     fn client_event(&mut self, event: ClientEvent) -> Vec<Effect> {
+        if let Some(subscription_id) = subscription_of(&event) {
+            match self.take_stale_event(subscription_id, &event) {
+                StaleEvent::NotStale => {}
+                StaleEvent::Dropped => return Vec::new(),
+                StaleEvent::RetiredRefusal(owner, error) => {
+                    return self.handle_retired_refusal(owner, error);
+                }
+            }
+        }
         match event {
             ClientEvent::Connected { environment_id } => {
                 let first = self.connection == ConnectionState::Connecting;
@@ -1069,7 +1158,14 @@ impl App {
                     return self.answered(request_id, body, outcome);
                 }
             }
-            ClientEvent::EnvironmentIndexSnapshot { records, .. } => {
+            ClientEvent::EnvironmentIndexSnapshot {
+                subscription_id,
+                records,
+                ..
+            } => {
+                if self.index_subscription != Some(subscription_id) {
+                    return Vec::new();
+                }
                 let status = records.get(SETTINGS_STATUS_KIND, SETTINGS_STATUS_KEY);
                 self.settings_status_changed(status);
                 self.in_place(|app| {
@@ -1082,7 +1178,14 @@ impl App {
                 }
                 return self.index_changed();
             }
-            ClientEvent::EnvironmentIndexChange { change, .. } => {
+            ClientEvent::EnvironmentIndexChange {
+                subscription_id,
+                change,
+                ..
+            } => {
+                if self.index_subscription != Some(subscription_id) {
+                    return Vec::new();
+                }
                 let (IndexChange::Upsert {
                     record: IndexRecord { kind, .. },
                 }
@@ -1211,20 +1314,57 @@ impl App {
                     return Vec::new();
                 }
                 if self.index_subscription == Some(subscription_id) {
-                    self.index_subscription = None;
-                    self.index_refused = true;
-                    return vec![Effect::Request(RequestBody::ThreadList)];
+                    return self.refuse_index();
                 }
                 if self.subscriber(subscription_id).is_some() {
-                    if let Some(thread) = &mut self.thread {
-                        thread.subscription = None;
-                    }
-                    let effects = self.go_to(View::NeedsYou);
-                    self.fail(error.message);
-                    return effects;
+                    return self.refuse_thread(&error);
                 }
             }
             _ => {}
+        }
+        Vec::new()
+    }
+
+    fn refuse_index(&mut self) -> Vec<Effect> {
+        self.index_subscription = None;
+        self.index_refused = true;
+        vec![Effect::Request(RequestBody::ThreadList)]
+    }
+
+    fn refuse_thread(&mut self, error: &RequestError) -> Vec<Effect> {
+        if let Some(thread) = &mut self.thread {
+            thread.subscription = None;
+        }
+        let effects = self.go_to(View::NeedsYou);
+        self.fail(error.message.clone());
+        effects
+    }
+
+    /// Applies a queued `SubscribeFailed` to the retired owner that lost its subscription id
+    /// before the refusal was drained, without affecting the new owner of that id.
+    fn handle_retired_refusal(
+        &mut self,
+        owner: RetiredSubscription,
+        error: &RequestError,
+    ) -> Vec<Effect> {
+        match owner {
+            RetiredSubscription::Index => {
+                if self.index_subscription.is_none() && !self.index_refused {
+                    return self.refuse_index();
+                }
+            }
+            RetiredSubscription::Thread(thread_id, token) => {
+                if self.thread.as_ref().is_some_and(|thread| {
+                    thread.id == thread_id
+                        && thread.subscription.is_none()
+                        && thread.retired_subscription == Some(token)
+                }) {
+                    return self.refuse_thread(error);
+                }
+            }
+            RetiredSubscription::Terminal(terminal_id, token) => {
+                self.refuse_retired_terminal(&terminal_id, token, error);
+            }
         }
         Vec::new()
     }
@@ -1542,7 +1682,7 @@ impl App {
         if !composer.text().is_empty() {
             self.composers.insert(thread.id, composer);
         }
-        thread.subscription.map(Effect::Unsubscribe)
+        thread.subscription.map(|id| self.unsubscribe(id))
     }
 
     fn remember(&mut self, memory: Memory) -> Effect {
@@ -2225,6 +2365,100 @@ impl App {
         };
         let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
+    }
+}
+
+/// Outcome of checking an incoming event against a subscription id's pending stale endings.
+enum StaleEvent<'a> {
+    NotStale,
+    Dropped,
+    RetiredRefusal(RetiredSubscription, &'a RequestError),
+}
+
+/// An ended subscription whose trailing events have not all been drained from `Client::events()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingEnd {
+    /// An [`Effect::Unsubscribe`] was emitted; wait for `Unsubscribed` or `UnsubscribeFailed`.
+    Unsubscribe,
+    /// A live subscription was displaced when [`App::subscribed`] saw its id reused; wait for
+    /// the queued `SubscribeFailed` that freed the id on the worker thread.
+    SubscribeFailed(RetiredSubscription),
+}
+
+/// The owner whose subscription id was reused after a queued `SubscribeFailed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetiredSubscription {
+    Index,
+    Thread(ThreadId, u64),
+    Terminal(TerminalId, u64),
+}
+
+/// Places `Effect::TerminalInput`, `Effect::Unsubscribe`, and `Effect::ResizeTerminal` from
+/// `synced` before any `Effect::Subscribe` already in `effects` (without crossing an `Exit` or
+/// `Configure`), preserving `tell_focus -> unsubscribe -> resize` order so focus-out reaches a
+/// detaching terminal before its unsubscribe, stale unsubscribes mark freed ids closing, and
+/// existing-subscription input or resizes run before new subscriptions allocate ids.
+fn merge_terminal_effects(effects: &mut Vec<Effect>, synced: Vec<Effect>) {
+    let boundary = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Exit(_) | Effect::Configure { .. }))
+        .unwrap_or(effects.len());
+    let Some(insert_at) = effects[..boundary]
+        .iter()
+        .position(|effect| matches!(effect, Effect::Subscribe(_)))
+    else {
+        effects.extend(synced);
+        return;
+    };
+    let (before_subscribe, rest): (Vec<_>, Vec<_>) = synced.into_iter().partition(|effect| {
+        matches!(
+            effect,
+            Effect::TerminalInput(..) | Effect::Unsubscribe(_) | Effect::ResizeTerminal(..)
+        )
+    });
+    effects.splice(insert_at..insert_at, before_subscribe);
+    effects.extend(rest);
+}
+
+/// The subscription id carried by `event`, if it belongs to a subscription.
+fn subscription_of(event: &ClientEvent) -> Option<SubscriptionId> {
+    match event {
+        ClientEvent::Subscribed { subscription_id }
+        | ClientEvent::SubscribeFailed {
+            subscription_id, ..
+        }
+        | ClientEvent::Unsubscribed { subscription_id }
+        | ClientEvent::UnsubscribeFailed {
+            subscription_id, ..
+        }
+        | ClientEvent::ThreadLogSnapshot {
+            subscription_id, ..
+        }
+        | ClientEvent::ThreadLogPage {
+            subscription_id, ..
+        }
+        | ClientEvent::ThreadLogPageFailed {
+            subscription_id, ..
+        }
+        | ClientEvent::ThreadLogEntry {
+            subscription_id, ..
+        }
+        | ClientEvent::EnvironmentIndexSnapshot {
+            subscription_id, ..
+        }
+        | ClientEvent::EnvironmentIndexChange {
+            subscription_id, ..
+        }
+        | ClientEvent::TerminalAttached {
+            subscription_id, ..
+        }
+        | ClientEvent::TerminalResync {
+            subscription_id, ..
+        }
+        | ClientEvent::TerminalOutput {
+            subscription_id, ..
+        } => Some(*subscription_id),
+        _ => None,
     }
 }
 

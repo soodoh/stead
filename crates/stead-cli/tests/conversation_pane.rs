@@ -204,8 +204,8 @@ fn over_the_conversation_prefix_t_goes_from_the_one_to_the_other() {
         let mut driver = open_on(&steady, ClientState::default(), config);
         driver.resize(screen);
         if config.is_empty() {
-            // Default config attaches at SIZES[0]; wait for its detach so no stale event remains
-            // if stead-client reuses the SubscriptionId for prefix t's attach.
+            // Default config attaches at SIZES[0]; wait for its detach so wait_for(is_attached)
+            // does not stop on the stale TerminalAttached that App drops.
             driver.wait_for(is_detached);
         }
         assert_hides(&driver, "$ here");

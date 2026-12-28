@@ -33,6 +33,8 @@ pub(super) struct OpenThread {
     pub(super) id: ThreadId,
     /// The subscription to its log, once there is one.
     pub(super) subscription: Option<SubscriptionId>,
+    /// Token of the retired subscription awaiting its queued `SubscribeFailed`, if any.
+    pub(super) retired_subscription: Option<u64>,
     /// Whether its log has arrived.
     pub(super) loaded: bool,
     pub(super) items: Items,
@@ -92,6 +94,7 @@ impl OpenThread {
         Self {
             id,
             subscription: None,
+            retired_subscription: None,
             loaded: false,
             items: Items::new(),
             pace: Pace::default(),
