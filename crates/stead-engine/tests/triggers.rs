@@ -933,13 +933,29 @@ export default workflow(
     .await;
 
     let host = Rc::new(MemoryHost::new());
+    let pinned_version = folder.workflow("ephemeral").unwrap().version.clone();
     host.set_workflows(folder);
     let engine = Engine::new(Rc::clone(&host));
     engine.sync_triggers(true).await.unwrap();
     assert_eq!(trigger_count(&host).await, 1);
 
+    // Fire one Run before the workflow definition disappears.
+    host.advance(Duration::from_mins(5));
+    let started = engine.fire_due_triggers(true).await.unwrap();
+    assert_eq!(started.len(), 1);
+    let run_id = started[0].clone();
+
     host.set_workflows(stead_engine::LoadedFolder::default());
     host.advance(Duration::from_mins(10));
     assert!(engine.fire_due_triggers(true).await.unwrap().is_empty());
     assert_eq!(trigger_count(&host).await, 0);
+
+    // The previously started Run stays on its pinned version and can still finish.
+    assert_eq!(engine.drive(&run_id).await.unwrap(), RunState::Completed);
+    let run = host
+        .transact(move |tx| tx.run(&run_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.version, pinned_version);
 }

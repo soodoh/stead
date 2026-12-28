@@ -58,7 +58,7 @@ pub enum RunError<E> {
     Ending(RunOutcome),
     /// The Run has a live context already.
     Live(RunId),
-    /// A Workflow declared or kept a Trigger schedule that could not be parsed or evaluated.
+    /// A Workflow declared or kept a Trigger rule that could not be parsed or evaluated.
     InvalidTrigger {
         /// The Workflow's name.
         workflow: String,

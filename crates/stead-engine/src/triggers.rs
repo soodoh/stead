@@ -1,4 +1,4 @@
-//! Trigger schedule parsing, validation, and due-time calculation.
+//! Trigger parsing, validation, and due-time calculation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -21,7 +21,7 @@ use crate::run::{NewRun, RunId};
 /// How late a `daily` Trigger may fire and still carry its original scheduled slot.
 pub const DAILY_LATE_GRACE: Duration = Duration::from_mins(10);
 
-const DAILY_LATE_GRACE_MS: i64 = 10 * 60 * 1000;
+const DAILY_LATE_GRACE_MS: i64 = DAILY_LATE_GRACE.as_millis() as i64;
 const MINUTE_MS: i64 = 60 * 1000;
 
 /// A weekday accepted by `daily(time, { weekdays })`, matching `@stead/workflow`.
@@ -58,19 +58,6 @@ impl Weekday {
         }
     }
 
-    /// Returns the lowercase 3-letter weekday name (`"mon"`..`"sun"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mon => "mon",
-            Self::Tue => "tue",
-            Self::Wed => "wed",
-            Self::Thu => "thu",
-            Self::Fri => "fri",
-            Self::Sat => "sat",
-            Self::Sun => "sun",
-        }
-    }
-
     fn from_jiff(day: JiffWeekday) -> Self {
         match day {
             JiffWeekday::Monday => Self::Mon,
@@ -84,7 +71,7 @@ impl Weekday {
     }
 }
 
-/// A validated Trigger schedule parsed from a [`TriggerSpec`].
+/// A validated Trigger parsed from a [`TriggerSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedTrigger {
     /// Fires repeatedly at a strictly positive interval.
@@ -143,7 +130,7 @@ impl ParsedTrigger {
     }
 }
 
-/// Failure while parsing or evaluating a Trigger schedule.
+/// Failure while parsing or evaluating a Trigger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerError {
     /// An `every()` interval was malformed or zero.
@@ -193,7 +180,7 @@ pub enum TriggerMode {
     Enabled,
     /// Workflows are disabled: never fire, and remove any armed Trigger timer.
     Disabled,
-    /// Workflows were just re-enabled: never fire missed slots, and schedule for the next future slot.
+    /// Workflows were just re-enabled: never fire missed slots, and arm for the next future slot.
     ReEnabled,
 }
 
@@ -498,6 +485,21 @@ fn existing_trigger_timers<S: JournalStore>(
     Ok(timers)
 }
 
+fn stale_trigger_keys(
+    existing: &BTreeMap<TriggerKey, i64>,
+    active: &[ActiveTrigger],
+) -> Vec<TriggerKey> {
+    let active_keys: BTreeSet<(&str, u32)> = active
+        .iter()
+        .map(|entry| (entry.workflow.as_str(), entry.index))
+        .collect();
+    existing
+        .keys()
+        .filter(|(workflow, index)| !active_keys.contains(&(workflow.as_str(), *index)))
+        .cloned()
+        .collect()
+}
+
 fn trigger_target(workflow: String, index: u32) -> TimerTarget {
     TimerTarget::Trigger { workflow, index }
 }
@@ -506,30 +508,28 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     /// Reconciles stored Trigger timers with the active Workflows without firing any Trigger.
     ///
     /// When `enabled` is `false`, all Trigger timers are cleared so missed slots cannot fire. When
-    /// `enabled` is `true`, stale timers are removed and unscheduled Triggers are armed for their
-    /// next future slot, while existing timers (including past-due ones from downtime) are left
-    /// intact for [`Self::fire_due_triggers`].
+    /// `enabled` is `true`, stale timers are removed and unarmed Triggers are armed for their next
+    /// future slot, while existing timers (including past-due ones from downtime) are left intact
+    /// for [`Self::fire_due_triggers`].
     pub async fn sync_triggers(&self, enabled: bool) -> Result<(), RunError<H::JournalError>> {
-        let mode = if enabled {
-            TriggerMode::Enabled
-        } else {
-            TriggerMode::Disabled
-        };
-        self.apply_trigger_mode(mode).await
+        if !enabled {
+            return self.clear_triggers().await;
+        }
+        self.arm_triggers(TriggerMode::Enabled).await
     }
 
-    /// Reschedules every active Trigger for its next future slot and removes stale timers, without
-    /// firing any missed slot. Call when workflows are re-enabled after being disabled.
+    /// Arms every active Trigger for its next future slot and removes stale timers, without firing
+    /// any missed slot. Call when workflows are re-enabled after being disabled.
     pub async fn rearm_triggers(&self) -> Result<(), RunError<H::JournalError>> {
-        self.apply_trigger_mode(TriggerMode::ReEnabled).await
+        self.arm_triggers(TriggerMode::ReEnabled).await
     }
 
     /// Evaluates active Triggers at the host's current clock and local time zone.
     ///
     /// When `enabled` is `false`, all Trigger timers are cleared and nothing fires. When `enabled`
-    /// is `true`, stale timers are removed, unscheduled Triggers are armed for their next future
-    /// slot, and each due Trigger fires at most once (with the 10-minute grace rule for `daily`).
-    /// Each fired Run and its next timer commit together in one transaction, keyed by
+    /// is `true`, stale timers are removed, unarmed Triggers are armed for their next future slot,
+    /// and each due Trigger fires at most once (with the 10-minute grace rule for `daily`). Each
+    /// fired Run and its next timer commit together in one transaction, keyed by
     /// `<workflow>/<due time>` with payload `{ scheduledAt }`.
     ///
     /// Returns the newly started Run ids, which have already been passed to [`WorkflowHost::wake`].
@@ -538,30 +538,13 @@ impl<H: WorkflowHost + 'static> Engine<H> {
         enabled: bool,
     ) -> Result<Vec<RunId>, RunError<H::JournalError>> {
         if !enabled {
-            self.apply_trigger_mode(TriggerMode::Disabled).await?;
+            self.clear_triggers().await?;
             return Ok(Vec::new());
         }
 
-        let folder = self.host.workflows();
-        let now = self.host.now();
+        let (folder, now, active, existing) = self.load_trigger_snapshot().await?;
+        let stale = stale_trigger_keys(&existing, &active);
         let time_zone = self.host.time_zone();
-        let active = collect_active_triggers(&folder)?;
-        let active_keys: BTreeSet<TriggerKey> = active
-            .iter()
-            .map(|entry| (entry.workflow.clone(), entry.index))
-            .collect();
-
-        let existing = self
-            .host
-            .transact(|tx| existing_trigger_timers(tx))
-            .await
-            .map_err(RunError::Journal)?;
-
-        let stale: Vec<TriggerKey> = existing
-            .keys()
-            .filter(|key| !active_keys.contains(*key))
-            .cloned()
-            .collect();
 
         let mut to_arm = Vec::new();
         let mut to_fire = Vec::new();
@@ -662,56 +645,84 @@ impl<H: WorkflowHost + 'static> Engine<H> {
         Ok(woken)
     }
 
-    async fn apply_trigger_mode(&self, mode: TriggerMode) -> Result<(), RunError<H::JournalError>> {
-        if mode == TriggerMode::Disabled {
-            self.host
-                .transact(|tx| {
-                    for (workflow, index) in existing_trigger_timers(tx)?.into_keys() {
-                        tx.remove_timer(&trigger_target(workflow, index))?;
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(RunError::Journal)?;
+    async fn load_trigger_snapshot(
+        &self,
+    ) -> Result<
+        (
+            std::sync::Arc<LoadedFolder>,
+            i64,
+            Vec<ActiveTrigger>,
+            BTreeMap<TriggerKey, i64>,
+        ),
+        RunError<H::JournalError>,
+    > {
+        let folder = self.host.workflows();
+        let now = self.host.now();
+        let active = collect_active_triggers(&folder)?;
+        let existing = self
+            .host
+            .transact(|tx| existing_trigger_timers(tx))
+            .await
+            .map_err(RunError::Journal)?;
+        Ok((folder, now, active, existing))
+    }
+
+    async fn clear_triggers(&self) -> Result<(), RunError<H::JournalError>> {
+        self.host
+            .transact(|tx| {
+                for (workflow, index) in existing_trigger_timers(tx)?.into_keys() {
+                    tx.remove_timer(&trigger_target(workflow, index))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(RunError::Journal)
+    }
+
+    async fn arm_triggers(&self, mode: TriggerMode) -> Result<(), RunError<H::JournalError>> {
+        let (_, now, active, existing) = self.load_trigger_snapshot().await?;
+        let stale = stale_trigger_keys(&existing, &active);
+        let time_zone = self.host.time_zone();
+
+        let mut to_arm = Vec::new();
+        for entry in active {
+            let armed_at = existing
+                .get(&(entry.workflow.clone(), entry.index))
+                .copied();
+            let plan = plan_trigger(
+                &entry.workflow,
+                entry.index,
+                &entry.parsed,
+                armed_at,
+                now,
+                &time_zone,
+                mode,
+            )
+            .map_err(|error| RunError::InvalidTrigger {
+                workflow: entry.workflow.clone(),
+                index: entry.index,
+                error,
+            })?;
+            if let TriggerPlan::Arm { due_at } = plan {
+                to_arm.push((entry.workflow, entry.index, due_at));
+            }
+        }
+
+        if stale.is_empty() && to_arm.is_empty() {
             return Ok(());
         }
 
-        let folder = self.host.workflows();
-        let now = self.host.now();
-        let time_zone = self.host.time_zone();
-        let active = collect_active_triggers(&folder)?;
-        let active_keys: BTreeSet<TriggerKey> = active
-            .iter()
-            .map(|entry| (entry.workflow.clone(), entry.index))
-            .collect();
-
-        let mut planned = Vec::with_capacity(active.len());
-        for entry in active {
-            let due_at = next_due_after(&entry.parsed, now, &time_zone).map_err(|error| {
-                RunError::InvalidTrigger {
-                    workflow: entry.workflow.clone(),
-                    index: entry.index,
-                    error,
-                }
-            })?;
-            planned.push((entry.workflow, entry.index, due_at));
-        }
-
+        let overwrite = matches!(mode, TriggerMode::ReEnabled);
         self.host
             .transact(move |tx| {
-                let existing = existing_trigger_timers(tx)?;
-                for (workflow, index) in existing.keys() {
-                    if !active_keys.contains(&(workflow.clone(), *index)) {
-                        tx.remove_timer(&trigger_target(workflow.clone(), *index))?;
+                let current = existing_trigger_timers(tx)?;
+                for (workflow, index) in stale {
+                    if current.contains_key(&(workflow.clone(), index)) {
+                        tx.remove_timer(&trigger_target(workflow, index))?;
                     }
                 }
-                for (workflow, index, due_at) in planned {
-                    let should_put = match mode {
-                        TriggerMode::Enabled => !existing.contains_key(&(workflow.clone(), index)),
-                        TriggerMode::ReEnabled => true,
-                        TriggerMode::Disabled => false,
-                    };
-                    if should_put {
+                for (workflow, index, due_at) in to_arm {
+                    if overwrite || !current.contains_key(&(workflow.clone(), index)) {
                         tx.put_timer(&Timer {
                             target: trigger_target(workflow, index),
                             due_at,
@@ -721,7 +732,6 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                 Ok(())
             })
             .await
-            .map_err(RunError::Journal)?;
-        Ok(())
+            .map_err(RunError::Journal)
     }
 }
