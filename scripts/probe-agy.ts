@@ -984,8 +984,8 @@ const CANCEL_DURING_WAKE: ProbeMessage[] = [
 	{ method: "session/cancel", on: "wake", delayMs: 2_000 },
 ];
 
-// The nested scenarios: the root agent starts a child, which starts a nested
-// Subagent. The words in capitals tell each conversation apart, for `to` and
+// The nested scenarios: the session's own agent, the root, starts a child, which
+// starts a nested Subagent. The words in capitals tell each conversation apart, for `to` and
 // `{{id:…}}`. `docs/agents/harness-quirks.md` records what agy 1.6.4 does.
 const callTool = (name: string, args: Record<string, unknown>): ProbeReply => ({
 	parts: [{ toolCall: { name, args } }],
@@ -1014,7 +1014,11 @@ const busy = (text: string): ProbeReply => ({ delayMs: 60_000, text });
 /** Long enough for the Subagents to reach where the script needs them. */
 const later = (reply: ProbeReply): ProbeReply => ({ delayMs: 5_000, ...reply });
 
-const CHILD = to("CHILD-TASK", invoke("NESTED-TASK"), ...texts("Waiting."));
+const CHILD_STARTS_NESTED = to(
+	"CHILD-TASK",
+	invoke("NESTED-TASK"),
+	...texts("Waiting."),
+);
 
 const ROOT_PROMPT: ProbeMessage = {
 	method: "session/prompt",
@@ -1030,7 +1034,7 @@ const killScenario = (...kills: ProbeReply[]) => ({
 		sendTo("NESTED-TASK", "PING-NESTED"),
 		sendTo("CHILD-TASK", "PING-CHILD"),
 		...texts("Done."),
-		...CHILD,
+		...CHILD_STARTS_NESTED,
 		...to("NESTED-TASK", busy("Too late.")),
 	],
 	messages: [ROOT_PROMPT],
@@ -1053,7 +1057,7 @@ const NESTED_SCENARIOS = {
 			...texts("Waiting.", "The child is done."),
 			sendTo("NESTED-TASK", "ANSWER-ME"),
 			...texts("Waiting."),
-			...CHILD,
+			...CHILD_STARTS_NESTED,
 			...to("CHILD-TASK", ...texts("CHILD-1", "CHILD-2", "CHILD-3")),
 			...to(
 				"NESTED-TASK",
@@ -1084,7 +1088,7 @@ const NESTED_SCENARIOS = {
 			later(killOf("CHILD-TASK")),
 			sendTo("NESTED-TASK", "PING-NESTED"),
 			later({ text: "Done." }),
-			...CHILD,
+			...CHILD_STARTS_NESTED,
 			...to("NESTED-TASK", ...texts("NESTED-1", "NESTED-2")),
 		],
 		messages: [ROOT_PROMPT],
@@ -1098,12 +1102,13 @@ const NESTED_SCENARIOS = {
 			busy("Too late."),
 			sendTo("NESTED-TASK", "PING-HELD"),
 			sendTo("CHILD-TASK", "PING-CHILD"),
-			later(sendTo("NESTED-TASK", "PING-AFTER")),
+			{ delayMs: 10_000, ...sendTo("NESTED-TASK", "PING-AFTER") },
 			later({ text: "Done." }),
-			...CHILD,
+			...CHILD_STARTS_NESTED,
 			...to(
 				"CHILD-TASK",
-				sendTo("NESTED-TASK", "PING-FROM-PARENT"),
+				// Late enough to show that starting the child again delivers nothing.
+				later(sendTo("NESTED-TASK", "PING-FROM-PARENT")),
 				...texts("Sent."),
 			),
 			...to(
@@ -1122,7 +1127,7 @@ const NESTED_SCENARIOS = {
 			busy("Too late."),
 			sendTo("NESTED-TASK", "PING-NESTED"),
 			later({ text: "Done." }),
-			...CHILD,
+			...CHILD_STARTS_NESTED,
 			...to("CHILD-TASK", ...texts("CHILD-1")),
 			...to("NESTED-TASK", ...texts("NESTED-1", "NESTED-2")),
 		],
@@ -1175,7 +1180,7 @@ Scenarios: ${Object.keys(SCENARIOS).join(", ")}.
 The nested ones are about a Subagent that another Subagent started.
 
 Options:
-  --scenario <name>  One of those below (default: tool)
+  --scenario <name>  One of those listed above (default: tool)
   --replies <file>   Model replies, instead of the scenario's
   --messages <file>  ACP client messages, instead of the scenario's
   --prompt <text>    One session/prompt, instead of the scenario's messages
