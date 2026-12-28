@@ -161,6 +161,7 @@ jobs:
             scripts/probe-agy.ts
             scripts/probe-claude.test.ts
             scripts/probe-claude.ts
+            xtask/src/record/pty.rs
           )
           # A path that was moved or deleted would silently stop matching.
           for path in "${os_paths[@]}"; do

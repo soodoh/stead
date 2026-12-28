@@ -163,11 +163,13 @@ impl Worktrees {
             bringing_back: Mutex::new(()),
             looked: (Mutex::new(()), Condvar::new()),
         };
+        let holding_off = worktrees.context.upgrader.hold_off();
         for unfinished in worktrees.context.database.read(db_worktrees::all)? {
             if unfinished.stage == Stage::Making {
                 worktrees.discard(unfinished.id, &unfinished)?;
             }
         }
+        drop(holding_off);
         Ok(worktrees)
     }
 
@@ -996,7 +998,86 @@ impl Work {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::process::Command;
+
     use super::*;
+    use crate::lock::InstanceLock;
+    use crate::settings::files::SettingsFiles;
+    use crate::settings::watch::Watcher as SettingsWatcher;
+
+    #[test]
+    fn an_unused_worktree_is_not_discarded_during_an_upgrade() {
+        let dir = std::env::temp_dir().join(format!("sr-discard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("repo")).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let (repo, path) = (dir.join("repo"), dir.join("worktree"));
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Stead",
+                    "-c",
+                    "user.email=test@stead.example",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init"]);
+        git(&["commit", "--allow-empty", "-m", "init"]);
+        git(&["worktree", "add", "-b", "unused", path.to_str().unwrap()]);
+
+        let now = || Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+        let database = Database::open(
+            &dir.join("db.sqlite"),
+            &dir.join("progress"),
+            crate::database::MIGRATIONS,
+            now(),
+            |_| (),
+        )
+        .unwrap();
+        let database = Arc::new(database);
+        let (stored_repo, stored_path) = (
+            repo.to_str().unwrap().to_owned(),
+            path.to_str().unwrap().to_owned(),
+        );
+        database
+            .write(move |tx| db_worktrees::insert(tx, &stored_repo, &stored_path, "unused", false))
+            .unwrap();
+        let settings = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.toml"),
+            crate::settings::registry(),
+        ));
+        let watcher = SettingsWatcher::start(Arc::clone(&settings), |_| ()).unwrap();
+        let lock = InstanceLock::acquire(&dir.join("lock")).unwrap();
+        let upgrader = Arc::new(Upgrader::new(lock));
+        let context = Context {
+            database: Arc::clone(&database),
+            clock: Arc::new(now),
+            paths: Paths::resolve(|_| Some(dir.clone().into()), 1000, &dir).unwrap(),
+            profiles: ProfileSource {
+                settings: watcher.settings().clone(),
+                files: settings,
+                variables: Arc::new(|_| None),
+            },
+            upgrader: Arc::clone(&upgrader),
+            requests: Arc::default(),
+        };
+
+        upgrader
+            .assert_waits_for_an_upgrade(|| Worktrees::new(context).map(drop))
+            .unwrap();
+
+        assert!(!path.exists());
+        assert_eq!(database.read(db_worktrees::all).unwrap().len(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_slug_is_words_of_plain_letters_and_digits() {
