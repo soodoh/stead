@@ -663,3 +663,135 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
         _ => Ok(()),
     }
 }
+
+/// A historical schema version must be a literal prefix, such as `&MIGRATIONS[..7]`. One counted
+/// back from the end names a later version with each migration that's added, so the test that
+/// opens it silently stops testing its upgrade.
+#[cfg(test)]
+mod tests {
+    use proc_macro2::{Delimiter, TokenStream, TokenTree};
+
+    use super::*;
+
+    /// The lines of the Rust `source` that subtract from `MIGRATIONS.len()`. It reads tokens, so
+    /// it passes over comments and string literals but looks inside macro calls.
+    fn subtractions(source: &str) -> Vec<usize> {
+        let mut lines = Vec::new();
+        scan(source.parse().expect("Rust that lexes"), &mut lines);
+        lines
+    }
+
+    /// Adds to `lines` those of the subtractions in `stream`. Returns whether all of `stream` is
+    /// the count, which parentheses around it then are too.
+    fn scan(stream: TokenStream, lines: &mut Vec<usize>) -> bool {
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        let is = |at: usize, text: &str| {
+            tokens
+                .get(at)
+                .is_some_and(|token| token.to_string() == text)
+        };
+        let mut all = false;
+        for (at, token) in tokens.iter().enumerate() {
+            // Where the count that starts here ends, and whether only a path comes before it.
+            let (mut end, starts) = match token {
+                TokenTree::Group(group) if scan(group.stream(), lines) => {
+                    if group.delimiter() != Delimiter::Parenthesis {
+                        continue;
+                    }
+                    (at + 1, at == 0)
+                }
+                TokenTree::Ident(name)
+                    if name == "MIGRATIONS"
+                        && is(at + 1, ".")
+                        && is(at + 2, "len")
+                        && is(at + 3, "()") =>
+                {
+                    let path = tokens[..at].iter().all(|token| match token {
+                        TokenTree::Ident(_) => true,
+                        TokenTree::Punct(punct) => punct.as_char() == ':',
+                        _ => false,
+                    });
+                    (at + 4, path)
+                }
+                _ => continue,
+            };
+            while is(end, "as") {
+                end += 2;
+            }
+            all |= starts && end == tokens.len();
+            let method = tokens.get(end + 1).map(ToString::to_string);
+            if is(end, "-") || is(end, ".") && method.is_some_and(|name| name.ends_with("_sub")) {
+                lines.push(token.span().start().line);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn subtracting_from_the_migration_count_is_found() {
+        for source in [
+            "fn f() { open(&MIGRATIONS[..MIGRATIONS.len() - 1]); }",
+            "fn f() { MIGRATIONS.len().saturating_sub(1); }",
+            "fn f() { MIGRATIONS.len().checked_sub(1); }",
+            "fn f() { database::MIGRATIONS\n    .len()\n    .wrapping_sub(1); }",
+            "fn f() { assert_eq!(version, MIGRATIONS.len() - 1); }",
+            "fn f() { (MIGRATIONS.len()) - 1; }",
+            "fn f() { MIGRATIONS.len() as u32 - 1; }",
+            "fn f() { (database::MIGRATIONS.len() as u32).checked_sub(1); }",
+        ] {
+            assert!(!subtractions(source).is_empty(), "{source}");
+        }
+        let lines = "fn f() {\n    MIGRATIONS.len() - 1;\n\n    MIGRATIONS.len() - 2;\n}";
+        assert_eq!(subtractions(lines), [2, 4]);
+    }
+
+    #[test]
+    fn other_uses_of_the_migrations_pass() {
+        for source in [
+            "fn f() { open(&MIGRATIONS[..7]); }",
+            "fn f() { let version = MIGRATIONS.len(); }",
+            "fn f() { (MIGRATIONS.len() + 1, total - MIGRATIONS.len()); }",
+            "fn f() { later.len() - 1; }",
+            "// MIGRATIONS.len() - 1\nfn f() {}",
+            "/* /* MIGRATIONS.len() - 1 */ */ fn f() {}",
+            "/// MIGRATIONS.len() - 1\nfn f() {}",
+            r#"fn f() { "MIGRATIONS.len() - 1"; }"#,
+            r##"fn f() { r#"a " MIGRATIONS.len() - 1"#; }"##,
+        ] {
+            assert_eq!(subtractions(source), [0; 0], "{source}");
+        }
+    }
+
+    #[test]
+    fn no_source_of_this_crate_subtracts_from_the_migration_count() {
+        fn check(directory: &Path, found: &mut Vec<String>) {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    check(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = fs::read_to_string(&path).unwrap();
+                    let lines = subtractions(&source);
+                    found.extend(
+                        lines
+                            .iter()
+                            .map(|line| format!("{}:{line}", path.display())),
+                    );
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for directory in ["src", "tests"] {
+            check(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join(directory),
+                &mut found,
+            );
+        }
+        assert!(
+            found.is_empty(),
+            "Pin a literal prefix, such as `&MIGRATIONS[..N]`, instead of subtracting from \
+             `MIGRATIONS.len()`, which names a later schema version once a migration is added:\n{}",
+            found.join("\n")
+        );
+    }
+}
