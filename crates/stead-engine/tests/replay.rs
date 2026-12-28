@@ -1167,6 +1167,13 @@ async fn a_step_that_waits_for_another_call_is_still_a_step() {
 #[tokio::test]
 async fn a_callback_belongs_to_the_step_that_registered_it() {
     let steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let name = request.args.concat();
+        if name == "file" {
+            polls(8).await;
+        }
+        Ok(printed(&name))
+    });
     let folder = load_body(
         r#"
         const download = step("download", {}, () => exec("print", ["file"]));
@@ -1177,8 +1184,8 @@ async fn a_callback_belongs_to_the_step_that_registered_it() {
                 return exec("print", ["after"]);
             });
         });
-        // This goes on first when the download ends, outside any Step.
-        await download;
+        // The body is what ran last when the download ends.
+        await step("quick", {}, () => exec("print", ["quick"]));
         await after;
         "#,
     )
@@ -1187,7 +1194,7 @@ async fn a_callback_belongs_to_the_step_that_registered_it() {
     let state = steady.engine.drive(&id).await;
     let error = steady.run(&id).await.error;
     assert_eq!(state, Ok(RunState::Completed), "{error:?}");
-    assert_eq!(steady.printed(), ["file", "after"]);
+    assert_eq!(steady.printed(), ["file", "quick", "after"]);
     let console = steady.call(&id, "after").await.console;
     let lines: Vec<_> = console.lines.iter().map(|line| &line.text).collect();
     assert_eq!(lines, ["queued", "called back"]);
