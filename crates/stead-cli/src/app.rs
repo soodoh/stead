@@ -1598,6 +1598,7 @@ impl App {
     fn resize_screen(&mut self, size: Size) {
         if self.size != size {
             self.end_quick_select();
+            self.let_go_of_held();
         }
         self.size = size;
     }

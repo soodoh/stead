@@ -36,7 +36,7 @@ fn draw_lines(frame: &mut Frame<'_>, lines: Vec<Shown>, area: Rect) {
 pub fn draw(frame: &mut Frame<'_>, outline: &Outline, selection: Option<&Target>, area: Rect) {
     let selected = outline.selected(selection);
     let hints = hints(outline, selected.as_ref(), area.width);
-    let areas = Areas::new(outline, &hints, area);
+    let areas = Areas::new(outline, selected.as_ref(), &hints, area);
     let tabs = tabs(outline, areas.tabs.width).into_iter();
     let tabs: Vec<Span<'static>> = tabs.map(|(span, _)| span).collect();
     frame.render_widget(Line::from(tabs), areas.tabs);
@@ -168,7 +168,7 @@ pub fn part_at(
 ) -> Option<Part> {
     let selected = outline.selected(selection);
     let hints = hints(outline, selected.as_ref(), area.width);
-    let areas = Areas::new(outline, &hints, area);
+    let areas = Areas::new(outline, selected.as_ref(), &hints, area);
     if areas.tabs.contains(at) {
         let mut x = areas.tabs.x;
         return tabs(outline, areas.tabs.width)
@@ -201,17 +201,23 @@ struct Areas {
 }
 
 impl Areas {
-    fn new(outline: &Outline, hints: &[Line<'_>], area: Rect) -> Self {
+    fn new(outline: &Outline, selected: Option<&Target>, hints: &[Line<'_>], area: Rect) -> Self {
         let has_tabs = outline.tabs.len() > 1;
         // However many filters there are, the rows stay in sight.
         let filter_bar = filter_bar::height(&outline.filter_bar, area.width).min(area.height / 3);
+        // What is held isn't covered by its own keys, where they take more lines than the ones
+        // that were there when it was clicked.
+        let under_held = held_line(outline, selected)
+            .map(|line| area.bottom().saturating_sub(line.saturating_add(1)))
+            .filter(|under| *under > 0);
+        let hints = hints_height(hints, area.height).min(under_held.unwrap_or(u16::MAX));
         let [tabs, _, filter_bar, _, body, hints] = Layout::vertical([
             Constraint::Length(u16::from(has_tabs)),
             Constraint::Length(u16::from(has_tabs)),
             Constraint::Length(filter_bar),
             Constraint::Length(u16::from(filter_bar > 0)),
             Constraint::Fill(1),
-            Constraint::Length(hints_height(hints, area.height)),
+            Constraint::Length(hints),
         ])
         .areas(area);
         Self {
@@ -292,8 +298,10 @@ fn tabs(outline: &Outline, width: u16) -> Vec<(Span<'static>, Option<Part>)> {
     line
 }
 
-/// The groups' lines that show in `area`, with what a click on each is on. They are the first
-/// ones, or enough further down for the selected row and its detail.
+/// The groups' lines that show in `area`, with what a click on each is on. They are the ones that
+/// put what is [held](Outline::held) on its line, under empty lines if there are too few over it.
+/// With nothing held, they are the first ones, or enough further down for the selected row and its
+/// detail.
 fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> {
     if outline.groups.is_empty() {
         return vec![Shown {
@@ -338,8 +346,28 @@ fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> 
         }
     }
     let height = usize::from(area.height);
-    let first = selection.1.saturating_sub(height).min(selection.0);
-    lines.into_iter().skip(first).take(height).collect()
+    // How far down `area` the selection is held, if it is held within it.
+    let down = held_line(outline, selected)
+        .filter(|line| (area.y..area.bottom()).contains(line))
+        .map(|line| usize::from(line - area.y));
+    let (above, first) = match down {
+        Some(down) => (
+            down.saturating_sub(selection.0),
+            selection.0.saturating_sub(down),
+        ),
+        None => (0, selection.1.saturating_sub(height).min(selection.0)),
+    };
+    let above = std::iter::repeat_with(Shown::default).take(above);
+    above
+        .chain(lines.into_iter().skip(first))
+        .take(height)
+        .collect()
+}
+
+/// The screen's line that the selection is held on, if it is what is [held](Outline::held).
+fn held_line(outline: &Outline, selected: Option<&Target>) -> Option<u16> {
+    let held = outline.held.as_ref()?;
+    (selected == Some(&held.target)).then_some(held.line)
 }
 
 fn mark(is_selected: bool) -> Span<'static> {

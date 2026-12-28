@@ -2,7 +2,6 @@
 //! [`Database`], and the requests Steady answers.
 
 use std::cell::Cell;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,7 +22,7 @@ use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ItemId, Items, ThreadId};
 
-use crate::connections::{Clock, ConnectionId, ViewSink};
+use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
 use crate::forge;
@@ -478,8 +477,8 @@ pub struct SteadyCore {
     pub build: Build,
     /// Replaces this Steady when the client asks for it, or is newer.
     pub upgrader: Arc<Upgrader>,
-    /// The connection, which says what program the client is.
-    pub stream: Arc<UnixStream>,
+    /// The connection, which says what program a local client is.
+    pub socket: Arc<Socket>,
 }
 
 impl Drop for SteadyCore {
@@ -491,9 +490,11 @@ impl Drop for SteadyCore {
 
 impl BuildMismatchPolicy for SteadyCore {
     fn local_build_mismatch(&mut self, client_build: &Build) -> BuildMismatchDecision {
-        // When it upgrades Steady, this process and the connection are gone before it returns.
-        self.upgrader
-            .follow(&self.database, &self.build, client_build, &self.stream);
+        if let Socket::Unix(stream) = &*self.socket {
+            // When it upgrades Steady, this process and the connection are gone before it returns.
+            self.upgrader
+                .follow(&self.database, &self.build, client_build, stream);
+        }
         BuildMismatchDecision::Refuse
     }
 }
