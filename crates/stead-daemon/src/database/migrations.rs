@@ -682,49 +682,62 @@ mod tests {
     }
 
     /// Adds to `lines` those of the subtractions in `stream`. Returns whether all of `stream` is
-    /// the count, which parentheses around it then are too.
+    /// the count, which parentheses around it or a conversion of it then are too.
     fn scan(stream: TokenStream, lines: &mut Vec<usize>) -> bool {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
-        let is = |at: usize, text: &str| {
-            tokens
-                .get(at)
-                .is_some_and(|token| token.to_string() == text)
+        let texts: Vec<String> = tokens.iter().map(ToString::to_string).collect();
+        let text = |at: usize| texts.get(at).map_or("", String::as_str);
+        let only_path_before = |at: usize| {
+            tokens[..at].iter().all(|token| match token {
+                TokenTree::Ident(_) => true,
+                TokenTree::Punct(punct) => punct.as_char() == ':',
+                _ => false,
+            })
         };
-        let mut all = false;
+        let mut is_whole = false;
         for (at, token) in tokens.iter().enumerate() {
-            // Where the count that starts here ends, and whether only a path comes before it.
-            let (mut end, starts) = match token {
+            // Where the count that starts here ends.
+            let mut end = match token {
                 TokenTree::Group(group) if scan(group.stream(), lines) => {
-                    if group.delimiter() != Delimiter::Parenthesis {
+                    // Another function's result, given the count, isn't the count.
+                    let is_other_call = match at.checked_sub(1).map(|before| &tokens[before]) {
+                        Some(TokenTree::Ident(name)) => name != "from" && name != "try_from",
+                        // The end of a turbofish, as in `pending::<u32>(..)`.
+                        Some(TokenTree::Punct(punct)) => punct.as_char() == '>',
+                        _ => false,
+                    };
+                    if group.delimiter() != Delimiter::Parenthesis || is_other_call {
                         continue;
                     }
-                    (at + 1, at == 0)
+                    at + 1
                 }
                 TokenTree::Ident(name)
                     if name == "MIGRATIONS"
-                        && is(at + 1, ".")
-                        && is(at + 2, "len")
-                        && is(at + 3, "()") =>
+                        && text(at + 1) == "."
+                        && text(at + 2) == "len"
+                        && text(at + 3) == "()" =>
                 {
-                    let path = tokens[..at].iter().all(|token| match token {
-                        TokenTree::Ident(_) => true,
-                        TokenTree::Punct(punct) => punct.as_char() == ':',
-                        _ => false,
-                    });
-                    (at + 4, path)
+                    at + 4
                 }
                 _ => continue,
             };
-            while is(end, "as") {
-                end += 2;
+            // Skips what converts the count.
+            loop {
+                end += match (text(end), text(end + 1)) {
+                    ("as", _) => 2,
+                    ("?", _) => 1,
+                    (".", "into" | "try_into" | "unwrap" | "expect") => 3,
+                    _ => break,
+                };
             }
-            all |= starts && end == tokens.len();
-            let method = tokens.get(end + 1).map(ToString::to_string);
-            if is(end, "-") || is(end, ".") && method.is_some_and(|name| name.ends_with("_sub")) {
+            is_whole |= end == tokens.len() && only_path_before(at);
+            let method = text(end + 1);
+            if text(end) == "-" || text(end) == "." && (method == "sub" || method.ends_with("_sub"))
+            {
                 lines.push(token.span().start().line);
             }
         }
-        all
+        is_whole
     }
 
     #[test]
@@ -738,6 +751,10 @@ mod tests {
             "fn f() { (MIGRATIONS.len()) - 1; }",
             "fn f() { MIGRATIONS.len() as u32 - 1; }",
             "fn f() { (database::MIGRATIONS.len() as u32).checked_sub(1); }",
+            "fn f() { u32::try_from(MIGRATIONS.len()).unwrap() - 1; }",
+            "fn f() -> R { Ok(i64::try_from(MIGRATIONS.len())? - 1) }",
+            "fn f() { MIGRATIONS.len().try_into().expect(\"fits\") - 1; }",
+            "fn f() { MIGRATIONS.len().sub(1); }",
         ] {
             assert!(!subtractions(source).is_empty(), "{source}");
         }
@@ -752,6 +769,8 @@ mod tests {
             "fn f() { let version = MIGRATIONS.len(); }",
             "fn f() { (MIGRATIONS.len() + 1, total - MIGRATIONS.len()); }",
             "fn f() { later.len() - 1; }",
+            "fn f() { pending(MIGRATIONS.len()) - 1; }",
+            "fn f() { x.pending::<u32>(MIGRATIONS.len()).saturating_sub(1); }",
             "// MIGRATIONS.len() - 1\nfn f() {}",
             "/* /* MIGRATIONS.len() - 1 */ */ fn f() {}",
             "/// MIGRATIONS.len() - 1\nfn f() {}",
@@ -764,11 +783,11 @@ mod tests {
 
     #[test]
     fn no_source_of_this_crate_subtracts_from_the_migration_count() {
-        fn check(directory: &Path, found: &mut Vec<String>) {
+        fn collect(directory: &Path, found: &mut Vec<String>) {
             for entry in fs::read_dir(directory).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    check(&path, found);
+                    collect(&path, found);
                 } else if path.extension().is_some_and(|extension| extension == "rs") {
                     let source = fs::read_to_string(&path).unwrap();
                     let lines = subtractions(&source);
@@ -782,7 +801,7 @@ mod tests {
         }
         let mut found = Vec::new();
         for directory in ["src", "tests"] {
-            check(
+            collect(
                 &Path::new(env!("CARGO_MANIFEST_DIR")).join(directory),
                 &mut found,
             );
