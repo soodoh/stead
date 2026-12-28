@@ -16,30 +16,34 @@ use stead_cli::config::ClientState;
 use stead_cli::connect::{EnvironmentEvent, EnvironmentName};
 use stead_cli::render;
 use stead_client::ClientEvent;
+use stead_protocol::client::{ClientConfig, ClientSession, Output};
+use stead_protocol::codec::Frame;
 use stead_protocol::environment_index::{IndexChange, IndexRecord, IndexRecords};
+use stead_protocol::handshake::{Build, Capabilities, ClientKind, PROTOCOL_MAJOR, ServerHello};
 use stead_protocol::open_items::OpenItemsRecord;
 use stead_protocol::project::ProjectId;
-use stead_protocol::request::{ErrorCode, RequestBody, RequestError};
-use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, Response};
+use stead_protocol::stream::{Cursor, Epoch, Stream, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{
     Entry, EntryBody, Item, ItemId, ItemKind, Items, Origin, ThreadId,
 };
-use stead_protocol::{Timestamp, Ulid};
+use stead_protocol::{ControlFrame, Nonce, Timestamp, Ulid};
 
 const SCREEN: Size = Size::new(120, 40);
 const TERM_A: &str = "trm_a";
 const TERM_B: &str = "trm_b";
 const TERM_C: &str = "trm_c";
 const THREAD_B: &str = "other";
+const TEST_TAIL: u32 = 200;
 const INDEX_SUB: SubscriptionId = 1;
 
-struct Harness {
+struct Fixture {
     app: App,
     next_id: SubscriptionId,
 }
 
-impl Harness {
+impl Fixture {
     fn new() -> Self {
         let mut app = App::new(CWD.to_owned(), ClientState::default());
         app.handle(AppInput::Tty(Event::Resize(SCREEN.width, SCREEN.height)));
@@ -294,7 +298,7 @@ fn index_with_single_thread(id: &str, title: &str) -> IndexRecords {
 
 #[test]
 fn stale_terminal_events_before_unsubscribed_do_not_reach_reused_id() {
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     let effects = h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
     let term_a_sub = terminal_sub(&h.subscribe_auto(&effects), TERM_A);
 
@@ -353,7 +357,7 @@ fn stale_terminal_events_before_unsubscribed_do_not_reach_reused_id() {
 
 #[test]
 fn stale_terminal_events_before_unsubscribe_failed_do_not_reach_reused_id() {
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     let effects = h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
     let term_a_sub = terminal_sub(&h.subscribe_auto(&effects), TERM_A);
 
@@ -391,7 +395,7 @@ fn stale_terminal_events_before_unsubscribe_failed_do_not_reach_reused_id() {
 #[test]
 fn stale_thread_log_events_before_ending_do_not_reach_reused_id() {
     for failed_unsubscribe in [false, true] {
-        let mut h = Harness::new();
+        let mut h = Fixture::new();
         let effects = h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
         let subscribed = h.subscribe_auto(&effects);
         let thread_a_sub = subscribed
@@ -492,7 +496,7 @@ fn stale_thread_log_events_before_ending_do_not_reach_reused_id() {
 
 #[test]
 fn subscribe_failed_collision_retires_old_terminal_before_routing_to_new() {
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     let effects = h.seed_index(base_records(TERM_A, json!({ "pane": TERM_A })));
     let term_a_sub = terminal_sub(&h.subscribe_auto(&effects), TERM_A);
     h.prefix('2');
@@ -549,7 +553,7 @@ fn subscribe_failed_collision_retires_old_terminal_before_routing_to_new() {
 
 #[test]
 fn subscribe_failed_collision_for_environment_index_falls_back_to_thread_list() {
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     let effects = h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
     for effect in &effects {
         if let Effect::Subscribe(topic) = effect {
@@ -596,7 +600,7 @@ fn subscribe_failed_collision_for_environment_index_falls_back_to_thread_list() 
 
 #[test]
 fn subscribe_failed_collision_for_thread_log_leaves_only_when_still_open() {
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     let effects = h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
     for effect in &effects {
         if let Effect::Subscribe(topic) = effect {
@@ -627,7 +631,7 @@ fn subscribe_failed_collision_for_thread_log_leaves_only_when_still_open() {
     assert!(screen.contains("thread vanished"), "{screen}");
 
     // Switched away before SubscribeFailed drained: stays on THREAD_B.
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     let effects = h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
     for effect in &effects {
         if let Effect::Subscribe(topic) = effect {
@@ -657,7 +661,7 @@ fn subscribe_failed_collision_for_thread_log_leaves_only_when_still_open() {
 
 #[test]
 fn chained_reuse_drains_collision_and_unsubscribe_endings_in_fifo_order() {
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     let effects = h.seed_index(base_records(TERM_A, json!({ "pane": TERM_A })));
     let reused_id = terminal_sub(&h.subscribe_auto(&effects), TERM_A);
     h.prefix('2');
@@ -728,7 +732,7 @@ fn chained_reuse_drains_collision_and_unsubscribe_endings_in_fifo_order() {
 
 #[test]
 fn retired_terminal_that_retries_before_subscribe_failed_keeps_new_subscription() {
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     let effects = h.seed_index(base_records(TERM_A, json!({ "pane": TERM_A })));
     let reused_id = terminal_sub(&h.subscribe_auto(&effects), TERM_A);
     h.prefix('2');
@@ -777,7 +781,7 @@ fn retired_terminal_that_retries_before_subscribe_failed_keeps_new_subscription(
 
 #[test]
 fn environment_index_events_for_another_subscription_id_are_ignored() {
-    let mut h = Harness::new();
+    let mut h = Fixture::new();
     h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
     assert!(h.screen().contains("Fix the build"));
 
@@ -796,4 +800,349 @@ fn environment_index_events_for_another_subscription_id_are_ignored() {
     assert!(screen.contains("Fix the build"), "{screen}");
     assert!(!screen.contains("WRONG SNAPSHOT"), "{screen}");
     assert!(!screen.contains("WRONG CHANGE"), "{screen}");
+}
+
+fn open_session() -> ClientSession {
+    let build = Build {
+        version: "0.1.0".to_owned(),
+        git_sha: "0".repeat(40),
+    };
+    let config = ClientConfig::local(build.clone(), ClientKind::Stead);
+    let mut session = ClientSession::new(config);
+    session.connected();
+    session.handle_frame(Frame::Control(ControlFrame::ServerHello(ServerHello {
+        protocol_major: PROTOCOL_MAJOR,
+        build,
+        environment_id: ENVIRONMENT_ID.parse().unwrap(),
+        capabilities: Capabilities::new(),
+        nonce: Nonce::from_bytes([0; Nonce::LEN]),
+    })));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    drain_outputs(&mut session);
+    session
+}
+
+type SentRequest = (u64, RequestBody);
+type Subscribed = (Topic, SubscriptionId);
+
+fn drain_outputs(session: &mut ClientSession) -> (Vec<SentRequest>, Vec<ClientEvent>) {
+    let mut requests = Vec::new();
+    let mut events = Vec::new();
+    while let Some(output) = session.poll_output() {
+        match output {
+            Output::Send(Frame::Control(ControlFrame::Request(request))) => {
+                requests.push((request.id, request.body));
+            }
+            Output::Event(event) => events.push(event),
+            _ => {}
+        }
+    }
+    (requests, events)
+}
+
+fn apply_effects_to_session(
+    app: &mut App,
+    session: &mut ClientSession,
+    effects: &[Effect],
+) -> (Vec<SentRequest>, Vec<Subscribed>) {
+    let mut subscribed = Vec::new();
+    for effect in effects {
+        match effect {
+            Effect::Subscribe(topic) => {
+                let id = match topic {
+                    Topic::EnvironmentIndex => session.subscribe_environment_index(),
+                    Topic::ThreadLog(thread_id) => {
+                        session.subscribe_thread_log_tail(thread_id.clone(), TEST_TAIL)
+                    }
+                    Topic::Terminal(terminal_id, size) => {
+                        session.attach_terminal(terminal_id.clone(), *size)
+                    }
+                };
+                app.subscribed(topic, id);
+                subscribed.push((topic.clone(), id));
+            }
+            Effect::Unsubscribe(id) => session.unsubscribe(*id),
+            Effect::ResizeTerminal(id, size) => session.resize_terminal(*id, *size),
+            Effect::TerminalInput(id, bytes) => session.terminal_input(*id, bytes),
+            Effect::LoadOlder(id) => session.load_older(*id, TEST_TAIL),
+            Effect::Request(body) => {
+                let id = session.request(body.clone(), None);
+                app.requested(id, body.clone());
+            }
+            _ => {}
+        }
+    }
+    let (requests, _) = drain_outputs(session);
+    (requests, subscribed)
+}
+
+fn subscribe_wire_id(sent: &[(u64, RequestBody)], sub_id: SubscriptionId) -> u64 {
+    sent.iter()
+        .find_map(|(wire_id, body)| {
+            matches!(body, RequestBody::Subscribe { subscription_id, .. } if *subscription_id == sub_id)
+                .then_some(*wire_id)
+        })
+        .unwrap_or_else(|| panic!("wire subscribe for {sub_id} not found"))
+}
+
+fn thread_log_sub(subscribed: &[(Topic, SubscriptionId)], thread: &str) -> SubscriptionId {
+    subscribed
+        .iter()
+        .find_map(|(topic, id)| {
+            matches!(topic, Topic::ThreadLog(t) if t == &ThreadId::new(thread)).then_some(*id)
+        })
+        .unwrap_or_else(|| panic!("{thread} should subscribe"))
+}
+
+#[test]
+fn unsubscribe_runs_before_subscribe_when_switching_threads_after_failed_terminal() {
+    let mut session = open_session();
+    let mut app = App::new(CWD.to_owned(), ClientState::default());
+    app.handle(AppInput::Tty(Event::Resize(SCREEN.width, SCREEN.height)));
+    let effects = app.handle(env_event(ClientEvent::Connected {
+        environment_id: ENVIRONMENT_ID.parse().unwrap(),
+    }));
+    apply_effects_to_session(&mut app, &mut session, &effects);
+
+    let effects = app.handle(env_event(ClientEvent::EnvironmentIndexSnapshot {
+        subscription_id: INDEX_SUB,
+        cursor: cursor(1),
+        records: base_records(TERM_A, json!({ "pane": PANE })),
+    }));
+    let (sent, subscribed) = apply_effects_to_session(&mut app, &mut session, &effects);
+    let thread_a_sub = thread_log_sub(&subscribed, THREAD);
+    let term_a_sub = terminal_sub(&subscribed, TERM_A);
+    let term_wire_id = subscribe_wire_id(&sent, term_a_sub);
+
+    // Worker receives SubscribeFailed for TERM_A and frees term_a_sub before App drains events.
+    session.handle_frame(Frame::Control(ControlFrame::Response(Response {
+        id: term_wire_id,
+        outcome: Outcome::Error(refused("gone")),
+    })));
+    let (_, queued) = drain_outputs(&mut session);
+    assert!(queued.iter().any(|event| matches!(
+        event,
+        ClientEvent::SubscribeFailed { subscription_id, .. } if *subscription_id == term_a_sub
+    )));
+
+    app.handle(env_event(add_thread_change(2, THREAD_B, "Other thread")));
+    app.handle(AppInput::Tty(Event::Key(control(' '))));
+    let effects = app.handle(AppInput::Tty(Event::Key(KeyEvent::new(
+        KeyCode::Char('j'),
+        KeyModifiers::NONE,
+    ))));
+    let unsub_term = effects
+        .iter()
+        .position(|e| matches!(e, Effect::Unsubscribe(id) if *id == term_a_sub))
+        .expect("should unsubscribe TERM_A");
+    let sub_thread_b = effects
+        .iter()
+        .position(|e| matches!(e, Effect::Subscribe(Topic::ThreadLog(t)) if t == &ThreadId::new(THREAD_B)))
+        .expect("should subscribe THREAD_B");
+    assert!(
+        unsub_term < sub_thread_b,
+        "Unsubscribe({term_a_sub}) must precede Subscribe(THREAD_B): {effects:?}"
+    );
+
+    let (sent, _) = apply_effects_to_session(&mut app, &mut session, &effects);
+    let thread_b_sub = sent
+        .iter()
+        .find_map(|(_, body)| match body {
+            RequestBody::Subscribe {
+                subscription_id,
+                stream: Stream::ThreadLog { thread_id, .. },
+            } if thread_id == &ThreadId::new(THREAD_B) => Some(*subscription_id),
+            _ => None,
+        })
+        .expect("THREAD_B subscribe must be sent");
+    assert_ne!(thread_b_sub, thread_a_sub);
+    assert_ne!(thread_b_sub, term_a_sub);
+    assert!(
+        !sent.iter().any(|(_, body)| matches!(
+            body,
+            RequestBody::Unsubscribe { subscription_id } if *subscription_id == thread_b_sub
+        )),
+        "must not unsubscribe newly allocated THREAD_B id {thread_b_sub}: {sent:?}"
+    );
+    assert!(session.thread_log(thread_b_sub).is_some());
+}
+
+#[test]
+fn resize_runs_before_subscribe_when_splitting_terminal_after_failed_attach() {
+    let mut session = open_session();
+    let mut app = App::new(CWD.to_owned(), ClientState::default());
+    app.handle(AppInput::Tty(Event::Resize(SCREEN.width, SCREEN.height)));
+    let effects = app.handle(env_event(ClientEvent::Connected {
+        environment_id: ENVIRONMENT_ID.parse().unwrap(),
+    }));
+    apply_effects_to_session(&mut app, &mut session, &effects);
+
+    let effects = app.handle(env_event(ClientEvent::EnvironmentIndexSnapshot {
+        subscription_id: INDEX_SUB,
+        cursor: cursor(1),
+        records: base_records(TERM_A, json!({ "pane": TERM_A })),
+    }));
+    let (sent, subscribed) = apply_effects_to_session(&mut app, &mut session, &effects);
+    let term_a_sub = terminal_sub(&subscribed, TERM_A);
+    let term_wire_id = subscribe_wire_id(&sent, term_a_sub);
+
+    // Switch to the terminal tab where TERM_A starts wider than a split pane.
+    app.handle(AppInput::Tty(Event::Key(control(' '))));
+    let resize_effects = app.handle(AppInput::Tty(Event::Key(KeyEvent::new(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+    ))));
+    apply_effects_to_session(&mut app, &mut session, &resize_effects);
+
+    // Worker fails TERM_A's attach and frees term_a_sub before App drains events.
+    session.handle_frame(Frame::Control(ControlFrame::Response(Response {
+        id: term_wire_id,
+        outcome: Outcome::Error(refused("gone")),
+    })));
+    drain_outputs(&mut session);
+
+    // Split puts TERM_B before TERM_A in `shown`; TERM_A's resize must run before TERM_B attaches.
+    let effects = app.handle(env_event(upsert_event(
+        INDEX_SUB,
+        2,
+        open_items_record(2, TERM_A, split_root(TERM_B, TERM_A)),
+    )));
+    let resize_pos = effects
+        .iter()
+        .position(|e| matches!(e, Effect::ResizeTerminal(id, _) if *id == term_a_sub))
+        .expect("should resize TERM_A");
+    let sub_b_pos = effects
+        .iter()
+        .position(|e| matches!(e, Effect::Subscribe(Topic::Terminal(t, _)) if t == &TerminalId::new(TERM_B)))
+        .expect("should subscribe TERM_B");
+    assert!(
+        resize_pos < sub_b_pos,
+        "ResizeTerminal({term_a_sub}) must precede Subscribe(TERM_B): {effects:?}"
+    );
+
+    let (sent, _) = apply_effects_to_session(&mut app, &mut session, &effects);
+    assert!(
+        sent.iter().any(|(_, body)| matches!(
+            body,
+            RequestBody::Subscribe {
+                subscription_id,
+                stream: Stream::Terminal { terminal_id, .. },
+            } if *subscription_id == term_a_sub && terminal_id == &TerminalId::new(TERM_B)
+        )),
+        "TERM_B should reuse {term_a_sub}: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|(_, body)| matches!(
+            body,
+            RequestBody::TerminalResize { subscription_id, .. } if *subscription_id == term_a_sub
+        )),
+        "stale resize for TERM_A must not hit reused TERM_B id {term_a_sub}: {sent:?}"
+    );
+}
+
+#[test]
+fn terminal_retired_twice_ignores_older_refusal_and_closes_on_unknown_terminal() {
+    let mut h = Fixture::new();
+    let effects = h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
+    h.subscribe_auto(&effects);
+
+    // Open TERM_C full-screen on id 10, then collide TERM_B on id 10 (token 1).
+    let effects = h
+        .app
+        .open_full_screen_terminal(TerminalId::new(TERM_C), "FULL_TERM".to_owned());
+    let first_id = 10;
+    let topics = h.subscribe_with(&effects, first_id);
+    assert!(has_terminal_topic(&topics, TERM_C));
+    h.app.subscribed(
+        &Topic::Terminal(TerminalId::new(TERM_B), term_size()),
+        first_id,
+    );
+
+    // Index update retries TERM_C on id 11, then TERM_A collides on id 11 (token 2).
+    let effects = h.feed(upsert_event(
+        INDEX_SUB,
+        2,
+        IndexRecord {
+            kind: "terminal".to_owned(),
+            key: TERM_C.to_owned(),
+            value: serde_json::to_value(record(TERM_C)).unwrap(),
+        },
+    ));
+    let second_id = 11;
+    let topics = h.subscribe_with(&effects, second_id);
+    assert!(has_terminal_topic(&topics, TERM_C));
+    h.app.subscribed(
+        &Topic::Terminal(TerminalId::new(TERM_A), term_size()),
+        second_id,
+    );
+
+    // Older non-terminal refusal drains first: must not clobber token 2.
+    h.feed(ClientEvent::SubscribeFailed {
+        subscription_id: first_id,
+        error: refused("busy"),
+    });
+    let screen = h.screen();
+    assert!(screen.contains("FULL_TERM"), "{screen}");
+    assert!(!screen.contains("busy"), "{screen}");
+
+    // Newer UnknownTerminal refusal drains next: must close the full-screen View.
+    h.feed(ClientEvent::SubscribeFailed {
+        subscription_id: second_id,
+        error: RequestError {
+            code: ErrorCode::UnknownTerminal,
+            message: "gone".to_owned(),
+        },
+    });
+    let screen = h.screen();
+    assert!(!screen.contains("FULL_TERM"), "{screen}");
+}
+
+#[test]
+fn thread_retired_twice_ignores_older_refusal_and_reports_newer() {
+    let mut h = Fixture::new();
+    let effects = h.seed_index(base_records(TERM_A, json!({ "pane": PANE })));
+    for effect in &effects {
+        if let Effect::Subscribe(topic) = effect {
+            match topic {
+                Topic::ThreadLog(_) => h.app.subscribed(topic, 2),
+                Topic::Terminal(t, _) if t == &TerminalId::new(TERM_A) => {
+                    h.app.subscribed(topic, 2);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Switch to THREAD_B (id 3) and back to THREAD (id 4), then collide TERM_A on id 4 (token 2).
+    h.feed(add_thread_change(2, THREAD_B, "Other thread"));
+    let effects = h.prefix('j');
+    h.subscribe_with(&effects, 3);
+    let effects = h.prefix('k');
+    h.subscribe_with(&effects, 4);
+    h.app
+        .subscribed(&Topic::Terminal(TerminalId::new(TERM_A), term_size()), 4);
+
+    // Older refusal drains first: must not report "error 1" or leave THREAD.
+    h.feed(ClientEvent::SubscribeFailed {
+        subscription_id: 2,
+        error: RequestError {
+            code: ErrorCode::UnknownThread,
+            message: "error 1".to_owned(),
+        },
+    });
+    let screen = h.screen();
+    assert!(!screen.contains("error 1"), "{screen}");
+    assert!(screen.contains("Fix the build"), "{screen}");
+
+    // Newer refusal drains next: reports "error 2" and navigates to Needs you.
+    h.feed(ClientEvent::SubscribeFailed {
+        subscription_id: 4,
+        error: RequestError {
+            code: ErrorCode::UnknownThread,
+            message: "error 2".to_owned(),
+        },
+    });
+    let screen = h.screen();
+    assert!(screen.contains("Needs you"), "{screen}");
+    assert!(screen.contains("error 2"), "{screen}");
 }

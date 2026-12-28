@@ -87,7 +87,7 @@ enum Attachment {
     /// It is about to be asked for.
     Due,
     /// Its subscription id was reused after a queued `SubscribeFailed` that has not arrived yet.
-    AwaitingRefusal,
+    AwaitingRefusal(u64),
     Subscribed(SubscriptionId, TerminalSize),
     /// Steady refused, and said why.
     Refused(String),
@@ -146,14 +146,14 @@ impl AttachedView {
     fn subscription(&self) -> Option<SubscriptionId> {
         match self.attachment {
             Attachment::Subscribed(id, _) => Some(id),
-            Attachment::Due | Attachment::AwaitingRefusal | Attachment::Refused(_) => None,
+            Attachment::Due | Attachment::AwaitingRefusal(_) | Attachment::Refused(_) => None,
         }
     }
 
     fn can_retry(&self) -> bool {
         matches!(
             self.attachment,
-            Attachment::Refused(_) | Attachment::AwaitingRefusal
+            Attachment::Refused(_) | Attachment::AwaitingRefusal(_)
         )
     }
 }
@@ -361,6 +361,8 @@ impl App {
         for id in unsubscribed {
             effects.push(self.unsubscribe(id));
         }
+        // Emit every resize before any new attach so a stale resize cannot hit a reused id.
+        let mut subscribes = Vec::new();
         for (id, size) in shown {
             if let Some(view) = self.terminals.views.get_mut(&id) {
                 if let Attachment::Subscribed(subscription_id, its_size) = &mut view.attachment
@@ -377,8 +379,9 @@ impl App {
                 is_of_ended: false,
             };
             self.terminals.views.insert(id.clone(), view);
-            effects.push(Effect::Subscribe(Topic::Terminal(id, size)));
+            subscribes.push(Effect::Subscribe(Topic::Terminal(id, size)));
         }
+        effects.extend(subscribes);
         effects
     }
 
@@ -446,14 +449,15 @@ impl App {
     }
 
     /// Detaches the View holding `id` so its id can go to a new subscription while waiting for
-    /// the queued `SubscribeFailed`.
+    /// the queued `SubscribeFailed` matching `token`.
     pub(super) fn retire_terminal_subscription(
         &mut self,
         id: SubscriptionId,
+        token: u64,
     ) -> Option<TerminalId> {
         let (terminal, view) = self.terminals.by_subscription(id)?;
         let terminal = terminal.clone();
-        view.attachment = Attachment::AwaitingRefusal;
+        view.attachment = Attachment::AwaitingRefusal(token);
         view.mirror = None;
         Some(terminal)
     }
@@ -469,13 +473,16 @@ impl App {
     }
 
     /// Applies a queued `SubscribeFailed` to a View retired when its subscription id was reused,
-    /// if that View has not already been replaced or removed.
-    pub(super) fn retire_refused(&mut self, terminal: &TerminalId, error: &RequestError) {
-        let awaiting = self
-            .terminals
-            .views
-            .get(terminal)
-            .is_some_and(|view| matches!(view.attachment, Attachment::AwaitingRefusal));
+    /// if that View is still awaiting the refusal for `token`.
+    pub(super) fn refuse_retired_terminal(
+        &mut self,
+        terminal: &TerminalId,
+        token: u64,
+        error: &RequestError,
+    ) {
+        let awaiting = self.terminals.views.get(terminal).is_some_and(
+            |view| matches!(view.attachment, Attachment::AwaitingRefusal(it) if it == token),
+        );
         if awaiting {
             self.mark_refused(terminal, error);
         }
