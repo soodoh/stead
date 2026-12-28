@@ -6749,6 +6749,330 @@ fn a_message_from_before_a_kill_of_its_sender_resumes_nothing() {
     );
 }
 
+/// Live `kill ["nested"]` puts a known running `nested` only in `stopped_nested` when the parent
+/// did not message `nested` live. A pre-kill `send_message("nested")` from `child` must keep
+/// `nested` stopped so `deep` (and any late-polled child of `nested`) is reported stopped.
+#[test]
+fn a_live_direct_kill_stops_descendants_without_a_live_parent_message() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "nested", "Message": "More" });
+    let kill = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    let name = "manage_subagents";
+    for (parent_messaged, kill_in_transcript, after) in [false, true]
+        .into_iter()
+        .flat_map(|pm| [false, true].map(move |kt| (pm, kt)))
+        .flat_map(|(pm, kt)| [&[][..], &["Done"][..]].map(move |after| (pm, kt, after)))
+    {
+        let case = format!(
+            "parent_messaged {parent_messaged}, kill_in_transcript {kill_in_transcript}, \
+             after {after:?}"
+        );
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        if parent_messaged {
+            // Left out by live output: only the parent transcript has it.
+            append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
+        }
+        append_steps(&temp, "child", &tool_steps("send_message", &more, "Sent."));
+        for answer in after {
+            append_steps(&temp, "child", &[message_step("nested", answer)]);
+        }
+        let deep_steps = tool_steps("invoke_subagent", &start, &started_output("deep"));
+        append_steps(&temp, "nested", &deep_steps);
+
+        feed_live_tool(&mut adapter, "parent", "kill", name, &kill, "Killed.");
+        assert_eq!(
+            lifecycle(&drain_events(&mut adapter)),
+            ["nested stopped"],
+            "{case}"
+        );
+        if kill_in_transcript {
+            append_steps(&temp, "parent", &tool_steps(name, &kill, "Killed."));
+        }
+        if parent_messaged {
+            // Advance live text past the left-out `send_message` so `poll` does not wait for it.
+            feed_live_text(&mut adapter, "parent", 4);
+        }
+
+        let mut expected = vec!["deep started".to_owned(), "deep stopped".to_owned()];
+        expected.extend(after.iter().map(|it| format!("nested completed: {it}")));
+        assert_eq!(poll_and_restore(&mut adapter, &reader), expected, "{case}");
+
+        if !kill_in_transcript {
+            append_steps(&temp, "parent", &tool_steps(name, &kill, "Killed."));
+            assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        }
+        let late_steps = tool_steps("invoke_subagent", &start, &started_output("late"));
+        append_steps(&temp, "nested", &late_steps);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["late started", "late stopped"],
+            "{case}"
+        );
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "again"),
+            ["child stopped"],
+            "{case}"
+        );
+    }
+}
+
+/// `child` started `nested`, messaged it, and completed `"Bye"` before the parent messaged
+/// `nested` and stopped via `kill ["child"]`, `kill_all`, or an interrupt. `child`'s earlier
+/// message must not drop `nested stopped`, leak `nested`, or drop a running `deep`'s stop.
+#[test]
+fn a_message_from_before_a_stop_after_the_sender_completed_resumes_nothing() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "nested", "Message": "More" });
+    let all_answers: [(&[&str], &[&str]); 4] = [
+        (&[], &[]),
+        (&[], &["Done"]),
+        (&["Done"], &[]),
+        (&["Done"], &["Mid"]),
+    ];
+    let cases = LiveStop::ALL.into_iter().flat_map(|stop| {
+        all_answers.into_iter().flat_map(move |answers| {
+            [(false, false), (false, true), (true, false), (true, true)]
+                .map(move |(is_known, has_deep)| (stop, answers, is_known, has_deep))
+        })
+    });
+    for (stop, (before, after), is_known, has_deep) in cases {
+        let case = format!("{stop:?}, {before:?}, {after:?}, known {is_known}, deep {has_deep}");
+        let temp = home::Home::empty();
+        let mut expected = Vec::new();
+        let (mut adapter, reader) = if is_known {
+            let (mut adapter, reader) = session_with_nested(&temp, before.is_empty());
+            append_steps(&temp, "parent", &[message_step("child", "Bye")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["child completed: Bye"],
+                "{case}"
+            );
+            message_from_parent(&mut adapter, &temp, "nested");
+            (adapter, reader)
+        } else {
+            expected.extend(["child started".to_owned(), "nested started".to_owned()]);
+            let (mut adapter, reader) = session_with_unread_start(&temp, before);
+            append_steps(&temp, "parent", &[message_step("child", "Bye")]);
+            message_from_parent(&mut adapter, &temp, "nested");
+            (adapter, reader)
+        };
+        append_steps(&temp, "child", &tool_steps("send_message", &more, "Sent."));
+        for answer in after {
+            append_steps(&temp, "child", &[message_step("nested", answer)]);
+        }
+        if has_deep {
+            let deep_steps = tool_steps("invoke_subagent", &start, &started_output("deep"));
+            append_steps(&temp, "nested", &deep_steps);
+            expected.extend(["deep started".to_owned(), "deep stopped".to_owned()]);
+        }
+        let told = stop.feed(&mut adapter, "stop");
+        append_steps(&temp, "parent", &stop.steps());
+
+        let unread = if is_known {
+            after.to_vec()
+        } else {
+            [before, after].concat()
+        };
+        expected.extend(unread.iter().map(|it| format!("nested completed: {it}")));
+        let live_stopped: &[&str] = if is_known { &["nested stopped"] } else { &[] };
+        assert_eq!(told, live_stopped, "{case}");
+        if !is_known {
+            expected.extend([
+                "child completed: Bye".to_owned(),
+                "nested stopped".to_owned(),
+            ]);
+        }
+        assert_eq!(poll_and_restore(&mut adapter, &reader), expected, "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+    }
+}
+
+/// One poll reads a stop (`kill ["nested"]`, `kill_all`, or an interrupt) after `nested`
+/// completed `"Done"` (and for whole-session stops, `child` also completed `"Bye"`), having
+/// started and messaged `deep` while `deep` started `deeper` and the parent messaged `deep`.
+#[test]
+fn a_message_from_before_a_stop_of_a_completed_nested_sender_resumes_nothing() {
+    #[derive(Debug, Clone, Copy)]
+    enum DeepStop {
+        KillNested,
+        KillAll,
+        Interrupt,
+    }
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "deep", "Message": "More" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    let all_answers: [(&[&str], &[&str]); 4] = [
+        (&[], &[]),
+        (&[], &["First"]),
+        (&["First"], &[]),
+        (&["First"], &["Second"]),
+    ];
+    for stop in [DeepStop::KillNested, DeepStop::KillAll, DeepStop::Interrupt] {
+        for (before, after) in all_answers {
+            let case = format!("{stop:?}, {before:?}, {after:?}");
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = session_with_unread_start(&temp, &["Done"]);
+            let deep_steps = tool_steps("invoke_subagent", &start, &started_output("deep"));
+            append_steps(&temp, "nested", &deep_steps);
+            for answer in before {
+                append_steps(&temp, "nested", &[message_step("deep", answer)]);
+            }
+            append_steps(&temp, "nested", &tool_steps("send_message", &more, "Sent."));
+            for answer in after {
+                append_steps(&temp, "nested", &[message_step("deep", answer)]);
+            }
+            let deeper_steps = tool_steps("invoke_subagent", &start, &started_output("deeper"));
+            append_steps(&temp, "deep", &deeper_steps);
+
+            let child_completed = !matches!(stop, DeepStop::KillNested);
+            if child_completed {
+                append_steps(&temp, "parent", &[message_step("child", "Bye")]);
+            }
+            message_from_parent(&mut adapter, &temp, "deep");
+            match stop {
+                DeepStop::KillNested => {
+                    feed_live_tool(
+                        &mut adapter,
+                        "parent",
+                        "kill",
+                        "manage_subagents",
+                        &kill_nested,
+                        "Killed.",
+                    );
+                    assert_eq!(lifecycle(&drain_events(&mut adapter)), [""; 0], "{case}");
+                    append_steps(
+                        &temp,
+                        "parent",
+                        &tool_steps("manage_subagents", &kill_nested, "Killed."),
+                    );
+                }
+                DeepStop::KillAll => {
+                    assert_eq!(
+                        LiveStop::KillAll.feed(&mut adapter, "stop"),
+                        [""; 0],
+                        "{case}"
+                    );
+                    append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+                }
+                DeepStop::Interrupt => {
+                    assert_eq!(
+                        LiveStop::Interrupt.feed(&mut adapter, "stop"),
+                        [""; 0],
+                        "{case}"
+                    );
+                    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+                }
+            }
+
+            let mut expected = vec![
+                "child started".to_owned(),
+                "nested started".to_owned(),
+                "deep started".to_owned(),
+                "deeper started".to_owned(),
+                "deeper stopped".to_owned(),
+            ];
+            for answer in [before, after].concat() {
+                expected.push(format!("deep completed: {answer}"));
+            }
+            expected.push("nested completed: Done".to_owned());
+            if child_completed {
+                expected.push("child completed: Bye".to_owned());
+            }
+            expected.push("deep stopped".to_owned());
+            assert_eq!(poll_and_restore(&mut adapter, &reader), expected, "{case}");
+
+            let left: &[&str] = if child_completed {
+                &[]
+            } else {
+                &["child stopped"]
+            };
+            assert_eq!(
+                LiveStop::KillAll.feed(&mut adapter, "again"),
+                left,
+                "{case}"
+            );
+            append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+            assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        }
+    }
+}
+
+/// A Subagent started after an interrupt in the same poll can resume its own children without
+/// being mistaken for a pre-interrupt sender.
+#[test]
+fn a_subagent_started_after_an_interrupt_in_the_same_poll_can_resume_its_children() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let start2 = json!({ "Role": "W", "Prompt": "Go again" });
+    let more_nested = json!({ "Recipient": "nested2", "Message": "More" });
+    let more_deep = json!({ "Recipient": "deep2", "Message": "More" });
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_unread_start(&temp, &[]);
+
+    assert_eq!(LiveStop::Interrupt.feed(&mut adapter, "stop"), [""; 0]);
+    send_prompt(&mut adapter, "next", "Go on");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call2",
+        "invoke_subagent",
+        &start2,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start2, &started_output("child2")),
+    );
+    append_steps(
+        &temp,
+        "child2",
+        &tool_steps("invoke_subagent", &start, &started_output("nested2")),
+    );
+    append_steps(&temp, "child2", &[message_step("nested2", "Done")]);
+    append_steps(
+        &temp,
+        "child2",
+        &tool_steps("send_message", &more_nested, "Sent."),
+    );
+    append_steps(
+        &temp,
+        "nested2",
+        &tool_steps("invoke_subagent", &start, &started_output("deep2")),
+    );
+    append_steps(&temp, "nested2", &[message_step("deep2", "Done")]);
+    append_steps(
+        &temp,
+        "nested2",
+        &tool_steps("send_message", &more_deep, "Sent."),
+    );
+
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        [
+            "child started",
+            "child2 started",
+            "nested started",
+            "nested2 started",
+            "deep2 started",
+            "nested stopped",
+            "deep2 completed: Done",
+            "nested2 completed: Done",
+            "child stopped",
+        ]
+    );
+    assert_eq!(
+        LiveStop::KillAll.feed(&mut adapter, "again"),
+        ["deep2 stopped", "nested2 stopped", "child2 stopped"]
+    );
+    append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+}
+
 /// Only `child`'s transcript says that `nested` is killed. The same poll reads that the parent
 /// messaged `deep`, which `nested` started, and an answer of `deep` from before.
 #[test]
