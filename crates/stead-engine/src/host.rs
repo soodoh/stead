@@ -3,10 +3,22 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::journal::JournalStore;
+use crate::load::LoadedFolder;
+use crate::run::RunId;
+
+/// The waits before each retry of a paused Run, unless its Workflow or the user sets others.
+pub const DEFAULT_RESUME_AFTER: [Duration; 4] = [
+    Duration::from_mins(5),
+    Duration::from_mins(10),
+    Duration::from_mins(30),
+    Duration::from_mins(60),
+];
 
 /// What Steady provides to the engine: transactions on its database, the clock, randomness, and the
 /// calls that reach outside a Run.
@@ -34,8 +46,31 @@ pub trait WorkflowHost {
     /// The time, in milliseconds since the Unix epoch.
     fn now(&self) -> i64;
 
+    /// Waits until the clock reaches `due`, in milliseconds since the Unix epoch.
+    async fn sleep_until(&self, due: i64);
+
     /// A random number from 0 up to but not including 1.
     fn random(&self) -> f64;
+
+    /// The newest good set of Workflows. New Runs start from it, and Runs move to it.
+    fn workflows(&self) -> Arc<LoadedFolder>;
+
+    /// The waits before each retry of a paused Run whose Workflow sets no `resumeAfter`.
+    fn resume_after(&self) -> Vec<Duration> {
+        DEFAULT_RESUME_AFTER.to_vec()
+    }
+
+    /// Makes an id for a Run that a workflow starts.
+    fn new_run_id(&self) -> RunId;
+
+    /// Hears that a Run was started, resumed or cancelled, and so has to be driven. The change is
+    /// committed by then. Call [`Engine::drive`](crate::Engine::drive) for each of these, on the
+    /// engine that drives the Run already if there is one.
+    fn wake(&self, run: &RunId);
+
+    /// Stops the agents that a cancelled Run has at work. Nothing the Run does starts one until
+    /// this returns. A crash can have it called again.
+    async fn stop_agents(&self, run: &RunId) -> Result<(), HostError>;
 
     /// Runs a program to its end. A non-zero exit is a result, not an error.
     async fn exec(&self, request: ExecRequest) -> Result<ExecOutput, HostError>;
