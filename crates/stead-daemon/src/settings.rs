@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+use toml_edit::Key;
+
 pub(crate) mod atomic;
 mod edit;
 pub mod files;
@@ -150,11 +152,31 @@ pub enum Warning {
         /// The key.
         key: String,
     },
+    /// The option is in `threads.default_model.options`, and the profile's Harness can't have it.
+    UnusableOption {
+        /// The key.
+        key: String,
+        /// Why the Harness can't have it.
+        reason: String,
+    },
     /// The overrides are for a repository that is no Project here.
     UnmatchedProject {
         /// The repository's path.
         repo_path: String,
     },
+}
+
+impl Warning {
+    /// For the option `id` of the `threads.default_model` that `scope` has: nothing for the
+    /// Environment's, and the key of a Project's overrides.
+    pub(crate) fn unusable_option(scope: Option<&str>, id: &str, reason: String) -> Self {
+        let scope = scope.map(|scope| format!("{scope}.")).unwrap_or_default();
+        let id = Key::new(id);
+        Self::UnusableOption {
+            key: format!("{scope}threads.default_model.options.{id}"),
+            reason,
+        }
+    }
 }
 
 impl fmt::Display for Warning {
@@ -172,6 +194,9 @@ impl fmt::Display for Warning {
                 f,
                 "`{key}` is ignored, because it only goes under `[projects.\"<repo path>\"]`"
             ),
+            Self::UnusableOption { key, reason } => {
+                write!(f, "`{key}` is ignored, because {reason}")
+            }
             Self::UnmatchedProject { repo_path } => {
                 write!(f, "no Project has its repository at `{repo_path}`")
             }

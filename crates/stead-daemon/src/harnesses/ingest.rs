@@ -5,7 +5,9 @@
 
 use std::io;
 
-use stead_harness::{Anchor, CommandId, Event, EventKind, ExitRequest, StateBlob, SwitchCause};
+use stead_harness::{
+    Anchor, CommandId, Event, EventKind, ExitRequest, ReportedModelOption, StateBlob, SwitchCause,
+};
 use stead_holder::paths::HolderId;
 use stead_holder::spool::Seq;
 use stead_protocol::thread_log::{InterruptReason, ThreadId, TurnOutcome};
@@ -20,9 +22,10 @@ use crate::database::{WriteTx, harness_sessions, threads};
 use crate::mapper::{
     self, MappedEntry, MappingState, ModeUpdate, ModelUpdate, RequestChange, Resent, StateUpdates,
 };
+use crate::model_options::Report;
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
-use crate::{handoff, random};
+use crate::{handoff, model_options, random};
 
 /// How a batch changed a session's pending Claude Rewind cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +263,9 @@ fn apply_updates(
     if let Some(commands) = &updates.commands {
         harness_sessions::set_commands(tx, thread_id, commands)?;
     }
+    if let Some(options) = updates.model_options {
+        apply_model_options(tx, thread_id, options)?;
+    }
     if let Some(background_work) = &updates.background_work {
         harness_sessions::set_background_work(tx, thread_id, background_work)?;
     }
@@ -364,6 +370,42 @@ fn apply_model_update(
         changed = true;
     }
     if changed {
+        threads::set_options(tx, &thread)?;
+        harness_sessions::set_runs_with(tx, thread_id, &runs_with)?;
+    }
+    Ok(())
+}
+
+/// Records the `options` that the Harness offers, with the profile and model that its process runs
+/// with. Now that their types are known, the values that the Thread chose take their form.
+fn apply_model_options(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    options: Vec<ReportedModelOption>,
+) -> rusqlite::Result<()> {
+    let Some(mut thread) = threads::get(tx, thread_id)? else {
+        return Ok(());
+    };
+    let Some(session) = harness_sessions::current_optional(tx, thread_id)? else {
+        return Ok(());
+    };
+    let runs_with = session.process.and_then(|process| process.runs_with);
+    let (Some(mut runs_with), Some(key)) = (runs_with, session.continuation_key) else {
+        return Ok(());
+    };
+    let report = Report {
+        profile: runs_with.profile.clone(),
+        harness: key.harness,
+        model: runs_with.model.clone(),
+        options,
+    };
+    harness_sessions::set_model_options(tx, thread_id, &report)?;
+    let before = (thread.clone(), runs_with.clone());
+    model_options::accept(&mut runs_with.model_options, &report.options);
+    if thread.profile == report.profile {
+        model_options::accept(&mut thread.model_options, &report.options);
+    }
+    if before != (thread.clone(), runs_with.clone()) {
         threads::set_options(tx, &thread)?;
         harness_sessions::set_runs_with(tx, thread_id, &runs_with)?;
     }
@@ -496,7 +538,7 @@ mod tests {
     use stead_protocol::request::Outcome;
     use stead_protocol::request::{ErrorCode, ResponseBody};
     use stead_protocol::server::Principal;
-    use stead_protocol::thread::{THREAD_RECORD_KIND, ThreadOptions, ThreadState};
+    use stead_protocol::thread::{THREAD_RECORD_KIND, ThreadState};
     use stead_protocol::thread_log::{
         ChoiceId, HarnessRequestId, ItemKind, PromptAnswer, PromptId,
     };
@@ -553,8 +595,11 @@ mod tests {
             let current = profiles.current();
             let created = database
                 .write(move |tx| {
-                    let options = ThreadOptions::default();
-                    requests::create(tx, "/".to_owned(), None, options, None, &current, at(1_000))
+                    let new = requests::NewThread {
+                        cwd: "/".to_owned(),
+                        ..requests::NewThread::default()
+                    };
+                    requests::create(tx, new, None, &current, at(1_000))
                 })
                 .unwrap();
             let Outcome::Result(ResponseBody::ThreadCreated { thread }) = created else {

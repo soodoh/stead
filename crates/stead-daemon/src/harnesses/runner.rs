@@ -1142,6 +1142,8 @@ impl Process {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use stead_harness::{ClaudeAdapter, NativeSessionId};
 
     use super::*;
@@ -1200,6 +1202,7 @@ mod tests {
             profile: "claude".to_owned(),
             model: None,
             effort: None,
+            model_options: BTreeMap::new(),
             access_level: AccessLevel::FullAccess,
             plan_mode: false,
             parent: None,
@@ -1539,6 +1542,7 @@ mod tests {
                         profile: "agy".to_owned(),
                         model: None,
                         effort: None,
+                        model_options: BTreeMap::new(),
                         access_level: AccessLevel::FullAccess,
                         plan_mode: false,
                         parent: None,

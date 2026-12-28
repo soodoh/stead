@@ -887,6 +887,61 @@ export type MessageSender = { "type": "stead",
 reasons: Array<SteadReason>, };
 
 /**
+ * A switch or choice that a Harness offers for some of its models, such as fast mode. A Thread's
+ * Environment index record lists the ones on offer.
+ */
+export type ModelOption = { 
+/**
+ * The Harness's own id for it, such as `fast`.
+ */
+id: string, 
+/**
+ * Its name, to show.
+ */
+name: string, 
+/**
+ * What it does, and what it costs if that differs. It can be empty.
+ */
+description: string, 
+/**
+ * What sort of option it is. `speed` is one that changes how fast the model runs, and may
+ * change what it costs: find it by this, not by its id.
+ */
+category?: string | null, 
+/**
+ * The values of a choice, in the Harness's order. A switch has none. The first is a speed's
+ * standard one, as `false` is for a switch.
+ */
+choices?: Array<ModelOptionChoice> | null, 
+/**
+ * The value in force, or `None` while no session has said that the Thread's model has the
+ * option.
+ */
+value?: ModelOptionValue | null, 
+/**
+ * Why the Harness holds back what was chosen, while it does.
+ */
+held_back?: string | null, };
+
+/**
+ * One value of a [`ModelOption`] that is a choice.
+ */
+export type ModelOptionChoice = { 
+/**
+ * The Harness's own id for it.
+ */
+value: string, 
+/**
+ * Its name, to show.
+ */
+name: string, };
+
+/**
+ * The value of a [`ModelOption`].
+ */
+export type ModelOptionValue = boolean | string;
+
+/**
  * Where a new terminal Tab is inserted among a Thread's Tabs in
  * [`TerminalOpenPlacement::NewTab`].
  */
@@ -2400,6 +2455,11 @@ model?: string | null,
  */
 effort?: string | null, 
 /**
+ * The values of the [model options](ModelOption) that were chosen, by the options' ids. The
+ * others are left to the Harness.
+ */
+model_options?: { [key in string]: ModelOptionValue } | null, 
+/**
  * What its agent may do without asking.
  */
 access_level: AccessLevel, 
@@ -2518,6 +2578,13 @@ model?: string | null,
  * The Harness's name for an effort level, as for the `model`.
  */
 effort?: string | null, 
+/**
+ * The values of [model options](ModelOption), by the options' ids, at most
+ * [`MAX_MODEL_OPTIONS`]. An option that isn't here stays as it is, and `null` leaves it to the
+ * Harness again. `null` for a speed means standard. An id, and a value that is text, is at most
+ * [`MAX_OPTION_LEN`] long.
+ */
+model_options?: { [key in string]: ModelOptionValue | null } | null, 
 /**
  * What the agent may do without asking.
  */

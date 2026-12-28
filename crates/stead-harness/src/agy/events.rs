@@ -369,6 +369,7 @@ impl<'a> Mapper<'a> {
                 output_tokens: usage.output_tokens,
                 model,
                 cost: None,
+                speed: None,
             };
             self.emit(turn_usage);
         }

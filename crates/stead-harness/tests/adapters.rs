@@ -21,7 +21,9 @@ use stead_harness::capabilities::{AccessLevel, Capability};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::CommandId;
 use stead_harness::event::{Event, EventKind, NativeSessionId};
+use stead_harness::fake::FakeAdapter;
 use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
+use stead_harness::model_option::ModelOptionValue;
 use stead_harness::pi::PiAdapter;
 
 use crate::impl_scan::{implementors, name_of};
@@ -30,7 +32,7 @@ use crate::impl_scan::{implementors, name_of};
 ///
 /// The Harness output in the entries is trimmed from what `claude -p` 2.1.348 and
 /// `pi --mode rpc` 1.10.0 write.
-const ADAPTERS: &[fn() -> String] = &[acp, agy, claude, pi];
+const ADAPTERS: &[fn() -> String] = &[acp, agy, claude, fake, pi];
 
 fn agy() -> String {
     let launch = HeadlessLaunchRequest::new_session("/work").with_binary("agy");
@@ -182,6 +184,47 @@ fn claude() -> String {
     })
 }
 
+fn fake() -> String {
+    let session_id = NativeSessionId::new("92f49b02-96ed-4b03-bedf-f4a0a01f89ec");
+    let can_use_tool = |request_id: &str, tool: &str, input: Value| {
+        json!({"type": "control_request", "request_id": request_id, "request": {
+            "subtype": "can_use_tool", "tool_name": tool, "input": input,
+            "tool_use_id": format!("toolu_{request_id}"),
+        }})
+    };
+    let approval = can_use_tool("r-1", "Bash", json!({"command": "touch made.txt"}));
+    let question = can_use_tool(
+        "r-2",
+        "AskUserQuestion",
+        json!({"questions": [{"question": "Which color?", "header": "Color", "multiSelect": false,
+            "options": [{"label": "Red", "description": ""}]}]}),
+    );
+    let mut names = ["fake", "fake-launch", "fake-unknown"].map(|harness| {
+        check_adapter(Entry {
+            adapter: FakeAdapter::new(harness, session_id.clone()).unwrap(),
+            launch: HeadlessLaunchRequest::new_session("/work"),
+            opening: &[
+                (Capability::Approvals, vec![approval.clone()]),
+                (Capability::Questions, vec![question.clone()]),
+            ],
+            frozen: &[
+                Frozen {
+                    file: "v1.json",
+                    open_requests: &["r-approval"],
+                    held_commands: &["c-option", "c-prompt"],
+                },
+                Frozen {
+                    file: "v1-offered.json",
+                    open_requests: &[],
+                    held_commands: &[],
+                },
+            ],
+            migrate: |_| {},
+        })
+    });
+    std::mem::take(&mut names[0])
+}
+
 fn pi() -> String {
     let launch = HeadlessLaunchRequest::new_session("/work").with_state_dir("/state");
     let question = |id: &str| json!({"type": "extension_ui_request", "id": id, "method": "input", "title": "Name?"});
@@ -264,8 +307,8 @@ fn check_access_levels<A: Adapter>(name: &str, adapter: &A, launch: &HeadlessLau
     }
 }
 
-/// A Harness launched without the model or effort it was asked for would use another, so the
-/// adapter passes each on or refuses it.
+/// A Harness launched without the model, effort or model option it was asked for would use another,
+/// so the adapter passes each on or refuses it.
 fn check_launch_settings<A: Adapter>(name: &str, adapter: &A, launch: &HeadlessLaunchRequest) {
     let settings = adapter.launch_settings();
     let model = HeadlessLaunchRequest {
@@ -276,9 +319,15 @@ fn check_launch_settings<A: Adapter>(name: &str, adapter: &A, launch: &HeadlessL
         effort: Some("some-effort".to_owned()),
         ..launch.clone()
     };
+    let value = ModelOptionValue::Choice("some-value".to_owned());
+    let option = HeadlessLaunchRequest {
+        model_options: [("some-option".to_owned(), value)].into(),
+        ..launch.clone()
+    };
     for (request, value, takes) in [
         (model, "some-model", settings.model),
         (effort, "some-effort", settings.effort),
+        (option, "some-option=\"some-value\"", settings.model_options),
     ] {
         match adapter.headless_launch_spec(&request).map(|spec| spec.args) {
             Ok(args) => assert!(

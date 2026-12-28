@@ -19,7 +19,7 @@ use stead_protocol::git_status::GitStatusRecord;
 use stead_protocol::open_items::OpenItemsRecord;
 use stead_protocol::settings::SettingsStatus;
 use stead_protocol::terminal::TerminalRecord;
-use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand, ThreadQueue};
+use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand, ModelOption, ThreadQueue};
 use stead_protocol::thread_log::{ApprovalAnswer, QuestionAnswer};
 use ts_rs::{Config, TS, TypeVisitor};
 
@@ -45,6 +45,7 @@ pub fn render() -> String {
     declarations.visit::<BackgroundWorkReport>();
     declarations.visit::<GitStatusRecord>();
     declarations.visit::<HarnessCommand>();
+    declarations.visit::<ModelOption>();
     declarations.visit::<OpenItemsRecord>();
     declarations.visit::<SettingsStatus>();
     declarations.visit::<TerminalRecord>();

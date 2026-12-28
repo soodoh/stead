@@ -419,6 +419,7 @@ impl UsageTotal {
                 nanos: self.cost_nanos,
                 currency: "USD".to_owned(),
             }),
+            speed: None,
         })
     }
 }
@@ -1819,6 +1820,7 @@ impl Adapter for PiAdapter {
         LaunchSettings {
             model: true,
             effort: true,
+            model_options: false,
         }
     }
 
@@ -1913,6 +1915,7 @@ impl Adapter for PiAdapter {
             | CommandBody::SetPlanMode { .. }
             | CommandBody::SetModel { .. }
             | CommandBody::SetEffort { .. }
+            | CommandBody::SetModelOption { .. }
             | CommandBody::StopSubagent { .. }
             | CommandBody::BackgroundSubagent { .. }
             | CommandBody::StopBackgroundWork { .. }
