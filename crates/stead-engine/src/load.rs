@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use crate::definition::{DefinitionError, WorkflowDefinition};
 use crate::js::{EngineError, JsEngine, JsError, ModuleHost, QuickJsEngine};
-use crate::modules::{FolderModules, ModuleError, STEAD_MODULE_NAME};
-use crate::strip::{MappedStack, SourceMapTable};
+use crate::modules::{FolderModules, ModuleError, STEAD_MODULE_NAME, resolve_import};
+use crate::strip::{MappedStack, SourceMapTable, strip_typescript};
 use crate::version::VersionHash;
 
 /// One loaded top-level `.ts` entry point with its source closure, version hash, and definitions.
@@ -265,6 +265,46 @@ impl ModuleHost for EntryHost {
             );
         }
         Ok(code)
+    }
+
+    fn remap_stack(&self, raw_stack: &str) -> MappedStack {
+        self.source_maps.remap_stack(raw_stack)
+    }
+}
+
+/// Provides the modules of a pinned version from its journaled sources.
+pub(crate) struct PinnedModules {
+    sources: BTreeMap<String, String>,
+    source_maps: SourceMapTable,
+}
+
+impl PinnedModules {
+    pub(crate) fn new(sources: BTreeMap<String, String>) -> Self {
+        Self {
+            sources,
+            source_maps: SourceMapTable::default(),
+        }
+    }
+}
+
+impl ModuleHost for PinnedModules {
+    fn resolve(&mut self, importer: &str, specifier: &str) -> Result<String, ModuleError> {
+        resolve_import(importer, specifier, |candidate| {
+            Ok(self.sources.contains_key(candidate))
+        })
+    }
+
+    fn load(&mut self, canonical_name: &str) -> Result<String, ModuleError> {
+        let source = self
+            .sources
+            .get(canonical_name)
+            .ok_or_else(|| ModuleError::NotInVersion {
+                module: canonical_name.to_owned(),
+            })?;
+        let stripped = strip_typescript(canonical_name, source)?;
+        self.source_maps
+            .insert(canonical_name.to_owned(), stripped.source_map);
+        Ok(stripped.code)
     }
 
     fn remap_stack(&self, raw_stack: &str) -> MappedStack {

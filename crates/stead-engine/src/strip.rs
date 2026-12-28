@@ -11,9 +11,10 @@ use oxc_semantic::SemanticBuilder;
 use oxc_sourcemap::SourceMap;
 use oxc_span::SourceType;
 use oxc_transformer::{TransformOptions, Transformer};
+use serde::{Deserialize, Serialize};
 
 /// A single stack frame in a JavaScript error trace, after source-map remapping when available.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackFrame {
     /// Function or method name, if present in the frame.
     pub function: Option<String>,

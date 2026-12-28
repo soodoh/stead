@@ -1,0 +1,1105 @@
+//! Runs of real TypeScript workflows on the in-memory host: replay, durable-call names, the
+//! journaled clock, the Step-only guards and console capture.
+
+use std::fs;
+use std::future::pending;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use stead_engine::{
+    CallOutcome, CallRecord, ClockSource, ConsoleLevel, Engine, ExecOutput, ExecRequest, HostError,
+    JournalStore, LoadedFolder, MemoryHost, MemoryStoreError, NewRun, PoolPlace, Run, RunError,
+    RunId, RunState, STEP_CONSOLE_CAP, StoreEntry, Timer, TimerTarget, VersionSource, WorkflowHost,
+    load_folder,
+};
+use tempfile::tempdir;
+
+/// A Steady that can be restarted: the host's journal stays, and the engine goes.
+struct Steady {
+    host: Rc<MemoryHost>,
+    engine: Engine<MemoryHost>,
+}
+
+impl Steady {
+    fn new() -> Self {
+        let host = Rc::new(MemoryHost::new());
+        host.script_exec(|request| async move { Ok(printed(&request.args.join(" "))) });
+        let engine = Engine::new(Rc::clone(&host));
+        Self { host, engine }
+    }
+
+    fn restart(&mut self) {
+        self.engine = Engine::new(Rc::clone(&self.host));
+    }
+
+    async fn start(&self, folder: &LoadedFolder, payload: Value) -> RunId {
+        self.engine
+            .start(
+                folder,
+                NewRun {
+                    id: RunId::new("run-1"),
+                    workflow: "example".to_owned(),
+                    key: Some("issue-7".to_owned()),
+                    payload,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Drives a Run until its code can only wait for a program, then drops its live context.
+    fn crash_while_waiting(&mut self, id: &RunId) {
+        {
+            let mut drive = pin!(self.engine.drive(id));
+            let polled = drive.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(polled, Poll::Pending), "{polled:?}");
+        }
+        self.restart();
+    }
+
+    /// Moves a Run to the version of its workflow in `folder`.
+    async fn repin(&self, id: &RunId, folder: &LoadedFolder) {
+        let entry = folder.entry("example.ts").unwrap();
+        let source = VersionSource {
+            version: entry.version.clone(),
+            entry_path: entry.path.clone(),
+            sources: entry.sources.clone(),
+        };
+        let id = id.clone();
+        let moved = self.host.transact(move |tx| {
+            tx.put_version(&source)?;
+            let mut run = tx.run(&id)?.unwrap();
+            run.version = source.version;
+            tx.put_run(&run)
+        });
+        moved.await.unwrap();
+    }
+
+    async fn run(&self, id: &RunId) -> Run {
+        let id = id.clone();
+        let run = self.host.transact(move |tx| tx.run(&id)).await;
+        run.unwrap().unwrap()
+    }
+
+    async fn call(&self, id: &RunId, name: &str) -> CallRecord {
+        let id = id.clone();
+        let calls = self.host.transact(move |tx| tx.calls(&id)).await.unwrap();
+        calls.into_iter().find(|call| call.name == name).unwrap()
+    }
+
+    async fn error(&self, id: &RunId) -> String {
+        self.run(id)
+            .await
+            .error
+            .expect("the Run has an error")
+            .message
+    }
+
+    /// The first argument of every program that ran.
+    fn printed(&self) -> Vec<String> {
+        let execs = self.host.execs();
+        execs.into_iter().map(|exec| exec.args.join(" ")).collect()
+    }
+}
+
+fn printed(text: &str) -> ExecOutput {
+    ExecOutput {
+        code: Some(0),
+        stdout: text.to_owned(),
+        ..ExecOutput::default()
+    }
+}
+
+/// Stays pending for `count` polls, like a program that takes a while.
+async fn polls(mut count: u32) {
+    std::future::poll_fn(|cx| {
+        if count == 0 {
+            return Poll::Ready(());
+        }
+        count -= 1;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Loads a workflow named "example" from the body of `workflow()`'s third argument.
+async fn load_body(body: &str) -> LoadedFolder {
+    load(&format!(
+        r#"import {{ workflow, step, exec, s }} from "stead";
+export default workflow("example", {{}}, async (payload: any, run: any) => {{
+{body}
+}});"#
+    ))
+    .await
+}
+
+async fn load(source: &str) -> LoadedFolder {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("example.ts"), source).unwrap();
+    load_folder(dir.path()).await.unwrap()
+}
+
+/// Runs a workflow body to its end, which has to be `completed`, and returns its result.
+async fn result_of(body: &str) -> Value {
+    let steady = Steady::new();
+    let id = steady.start(&load_body(body).await, json!(null)).await;
+    let state = steady.engine.drive(&id).await.unwrap();
+    let run = steady.run(&id).await;
+    assert_eq!(state, RunState::Completed, "{:?}", run.error);
+    run.result.unwrap()
+}
+
+/// Runs a workflow body that has to pause its Run, and returns the error's message.
+async fn error_of(body: &str) -> String {
+    let steady = Steady::new();
+    let id = steady.start(&load_body(body).await, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    steady.error(&id).await
+}
+
+#[tokio::test]
+async fn a_run_calls_its_body_with_the_payload_and_records_the_result() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        const greeting = await step("greet", { returns: s.string() }, async () => {
+            const { stdout } = await exec("echo", ["hello", payload.name], { cwd: "/tmp" });
+            return stdout;
+        });
+        return { greeting, id: run.id, key: run.key };
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!({ "name": "Ada" })).await;
+    assert_eq!(steady.run(&id).await.state, RunState::Running);
+
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+
+    let run = steady.run(&id).await;
+    assert_eq!(run.state, RunState::Completed);
+    assert_eq!(
+        run.result,
+        Some(json!({ "greeting": "hello Ada", "id": "run-1", "key": "issue-7" }))
+    );
+    assert_eq!(
+        steady.host.execs(),
+        [ExecRequest {
+            cmd: "echo".to_owned(),
+            args: vec!["hello".to_owned(), "Ada".to_owned()],
+            cwd: Some("/tmp".to_owned()),
+            env: [].into(),
+            input: None,
+        }]
+    );
+    assert_eq!(
+        steady.engine.drive(&id).await,
+        Err(RunError::Finished(RunState::Completed))
+    );
+}
+
+#[tokio::test]
+async fn starting_a_key_again_returns_the_run_that_has_it() {
+    let steady = Steady::new();
+    let folder = load_body("return payload;").await;
+    let first = steady.start(&folder, json!(1)).await;
+    let again = steady
+        .engine
+        .start(
+            &folder,
+            NewRun {
+                id: RunId::new("run-2"),
+                workflow: "example".to_owned(),
+                key: Some("issue-7".to_owned()),
+                payload: json!(2),
+            },
+        )
+        .await;
+    assert_eq!(again, Ok(first.clone()));
+    assert_eq!(steady.run(&first).await.payload, json!(1));
+    assert_eq!(
+        steady.engine.drive(&RunId::new("run-2")).await,
+        Err(RunError::UnknownRun(RunId::new("run-2")))
+    );
+}
+
+/// `kept` lives only in the JS context, so the second Step shows whether that is still the one the
+/// first Step ran in.
+const LIVE_CONTEXT: &str = r#"
+    let kept = "lost";
+    const first = await step("first", {}, async () => {
+        kept = "kept";
+        return (await exec("print", ["first"])).stdout;
+    });
+    const second = await step("second", {}, async () => (await exec("print", [kept])).stdout);
+    return [first, second];
+"#;
+
+#[tokio::test]
+async fn a_live_context_stays_between_durable_calls() {
+    assert_eq!(result_of(LIVE_CONTEXT).await, json!(["first", "kept"]));
+}
+
+#[tokio::test]
+async fn a_restart_replays_from_the_top_and_reuses_finished_steps() {
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        if request.args == ["kept"] {
+            pending::<()>().await;
+        }
+        Ok(printed(&request.args.join(" ")))
+    });
+    let id = steady
+        .start(&load_body(LIVE_CONTEXT).await, json!(null))
+        .await;
+    steady.crash_while_waiting(&id);
+    assert_eq!(steady.run(&id).await.state, RunState::Running);
+    assert_eq!(steady.call(&id, "second").await.settled, None);
+
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+
+    assert_eq!(steady.run(&id).await.result, Some(json!(["first", "lost"])));
+    assert_eq!(steady.printed(), ["first", "kept", "lost"]);
+}
+
+#[tokio::test]
+async fn a_new_version_reuses_steps_by_name_wherever_they_are() {
+    let steady = Steady::new();
+    let old = load_body(
+        r#"
+        const a = await step("a", {}, async () => (await exec("print", ["old a"])).stdout);
+        const b = await step("b", {}, async () => (await exec("print", ["old b"])).stdout);
+        throw new Error("a bug");
+        "#,
+    )
+    .await;
+    let id = steady.start(&old, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "a bug");
+
+    let new = load_body(
+        r#"
+        const added = await step("added", {}, async () => (await exec("print", ["new"])).stdout);
+        const b = await step("b", {}, async () => (await exec("print", ["new b"])).stdout);
+        const a = await step("a", {}, async () => (await exec("print", ["new a"])).stdout);
+        return [added, b, a];
+        "#,
+    )
+    .await;
+    steady.repin(&id, &new).await;
+
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    let run = steady.run(&id).await;
+    assert_eq!(run.result, Some(json!(["new", "old b", "old a"])));
+    assert_eq!(run.error, None);
+    assert_eq!(steady.printed(), ["old a", "old b", "new"]);
+}
+
+#[tokio::test]
+async fn a_pinned_run_replays_imports_from_the_journal() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("_lib")).unwrap();
+    fs::write(
+        dir.path().join("_lib/words.ts"),
+        r#"export const word: string = "pinned";"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("example.ts"),
+        r#"import { workflow } from "stead";
+import { word } from "./_lib/words";
+export default [
+    workflow("other", {}, async () => "other"),
+    workflow("example", {}, async () => word),
+];"#,
+    )
+    .unwrap();
+    let folder = load_folder(dir.path()).await.unwrap();
+    drop(dir);
+
+    let steady = Steady::new();
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&id).await.result, Some(json!("pinned")));
+}
+
+#[tokio::test]
+async fn a_name_can_be_used_once_in_a_run() {
+    let message = error_of(
+        r#"
+        await step("build", {}, () => 1);
+        await step("build", {}, () => 2);
+        "#,
+    )
+    .await;
+    assert_eq!(
+        message,
+        "the name 'build' is already used in this Run; every durable call needs its own"
+    );
+
+    // Nobody waits for the second call here, and the Run still doesn't complete.
+    let message = error_of(
+        r#"
+        const twice = async () => { await null; step("build", {}, () => 1); };
+        twice();
+        twice();
+        "#,
+    )
+    .await;
+    assert!(message.contains("'build' is already used"), "{message}");
+}
+
+#[tokio::test]
+async fn a_resumed_run_keeps_done_steps_and_runs_the_failed_one_again() {
+    let mut steady = Steady::new();
+    let failing = |request: ExecRequest| async move {
+        match request.args.concat().as_str() {
+            "flaky" => Err(HostError::new("the network is down")),
+            other => Ok(printed(other)),
+        }
+    };
+    steady.host.script_exec(failing);
+    let folder = load_body(
+        r#"
+        const solid = await step("solid", {}, async () => (await exec("print", ["solid"])).stdout);
+        const flaky = await step("flaky", {}, async () => (await exec("print", ["flaky"])).stdout);
+        return [solid, flaky];
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    let error = steady.run(&id).await.error.unwrap();
+    assert_eq!(error.message, "the network is down");
+    let Some(CallOutcome::Failed { error, .. }) = steady
+        .call(&id, "flaky")
+        .await
+        .settled
+        .map(|settled| settled.outcome)
+    else {
+        panic!("the journal keeps the failure");
+    };
+    assert_eq!(error.message, "the network is down");
+
+    steady
+        .host
+        .script_exec(|request| async move { Ok(printed(&request.args.concat())) });
+    steady.restart();
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    let run = steady.run(&id).await;
+    assert_eq!(run.result, Some(json!(["solid", "flaky"])));
+    assert_eq!(run.error, None);
+    assert_eq!(steady.printed(), ["solid", "flaky", "flaky"]);
+}
+
+#[tokio::test]
+async fn a_failure_the_workflow_caught_replays_after_a_restart() {
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        match request.args.concat().as_str() {
+            "risky" => Err(HostError::new("no")),
+            _ => pending().await,
+        }
+    });
+    let folder = load_body(
+        r#"
+        class Refused extends Error {}
+        let caught: any;
+        try {
+            await step("risky", {}, async () => {
+                try { await exec("print", ["risky"]); } catch { throw new Refused("refused"); }
+            });
+        } catch (error) {
+            caught = error;
+        }
+        await step("wait", {}, async () => { await exec("print", ["wait"]); });
+        return [caught.name, caught.message, caught instanceof Refused];
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    steady.crash_while_waiting(&id);
+
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.run(&id).await.result,
+        Some(json!(["Error", "refused", false]))
+    );
+    assert_eq!(steady.printed(), ["risky", "wait", "wait"]);
+}
+
+#[tokio::test]
+async fn an_error_keeps_the_line_that_threw_it() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        interface Unused { a: string; b: string }
+        await step("fails", {}, () => {
+            throw new RangeError("too far");
+        });
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    let error = steady.run(&id).await.error.unwrap();
+    assert_eq!(error.name.as_deref(), Some("RangeError"));
+    let thrown = error
+        .frames
+        .iter()
+        .find(|frame| frame.file == "example.ts")
+        .unwrap();
+    assert_eq!(thrown.line, Some(6), "{}", error.stack);
+}
+
+const CLOCK: &str = r#"
+    const module = [Date.now(), Math.random()];
+    const before = [Date.now(), new Date().getTime(), Math.random(), Math.random()];
+    const { stdout } = await step("one", {}, () => exec("print", ["one"]));
+    const between = [Date.now(), Math.random()];
+    await step("two", {}, () => exec("print", ["two"]));
+    return [module, before, between, Date.now(), Math.random()];
+"#;
+
+#[tokio::test]
+async fn a_replay_reads_the_same_clock_and_random_values() {
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        match request.args.concat().as_str() {
+            "two" => pending().await,
+            other => Ok(printed(other)),
+        }
+    });
+    let id = steady.start(&load_body(CLOCK).await, json!(null)).await;
+    let started = steady.host.now();
+    steady.crash_while_waiting(&id);
+
+    let reads = id.clone();
+    let reads = steady.host.transact(move |tx| tx.clock_reads(&reads));
+    let journaled = reads.await.unwrap();
+    assert_eq!(journaled.len(), 8, "{journaled:?}");
+    let random = |after: Option<&str>, ordinal: u32| {
+        journaled
+            .iter()
+            .find(|read| {
+                read.key.source == ClockSource::Random
+                    && read.key.after.as_deref() == after
+                    && read.key.ordinal == ordinal
+            })
+            .unwrap()
+            .value
+    };
+
+    steady
+        .host
+        .script_exec(|request| async move { Ok(printed(&request.args.concat())) });
+    steady.host.advance(Duration::from_secs(60));
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+
+    let result = steady.run(&id).await.result.unwrap();
+    assert_eq!(result[0], json!([started, random(None, 0)]));
+    assert_eq!(
+        result[1],
+        json!([started, started, random(None, 1), random(None, 2)])
+    );
+    assert_eq!(result[2], json!([started, random(Some("one"), 0)]));
+    // This was never read before the restart.
+    assert_eq!(result[3], json!(started + 60_000));
+    let fresh = result[4].as_f64().unwrap();
+    assert!((0.0..1.0).contains(&fresh));
+    assert!(journaled.iter().all(|read| read.value != fresh));
+}
+
+#[tokio::test]
+async fn unrelated_changes_do_not_shift_the_journaled_clock() {
+    let steady = Steady::new();
+    let old = load_body(
+        r#"
+        await step("one", {}, () => 1);
+        const at = Date.now();
+        await step("seen", {}, () => exec("print", [String(at)]));
+        throw new Error("a bug");
+        "#,
+    )
+    .await;
+    let id = steady.start(&old, json!(null)).await;
+    let started = steady.host.now();
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    steady.host.advance(Duration::from_secs(5));
+
+    let new = load_body(
+        r#"
+        const earlier = [Date.now(), Math.random()];
+        await step("added", {}, () => 0);
+        Date.now();
+        await step("one", {}, () => 1);
+        Math.random();
+        return [earlier[0], Date.now()];
+        "#,
+    )
+    .await;
+    steady.repin(&id, &new).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.run(&id).await.result,
+        Some(json!([started + 5_000, started]))
+    );
+}
+
+#[tokio::test]
+async fn a_step_reads_the_real_clock() {
+    let mut steady = Steady::new();
+    let folder = load_body(
+        r#"
+        return await step("times", {}, async () => {
+            const first = Date.now();
+            await exec("print", ["wait"]);
+            return [first, new Date().getTime(), new Date(5).getTime(), new Date() instanceof Date];
+        });
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    steady.host.script_exec(|_| pending());
+    steady.crash_while_waiting(&id);
+
+    let host = Rc::downgrade(&steady.host);
+    steady.host.script_exec(move |_| {
+        host.upgrade().unwrap().advance(Duration::from_secs(1));
+        async { Ok(printed("")) }
+    });
+    steady.host.advance(Duration::from_secs(60));
+    let restarted = steady.host.now();
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.run(&id).await.result,
+        Some(json!([restarted, restarted + 1_000, 5, true]))
+    );
+}
+
+#[tokio::test]
+async fn host_calls_work_only_inside_a_step_or_on_end() {
+    let guard = "exec() can only be called inside a Step or onEnd";
+    assert_eq!(error_of(r#"await exec("print", ["body"]);"#).await, guard);
+    // The Step is over, although the call comes from its function.
+    let late = r#"
+        let release: any;
+        const gate = new Promise((resolve) => { release = resolve; });
+        let late: any;
+        await step("over", {}, () => {
+            late = gate.then(() => exec("print", ["late"]));
+        });
+        release();
+        await late;
+    "#;
+    assert_eq!(error_of(late).await, guard);
+
+    let steady = Steady::new();
+    let folder = load(
+        r#"import { workflow, step, exec } from "stead";
+export default workflow("example", {
+    async onEnd(payload: any, end: any) {
+        await exec("print", ["onEnd", payload, end.id, end.outcome, String(end.reason)]);
+        await step("clean", {}, () => exec("print", ["a Step in onEnd"]));
+        await exec("print", ["after it"]);
+    },
+}, async () => "result");"#,
+    )
+    .await;
+    let id = steady.start(&folder, json!("payload")).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&id).await.result, Some(json!("result")));
+    assert_eq!(
+        steady.printed(),
+        [
+            "onEnd payload run-1 completed undefined",
+            "a Step in onEnd",
+            "after it"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_error_in_on_end_pauses_the_run() {
+    let steady = Steady::new();
+    let folder = load(
+        r#"import { workflow } from "stead";
+export default workflow("example", { onEnd() { throw new Error("cleanup failed"); } }, async () => 1);"#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "cleanup failed");
+}
+
+#[tokio::test]
+async fn durable_calls_do_not_nest_inside_a_step() {
+    let nested = r#"
+        await step("outer", {}, async () => {
+            await exec("print", ["first"]);
+            await step("inner", {}, () => 1);
+        });
+    "#;
+    assert_eq!(
+        error_of(nested).await,
+        "step 'inner' was called inside Step 'outer'; durable calls don't nest"
+    );
+}
+
+#[tokio::test]
+async fn code_outside_a_run_cannot_make_calls() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("example.ts"),
+        r#"import { workflow, step } from "stead";
+console.log("a console is there while the folder loads");
+step("early", {}, () => 1);
+export default workflow("example", {}, async () => 1);"#,
+    )
+    .unwrap();
+    let error = load_folder(dir.path()).await.unwrap_err().to_string();
+    assert!(
+        error.contains("step 'early' was called outside a Run"),
+        "{error}"
+    );
+}
+
+/// Two branches, whose first Steps end in the opposite order to their start.
+const BRANCHES: &str = r#"
+    const order: string[] = [];
+    const branch = async (name: string) => {
+        await step(name, {}, async () => {
+            console.log(name, "starts");
+            await exec("print", [name]);
+            console.log(name, "ends");
+        });
+        order.push(name);
+        const value = Math.random();
+        await step(`${name} again`, {}, () => exec("print", [`${name} again`]));
+        return value;
+    };
+    const first = await Promise.race([branch("slow"), branch("fast")]);
+    const values = await Promise.all([first, Math.random()]);
+    await step("last", {}, () => exec("print", ["last"]));
+    return { order, values };
+"#;
+
+#[tokio::test]
+async fn steps_run_at_the_same_time_and_replay_in_the_order_they_ended() {
+    let mut steady = Steady::new();
+    let folder = load_body(BRANCHES).await;
+    let id = steady.start(&folder, json!(null)).await;
+
+    // "slow" ends only after "fast again" has started.
+    let slow = |held_back: &'static str| {
+        move |request: ExecRequest| async move {
+            let name = request.args.concat();
+            if name == held_back {
+                pending::<()>().await;
+            }
+            if name == "slow" {
+                polls(8).await;
+            }
+            Ok(printed(&name))
+        }
+    };
+    steady.host.script_exec(slow("last"));
+    {
+        let mut drive = pin!(steady.engine.drive(&id));
+        for _ in 0..64 {
+            let polled = drive.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(polled, Poll::Pending), "{polled:?}");
+        }
+    }
+    steady.restart();
+    let fast = steady.call(&id, "fast").await;
+    let slow = steady.call(&id, "slow").await;
+    assert!(fast.settled.as_ref().unwrap().order < slow.settled.as_ref().unwrap().order);
+    for (call, name) in [(&fast, "fast"), (&slow, "slow")] {
+        let lines: Vec<_> = call.console.lines.iter().map(|line| &line.text).collect();
+        assert_eq!(lines, [&format!("{name} starts"), &format!("{name} ends")]);
+    }
+    let reads = id.clone();
+    let reads = steady.host.transact(move |tx| tx.clock_reads(&reads));
+    let reads = reads.await.unwrap();
+    let after = |name: &str| {
+        let read = reads
+            .iter()
+            .find(|read| read.key.after.as_deref() == Some(name));
+        read.unwrap().value
+    };
+
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.run(&id).await.result,
+        Some(json!({ "order": ["fast", "slow"], "values": [after("fast"), after("fast again")] }))
+    );
+    assert_eq!(
+        steady.printed(),
+        ["slow", "fast", "fast again", "last", "slow again", "last"]
+    );
+}
+
+#[tokio::test]
+async fn console_output_is_captured_per_step() {
+    let mut steady = Steady::new();
+    let folder = load_body(
+        r#"
+        console.log("outside");
+        await step("talks", {}, () => {
+            console.log("plain", 1, { a: [true] }, undefined);
+            console.warn(new TypeError("careful"));
+            console.error("bad"); console.info("i"); console.debug("d"); console.trace("t");
+        });
+        await step("quiet", {}, () => {});
+        await step("fails", {}, () => { console.log("last words"); throw new Error("dead"); });
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    steady.restart();
+
+    let console = steady.call(&id, "talks").await.console;
+    assert!(!console.truncated);
+    let lines: Vec<_> = console
+        .lines
+        .iter()
+        .map(|line| (line.level, line.text.lines().next().unwrap()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (ConsoleLevel::Log, r#"plain 1 {"a":[true]} undefined"#),
+            (ConsoleLevel::Warn, "TypeError: careful"),
+            (ConsoleLevel::Error, "bad"),
+            (ConsoleLevel::Info, "i"),
+            (ConsoleLevel::Debug, "d"),
+            (ConsoleLevel::Trace, "t"),
+        ]
+    );
+    assert!(
+        console.lines[1].text.contains("example.ts:7:"),
+        "{console:?}"
+    );
+    assert_eq!(steady.call(&id, "quiet").await.console.lines, []);
+    let fails = steady.call(&id, "fails").await;
+    assert_eq!(fails.console.lines[0].text, "last words");
+}
+
+#[tokio::test]
+async fn a_steps_console_output_is_capped() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        await step("fits", {}, () => console.log("x".repeat(65535)));
+        await step("loud", {}, () => {
+            console.log("start");
+            console.log("é".repeat(40000));
+            console.log("never kept");
+        });
+        await step("empty lines", {}, () => { for (let i = 0; i < 70000; i++) console.log(); });
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+
+    assert_eq!(STEP_CONSOLE_CAP, 65536);
+    let fits = steady.call(&id, "fits").await.console;
+    assert!(!fits.truncated);
+    assert_eq!(fits.lines[0].text.len(), 65535);
+
+    let loud = steady.call(&id, "loud").await.console;
+    assert!(loud.truncated);
+    assert_eq!(loud.lines.len(), 2);
+    assert_eq!(loud.lines[0].text, "start");
+    // 65536 bytes, less "start", two line ends and half an "é".
+    assert_eq!(loud.lines[1].text.len(), 65528);
+
+    let empty = steady.call(&id, "empty lines").await.console;
+    assert!(empty.truncated);
+    assert_eq!(empty.lines.len(), 65536);
+}
+
+#[tokio::test]
+async fn a_steps_result_is_its_json_form_on_the_first_run_too() {
+    let result = result_of(
+        r#"
+        const shared = { at: new Date(0), gone: undefined, cut: "\ud83d" };
+        const stored: any = await step("stored", {}, () => shared);
+        const nothing = await step("nothing", {}, () => undefined);
+        const none = await step("none", {}, () => null);
+        let numbers: number[] = [];
+        const same: any = await step("numbers", {}, () => {
+            numbers = Array.from({ length: 500 }, () => Math.random());
+            return numbers;
+        });
+        const exact = numbers.every((number, index) => number === same[index]);
+        return [stored, stored === shared, nothing === undefined, none === null, exact];
+        "#,
+    )
+    .await;
+    assert_eq!(
+        result,
+        json!([
+            { "at": "1970-01-01T00:00:00.000Z", "cut": "\u{fffd}" },
+            false,
+            true,
+            true,
+            true
+        ])
+    );
+}
+
+#[tokio::test]
+async fn journal_records_keep_undefined_and_null_apart_as_json() {
+    for value in [None, Some(json!(null)), Some(json!({ "a": 1 }))] {
+        let outcome = CallOutcome::Done { value };
+        let json = serde_json::to_string(&outcome).unwrap();
+        assert_eq!(serde_json::from_str::<CallOutcome>(&json).unwrap(), outcome);
+    }
+}
+
+#[tokio::test]
+async fn a_step_result_has_to_fit_its_schema() {
+    let message = error_of(
+        r#"await step("typed", { returns: s.object({ n: s.number() }) }, () => ({ n: "1" } as any));"#,
+    )
+    .await;
+    assert!(
+        message.starts_with("Step 'typed' returned a value its schema refuses: $.n: "),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_run_waits_for_steps_the_body_did_not() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        step("forgotten", {}, () => exec("print", ["done anyway"]));
+        return "returned";
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.printed(), ["done anyway"]);
+}
+
+#[tokio::test]
+async fn a_failing_run_lets_running_steps_finish_and_starts_no_others() {
+    let steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        match request.args.concat().as_str() {
+            "fails" => Err(HostError::new("broken")),
+            other => {
+                polls(1).await;
+                Ok(printed(other))
+            }
+        }
+    });
+    let folder = load_body(
+        r#"
+        const running = async () => {
+            await step("running", {}, async () => {
+                await exec("print", ["one"]);
+                await exec("print", ["two"]);
+            });
+            await step("next", {}, () => exec("print", ["next"]));
+        };
+        await Promise.all([running(), step("fails", {}, () => exec("print", ["fails"]))]);
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "broken");
+    assert_eq!(steady.printed(), ["one", "fails", "two"]);
+    let running = steady.call(&id, "running").await;
+    assert!(matches!(
+        running.settled.unwrap().outcome,
+        CallOutcome::Done { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_body_that_can_never_end_pauses_the_run() {
+    assert_eq!(
+        error_of("await new Promise(() => {});").await,
+        "the workflow waits for a promise that nothing can settle"
+    );
+}
+
+#[tokio::test]
+async fn a_run_someone_else_moved_records_nothing_more() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        await step("one", {}, () => exec("print", ["one"]));
+        await step("two", {}, () => exec("print", ["two"]));
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    let cancel = id.clone();
+    let host = Rc::downgrade(&steady.host);
+    steady.host.script_exec(move |_| {
+        let host = host.upgrade().unwrap();
+        let id = cancel.clone();
+        async move {
+            let cancelled = host.transact(move |tx| {
+                let mut run = tx.run(&id)?.unwrap();
+                run.state = RunState::Cancelled;
+                tx.put_run(&run)
+            });
+            cancelled.await.unwrap();
+            Ok(printed(""))
+        }
+    });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Cancelled));
+    assert_eq!(steady.run(&id).await.state, RunState::Cancelled);
+    assert_eq!(steady.call(&id, "one").await.settled, None);
+    assert_eq!(steady.printed(), ["one"]);
+}
+
+#[tokio::test]
+async fn a_run_has_one_live_context() {
+    let steady = Steady::new();
+    steady.host.script_exec(|_| pending());
+    let id = steady
+        .start(&load_body(LIVE_CONTEXT).await, json!(null))
+        .await;
+    let mut first = Box::pin(steady.engine.drive(&id));
+    let polled = first.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(matches!(polled, Poll::Pending));
+    assert_eq!(
+        steady.engine.drive(&id).await,
+        Err(RunError::Live(id.clone()))
+    );
+    drop(first);
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+}
+
+#[test]
+fn a_run_has_nine_states_and_none_of_them_is_failed() {
+    let states = [
+        (RunState::Running, "running", false),
+        (RunState::Waiting, "waiting", false),
+        (RunState::Paused, "paused", false),
+        (RunState::Held, "held", false),
+        (RunState::Suspended, "suspended", false),
+        (RunState::Completed, "completed", true),
+        (RunState::Stopped, "stopped", true),
+        (RunState::Skipped, "skipped", true),
+        (RunState::Cancelled, "cancelled", true),
+    ];
+    for (state, name, finished) in states {
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(name));
+        assert_eq!(state.is_finished(), finished, "{name}");
+    }
+    assert!(serde_json::from_value::<RunState>(json!("failed")).is_err());
+}
+
+#[tokio::test]
+async fn a_failed_transaction_leaves_nothing_behind() {
+    let host = MemoryHost::new();
+    let entry = StoreEntry {
+        key: "a".to_owned(),
+        value: json!(1),
+        revision: 1,
+        writer: None,
+        updated_at: 0,
+    };
+    let failed: Result<(), _> = host
+        .transact(move |tx| {
+            tx.put_store_entry(&entry)?;
+            assert!(tx.store_entry("a")?.is_some());
+            Err(MemoryStoreError("disk full".to_owned()))
+        })
+        .await;
+    assert_eq!(failed, Err(MemoryStoreError("disk full".to_owned())));
+    let entry = host.transact(|tx| tx.store_entry("a")).await.unwrap();
+    assert_eq!(entry, None);
+}
+
+#[tokio::test]
+async fn the_memory_journal_keeps_pools_the_store_and_timers() {
+    let host = MemoryHost::new();
+    let place = |run: &str, held| PoolPlace {
+        pool: "builds".to_owned(),
+        run: RunId::new(run),
+        call: "build".to_owned(),
+        held,
+    };
+    let (z, a, a_held) = (place("z", true), place("a", false), place("a", true));
+    let (queue, handed_on) = host
+        .transact(move |tx| {
+            tx.put_pool_place(&z)?;
+            tx.put_pool_place(&a)?;
+            tx.put_pool_place(&z)?;
+            let queue = tx.pool_places("builds")?;
+            tx.remove_pool_place("builds", &z.run, "build")?;
+            tx.put_pool_place(&a_held)?;
+            Ok((queue, tx.pool_places("builds")?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(queue, [place("z", true), place("a", false)]);
+    assert_eq!(handed_on, [place("a", true)]);
+
+    let entries = host
+        .transact(|tx| {
+            for key in ["b/2", "b%", "b/1", "a"] {
+                tx.put_store_entry(&StoreEntry {
+                    key: key.to_owned(),
+                    value: json!(key),
+                    revision: 1,
+                    writer: Some(RunId::new("run-1")),
+                    updated_at: 0,
+                })?;
+            }
+            tx.remove_store_entry("a")?;
+            assert_eq!(tx.store_entry("a")?, None);
+            tx.store_entries("b/")
+        })
+        .await
+        .unwrap();
+    let keys: Vec<_> = entries.iter().map(|entry| entry.key.as_str()).collect();
+    assert_eq!(keys, ["b/1", "b/2"]);
+
+    let sleep = |run: &str, due_at| Timer {
+        target: TimerTarget::Call {
+            run: RunId::new(run),
+            call: "sleep".to_owned(),
+        },
+        due_at,
+    };
+    let (late, early, moved) = (sleep("a", 20), sleep("b", 10), sleep("c", 5));
+    let due = host
+        .transact(move |tx| {
+            for timer in [&late, &early, &moved] {
+                tx.put_timer(timer)?;
+            }
+            tx.put_timer(&Timer {
+                due_at: 30,
+                ..moved
+            })?;
+            let due = tx.due_timers(20)?;
+            tx.remove_timer(&early.target)?;
+            Ok((due, tx.due_timers(20)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        due,
+        (vec![sleep("b", 10), sleep("a", 20)], vec![sleep("a", 20)])
+    );
+}

@@ -96,6 +96,11 @@ pub enum ModuleError {
         /// Unresolved relative specifier.
         specifier: String,
     },
+    /// A Run's pinned version has no source for a module it needs.
+    NotInVersion {
+        /// Canonical path of the module.
+        module: String,
+    },
     /// A file path inside the workflows folder was not valid UTF-8.
     InvalidUtf8Path {
         /// Offending filesystem path.
@@ -146,6 +151,9 @@ impl fmt::Display for ModuleError {
                 f,
                 "could not resolve relative import '{specifier}' from '{importer}'"
             ),
+            Self::NotInVersion { module } => {
+                write!(f, "the Run's version has no source for module '{module}'")
+            }
             Self::InvalidUtf8Path { path } => {
                 write!(f, "non-UTF-8 path in workflows folder: {}", path.display())
             }
@@ -254,58 +262,23 @@ impl FolderModules {
     }
 
     pub(crate) fn resolve(&self, importer: &str, specifier: &str) -> Result<String, ModuleError> {
-        if specifier == STEAD_MODULE_NAME {
-            return Ok(STEAD_MODULE_NAME.to_owned());
-        }
-        if is_node_builtin(specifier) {
-            return Err(ModuleError::NodeBuiltin {
-                importer: importer.to_owned(),
-                specifier: specifier.to_owned(),
-            });
-        }
-        if !is_relative_specifier(specifier) {
-            return Err(ModuleError::ExternalImport {
-                importer: importer.to_owned(),
-                specifier: specifier.to_owned(),
-            });
-        }
-
-        let normalized = normalize_relative(importer, specifier)?;
-        let is_dir_specifier = specifier == "."
-            || specifier == ".."
-            || specifier.ends_with('/')
-            || specifier.ends_with("/.")
-            || specifier.ends_with("/..");
-
-        for candidate in candidate_paths(&normalized, is_dir_specifier) {
-            let candidate_path = self.root.join(&candidate);
-            match fs::symlink_metadata(&candidate_path) {
-                Ok(_) => {
-                    let meta = fs::metadata(&candidate_path).map_err(|err| ModuleError::Io {
-                        path: candidate_path.clone(),
-                        message: err.to_string(),
-                    })?;
-                    if meta.is_file() {
-                        return Ok(candidate);
-                    }
-                }
-                Err(err)
-                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-                Err(err) => {
-                    return Err(ModuleError::Io {
-                        path: candidate_path,
-                        message: err.to_string(),
-                    });
-                }
-            }
-        }
-
-        Err(ModuleError::NotFound {
-            importer: importer.to_owned(),
-            specifier: specifier.to_owned(),
-        })
+        resolve_import(importer, specifier, |candidate| self.is_file(candidate))
     }
 
+    fn is_file(&self, candidate: &str) -> Result<bool, ModuleError> {
+        let path = self.root.join(candidate);
+        let io_error = |err: std::io::Error| ModuleError::Io {
+            path: path.clone(),
+            message: err.to_string(),
+        };
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(fs::metadata(&path).map_err(io_error)?.is_file()),
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(false)
+            }
+            Err(err) => Err(io_error(err)),
+        }
+    }
     pub(crate) fn load_ts_module(
         &mut self,
         canonical_name: &str,
@@ -323,6 +296,47 @@ impl FolderModules {
             }
         }
     }
+}
+
+/// Resolves an import to a module's canonical name, asking `is_file` which paths there are.
+pub(crate) fn resolve_import(
+    importer: &str,
+    specifier: &str,
+    is_file: impl Fn(&str) -> Result<bool, ModuleError>,
+) -> Result<String, ModuleError> {
+    if specifier == STEAD_MODULE_NAME {
+        return Ok(STEAD_MODULE_NAME.to_owned());
+    }
+    if is_node_builtin(specifier) {
+        return Err(ModuleError::NodeBuiltin {
+            importer: importer.to_owned(),
+            specifier: specifier.to_owned(),
+        });
+    }
+    if !is_relative_specifier(specifier) {
+        return Err(ModuleError::ExternalImport {
+            importer: importer.to_owned(),
+            specifier: specifier.to_owned(),
+        });
+    }
+
+    let normalized = normalize_relative(importer, specifier)?;
+    let is_dir_specifier = specifier == "."
+        || specifier == ".."
+        || specifier.ends_with('/')
+        || specifier.ends_with("/.")
+        || specifier.ends_with("/..");
+
+    for candidate in candidate_paths(&normalized, is_dir_specifier) {
+        if is_file(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+
+    Err(ModuleError::NotFound {
+        importer: importer.to_owned(),
+        specifier: specifier.to_owned(),
+    })
 }
 
 fn is_entry_point_name(name: &str) -> bool {
