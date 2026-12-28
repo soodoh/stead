@@ -16,8 +16,10 @@ use stead_harness::{
 use stead_protocol::thread::{
     self as wire, MAX_MODEL_OPTIONS, MAX_OPTION_LEN, ModelOptionValue, Thread,
 };
+use stead_protocol::thread_log::NoticeLevel;
 
 use crate::harnesses::adapter;
+use crate::mapper::{AskedOption, ModelOptionsUpdate, OptionsState};
 use crate::settings::sections::{DefaultModel, OptionValue};
 
 /// The key in `threads.default_model.options` that is the effort. It is never a model option.
@@ -144,6 +146,30 @@ impl<'a> ModelOptions<'a> {
         }
     }
 
+    /// Whether a session is sure to say which options it offers before its first Turn, some of which
+    /// change the speed.
+    pub fn declares_speed(&self) -> bool {
+        let declared = declared_options(&self.declared).unwrap_or_default();
+        declared.into_iter().any(ModelOption::is_speed)
+    }
+
+    /// What a new process for `thread` is launched with, where its Harness takes options then: what
+    /// the Thread chose, and standard for every speed that it didn't. A Harness may otherwise start
+    /// with a faster one by itself, and couldn't set it back.
+    pub fn at_launch(&self, thread: &Thread) -> BTreeMap<String, HarnessValue> {
+        let known: Vec<&ModelOption> = match self.report_for(thread) {
+            Some(report) => report.options.iter().map(|it| &it.option).collect(),
+            None => declared_options(&self.declared).unwrap_or_default(),
+        };
+        let speeds = known.into_iter().filter(|option| option.is_speed());
+        let mut options: BTreeMap<_, _> = speeds
+            .map(|option| (option.id.clone(), option.standard()))
+            .collect();
+        let chosen = thread.model_options.iter();
+        options.extend(chosen.map(|(id, value)| (id.clone(), to_harness(value))));
+        options
+    }
+
     /// What the option `id` is set to when the user clears it, if that is known: a speed goes back
     /// to standard. Any other is for the Harness to choose.
     pub fn cleared(&self, id: &str) -> Option<HarnessValue> {
@@ -188,6 +214,262 @@ pub fn accept(chosen: &mut Chosen, options: &[ReportedModelOption]) {
         {
             *value = to_wire(accepted);
         }
+    }
+}
+
+/// How a speed can be set back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetBackBy {
+    /// The Harness changes it while it runs.
+    Command,
+    /// The Harness takes it only at launch, so another process does.
+    Replacement,
+    /// Nothing can.
+    Nothing,
+}
+
+/// What a report is held against.
+pub struct Situation<'a> {
+    /// The Harness's name.
+    pub harness: &'a str,
+    /// The model that the report is about, if that is known.
+    pub model: Option<&'a str>,
+    /// How a speed can be set back.
+    pub set_back_by: SetBackBy,
+    /// What the Thread chose.
+    pub chosen: &'a mut Chosen,
+    /// What the process runs with. An option that differs from what the Thread chose waits for the
+    /// next process, and is left alone.
+    pub runs_with: &'a mut Chosen,
+}
+
+/// What comes of a report, apart from what it changes itself.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// What the user is told.
+    pub notices: Vec<(NoticeLevel, String)>,
+    /// The speeds that the Harness is asked to set back.
+    pub set_back: Vec<AskedOption>,
+}
+
+/// Brings what the Thread chose, and what its process runs with, in line with what the Harness says
+/// is in force. The report gets the reasons why a chosen option is held back.
+///
+/// A speed that is faster than standard, and that the Thread didn't choose, is set back. Any other
+/// change that the Harness makes by itself is the Thread's from then on, and one that it was asked
+/// for and didn't make is held back.
+pub fn settle(
+    update: &mut ModelOptionsUpdate,
+    state: &mut OptionsState,
+    situation: Situation<'_>,
+) -> Settled {
+    let mut settling = Settling {
+        situation,
+        state,
+        settled: Settled::default(),
+    };
+    for asked in &update.set_back_before {
+        if let Some(from) = &asked.instead_of {
+            settling.tell_set_back(&asked.option, from, &asked.value);
+        }
+    }
+    settling.remove_missing(&update.options);
+    for reported in &mut update.options {
+        let id = &reported.option.id;
+        let Situation {
+            chosen, runs_with, ..
+        } = &settling.situation;
+        if runs_with.get(id) != chosen.get(id) || update.unsettled.contains(id) {
+            continue;
+        }
+        let wanted = chosen.get(id).map(to_harness);
+        let asked = update.answered.iter().rfind(|asked| asked.option == *id);
+        let is_standard = reported.value == reported.option.standard();
+        if reported.option.is_speed() && !is_standard && wanted.as_ref() != Some(&reported.value) {
+            settling.set_speed_back(reported, wanted, asked);
+            continue;
+        }
+        settling.state.refused.remove(id);
+        if let Some(from) = asked.and_then(|asked| asked.instead_of.as_ref()) {
+            settling.tell_set_back(id, from, &reported.value);
+        }
+        let is_changed = update.changed.contains(id);
+        settling.keep_or_take_over(reported, wanted, update.is_answer, is_changed);
+    }
+    settling.settled
+}
+
+/// A report being [settled](settle).
+struct Settling<'a> {
+    situation: Situation<'a>,
+    state: &'a mut OptionsState,
+    settled: Settled,
+}
+
+impl Settling<'_> {
+    fn tell(&mut self, level: NoticeLevel, text: String) {
+        self.settled.notices.push((level, text));
+    }
+
+    fn tell_set_back(&mut self, id: &str, from: &HarnessValue, to: &HarnessValue) {
+        let harness = self.situation.harness;
+        let (from, to) = (show(from), show(to));
+        let text = format!(
+            "{harness} had the speed option `{id}` at {from}, which the Thread didn't choose. Stead \
+             set it back to {to}."
+        );
+        self.tell(NoticeLevel::Info, text);
+    }
+
+    /// Takes the options from the Thread that the model doesn't offer.
+    fn remove_missing(&mut self, options: &[ReportedModelOption]) {
+        let Situation {
+            model,
+            chosen,
+            runs_with,
+            ..
+        } = &mut self.situation;
+        let model = model.map_or("The current model".to_owned(), |model| {
+            format!("The model `{model}`")
+        });
+        let is_offered = |id: &str| options.iter().any(|it| it.option.id == id);
+        let missing = chosen
+            .iter()
+            .filter(|(id, value)| !is_offered(id) && runs_with.get(*id) == Some(*value));
+        let missing: Vec<String> = missing.map(|(id, _)| id.clone()).collect();
+        for id in &missing {
+            chosen.remove(id);
+            runs_with.remove(id);
+            self.state.noticed.remove(id);
+        }
+        for id in missing {
+            let text =
+                format!("{model} doesn't offer the option `{id}`, so the Thread no longer has it.");
+            self.tell(NoticeLevel::Info, text);
+        }
+    }
+
+    /// Sets a speed that the Thread didn't choose back to the one that it `wanted`, or to standard.
+    /// `asked` is what this report answers about it.
+    fn set_speed_back(
+        &mut self,
+        reported: &ReportedModelOption,
+        wanted: Option<HarnessValue>,
+        asked: Option<&AskedOption>,
+    ) {
+        let ReportedModelOption { option, value, .. } = reported;
+        let id = &option.id;
+        if self.state.refused.get(id) == Some(value) {
+            return;
+        }
+        let harness = self.situation.harness;
+        let standard = option.standard();
+        let is_refused = match self.situation.set_back_by {
+            SetBackBy::Command => asked.is_some_and(|asked| asked.value == standard),
+            // It was launched with what it should have.
+            SetBackBy::Replacement => asked.is_some(),
+            SetBackBy::Nothing => true,
+        };
+        let now = show(value);
+        if is_refused {
+            self.state.refused.insert(id.clone(), value.clone());
+            let text = format!(
+                "{harness} didn't set the speed option `{id}` back, which the Thread didn't choose. \
+                 It still runs at {now}, which can cost more."
+            );
+            return self.tell(NoticeLevel::Warning, text);
+        }
+        // Where it was just asked for what the Thread chose, that is no use again.
+        let target = wanted.filter(|wanted| asked.is_none_or(|asked| asked.value != *wanted));
+        let target = target.unwrap_or(standard);
+        if self.situation.set_back_by == SetBackBy::Command {
+            self.settled.set_back.push(AskedOption {
+                option: id.clone(),
+                value: target,
+                instead_of: Some(value.clone()),
+            });
+            return;
+        }
+        // It differs from what the Thread chose now, which replaces the process.
+        let runs_with = &mut self.situation.runs_with;
+        runs_with.insert(id.clone(), to_wire(value.clone()));
+        self.state.is_replaced_for_speed = true;
+        let target = show(&target);
+        let text = format!(
+            "{harness} changed the speed option `{id}` to {now}, which the Thread didn't choose. \
+             Stead sets it back to {target} with a new process, before the next message."
+        );
+        self.tell(NoticeLevel::Info, text);
+    }
+
+    /// Keeps the value that the Thread `wanted`, with the reason why it isn't in force, or has the
+    /// Thread take over the one that the Harness changed to by itself.
+    fn keep_or_take_over(
+        &mut self,
+        reported: &mut ReportedModelOption,
+        wanted: Option<HarnessValue>,
+        is_answer: bool,
+        is_changed: bool,
+    ) {
+        let ReportedModelOption {
+            option,
+            value,
+            held_back,
+        } = reported;
+        let (id, now) = (&option.id, show(value));
+        let harness = self.situation.harness;
+        match wanted {
+            Some(wanted) if wanted == *value => {
+                *held_back = None;
+                self.state.noticed.remove(id);
+                return;
+            }
+            Some(_) => {
+                let not_applied = format!("{harness} didn't apply it");
+                // That goes on until the value changes.
+                let is_known = !is_changed && self.state.noticed.get(id) == Some(&not_applied);
+                if held_back.is_none() && (is_answer || is_known) {
+                    *held_back = Some(not_applied);
+                }
+                if let Some(reason) = held_back {
+                    let last = self.state.noticed.insert(id.clone(), reason.clone());
+                    if last.as_ref() != Some(reason) {
+                        let reason = reason.trim_end_matches('.');
+                        let text = format!("The option `{id}` is held back at {now}: {reason}.");
+                        self.tell(NoticeLevel::Warning, text);
+                    }
+                    return;
+                }
+            }
+            None => {
+                self.state.noticed.remove(id);
+                if is_answer || !is_changed || self.situation.chosen.len() >= MAX_MODEL_OPTIONS {
+                    return;
+                }
+            }
+        }
+        let taken = to_wire(value.clone());
+        if check_form(id, Some(&taken)).is_err() {
+            return;
+        }
+        self.state.noticed.remove(id);
+        self.situation.chosen.insert(id.clone(), taken.clone());
+        self.situation.runs_with.insert(id.clone(), taken);
+        if option.is_speed() {
+            let text = format!(
+                "{harness} changed the speed option `{id}` to {now}, and the Thread goes on with that."
+            );
+            self.tell(NoticeLevel::Info, text);
+        }
+    }
+}
+
+/// A value, to show in a sentence.
+fn show(value: &HarnessValue) -> String {
+    match value {
+        HarnessValue::Switch(true) => "on".to_owned(),
+        HarnessValue::Switch(false) => "off".to_owned(),
+        HarnessValue::Choice(text) => format!("{text:?}"),
     }
 }
 

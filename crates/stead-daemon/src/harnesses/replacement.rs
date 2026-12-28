@@ -173,10 +173,33 @@ pub fn agenda(
         waiting: &commands,
     });
     match replacement {
-        Replacement::NotNeeded => {}
-        // What is about the running Turn still has to reach it.
+        // Messages wait while the Harness hasn't answered about the speed that they would run at.
+        Replacement::NotNeeded => {
+            let options = mapping.options();
+            let (holds_prompts, holds_steers) = (options.holds_prompts(), options.holds_steers());
+            let mut holds_one = false;
+            commands.retain(|command| {
+                let is_held = match command.body {
+                    CommandBody::Prompt { .. } => holds_prompts,
+                    CommandBody::Steer { .. } => holds_steers,
+                    // It is for the message before it, which has no Turn yet.
+                    CommandBody::Interrupt => holds_one && !mapping.is_in_turn(),
+                    _ => false,
+                };
+                holds_one |= is_held;
+                !is_held
+            });
+        }
+        // What is about the running Turn still has to reach it, but for a steer while a speed that
+        // the Thread didn't choose is to be set back.
         Replacement::AfterTurn => {
-            commands.retain(|command| !matches!(command.body, CommandBody::Prompt { .. }));
+            let options = mapping.options();
+            let holds_steers = options.holds_steers() || options.is_replaced_for_speed;
+            commands.retain(|command| match command.body {
+                CommandBody::Prompt { .. } => false,
+                CommandBody::Steer { .. } => !holds_steers,
+                _ => true,
+            });
         }
         Replacement::Now | Replacement::Stopped => commands.clear(),
     }

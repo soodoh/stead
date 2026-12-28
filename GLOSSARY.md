@@ -145,7 +145,7 @@ A script that **Steady** runs to do work over time without the user present. It 
 _Avoid_: job, pipeline, automation (when you mean one workflow)
 
 **Run**:
-One execution of a **Workflow**, optionally identified by a key, which keeps the version of the Workflow it started with and survives **Steady** restarting. A failing **Step** pauses it for a later retry, and once retries run out it waits in **Needs you**.
+One execution of a **Workflow**, optionally identified by a key, which keeps the version of the Workflow it started with unless the user moves it to the newest one, and survives **Steady** restarting. An error that the Workflow doesn't handle pauses it for a later retry, and once retries run out it waits in **Needs you**.
 _Avoid_: execution
 
 **Step**:

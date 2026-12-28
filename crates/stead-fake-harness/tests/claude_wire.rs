@@ -10,7 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use stead_fake_harness::{Action, CliOptions, Scenario, TurnSpec, read_stdin_log, run};
+use stead_fake_harness::{
+    Action, CliOptions, ModelOptionSpec, Scenario, TurnSpec, read_stdin_log, run,
+};
 use support::{TempDir, bin, read_ndjson_frames, read_until, spawn_claude_m1, spawn_piped};
 
 #[test]
@@ -128,6 +130,54 @@ fn a_changed_setting_is_the_one_in_force() {
     assert_eq!(answer(plan), json!({"mode": "plan"}));
 
     drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn each_change_of_model_has_its_own_report_of_the_options() {
+    let dir = TempDir::new("model-reports");
+    let scenario_path = dir.path().join("scenario.json");
+    let scenario = Scenario::claude().with_model_options("", vec![ModelOptionSpec::switch("deep")]);
+    scenario.write_to_file(&scenario_path).unwrap();
+    let mut child = Command::new(bin())
+        .args(["-p", "--scenario"])
+        .arg(&scenario_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn stead-fake-harness");
+    let mut stdin = child.stdin.take().unwrap();
+    // All changes come before anything asks which settings apply.
+    let changes = [
+        json!({"autoContinueAtUsageLimit": false}),
+        json!({"effortLevel": "high"}),
+        json!({"model": "small"}),
+        json!({"model": "tiny"}),
+    ];
+    let apply =
+        changes.map(|settings| json!({"subtype": "apply_flag_settings", "settings": settings}));
+    let get = [(); 4].map(|()| json!({"subtype": "get_settings"}));
+    for request in apply.into_iter().chain(get) {
+        let request = json!({"type": "control_request", "request_id": "r", "request": request});
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let told = lines.filter_map(|line| {
+        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let is_answer = message.pointer("/response/response/applied").is_some();
+        let is_report = message["type"] == "stead_model_options";
+        is_answer
+            .then_some("settings")
+            .or(is_report.then_some("options"))
+    });
+    let told: Vec<_> = told.collect();
+    assert_eq!(
+        told,
+        [
+            "settings", "settings", "options", "settings", "options", "settings"
+        ]
+    );
     assert!(child.wait().unwrap().success());
 }
 

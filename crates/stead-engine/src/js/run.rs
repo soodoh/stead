@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use rquickjs::function::Func;
 use rquickjs::{Ctx, Function, Object, Persistent, Value};
@@ -10,13 +11,14 @@ use serde_json::{Value as JsonValue, json};
 
 use super::{
     EngineError, EvalCtx, JsError, ModuleHost, Realm, default_workflows, evaluate_entry,
-    install_stead_module, map_job_error,
+    extract_resume_after, install_stead_module, map_job_error,
 };
 use crate::console::ConsoleLevel;
 use crate::definition::DefinitionError;
+use crate::duration::parse_duration;
 use crate::host::ExecRequest;
-use crate::journal::{CallOutcome, ClockSource};
-use crate::run::RunId;
+use crate::journal::{CallKind, CallOutcome, ClockSource};
+use crate::run::{RunEnd, RunId, RunOutcome};
 
 /// Something for a Run's code to react to.
 pub(crate) enum Event {
@@ -26,23 +28,34 @@ pub(crate) enum Event {
         id: RunId,
         key: Option<String>,
     },
-    /// Calls the Workflow's `onEnd`, if it has one, after the body returned.
-    StartOnEnd { payload: JsonValue, id: RunId },
-    /// Calls a Step's function.
+    /// Calls the Workflow's `onEnd`. The body can't have run in the same context.
+    StartOnEnd {
+        payload: JsonValue,
+        id: RunId,
+        end: RunEnd,
+        names_of_body: Vec<String>,
+    },
+    /// Calls a Step's function, for its first attempt or another one.
     StartStep { name: String },
+    /// Ends an attempt of a Step whose function will run once more.
+    GiveUpAttempt { name: String },
     /// Ends a durable call.
     SettleCall { name: String, outcome: CallOutcome },
     /// Ends a host call.
     SettleHostCall {
         id: u32,
-        result: Result<JsonValue, String>,
+        result: Result<Option<JsonValue>, String>,
     },
 }
 
 /// Something a Run's code did that the engine has to act on.
 pub(crate) enum Request {
     /// It made a durable call. Its name is new in this Run.
-    Call { name: String },
+    Call {
+        name: String,
+        kind: CallKind,
+        retry: Option<RetryPolicy>,
+    },
     /// It made a host call from a Step or `onEnd`.
     HostCall {
         id: u32,
@@ -54,8 +67,27 @@ pub(crate) enum Request {
         name: String,
         result: Result<Option<JsonValue>, Thrown>,
     },
+    /// The body called `stop` or `skip`.
+    EndBody(RunEnd),
     /// The body, or `onEnd`, ended.
     CodeEnded(Result<Option<JsonValue>, Thrown>),
+}
+
+/// How often a failed Step tries again.
+#[derive(Clone, Copy, Deserialize)]
+pub(crate) struct RetryPolicy {
+    /// How many attempts may follow the first.
+    pub(crate) times: u32,
+    /// The wait before the first of them, in milliseconds.
+    backoff: u64,
+}
+
+impl RetryPolicy {
+    /// The wait after this many failed attempts, which doubles each time.
+    pub(crate) fn wait(self, failed: u32) -> Duration {
+        let factor = 2_u64.saturating_pow(failed.saturating_sub(1));
+        Duration::from_millis(self.backoff.saturating_mul(factor))
+    }
 }
 
 /// An error that the body, `onEnd` or a Step's function threw.
@@ -78,11 +110,32 @@ impl From<JsError> for Thrown {
     }
 }
 
-/// A call to the [`WorkflowHost`](crate::WorkflowHost).
+/// A call to the [`WorkflowHost`](crate::WorkflowHost), or to what it shares with other Runs.
 #[derive(Deserialize)]
 #[serde(tag = "call", rename_all = "snake_case")]
 pub(crate) enum HostCall {
     Exec(ExecRequest),
+    /// Reads a Store entry.
+    ReadEntry {
+        key: String,
+    },
+    SetEntry {
+        key: String,
+        value: JsonValue,
+    },
+    RemoveEntry {
+        key: String,
+    },
+    /// Starts a Run, or finds the one that has the key.
+    Start {
+        workflow: String,
+        key: String,
+        payload: JsonValue,
+    },
+    Cancel {
+        run: RunId,
+        reason: String,
+    },
 }
 
 /// Answers what a Run's code does while it runs.
@@ -103,6 +156,16 @@ pub(crate) struct JsRun<H> {
     control: Persistent<Object<'static>>,
     realm: Realm<H>,
     outbox: Rc<RefCell<Vec<Request>>>,
+    /// The Workflow's `resumeAfter`.
+    pub(crate) resume_after: Option<Vec<Duration>>,
+    pub(crate) has_on_end: bool,
+}
+
+/// What [`JsRun::open`] finds.
+struct Opened {
+    control: Persistent<Object<'static>>,
+    resume_after: Option<Vec<Duration>>,
+    has_on_end: bool,
 }
 
 impl<H: ModuleHost + 'static> JsRun<H> {
@@ -123,41 +186,50 @@ impl<H: ModuleHost + 'static> JsRun<H> {
 
         let opened = realm
             .ctx
-            .async_with(
-                async |ctx| -> Result<Persistent<Object<'static>>, EngineError> {
-                    let eval = EvalCtx::new(&ctx, &realm.host, &realm.recorded);
-                    let bridge = eval.catch(create_bridge(&ctx, &realm, &outbox, &observer))?;
-                    let runtime = install_stead_module(&eval, Some(bridge)).await?;
-                    let is_workflow: Function<'_> = eval.catch(runtime.get("isWorkflow"))?;
-                    let control: Object<'_> = eval.catch(runtime.get("control"))?;
+            .async_with(async |ctx| -> Result<Opened, EngineError> {
+                let eval = EvalCtx::new(&ctx, &realm.host, &realm.recorded);
+                let bridge = eval.catch(create_bridge(&ctx, &realm, &outbox, &observer))?;
+                let runtime = install_stead_module(&eval, Some(bridge)).await?;
+                let is_workflow: Function<'_> = eval.catch(runtime.get("isWorkflow"))?;
+                let control: Object<'_> = eval.catch(runtime.get("control"))?;
 
-                    let module = evaluate_entry(&eval, entry_path, source).await?;
-                    for definition in default_workflows(&eval, entry_path, &module, &is_workflow)? {
-                        if eval.catch(definition.get::<_, String>("name"))? == workflow {
-                            let bind: Function<'_> = eval.catch(control.get("bind"))?;
-                            eval.catch(bind.call::<_, ()>((definition,)))?;
-                            return Ok(Persistent::save(&ctx, control));
-                        }
+                let module = evaluate_entry(&eval, entry_path, source).await?;
+                for definition in default_workflows(&eval, entry_path, &module, &is_workflow)? {
+                    if eval.catch(definition.get::<_, String>("name"))? == workflow {
+                        let options: Object<'_> = eval.catch(definition.get("options"))?;
+                        let on_end: Value<'_> = eval.catch(options.get("onEnd"))?;
+                        // `workflow()` has refused what isn't a length of time.
+                        let resume_after = extract_resume_after(&eval, &options)?
+                            .map(|waits| waits.iter().filter_map(|w| parse_duration(w)).collect());
+                        let bind: Function<'_> = eval.catch(control.get("bind"))?;
+                        eval.catch(bind.call::<_, ()>((definition,)))?;
+                        return Ok(Opened {
+                            control: Persistent::save(&ctx, control),
+                            resume_after,
+                            has_on_end: on_end.is_function(),
+                        });
                     }
-                    Err(EngineError::Definition(
-                        DefinitionError::InvalidDefaultExport {
-                            entry: entry_path.to_owned(),
-                            reason: format!("it doesn't export the workflow '{workflow}'"),
-                        },
-                    ))
-                },
-            )
+                }
+                Err(EngineError::Definition(
+                    DefinitionError::InvalidDefaultExport {
+                        entry: entry_path.to_owned(),
+                        reason: format!("it doesn't export the workflow '{workflow}'"),
+                    },
+                ))
+            })
             .await;
-        let control = match opened {
-            Ok(control) => control?,
+        let opened = match opened {
+            Ok(opened) => opened?,
             Err(err) => {
                 return Err(map_job_error(&realm.ctx, err, &realm.host, &realm.recorded).await);
             }
         };
         Ok(Self {
-            control,
+            control: opened.control,
             realm,
             outbox,
+            resume_after: opened.resume_after,
+            has_on_end: opened.has_on_end,
         })
     }
 
@@ -175,11 +247,24 @@ impl<H: ModuleHost + 'static> JsRun<H> {
                     };
                     function("startBody")?.call((payload.to_string(), run.to_string()))
                 }
-                Event::StartOnEnd { payload, id } => {
-                    let end = json!({ "id": id, "outcome": "completed" });
-                    function("startOnEnd")?.call((payload.to_string(), end.to_string()))
+                Event::StartOnEnd {
+                    payload,
+                    id,
+                    end: RunEnd { outcome, reason },
+                    names_of_body,
+                } => {
+                    let end = match reason {
+                        Some(reason) => json!({ "id": id, "outcome": outcome, "reason": reason }),
+                        None => json!({ "id": id, "outcome": outcome }),
+                    };
+                    function("startOnEnd")?.call((
+                        payload.to_string(),
+                        end.to_string(),
+                        names_of_body,
+                    ))
                 }
                 Event::StartStep { name } => function("startStep")?.call((name,)),
+                Event::GiveUpAttempt { name } => function("giveUpAttempt")?.call((name,)),
                 Event::SettleCall { name, outcome } => match outcome {
                     CallOutcome::Done { value } => {
                         function("resolveCall")?.call((name, value.map(|value| value.to_string())))
@@ -189,7 +274,8 @@ impl<H: ModuleHost + 'static> JsRun<H> {
                     }
                 },
                 Event::SettleHostCall { id, result } => match result {
-                    Ok(value) => function("resolveHostCall")?.call((id, value.to_string())),
+                    Ok(value) => function("resolveHostCall")?
+                        .call((id, value.map(|value| value.to_string()))),
                     Err(message) => function("rejectHostCall")?.call((id, message)),
                 },
             };
@@ -297,11 +383,22 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
 
     bridge.set("enter", {
         let unhandled = Rc::clone(&realm.unhandled.0);
-        Func::from(move |step: Option<String>| unhandled.borrow_mut().step = step)
+        Func::from(move |step: Option<String>, ignore: bool| {
+            let mut unhandled = unhandled.borrow_mut();
+            unhandled.step = step;
+            unhandled.ignore = ignore;
+        })
     })?;
     bridge.set("call", {
         let send = send.clone();
-        Func::from(move |name: String| send(Request::Call { name }))
+        Func::from(
+            move |ctx: Ctx<'js>, name: String, kind: String, retry: Option<String>| {
+                let retry = retry.map(|json| from_json(&ctx, &json)).transpose()?;
+                let kind: CallKind = from_name(&ctx, kind)?;
+                send(Request::Call { name, kind, retry });
+                rquickjs::Result::Ok(())
+            },
+        )
     })?;
     bridge.set("callHost", {
         let send = send.clone();
@@ -312,6 +409,16 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
                 rquickjs::Result::Ok(())
             },
         )
+    })?;
+    bridge.set("endBody", {
+        let send = send.clone();
+        Func::from(move |ctx: Ctx<'js>, outcome: String, reason: String| {
+            send(Request::EndBody(RunEnd {
+                outcome: from_name::<RunOutcome>(&ctx, outcome)?,
+                reason: Some(reason),
+            }));
+            rquickjs::Result::Ok(())
+        })
     })?;
     bridge.set("stepReturned", {
         let send = send.clone();
