@@ -2,11 +2,12 @@
 //!
 //! `fixtures/gemini/<version>/<scenario>/` holds the files that `cargo xtask record-harness
 //! gemini <scenario>` recorded, as they were under `.gemini`, and `<scenario>.events.jsonl`
-//! beside it pins what a full read of each of its sessions returns, in the order of their ids. After a deliberate change to the events, rewrite
-//! it with `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and review the diff.
+//! beside it pins what a full read of each of its sessions returns, in the order of their ids, or
+//! why one isn't read. After a deliberate change to the events, rewrite it with
+//! `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and review the diff.
 //!
-//! What the recording doesn't hold, such as a rewind, is written out here in the format that
-//! Gemini CLI writes since 0.65.0.
+//! What the recordings don't hold is written out here in the format that Gemini CLI writes since
+//! 0.65.0.
 
 mod gemini_home;
 mod session_checks;
@@ -23,7 +24,7 @@ use stead_harness::reader::{
 };
 use stead_harness::time::Timestamp;
 
-use crate::gemini_home::{Home, fixtures, snapshot};
+use crate::gemini_home::{Home, VERSION, fixtures, recordings, snapshot};
 
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const SUBAGENT: &str = "00000000-0000-4000-8000-000000000002";
@@ -80,23 +81,195 @@ fn lines(events: &[SessionEvent]) -> Vec<String> {
 }
 
 #[test]
-fn recorded_session_reads_as_pinned() {
+fn recorded_sessions_read_as_pinned() {
     let updated = std::env::var("UPDATE_HARNESS_EVENTS").unwrap_or_default();
-    for version in fs::read_dir(fixtures()).unwrap() {
-        let version = version.unwrap().file_name().into_string().unwrap();
-        let name = format!("{version}/session");
-        let home = Home::recorded_by(&version);
-        let events: String = [SESSION, SUBAGENT]
-            .iter()
-            .flat_map(|session| home.read(session))
-            .map(|event| serde_json::to_string(&event).unwrap() + "\n")
-            .collect();
+    let recordings = recordings();
+    assert!(!recordings.is_empty());
+    for (version, scenario) in recordings {
+        let name = format!("{version}/{scenario}");
+        let home = Home::scenario(&version, &scenario);
+        let mut read = String::new();
+        for session in home.reader().discover().unwrap() {
+            if let Some(reason) = session.flagged {
+                let flagged = json!({ "session_id": session.session_id, "flagged": reason });
+                read += &format!("{flagged}\n");
+                continue;
+            }
+            for event in home.read(session.session_id.as_str()) {
+                read += &(serde_json::to_string(&event).unwrap() + "\n");
+            }
+        }
         let pinned = fixtures().join(format!("{name}.events.jsonl"));
         if updated == name {
-            fs::write(&pinned, &events).unwrap();
+            fs::write(&pinned, &read).unwrap();
         }
-        assert_eq!(events, fs::read_to_string(&pinned).unwrap(), "{name}");
+        assert_eq!(read, fs::read_to_string(&pinned).unwrap(), "{name}");
     }
+}
+
+const HERON: [&str; 2] = [
+    "user Name a bird that stands still in shallow water.",
+    "gemini A heron.",
+];
+const SWIFT: [&str; 2] = [
+    "user Name a bird that sleeps on the wing.",
+    "gemini A swift.",
+];
+const CUCKOO: [&str; 2] = [
+    "user Name a bird that lays its eggs in other nests.",
+    "gemini A cuckoo.",
+];
+const TERN: [&str; 2] = [
+    "user Name a bird that flies from pole to pole.",
+    "gemini An arctic tern.",
+];
+
+const WREN: [&str; 2] = [
+    "user Name a small bird that sings loudly.",
+    "gemini A wren.",
+];
+
+/// The log of a recorded session, record by record.
+fn log_of(home: &Home, session: &str) -> Vec<Value> {
+    let files = snapshot(home.path()).into_iter();
+    files
+        .filter(|(path, _)| path.extension().is_some_and(|it| it == "jsonl"))
+        .map(|(_, (contents, _))| {
+            let lines = std::str::from_utf8(&contents).unwrap().lines();
+            let records = lines.map(|line| serde_json::from_str(line).unwrap());
+            records.collect::<Vec<Value>>()
+        })
+        .find(|log| log[0]["sessionId"] == session)
+        .unwrap()
+}
+
+/// What a logged message says, as [`said`] has it.
+fn logged_line(message: &Value) -> String {
+    let content = &message["content"];
+    let text = content.as_str().or(content[0]["text"].as_str()).unwrap();
+    format!("{} {text}", message["type"].as_str().unwrap())
+}
+
+/// What happened in a recorded session, by what its scenario in `xtask/src/record/gemini.rs` did.
+struct Happened<'a> {
+    session: &'a str,
+    /// The Turns that are part of the conversation, in order, as a prompt and its reply. Every
+    /// one of them completed.
+    told: &'a [[&'a str; 2]],
+    /// What the user or Gemini CLI took back.
+    taken_back: &'a [&'a str],
+}
+
+impl Happened<'_> {
+    /// Asserts that the reader tells this, and that the log holds what it leaves out.
+    fn assert_read(&self, home: &Home) {
+        let events = home.read(self.session);
+        assert_eq!(said(&events), self.told.as_flattened());
+        let completed = vec![TurnOutcome::Completed; self.told.len()];
+        assert_eq!(outcomes(&events), completed);
+
+        let log = log_of(home, self.session);
+        let messages = log.iter().filter(|record| record["id"].is_string());
+        let logged: Vec<String> = messages.map(logged_line).collect();
+        for line in self.taken_back {
+            assert!(logged.iter().any(|logged| logged == line), "{line}");
+        }
+    }
+
+    /// Asserts that the reader says it doesn't support the session, rather than read it wrong.
+    /// What it would have to tell is checked against the messages that loading the checkpoint left
+    /// in the log: the Turns in `told` but the first `summarized`, for which the summary stands.
+    fn assert_unsupported(&self, home: &Home, summarized: usize) {
+        assert_flagged_for_checkpoint(home, self.session, self.session);
+
+        let log = log_of(home, self.session);
+        let patches = log
+            .iter()
+            .filter_map(|record| record["$patch"]["removeIds"].as_array());
+        let removed: Vec<&Value> = patches.flatten().collect();
+        let messages = log
+            .iter()
+            .filter(|record| record["type"] == "user" || record["type"] == "gemini");
+        let (gone, left): (Vec<&Value>, Vec<&Value>) =
+            messages.partition(|message| removed.contains(&&message["id"]));
+        let [gone, left] =
+            [gone, left].map(|messages| messages.into_iter().map(logged_line).collect::<Vec<_>>());
+        // The first two are the environment message, which holds the summary, and its answer.
+        assert!(left[0].starts_with("user <session_context>"), "{left:?}");
+        assert_eq!(left[1], format!("gemini {ANSWER}"));
+        assert_eq!(left[2..], *self.told[summarized..].as_flattened());
+        for line in self.taken_back {
+            assert!(gone.iter().any(|gone| gone == line), "{line}");
+        }
+        // No request failed, so every Turn completed.
+        assert!(log.iter().all(|record| record["type"] != "error"));
+    }
+}
+
+#[test]
+fn a_recorded_rewind_takes_back_a_prompt_from_before_the_compression() {
+    let home = Home::scenario(VERSION, "compression-rewind");
+    // The compression summarized the first Turn and kept a copy of the second, to which the
+    // rewind went.
+    let session = Happened {
+        session: SESSION,
+        told: &[HERON, CUCKOO],
+        taken_back: &SWIFT,
+    };
+    session.assert_read(&home);
+}
+
+#[test]
+fn a_recorded_request_that_failed_is_taken_back_and_its_prompt_read_once() {
+    let home = Home::scenario(VERSION, "failed-request");
+    // The first Turn of the second prompt ended with an error and was taken back whole, so only
+    // the one that answered it is told.
+    let session = Happened {
+        session: SESSION,
+        told: &[HERON, SWIFT],
+        taken_back: &SWIFT[..1],
+    };
+    session.assert_read(&home);
+
+    let log = log_of(&home, SESSION);
+    let errors = log.iter().filter(|record| record["type"] == "error");
+    assert_eq!(errors.count(), 1);
+    let prompts = log
+        .iter()
+        .filter(|record| record["type"] == "user" && logged_line(record) == SWIFT[0]);
+    assert_eq!(prompts.count(), 2);
+}
+
+#[test]
+fn a_recorded_checkpoint_loaded_in_a_fresh_session_leaves_the_one_that_saved_it_readable() {
+    let home = Home::scenario(VERSION, "checkpoint-fresh-session");
+    let saved = Happened {
+        session: SESSION,
+        told: &[HERON, SWIFT],
+        taken_back: &[],
+    };
+    saved.assert_read(&home);
+
+    // The checkpoint holds a summary of the first Turn, which only the other session tells, and
+    // a copy of the second.
+    let loaded = Happened {
+        session: "00000000-0000-4000-8000-000000000012",
+        told: &[SWIFT, CUCKOO],
+        taken_back: &[],
+    };
+    loaded.assert_unsupported(&home, 0);
+}
+
+#[test]
+fn a_recorded_checkpoint_loaded_in_the_session_that_saved_it_is_reported_as_unsupported() {
+    let home = Home::scenario(VERSION, "checkpoint-same-session");
+    // Loading it took back what was said since it was saved.
+    let session = Happened {
+        session: SESSION,
+        told: &[HERON, SWIFT, WREN],
+        taken_back: &[CUCKOO, TERN].concat(),
+    };
+    session.assert_unsupported(&home, 1);
 }
 
 #[test]
@@ -2496,17 +2669,23 @@ fn loaded(checkpoint: &[Value], removed: &[&str]) -> Vec<Value> {
 fn assert_loaded_checkpoint(log: &[Value], case: &str) {
     let home = Home::new();
     home.log("work/chats/session-a.jsonl", log);
+    assert_eq!(home.reader().discover().unwrap().len(), 1, "{case}");
+    assert_flagged_for_checkpoint(&home, "a", case);
+}
 
+/// Asserts that `session` is flagged as unsupported, for its checkpoint, and never read.
+fn assert_flagged_for_checkpoint(home: &Home, session: &str, case: &str) {
+    let id = NativeSessionId::new(session);
     let found = home.reader().discover().unwrap();
 
-    let [session] = &found[..] else {
+    let Some(session) = found.iter().find(|found| found.session_id == id) else {
         panic!("{case}: {found:#?}");
     };
     let Some(FlagReason::Unsupported { detail }) = &session.flagged else {
         panic!("{case}: {:?}", session.flagged);
     };
     assert!(detail.contains("checkpoint"), "{case}: {detail}");
-    let error = home.reader().read(&NativeSessionId::new("a"), None);
+    let error = home.reader().read(&id, None);
     assert!(
         matches!(
             error,
