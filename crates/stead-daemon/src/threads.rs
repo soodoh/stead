@@ -79,7 +79,7 @@ pub fn check(
             title
                 .and_then(|it| check_text(it, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle))
                 .or_else(|| {
-                    let options = options.clone().unwrap_or_default();
+                    let options = options.as_deref().cloned().unwrap_or_default();
                     options::check_for_new_thread(options, project_path, profiles).err()
                 })
         }

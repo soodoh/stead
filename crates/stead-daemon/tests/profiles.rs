@@ -73,7 +73,7 @@ fn refused_new(client: &Client, options: ThreadOptions) -> ErrorCode {
     let request = client.request(RequestBody::ThreadCreate {
         cwd: "/".to_owned(),
         title: None,
-        options: Some(options),
+        options: Some(Box::new(options)),
         workspace: None,
     });
     refusal(outcome(client, request))

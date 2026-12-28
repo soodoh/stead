@@ -126,7 +126,7 @@ fn request_new(client: &Client, options: ThreadOptions) -> RequestId {
     client.request(RequestBody::ThreadCreate {
         cwd: "/".to_owned(),
         title: None,
-        options: Some(options),
+        options: Some(Box::new(options)),
         workspace: None,
     })
 }
@@ -401,7 +401,7 @@ fn an_option_or_value_that_is_not_on_offer_is_refused_with_the_valid_ones() {
 #[test]
 fn a_value_takes_the_form_that_its_option_has() {
     let home = Home::new();
-    install(&home, &offers_all(&["One"]), "");
+    let harness = install(&home, &offers_all(&["One"]), "");
     let _steady = home.start(options(&home));
     // The text sets the switch, and is the value of the choice.
     let words = [("deep", text("true")), ("style", text("true"))];
@@ -428,11 +428,20 @@ fn a_value_takes_the_form_that_its_option_has() {
     Record::of(&home, &thread).wait_for(&[
         "fast=false",
         r#"tier="standard""#,
-        "deep=false",
+        "deep=true",
         r#"style="true""#,
     ]);
-    // The session has said that one of them is a switch.
+    // The session has said that one of them is a switch, and it was set as one.
     assert_eq!(chosen(&thread.thread()), known);
+    assert_eq!(
+        received(&harness),
+        [
+            "initialize",
+            "set_model_option deep=true",
+            r#"set_model_option style="true""#,
+            "Go",
+        ]
+    );
 }
 
 #[test]
@@ -778,7 +787,7 @@ impl Requests for Unwatched {
             RequestBody::ThreadCreate { cwd, options, .. } => {
                 let new = NewThread {
                     cwd,
-                    options: options.unwrap_or_default(),
+                    options: options.map(|it| *it).unwrap_or_default(),
                     defaults: NewThreadDefaults::WithoutSpeed,
                     ..NewThread::default()
                 };

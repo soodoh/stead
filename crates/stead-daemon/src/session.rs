@@ -110,7 +110,7 @@ impl Requests for SteadyRequests {
                 NewThread {
                     cwd,
                     title,
-                    options: options.unwrap_or_default(),
+                    options: options.map(|it| *it).unwrap_or_default(),
                     defaults: NewThreadDefaults::All,
                 },
                 repo,

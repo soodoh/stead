@@ -210,7 +210,7 @@ fn fake() -> String {
             frozen: &[Frozen {
                 file: "v1.json",
                 open_requests: &["r-approval"],
-                held_commands: &[],
+                held_commands: &["c-option", "c-prompt"],
             }],
             migrate: |_| {},
         })

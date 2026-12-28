@@ -1256,7 +1256,7 @@ fn delegated_with(home: &Home, parent: &Follower, options: Option<ThreadOptions>
     let request = client.request(RequestBody::ThreadCreate {
         cwd: "/".to_owned(),
         title: Some(parent.thread_id.to_string()),
-        options,
+        options: options.map(Box::new),
         workspace: None,
     });
     match outcome(&client, request) {

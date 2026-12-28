@@ -150,7 +150,7 @@ impl Follower {
         let request = client.request(RequestBody::ThreadCreate {
             cwd: "/".to_owned(),
             title: None,
-            options,
+            options: options.map(Box::new),
             workspace: None,
         });
         match outcome(&client, request) {

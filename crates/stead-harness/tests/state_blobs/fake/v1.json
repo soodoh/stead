@@ -3,7 +3,7 @@
 	"adapter_id": "fake",
 	"state_version": 1,
 	"payload": {
-		"kind": "live",
+		"kind": "unknown",
 		"claude": {
 			"session_id": "92f49b02-96ed-4b03-bedf-f4a0a01f89ec",
 			"session_started": false,
@@ -108,24 +108,28 @@
 			"text": "{\"type\":\"sys",
 			"rest": []
 		},
-		"requests_sent": 1,
-		"pending_requests": ["stead-option-1"],
-		"outputs": [
+		"requests_sent": 0,
+		"pending_requests": [],
+		"offered": null,
+		"waiting": [
 			{
-				"type": "write_bytes",
-				"command_id": "c-option",
-				"bytes": [
-					123, 34, 116, 121, 112, 101, 34, 58, 34, 99, 111, 110, 116, 114, 111,
-					108, 95, 114, 101, 113, 117, 101, 115, 116, 34, 44, 34, 114, 101, 113,
-					117, 101, 115, 116, 95, 105, 100, 34, 58, 34, 115, 116, 101, 97, 100,
-					45, 111, 112, 116, 105, 111, 110, 45, 49, 34, 44, 34, 114, 101, 113,
-					117, 101, 115, 116, 34, 58, 123, 34, 115, 117, 98, 116, 121, 112, 101,
-					34, 58, 34, 115, 101, 116, 95, 109, 111, 100, 101, 108, 95, 111, 112,
-					116, 105, 111, 110, 34, 44, 34, 111, 112, 116, 105, 111, 110, 34, 58,
-					34, 102, 97, 115, 116, 34, 44, 34, 118, 97, 108, 117, 101, 34, 58,
-					116, 114, 117, 101, 125, 125, 10
-				]
+				"id": "c-option",
+				"type": "set_model_option",
+				"option": "fast",
+				"value": true
 			},
+			{
+				"id": "c-prompt",
+				"type": "prompt",
+				"content": [
+					{
+						"type": "text",
+						"text": "Go"
+					}
+				]
+			}
+		],
+		"outputs": [
 			{
 				"type": "event",
 				"event": {
@@ -146,21 +150,6 @@
 							"id": "deny",
 							"kind": "deny_once",
 							"label": "Deny"
-						}
-					]
-				}
-			},
-			{
-				"type": "event",
-				"event": {
-					"type": "model_options_changed",
-					"options": [
-						{
-							"id": "fast",
-							"name": "Fast",
-							"description": "",
-							"category": "speed",
-							"value": false
 						}
 					]
 				}

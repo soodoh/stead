@@ -171,8 +171,9 @@ pub enum RequestBody {
         title: Option<String>,
         /// What it runs on. Steady's settings say what it is where this doesn't, and without
         /// them it is the Claude profile at full access.
+        // Boxed, as `workspace` is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        options: Option<ThreadOptions>,
+        options: Option<Box<ThreadOptions>>,
         /// Where it works. Without this, `threads.default_workspace` decides for a `cwd` in a
         /// Project's own checkout, and a Thread works in any other `cwd` itself.
         // Boxed, so that not every request and frame is as large as one that has it.

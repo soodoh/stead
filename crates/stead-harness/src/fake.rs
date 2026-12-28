@@ -73,6 +73,11 @@ pub struct FakeAdapter {
     requests_sent: u64,
     /// The requests that have no answer yet.
     pending_requests: BTreeSet<String>,
+    /// The options that the session last offered.
+    offered: Option<Vec<ModelOption>>,
+    /// The first option set before the session offered any, whose type nobody knows, and every
+    /// command after it.
+    waiting: Vec<Command>,
     outputs: VecDeque<AdapterOutput>,
 }
 
@@ -92,6 +97,8 @@ impl FakeAdapter {
             lines: LineBuffer::default(),
             requests_sent: 0,
             pending_requests: BTreeSet::new(),
+            offered: None,
+            waiting: Vec::new(),
             outputs: VecDeque::new(),
         };
         adapter.take_outputs();
@@ -116,7 +123,11 @@ impl FakeAdapter {
         if message["type"] == "stead_model_options" {
             let options = Vec::<ReportedModelOption>::deserialize(&message["options"])
                 .expect("a scenario has options that can be read");
+            self.offered = Some(options.iter().map(|it| it.option.clone()).collect());
             self.emit(EventKind::ModelOptionsChanged { options });
+            for command in std::mem::take(&mut self.waiting) {
+                self.handle_command(command);
+            }
             return;
         }
         let answers = message["response"]["request_id"].as_str();
@@ -223,11 +234,23 @@ impl Adapter for FakeAdapter {
     }
 
     fn handle_command(&mut self, command: Command) {
+        let sets_unknown = self.kind == Kind::Unknown
+            && self.offered.is_none()
+            && matches!(command.body, CommandBody::SetModelOption { .. });
+        if sets_unknown || !self.waiting.is_empty() {
+            self.waiting.push(command);
+            return;
+        }
         let CommandBody::SetModelOption { option, value } = command.body else {
             self.claude.handle_command(command);
             self.take_outputs();
             return;
         };
+        let mut offered = self.offered.iter().flatten();
+        let known = offered.find(|offered| offered.id == option);
+        let value = known
+            .and_then(|known| known.accept(&value))
+            .unwrap_or(value);
         self.requests_sent += 1;
         let request_id = format!("stead-option-{}", self.requests_sent);
         let request: Value = json!({
@@ -242,7 +265,12 @@ impl Adapter for FakeAdapter {
     }
 
     fn held_commands(&self) -> Vec<CommandId> {
-        self.claude.held_commands()
+        let waiting = self.waiting.iter().map(|command| command.id.clone());
+        self.claude
+            .held_commands()
+            .into_iter()
+            .chain(waiting)
+            .collect()
     }
 
     fn has_saved_session(&self) -> bool {

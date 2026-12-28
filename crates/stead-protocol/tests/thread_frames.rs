@@ -78,7 +78,7 @@ fn thread_options_leave_out_what_they_do_not_choose() {
         RequestBody::ThreadCreate {
             cwd: "/".to_owned(),
             title: None,
-            options: Some(options.clone()),
+            options: Some(Box::new(options.clone())),
             workspace: None,
         },
         json!({ "type": "thread_create", "cwd": "/", "options": golden }),
