@@ -633,7 +633,7 @@ impl RequestHandler for SteadyCore {
                 return outcome;
             }
             if projects::answers(&body) {
-                let outcome = projects::answer(&self.database, body, now);
+                let outcome = projects::answer(&self.database, body, now, &self.upgrader);
                 return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
             }
             let outcome = self
