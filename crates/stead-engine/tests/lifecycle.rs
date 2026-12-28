@@ -263,7 +263,11 @@ async fn a_step_that_backed_off_beside_a_failure_is_retried_with_it() {
     let id = steady.start(&folder, json!(null)).await;
     {
         let mut drive = pin!(steady.engine.drive(&id));
-        assert_waits(drive.as_mut());
+        // "b" backs off by the time that "a" fails.
+        for _ in 0..8 {
+            assert_waits(drive.as_mut());
+        }
+        assert!(steady.call(&id, "a").await.settled.is_some());
         steady.host.advance(Duration::from_secs(1));
         assert_eq!(drive.await, Ok(RunState::Paused));
     }
