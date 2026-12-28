@@ -694,6 +694,38 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 		expect(decodeItem({ ...question, blocking: "no" })).toBeUndefined();
 	});
 
+	test("a user message is the user's unless it names Stead as its sender", () => {
+		const message = {
+			id: "a",
+			session_index: 0,
+			origin: "live",
+			type: "user_message",
+			text: "Hi",
+			attachments: [],
+		};
+		const from = (sender: unknown) => decodeItem({ ...message, sender });
+		const reason = { type: "interrupted_turn" };
+
+		expect(decodeItem(message)).not.toHaveProperty("sender");
+		expect(from(null)).not.toHaveProperty("sender");
+		expect(from({ type: "stead", reasons: [] })).toMatchObject({
+			sender: { type: "stead", reasons: [] },
+		});
+		// Rust leaves out an empty list too.
+		expect(
+			from({ type: "stead", reasons: [{ ...reason, threads: [] }] }),
+		).toMatchObject({ sender: { type: "stead", reasons: [reason] } });
+		for (const malformed of [
+			"stead",
+			{ type: "somebody", reasons: [] },
+			{ type: "stead" },
+			{ type: "stead", reasons: ["interrupted_turn"] },
+			{ type: "stead", reasons: [{ ...reason, threads: [1] }] },
+		]) {
+			expect(from(malformed), JSON.stringify(malformed)).toBeUndefined();
+		}
+	});
+
 	test("rejects malformed values nested in questions, todos, and M2 patches", () => {
 		const common = { id: "a", session_index: 0, origin: "live" };
 		const prompt = {

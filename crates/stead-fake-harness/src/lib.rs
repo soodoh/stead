@@ -19,6 +19,7 @@ pub use log::{StdinFrameKind, StdinLogEntry, read_stdin_log};
 pub use scenario::{
     AcpConfigSpec, Action, ApprovalSpec, BurstSpec, DEFAULT_ACP_VERSION, DEFAULT_CLAUDE_MODEL,
     DEFAULT_CLAUDE_VERSION, DEFAULT_PI_MODEL, DEFAULT_PI_PROVIDER, DEFAULT_PI_VERSION, DialogSpec,
-    HoldSpec, InitializeSpec, McpCallSpec, PiConfigSpec, PlanEntrySpec, Scenario, SignInSpec,
-    SubagentSpec, TurnOutcomeSpec, TurnResultSpec, TurnSpec, TurnUsageSpec, WireProtocol,
+    HoldSpec, InitializeSpec, McpCallSpec, PiConfigSpec, PiExtensionCompaction, PlanEntrySpec,
+    Scenario, SignInSpec, SubagentSpec, TurnOutcomeSpec, TurnResultSpec, TurnSpec, TurnUsageSpec,
+    WireProtocol,
 };
