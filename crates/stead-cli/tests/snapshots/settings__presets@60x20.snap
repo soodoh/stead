@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"╭ Preset ──────────────────────────────────────────────────╮"
+"│ Sets thinking, tools, output, subagents, messages and    │"
+"│ finished at once.                                        │"
+"│                                                          │"
+"│› ( ) default  How Stead comes.                           │"
+"│  ( ) panel  Output has a box above the composer.         │"
+"│  ( ) full  Everything shows, and nothing folds.          │"
+"│  ( ) zen  Only the final replies.                        │"
+"╰ Enter saves · Esc cancels ───────────────────────────────╯"
+"┃     ● thinking                        show · config.toml  "
+"┃       tools                              group · default  "
+"┃       output                            inline · default  "
+"┃     ● output_lines                       8 · config.toml  "
+"┃       subagents                           rows · default  "
+"┃       messages                            show · default  "
+"┃       finished                            fold · default  "
+"┃       motion                              full · default  "
+"┃   Enter choose · Tab next tab                             "
+" stead  ● local                                     F1 keys "
