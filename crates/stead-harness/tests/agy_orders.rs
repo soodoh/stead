@@ -257,8 +257,8 @@ enum Defect {
     /// Found and reported there too: the adapter takes a message from the session's own agent to a
     /// stopped nested Subagent for the start of a run.
     MessageToStopped,
-    /// Found with this test, and reported as "agy: a stop drops the answer of a nested Subagent that
-    /// Stead reads only after the stop".
+    /// <https://github.com/soodoh/stead/issues/830>: a stop drops the answer of a nested Subagent that
+    /// Stead reads only after the stop, also if only a transcript tells of the stop.
     NestedAnswerAfterStop,
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
