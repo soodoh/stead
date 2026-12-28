@@ -9,7 +9,7 @@ use jiff::civil::{Date, Time, Weekday as JiffWeekday};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use serde_json::{Value, json};
 
-use crate::controls::{new_run, newest_source, put_new_run, workflow_concurrency};
+use crate::controls::{new_run, newest_workflow, put_new_run};
 use crate::definition::TriggerSpec;
 use crate::duration::parse_duration;
 use crate::engine::{Engine, RunError};
@@ -703,12 +703,11 @@ impl<H: WorkflowHost + 'static> Engine<H> {
 
         let mut planned_fires = Vec::with_capacity(planned.to_fire.len());
         for fire in planned.to_fire {
-            let Some(source) = newest_source(&folder, &fire.workflow) else {
+            let Some(target) = newest_workflow(&folder, &fire.workflow) else {
                 continue;
             };
-            let concurrency = workflow_concurrency(&folder, &fire.workflow);
             let run_id = self.host.new_run_id();
-            planned_fires.push((fire, run_id, source, concurrency));
+            planned_fires.push((fire, run_id, target));
         }
 
         let started = self
@@ -729,7 +728,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                     }
                 }
                 let mut started = Vec::new();
-                for (fire, run_id, source, concurrency) in planned_fires {
+                for (fire, run_id, target) in planned_fires {
                     let key = (fire.workflow.clone(), fire.trigger.clone());
                     if current.get(&key).copied() != Some(fire.expected_armed_at) {
                         continue;
@@ -740,8 +739,8 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                         key: Some(fire.key),
                         payload: fire.payload,
                     };
-                    let run = new_run(new, &source, now);
-                    let put = put_new_run(tx, run, &source, concurrency)?;
+                    let run = new_run(new, &target.source, now);
+                    let put = put_new_run(tx, run, &target)?;
                     tx.put_timer(&Timer {
                         target: trigger_target(fire.workflow, fire.trigger),
                         due_at: fire.next_due_at,

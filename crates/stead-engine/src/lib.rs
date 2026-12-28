@@ -18,6 +18,7 @@ mod live;
 mod load;
 mod memory;
 mod modules;
+mod queues;
 mod run;
 mod schema;
 mod strip;

@@ -117,6 +117,10 @@ pub struct CallRecord {
     /// When a durable timer call is due, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at: Option<i64>,
+    /// Its place in the Run's event order when a `within` Pool place was acquired, so replay
+    /// starts its body at the exact point it entered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_order: Option<u64>,
     /// The failed attempts that others followed, or will follow, because of its `retry`. The failure
     /// of the last one is in `settled`.
     pub retrying: Option<Retrying>,

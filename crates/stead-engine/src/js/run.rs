@@ -55,7 +55,12 @@ pub(crate) enum Event {
 /// Something a Run's code did that the engine has to act on.
 pub(crate) enum Request {
     /// It made a durable call. Its name is new in this Run.
-    Call { name: String, spec: CallSpec },
+    Call {
+        name: String,
+        spec: CallSpec,
+        /// Enclosing `within` Pool names active when this call was made, outer to inner.
+        pools: Vec<String>,
+    },
     /// It made a host call from a Step or `onEnd`.
     HostCall {
         id: u32,
@@ -436,7 +441,11 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
     bridge.set("call", {
         let send = send.clone();
         Func::from(
-            move |ctx: Ctx<'js>, name: String, kind: String, options: Option<String>| {
+            move |ctx: Ctx<'js>,
+                  name: String,
+                  kind: String,
+                  options: Option<String>,
+                  pools: Vec<String>| {
                 let kind: CallKind = from_name(&ctx, kind)?;
                 let spec = match kind {
                     CallKind::Step => CallSpec::Step {
@@ -470,7 +479,7 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
                         CallSpec::Pool { limit: opts.limit }
                     }
                 };
-                send(Request::Call { name, spec });
+                send(Request::Call { name, spec, pools });
                 rquickjs::Result::Ok(())
             },
         )

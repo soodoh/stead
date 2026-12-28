@@ -612,7 +612,7 @@ async fn within_releases_pool_on_pause_and_held_and_requeues_in_fifo_on_resume()
     let held_folder = load_with(
         "resumeAfter: []",
         r#"
-        return await within("lock", { limit: 1 }, async () => {
+        return await within("deploy", { limit: 1 }, async () => {
             await step("s1", { returns: s.string() }, async () =>
                 (await exec("print", [`${payload}:s1`])).stdout,
             );
@@ -636,21 +636,21 @@ async fn within_releases_pool_on_pause_and_held_and_requeues_in_fifo_on_resume()
     assert_waits(dh2.as_mut());
     assert_eq!(steady.printed(), ["h1:s1"]);
 
-    // h1 wakes, hits fail, transitions to Held, and releases "lock" so h2 can proceed!
+    // h1 wakes, hits fail, transitions to Held, and releases "deploy" so h2 can proceed!
     steady.host.advance(Duration::from_mins(1));
     assert_eq!(dh1.await, Ok(RunState::Held));
     assert_eq!(dh2.await, Ok(RunState::Completed));
     assert_eq!(steady.run(&h2).await.result, Some(json!("h2-ok")));
-    assert!(pool_places(&steady, "lock").await.is_empty());
+    assert!(pool_places(&steady, "deploy").await.is_empty());
 
-    // Resuming held h1 re-acquires "lock" and completes once fixed.
+    // Resuming held h1 re-acquires "deploy" and completes once fixed.
     steady
         .host
         .script_exec(|request| async move { Ok(common::printed(&request.args.join(" "))) });
     steady.engine.resume(&h1).await.unwrap();
     assert_eq!(steady.engine.drive(&h1).await, Ok(RunState::Completed));
     assert_eq!(steady.run(&h1).await.result, Some(json!("h1:fail")));
-    assert!(pool_places(&steady, "lock").await.is_empty());
+    assert!(pool_places(&steady, "deploy").await.is_empty());
 }
 
 #[tokio::test]
@@ -1009,13 +1009,7 @@ async fn workflow_concurrency_releases_slot_on_held_and_cancel_and_requeues_in_f
         Ok(common::printed(&arg))
     });
     let folder = load_with(
-        r#"concurrency: 1, resumeAfter: [], async onEnd(payload: any, end: any) {
-            if (end.outcome === "cancelled") {
-                await step("cancel-end", { returns: s.string() }, async () =>
-                    (await exec("print", [`${payload}:cancelled`])).stdout,
-                );
-            }
-        }"#,
+        "concurrency: 1, resumeAfter: []",
         r#"
         if (payload === "r2") {
             await step("r2-start", { returns: s.string() }, async () =>
@@ -1084,13 +1078,13 @@ async fn workflow_concurrency_releases_slot_on_held_and_cancel_and_requeues_in_f
         ]
     );
 
-    // Cancel queued r3 -> leaves the queue immediately and runs onEnd without waiting for r2!
+    // Cancel queued r3 (no onEnd) -> leaves the queue and finishes Cancelled without waiting for r2!
     assert_eq!(
         steady.engine.cancel(&r3, "not needed").await,
         Ok(RunState::Running)
     );
     assert_eq!(d3.await, Ok(RunState::Cancelled));
-    assert_eq!(steady.printed(), ["r1:work", "r2:start", "r3:cancelled"]);
+    assert_eq!(steady.printed(), ["r1:work", "r2:start"]);
 
     // r2 finishes -> r4 acquires ahead of r1 -> r4 finishes -> r1 acquires and completes!
     steady.host.advance(Duration::from_mins(5));
@@ -1100,7 +1094,7 @@ async fn workflow_concurrency_releases_slot_on_held_and_cancel_and_requeues_in_f
     assert_eq!(d1_resume.await, Ok(RunState::Completed));
     assert_eq!(
         steady.printed(),
-        ["r1:work", "r2:start", "r3:cancelled", "r4:work", "r1:work"]
+        ["r1:work", "r2:start", "r4:work", "r1:work"]
     );
     assert!(concurrency_places(&steady, "example").await.is_empty());
 }
@@ -1482,4 +1476,253 @@ async fn sleep_within_concurrency_and_metadata_compose_across_restarts() {
     );
     assert_eq!(steady.run(&r2).await.title.as_deref(), Some("Working 2"));
     assert!(concurrency_places(&steady, "example").await.is_empty());
+}
+
+#[tokio::test]
+async fn resumed_on_end_respects_workflow_concurrency_cap() {
+    let steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "r1:cleanup" {
+            return Err(stead_engine::HostError::new("cleanup failed"));
+        }
+        Ok(common::printed(&arg))
+    });
+    let folder = load_with(
+        r#"concurrency: 1, resumeAfter: [], async onEnd(payload: any) {
+            await step("cleanup", { returns: s.string() }, async () =>
+                (await exec("print", [`${payload}:cleanup`])).stdout,
+            );
+        }"#,
+        r#"
+        if (payload === "r2") {
+            await step("r2-work", { returns: s.string() }, async () =>
+                (await exec("print", ["r2:work"])).stdout,
+            );
+            await sleep("hold", "5 minutes");
+        }
+        return payload;
+        "#,
+    )
+    .await;
+
+    let r1 = start_run(&steady, &folder, "r1", json!("r1")).await;
+    let r2 = start_run(&steady, &folder, "r2", json!("r2")).await;
+
+    // r1's body succeeds, then its onEnd fails -> Held -> releases concurrency slot for r2.
+    assert_eq!(steady.engine.drive(&r1).await, Ok(RunState::Held));
+    let mut d2 = pin!(steady.engine.drive(&r2));
+    assert_waits(d2.as_mut());
+    assert_eq!(steady.printed(), ["r1:cleanup", "r2:work"]);
+
+    // Fix cleanup and resume r1 while r2 holds the concurrency: 1 slot.
+    // r1's resumed onEnd MUST wait for r2 instead of running concurrently!
+    steady
+        .host
+        .script_exec(|request| async move { Ok(common::printed(&request.args.join(" "))) });
+    steady.engine.resume(&r1).await.unwrap();
+    let mut d1_resume = pin!(steady.engine.drive(&r1));
+    assert_waits(d1_resume.as_mut());
+    assert_eq!(steady.run(&r1).await.state, RunState::Waiting);
+    assert_eq!(steady.printed(), ["r1:cleanup", "r2:work"]);
+
+    // Once r2 completes (body + onEnd), r1 acquires the slot and finishes onEnd!
+    steady.host.advance(Duration::from_mins(5));
+    assert_eq!(d2.await, Ok(RunState::Completed));
+    assert_eq!(d1_resume.await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.printed(),
+        ["r1:cleanup", "r2:work", "r2:cleanup", "r1:cleanup"]
+    );
+    assert!(concurrency_places(&steady, "example").await.is_empty());
+}
+
+#[tokio::test]
+async fn replaying_concurrent_settled_within_preserves_clock_and_metadata_order() {
+    let mut steady = Steady::new();
+    let folder = load_with(
+        "",
+        r#"
+        if (payload === "blocker") {
+            return await within("shared", { limit: 1 }, async () => {
+                await sleep("block", "1 minute");
+                return "unblocked";
+            });
+        }
+        let observed = "";
+        await Promise.all([
+            step("first", { returns: s.string() }, async () =>
+                (await exec("print", ["first"])).stdout,
+            ).then((v) => { observed = v; }),
+            within("shared", { limit: 1 }, async () => {
+                const now = Date.now();
+                await title(`at-${now}-${observed}`);
+                return await step("inside", { returns: s.string() }, async () =>
+                    (await exec("print", [`${now}:${observed}`])).stdout,
+                );
+            }),
+        ]);
+        return await step("after", { returns: s.string() }, async () =>
+            (await exec("print", ["after"])).stdout,
+        );
+        "#,
+    )
+    .await;
+
+    let blocker = start_run(&steady, &folder, "blocker", json!("blocker")).await;
+    let runner = start_run(&steady, &folder, "runner", json!("runner")).await;
+
+    {
+        let mut db = pin!(steady.engine.drive(&blocker));
+        let mut dr = pin!(steady.engine.drive(&runner));
+        // blocker holds "shared" during its 1m sleep.
+        assert_waits(db.as_mut());
+        // runner finishes step("first") immediately (setting `observed = "first"` and `after = "first"`),
+        // while `within("shared")` queues behind blocker!
+        assert_waits(dr.as_mut());
+        assert_eq!(steady.printed(), ["first"]);
+
+        // Now advance 1m: blocker finishes and releases "shared".
+        // Hang runner on step("after") so we can crash & replay!
+        steady.host.script_exec(|request| async move {
+            let arg = request.args.join(" ");
+            if arg == "after" {
+                std::future::pending::<()>().await;
+            }
+            Ok(common::printed(&arg))
+        });
+        steady.host.advance(Duration::from_mins(1));
+        assert_eq!(db.await, Ok(RunState::Completed));
+        assert_waits(dr.as_mut());
+    }
+    let title_before = steady.run(&runner).await.title.clone();
+    let expected_now = steady.host.now();
+    assert_eq!(
+        title_before.as_deref(),
+        Some(format!("at-{expected_now}-first").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &runner).await.len(), 1);
+
+    // Advance the clock and restart Steady: replay must settle "first" BEFORE starting "shared",
+    // hitting the exact journaled Date.now() and metadata record (no live clock, no duplicate update)!
+    steady.host.advance(Duration::from_mins(5));
+    steady.restart();
+    steady
+        .host
+        .script_exec(|request| async move { Ok(common::printed(&request.args.join(" "))) });
+    assert_eq!(steady.engine.drive(&runner).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&runner).await.title, title_before);
+    assert_eq!(metadata_updates(&steady, &runner).await.len(), 1);
+}
+
+#[tokio::test]
+async fn resume_latest_adding_step_inside_settled_within_reacquires_pool() {
+    let steady = Steady::new();
+    let v1 = load_with(
+        "resumeAfter: []",
+        r#"
+        if (payload === "holder") {
+            return await within("repo", { limit: 1 }, async () => {
+                await sleep("hold", "5 minutes");
+                return "held";
+            });
+        }
+        await within("repo", { limit: 1 }, async () => {
+            await step("a", { returns: s.string() }, async () =>
+                (await exec("print", ["a"])).stdout,
+            );
+        });
+        throw new Error("boom after within");
+        "#,
+    )
+    .await;
+
+    let r1 = start_run(&steady, &v1, "r1", json!("r1")).await;
+    assert_eq!(steady.engine.drive(&r1).await, Ok(RunState::Held));
+    assert_eq!(steady.printed(), ["a"]);
+    assert!(pool_places(&steady, "repo").await.is_empty());
+
+    // Now holder takes Pool "repo" and holds it across its sleep.
+    let holder = start_run(&steady, &v1, "holder", json!("holder")).await;
+    let mut dh = pin!(steady.engine.drive(&holder));
+    assert_waits(dh.as_mut());
+
+    // Upgrade r1 via resume_latest to a v2 that adds a new Step "b" INSIDE the settled `within("repo")`.
+    let v2 = load_with(
+        "resumeAfter: []",
+        r#"
+        await within("repo", { limit: 1 }, async () => {
+            await step("a", { returns: s.string() }, async () =>
+                (await exec("print", ["a"])).stdout,
+            );
+            await step("b", { returns: s.string() }, async () =>
+                (await exec("print", ["b"])).stdout,
+            );
+        });
+        return "fixed";
+        "#,
+    )
+    .await;
+    steady.host.set_workflows(v2);
+    steady.engine.resume_latest(&r1).await.unwrap();
+
+    // r1 replays "a" from journal, then MUST wait for Pool "repo" before executing new step "b"!
+    let mut d1 = pin!(steady.engine.drive(&r1));
+    assert_waits(d1.as_mut());
+    assert_eq!(steady.run(&r1).await.state, RunState::Waiting);
+    assert_eq!(steady.printed(), ["a"]);
+
+    // Once holder releases Pool "repo", r1 acquires it, runs "b", and releases it!
+    steady.host.advance(Duration::from_mins(5));
+    assert_eq!(dh.await, Ok(RunState::Completed));
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert_eq!(steady.printed(), ["a", "b"]);
+    assert!(pool_places(&steady, "repo").await.is_empty());
+}
+
+#[tokio::test]
+async fn upgrading_a_concurrency_waiting_run_to_uncapped_version_runs_as_running() {
+    let steady = Steady::new();
+    let v1 = load_with(
+        "concurrency: 1",
+        r#"
+        await sleep("hold", "5 minutes");
+        return "v1";
+        "#,
+    )
+    .await;
+
+    let r1 = start_run(&steady, &v1, "r1", json!("r1")).await;
+    let r2 = start_run(&steady, &v1, "r2", json!("r2")).await;
+    let mut d1 = pin!(steady.engine.drive(&r1));
+    let mut d2 = pin!(steady.engine.drive(&r2));
+    assert_waits(d1.as_mut());
+    assert_waits(d2.as_mut());
+    assert_eq!(steady.run(&r2).await.state, RunState::Waiting);
+
+    // Upgrade r2 to v2 with NO concurrency cap, whose Step hangs so we can inspect r2.state!
+    let v2 = load_with(
+        "",
+        r#"
+        return await step("v2-step", { returns: s.string() }, async () =>
+            (await exec("print", ["v2"])).stdout,
+        );
+        "#,
+    )
+    .await;
+    steady.host.set_workflows(v2);
+    steady.engine.upgrade(&r2).await.unwrap();
+    steady.host.script_exec(|request| async move {
+        if request.args == ["v2"] {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&request.args.join(" ")))
+    });
+
+    // Finish r1 so r2 wakes -> r2 reloads onto v2, releases unused concurrency, and executes as Running!
+    steady.host.advance(Duration::from_mins(5));
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert_waits(d2.as_mut());
+    assert_eq!(steady.run(&r2).await.state, RunState::Running);
+    assert_eq!(steady.printed(), ["v2"]);
 }

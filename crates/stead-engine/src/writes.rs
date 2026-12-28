@@ -3,8 +3,9 @@
 
 use serde_json::Value;
 
-use crate::controls::{Cancel, cancel_run, merge_wake, put_new_run};
-use crate::journal::{JournalStore, StoreEntry, VersionSource};
+use crate::controls::{Cancel, NewestWorkflow, cancel_run, put_new_run};
+use crate::journal::{JournalStore, StoreEntry};
+use crate::queues::merge_wake;
 use crate::run::{Run, RunId};
 
 /// One change.
@@ -20,8 +21,7 @@ pub(crate) enum StepWrite {
     /// Starts a Run whose key was free when the Step asked for it.
     Start {
         run: Box<Run>,
-        source: Box<VersionSource>,
-        concurrency: Option<u32>,
+        target: Box<NewestWorkflow>,
     },
     Cancel {
         run: RunId,
@@ -78,12 +78,8 @@ pub(crate) fn apply<S: JournalStore>(
                 })?;
             }
             StepWrite::RemoveEntry { key } => tx.remove_store_entry(&key)?,
-            StepWrite::Start {
-                run,
-                source,
-                concurrency,
-            } => {
-                let put = put_new_run(tx, *run, &source, concurrency)?;
+            StepWrite::Start { run, target } => {
+                let put = put_new_run(tx, *run, &target)?;
                 if put.wake {
                     ready.push(put.id);
                 }

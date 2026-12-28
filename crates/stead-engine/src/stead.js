@@ -250,8 +250,8 @@ function createRun(bridge, readDuration, isWorkflow) {
 	// The errors that durable calls threw, with the call's name and the error's journaled form. Its
 	// stack is mapped to the workflow's source already, so it must not be mapped again.
 	const callErrors = new WeakMap();
-	// Additional durable calls (such as `within` Pools) through which an error propagated.
-	const errorCalls = new WeakMap();
+	// Enclosing `within` Pool names through which an error propagated out of `fn`.
+	const propagatedPoolCalls = new WeakMap();
 	let nextHostCall = 0;
 	let workflow;
 
@@ -316,11 +316,11 @@ function createRun(bridge, readDuration, isWorkflow) {
 		});
 	}
 
-	// `call.kind` is the bridge call kind (`step`, `step_try`, `sleep`), and `call.options` carries
-	// its options to Rust.
+	// `call.kind` is the bridge call kind (`step`, `step_try`, `sleep`, `pool`), and `call.options`
+	// carries its options to Rust.
 	function durable(label, name, call) {
 		assertNonEmptyString(name, `${label}() name`);
-		if (scope === LOADING) {
+		if (scope.kind === "loading") {
 			throw new Error(`${label} '${name}' was called outside a Run`);
 		}
 		if (scope.kind === "step") {
@@ -334,15 +334,16 @@ function createRun(bridge, readDuration, isWorkflow) {
 			);
 		}
 		usedNames.add(name);
+		const pools = scope.pools ?? [];
 		return new Promise((resolve, reject) => {
 			calls.set(name, { ...call, scope, resolve, reject });
-			bridge.call(name, call.kind, toJson(call.options));
+			bridge.call(name, call.kind, toJson(call.options), pools);
 		});
 	}
 
 	// For every call that reads or changes something outside the Run.
 	function callHost(label, request) {
-		if (scope !== ON_END && !scope.open) {
+		if (scope.kind !== "onEnd" && !scope.open) {
 			throw new Error(`${label} can only be called inside a Step or onEnd`);
 		}
 		return new Promise((resolve, reject) => {
@@ -420,7 +421,7 @@ function createRun(bridge, readDuration, isWorkflow) {
 	}
 
 	function setMetadata(label, change) {
-		if (scope === LOADING) {
+		if (scope.kind === "loading") {
 			throw new Error(`${label} was called outside a Run`);
 		}
 		if (scope.kind === "step" && !scope.open) {
@@ -478,7 +479,7 @@ function createRun(bridge, readDuration, isWorkflow) {
 	// only keeps the code after the call from running.
 	function endBody(call, outcome, reason) {
 		assertNonEmptyString(reason, `${call}() reason`);
-		if (scope !== BODY) {
+		if (scope.kind !== "body") {
 			throw new Error(`${call}() can only be called in a workflow's body`);
 		}
 		bridge.endBody(outcome, reason.toWellFormed());
@@ -648,14 +649,14 @@ function createRun(bridge, readDuration, isWorkflow) {
 		);
 	}
 
-	function addErrorCall(error, name) {
+	function markPoolError(error, name) {
 		if (!(error instanceof Error)) {
 			return;
 		}
-		let set = errorCalls.get(error);
+		let set = propagatedPoolCalls.get(error);
 		if (set === undefined) {
 			set = new Set();
-			errorCalls.set(error, set);
+			propagatedPoolCalls.set(error, set);
 		}
 		set.add(name);
 	}
@@ -675,9 +676,9 @@ function createRun(bridge, readDuration, isWorkflow) {
 			if (known) {
 				names.push(known.name);
 			}
-			const extra = errorCalls.get(next);
-			if (extra) {
-				for (const name of extra) {
+			const propagated = propagatedPoolCalls.get(next);
+			if (propagated) {
+				for (const name of propagated) {
 					names.push(name);
 				}
 			}
@@ -797,7 +798,10 @@ function createRun(bridge, readDuration, isWorkflow) {
 
 		startPool(name) {
 			const call = calls.get(name);
-			enter(call.scope);
+			enter({
+				kind: call.scope.kind,
+				pools: [...(call.scope.pools ?? []), name],
+			});
 			invoke(call.fn).then(
 				(value) => {
 					call.outcome = { ok: true, value };
@@ -805,7 +809,7 @@ function createRun(bridge, readDuration, isWorkflow) {
 				},
 				(error) => {
 					const innerCalls = failedCalls(error);
-					addErrorCall(error, name);
+					markPoolError(error, name);
 					call.outcome = { ok: false, error };
 					bridge.poolThrew(
 						name,
