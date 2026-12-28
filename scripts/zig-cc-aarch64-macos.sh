@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The C compiler for check:lint's aarch64-apple-darwin clippy run on Linux: the Zig that mise pins,
+# The C compiler for check:clippy-macos's aarch64-apple-darwin run on Linux: the Zig that mise pins,
 # so that the bundled SQLite needs no macOS toolchain. What it compiles is never linked.
 set -euo pipefail
 
