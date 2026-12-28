@@ -669,7 +669,7 @@ fn a_restart_in_place_listens_on_the_same_address_again() {
             .map(|fields| fields["address"].as_str().unwrap().parse().unwrap())
             .collect()
     };
-    let address = addresses()[0];
+    let address = wait_for("the network listener", || addresses().first().copied());
     fs::write(&file, format!("listen = \"{address}\"\n")).unwrap();
     wait_for("the port in the settings", || {
         (addresses().len() == 2).then_some(())
