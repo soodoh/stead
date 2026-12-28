@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use stead_engine::{
     CallOutcome, CallRecord, ClockSource, ConsoleLevel, Engine, ExecOutput, ExecRequest, HostError,
-    JournalStore, LoadedFolder, MemoryHost, MemoryStoreError, NewRun, PoolPlace, Run, RunError,
+    JournalStore, LoadedFolder, MemoryHost, MemoryJournalError, NewRun, PoolPlace, Run, RunError,
     RunId, RunState, STEP_CONSOLE_CAP, StoreEntry, Timer, TimerTarget, VersionSource, WorkflowHost,
     load_folder,
 };
@@ -98,7 +98,7 @@ impl Steady {
             .message
     }
 
-    /// The first argument of every program that ran.
+    /// The arguments of every program that ran.
     fn printed(&self) -> Vec<String> {
         let execs = self.host.execs();
         execs.into_iter().map(|exec| exec.args.join(" ")).collect()
@@ -457,12 +457,12 @@ async fn an_error_keeps_the_line_that_threw_it() {
 }
 
 const CLOCK: &str = r#"
-    const module = [Date.now(), Math.random()];
+    const first = [Date.now(), Math.random()];
     const before = [Date.now(), new Date().getTime(), Math.random(), Math.random()];
     const { stdout } = await step("one", {}, () => exec("print", ["one"]));
     const between = [Date.now(), Math.random()];
     await step("two", {}, () => exec("print", ["two"]));
-    return [module, before, between, Date.now(), Math.random()];
+    return [first, before, between, Date.now(), Math.random()];
 "#;
 
 #[tokio::test]
@@ -1022,10 +1022,10 @@ async fn a_failed_transaction_leaves_nothing_behind() {
         .transact(move |tx| {
             tx.put_store_entry(&entry)?;
             assert!(tx.store_entry("a")?.is_some());
-            Err(MemoryStoreError("disk full".to_owned()))
+            Err(MemoryJournalError("disk full".to_owned()))
         })
         .await;
-    assert_eq!(failed, Err(MemoryStoreError("disk full".to_owned())));
+    assert_eq!(failed, Err(MemoryJournalError("disk full".to_owned())));
     let entry = host.transact(|tx| tx.store_entry("a")).await.unwrap();
     assert_eq!(entry, None);
 }
@@ -1102,4 +1102,276 @@ async fn the_memory_journal_keeps_pools_the_store_and_timers() {
         due,
         (vec![sleep("b", 10), sleep("a", 20)], vec![sleep("a", 20)])
     );
+}
+
+#[tokio::test]
+async fn a_step_that_waits_for_another_call_is_still_a_step() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        const download = step("download", {}, async () => (await exec("print", ["file"])).stdout);
+        const shared = download.then((file: any) => file.toUpperCase());
+        const process = step("process", {}, async () => {
+            const file = await download;
+            console.log("got", file);
+            Math.random();
+            await exec("print", ["process", await shared]);
+            return new Promise((resolve) => {
+                shared.finally(() => { console.log("then"); resolve("processed"); });
+            });
+        });
+        await download;
+        const value = Math.random();
+        return [await process, value === Math.random()];
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    let state = steady.engine.drive(&id).await;
+    assert_eq!(
+        state,
+        Ok(RunState::Completed),
+        "{:?}",
+        steady.run(&id).await.error
+    );
+    assert_eq!(
+        steady.run(&id).await.result,
+        Some(json!(["processed", false]))
+    );
+    assert_eq!(steady.printed(), ["file", "process FILE"]);
+    let console = steady.call(&id, "process").await.console;
+    let lines: Vec<_> = console.lines.iter().map(|line| &line.text).collect();
+    assert_eq!(lines, ["got file", "then"]);
+    let id = id.clone();
+    let reads = steady.host.transact(move |tx| tx.clock_reads(&id));
+    let reads = reads.await.unwrap();
+    assert_eq!(
+        reads.len(),
+        2,
+        "the Step's own read isn't journaled: {reads:?}"
+    );
+
+    let nested = r#"
+        const first = step("first", {}, () => exec("print", ["first"]));
+        await step("outer", {}, async () => {
+            await first;
+            await step("inner", {}, () => 1);
+        });
+    "#;
+    assert_eq!(
+        error_of(nested).await,
+        "step 'inner' was called inside Step 'outer'; durable calls don't nest"
+    );
+}
+
+#[tokio::test]
+async fn a_callback_belongs_to_the_step_that_registered_it() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        const download = step("download", {}, () => exec("print", ["file"]));
+        const after = step("after", {}, () => {
+            queueMicrotask(() => console.log("queued"));
+            return download.then(() => {
+                console.log("called back");
+                return exec("print", ["after"]);
+            });
+        });
+        // This goes on first when the download ends, outside any Step.
+        await download;
+        await after;
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    let state = steady.engine.drive(&id).await;
+    let error = steady.run(&id).await.error;
+    assert_eq!(state, Ok(RunState::Completed), "{error:?}");
+    assert_eq!(steady.printed(), ["file", "after"]);
+    let console = steady.call(&id, "after").await.console;
+    let lines: Vec<_> = console.lines.iter().map(|line| &line.text).collect();
+    assert_eq!(lines, ["queued", "called back"]);
+}
+
+#[tokio::test]
+async fn steps_that_share_a_host_call_keep_their_own_output() {
+    let steady = Steady::new();
+    let folder = load_body(
+        r#"
+        let shared: any;
+        const load = () => (shared ??= exec("print", ["shared"]));
+        const work = (name: string) => step(name, {}, async () => {
+            await load();
+            console.log(name);
+            if (name === "b") await exec("print", ["b alone"]);
+        });
+        await Promise.all([work("a"), work("b")]);
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    for name in ["a", "b"] {
+        let console = steady.call(&id, name).await.console;
+        assert_eq!(console.lines.len(), 1);
+        assert_eq!(console.lines[0].text, name);
+    }
+}
+
+#[tokio::test]
+async fn a_pause_retries_only_the_calls_that_caused_it() {
+    let steady = Steady::new();
+    let failing = |request: ExecRequest| async move {
+        match request.args.concat().as_str() {
+            "merge" | "wrapped" => Err(HostError::new("refused")),
+            other => Ok(printed(other)),
+        }
+    };
+    steady.host.script_exec(failing);
+    let folder = load_body(
+        r#"
+        let how = "merged";
+        try {
+            await step("merge", {}, () => exec("print", ["merge"]));
+        } catch {
+            how = "commented";
+            await step("comment", {}, () => exec("print", ["comment"]));
+        }
+        try {
+            await step("wrapped", {}, () => exec("print", ["wrapped"]));
+        } catch (cause) {
+            await step("clean", {}, () => exec("print", ["clean"]));
+            throw new Error("it failed", { cause });
+        }
+        return how;
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "it failed");
+
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&id).await.result, Some(json!("commented")));
+    assert_eq!(
+        steady.printed(),
+        ["merge", "comment", "wrapped", "clean", "wrapped"]
+    );
+}
+
+#[tokio::test]
+async fn an_error_made_from_a_failed_calls_message_retries_that_call() {
+    let steady = Steady::new();
+    steady
+        .host
+        .script_exec(|_| async { Err(HostError::new("refused")) });
+    let folder = load_body(
+        r#"
+        try {
+            return await step("push", {}, async () => (await exec("print", ["push"])).stdout);
+        } catch (error: any) {
+            throw new Error(`push: ${error.message}`);
+        }
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    assert_eq!(steady.error(&id).await, "push: refused");
+    steady.host.script_exec(|_| async { Ok(printed("pushed")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&id).await.result, Some(json!("pushed")));
+}
+
+#[tokio::test]
+async fn calls_that_fail_together_are_all_retried() {
+    let steady = Steady::new();
+    steady
+        .host
+        .script_exec(|_| async { Err(HostError::new("offline")) });
+    let folder = load_body(
+        r#"
+        const go = (name: string) => step(name, {}, () => exec("print", [name]));
+        await Promise.all([go("a"), go("b")]);
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    steady.host.script_exec(|_| async { Ok(printed("")) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.printed(), ["a", "b", "a", "b"]);
+}
+
+#[tokio::test]
+async fn clock_values_are_journaled_before_on_end_can_use_them() {
+    let mut steady = Steady::new();
+    steady.host.script_exec(|_| pending());
+    let folder = load(
+        r#"import { workflow, exec } from "stead";
+export default workflow("example", {
+    async onEnd() { await exec("print", [String(Date.now()), String(Math.random())]); },
+}, async () => 1);"#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    steady.crash_while_waiting(&id);
+    steady.host.advance(Duration::from_secs(9));
+    steady.crash_while_waiting(&id);
+    let printed = steady.printed();
+    assert_eq!(printed.len(), 2);
+    assert_eq!(printed[0], printed[1]);
+}
+
+#[tokio::test]
+async fn a_run_waits_for_host_calls_the_code_did_not() {
+    let steady = Steady::new();
+    let folder = load(
+        r#"import { workflow, step, exec } from "stead";
+export default workflow("example", {
+    onEnd() { exec("print", ["cleanup"]); },
+}, async () => { await step("a", {}, () => { exec("print", ["from a"]); }); });"#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.printed(), ["from a", "cleanup"]);
+}
+
+#[tokio::test]
+async fn an_unusable_result_or_message_is_reported() {
+    let deep = r#"
+        await step("deep", {}, () => {
+            let value: any = null;
+            for (let i = 0; i < 200; i++) value = [value];
+            return value;
+        });
+    "#;
+    let message = error_of(deep).await;
+    assert!(message.contains("recursion limit"), "{message}");
+    assert_eq!(
+        error_of(r#"throw new Error("cut \ud83d");"#).await,
+        "cut \u{fffd}"
+    );
+}
+
+#[tokio::test]
+async fn implicit_awaits_are_refused_when_the_folder_loads() {
+    for (body, construct) in [
+        ("for await (const x of [1]) {}", "`for await`"),
+        ("async function* many() {}", "async generators"),
+        ("({ async *many() {} });", "async generators"),
+        ("await using file = payload;", "`await using`"),
+    ] {
+        let dir = tempdir().unwrap();
+        let source = format!(
+            r#"import {{ workflow }} from "stead";
+export default workflow("example", {{}}, async (payload: any) => {{ {body} }});"#
+        );
+        fs::write(dir.path().join("example.ts"), source).unwrap();
+        let error = load_folder(dir.path()).await.unwrap_err().to_string();
+        assert!(error.contains(construct), "{body}: {error}");
+        assert!(error.contains("example.ts:2:"), "{body}: {error}");
+    }
 }

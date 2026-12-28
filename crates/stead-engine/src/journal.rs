@@ -134,7 +134,7 @@ pub enum CallOutcome {
     Failed {
         /// The error, which replay throws again.
         error: JsError,
-        /// Whether the Run was paused since. Its next replay then runs the call again.
+        /// Whether it paused the Run. The next replay then runs the call again.
         retry: bool,
     },
 }

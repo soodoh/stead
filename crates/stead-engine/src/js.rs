@@ -26,7 +26,7 @@ use crate::strip::{MappedStack, StackFrame};
 
 mod run;
 
-pub(crate) use run::{HostCall, JsRun, Request, RunObserver, Turn};
+pub(crate) use run::{Event, HostCall, JsRun, Request, RunObserver, Uncaught};
 
 const STEAD_INTERNAL_MODULE: &str = "stead:internal";
 const STEAD_INTERNAL_SOURCE: &str = include_str!("stead.js");
@@ -101,7 +101,7 @@ impl From<EngineError> for JsError {
     }
 }
 
-/// Internal swappable JS engine interface.
+/// Internal swappable JS engine interface for loading a folder. [`JsRun`] runs a loaded Workflow.
 pub(crate) trait JsEngine {
     async fn load_entry<H: ModuleHost + 'static>(
         &self,

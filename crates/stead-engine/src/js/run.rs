@@ -1,4 +1,4 @@
-//! One Run's live JavaScript context, which the engine advances one turn at a time.
+//! One Run's live JavaScript context, which the engine advances one event at a time.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,7 +19,7 @@ use crate::journal::{CallOutcome, ClockSource};
 use crate::run::RunId;
 
 /// Something for a Run's code to react to.
-pub(crate) enum Turn {
+pub(crate) enum Event {
     /// Calls the Workflow's body.
     StartBody {
         payload: JsonValue,
@@ -39,7 +39,7 @@ pub(crate) enum Turn {
     },
 }
 
-/// Something a Run's code did in a turn that the engine has to act on.
+/// Something a Run's code did that the engine has to act on.
 pub(crate) enum Request {
     /// It made a durable call. Its name is new in this Run.
     Call { name: String },
@@ -51,7 +51,24 @@ pub(crate) enum Request {
         result: Result<Option<JsonValue>, JsError>,
     },
     /// The body, or `onEnd`, ended.
-    CodeEnded(Result<Option<JsonValue>, JsError>),
+    CodeEnded(Result<Option<JsonValue>, Uncaught>),
+}
+
+/// An error that the body or `onEnd` didn't catch.
+#[derive(Clone)]
+pub(crate) struct Uncaught {
+    pub(crate) error: JsError,
+    /// The durable calls that threw it, or an error it was made from.
+    pub(crate) calls: Vec<String>,
+}
+
+impl From<JsError> for Uncaught {
+    fn from(error: JsError) -> Self {
+        Self {
+            error,
+            calls: Vec::new(),
+        }
+    }
 }
 
 /// A call to the [`WorkflowHost`](crate::WorkflowHost).
@@ -61,7 +78,7 @@ pub(crate) enum HostCall {
     Exec(ExecRequest),
 }
 
-/// Answers what a Run's code does in the middle of a turn.
+/// Answers what a Run's code does while it runs.
 pub(crate) trait RunObserver {
     /// Reads a clock value outside Steps, where a replay has to read the same one. `after` names
     /// the durable call that ended before the read.
@@ -138,13 +155,12 @@ impl<H: ModuleHost + 'static> JsRun<H> {
     }
 
     /// Hands one thing to the code, and lets everything that sets off come to rest.
-    pub(crate) async fn turn(&self, turn: Turn) -> Result<Vec<Request>, EngineError> {
-        self.with_control(|eval, control| {
+    pub(crate) async fn deliver(&self, event: Event) -> Result<Vec<Request>, EngineError> {
+        self.with_events(|eval, events| {
             let ctx = eval.ctx;
-            let turns: Object<'_> = eval.catch(control.get("turns"))?;
-            let function = |name: &str| eval.catch(turns.get::<_, Function<'_>>(name));
-            let called = match turn {
-                Turn::StartBody { payload, id, key } => {
+            let function = |name: &str| eval.catch(events.get::<_, Function<'_>>(name));
+            let called = match event {
+                Event::StartBody { payload, id, key } => {
                     // `run.key` is `undefined` without a key, so it is left out.
                     let run = match key {
                         Some(key) => json!({ "id": id, "key": key }),
@@ -152,12 +168,12 @@ impl<H: ModuleHost + 'static> JsRun<H> {
                     };
                     function("startBody")?.call((payload.to_string(), run.to_string()))
                 }
-                Turn::StartOnEnd { payload, id } => {
+                Event::StartOnEnd { payload, id } => {
                     let end = json!({ "id": id, "outcome": "completed" });
                     function("startOnEnd")?.call((payload.to_string(), end.to_string()))
                 }
-                Turn::StartStep { name } => function("startStep")?.call((name,)),
-                Turn::SettleCall { name, outcome } => match outcome {
+                Event::StartStep { name } => function("startStep")?.call((name,)),
+                Event::SettleCall { name, outcome } => match outcome {
                     CallOutcome::Done { value } => {
                         function("resolveCall")?.call((name, value.map(|value| value.to_string())))
                     }
@@ -165,7 +181,7 @@ impl<H: ModuleHost + 'static> JsRun<H> {
                         function("rejectCall")?.call((name, json!(error).to_string()))
                     }
                 },
-                Turn::SettleHostCall { id, result } => match result {
+                Event::SettleHostCall { id, result } => match result {
                     Ok(value) => function("resolveHostCall")?.call((id, value.to_string())),
                     Err(message) => function("rejectHostCall")?.call((id, message)),
                 },
@@ -181,21 +197,22 @@ impl<H: ModuleHost + 'static> JsRun<H> {
         Ok(self.outbox.take())
     }
 
-    /// Takes the first error that a promise was rejected with and that nothing has handled.
-    pub(crate) async fn take_unhandled(&self) -> Option<JsError> {
-        let reason = self.realm.unhandled.0.borrow_mut().take_first()?;
-        let error = self
-            .with_control(|eval, control| {
+    /// Looks for an error that a promise was rejected with and that nothing has handled. If there is
+    /// one, the code ends with it.
+    pub(crate) async fn end_with_unhandled(&self) -> Result<Vec<Request>, EngineError> {
+        let reason = self.realm.unhandled.0.borrow_mut().take_first();
+        if let Some(reason) = reason {
+            self.with_events(|eval, events| {
                 let reason = eval.catch(reason.restore(eval.ctx))?;
-                let journaled_form: Function<'_> = eval.catch(control.get("journaledForm"))?;
-                let journaled = eval.catch(journaled_form.call((reason.clone(),)))?;
-                Ok(thrown(eval, reason, journaled))
+                let end: Function<'_> = eval.catch(events.get("endWithError"))?;
+                eval.catch(end.call::<_, ()>((reason,)))
             })
-            .await;
-        Some(error.unwrap_or_else(JsError::from))
+            .await?;
+        }
+        Ok(self.outbox.take())
     }
 
-    async fn with_control<T>(
+    async fn with_events<T>(
         &self,
         work: impl for<'a, 'js> FnOnce(&EvalCtx<'a, 'js, H>, Object<'js>) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
@@ -204,7 +221,8 @@ impl<H: ModuleHost + 'static> JsRun<H> {
             .with(|ctx| {
                 let eval = EvalCtx::new(&ctx, &self.realm.host, &self.realm.recorded);
                 let control = eval.catch(self.control.clone().restore(&ctx))?;
-                work(&eval, control)
+                let events = eval.catch(control.get("events"))?;
+                work(&eval, events)
             })
             .await
     }
@@ -282,8 +300,12 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
     bridge.set("codeThrew", {
         let describe = describe.clone();
         Func::from(
-            move |ctx: Ctx<'js>, error: Value<'js>, journaled: Option<String>| {
-                send(Request::CodeEnded(Err(describe(&ctx, error, journaled))));
+            move |ctx: Ctx<'js>,
+                  error: Value<'js>,
+                  journaled: Option<String>,
+                  calls: Vec<String>| {
+                let error = describe(&ctx, error, journaled);
+                send(Request::CodeEnded(Err(Uncaught { error, calls })));
             },
         )
     })?;

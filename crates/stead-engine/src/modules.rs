@@ -279,6 +279,7 @@ impl FolderModules {
             Err(err) => Err(io_error(err)),
         }
     }
+
     pub(crate) fn load_ts_module(
         &mut self,
         canonical_name: &str,

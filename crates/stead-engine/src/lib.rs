@@ -5,6 +5,7 @@
 //! [`WorkflowHost`], which Steady implements and [`MemoryHost`] stands in for in tests.
 #![deny(missing_docs)]
 
+mod awaits;
 mod console;
 mod definition;
 mod engine;
@@ -29,7 +30,7 @@ pub use journal::{
 };
 pub use js::JsError;
 pub use load::{LoadError, LoadedEntry, LoadedFolder, RegisteredWorkflow, load_folder};
-pub use memory::{MemoryHost, MemoryStoreError, MemoryTx};
+pub use memory::{MemoryHost, MemoryJournalError, MemoryTx};
 pub use modules::ModuleError;
 pub use run::{NewRun, Run, RunId, RunState};
 pub use schema::{Mismatch, SchemaError, validate};

@@ -16,7 +16,7 @@ use crate::journal::{
     CallKind, CallOutcome, CallRecord, ClockKey, ClockRead, ClockSource, JournalStore, Settled,
     VersionSource,
 };
-use crate::js::{EngineError, HostCall, JsError, JsRun, Request, RunObserver, Turn};
+use crate::js::{EngineError, Event, HostCall, JsError, JsRun, Request, RunObserver, Uncaught};
 use crate::load::{LoadedFolder, PinnedModules};
 use crate::run::{NewRun, Run, RunId, RunState};
 use crate::version::VersionHash;
@@ -32,7 +32,7 @@ pub struct Engine<H> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError<E> {
     /// The database failed. The Run stays as its last commit left it.
-    Store(E),
+    Journal(E),
     /// The folder has no Workflow with this name.
     UnknownWorkflow(String),
     /// There is no Run with this id.
@@ -48,7 +48,7 @@ pub enum RunError<E> {
 impl<E: fmt::Display> fmt::Display for RunError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Store(err) => write!(f, "the workflow journal failed: {err}"),
+            Self::Journal(err) => write!(f, "the workflow journal failed: {err}"),
             Self::UnknownWorkflow(name) => write!(f, "there is no workflow named '{name}'"),
             Self::UnknownRun(id) => write!(f, "there is no Run '{id}'"),
             Self::UnknownVersion(version) => {
@@ -63,7 +63,7 @@ impl<E: fmt::Display> fmt::Display for RunError<E> {
 impl<E: Error + 'static> Error for RunError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Store(err) => Some(err),
+            Self::Journal(err) => Some(err),
             _ => None,
         }
     }
@@ -86,7 +86,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
         &self,
         folder: &LoadedFolder,
         new: NewRun,
-    ) -> Result<RunId, RunError<H::StoreError>> {
+    ) -> Result<RunId, RunError<H::JournalError>> {
         let registered = folder
             .workflow(&new.workflow)
             .ok_or_else(|| RunError::UnknownWorkflow(new.workflow.clone()))?;
@@ -126,7 +126,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                 Ok(run.id)
             })
             .await
-            .map_err(RunError::Store)
+            .map_err(RunError::Journal)
     }
 
     /// Runs an unfinished Run until it finishes or pauses, and returns the state it is then in.
@@ -138,7 +138,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     ///
     /// If another transaction takes the Run out of [`RunState::Running`], such as by cancelling it,
     /// this records nothing more and returns the new state at the Run's next write.
-    pub async fn drive(&self, id: &RunId) -> Result<RunState, RunError<H::StoreError>> {
+    pub async fn drive(&self, id: &RunId) -> Result<RunState, RunError<H::JournalError>> {
         let _live = self.claim(id)?;
         let now = self.host.now();
         let loaded = self
@@ -148,10 +148,10 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                 move |tx| Loaded::begin(tx, id, now)
             })
             .await
-            .map_err(RunError::Store)??;
+            .map_err(RunError::Journal)??;
 
         let recorder = Rc::new(Recorder::new(Rc::clone(&self.host), loaded.clock));
-        let mut session = Session {
+        let mut drive = Drive {
             host: Rc::clone(&self.host),
             run: loaded.run,
             recorder,
@@ -170,9 +170,9 @@ impl<H: WorkflowHost + 'static> Engine<H> {
             running: BTreeSet::new(),
             host_calls: FuturesUnordered::new(),
         };
-        let ended = match session.execute(loaded.source).await {
-            Ok(result) => session.complete(result).await,
-            Err(Halt::Failed(error)) => session.pause(error).await,
+        let ended = match drive.execute(loaded.source).await {
+            Ok(result) => drive.complete(result).await,
+            Err(Halt::Failed(error)) => drive.pause(error).await,
             Err(halt) => Err(halt),
         };
         match ended {
@@ -182,7 +182,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
         }
     }
 
-    fn claim(&self, id: &RunId) -> Result<Claim<'_>, RunError<H::StoreError>> {
+    fn claim(&self, id: &RunId) -> Result<Claim<'_>, RunError<H::JournalError>> {
         if !self.live.borrow_mut().insert(id.clone()) {
             return Err(RunError::Live(id.clone()));
         }
@@ -248,7 +248,7 @@ fn order(call: &CallRecord) -> Option<u64> {
 /// Why a Run stopped before its end.
 enum Halt<E> {
     /// Its code threw.
-    Failed(JsError),
+    Failed(Uncaught),
     /// Someone else changed its state.
     Moved(RunState),
     /// The engine can't go on.
@@ -257,14 +257,14 @@ enum Halt<E> {
 
 impl<E> From<EngineError> for Halt<E> {
     fn from(err: EngineError) -> Self {
-        Self::Failed(err.into())
+        Self::Failed(JsError::from(err).into())
     }
 }
 
 type HostCallFuture = Pin<Box<dyn Future<Output = (u32, Result<Value, HostError>)>>>;
 
-/// One drive of a Run.
-struct Session<H: WorkflowHost> {
+/// One drive of a Run, from its top to where it stops.
+struct Drive<H: WorkflowHost> {
     host: Rc<H>,
     run: Run,
     recorder: Rc<Recorder<H>>,
@@ -278,13 +278,11 @@ struct Session<H: WorkflowHost> {
     host_calls: FuturesUnordered<HostCallFuture>,
 }
 
-type Outcome = Result<Option<Value>, JsError>;
-
-impl<H: WorkflowHost + 'static> Session<H> {
+impl<H: WorkflowHost + 'static> Drive<H> {
     async fn execute(
         &mut self,
         source: VersionSource,
-    ) -> Result<Option<Value>, Halt<H::StoreError>> {
+    ) -> Result<Option<Value>, Halt<H::JournalError>> {
         let modules = Rc::new(RefCell::new(PinnedModules::new(source.sources)));
         let observer: Rc<dyn RunObserver> = self.recorder.clone();
         let js = JsRun::open(&source.entry_path, &self.run.workflow, modules, observer).await?;
@@ -292,7 +290,7 @@ impl<H: WorkflowHost + 'static> Session<H> {
         let result = self
             .run_code(
                 &js,
-                Turn::StartBody {
+                Event::StartBody {
                     payload: self.run.payload.clone(),
                     id: self.run.id.clone(),
                     key: self.run.key.clone(),
@@ -301,7 +299,7 @@ impl<H: WorkflowHost + 'static> Session<H> {
             .await?;
         self.run_code(
             &js,
-            Turn::StartOnEnd {
+            Event::StartOnEnd {
                 payload: self.run.payload.clone(),
                 id: self.run.id.clone(),
             },
@@ -318,47 +316,56 @@ impl<H: WorkflowHost + 'static> Session<H> {
     async fn run_code(
         &mut self,
         js: &JsRun<PinnedModules>,
-        start: Turn,
-    ) -> Result<Option<Value>, Halt<H::StoreError>> {
-        let mut inbox = VecDeque::from(js.turn(start).await?);
-        let mut ended: Option<Outcome> = None;
+        start: Event,
+    ) -> Result<Option<Value>, Halt<H::JournalError>> {
+        let mut inbox = VecDeque::from(js.deliver(start).await?);
+        let mut ended: Option<Result<Option<Value>, Uncaught>> = None;
         loop {
             if let Some(request) = inbox.pop_front() {
                 match request {
                     Request::Call { name } => self.called.push_back(name),
-                    Request::HostCall { id, call } => self.call_host(id, call),
+                    Request::HostCall { id, call } => self.call_host(id, call).await?,
                     Request::StepEnded { name, result } => {
-                        let outcome = self.record_end(&name, result).await?;
-                        inbox.extend(js.turn(Turn::SettleCall { name, outcome }).await?);
+                        // After the code failed, nothing in it can still handle this failure.
+                        let retry = matches!(ended, Some(Err(_)));
+                        let outcome = self.record_end(&name, result, retry).await?;
+                        inbox.extend(js.deliver(Event::SettleCall { name, outcome }).await?);
                     }
-                    Request::CodeEnded(outcome) => ended = Some(outcome),
+                    Request::CodeEnded(Ok(value)) => ended = Some(Ok(value)),
+                    Request::CodeEnded(Err(mut uncaught)) => {
+                        if uncaught.calls.is_empty() {
+                            uncaught.calls.extend(self.last_call_if_failed());
+                        }
+                        ended = Some(Err(uncaught));
+                    }
                 }
                 continue;
             }
 
+            // What runs still finishes, whether or not the code waited for it.
+            let at_rest = self.running.is_empty() && self.host_calls.is_empty();
             match &ended {
-                // Steps that run still finish, so that a pause cuts nothing off halfway. No other
-                // call starts.
-                Some(Err(error)) => {
-                    if self.running.is_empty() {
-                        return Err(Halt::Failed(error.clone()));
+                // No other call starts after an error.
+                Some(Err(uncaught)) => {
+                    if at_rest {
+                        return Err(Halt::Failed(uncaught.clone()));
                     }
                 }
-                // A call the code didn't wait for is still part of the Run.
-                Some(Ok(value)) if self.called.is_empty() && self.running.is_empty() => {
-                    return match js.take_unhandled().await {
-                        Some(error) => Err(Halt::Failed(error)),
-                        None => Ok(value.clone()),
-                    };
+                Some(Ok(value)) if at_rest && self.called.is_empty() => {
+                    inbox.extend(js.end_with_unhandled().await?);
+                    if inbox.is_empty() {
+                        return Ok(value.clone());
+                    }
+                    continue;
                 }
                 _ => {
                     if let Some((name, outcome)) = self.next_recorded() {
-                        inbox.extend(js.turn(Turn::SettleCall { name, outcome }).await?);
+                        inbox.extend(js.deliver(Event::SettleCall { name, outcome }).await?);
                         continue;
                     }
                     if let Some(name) = self.called.pop_front() {
                         self.record_start(&name).await?;
-                        inbox.extend(js.turn(Turn::StartStep { name }).await?);
+                        inbox.extend(js.deliver(Event::StartStep { name }).await?);
                         continue;
                     }
                 }
@@ -367,12 +374,12 @@ impl<H: WorkflowHost + 'static> Session<H> {
             let Some((id, result)) = self.host_calls.next().await else {
                 let stuck = "the workflow waits for a promise that nothing can settle";
                 return Err(Halt::Failed(match ended {
-                    Some(Err(error)) => error,
-                    _ => JsError::without_stack(stuck),
+                    Some(Err(uncaught)) => uncaught,
+                    _ => JsError::without_stack(stuck).into(),
                 }));
             };
             let result = result.map_err(|err| err.message);
-            inbox.extend(js.turn(Turn::SettleHostCall { id, result }).await?);
+            inbox.extend(js.deliver(Event::SettleHostCall { id, result }).await?);
         }
     }
 
@@ -393,7 +400,18 @@ impl<H: WorkflowHost + 'static> Session<H> {
         Some((self.called.remove(index)?, outcome))
     }
 
-    fn call_host(&self, id: u32, call: HostCall) {
+    /// The durable call that ended last, if it failed. An error that names no call was likely made
+    /// from that one's message.
+    fn last_call_if_failed(&self) -> Option<String> {
+        let last = self.records.values().max_by_key(|record| order(record))?;
+        let outcome = &last.settled.as_ref()?.outcome;
+        matches!(outcome, CallOutcome::Failed { .. }).then(|| last.name.clone())
+    }
+
+    async fn call_host(&self, id: u32, call: HostCall) -> Result<(), Halt<H::JournalError>> {
+        if self.recorder.has_unsaved() {
+            self.commit(|_, _| Ok(())).await?;
+        }
         let host = Rc::clone(&self.host);
         self.host_calls.push(Box::pin(async move {
             let result = match call {
@@ -403,9 +421,10 @@ impl<H: WorkflowHost + 'static> Session<H> {
             };
             (id, result)
         }));
+        Ok(())
     }
 
-    async fn record_start(&mut self, name: &str) -> Result<(), Halt<H::StoreError>> {
+    async fn record_start(&mut self, name: &str) -> Result<(), Halt<H::JournalError>> {
         let record = CallRecord {
             name: name.to_owned(),
             kind: CallKind::Step,
@@ -420,15 +439,13 @@ impl<H: WorkflowHost + 'static> Session<H> {
     async fn record_end(
         &mut self,
         name: &str,
-        result: Outcome,
-    ) -> Result<CallOutcome, Halt<H::StoreError>> {
+        result: Result<Option<Value>, JsError>,
+        retry: bool,
+    ) -> Result<CallOutcome, Halt<H::JournalError>> {
         self.running.remove(name);
         let outcome = match result {
             Ok(value) => CallOutcome::Done { value },
-            Err(error) => CallOutcome::Failed {
-                error,
-                retry: false,
-            },
+            Err(error) => CallOutcome::Failed { error, retry },
         };
         let mut record = self.records[name].clone();
         record.console = self.recorder.take_console(name);
@@ -442,14 +459,14 @@ impl<H: WorkflowHost + 'static> Session<H> {
         Ok(outcome)
     }
 
-    async fn record_call(&mut self, record: CallRecord) -> Result<(), Halt<H::StoreError>> {
+    async fn record_call(&mut self, record: CallRecord) -> Result<(), Halt<H::JournalError>> {
         self.records.insert(record.name.clone(), record.clone());
         self.commit(move |tx, run| tx.put_call(&run.id, &record))
             .await?;
         Ok(())
     }
 
-    async fn complete(&mut self, result: Option<Value>) -> Result<RunState, Halt<H::StoreError>> {
+    async fn complete(&mut self, result: Option<Value>) -> Result<RunState, Halt<H::JournalError>> {
         let now = self.host.now();
         self.commit(move |tx, run| {
             run.state = RunState::Completed;
@@ -460,11 +477,12 @@ impl<H: WorkflowHost + 'static> Session<H> {
         .await
     }
 
-    /// Pauses the Run, and has every failed call run again when the Run resumes.
-    async fn pause(&mut self, error: JsError) -> Result<RunState, Halt<H::StoreError>> {
+    /// Pauses the Run, and has the calls that caused the error run again when the Run resumes. A
+    /// failure that the workflow handled stays, because later calls may depend on it.
+    async fn pause(&mut self, uncaught: Uncaught) -> Result<RunState, Halt<H::JournalError>> {
         let mut failed = Vec::new();
-        for record in self.records.values() {
-            let mut record = record.clone();
+        for name in &uncaught.calls {
+            let mut record = self.records[name].clone();
             if let Some(settled) = &mut record.settled
                 && let CallOutcome::Failed { retry, .. } = &mut settled.outcome
             {
@@ -477,20 +495,20 @@ impl<H: WorkflowHost + 'static> Session<H> {
                 tx.put_call(&run.id, record)?;
             }
             run.state = RunState::Paused;
-            run.error = Some(error);
+            run.error = Some(uncaught.error);
             tx.put_run(run)
         })
         .await
     }
 
     /// Writes to the journal, together with the clock values the code has read. They have to be
-    /// there before anything that could have used them is.
+    /// there before anything outside the Run can depend on them.
     async fn commit(
         &self,
-        work: impl for<'t> FnOnce(&mut H::Tx<'t>, &mut Run) -> Result<(), H::StoreError>
+        work: impl for<'t> FnOnce(&mut H::Tx<'t>, &mut Run) -> Result<(), H::JournalError>
         + Send
         + 'static,
-    ) -> Result<RunState, Halt<H::StoreError>> {
+    ) -> Result<RunState, Halt<H::JournalError>> {
         let id = self.run.id.clone();
         let reads = self.recorder.take_unsaved();
         self.host
@@ -508,11 +526,12 @@ impl<H: WorkflowHost + 'static> Session<H> {
                 Ok(Ok(run.state))
             })
             .await
-            .map_err(|err| Halt::Broken(RunError::Store(err)))?
+            .map_err(|err| Halt::Broken(RunError::Journal(err)))?
     }
 }
 
-/// Keeps what a Run's code reads and writes in the middle of a turn until the next commit.
+/// Keeps what a Run's code reads and writes between commits: clock values until the next one, and
+/// `console` output until its Step ends.
 struct Recorder<H> {
     host: Rc<H>,
     clock: RefCell<ClockState>,
@@ -540,6 +559,10 @@ impl<H> Recorder<H> {
             }),
             consoles: RefCell::default(),
         }
+    }
+
+    fn has_unsaved(&self) -> bool {
+        !self.clock.borrow().unsaved.is_empty()
     }
 
     fn take_unsaved(&self) -> Vec<ClockRead> {

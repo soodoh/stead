@@ -195,29 +195,80 @@ function createSchemaBuilder(findMismatches) {
 	});
 }
 
-// Runs one Run's code. Steady calls the returned `turns` one at a time, and lets everything that a
-// turn sets off come to rest before the next. Whatever happens within a turn was therefore set off
-// by the one thing the turn handed over, so `scope`, which each turn sets, says where the running
-// code belongs. That holds for calls that run at the same time, too.
+const LOADING = { kind: "loading" };
+const BODY = { kind: "body" };
+const ON_END = { kind: "onEnd" };
+
+// Runs one Run's code. Steady hands it one event at a time, and lets everything that an event sets
+// off come to rest before the next.
 //
-// While a folder loads there is no Run and no `bridge`, and `scope` stays at "loading".
+// While a folder loads there is no Run and no `bridge`, and `scope` stays at LOADING.
 function createRun(bridge) {
-	// - kind: "loading", "body", "step" or "onEnd".
-	// - after: outside Steps, the name of the durable call that ended last before this code.
-	// - name, open: for a Step, its name and whether it still runs.
-	let scope = { kind: "loading" };
+	// What the running code belongs to: LOADING, BODY, ON_END, or an object for one Step with its
+	// `name` and whether it is still `open`. Code can stop at an await or register a callback, and
+	// run on after other code did, so both restore the scope they were made in.
+	let scope = LOADING;
+	// The name of the durable call that ended last. Calls end in the same order in a replay.
+	let after;
 	const usedNames = new Set();
 	const calls = new Map();
 	const hostCalls = new Map();
-	// The errors that durable calls threw, with their journaled form. Their stacks are mapped to
-	// the workflow's source already, so they must not be mapped again.
-	const journaledErrors = new WeakMap();
+	// The errors that durable calls threw, with the call's name and the error's journaled form. Its
+	// stack is mapped to the workflow's source already, so it must not be mapped again.
+	const callErrors = new WeakMap();
 	let nextHostCall = 0;
 	let workflow;
 
+	function inScope(callback) {
+		if (typeof callback !== "function") {
+			return callback;
+		}
+		const own = scope;
+		return (...args) => {
+			scope = own;
+			return callback(...args);
+		};
+	}
+
+	function installScopes() {
+		const { then } = Promise.prototype;
+		const define = (target, name, value) =>
+			Object.defineProperty(target, name, {
+				value,
+				configurable: true,
+				writable: true,
+			});
+		define(Promise.prototype, "then", function (onFulfilled, onRejected) {
+			return then.call(this, inScope(onFulfilled), inScope(onRejected));
+		});
+		const { queueMicrotask } = globalThis;
+		define(globalThis, "queueMicrotask", (callback) =>
+			queueMicrotask(inScope(callback)),
+		);
+		// It awaits on its own before it calls back.
+		delete Array.fromAsync;
+
+		// The engine wraps every `await x` as `__steadResume(await __steadSuspend(x))`.
+		define(globalThis, "__steadSuspend", (awaited) => {
+			const own = scope;
+			return then.call(
+				Promise.resolve(awaited),
+				(value) => ({ own, value }),
+				(error) => ({ own, error, threw: true }),
+			);
+		});
+		define(globalThis, "__steadResume", ({ own, value, error, threw }) => {
+			scope = own;
+			if (threw) {
+				throw error;
+			}
+			return value;
+		});
+	}
+
 	function durable(kind, name, call) {
 		assertNonEmptyString(name, `${kind}() name`);
-		if (scope.kind === "loading") {
+		if (scope === LOADING) {
 			throw new Error(`${kind} '${name}' was called outside a Run`);
 		}
 		if (scope.kind === "step") {
@@ -232,21 +283,19 @@ function createRun(bridge) {
 		}
 		usedNames.add(name);
 		return new Promise((resolve, reject) => {
-			calls.set(name, { ...call, scope, resolve, reject });
+			calls.set(name, { ...call, resolve, reject });
 			bridge.call(name);
 		});
 	}
 
 	// For every call that reads or changes something outside the Run.
 	function callHost(label, request) {
-		const allowed =
-			scope.kind === "onEnd" || (scope.kind === "step" && scope.open);
-		if (!allowed) {
+		if (scope !== ON_END && !scope.open) {
 			throw new Error(`${label} can only be called inside a Step or onEnd`);
 		}
 		return new Promise((resolve, reject) => {
 			const id = nextHostCall++;
-			hostCalls.set(id, { scope, resolve, reject });
+			hostCalls.set(id, { resolve, reject });
 			bridge.callHost(id, toJson(request));
 		});
 	}
@@ -276,7 +325,7 @@ function createRun(bridge) {
 		const read = (source) =>
 			scope.kind === "step"
 				? bridge.readLive(source)
-				: bridge.readJournaled(source, scope.after);
+				: bridge.readJournaled(source, after);
 		const NativeDate = Date;
 		NativeDate.now = () => read("now");
 		Math.random = () => read("random");
@@ -294,7 +343,10 @@ function createRun(bridge) {
 
 	function toText(value) {
 		if (value instanceof Error) {
-			return bridge.describeError(value, journaledForm(value));
+			return bridge.describeError(
+				withUsableMessage(value),
+				journaledForm(value),
+			);
 		}
 		if (typeof value === "object" && value !== null) {
 			try {
@@ -311,7 +363,7 @@ function createRun(bridge) {
 		const console = {};
 		for (const method of CONSOLE_METHODS) {
 			console[method] = (...values) => {
-				if (scope.kind === "step" && scope.open) {
+				if (scope.open) {
 					const text = values.map(toText).join(" ").toWellFormed();
 					bridge.log(scope.name, method, text);
 				}
@@ -320,6 +372,7 @@ function createRun(bridge) {
 		globalThis.console = console;
 	}
 
+	installScopes();
 	installConsole();
 	// It reads the real clock, and nothing a workflow needs.
 	delete globalThis.performance;
@@ -327,21 +380,65 @@ function createRun(bridge) {
 		installClock();
 	}
 
+	// Rust can't read a string that was cut through a surrogate pair.
+	function withUsableMessage(error) {
+		if (typeof error === "string") {
+			return error.toWellFormed();
+		}
+		if (
+			error instanceof Error &&
+			typeof error.message === "string" &&
+			!error.message.isWellFormed()
+		) {
+			Reflect.set(error, "message", error.message.toWellFormed());
+		}
+		return error;
+	}
+
 	// The journaled form of an error that a durable call threw, with what the workflow changed.
 	function journaledForm(error) {
-		const journaled =
-			error instanceof Error ? journaledErrors.get(error) : undefined;
+		const known = error instanceof Error ? callErrors.get(error) : undefined;
 		return (
-			journaled &&
+			known &&
 			toJson({
-				...journaled,
+				...known.journaled,
 				name: String(error.name),
 				message: String(error.message),
 			})
 		);
 	}
 
-	function fromJournal(journaled) {
+	// The durable calls whose errors this one is, or was made from with `cause` or `errors`.
+	function failedCalls(error) {
+		const names = [];
+		const seen = new Set();
+		const pending = [error];
+		while (pending.length > 0) {
+			const next = pending.pop();
+			if (!(next instanceof Error) || seen.has(next)) {
+				continue;
+			}
+			seen.add(next);
+			const known = callErrors.get(next);
+			if (known) {
+				names.push(known.name);
+			}
+			pending.push(next.cause);
+			if (next instanceof AggregateError) {
+				pending.push(...next.errors);
+			}
+		}
+		return names;
+	}
+
+	const endWithError = (error) =>
+		bridge.codeThrew(
+			withUsableMessage(error),
+			journaledForm(error),
+			failedCalls(error),
+		);
+
+	function fromJournal(name, journaled) {
 		const error = new Error(journaled.message);
 		Object.defineProperty(error, "name", {
 			value: journaled.name ?? "Error",
@@ -349,34 +446,35 @@ function createRun(bridge) {
 			writable: true,
 		});
 		error.stack = journaled.stack;
-		journaledErrors.set(error, journaled);
+		callErrors.set(error, { name, journaled });
 		return error;
 	}
 
 	const invoke = (fn, ...args) =>
 		new Promise((resolve) => resolve(fn?.(...args)));
 
+	// The value only counts once Steady has taken it, so an unusable one is an error, too.
 	function startCode(code, ...args) {
 		invoke(code, ...args)
-			.then(toJson)
-			.then(
-				(json) => bridge.codeReturned(json),
-				(error) => bridge.codeThrew(error, journaledForm(error)),
-			);
+			.then((value) => bridge.codeReturned(toJson(value)))
+			.catch(endWithError);
 	}
 
 	const parse = (json) => (json === undefined ? undefined : JSON.parse(json));
 
-	const turns = {
+	const events = {
 		startBody(payload, run) {
-			scope = { kind: "body" };
+			scope = BODY;
 			startCode(workflow.body, parse(payload), parse(run));
 		},
 
 		startOnEnd(payload, end) {
-			scope = { kind: "onEnd", after: scope.after };
+			scope = ON_END;
 			startCode(workflow.options.onEnd, parse(payload), parse(end));
 		},
+
+		// Nothing handled this error, although the code itself returned.
+		endWithError,
 
 		startStep(name) {
 			const { fn, returns } = calls.get(name);
@@ -391,45 +489,39 @@ function createRun(bridge) {
 							`Step '${name}' returned a value its schema refuses: ${list.join("; ")}`,
 						);
 					}
-					return toJson(value);
+					const json = toJson(value);
+					own.open = false;
+					bridge.stepReturned(name, json);
 				})
-				.then(
-					(json) => {
-						own.open = false;
-						bridge.stepReturned(name, json);
-					},
-					(error) => {
-						own.open = false;
-						bridge.stepThrew(name, error, journaledForm(error));
-					},
-				);
+				.catch((error) => {
+					own.open = false;
+					bridge.stepThrew(
+						name,
+						withUsableMessage(error),
+						journaledForm(error),
+					);
+				});
 		},
 
 		// A result always comes from its journaled form, so a replay sees what the first run saw.
 		resolveCall(name, json) {
-			const call = calls.get(name);
-			scope = { ...call.scope, after: name };
-			call.resolve(parse(json));
+			after = name;
+			calls.get(name).resolve(parse(json));
 		},
 
 		rejectCall(name, error) {
-			const call = calls.get(name);
-			scope = { ...call.scope, after: name };
-			call.reject(fromJournal(parse(error)));
+			after = name;
+			calls.get(name).reject(fromJournal(name, parse(error)));
 		},
 
 		resolveHostCall(id, json) {
-			const call = hostCalls.get(id);
+			hostCalls.get(id).resolve(parse(json));
 			hostCalls.delete(id);
-			scope = call.scope;
-			call.resolve(parse(json));
 		},
 
 		rejectHostCall(id, message) {
-			const call = hostCalls.get(id);
+			hostCalls.get(id).reject(new Error(message));
 			hostCalls.delete(id);
-			scope = call.scope;
-			call.reject(new Error(message));
 		},
 	};
 
@@ -440,8 +532,7 @@ function createRun(bridge) {
 			bind(definition) {
 				workflow = definition;
 			},
-			journaledForm,
-			turns,
+			events,
 		},
 	};
 }
@@ -461,16 +552,9 @@ export function createSteadRuntime(findMismatches, bridge) {
 
 	function daily(time, options) {
 		assertNonEmptyString(time, "daily() time");
-		if (options !== undefined && !isPlainObject(options)) {
-			throw new TypeError("daily() options must be an object");
-		}
 		let weekdays;
 		if (options !== undefined) {
-			for (const key of Object.keys(options)) {
-				if (!ALLOWED_DAILY_OPTIONS.has(key)) {
-					throw new TypeError(`unknown daily() option '${key}'`);
-				}
-			}
+			assertOptions(options, ALLOWED_DAILY_OPTIONS, "daily()");
 			if (options.weekdays !== undefined) {
 				if (!Array.isArray(options.weekdays)) {
 					throw new TypeError("daily() weekdays must be an array of strings");

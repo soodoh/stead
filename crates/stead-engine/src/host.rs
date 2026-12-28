@@ -19,17 +19,17 @@ use crate::journal::JournalStore;
 )]
 pub trait WorkflowHost {
     /// How the database fails.
-    type StoreError: Error + Send + 'static;
+    type JournalError: Error + Send + 'static;
 
     /// The transaction handle, which reads and writes the journal.
-    type Tx<'t>: JournalStore<Error = Self::StoreError>;
+    type Tx<'t>: JournalStore<Error = Self::JournalError>;
 
     /// Opens a transaction, hands it to `work`, and commits it if `work` succeeds. If `work` fails,
     /// it rolls everything back and returns that error. The work can run on another thread.
     async fn transact<T: Send + 'static>(
         &self,
-        work: impl for<'t> FnOnce(&mut Self::Tx<'t>) -> Result<T, Self::StoreError> + Send + 'static,
-    ) -> Result<T, Self::StoreError>;
+        work: impl for<'t> FnOnce(&mut Self::Tx<'t>) -> Result<T, Self::JournalError> + Send + 'static,
+    ) -> Result<T, Self::JournalError>;
 
     /// The time, in milliseconds since the Unix epoch.
     fn now(&self) -> i64;

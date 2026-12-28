@@ -77,13 +77,13 @@ impl MemoryHost {
 }
 
 impl WorkflowHost for MemoryHost {
-    type StoreError = MemoryStoreError;
+    type JournalError = MemoryJournalError;
     type Tx<'t> = MemoryTx;
 
     async fn transact<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&mut MemoryTx) -> Result<T, MemoryStoreError> + Send + 'static,
-    ) -> Result<T, MemoryStoreError> {
+        work: impl FnOnce(&mut MemoryTx) -> Result<T, MemoryJournalError> + Send + 'static,
+    ) -> Result<T, MemoryJournalError> {
         let mut tx = self.journal.borrow().clone();
         let result = work(&mut tx)?;
         self.journal.replace(tx);
@@ -114,15 +114,15 @@ impl WorkflowHost for MemoryHost {
 
 /// An error for a test to fail a [`MemoryHost`] transaction with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryStoreError(pub String);
+pub struct MemoryJournalError(pub String);
 
-impl fmt::Display for MemoryStoreError {
+impl fmt::Display for MemoryJournalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl Error for MemoryStoreError {}
+impl Error for MemoryJournalError {}
 
 /// A transaction of a [`MemoryHost`]: its own copy of the journal, which a commit puts in place.
 #[derive(Debug, Clone, Default)]
@@ -137,7 +137,7 @@ pub struct MemoryTx {
 }
 
 impl JournalStore for MemoryTx {
-    type Error = MemoryStoreError;
+    type Error = MemoryJournalError;
 
     fn run(&mut self, id: &RunId) -> Result<Option<Run>, Self::Error> {
         Ok(self.runs.get(id).cloned())
