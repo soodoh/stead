@@ -3,8 +3,12 @@
 // crates' tests launch (never `xtask`).
 // Usage: bun scripts/test.ts [--dry-run] [nextest-args...] (or `mise run test -- ...`)
 
-const ALL_COMPANIONS = ["stead-cli", "stead-daemon", "stead-fake-harness"];
 const DAEMON_COMPANIONS = ["stead-daemon", "stead-fake-harness"];
+const ALL_COMPANIONS = ["stead-cli", ...DAEMON_COMPANIONS];
+// `-p=` must precede `-p` so the `=` is stripped instead of kept in the package name.
+const INLINE_PACKAGE_PREFIXES = ["--package=", "-p=", "-p"];
+
+const packageName = (spec: string): string => spec.split("@")[0] ?? spec;
 
 export interface TestPlan {
 	dryRun: boolean;
@@ -38,16 +42,17 @@ export const planTest = (args: string[]): TestPlan => {
 		} else if (arg === "-p" || arg === "--package") {
 			const pkg = args[i + 1];
 			if (pkg !== undefined && pkg !== "--") {
-				packages.push(pkg);
+				packages.push(packageName(pkg));
 				nextestArgs.push(pkg);
 				i++;
 			}
-		} else if (arg.startsWith("-p=")) {
-			packages.push(arg.slice(3));
-		} else if (arg.startsWith("--package=")) {
-			packages.push(arg.slice(10));
-		} else if (arg.startsWith("-p") && arg.length > 2) {
-			packages.push(arg.slice(2));
+		} else {
+			const prefix = INLINE_PACKAGE_PREFIXES.find(
+				(p) => arg.startsWith(p) && arg.length > p.length,
+			);
+			if (prefix !== undefined) {
+				packages.push(packageName(arg.slice(prefix.length)));
+			}
 		}
 	}
 	const companions =

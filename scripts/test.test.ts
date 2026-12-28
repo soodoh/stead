@@ -2,83 +2,6 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { planTest } from "./test.ts";
 
-test("no package flags builds all companion binaries except xtask", () => {
-	expect(planTest([])).toEqual({
-		dryRun: false,
-		commands: [
-			[
-				"cargo",
-				"build",
-				"-p",
-				"stead-cli",
-				"-p",
-				"stead-daemon",
-				"-p",
-				"stead-fake-harness",
-				"--bins",
-				"--locked",
-			],
-			["cargo", "nextest", "run", "--locked"],
-		],
-	});
-});
-
-test("selecting only a crate outside stead-cli and stead-daemon skips companion builds", () => {
-	expect(planTest(["-p", "stead-harness"])).toEqual({
-		dryRun: false,
-		commands: [["cargo", "nextest", "run", "--locked", "-p", "stead-harness"]],
-	});
-});
-
-test("selecting stead-daemon builds only stead-daemon and stead-fake-harness bins", () => {
-	expect(planTest(["-p", "stead-daemon", "--test", "version"])).toEqual({
-		dryRun: false,
-		commands: [
-			[
-				"cargo",
-				"build",
-				"-p",
-				"stead-daemon",
-				"-p",
-				"stead-fake-harness",
-				"--bins",
-				"--locked",
-			],
-			[
-				"cargo",
-				"nextest",
-				"run",
-				"--locked",
-				"-p",
-				"stead-daemon",
-				"--test",
-				"version",
-			],
-		],
-	});
-});
-
-test("selecting stead-cli builds all companion binaries except xtask", () => {
-	expect(planTest(["-p", "stead-cli"])).toEqual({
-		dryRun: false,
-		commands: [
-			[
-				"cargo",
-				"build",
-				"-p",
-				"stead-cli",
-				"-p",
-				"stead-daemon",
-				"-p",
-				"stead-fake-harness",
-				"--bins",
-				"--locked",
-			],
-			["cargo", "nextest", "run", "--locked", "-p", "stead-cli"],
-		],
-	});
-});
-
 const allBuild = [
 	"cargo",
 	"build",
@@ -102,12 +25,57 @@ const daemonBuild = [
 	"--locked",
 ];
 
+test("no package flags builds all companion binaries except xtask", () => {
+	expect(planTest([])).toEqual({
+		dryRun: false,
+		commands: [allBuild, ["cargo", "nextest", "run", "--locked"]],
+	});
+});
+
+test("selecting only a crate outside stead-cli and stead-daemon skips companion builds", () => {
+	expect(planTest(["-p", "stead-harness"])).toEqual({
+		dryRun: false,
+		commands: [["cargo", "nextest", "run", "--locked", "-p", "stead-harness"]],
+	});
+});
+
+test("selecting stead-daemon builds only stead-daemon and stead-fake-harness bins", () => {
+	expect(planTest(["-p", "stead-daemon", "--test", "version"])).toEqual({
+		dryRun: false,
+		commands: [
+			daemonBuild,
+			[
+				"cargo",
+				"nextest",
+				"run",
+				"--locked",
+				"-p",
+				"stead-daemon",
+				"--test",
+				"version",
+			],
+		],
+	});
+});
+
+test("selecting stead-cli builds all companion binaries except xtask", () => {
+	expect(planTest(["-p", "stead-cli"])).toEqual({
+		dryRun: false,
+		commands: [
+			allBuild,
+			["cargo", "nextest", "run", "--locked", "-p", "stead-cli"],
+		],
+	});
+});
+
 test.each([
 	["--package stead-daemon", ["--package", "stead-daemon"], [daemonBuild]],
 	["-p=stead-daemon", ["-p=stead-daemon"], [daemonBuild]],
 	["--package=stead-daemon", ["--package=stead-daemon"], [daemonBuild]],
 	["-pstead-daemon", ["-pstead-daemon"], [daemonBuild]],
 	["--package stead-cli", ["--package", "stead-cli"], [allBuild]],
+	["-p stead-cli@0.0.0", ["-p", "stead-cli@0.0.0"], [allBuild]],
+	["-p stead-daemon@0.0.0", ["-p", "stead-daemon@0.0.0"], [daemonBuild]],
 	["-p=stead-harness", ["-p=stead-harness"], []],
 	["--package=stead-protocol", ["--package=stead-protocol"], []],
 	[
