@@ -37,7 +37,7 @@ pub(crate) enum Event {
     },
     /// Calls a Step's function, for its first attempt or another one.
     StartStep { name: String },
-    /// Ends a failed attempt of a Step that will try again.
+    /// Ends an attempt of a Step whose function will run once more.
     GiveUpAttempt { name: String },
     /// Ends a durable call.
     SettleCall { name: String, outcome: CallOutcome },
@@ -392,13 +392,9 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
     bridge.set("call", {
         let send = send.clone();
         Func::from(
-            move |ctx: Ctx<'js>, name: String, tries: bool, retry: Option<String>| {
+            move |ctx: Ctx<'js>, name: String, kind: String, retry: Option<String>| {
                 let retry = retry.map(|json| from_json(&ctx, &json)).transpose()?;
-                let kind = if tries {
-                    CallKind::StepTry
-                } else {
-                    CallKind::Step
-                };
+                let kind: CallKind = from_name(&ctx, kind)?;
                 send(Request::Call { name, kind, retry });
                 rquickjs::Result::Ok(())
             },

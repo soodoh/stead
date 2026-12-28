@@ -1,13 +1,13 @@
 //! Running Runs: the loop that advances a Run's code, records what it does, and replays it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::{poll_fn, ready};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -24,6 +24,7 @@ use crate::journal::{
 use crate::js::{
     EngineError, Event, HostCall, JsError, JsRun, Request, RetryPolicy, RunObserver, Thrown,
 };
+use crate::live::{Interrupt, LiveRuns};
 use crate::load::PinnedModules;
 use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
 use crate::version::VersionHash;
@@ -51,6 +52,9 @@ pub enum RunError<E> {
     Finished(RunState),
     /// The Run isn't over, but this can't be done to one in its state.
     WrongState(RunState),
+    /// The Run can't be cancelled any more: its body has ended like this, and its `onEnd` is at
+    /// work.
+    Ending(RunOutcome),
     /// The Run has a live context already.
     Live(RunId),
 }
@@ -66,6 +70,12 @@ impl<E: fmt::Display> fmt::Display for RunError<E> {
             }
             Self::Finished(state) => write!(f, "the Run is over: {state:?}"),
             Self::WrongState(state) => write!(f, "that can't be done to a Run that is {state:?}"),
+            Self::Ending(outcome) => {
+                write!(
+                    f,
+                    "the Run's body has ended as {outcome:?}, and its onEnd is at work"
+                )
+            }
             Self::Live(id) => write!(f, "Run '{id}' is running already"),
         }
     }
@@ -102,8 +112,15 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     ///
     /// If another transaction takes the Run out of [`RunState::Running`], this records nothing more
     /// and returns the new state at the Run's next write.
+    ///
+    /// Driving a Run that is live already fails with [`RunError::Live`], and has the drive that is
+    /// at work look at the Run again. So whoever drives a Run after each
+    /// [`WorkflowHost::wake`] loses nothing, even if another engine changed the Run.
     pub async fn drive(&self, id: &RunId) -> Result<RunState, RunError<H::JournalError>> {
-        let claim = LiveRuns::claim(&self.live, id)?;
+        let Some(claim) = LiveRuns::claim(&self.live, id) else {
+            self.live.interrupt(id);
+            return Err(RunError::Live(id.clone()));
+        };
         let mut first = true;
         loop {
             let now = self.host.now();
@@ -130,71 +147,15 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                 ended => ended,
             };
             match ended {
+                // Someone may have changed the Run after its last commit here. There is no await
+                // between this and the end of the claim, so whoever comes later can drive it.
+                Ok(_) | Err(Halt::Moved(_)) if claim.interrupt.take() => {}
                 Ok(state) | Err(Halt::Moved(state)) => return Ok(state),
                 Err(Halt::Reload) => {}
                 Err(Halt::Broken(error)) => return Err(error),
-                Err(Halt::Failed(_)) => unreachable!("only the workflow's code fails"),
+                Err(Halt::Failed(_)) => unreachable!("a pause runs no code"),
             }
         }
-    }
-}
-
-/// The Runs that an engine drives.
-#[derive(Default)]
-pub(crate) struct LiveRuns(RefCell<BTreeMap<RunId, Rc<Interrupt>>>);
-
-impl LiveRuns {
-    fn claim<E>(live: &Rc<Self>, id: &RunId) -> Result<Claim, RunError<E>> {
-        let mut runs = live.0.borrow_mut();
-        if runs.contains_key(id) {
-            return Err(RunError::Live(id.clone()));
-        }
-        let interrupt = Rc::<Interrupt>::default();
-        runs.insert(id.clone(), Rc::clone(&interrupt));
-        Ok(Claim {
-            live: Rc::clone(live),
-            id: id.clone(),
-            interrupt,
-        })
-    }
-
-    /// Has a live Run look at once whether it was cancelled.
-    pub(crate) fn interrupt(&self, id: &RunId) {
-        if let Some(interrupt) = self.0.borrow().get(id) {
-            interrupt.set.set(true);
-            if let Some(waker) = interrupt.waker.take() {
-                waker.wake();
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct Interrupt {
-    set: Cell<bool>,
-    waker: Cell<Option<Waker>>,
-}
-
-impl Interrupt {
-    fn poll(&self, cx: &Context<'_>) -> Poll<()> {
-        if self.set.take() {
-            return Poll::Ready(());
-        }
-        self.waker.set(Some(cx.waker().clone()));
-        Poll::Pending
-    }
-}
-
-/// Keeps a Run from being driven twice at once.
-struct Claim {
-    live: Rc<LiveRuns>,
-    id: RunId,
-    interrupt: Rc<Interrupt>,
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        self.live.0.borrow_mut().remove(&self.id);
     }
 }
 
@@ -217,7 +178,8 @@ enum Begun {
 }
 
 impl Loaded {
-    /// `first` is whether the Run starts to be driven, whatever stopped it before.
+    /// The `first` load of a drive has any unfinished Run go on, whatever stopped it. Later ones
+    /// leave a Run alone that isn't [`RunState::Running`] any more.
     fn begin<S: JournalStore>(
         tx: &mut S,
         id: RunId,
@@ -278,7 +240,7 @@ fn failed(call: &CallRecord, retry: bool) -> bool {
 
 /// Why a Run stopped before its end.
 enum Halt<E> {
-    /// Its code threw.
+    /// Its code threw, or it couldn't go on for another reason that pauses it.
     Failed(Box<Thrown>),
     /// Someone else changed its state.
     Moved(RunState),
@@ -441,6 +403,11 @@ impl<H: WorkflowHost + 'static> Drive<H> {
 
     /// Runs the body, or `onEnd` once the body has ended, and returns the state of the finished Run.
     async fn execute(&mut self, source: VersionSource) -> Result<RunState, Halt<H::JournalError>> {
+        let modules = Rc::new(RefCell::new(PinnedModules::new(source.sources)));
+        let observer: Rc<dyn RunObserver> = self.recorder.clone();
+        let js = JsRun::open(&source.entry_path, &self.run.workflow, modules, observer).await?;
+        self.resume_after.clone_from(&js.resume_after);
+
         if self.run.stop_agents {
             self.host.stop_agents(&self.run.id).await.map_err(|err| {
                 let error = format!("the Run's agents couldn't be stopped: {err}");
@@ -452,11 +419,6 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             })
             .await?;
         }
-
-        let modules = Rc::new(RefCell::new(PinnedModules::new(source.sources)));
-        let observer: Rc<dyn RunObserver> = self.recorder.clone();
-        let js = JsRun::open(&source.entry_path, &self.run.workflow, modules, observer).await?;
-        self.resume_after.clone_from(&js.resume_after);
 
         let (payload, id) = (self.run.payload.clone(), self.run.id.clone());
         let Some(end) = self.run.end.clone() else {
@@ -700,7 +662,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             name: name.clone(),
         };
         let journaled = record.clone();
-        let started = self
+        let may_start = self
             .commit(move |tx, run| {
                 if run.upgrade_to.is_some() {
                     return Ok(false);
@@ -709,7 +671,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 Ok(true)
             })
             .await?;
-        if !started {
+        if !may_start {
             self.upgrading = true;
             self.called.push_front(name);
             return Ok(Vec::new());
@@ -743,12 +705,14 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         record.console = self.recorder.console(&name);
         let writes = self.writes.remove(&name).unwrap_or_default();
 
-        let failed = record.retrying.as_ref().map_or(0, |last| last.failed) + 1;
-        let policy = self.made[&name].retry.filter(|retry| failed <= retry.times);
+        let attempts = record.retrying.as_ref().map_or(0, |earlier| earlier.failed) + 1;
+        let policy = self.made[&name]
+            .retry
+            .filter(|retry| attempts <= retry.times);
         if let (Err(thrown), Some(policy)) = (&result, policy) {
-            let next_at = after(self.host.now(), policy.wait(failed));
+            let next_at = after(self.host.now(), policy.wait(attempts));
             record.retrying = Some(Retrying {
-                failed,
+                failed: attempts,
                 error: thrown.error.clone(),
                 next_at,
             });
@@ -826,7 +790,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         name: String,
         outcome: CallOutcome,
     ) -> Result<Vec<Request>, Halt<H::JournalError>> {
-        let others = !self.called.is_empty() || !self.running.is_empty();
+        let others =
+            !self.called.is_empty() || !self.running.is_empty() || !self.backing_off.is_empty();
         if others && matches!(outcome, CallOutcome::Failed { .. }) {
             self.failed_beside_others.insert(name.clone());
         }

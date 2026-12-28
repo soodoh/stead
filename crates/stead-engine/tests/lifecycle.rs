@@ -8,11 +8,13 @@ use std::fs;
 use std::future::pending;
 use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use stead_engine::{
-    CallKind, CallOutcome, HostError, LoadedFolder, NewRun, RunError, RunId, RunOutcome, RunState,
+    CallKind, CallOutcome, Engine, ExecOutput, ExecRequest, HostError, JournalStore, LoadedFolder,
+    MemoryHost, MemoryJournalError, MemoryTx, NewRun, RunError, RunId, RunOutcome, RunState,
     WorkflowHost, load_folder,
 };
 use tempfile::tempdir;
@@ -239,6 +241,38 @@ async fn a_pause_does_not_wait_for_a_step_to_back_off() {
 }
 
 #[tokio::test]
+async fn a_step_that_backed_off_beside_a_failure_is_retried_with_it() {
+    let steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let name = request.args.concat();
+        if name == "a" {
+            polls(3).await;
+        }
+        Err(HostError::new(format!("{name} broke")))
+    });
+    let folder = load_body(
+        r#"
+        const results = await Promise.allSettled([
+            step("a", {}, () => exec("print", ["a"])),
+            step("b", { retry: { times: 1, backoff: "1s" } }, () => exec("print", ["b"])),
+        ]);
+        for (const result of results) if (result.status === "rejected") throw result.reason;
+        "#,
+    )
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    {
+        let mut drive = pin!(steady.engine.drive(&id));
+        assert_waits(drive.as_mut());
+        steady.host.advance(Duration::from_secs(1));
+        assert_eq!(drive.await, Ok(RunState::Paused));
+    }
+    steady.break_programs(&[]);
+    steady.drive_to(&id, RunState::Completed).await;
+    assert_eq!(steady.printed(), ["a", "b", "b", "a", "b"]);
+}
+
+#[tokio::test]
 async fn retry_options_are_checked() {
     for (retry, expected) in [
         (
@@ -383,7 +417,7 @@ async fn newer_source_decides_whether_a_recorded_failure_throws() {
 // Pauses
 
 #[tokio::test]
-async fn a_run_pauses_by_the_default_schedule_and_is_then_held() {
+async fn a_run_pauses_for_the_default_waits_and_is_then_held() {
     let steady = Steady::new();
     steady.break_programs(&["a"]);
     let folder =
@@ -411,7 +445,7 @@ async fn a_run_pauses_by_the_default_schedule_and_is_then_held() {
 }
 
 #[tokio::test]
-async fn a_workflow_sets_its_own_schedule() {
+async fn a_workflow_sets_its_own_waits() {
     let steady = Steady::new();
     let folder = load_with(r#"resumeAfter: ["2 minutes"]"#, r#"throw new Error("no");"#).await;
     let id = steady.start(&folder, json!(null)).await;
@@ -427,7 +461,7 @@ async fn a_workflow_sets_its_own_schedule() {
 }
 
 #[tokio::test]
-async fn a_schedule_of_anything_but_lengths_of_time_is_refused() {
+async fn waits_that_are_no_lengths_of_time_are_refused() {
     let dir = tempdir().unwrap();
     let source = r#"import { workflow } from "stead";
 export default workflow("example", { resumeAfter: ["5 minutes", "later"] }, async () => 1);"#;
@@ -438,7 +472,7 @@ export default workflow("example", { resumeAfter: ["5 minutes", "later"] }, asyn
 }
 
 #[tokio::test]
-async fn a_run_that_got_further_has_the_whole_schedule_again() {
+async fn a_run_that_got_further_has_all_its_waits_again() {
     let mut steady = Steady::new();
     steady.break_programs(&["a"]);
     let folder = load_with(
@@ -829,7 +863,7 @@ async fn upgrade_lets_running_steps_finish_and_keeps_their_results() {
     let id = steady.start(&load_named("old").await, json!(null)).await;
     let new = load_named("new").await;
     let host = Rc::downgrade(&steady.host);
-    let engine = stead_engine::Engine::new(Rc::clone(&steady.host));
+    let engine = Engine::new(Rc::clone(&steady.host));
     let engine = Rc::new(engine);
     let upgraded = id.clone();
     steady.host.script_exec(move |request| {
@@ -1001,7 +1035,7 @@ async fn cancel_gives_up_an_on_end_that_failed_but_not_one_at_work() {
         assert_waits(drive.as_mut());
         assert_eq!(
             steady.engine.cancel(&id, "too late").await,
-            Ok(RunState::Running)
+            Err(RunError::Ending(RunOutcome::Completed))
         );
         assert_waits(drive.as_mut());
     }
@@ -1021,6 +1055,127 @@ async fn cancel_gives_up_an_on_end_that_failed_but_not_one_at_work() {
     assert_eq!(run.finished_at, Some(steady.host.now()));
     assert_eq!(steady.resumes_at(&id).await, None);
     assert_eq!(steady.printed(), ["tidy", "tidy"]);
+}
+
+/// A host whose commits return a moment after they are made, and whose agents can refuse to stop.
+struct SlowHost {
+    inner: MemoryHost,
+    agents_stuck: Cell<bool>,
+}
+
+impl WorkflowHost for SlowHost {
+    type JournalError = MemoryJournalError;
+    type Tx<'t> = MemoryTx;
+
+    async fn transact<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut MemoryTx) -> Result<T, MemoryJournalError> + Send + 'static,
+    ) -> Result<T, MemoryJournalError> {
+        let done = self.inner.transact(work).await;
+        polls(1).await;
+        done
+    }
+
+    fn now(&self) -> i64 {
+        self.inner.now()
+    }
+
+    async fn sleep_until(&self, due: i64) {
+        self.inner.sleep_until(due).await;
+    }
+
+    fn random(&self) -> f64 {
+        self.inner.random()
+    }
+
+    fn workflows(&self) -> Arc<LoadedFolder> {
+        self.inner.workflows()
+    }
+
+    fn new_run_id(&self) -> RunId {
+        self.inner.new_run_id()
+    }
+
+    fn wake(&self, run: &RunId) {
+        self.inner.wake(run);
+    }
+
+    async fn stop_agents(&self, run: &RunId) -> Result<(), HostError> {
+        self.inner.stop_agents(run).await?;
+        if self.agents_stuck.get() {
+            return Err(HostError::new("no answer"));
+        }
+        Ok(())
+    }
+
+    async fn exec(&self, request: ExecRequest) -> Result<ExecOutput, HostError> {
+        self.inner.exec(request).await
+    }
+}
+
+/// A Run of `folder` on a [`SlowHost`] whose programs all work.
+async fn start_slowly(folder: LoadedFolder) -> (Rc<SlowHost>, Engine<SlowHost>, RunId) {
+    let host = Rc::new(SlowHost {
+        inner: MemoryHost::new(),
+        agents_stuck: Cell::new(false),
+    });
+    host.inner
+        .script_exec(|request| async move { Ok(printed(&request.args.concat())) });
+    host.inner.set_workflows(folder);
+    let engine = Engine::new(Rc::clone(&host));
+    let new = NewRun {
+        id: RunId::new("run-1"),
+        workflow: "example".to_owned(),
+        key: None,
+        payload: json!(null),
+    };
+    let id = engine.start(new).await.unwrap();
+    (host, engine, id)
+}
+
+/// The control finds the Run paused, and the scheduler then finds that it still has a live context.
+#[tokio::test]
+async fn a_control_that_comes_as_the_run_pauses_is_not_lost() {
+    for (cancel, expected) in [(true, RunState::Cancelled), (false, RunState::Held)] {
+        let folder = load_with(r#"resumeAfter: ["1m"]"#, r#"throw new Error("no");"#).await;
+        let (host, engine, id) = start_slowly(folder).await;
+        let mut drive = pin!(engine.drive(&id));
+        let state = || {
+            let id = id.clone();
+            host.inner
+                .transact(move |tx| Ok(tx.run(&id)?.unwrap().state))
+        };
+        while state().await.unwrap() != RunState::Paused {
+            assert_waits(drive.as_mut());
+        }
+        if cancel {
+            engine.cancel(&id, "enough").await.unwrap();
+        } else {
+            engine.resume(&id).await.unwrap();
+        }
+        assert_eq!(engine.drive(&id).await, Err(RunError::Live(id.clone())));
+        assert_eq!(drive.await, Ok(expected));
+        assert_eq!(state().await, Ok(expected));
+    }
+}
+
+#[tokio::test]
+async fn agents_that_do_not_stop_pause_the_run_before_on_end() {
+    let on_end = r#"resumeAfter: [], async onEnd() { await exec("print", ["tidy"]); },"#;
+    let (host, engine, id) = start_slowly(load_with(on_end, TWO_STEPS).await).await;
+    host.agents_stuck.set(true);
+    engine.cancel(&id, "enough").await.unwrap();
+    assert_eq!(engine.drive(&id).await, Ok(RunState::Held));
+    assert_eq!(host.inner.execs().len(), 0);
+
+    // Another cancel has them stopped again, and doesn't leave them at work for a finished Run.
+    assert_eq!(engine.cancel(&id, "again").await, Ok(RunState::Running));
+    assert_eq!(engine.drive(&id).await, Ok(RunState::Held));
+    host.agents_stuck.set(false);
+    engine.resume(&id).await.unwrap();
+    assert_eq!(engine.drive(&id).await, Ok(RunState::Cancelled));
+    assert_eq!(host.inner.stopped_agents().len(), 3);
+    assert_eq!(host.inner.execs().len(), 1);
 }
 
 // What a Step changes outside its Run
@@ -1176,7 +1331,7 @@ async fn a_step_whose_key_another_run_took_runs_again_with_that_runs_id() {
     let id = steady.start(&folder, json!(null)).await;
     let host = Rc::downgrade(&steady.host);
     steady.host.script_exec(move |_| {
-        let engine = stead_engine::Engine::new(host.upgrade().unwrap());
+        let engine = Engine::new(host.upgrade().unwrap());
         async move {
             let rival = NewRun {
                 id: RunId::new("rival"),

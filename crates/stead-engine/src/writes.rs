@@ -1,9 +1,9 @@
 //! What a Step changes outside its Run. The changes are kept until the Step ends, and commit in the
-//! same transaction as its result.
+//! same transaction as its result. One that `onEnd` makes outside a Step commits at once.
 
 use serde_json::Value;
 
-use crate::controls::{cancel_run, put_new_run};
+use crate::controls::{Cancel, cancel_run, put_new_run};
 use crate::journal::{JournalStore, StoreEntry, VersionSource};
 use crate::run::{Run, RunId};
 
@@ -83,9 +83,9 @@ pub(crate) fn apply<S: JournalStore>(
                 if let Some(mut run) = tx.run(&id)?
                     && !run.state.is_finished()
                 {
-                    let drive = cancel_run(tx, &mut run, reason, now)?;
+                    let cancelled = cancel_run(tx, &mut run, reason, now)?;
                     tx.put_run(&run)?;
-                    if drive && !ready.contains(&id) {
+                    if matches!(cancelled, Cancel::CleansUp) && !ready.contains(&id) {
                         ready.push(id);
                     }
                 }

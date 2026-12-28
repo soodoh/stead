@@ -94,7 +94,8 @@ pub struct CallRecord {
     pub on_end: bool,
     /// When it last started, in milliseconds since the Unix epoch.
     pub started_at: i64,
-    /// Its failed attempts, if its `retry` had it try again.
+    /// The failed attempts that others followed, or will follow, because of its `retry`. The failure
+    /// of the last one is in `settled`.
     pub retrying: Option<Retrying>,
     /// How it ended. `None` while it runs or waits to try again, and after a crash or restart cut
     /// it off.
@@ -117,11 +118,11 @@ pub enum CallKind {
 /// The failed attempts of a Step that tries again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retrying {
-    /// How many attempts have failed.
+    /// How many of them there are.
     pub failed: u32,
     /// The last one's error.
     pub error: JsError,
-    /// When the next one starts, in milliseconds since the Unix epoch.
+    /// When the attempt after that starts or started, at the earliest, in milliseconds since the Unix epoch.
     pub next_at: i64,
 }
 

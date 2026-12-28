@@ -221,8 +221,8 @@ declare module "stead" {
 		/** What the Step returns. */
 		returns: Schema<T>;
 		/**
-		 * Retries a failed Step up to `times` more times, doubling the wait from `backoff`. Only
-		 * then does it throw. A resumed Run gives it all its retries again.
+		 * Retries a failed Step up to `times` more times, doubling the wait from `backoff`. The Step
+		 * throws once those are used up, and has all of them again if a resumed Run retries it.
 		 */
 		retry?: { times: number; backoff: Duration };
 	}
@@ -358,7 +358,8 @@ declare module "stead" {
 
 	/**
 	 * Cancels another Run, stopping its agents. Its `onEnd` still runs. A Run that is over, or whose
-	 * `onEnd` runs already, is left alone.
+	 * `onEnd` is at work, is left alone. One that is paused or held because its `onEnd` failed ends
+	 * without another try.
 	 */
 	export function cancel(runId: string, reason: string): Promise<void>;
 

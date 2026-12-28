@@ -14,6 +14,7 @@ mod engine;
 mod host;
 mod journal;
 mod js;
+mod live;
 mod load;
 mod memory;
 mod modules;

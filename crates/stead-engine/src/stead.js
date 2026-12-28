@@ -306,8 +306,7 @@ function createRun(bridge, readDuration, isWorkflow) {
 		});
 	}
 
-	// `call.retry` and `call.tries` are for a Step: how it retries, and whether it hands back its
-	// failure.
+	// `call.retry` is how a Step retries, and `call.handsBack` whether it hands back its failure.
 	function durable(kind, name, call) {
 		assertNonEmptyString(name, `${kind}() name`);
 		if (scope === LOADING) {
@@ -326,7 +325,11 @@ function createRun(bridge, readDuration, isWorkflow) {
 		usedNames.add(name);
 		return new Promise((resolve, reject) => {
 			calls.set(name, { ...call, scope, resolve, reject });
-			bridge.call(name, call.tries === true, toJson(call.retry));
+			bridge.call(
+				name,
+				call.handsBack ? "step_try" : "step",
+				toJson(call.retry),
+			);
 		});
 	}
 
@@ -364,8 +367,8 @@ function createRun(bridge, readDuration, isWorkflow) {
 		if (typeof fn !== "function") {
 			throw new TypeError(`${kind}() needs a function to run`);
 		}
-		const tries = kind === "step.try";
-		return durable(kind, name, { fn, returns, retry, tries });
+		const handsBack = kind === "step.try";
+		return durable(kind, name, { fn, returns, retry, handsBack });
 	}
 
 	const step = (name, options, fn) => runStep("step", name, options, fn);
@@ -666,8 +669,8 @@ function createRun(bridge, readDuration, isWorkflow) {
 			);
 		},
 
-		// The attempt failed, and the Step will try again. What is left of its code can't make calls
-		// or fail the Step any more.
+		// The Step's function will run once more. What is left of this attempt's code can't make
+		// calls or fail the Step any more.
 		giveUpAttempt(name) {
 			const call = calls.get(name);
 			call.step.open = false;
@@ -679,13 +682,13 @@ function createRun(bridge, readDuration, isWorkflow) {
 		resolveCall(name, json) {
 			const call = endCall(name);
 			const value = parse(json);
-			call.resolve(call.tries ? { outcome: "done", value } : value);
+			call.resolve(call.handsBack ? { outcome: "done", value } : value);
 		},
 
 		rejectCall(name, json) {
 			const call = endCall(name);
 			const error = parse(json);
-			if (call.tries) {
+			if (call.handsBack) {
 				const reason = error.message || error.name || "it failed";
 				call.resolve({ outcome: "failed", reason });
 			} else {
@@ -703,7 +706,7 @@ function createRun(bridge, readDuration, isWorkflow) {
 	};
 
 	return {
-		calls: { step, exec, stop, skip, start, cancel, store },
+		exports: { step, exec, stop, skip, start, cancel, store },
 		control: {
 			bind(definition) {
 				workflow = definition;
@@ -717,7 +720,7 @@ export function createSteadRuntime(findMismatches, parseDuration, bridge) {
 	const s = createSchemaBuilder(findMismatches);
 	const readDuration = createDurationReader(parseDuration);
 	const workflows = new WeakSet();
-	const { calls, control } = createRun(bridge, readDuration, isWorkflow);
+	const run = createRun(bridge, readDuration, isWorkflow);
 	const triggers = new WeakSet();
 
 	function every(interval) {
@@ -861,8 +864,8 @@ export function createSteadRuntime(findMismatches, parseDuration, bridge) {
 	}
 
 	return {
-		exports: { workflow, every, daily, s, ...calls },
+		exports: { workflow, every, daily, s, ...run.exports },
 		isWorkflow,
-		control,
+		control: run.control,
 	};
 }

@@ -5,6 +5,7 @@ use crate::host::WorkflowHost;
 use crate::journal::{JournalStore, TimerTarget, VersionSource};
 use crate::load::LoadedFolder;
 use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
+use crate::version::VersionHash;
 
 impl<H: WorkflowHost + 'static> Engine<H> {
     /// Records a new Run, pinned to the newest version of its Workflow, and returns its id.
@@ -44,11 +45,10 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                 return Ok(Err(RunError::WrongState(run.state)));
             }
             if latest {
-                let Some(source) = newest_source(folder, &run.workflow) else {
+                let Some(newest) = keep_newest(tx, folder, &run.workflow)? else {
                     return Ok(Err(RunError::UnknownWorkflow(run.workflow.clone())));
                 };
-                tx.put_version(&source)?;
-                run.version = source.version;
+                run.version = newest;
                 run.upgrade_to = None;
             }
             mark_running(tx, run)?;
@@ -66,11 +66,10 @@ impl<H: WorkflowHost + 'static> Engine<H> {
             if is_paused(run) {
                 return Ok(Err(RunError::WrongState(run.state)));
             }
-            let Some(source) = newest_source(folder, &run.workflow) else {
+            let Some(newest) = keep_newest(tx, folder, &run.workflow)? else {
                 return Ok(Err(RunError::UnknownWorkflow(run.workflow.clone())));
             };
-            tx.put_version(&source)?;
-            run.upgrade_to = Some(source.version).filter(|newest| *newest != run.version);
+            run.upgrade_to = (newest != run.version).then_some(newest);
             Ok(Ok(()))
         })
         .await
@@ -110,10 +109,11 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     /// Cancels a Run, and returns the state it is then in.
     ///
     /// Its body stops at once, wherever it is: a program that a Step runs is cut off. The Run is
-    /// then still [`RunState::Running`], and [`Self::drive`] stops its agents and runs its `onEnd`.
+    /// then [`RunState::Running`], and [`Self::drive`] stops its agents and runs its `onEnd`.
     ///
-    /// If its body had ended already, the Run finishes as it was going to. But if its `onEnd` has
-    /// failed and the Run is paused or held, it is over at once, without another try.
+    /// A Run whose `onEnd` is at work can't be cancelled, because that would cut off its clean-up.
+    /// This fails with [`RunError::Ending`] then. But if that `onEnd` has failed and the Run is
+    /// paused or held, the Run is over at once, without another try.
     pub async fn cancel(
         &self,
         id: &RunId,
@@ -121,13 +121,15 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     ) -> Result<RunState, RunError<H::JournalError>> {
         let now = self.host.now();
         let reason = reason.into();
-        let (state, drive) = self
+        let state = self
             .change(id, move |tx, run, _| {
-                let drive = cancel_run(tx, run, reason, now)?;
-                Ok(Ok((run.state, drive)))
+                Ok(match cancel_run(tx, run, reason, now)? {
+                    Cancel::TooLate(outcome) => Err(RunError::Ending(outcome)),
+                    Cancel::CleansUp | Cancel::Over => Ok(run.state),
+                })
             })
             .await?;
-        if drive {
+        if state == RunState::Running {
             self.live.interrupt(id);
             self.host.wake(id);
         }
@@ -194,6 +196,19 @@ pub(crate) fn newest_source(folder: &LoadedFolder, workflow: &str) -> Option<Ver
     })
 }
 
+/// Keeps the newest source of a Workflow for a Run to move to, and returns its version.
+fn keep_newest<S: JournalStore>(
+    tx: &mut S,
+    folder: &LoadedFolder,
+    workflow: &str,
+) -> Result<Option<VersionHash>, S::Error> {
+    let Some(source) = newest_source(folder, workflow) else {
+        return Ok(None);
+    };
+    tx.put_version(&source)?;
+    Ok(Some(source.version))
+}
+
 pub(crate) fn new_run(new: NewRun, source: &VersionSource, now: i64) -> Run {
     Run {
         id: new.id,
@@ -233,34 +248,43 @@ pub(crate) fn put_new_run<S: JournalStore>(
     Ok(run.id)
 }
 
-/// Cancels a Run that isn't over, as [`Engine::cancel`] says. Returns whether it now has to be
-/// driven. The caller writes the Run.
+/// What cancelling a Run did.
+pub(crate) enum Cancel {
+    /// The Run has to be driven, which stops its agents and runs its `onEnd`.
+    CleansUp,
+    /// The Run is over.
+    Over,
+    /// Nothing: its body has ended like this, and its `onEnd` is at work.
+    TooLate(RunOutcome),
+}
+
+/// Cancels a Run that isn't over, as [`Engine::cancel`] says. The caller writes the Run.
 pub(crate) fn cancel_run<S: JournalStore>(
     tx: &mut S,
     run: &mut Run,
     reason: String,
     now: i64,
-) -> Result<bool, S::Error> {
-    let in_body = run.end.is_none();
-    if !in_body && !is_paused(run) {
-        return Ok(false);
+) -> Result<Cancel, S::Error> {
+    // `onEnd` doesn't run before the agents have stopped.
+    let on_end_began = run.end.as_ref().filter(|_| !run.stop_agents);
+    if let Some(end) = on_end_began
+        && !is_paused(run)
+    {
+        return Ok(Cancel::TooLate(end.outcome));
     }
+    let over = on_end_began.is_some();
     run.end = Some(RunEnd {
         outcome: RunOutcome::Cancelled,
         reason: Some(reason),
     });
     run.resumes = 0;
-    let suspended = run.state == RunState::Suspended;
     mark_running(tx, run)?;
-    if in_body {
-        run.stop_agents = true;
-        if suspended {
-            run.state = RunState::Suspended;
-        }
-    } else {
+    if over {
         finish_run(run, now);
+        return Ok(Cancel::Over);
     }
-    Ok(in_body)
+    run.stop_agents = true;
+    Ok(Cancel::CleansUp)
 }
 
 /// Ends a Run whose body has ended and whose `onEnd` is done or given up.
