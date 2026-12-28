@@ -297,7 +297,7 @@ fn a_bridge_that_cannot_start_steady_is_final() {
     );
     assert_eq!(
         why_unreachable(&remote, remote.route()),
-        "no Steady could be started on vps: steady: the database is locked"
+        "no Steady could be started on vps\nsteady: the database is locked"
     );
 }
 
@@ -319,7 +319,8 @@ fn a_missing_program_in_a_custom_remote_command_gives_the_hint_and_its_name() {
     let remote = Remote::new();
     let command = "docker exec -i steady steady bridge";
     let reason = why_unreachable(&remote, remote.route().with_remote_command(command));
-    let start = "`docker exec -i steady steady bridge` failed on vps: ";
+    let start = "`docker exec -i steady steady bridge` failed on vps: `steady`, or another \
+                 program in the command, wasn't found on the SSH session's PATH.";
     assert!(reason.starts_with(start), "{reason}");
     assert!(reason.contains("docker: command not found"), "{reason}");
 }
@@ -335,7 +336,8 @@ fn an_ssh_that_fails_is_run_again() {
     );
     remote.write_script("ssh", &ssh);
     let client = Client::connect_ssh(config(), remote.route());
-    accept(&bridges).shake_hands();
+    let mut server = accept(&bridges);
+    server.shake_hands();
     assert_connected(&client);
     assert_eq!(remote.runs(), 2);
 }
@@ -350,22 +352,24 @@ fn is_running(remote: &Remote, file: &str) -> bool {
 #[test]
 fn an_ssh_whose_connection_is_dead_is_killed_and_replaced() {
     let remote = Remote::new();
-    remote.install("steady", "echo $$ > \"$here/hung\"\nexec sleep 600");
+    let bridges = remote.install_bridge("steady", &["bridge"]);
+    // Only the first one hangs.
+    let ssh = FAKE_SSH.replace(
+        "while getopts",
+        "[[ -e $here/hung ]] || { echo $$ > \"$here/hung\"; exec sleep 600; }\nwhile getopts",
+    );
+    remote.write_script("ssh", &ssh);
     let route = remote.route();
-    // Only the first connection dies so soon, however slow the machine is to replace it.
     let mut first = Some(Keepalive {
         ping_after: PATIENCE,
-        dead_after: Duration::from_millis(500),
+        dead_after: Duration::from_secs(1),
     });
     let client = Client::with_dialer(config(), Backoff::default(), move || {
         let keepalive = first.take().unwrap_or_default();
         Ok(route.connect(&build())?.with_keepalive(keepalive))
     });
-    wait_until("the bridge runs", || {
-        fs::read_to_string(remote.dir.join("hung")).is_ok_and(|pid| pid.ends_with('\n'))
-    });
-    let bridges = remote.install_bridge("steady", &["bridge"]);
-    accept(&bridges).shake_hands();
+    let mut server = accept(&bridges);
+    server.shake_hands();
     assert_connected(&client);
     assert!(!is_running(&remote, "hung"));
 }
@@ -388,9 +392,12 @@ fn an_ssh_that_breaks_the_protocol_is_killed_and_replaced() {
 #[test]
 fn dropping_the_client_ends_the_bridge() {
     let remote = Remote::new();
-    remote.install("steady", "cat > /dev/null\necho > \"$here/ended\"");
+    remote.install(
+        "steady",
+        "echo > \"$here/started\"\ncat > /dev/null\necho > \"$here/ended\"",
+    );
     let client = Client::connect_ssh(config(), remote.route());
-    wait_until("ssh runs", || remote.runs() == 1);
+    wait_until("the bridge runs", || remote.dir.join("started").exists());
     drop(client);
     wait_until("the bridge ends", || remote.dir.join("ended").exists());
 }

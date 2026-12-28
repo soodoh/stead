@@ -32,7 +32,7 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// How long the rest of `stderr` may take to arrive once `ssh` has exited. Something it left
 /// running, such as a ControlMaster, can hold it open for good.
-const STDERR_GRACE: Duration = Duration::from_millis(500);
+const STDERR_GRACE: Duration = Duration::from_secs(2);
 
 /// How much of the end of `stderr` is kept.
 const STDERR_TAIL_LEN: usize = 4 * 1024;
@@ -41,8 +41,12 @@ const STDERR_TAIL_LEN: usize = 4 * 1024;
 /// ProxyJump, agent and ControlMaster all apply, with `steady bridge` or another remote command
 /// that ends at Steady.
 ///
-/// `ssh` runs in batch mode: it fails where it would ask for a password or whether to trust a new
-/// host, because it runs again and again behind an app that owns the terminal.
+/// Two options override the ssh config, because `ssh` runs again and again behind an app that owns
+/// the terminal:
+/// - Batch mode: `ssh` fails where it would ask for a password or whether to trust a new host.
+/// - It shares the connection of a ControlMaster that is there, but never becomes one. A master
+///   outlives its own command while other sessions use it, so the end of the bridge would go
+///   unseen, and killing it would end those sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshRoute {
     dest: String,
@@ -85,18 +89,20 @@ impl SshRoute {
     /// Runs `ssh`, whose stdio is the connection. `build` is the client's own, which the install
     /// hint asks for.
     ///
-    /// The connection fails with [`Unreachable`] when the bridge says that no Steady could be
-    /// started, or when the remote machine has no `steady`. When `ssh` ends in any other way,
-    /// it just drops.
+    /// The client stops with [`ClientEvent::Unreachable`](crate::ClientEvent::Unreachable) when
+    /// the bridge says that no Steady could be started, or when the remote machine has no
+    /// `steady`. When `ssh` ends in any other way, the connection just drops.
     pub fn connect(&self, build: &Build) -> io::Result<Connection> {
         // One socket for both directions, so that shutting it down ends a blocked read and a
         // blocked write here, and lets `ssh` finish by itself.
         let (ours, theirs) = UnixStream::pair()?;
-        let (stdout, closer) = (ours.try_clone()?, ours.try_clone()?);
+        let stdout = ours.try_clone()?;
+        let connection = Connection::unix(ours)?;
         let mut child = Command::new(&self.program)
             // Without a terminal on the remote side, even if the ssh config asks for one: it
             // would change the bytes.
-            .args(["-T", "-o", "BatchMode=yes", "--"])
+            .arg("-T")
+            .args(["-o", "BatchMode=yes", "-o", "ControlMaster=no", "--"])
             .args([&self.dest, &self.remote_command])
             .stdin(OwnedFd::from(theirs.try_clone()?))
             .stdout(OwnedFd::from(theirs))
@@ -110,10 +116,10 @@ impl SshRoute {
             route: self.clone(),
             version: build.version.clone(),
         };
-        Ok(Connection::new(reader, ours, move || {
-            // It fails only when the socket is already shut down or gone.
-            let _ = closer.shutdown(std::net::Shutdown::Both);
-        }))
+        Ok(Connection {
+            reader: Box::new(reader),
+            ..connection
+        })
     }
 }
 
@@ -134,7 +140,7 @@ impl Read for BridgeReader {
             end => end,
         };
         match self.why_final() {
-            Some(reason) => Err(io::Error::other(Unreachable::new(reason))),
+            Some(reason) => Err(io::Error::other(Unreachable { reason })),
             None => end,
         }
     }
@@ -156,11 +162,17 @@ impl BridgeReader {
             remote_command,
             ..
         } = &self.route;
+        // The shell doesn't say which one in its exit code, but it does in `stderr`.
+        let or_another = if remote_command == DEFAULT_REMOTE_COMMAND {
+            ""
+        } else {
+            ", or another program in the command,"
+        };
         let mut reason = match code {
             NO_STEADY_EXIT_CODE => format!("no Steady could be started on {dest}"),
             COMMAND_NOT_FOUND_EXIT_CODE => format!(
-                "`{remote_command}` failed on {dest}: `steady` wasn't found on the SSH session's \
-                 PATH. It may be installed elsewhere on {dest}: if so, give this Route a remote \
+                "`{remote_command}` failed on {dest}: `steady`{or_another} wasn't found on the \
+                 SSH session's PATH. It may be installed elsewhere on {dest}: if so, give this Route a remote \
                  command with the full path. If not, install Stead {} there: {INSTALL_DOCS_URL}",
                 self.version
             ),
@@ -168,11 +180,7 @@ impl BridgeReader {
         };
         let stderr = self.stderr.read();
         if !stderr.is_empty() {
-            reason.push_str(if code == NO_STEADY_EXIT_CODE {
-                ": "
-            } else {
-                "\n"
-            });
+            reason.push('\n');
             reason.push_str(&stderr);
         }
         Some(reason)

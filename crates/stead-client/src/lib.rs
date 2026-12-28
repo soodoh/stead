@@ -25,8 +25,7 @@
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
 //! [`local_socket_path`], and [`Client::connect_ssh`] a remote one over SSH.
 //! [`Client::with_dialer`] takes any other transport, such as the in-memory one the conformance
-//! fixtures use. A transport that knows that trying again is no use says so with
-//! [`Unreachable`].
+//! fixtures use.
 #![deny(missing_docs)]
 
 mod socket;
@@ -99,22 +98,15 @@ impl Connection {
     }
 }
 
-/// Why a server can't be reached however often the client tries, in words for the user. A dialer
-/// or a connection's reader fails with it, as the inner error of an [`io::Error`], and the client
-/// then stops with [`ClientEvent::Unreachable`]. After any other error it tries again.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unreachable {
+/// Why Steady can't be reached however often the client tries, in words for the user. A
+/// connection's reader fails with it, as the inner error of an [`io::Error`], and the client then
+/// stops with [`ClientEvent::Unreachable`]. After any other error it connects again.
+#[derive(Debug)]
+struct Unreachable {
     reason: String,
 }
 
 impl Unreachable {
-    /// The error for this reason.
-    pub fn new(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-        }
-    }
-
     /// The reason in `error`, if this is what it holds.
     fn reason_in(error: &io::Error) -> Option<String> {
         let unreachable: &Self = error.get_ref()?.downcast_ref()?;
@@ -577,10 +569,7 @@ impl Worker {
                 });
                 lock(&self.shared.session).connected();
             }
-            Err(error) => match Unreachable::reason_in(&error) {
-                Some(reason) => lock(&self.shared.session).unreachable(reason),
-                None => self.next_dial = now + self.retry.next_wait(),
-            },
+            Err(_) => self.next_dial = now + self.retry.next_wait(),
         }
     }
 

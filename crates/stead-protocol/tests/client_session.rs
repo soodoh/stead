@@ -1,8 +1,8 @@
 //! The client session core, where the conformance fixtures can't reach: an owner that
-//! reconnects before draining every output, a server that can't be reached at all, what the Environment index cache holds between
-//! events, a server that repeats itself, a snapshot that overtakes a page of older items, a
-//! load that asks for nothing, a resync in the middle of a Terminal's snapshot, an empty
-//! snapshot, input too long for one frame, and keepalive pings.
+//! reconnects before draining every output, a server that can't be reached at all, what the
+//! Environment index cache holds between events, a server that repeats itself, a snapshot that
+//! overtakes a page of older items, a load that asks for nothing, a resync in the middle of a
+//! Terminal's snapshot, an empty snapshot, input too long for one frame, and keepalive pings.
 
 use serde_json::{Value, json};
 use stead_protocol::client::{ClientConfig, ClientEvent, ClientSession, Output};
