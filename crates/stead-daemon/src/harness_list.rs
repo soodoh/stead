@@ -83,6 +83,8 @@ pub fn list(
                         configured: profiles.is_configured(&profile.slug),
                         enabled: profile.settings.enabled,
                         binary: binary(lookup),
+                        // Stead's instructions come with #498.
+                        instructions: None,
                     })
                     .collect(),
             }

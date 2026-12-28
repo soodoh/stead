@@ -13,6 +13,6 @@
 ## Consequences
 
 - Workflows are trusted code with host access through the `stead` module (`exec`, `fs`, `fetch`, `path`, `os`, `hash`, `env`). They have no Node built-ins, no npm imports and no sandbox in v1.
-- Replay needs determinism, so the engine enforces it. Step names must be unique within a Run. `exec`, `fs` and `fetch` throw outside a Step. Outside Steps, `Date.now()` and `Math.random()` return journaled values.
+- Replay needs determinism, so the engine enforces it. Step names must be unique within a Run. `exec`, `fs` and `fetch` throw outside a Step or `onEnd`. Outside Steps, `Date.now()` and `Math.random()` return journaled values.
 - QuickJS only strips types, so Steady type-checks with a pinned TypeScript 7 `tsc` whenever it loads workflows. A version that fails is never activated, and the last good one keeps running.
 - Without Effect, `stead` ships its own small schema builder. It types Step results, agent output and Store entries, and gives agents the JSON Schema for their output.

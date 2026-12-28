@@ -6,6 +6,13 @@
 //
 // Workflows run in Steady's own engine: there are no Node built-ins, no npm packages and no web
 // globals. `console`, declared at the end of this file, is the one global beyond the language.
+//
+// The engine has to know which Step code belongs to after each `await`, so it refuses to load a
+// Workflow with an await it can't see: `for await`, an async generator or `await using`. There is no
+// `Array.fromAsync` either. Await each value in a plain loop.
+//
+// A version of a Workflow is its file and every file that one imports, so an `import()` has to name
+// its file with a string literal.
 
 declare module "stead" {
 	/**
@@ -217,9 +224,14 @@ declare module "stead" {
 
 	export interface Step {
 		/**
-		 * Runs `fn` and records its result, and a recorded Step never runs again. `fn` may run again
-		 * after a failure, or a crash before the result was recorded. Steps can't hold other durable
-		 * calls.
+		 * Runs `fn` and records its result, and a replay then returns that instead of running `fn`
+		 * again. `fn` may run again after a failure, or a crash before the result was recorded.
+		 *
+		 * The Step ends once `fn` and every host call it made have ended, awaited or not. An error
+		 * that its code leaves unhandled fails it. If its code fails after the Step has ended, the
+		 * Run pauses and the Step runs again.
+		 *
+		 * Steps can't hold other durable calls.
 		 */
 		<const T extends Returnable>(
 			name: string,
@@ -657,12 +669,16 @@ declare module "stead" {
 	export function quota(): Promise<QuotaRecord[]>;
 }
 
-/** Captured for each Step into the Run's log. */
+/**
+ * Captured for each Step into the Run's log, up to 64 KiB for one Step. Output outside a Step is
+ * dropped, because every replay would write it again.
+ */
 interface Console {
 	debug(...data: unknown[]): void;
 	error(...data: unknown[]): void;
 	info(...data: unknown[]): void;
 	log(...data: unknown[]): void;
+	trace(...data: unknown[]): void;
 	warn(...data: unknown[]): void;
 }
 

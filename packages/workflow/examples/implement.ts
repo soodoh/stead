@@ -283,7 +283,10 @@ export default workflow(
 				thread: first.thread,
 			});
 			if (lesson.outcome === "done") {
-				console.log(lesson.value);
+				await step("log the lesson", { returns: s.null() }, () => {
+					console.log(lesson.value);
+					return null;
+				});
 			}
 			return { prUrl, merged: merged?.state === "merged" };
 		});

@@ -10,9 +10,18 @@ repository.workspace = true
 [dependencies]
 # The version is the workspace's, which crates.io needs alongside the path.
 stead-protocol = { path = "../stead-protocol", version = "0.0.0" }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+# With AWS-LC, which Steady's HTTPS client brings too, so that Stead builds one crypto library.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# The system's certificates, because a work proxy or a home network can have an authority of its own.
+rustls-native-certs = "0.8.5"
+# Only the WebSocket protocol. Its own TLS and connecting can't go through a proxy.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 # The conformance fixtures send `test_increment`, which only `test-support` has.
 stead-protocol = { path = "../stead-protocol", features = ["test-support"] }
+# Certificates for the TLS server that the WebSocket tests run.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

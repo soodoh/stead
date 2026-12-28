@@ -1456,3 +1456,103 @@ export default workflow("never", {}, async () => {});
         // `Persistent<Value<'static>>` handles; must release them before `JS_FreeRuntime`.
     }
 }
+
+#[tokio::test]
+async fn files_reached_only_through_import_calls_are_part_of_the_version() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "example.ts",
+        r#"
+import { workflow } from "stead";
+import { open } from "./_lib/door";
+export default workflow("example", {}, async () => {
+    const { x } = await import("./_lib/x");
+    return [x, await open(), await import("stead")];
+});
+"#,
+    );
+    write_file(dir.path(), "_lib/x.ts", "export const x = 1;\n");
+    write_file(
+        dir.path(),
+        "_lib/door.ts",
+        r#"export const open = async () => (await import("./hall.js")).hall();"#,
+    );
+    write_file(
+        dir.path(),
+        "_lib/hall.ts",
+        r#"export const hall = async () => (await import("./room")).room;"#,
+    );
+    write_file(dir.path(), "_lib/room/index.ts", "export const room = 1;\n");
+
+    let first = load_folder(dir.path()).await.unwrap();
+    let entry = first.entry("example.ts").unwrap();
+    assert_eq!(
+        entry.sources.keys().collect::<Vec<_>>(),
+        [
+            "_lib/door.ts",
+            "_lib/hall.ts",
+            "_lib/room/index.ts",
+            "_lib/x.ts",
+            "example.ts"
+        ]
+    );
+
+    let mut version = entry.version.clone();
+    for path in ["_lib/x.ts", "_lib/room/index.ts"] {
+        write_file(dir.path(), path, "export const x = 2, room = 2;\n");
+        let next = load_folder(dir.path()).await.unwrap();
+        let changed = next.entry("example.ts").unwrap().version.clone();
+        assert_ne!(changed, version, "{path}");
+        version = changed;
+    }
+}
+
+#[tokio::test]
+async fn an_import_call_that_names_no_file_is_refused_at_load() {
+    for argument in ["path", "`./_lib/x`", r#""./_lib/" + "x""#] {
+        let dir = tempdir().unwrap();
+        write_file(dir.path(), "_lib/x.ts", "export const x = 1;\n");
+        write_file(
+            dir.path(),
+            "_lib/door.ts",
+            &format!(
+                "export const open = async (path: string) =>\n    await import({argument});\n"
+            ),
+        );
+        write_file(
+            dir.path(),
+            "example.ts",
+            r#"
+import { workflow } from "stead";
+import { open } from "./_lib/door";
+export default workflow("example", {}, async () => open("./x"));
+"#,
+        );
+        let error = load_folder(dir.path()).await.unwrap_err().to_string();
+        assert!(error.contains("_lib/door.ts:2:11: "), "{argument}: {error}");
+        assert!(error.contains("string literal"), "{argument}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn an_import_call_that_never_runs_is_checked_like_a_static_import() {
+    for specifier in ["./_lib/missing", "zod", "node:fs", "../outside"] {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "example.ts",
+            &format!(
+                r#"
+import {{ workflow }} from "stead";
+export default workflow("example", {{}}, async () => await import("{specifier}"));
+"#
+            ),
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        let LoadError::Module(err) = err else {
+            panic!("{specifier}: {err:?}");
+        };
+        assert!(err.to_string().contains(specifier), "{err}");
+    }
+}

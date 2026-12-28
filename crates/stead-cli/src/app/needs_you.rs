@@ -107,7 +107,12 @@ impl App {
     /// with the request focused, or the Settings View of a settings error. It answers nothing.
     pub(super) fn open_needs_you(&mut self, id: &str) -> Vec<Effect> {
         match self.index.needs_you_record(id).and_then(opens) {
-            Some(Opens::Settings { .. }) => self.show(View::Settings),
+            Some(Opens::Settings { .. }) => {
+                let mut effects = self.show(View::Settings);
+                // That is where the settings say what is wrong too.
+                effects.extend(self.show_steadys_settings());
+                effects
+            }
             Some(Opens::Thread {
                 id: thread_id,
                 is_request,

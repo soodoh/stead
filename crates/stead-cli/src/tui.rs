@@ -18,7 +18,9 @@ use stead_protocol::{Timestamp, Ulid};
 use stead_vt::ClipboardTarget;
 
 use crate::app::{App, AppInput, Effect, Exit, TAIL, Topic};
-use crate::config::{ClientFiles, ClientStateFile, ConfigError, ConfigFile, Edit, EditError};
+use crate::config::{
+    ClientFiles, ClientStateFile, ConfigError, ConfigFile, Edit, EditError, Revision,
+};
 use crate::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use crate::opener::Opener;
 use crate::outer_palette::OuterPalette;
@@ -94,15 +96,16 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
                     app.not_remembered(&error.to_string());
                 }
             }
-            Effect::Configure(edit) => {
-                let result = configure(&mut config.borrow_mut(), &edit);
+            Effect::Configure { base, edits } => {
+                let result = configure(&mut config.borrow_mut(), base, &edits);
                 // What the file says now, with whatever else has changed in it.
                 let input = config_input(&config.borrow());
                 if let Some(exit) = feed(app, input, outside) {
                     return Some(exit);
                 }
-                if let Err(error) = result {
-                    app.not_configured(&error.to_string());
+                let effects = app.configured(result);
+                if let Some(exit) = carry_out(app, effects, outside) {
+                    return Some(exit);
                 }
             }
             Effect::Copy(text) => {
@@ -126,13 +129,20 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
     None
 }
 
-/// Makes the edit to `config`, on top of whatever else has changed in the file meanwhile.
-fn configure(config: &mut ConfigFile, edit: &Edit) -> Result<(), EditError> {
-    let edits = std::slice::from_ref(edit);
-    match config.edit(config.revision(), edits) {
+/// Makes the edits to `config`: for the version `base` alone, or without one on top of whatever else
+/// has changed in the file meanwhile. After a conflict, `config` is what the file says now.
+fn configure(
+    config: &mut ConfigFile,
+    base: Option<Revision>,
+    edits: &[Edit],
+) -> Result<(), EditError> {
+    match config.edit(base.unwrap_or(config.revision()), edits) {
         Err(EditError::Conflict) => {
             config.reload();
-            config.edit(config.revision(), edits)
+            match base {
+                Some(_) => Err(EditError::Conflict),
+                None => config.edit(config.revision(), edits),
+            }
         }
         done => done,
     }
@@ -143,6 +153,8 @@ pub fn config_input(config: &ConfigFile) -> AppInput {
     AppInput::Config {
         loaded: Box::new(config.current().clone()),
         error: config.error().map(ConfigError::summary),
+        text: config.text().to_owned(),
+        revision: config.revision(),
     }
 }
 

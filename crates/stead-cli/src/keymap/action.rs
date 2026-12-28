@@ -74,6 +74,14 @@ actions! {
     FilterPage "filter_page" "Filter the page",
     OpenLink "open_link" "Open the link in the browser",
 
+    // Settings
+    ConversationSettings "conversation_settings" "What the conversation shows",
+    OverrideSetting "override_setting" "Set it for the Project alone",
+    ClearSetting "clear_setting" "Clear it, or remove an entry or a profile",
+    AddProfile "add_profile" "Add a Harness profile",
+    RenameProfile "rename_profile" "Rename the Harness profile",
+    SignIn "sign_in" "Sign in to the Harness",
+
     // The composer
     Send "send" "Send the message",
     Newline "newline" "New line",
