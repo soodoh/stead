@@ -63,6 +63,13 @@ fn message(sender: &str, text: &str) -> Value {
          sender={sender} priority=MESSAGE_PRIORITY_HIGH content={text}\n</SYSTEM_MESSAGE>")})
 }
 
+fn idle(subagent: &str, response: &str) -> Value {
+    let text = format!(
+        "Subagent {subagent} has gone idle. This was the subagent's most recent response: {response}"
+    );
+    message("system", &text)
+}
+
 /// What agy writes when it starts again, or when the user stopped everything.
 fn stopped(reason: &str) -> Value {
     let text = format!(
@@ -364,4 +371,187 @@ fn a_compaction_and_an_error_become_notices() {
             notice(NoticeLevel::Error, "Error: model output error"),
         ]
     );
+}
+
+fn finished_subagents(events: &[EventKind]) -> Vec<(&str, SubagentOutcome, Option<&str>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            EventKind::SubagentFinished {
+                subagent,
+                outcome,
+                result,
+            } => Some((subagent.as_str(), outcome.clone(), result.as_deref())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_subagent_that_goes_idle_completes_with_its_response_and_ends_the_turn() {
+    let [start, started] = start_subagent();
+    let events = events(&[
+        user(),
+        start,
+        started,
+        answer("Waiting."),
+        idle("child", "No problems."),
+        answer("Done."),
+    ]);
+    assert_eq!(
+        finished_subagents(&events),
+        [("child", SubagentOutcome::Completed, Some("No problems."))]
+    );
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
+
+#[test]
+fn an_idle_report_after_a_direct_message_does_not_complete_the_same_run_twice() {
+    let [start, started] = start_subagent();
+    let events = events(&[
+        user(),
+        start,
+        started,
+        answer("Waiting."),
+        message("child", "Answer 1"),
+        idle("child", "Trailing text 1"),
+        answer("Done 1."),
+        // A later idle report without another direct message (for example after the root
+        // messaged a nested Subagent) still completes that run.
+        idle("child", "Answer 2"),
+        // And after this conversation sends another message, the next idle report completes it.
+        call(
+            "send_message",
+            &json!({"Recipient": "child", "Message": "More"}),
+        ),
+        result("Message sent."),
+        answer("Waiting 2."),
+        idle("child", "Answer 3"),
+        answer("Done 2."),
+    ]);
+    assert_eq!(
+        finished_subagents(&events),
+        [
+            ("child", SubagentOutcome::Completed, Some("Answer 1")),
+            ("child", SubagentOutcome::Completed, Some("Answer 2")),
+            ("child", SubagentOutcome::Completed, Some("Answer 3")),
+        ]
+    );
+    assert_eq!(
+        turns(&events),
+        [
+            None,
+            Some(TurnOutcome::Completed),
+            None,
+            Some(TurnOutcome::Completed),
+        ]
+    );
+}
+
+#[test]
+fn idle_reports_keep_the_turn_open_until_every_subagent_is_idle() {
+    let start_two = [
+        call(
+            "invoke_subagent",
+            &json!({"TypeName": "research", "Prompt": "One."}),
+        ),
+        result("Created the following subagent:\n{\"conversationId\": \"first\"}\nIt will report."),
+        call(
+            "invoke_subagent",
+            &json!({"TypeName": "research", "Prompt": "Two."}),
+        ),
+        result(
+            "Created the following subagent:\n{\"conversationId\": \"second\"}\nIt will report.",
+        ),
+    ];
+    let body = "All your subagents look fine.\nLine 2.";
+    let events = events(
+        &[
+            &[user()],
+            &start_two[..],
+            &[
+                answer("Waiting."),
+                idle("first", body),
+                answer("Still waiting."),
+                idle("second", "Finished."),
+                answer("Done."),
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        finished_subagents(&events),
+        [
+            ("first", SubagentOutcome::Completed, Some(body)),
+            ("second", SubagentOutcome::Completed, Some("Finished.")),
+        ]
+    );
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
+
+#[test]
+fn only_strict_system_idle_reports_for_known_subagents_complete_them() {
+    let [start, started] = start_subagent();
+    let newline = message(
+        "system",
+        "Subagent child has gone idle. This was the subagent's most recent response:\nNext line.",
+    );
+    let empty = idle("child", "");
+    let bare_colon = message(
+        "system",
+        "Subagent child has gone idle. This was the subagent's most recent response:",
+    );
+    let prefix_mismatch =
+        "Note: Subagent child has gone idle. This was the subagent's most recent response: Hi";
+    let missing_separator =
+        "Subagent child has gone idle. This was the subagent's most recent response:Hi";
+    let unknown_id =
+        "Subagent other has gone idle. This was the subagent's most recent response: Hi";
+    let spaced_id = "Subagent a b has gone idle. This was the subagent's most recent response: Hi";
+    let wrong_sender =
+        "Subagent child has gone idle. This was the subagent's most recent response: Hi";
+
+    let events = events(&[
+        user(),
+        start,
+        started,
+        message("system", prefix_mismatch),
+        message("system", missing_separator),
+        message("system", unknown_id),
+        message("system", spaced_id),
+        message("other", wrong_sender),
+        newline,
+        empty,
+        bare_colon,
+        answer("Done."),
+    ]);
+    let notices: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            EventKind::Notice {
+                level: NoticeLevel::Info,
+                text,
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            prefix_mismatch,
+            missing_separator,
+            unknown_id,
+            spaced_id,
+            wrong_sender,
+        ]
+    );
+    assert_eq!(
+        finished_subagents(&events),
+        [
+            ("child", SubagentOutcome::Completed, Some("Next line.")),
+            ("child", SubagentOutcome::Completed, Some("")),
+            ("child", SubagentOutcome::Completed, Some("")),
+        ]
+    );
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
 }

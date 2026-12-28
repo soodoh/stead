@@ -33,6 +33,9 @@ pub(super) struct Mapper<'a> {
     subagents: BTreeSet<SubagentScope>,
     /// The ones that work on something they haven't reported on.
     running: BTreeSet<SubagentScope>,
+    /// Subagents whose latest completion was a direct message from the Subagent, so a trailing
+    /// idle report for that same run is ignored.
+    completed_by_message: BTreeSet<SubagentScope>,
     usage: Usage,
     /// The anchor and time of the current record's events.
     anchor: Option<Anchor>,
@@ -65,6 +68,7 @@ impl<'a> Mapper<'a> {
             canceled: false,
             subagents: BTreeSet::new(),
             running: BTreeSet::new(),
+            completed_by_message: BTreeSet::new(),
             usage: Usage::default(),
             anchor: None,
             timestamp: None,
@@ -256,6 +260,7 @@ impl<'a> Mapper<'a> {
             if let EventKind::SubagentStarted { ref subagent, .. } = started {
                 self.subagents.insert(subagent.clone());
                 self.running.insert(subagent.clone());
+                self.completed_by_message.remove(subagent);
             }
             self.emit(started);
         }
@@ -281,6 +286,7 @@ impl<'a> Mapper<'a> {
     fn resume_subagent(&mut self, args: &Value) {
         let recipient = args["Recipient"].as_str().map(SubagentScope::new);
         if let Some(recipient) = recipient.filter(|it| self.subagents.contains(it)) {
+            self.completed_by_message.remove(&recipient);
             self.running.insert(recipient);
         }
     }
@@ -298,6 +304,7 @@ impl<'a> Mapper<'a> {
             };
             self.emit(finished);
         }
+        self.completed_by_message.retain(|it| !is_stopped(it));
     }
 
     /// A message from another conversation, a background task or agy itself.
@@ -307,14 +314,15 @@ impl<'a> Mapper<'a> {
         };
         let subagent = SubagentScope::new(sender);
         if self.subagents.contains(&subagent) {
-            self.ensure_turn();
-            self.running.remove(&subagent);
-            let finished = EventKind::SubagentFinished {
-                subagent,
-                outcome: SubagentOutcome::Completed,
-                result: Some(text.to_owned()),
-            };
-            self.emit(finished);
+            self.completed_by_message.insert(subagent.clone());
+            self.finish_subagent(subagent, text);
+        } else if let Some((subagent, response)) = idle_report(sender, text)
+            .map(|(id, response)| (SubagentScope::new(id), response))
+            .filter(|(subagent, _)| self.subagents.contains(subagent))
+        {
+            if !self.completed_by_message.remove(&subagent) {
+                self.finish_subagent(subagent, response);
+            }
         } else if self.scope.is_some() && is_conversation(sender) {
             // The conversation that started this one, giving it its task.
             self.user_message(text);
@@ -324,6 +332,17 @@ impl<'a> Mapper<'a> {
             }
             self.notice(NoticeLevel::Info, text);
         }
+    }
+
+    fn finish_subagent(&mut self, subagent: SubagentScope, result: &str) {
+        self.ensure_turn();
+        self.running.remove(&subagent);
+        let finished = EventKind::SubagentFinished {
+            subagent,
+            outcome: SubagentOutcome::Completed,
+            result: Some(result.to_owned()),
+        };
+        self.emit(finished);
     }
 
     fn notice(&mut self, level: NoticeLevel, text: &str) {
@@ -503,6 +522,28 @@ pub(super) fn parse_started_subagent(
         agent_type: args.type_name,
         prompt: args.prompt,
     })
+}
+
+/// The Subagent id and response of agy's plain-text idle report, when `sender` is `system`.
+///
+/// Format seen in agy 1.5.31 and 1.6.4:
+/// `Subagent <id> has gone idle. This was the subagent's most recent response: <text>`
+fn idle_report<'a>(sender: &str, text: &'a str) -> Option<(&'a str, &'a str)> {
+    if sender != "system" {
+        return None;
+    }
+    let rest = text.strip_prefix("Subagent ")?;
+    let (id, rest) =
+        rest.split_once(" has gone idle. This was the subagent's most recent response:")?;
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return None;
+    }
+    let response = if rest.is_empty() {
+        ""
+    } else {
+        rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\n'))?
+    };
+    Some((id, response))
 }
 
 /// The sender and text of a `[Message]`, without what agy puts around it for the model.

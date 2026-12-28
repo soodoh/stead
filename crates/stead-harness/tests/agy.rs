@@ -4942,6 +4942,22 @@ fn message_step(sender: &str, text: &str) -> Value {
     })
 }
 
+fn idle_report_step(subagent: &str, response: &str) -> Value {
+    let text = format!(
+        "Subagent {subagent} has gone idle. This was the subagent's most recent response: {response}"
+    );
+    json!({
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "content": format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by \
+             the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n\
+             [Message] timestamp=2026-12-28T12:03:21Z sender=system priority=MESSAGE_PRIORITY_HIGH \
+             content={text}\n</SYSTEM_MESSAGE>"
+        )
+    })
+}
+
 /// The prompt after everything was stopped, and the notice that agy writes only then.
 fn prompt_after_stop_steps() -> [Value; 2] {
     [
@@ -8322,4 +8338,196 @@ fn recorded_live_output_reports_every_subagent_step_of_the_transcript() {
             }
         }
     }
+}
+
+#[test]
+fn idle_subagent_completes_with_response_and_is_not_stopped_later() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    for stop in LiveStop::ALL {
+        for wrapped in [true, false] {
+            let case = format!("{stop:?}, wrapped {wrapped}");
+            let temp = home::Home::empty();
+            let reader = temp.reader();
+            let (mut adapter, _) = open_session("1.6.4", None, "parent");
+            feed_live_tool(
+                &mut adapter,
+                "parent",
+                "call",
+                "invoke_subagent",
+                &start,
+                "",
+            );
+            let _ = drain_events(&mut adapter);
+            let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+            append_steps(&temp, "parent", &start_steps);
+            append_steps(&temp, "child", &[message_step("parent", "Go")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["child started"],
+                "{case}"
+            );
+
+            let report = if wrapped {
+                idle_report_step("child", "All done.")
+            } else {
+                message_step(
+                    "system",
+                    "Subagent child has gone idle. This was the subagent's most recent response: All done.",
+                )
+            };
+            append_steps(&temp, "parent", &[report]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["child completed: All done."],
+                "{case}"
+            );
+
+            assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+            append_steps(&temp, "parent", &stop.steps());
+            assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        }
+    }
+}
+
+#[test]
+fn nested_idle_subagent_completes_and_is_not_stopped_later() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    for stop in LiveStop::ALL {
+        let case = format!("{stop:?}");
+        let temp = home::Home::empty();
+        let reader = temp.reader();
+        let (mut adapter, _) = open_session("1.6.4", None, "parent");
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "call",
+            "invoke_subagent",
+            &start,
+            "",
+        );
+        let _ = drain_events(&mut adapter);
+        append_steps(
+            &temp,
+            "parent",
+            &tool_steps("invoke_subagent", &start, &started_output("child")),
+        );
+        append_steps(&temp, "child", &[message_step("parent", "Go")]);
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("invoke_subagent", &start, &started_output("nested")),
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started"],
+            "{case}"
+        );
+
+        append_steps(&temp, "child", &[idle_report_step("nested", "NESTED-1")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: NESTED-1"],
+            "{case}"
+        );
+
+        assert_eq!(stop.feed(&mut adapter, "stop"), ["child stopped"], "{case}");
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+    }
+}
+
+#[test]
+fn root_messaged_nested_subagent_reports_idle_again() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let followup = json!({ "Recipient": "nested", "Message": "Follow up" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "Go")]);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("invoke_subagent", &start, &started_output("nested")),
+    );
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child started", "nested started"]
+    );
+
+    append_steps(&temp, "child", &[idle_report_step("nested", "NESTED-1")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested completed: NESTED-1"]
+    );
+
+    // Root messages the idle nested Subagent; its plain-text answer goes to `child` as a second
+    // idle report even though `child` never saw the `send_message`.
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "send",
+        "send_message",
+        &followup,
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &followup, "Sent."),
+    );
+    append_steps(&temp, "nested", &[message_step("parent", "Follow up")]);
+    append_steps(&temp, "child", &[idle_report_step("nested", "NESTED-2")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested completed: NESTED-2"]
+    );
+}
+
+#[test]
+fn direct_message_followed_by_idle_report_does_not_complete_twice_across_polls() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "Go")]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+
+    append_steps(&temp, "parent", &[message_step("child", "Direct answer")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child completed: Direct answer"]
+    );
+
+    append_steps(&temp, "parent", &[idle_report_step("child", "Trailing")]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    assert_eq!(LiveStop::KillAll.feed(&mut adapter, "stop"), [""; 0]);
 }
