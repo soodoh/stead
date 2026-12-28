@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
+
 use crate::host::{ExecOutput, ExecRequest, HostError, WorkflowHost};
 use crate::journal::{
     CallRecord, ClockKey, ClockRead, JournalStore, PoolPlace, StoreEntry, Timer, TimerTarget,
@@ -33,6 +35,7 @@ type ExecScript = Box<dyn Fn(ExecRequest) -> ExecFuture>;
 pub struct MemoryHost {
     journal: RefCell<MemoryTx>,
     now: Cell<i64>,
+    time_zone: RefCell<TimeZone>,
     random: Cell<u64>,
     sleepers: RefCell<Vec<Waker>>,
     workflows: RefCell<Arc<LoadedFolder>>,
@@ -55,6 +58,7 @@ impl MemoryHost {
         Self {
             journal: RefCell::default(),
             now: Cell::new(START),
+            time_zone: RefCell::new(TimeZone::UTC),
             random: Cell::new(0),
             sleepers: RefCell::default(),
             workflows: RefCell::default(),
@@ -81,6 +85,11 @@ impl MemoryHost {
     /// Makes `folder` the newest good set of Workflows.
     pub fn set_workflows(&self, folder: LoadedFolder) {
         self.workflows.replace(Arc::new(folder));
+    }
+
+    /// Sets the local time zone used to evaluate `daily` Triggers.
+    pub fn set_time_zone(&self, time_zone: TimeZone) {
+        self.time_zone.replace(time_zone);
     }
 
     /// The Runs that became ready to drive since this was last called, in order.
@@ -124,6 +133,10 @@ impl WorkflowHost for MemoryHost {
 
     fn now(&self) -> i64 {
         self.now.get()
+    }
+
+    fn time_zone(&self) -> TimeZone {
+        self.time_zone.borrow().clone()
     }
 
     async fn sleep_until(&self, due: i64) {

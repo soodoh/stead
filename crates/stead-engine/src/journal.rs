@@ -259,7 +259,7 @@ pub enum TimerTarget {
     Trigger {
         /// The Workflow's name.
         workflow: String,
-        /// The Trigger's index in the Workflow's `triggers`.
-        index: u32,
+        /// The Trigger's canonical rule key (e.g. `every:60000` or `daily:09:00:mon,fri`).
+        trigger: String,
     },
 }
