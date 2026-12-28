@@ -1,4 +1,5 @@
-//! The connections the Unix listener admitted, each running a server session.
+//! The connections that Steady's listeners admitted, each running a server session: those of the
+//! Unix socket, and those of `/ws`.
 //!
 //! A connection has three threads: one reads frames off the socket, one runs the session, and
 //! one writes what it sends. So the session never waits for its client, and a client that stops
@@ -8,7 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
+use std::mem;
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use stead_protocol::Timestamp;
-use stead_protocol::codec::{Frame, ProtocolError, length_prefixed};
+use stead_protocol::codec::{Frame, ProtocolError};
 use stead_protocol::handshake::{Build, Capabilities};
 use stead_protocol::request::Outcome;
 use stead_protocol::server::{
@@ -36,6 +38,10 @@ use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::view_activity::ViewActivityTracker;
 use crate::worktrees::Worktrees;
+
+mod framing;
+
+use framing::{Decoder, Encoder, End, Received};
 
 /// About how many bytes the session hands the writer at a time.
 const BATCH_LEN: usize = 64 * 1024;
@@ -80,10 +86,53 @@ impl ViewSink {
     }
 }
 
+/// The socket of a connection, which its threads share.
+pub enum Socket {
+    /// From the Unix listener.
+    Unix(UnixStream),
+    /// From the [network listener](crate::web), after the opening handshake of a WebSocket.
+    Tcp(TcpStream),
+}
+
+impl Socket {
+    /// Ends the connection, and every read and write that waits for the client.
+    fn close(&self) {
+        // It fails only when the socket is already shut down.
+        let _ = match self {
+            Self::Unix(stream) => stream.shutdown(Shutdown::Both),
+            Self::Tcp(stream) => stream.shutdown(Shutdown::Both),
+        };
+    }
+}
+
+impl Read for &Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Socket::Unix(stream) => (&*stream).read(buf),
+            Socket::Tcp(stream) => (&*stream).read(buf),
+        }
+    }
+}
+
+impl Write for &Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Socket::Unix(stream) => (&*stream).write(buf),
+            Socket::Tcp(stream) => (&*stream).write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// What wakes a connection's session.
 enum Input {
     /// The client sent a frame.
     Frame(Frame),
+    /// The client sent something that is answered with these bytes, such as a WebSocket's ping.
+    Reply(Vec<u8>),
     /// The client broke the protocol.
     Broken(ProtocolError),
     /// The log of this Thread changed.
@@ -102,6 +151,8 @@ enum Input {
     },
     /// The client closed its side of the connection, or all of it.
     Closed,
+    /// The client closed the WebSocket, and gets nothing after these bytes.
+    ClosedWebSocket(Vec<u8>),
     /// The writer wrote what it was given last, or failed to.
     Written(io::Result<()>),
     /// The outcome of the request with this id, which the session didn't wait for.
@@ -116,7 +167,7 @@ pub struct OpenConnections(Arc<Mutex<Registry>>);
 #[derive(Default)]
 struct Registry {
     next_id: u64,
-    open: BTreeMap<u64, (Sender<Input>, Arc<UnixStream>)>,
+    open: BTreeMap<u64, (Sender<Input>, Arc<Socket>)>,
 }
 
 impl OpenConnections {
@@ -139,20 +190,20 @@ impl OpenConnections {
     }
 
     fn close_all(&self) {
-        for (_, stream) in self.registry().open.values() {
-            let _ = stream.shutdown(Shutdown::Both);
+        for (_, socket) in self.registry().open.values() {
+            socket.close();
         }
     }
 
-    fn register(&self, inputs: Sender<Input>, stream: Arc<UnixStream>) -> Registered {
+    fn register(&self, inputs: Sender<Input>, socket: Arc<Socket>) -> Registered {
         let mut registry = self.registry();
         let id = registry.next_id;
         registry.next_id += 1;
-        registry.open.insert(id, (inputs, Arc::clone(&stream)));
+        registry.open.insert(id, (inputs, Arc::clone(&socket)));
         Registered {
             connections: self.clone(),
             id,
-            stream,
+            socket,
         }
     }
 
@@ -166,13 +217,12 @@ impl OpenConnections {
 struct Registered {
     connections: OpenConnections,
     id: u64,
-    stream: Arc<UnixStream>,
+    socket: Arc<Socket>,
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        // It fails only when the socket is already shut down.
-        let _ = self.stream.shutdown(Shutdown::Both);
+        self.socket.close();
         self.connections.registry().open.remove(&self.id);
     }
 }
@@ -215,7 +265,7 @@ pub struct Sessions {
     context: Context,
     /// The requests that go on without their sessions.
     begun: RequestThreads,
-    threads: Vec<JoinHandle<()>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Sessions {
@@ -224,18 +274,43 @@ impl Sessions {
         Self {
             context,
             begun: RequestThreads::default(),
-            threads: Vec::new(),
+            threads: Mutex::default(),
         }
     }
 
     /// Starts a session on a connection from this Steady's own user.
-    pub fn start(&mut self, stream: UnixStream) -> io::Result<()> {
+    pub fn start(&self, stream: UnixStream) -> io::Result<()> {
+        self.run(
+            Socket::Unix(stream),
+            Listener::Local,
+            Encoder::LengthPrefixed,
+            Decoder::length_prefixed(),
+        )
+    }
+
+    /// Starts a session on a connection to `/ws`, whose opening handshake is done.
+    pub fn start_web_socket(&self, stream: TcpStream) -> io::Result<()> {
+        self.run(
+            Socket::Tcp(stream),
+            Listener::WebSocket,
+            Encoder::web_socket(),
+            Decoder::web_socket(),
+        )
+    }
+
+    fn run(
+        &self,
+        socket: Socket,
+        listener: Listener,
+        encoder: Encoder,
+        decoder: Decoder,
+    ) -> io::Result<()> {
         let context = &self.context;
         let config = ServerConfig {
             environment_id: context.database.environment_id(),
             build: context.build.clone(),
             capabilities: Capabilities::new(),
-            listener: Listener::Local,
+            listener,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
             outbound_queue_bytes: DEFAULT_OUTBOUND_QUEUE_BYTES,
         };
@@ -253,14 +328,14 @@ impl Sessions {
         let profiles = context.profiles.clone();
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
-        let stream = Arc::new(stream);
+        let socket = Arc::new(socket);
         let (inputs, inbox) = mpsc::channel();
         // Registered before the session reads any log or the index, so it hears of every later
         // change.
         let answers = inputs.clone();
         let registered = context
             .connections
-            .register(inputs.clone(), Arc::clone(&stream));
+            .register(inputs.clone(), Arc::clone(&socket));
         let connection_id = ConnectionId(registered.id);
         let view_sink = ViewSink {
             connection_id,
@@ -278,15 +353,15 @@ impl Sessions {
         thread::Builder::new()
             .name("steady-writer".to_owned())
             .spawn({
-                let (stream, inputs) = (Arc::clone(&stream), inputs.clone());
+                let (socket, inputs) = (Arc::clone(&socket), inputs.clone());
                 let activity = Arc::clone(&activity);
-                move || write_batches(&stream, &to_write, &inputs, &activity)
+                move || write_batches(&socket, &to_write, &inputs, &activity)
             })?;
         thread::Builder::new()
             .name("steady-reader".to_owned())
             .spawn({
-                let stream = Arc::clone(&stream);
-                move || read_frames(&stream, &inputs, &resumed, &activity)
+                let socket = Arc::clone(&socket);
+                move || read_frames(&socket, decoder, &inputs, &resumed, &activity)
             })?;
         let session = thread::Builder::new()
             .name("steady-session".to_owned())
@@ -312,18 +387,19 @@ impl Sessions {
                     failure: failure.clone(),
                     build,
                     upgrader,
-                    stream: Arc::clone(&stream),
+                    socket: Arc::clone(&socket),
                 };
                 let session = ServerSession::new(config, nonce, core);
-                let ended = run_session(session, &failure, &clock, &inbox, &peer);
+                let ended = run_session(session, encoder, &failure, &clock, &inbox, &peer);
                 drop(registered);
                 match ended {
                     Ok(()) => tracing::debug!("connection closed"),
                     Err(error) => tracing::debug!(%error, "connection lost"),
                 }
             })?;
-        self.threads.retain(|thread| !thread.is_finished());
-        self.threads.push(session);
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+        threads.retain(|thread| !thread.is_finished());
+        threads.push(session);
         Ok(())
     }
 }
@@ -335,7 +411,8 @@ impl Drop for Sessions {
         // for its answer.
         self.context.projects.clones.stop();
         self.context.withdrawals.stop();
-        for thread in self.threads.drain(..) {
+        let threads = self.threads.get_mut();
+        for thread in threads.unwrap_or_else(PoisonError::into_inner).drain(..) {
             let _ = thread.join();
         }
         self.begun.join();
@@ -373,7 +450,7 @@ impl Activity {
 enum Reader {
     /// It reads.
     Reading,
-    /// It handed over a frame, and waits to be told to go on.
+    /// It handed over what came, and waits to be told to go on.
     Held,
     /// It is gone: the client closed its side, or broke the protocol.
     Done,
@@ -395,6 +472,7 @@ struct Peer {
 /// order. It never waits for the client.
 fn run_session(
     mut session: ServerSession<SteadyCore>,
+    mut encoder: Encoder,
     failure: &StorageFailure,
     clock: &Clock,
     inbox: &Receiver<Input>,
@@ -404,11 +482,14 @@ fn run_session(
     let mut reader = Reader::Reading;
     // How the connection ends, once everything before that is written.
     let mut end = None;
+    // What the WebSocket itself has to answer. The reader waits until it goes out, so a client
+    // that pings and never reads can't make it grow.
+    let mut reply = Vec::new();
     loop {
         if !writing {
-            let mut batch = Vec::new();
+            let mut batch = mem::take(&mut reply);
             if end.is_none() {
-                end = fill(&mut batch, &mut session);
+                end = fill(&mut batch, &mut session, &mut encoder);
             }
             // The session reads storage to fill it.
             if failure.happened() {
@@ -425,7 +506,7 @@ fn run_session(
                 return Ok(());
             }
         }
-        if reader == Reader::Held && session.accepts_frames() {
+        if reader == Reader::Held && session.accepts_frames() && reply.is_empty() {
             // The client wasn't quiet while nobody listened.
             *peer.activity.heard() = Instant::now();
             // It fails only when the reader has gone, which it has told the inbox.
@@ -456,6 +537,13 @@ fn run_session(
                 reader = Reader::Held;
                 session.handle_frame(frame, clock());
             }
+            Input::Reply(bytes) => {
+                reader = Reader::Held;
+                // Nothing may follow a goodbye.
+                if end.is_none() {
+                    reply = bytes;
+                }
+            }
             // A client that closed its side is owed only what came before that.
             Input::LogChanged(_)
             | Input::IndexChanged
@@ -472,6 +560,13 @@ fn run_session(
                 session.handle_broken_frame(&error);
             }
             Input::Closed => reader = Reader::Done,
+            Input::ClosedWebSocket(bytes) => {
+                reader = Reader::Done;
+                if end.is_none() {
+                    reply.extend(bytes);
+                    end = Some(Ok(()));
+                }
+            }
             Input::Written(written) => {
                 written?;
                 writing = false;
@@ -490,13 +585,20 @@ fn run_session(
 
 /// Adds what the session has to send to `batch`, up to about [`BATCH_LEN`]. Returns how the
 /// connection ends after it, if it does.
-fn fill(batch: &mut Vec<u8>, session: &mut ServerSession<SteadyCore>) -> Option<io::Result<()>> {
+fn fill(
+    batch: &mut Vec<u8>,
+    session: &mut ServerSession<SteadyCore>,
+    encoder: &mut Encoder,
+) -> Option<io::Result<()>> {
     while batch.len() < BATCH_LEN {
         let frame = match session.poll_output()? {
             Output::Send(frame) => frame,
-            Output::Close => return Some(Ok(())),
+            Output::Close => {
+                batch.extend(encoder.close());
+                return Some(Ok(()));
+            }
         };
-        let error = match length_prefixed::encode(&frame) {
+        let error = match encoder.encode(&frame) {
             Ok(bytes) => {
                 batch.extend(bytes);
                 continue;
@@ -507,7 +609,8 @@ fn fill(batch: &mut Vec<u8>, session: &mut ServerSession<SteadyCore>) -> Option<
         // with the reason instead.
         tracing::error!(%error, "a frame is too large to send");
         let reason = Frame::Control(error.closing_frame());
-        batch.extend(length_prefixed::encode(&reason).unwrap_or_default());
+        batch.extend(encoder.encode(&reason).unwrap_or_default());
+        batch.extend(encoder.close());
         return Some(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
     }
     None
@@ -516,7 +619,7 @@ fn fill(batch: &mut Vec<u8>, session: &mut ServerSession<SteadyCore>) -> Option<
 /// Writes each batch, and tells the session once it is written, until one fails or the session
 /// ends.
 fn write_batches(
-    mut stream: &UnixStream,
+    mut socket: &Socket,
     batches: &Receiver<Vec<u8>>,
     inputs: &Sender<Input>,
     activity: &Activity,
@@ -524,7 +627,7 @@ fn write_batches(
     for batch in batches {
         // In pieces, so that a client that takes a large frame slowly doesn't look dead.
         let written = batch.chunks(BATCH_LEN).try_for_each(|piece| {
-            stream.write_all(piece)?;
+            socket.write_all(piece)?;
             *activity.taken() = Instant::now();
             Ok(())
         });
@@ -538,15 +641,15 @@ fn write_batches(
 /// Reads frames until the connection closes, and hands them to the session one at a time. After
 /// each it waits until it may `resume`, so a client that sends faster than it is answered waits.
 fn read_frames(
-    mut stream: &UnixStream,
+    mut socket: &Socket,
+    mut decoder: Decoder,
     inputs: &Sender<Input>,
     resume: &Receiver<()>,
     activity: &Activity,
 ) {
-    let mut decoder = length_prefixed::Decoder::new();
     let mut buf = vec![0; 64 * 1024];
     loop {
-        let read = match stream.read(&mut buf) {
+        let read = match socket.read(&mut buf) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => {
                 let _ = inputs.send(Input::Closed);
@@ -557,17 +660,20 @@ fn read_frames(
         *activity.heard() = Instant::now();
         decoder.push(&buf[..read]);
         loop {
-            match decoder.next_frame() {
-                Ok(Some(frame)) => {
-                    if inputs.send(Input::Frame(frame)).is_err() || resume.recv().is_err() {
-                        return;
-                    }
-                }
+            let input = match decoder.next() {
+                Ok(Some(Received::Frame(frame))) => Input::Frame(frame),
+                Ok(Some(Received::Reply(bytes))) => Input::Reply(bytes),
                 Ok(None) => break,
-                Err(error) => {
-                    let _ = inputs.send(Input::Broken(error));
+                Err(end) => {
+                    let _ = inputs.send(match end {
+                        End::Broken(error) => Input::Broken(error),
+                        End::Closed(bytes) => Input::ClosedWebSocket(bytes),
+                    });
                     return;
                 }
+            };
+            if inputs.send(input).is_err() || resume.recv().is_err() {
+                return;
             }
         }
     }

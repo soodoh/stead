@@ -109,6 +109,7 @@ jobs:
             crates/stead-daemon/src/terminals.rs
             crates/stead-daemon/src/upgrade
             crates/stead-daemon/src/upgrade.rs
+            crates/stead-daemon/src/web.rs
             crates/stead-daemon/src/worktrees
             crates/stead-daemon/src/worktrees.rs
             crates/stead-daemon/tests/approvals_and_subagents.rs
@@ -143,6 +144,7 @@ jobs:
             crates/stead-daemon/tests/terminals.rs
             crates/stead-daemon/tests/threads.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-daemon/tests/web.rs
             crates/stead-daemon/tests/worktrees.rs
             crates/stead-engine/tests/load.rs
             crates/stead-fake-harness/src/bin/stead-size-echo.rs
