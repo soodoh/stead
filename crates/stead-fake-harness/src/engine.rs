@@ -542,7 +542,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         let mut offered = by_model.get(model).or_else(|| by_model.get(""))?.clone();
         for option in &mut offered {
             let set = self.model_options.get(&option.id);
-            if let Some(value) = set.filter(|value| option.takes(value)) {
+            if let Some(value) = set.filter(|value| !option.is_fixed && option.takes(value)) {
                 option.value = value.clone();
             }
         }
@@ -550,7 +550,6 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
     }
 
     fn report_model_options(&mut self) -> Result<(), RunError> {
-        self.model_changed = false;
         match self.offered_model_options() {
             Some(options) => {
                 self.write_stdout_json(&json!({"type": "stead_model_options", "options": options}))
@@ -565,6 +564,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         let option = offered.into_iter().find(|option| *id == option.id);
         let response = match option.filter(|option| option.takes(value)) {
             Some(option) => {
+                thread::sleep(Duration::from_millis(option.delay_ms));
                 self.model_options.insert(option.id, value.clone());
                 json!({"subtype": "success", "request_id": request_id, "response": {}})
             }
@@ -751,7 +751,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     }
                 }))?;
                 // The adapter says which model it is once it has this answer.
-                if subtype == "get_settings" && self.model_changed {
+                if subtype == "get_settings" && std::mem::take(&mut self.model_changed) {
                     self.report_model_options()?;
                 }
                 Ok(ControlOutcome::Handled)

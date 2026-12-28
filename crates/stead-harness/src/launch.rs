@@ -120,7 +120,9 @@ pub struct HeadlessLaunchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// The values of the [model options](crate::model_option) that were chosen, by the options'
-    /// ids, as for the `model`.
+    /// ids, as for the `model`. A speed that wasn't chosen is here too, at
+    /// [standard](crate::model_option::ModelOption::standard), so that the Harness doesn't start with
+    /// a faster one by itself. The current model may not have it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_options: BTreeMap<String, ModelOptionValue>,
     /// Steady's state directory, where a Harness that needs files of Stead's own gets them, or

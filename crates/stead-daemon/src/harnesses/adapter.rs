@@ -22,6 +22,7 @@ use stead_harness::{
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
 
+use crate::database::harness_sessions::HarnessSession;
 use crate::random;
 
 /// One adapter of any kind. [`Adapter`] itself can't be used as a trait object.
@@ -95,6 +96,18 @@ pub fn supported(harness: &Harness) -> (Capabilities, LaunchSettings) {
 pub fn declared_model_options(harness: &Harness) -> DeclaredModelOptions {
     let adapter = HarnessAdapter::without_session(harness);
     with!(&adapter, adapter => adapter.model_options())
+}
+
+/// What the process that runs `session` can do: as its Harness said, if it has, and otherwise what
+/// its adapter supports whatever the session.
+pub fn capabilities(session: &HarnessSession) -> Capabilities {
+    let adapter = || {
+        let process = session.process.as_ref()?;
+        let adapter = HarnessAdapter::restore(&process.adapter_state).ok()?;
+        Some(adapter.static_capabilities())
+    };
+    let live = session.capabilities.clone();
+    live.or_else(adapter).unwrap_or_default()
 }
 
 /// The versions of this Harness that Stead was tested with.

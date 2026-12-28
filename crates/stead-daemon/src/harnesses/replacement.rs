@@ -173,10 +173,24 @@ pub fn agenda(
         waiting: &commands,
     });
     match replacement {
-        Replacement::NotNeeded => {}
+        // No message goes out while it could run at a speed that the Thread didn't choose.
+        Replacement::NotNeeded => {
+            let options = mapping.options();
+            commands.retain(|command| match command.body {
+                CommandBody::Prompt { .. } => !options.holds_prompts(),
+                CommandBody::Steer { .. } => !options.holds_steers(),
+                _ => true,
+            });
+        }
         // What is about the running Turn still has to reach it.
         Replacement::AfterTurn => {
-            commands.retain(|command| !matches!(command.body, CommandBody::Prompt { .. }));
+            let options = mapping.options();
+            let holds_steers = options.holds_steers() || options.is_replaced_for_speed;
+            commands.retain(|command| match command.body {
+                CommandBody::Prompt { .. } => false,
+                CommandBody::Steer { .. } => !holds_steers,
+                _ => true,
+            });
         }
         Replacement::Now | Replacement::Stopped => commands.clear(),
     }

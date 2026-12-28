@@ -717,6 +717,11 @@ pub enum EventKind {
     /// [`ModelChanged`](Self::ModelChanged) that says which one is in force now, also if that or the
     /// options are the same. Until then, Steady takes a report for one about the last model, and
     /// ignores it.
+    ///
+    /// Steady sends no message while a report is due from a Harness that has made one, or that
+    /// [declares](crate::adapter::Adapter::model_options) a speed: the next Turn could run at a
+    /// speed that the Thread didn't choose. So a report must come before the first Turn, and also
+    /// after a change of model or option that the Harness refused.
     ModelOptionsChanged {
         /// All of them, which replaces the previous list. Empty means that the model has none.
         options: Vec<ReportedModelOption>,

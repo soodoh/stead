@@ -362,24 +362,119 @@ fn the_options_of_the_last_model_are_left_out_while_the_model_changes() {
         model: model.to_owned(),
     };
 
+    let reported = |updates: StateUpdates| updates.model_options.map(|update| update.options);
+
     let (state, updates) = step(MappingState::new(0), report(false));
-    assert_eq!(updates.model_options, Some(options(false)));
+    assert_eq!(reported(updates), Some(options(false)));
     let (mut state, _) = step(state, model("large"));
     state.expect_change(&set_model("small"));
     let (state, updates) = step(state, report(true));
     assert_eq!(updates, StateUpdates::default());
     let (state, _) = step(state, model("claude-small"));
     let (mut state, updates) = step(state, report(true));
-    assert_eq!(updates.model_options, Some(options(true)));
+    assert_eq!(reported(updates), Some(options(true)));
     // The Harness doesn't answer a change to the model that it has already.
     state.expect_change(&set_model("claude-small"));
     let (state, updates) = step(state, report(false));
-    assert_eq!(updates.model_options, Some(options(false)));
+    assert_eq!(reported(updates), Some(options(false)));
 
     // What a Subagent runs on isn't the Thread's.
     let scoped = Event::new(report(true)).with_scope(SubagentScope::new("s1"));
     let mapped = map_event(state, &scoped, sequential_ids());
     assert_eq!(mapped.updates, StateUpdates::default());
+}
+
+#[test]
+fn options_wait_for_the_last_of_several_model_changes() {
+    let model = |model: &str| EventKind::ModelChanged {
+        model: model.to_owned(),
+        effort: None,
+    };
+    let report = || EventKind::ModelOptionsChanged {
+        options: Vec::new(),
+    };
+    let set_model = |model: &str| CommandBody::SetModel {
+        model: model.to_owned(),
+    };
+    let (state, _) = step(MappingState::new(0), model("big"));
+    let (mut state, _) = step(state, report());
+    for asked in ["small", "big", "tiny"] {
+        state.expect_change(&set_model(asked));
+    }
+    // Each is answered in turn, by the name that the Harness has for it.
+    for answered in ["small-1", "big"] {
+        let (next, updates) = step(state, model(answered));
+        assert_eq!(updates, StateUpdates::default(), "{answered}");
+        let (next, updates) = step(next, report());
+        assert_eq!(updates, StateUpdates::default(), "{answered}");
+        assert!(next.options().holds_prompts());
+        state = next;
+    }
+    let (state, updates) = step(state, model("tiny-1"));
+    assert_eq!(updates, StateUpdates::default());
+    assert!(state.options().holds_prompts());
+    let (state, updates) = step(state, report());
+    assert!(updates.model_options.unwrap().is_answer);
+    assert!(!state.options().holds_prompts());
+}
+
+#[test]
+fn a_report_answers_the_changes_that_steady_asked_for_in_order() {
+    let report = |deep: bool, loud: bool| {
+        let option = |id: &str, value| ReportedModelOption {
+            option: ModelOption {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                description: String::new(),
+                category: None,
+                choices: Vec::new(),
+            },
+            value: ModelOptionValue::Switch(value),
+            held_back: None,
+        };
+        EventKind::ModelOptionsChanged {
+            options: vec![option("deep", deep), option("loud", loud)],
+        }
+    };
+    let set = |id: &str, value| CommandBody::SetModelOption {
+        option: id.to_owned(),
+        value: ModelOptionValue::Switch(value),
+    };
+    // What a report answers, and whether it counts as an answer.
+    let answers = |updates: StateUpdates| {
+        let update = updates.model_options.unwrap();
+        let answered = update.answered.into_iter().map(|asked| asked.option);
+        (answered.collect::<Vec<_>>(), update.is_answer)
+    };
+    let none = || Vec::<String>::new();
+
+    let mut state = MappingState::new(0);
+    for change in [
+        set("deep", true),
+        set("deep", false),
+        set("deep", true),
+        set("loud", true),
+    ] {
+        state.expect_change(&change);
+    }
+    // The first one says how the process started.
+    let (state, updates) = step(state, report(false, false));
+    assert_eq!(answers(updates), (none(), true));
+    let deep = || vec!["deep".to_owned()];
+    let (state, updates) = step(state, report(true, false));
+    assert_eq!(answers(updates), (deep(), true));
+    let (state, updates) = step(state, report(false, false));
+    assert_eq!(answers(updates), (deep(), true));
+    let (state, updates) = step(state, report(true, false));
+    assert_eq!(answers(updates), (deep(), true));
+    // The Harness changes something else by itself before it gets to the last.
+    let (state, updates) = step(state, report(false, false));
+    assert_eq!(answers(updates), (none(), false));
+    // It refuses, and says again what holds.
+    let (state, updates) = step(state, report(false, false));
+    assert_eq!(answers(updates), (vec!["loud".to_owned()], true));
+    let (_, updates) = step(state, report(true, true));
+    assert_eq!(answers(updates), (none(), false));
 }
 
 #[test]
