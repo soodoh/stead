@@ -14,8 +14,8 @@ use jiff::tz::TimeZone;
 
 use crate::host::{ExecOutput, ExecRequest, HostError, WorkflowHost};
 use crate::journal::{
-    CallRecord, ClockKey, ClockRead, JournalStore, PoolPlace, StoreEntry, Timer, TimerTarget,
-    VersionSource,
+    CallRecord, ClockKey, ClockRead, ConcurrencyPlace, JournalStore, MetadataUpdate, PoolPlace,
+    StoreEntry, Timer, TimerTarget, VersionSource,
 };
 use crate::load::LoadedFolder;
 use crate::run::{Run, RunId};
@@ -205,7 +205,9 @@ pub struct MemoryTx {
     versions: BTreeMap<VersionHash, VersionSource>,
     calls: BTreeMap<RunId, BTreeMap<String, CallRecord>>,
     clock: BTreeMap<RunId, BTreeMap<ClockKey, f64>>,
+    metadata: BTreeMap<RunId, BTreeMap<u64, MetadataUpdate>>,
     pools: BTreeMap<String, Vec<PoolPlace>>,
+    concurrency: BTreeMap<String, Vec<ConcurrencyPlace>>,
     store: BTreeMap<String, StoreEntry>,
     timers: BTreeMap<TimerTarget, i64>,
 }
@@ -273,8 +275,35 @@ impl JournalStore for MemoryTx {
         Ok(())
     }
 
+    fn metadata_updates(&mut self, run: &RunId) -> Result<Vec<MetadataUpdate>, Self::Error> {
+        let updates = self.metadata.get(run);
+        Ok(updates.map_or_else(Vec::new, |entries| entries.values().cloned().collect()))
+    }
+
+    fn put_metadata_update(
+        &mut self,
+        run: &RunId,
+        update: &MetadataUpdate,
+    ) -> Result<(), Self::Error> {
+        self.metadata
+            .entry(run.clone())
+            .or_default()
+            .insert(update.sequence, update.clone());
+        Ok(())
+    }
+
     fn pool_places(&mut self, pool: &str) -> Result<Vec<PoolPlace>, Self::Error> {
         Ok(self.pools.get(pool).cloned().unwrap_or_default())
+    }
+
+    fn run_pool_places(&mut self, run: &RunId) -> Result<Vec<PoolPlace>, Self::Error> {
+        Ok(self
+            .pools
+            .values()
+            .flatten()
+            .filter(|place| place.run == *run)
+            .cloned()
+            .collect())
     }
 
     fn put_pool_place(&mut self, place: &PoolPlace) -> Result<(), Self::Error> {
@@ -297,6 +326,27 @@ impl JournalStore for MemoryTx {
     ) -> Result<(), Self::Error> {
         if let Some(places) = self.pools.get_mut(pool) {
             places.retain(|place| place.run != *run || place.call != call);
+        }
+        Ok(())
+    }
+
+    fn concurrency_places(&mut self, workflow: &str) -> Result<Vec<ConcurrencyPlace>, Self::Error> {
+        Ok(self.concurrency.get(workflow).cloned().unwrap_or_default())
+    }
+
+    fn put_concurrency_place(&mut self, place: &ConcurrencyPlace) -> Result<(), Self::Error> {
+        let places = self.concurrency.entry(place.workflow.clone()).or_default();
+        let known = places.iter_mut().find(|known| known.run == place.run);
+        match known {
+            Some(known) => *known = place.clone(),
+            None => places.push(place.clone()),
+        }
+        Ok(())
+    }
+
+    fn remove_concurrency_place(&mut self, workflow: &str, run: &RunId) -> Result<(), Self::Error> {
+        if let Some(places) = self.concurrency.get_mut(workflow) {
+            places.retain(|place| place.run != *run);
         }
         Ok(())
     }

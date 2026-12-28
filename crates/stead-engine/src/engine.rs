@@ -14,15 +14,20 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Value, json};
 
 use crate::console::{ConsoleCapture, ConsoleLevel, ConsoleLog};
-use crate::controls::{finish_run, mark_running, new_run, newest_source};
+use crate::controls::{
+    finish_run, mark_running, merge_wake, new_run, newest_source, release_pool_place,
+    release_run_concurrency, release_run_pools, remove_run_call_timers, try_acquire_concurrency,
+    try_acquire_pool, workflow_concurrency,
+};
 use crate::duration::after;
 use crate::host::{HostError, WorkflowHost};
 use crate::journal::{
-    CallKind, CallOutcome, CallRecord, ClockKey, ClockRead, ClockSource, JournalStore, Retrying,
-    Settled, Timer, TimerTarget, VersionSource,
+    CallKind, CallOutcome, CallRecord, ClockKey, ClockRead, ClockSource, JournalStore,
+    MetadataChange, MetadataField, MetadataUpdate, Retrying, Settled, Timer, TimerTarget,
+    VersionSource,
 };
 use crate::js::{
-    EngineError, Event, HostCall, JsError, JsRun, Request, RetryPolicy, RunObserver, Thrown,
+    CallSpec, EngineError, Event, HostCall, JsError, JsRun, Request, RunObserver, Thrown,
 };
 use crate::live::{Interrupt, LiveRuns};
 use crate::load::PinnedModules;
@@ -188,6 +193,7 @@ struct Loaded {
     names_of_body: Vec<String>,
     next_order: u64,
     clock: Vec<ClockRead>,
+    metadata: Vec<MetadataUpdate>,
 }
 
 enum Begun {
@@ -208,22 +214,29 @@ impl Loaded {
         let Some(mut run) = tx.run(&id)? else {
             return Ok(Err(RunError::UnknownRun(id)));
         };
-        if !first && run.state != RunState::Running {
+        if !first && !matches!(run.state, RunState::Running | RunState::Waiting) {
             return Ok(Ok(Begun::Moved(run.state)));
         }
         if run.state.is_finished() {
             return Ok(Err(RunError::Finished(run.state)));
         }
         // It replays from the top anyway.
+        let mut changed = false;
         if let Some(newer) = run.upgrade_to.take() {
             run.version = newer;
+            changed = true;
         }
         let Some(source) = tx.version(&run.version)? else {
             return Ok(Err(RunError::UnknownVersion(run.version)));
         };
-        mark_running(tx, &mut run)?;
-        run.started_at.get_or_insert(now);
-        tx.put_run(&run)?;
+        if run.state != RunState::Waiting || run.end.is_some() {
+            mark_running(tx, &mut run)?;
+            run.started_at.get_or_insert(now);
+            changed = true;
+        }
+        if changed {
+            tx.put_run(&run)?;
+        }
 
         let on_end = run.end.is_some();
         let calls = tx.calls(&id)?;
@@ -235,6 +248,7 @@ impl Loaded {
             names_of_body: others.into_iter().map(|call| call.name).collect(),
             next_order,
             clock: tx.clock_reads(&id)?,
+            metadata: tx.metadata_updates(&id)?,
             run,
             source,
         }))))
@@ -290,6 +304,8 @@ enum Waited<E> {
     },
     /// The time has come for a Step's next attempt.
     Backoff { step: String },
+    /// A durable `sleep` timer has elapsed.
+    Sleep { name: String },
 }
 
 enum CallFailure<E> {
@@ -307,6 +323,7 @@ enum Answer {
         existing: Option<RunId>,
         run: Box<Run>,
         source: Box<VersionSource>,
+        concurrency: Option<u32>,
     },
     /// The Run to cancel, unless it is over.
     Cancel {
@@ -334,11 +351,10 @@ enum Ended {
     Stopped(RunEnd),
 }
 
-/// A durable call the code made.
-#[derive(Clone, Copy)]
-struct Made {
-    kind: CallKind,
-    retry: Option<RetryPolicy>,
+/// The next journaled settlement to hand back to the code during replay.
+enum Recorded {
+    Call(String, CallOutcome),
+    PoolEnd(String),
 }
 
 /// One run of a Run's body or of its `onEnd`, from the top to where it stops.
@@ -346,7 +362,7 @@ struct Drive<H: WorkflowHost> {
     host: Rc<H>,
     live: Rc<LiveRuns>,
     interrupt: Rc<Interrupt>,
-    /// The Run as it was loaded.
+    /// The Run as it was loaded, with its state kept in sync with commits made here.
     run: Run,
     names_of_body: Vec<String>,
     /// The Workflow's own `resumeAfter`.
@@ -356,7 +372,7 @@ struct Drive<H: WorkflowHost> {
     records: BTreeMap<String, CallRecord>,
     next_order: u64,
     /// Every durable call the code made.
-    made: BTreeMap<String, Made>,
+    made: BTreeMap<String, CallSpec>,
     /// Those that haven't started or been answered, in order.
     called: VecDeque<String>,
     /// The Steps whose functions run.
@@ -365,6 +381,24 @@ struct Drive<H: WorkflowHost> {
     ending: Vec<(String, CodeResult)>,
     /// The Steps that wait for their next attempt.
     backing_off: BTreeSet<String>,
+    /// The durable `sleep` calls currently waiting on timers.
+    sleeping: BTreeSet<String>,
+    /// The named Pools this Run is waiting to acquire, with their caller-supplied limits.
+    waiting_pools: BTreeMap<String, u32>,
+    /// The named Pools this Run currently holds while their `fn` runs.
+    in_pools: BTreeSet<String>,
+    /// Already-settled `within` calls whose `fn` is replaying without acquiring the Pool.
+    replaying_pools: BTreeSet<String>,
+    /// Live `within` calls whose `fn` ended and need to release their Pool and settle.
+    pool_ending: Vec<(String, Option<Thrown>)>,
+    /// Replaying `within` calls whose `fn` ended and await their journaled `order`.
+    replayed_pool_ends: Vec<String>,
+    /// Next sequence number for journaled metadata updates.
+    next_metadata_seq: u64,
+    /// Latest journaled metadata change outside Steps by `(field, on_end, after, ordinal)`.
+    recorded_metadata: BTreeMap<(MetadataField, bool, Option<String>, u32), MetadataChange>,
+    /// How many metadata updates of each field this drive made outside Steps after each call.
+    metadata_ordinals: BTreeMap<(MetadataField, Option<String>), u32>,
     /// The host calls that haven't ended, and the timers of the Steps that back off.
     waits: FuturesUnordered<WaitFuture<H::JournalError>>,
     /// How many host calls haven't ended.
@@ -387,6 +421,26 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     fn new(host: Rc<H>, live: Rc<LiveRuns>, interrupt: Rc<Interrupt>, loaded: Loaded) -> Self {
         let on_end = loaded.run.end.is_some();
         let calls = loaded.calls;
+        let next_metadata_seq = loaded
+            .metadata
+            .iter()
+            .map(|update| update.sequence)
+            .max()
+            .map_or(0, |seq| seq + 1);
+        let mut recorded_metadata = BTreeMap::new();
+        for update in loaded.metadata {
+            if update.step.is_none() {
+                recorded_metadata.insert(
+                    (
+                        update.change.field(),
+                        update.on_end,
+                        update.after,
+                        update.ordinal,
+                    ),
+                    update.change,
+                );
+            }
+        }
         Self {
             recorder: Rc::new(Recorder::new(Rc::clone(&host), loaded.clock, on_end)),
             host,
@@ -410,6 +464,15 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             running: BTreeSet::new(),
             ending: Vec::new(),
             backing_off: BTreeSet::new(),
+            sleeping: BTreeSet::new(),
+            waiting_pools: BTreeMap::new(),
+            in_pools: BTreeSet::new(),
+            replaying_pools: BTreeSet::new(),
+            pool_ending: Vec::new(),
+            replayed_pool_ends: Vec::new(),
+            next_metadata_seq,
+            recorded_metadata,
+            metadata_ordinals: BTreeMap::new(),
             waits: FuturesUnordered::new(),
             open_host_calls: 0,
             host_calls_of: BTreeMap::new(),
@@ -445,6 +508,11 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         let js = js?;
         let (payload, id) = (self.run.payload.clone(), self.run.id.clone());
         let Some(end) = self.run.end.clone() else {
+            if let Some(limit) = js.concurrency {
+                self.acquire_concurrency(limit).await?;
+            } else {
+                self.release_unused_concurrency().await?;
+            }
             let key = self.run.key.clone();
             let start = Event::StartBody { payload, id, key };
             let (end, result) = match self.run_code(&js, start).await? {
@@ -472,12 +540,74 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             }
         }
         let now = self.host.now();
-        self.commit(move |tx, run| {
-            finish_run(run, now);
-            tx.put_run(run)?;
-            Ok(run.state)
-        })
-        .await
+        let (state, wake) = self
+            .commit(move |tx, run| {
+                let wake = finish_run(tx, run, now)?;
+                tx.put_run(run)?;
+                Ok((run.state, wake))
+            })
+            .await?;
+        self.wake(&wake);
+        Ok(state)
+    }
+
+    /// Waits for a slot in the Workflow's `concurrency` cap in FIFO order before running the body.
+    async fn acquire_concurrency(&mut self, limit: u32) -> Result<(), Halt<H::JournalError>> {
+        loop {
+            let now = self.host.now();
+            let (acquired, upgrade, next_state, wake) = self
+                .commit(move |tx, run| {
+                    if run.upgrade_to.is_some() {
+                        return Ok((false, true, run.state, Vec::new()));
+                    }
+                    let was_held = tx
+                        .concurrency_places(&run.workflow)?
+                        .iter()
+                        .any(|place| place.run == run.id && place.held);
+                    let (acquired, wake) =
+                        try_acquire_concurrency(tx, &run.workflow, &run.id, limit)?;
+                    if acquired {
+                        if !was_held || run.started_at.is_none() {
+                            run.state = RunState::Running;
+                            run.started_at.get_or_insert(now);
+                            tx.put_run(run)?;
+                        }
+                    } else if run.state != RunState::Waiting {
+                        run.state = RunState::Waiting;
+                        tx.put_run(run)?;
+                    }
+                    Ok((acquired, false, run.state, wake))
+                })
+                .await?;
+            self.run.state = next_state;
+            self.wake(&wake);
+            if upgrade {
+                return Err(Halt::Reload);
+            }
+            if acquired {
+                return Ok(());
+            }
+            poll_fn(|cx| self.interrupt.poll(cx)).await;
+        }
+    }
+
+    /// Releases any concurrency slot left over from an earlier version that had a `concurrency` cap.
+    async fn release_unused_concurrency(&mut self) -> Result<(), Halt<H::JournalError>> {
+        let now = self.host.now();
+        let (next_state, wake) = self
+            .commit(move |tx, run| {
+                let wake = release_run_concurrency(tx, &run.workflow, &run.id)?;
+                if run.started_at.is_none() {
+                    run.state = RunState::Running;
+                    run.started_at = Some(now);
+                    tx.put_run(run)?;
+                }
+                Ok((run.state, wake))
+            })
+            .await?;
+        self.run.state = next_state;
+        self.wake(&wake);
+        Ok(())
     }
 
     /// Records that the body is over. The Run then goes on with `onEnd`, if there is one.
@@ -488,18 +618,24 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         has_on_end: bool,
     ) -> Result<RunState, Halt<H::JournalError>> {
         let now = self.host.now();
-        let state = self
+        let (state, wake) = self
             .commit(move |tx, run| {
+                remove_run_call_timers(tx, &run.id, true)?;
+                let mut wake = release_run_pools(tx, &run.id)?;
                 run.end = Some(end);
                 run.result = result;
                 run.resumes = 0;
-                if !has_on_end {
-                    finish_run(run, now);
+                if has_on_end {
+                    run.state = RunState::Running;
+                } else {
+                    merge_wake(&mut wake, finish_run(tx, run, now)?);
                 }
                 tx.put_run(run)?;
-                Ok(run.state)
+                Ok((run.state, wake))
             })
             .await?;
+        self.run.state = state;
+        self.wake(&wake);
         if has_on_end {
             Err(Halt::Reload)
         } else {
@@ -522,9 +658,27 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         loop {
             if let Some(request) = inbox.pop_front() {
                 match request {
-                    Request::Call { name, kind, retry } => self.note_call(name, kind, retry),
+                    Request::Call { name, spec } => self.note_call(name, spec),
                     Request::HostCall { id, step, call } => self.call_host(id, step, call).await?,
+                    Request::SetMetadata {
+                        id,
+                        step,
+                        after,
+                        change,
+                    } => {
+                        let closed = matches!(ended, Some(Ended::Threw(_) | Ended::Stopped(_)));
+                        if !closed {
+                            inbox.extend(self.set_metadata(js, id, step, after, change).await?);
+                        }
+                    }
                     Request::StepEnded { name, result } => self.ending.push((name, result)),
+                    Request::PoolEnded { name, error } => {
+                        if self.replaying_pools.contains(&name) {
+                            self.replayed_pool_ends.push(name);
+                        } else if self.in_pools.contains(&name) {
+                            self.pool_ending.push((name, error));
+                        }
+                    }
                     Request::EndBody(end) => {
                         if !matches!(ended, Some(Ended::Threw(_) | Ended::Stopped(_))) {
                             ended = Some(Ended::Stopped(end));
@@ -546,22 +700,42 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             // Nothing in the code can go on after that.
             let closed = matches!(ended, Some(Ended::Threw(_) | Ended::Stopped(_)));
             if !closed {
+                // Start already-settled `within` bodies immediately so their inner calls enter
+                // `self.called` and replay in their original settlement order.
+                if let Some(name) = self.next_replaying_pool() {
+                    self.replaying_pools.insert(name.clone());
+                    inbox.extend(js.deliver(Event::StartPool { name }).await?);
+                    continue;
+                }
                 // A result from the journal may end the code, so the calls to retry start first.
                 if !self.upgrading
                     && let Some(name) = self.next_retry()
                 {
-                    inbox.extend(self.start_step(js, name).await?);
+                    inbox.extend(self.start_call(js, name).await?);
                     continue;
                 }
                 // It comes before what ends now, as it does in the journal's order.
-                if let Some((name, outcome)) = self.next_recorded() {
-                    inbox.extend(self.settle(js, name, outcome).await?);
+                if let Some(recorded) = self.next_recorded() {
+                    match recorded {
+                        Recorded::Call(name, outcome) => {
+                            inbox.extend(self.settle(js, name, outcome).await?);
+                        }
+                        Recorded::PoolEnd(name) => {
+                            self.replaying_pools.remove(&name);
+                            inbox.extend(js.deliver(Event::FinishPool { name }).await?);
+                        }
+                    }
                     continue;
                 }
             }
 
             if let Some((name, result)) = self.next_ended_step(js).await? {
                 inbox.extend(self.end_attempt(js, name, result, closed).await?);
+                continue;
+            }
+            if !closed && !self.pool_ending.is_empty() {
+                let (name, error) = self.pool_ending.remove(0);
+                inbox.extend(self.end_pool(js, name, error).await?);
                 continue;
             }
 
@@ -576,10 +750,16 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             }
             if !closed && !self.upgrading {
                 if let Some(name) = self.called.pop_front() {
-                    inbox.extend(self.start_step(js, name).await?);
+                    inbox.extend(self.start_call(js, name).await?);
                     continue;
                 }
-                let at_rest = self.running.is_empty() && self.waits.is_empty();
+                let at_rest = self.running.is_empty()
+                    && self.waits.is_empty()
+                    && self.waiting_pools.is_empty()
+                    && self.in_pools.is_empty()
+                    && self.replaying_pools.is_empty()
+                    && self.pool_ending.is_empty()
+                    && self.replayed_pool_ends.is_empty();
                 if at_rest && let Some(Ended::Returned(value)) = &ended {
                     inbox.extend(js.end_with_unhandled().await?);
                     if inbox.is_empty() {
@@ -587,6 +767,19 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     }
                     continue;
                 }
+            }
+
+            if !closed
+                && !self.upgrading
+                && self.only_waiting()
+                && self.run.state != RunState::Waiting
+            {
+                self.commit(|tx, run| {
+                    run.state = RunState::Waiting;
+                    tx.put_run(run)
+                })
+                .await?;
+                self.run.state = RunState::Waiting;
             }
 
             match self.next_wake().await {
@@ -610,8 +803,20 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                         inbox.extend(self.start_attempt(js, step).await?);
                     }
                 }
-                // The Run's state is checked with every commit.
-                Wake::Interrupted => self.commit(|_, _| Ok(())).await?,
+                Wake::Waited(Waited::Sleep { name }) => {
+                    self.sleeping.remove(&name);
+                    if !closed && !self.upgrading {
+                        inbox.extend(self.finish_sleep(js, name).await?);
+                    }
+                }
+                // The Run's state is checked with every commit, and waiting Pools may now be free.
+                Wake::Interrupted => {
+                    if !closed && !self.upgrading && !self.waiting_pools.is_empty() {
+                        inbox.extend(self.poll_waiting_pools(js).await?);
+                    } else {
+                        self.commit(|_, _| Ok(())).await?;
+                    }
+                }
                 Wake::Nothing => {
                     // An error that got lost says more than that the code is stuck.
                     inbox.extend(js.end_with_unhandled().await?);
@@ -629,20 +834,372 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             if self.interrupt.poll(cx).is_ready() {
                 return Poll::Ready(Wake::Interrupted);
             }
-            self.waits
-                .poll_next_unpin(cx)
-                .map(|next| next.map_or(Wake::Nothing, Wake::Waited))
+            match self.waits.poll_next_unpin(cx) {
+                Poll::Ready(Some(waited)) => Poll::Ready(Wake::Waited(waited)),
+                Poll::Ready(None) if !self.waiting_pools.is_empty() => Poll::Pending,
+                Poll::Ready(None) => Poll::Ready(Wake::Nothing),
+                Poll::Pending => Poll::Pending,
+            }
         })
         .await
     }
 
-    fn note_call(&mut self, name: String, kind: CallKind, retry: Option<RetryPolicy>) {
+    fn only_waiting(&self) -> bool {
+        self.running.is_empty()
+            && self.backing_off.is_empty()
+            && self.open_host_calls == 0
+            && self.ending.is_empty()
+            && self.called.is_empty()
+            && self.pool_ending.is_empty()
+            && self.replayed_pool_ends.is_empty()
+            && (!self.sleeping.is_empty() || !self.waiting_pools.is_empty())
+    }
+
+    fn note_call(&mut self, name: String, spec: CallSpec) {
         // What a recorded failure means is up to the source that runs now.
         if let Some(record) = self.records.get_mut(&name) {
-            record.kind = kind;
+            record.kind = spec.kind();
         }
-        self.made.insert(name.clone(), Made { kind, retry });
+        self.made.insert(name.clone(), spec);
         self.called.push_back(name);
+    }
+
+    /// Starts a durable call according to its kind.
+    async fn start_call(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+        name: String,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        match self.made[&name] {
+            CallSpec::Step { .. } | CallSpec::StepTry { .. } => self.start_step(js, name).await,
+            CallSpec::Sleep { duration } => self.start_sleep(js, name, duration).await,
+            CallSpec::Pool { limit } => self.start_pool(js, name, limit).await,
+        }
+    }
+
+    /// Acquires (or queues for) a place in a named Pool for `within(pool, { limit }, fn)`.
+    async fn start_pool(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+        name: String,
+        limit: u32,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        let now = self.host.now();
+        let earlier = self
+            .records
+            .get(&name)
+            .filter(|call| call.settled.is_none());
+        let record = CallRecord {
+            name: name.clone(),
+            kind: CallKind::Pool,
+            on_end: self.run.end.is_some(),
+            started_at: earlier.map_or(now, |call| call.started_at),
+            due_at: None,
+            retrying: None,
+            settled: None,
+            console: ConsoleLog::default(),
+        };
+        let enter_waiting = self.running.is_empty()
+            && self.backing_off.is_empty()
+            && self.open_host_calls == 0
+            && self.ending.is_empty()
+            && self.called.is_empty()
+            && self.pool_ending.is_empty()
+            && self.replayed_pool_ends.is_empty();
+        let journaled = record.clone();
+        let (may_start, acquired, wake) = self
+            .commit(move |tx, run| {
+                if run.upgrade_to.is_some() {
+                    return Ok((false, false, Vec::new()));
+                }
+                let (acquired, wake) =
+                    try_acquire_pool(tx, &journaled.name, &run.id, &journaled.name, limit)?;
+                tx.put_call(&run.id, &journaled)?;
+                if acquired {
+                    if run.state != RunState::Running || run.started_at.is_none() {
+                        run.state = RunState::Running;
+                        run.started_at.get_or_insert(now);
+                        tx.put_run(run)?;
+                    }
+                } else if enter_waiting && run.state != RunState::Waiting {
+                    run.state = RunState::Waiting;
+                    tx.put_run(run)?;
+                }
+                Ok((true, acquired, wake))
+            })
+            .await?;
+        if !may_start {
+            self.upgrading = true;
+            self.called.push_front(name);
+            return Ok(Vec::new());
+        }
+        self.records.insert(name.clone(), record);
+        self.wake(&wake);
+        if acquired {
+            self.run.state = RunState::Running;
+            self.in_pools.insert(name.clone());
+            Ok(js.deliver(Event::StartPool { name }).await?)
+        } else {
+            if enter_waiting {
+                self.run.state = RunState::Waiting;
+            }
+            self.waiting_pools.insert(name, limit);
+            Ok(Vec::new())
+        }
+    }
+
+    /// Retries acquiring every Pool this Run is currently queued in.
+    async fn poll_waiting_pools(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        let waiting: Vec<(String, u32)> = self
+            .waiting_pools
+            .iter()
+            .map(|(name, limit)| (name.clone(), *limit))
+            .collect();
+        let now = self.host.now();
+        let (acquired, wake) = self
+            .commit(move |tx, run| {
+                let mut acquired = Vec::new();
+                let mut wake = Vec::new();
+                for (pool, limit) in waiting {
+                    let (got, more) = try_acquire_pool(tx, &pool, &run.id, &pool, limit)?;
+                    if got {
+                        acquired.push(pool);
+                        merge_wake(&mut wake, more);
+                    }
+                }
+                if !acquired.is_empty()
+                    && (run.state != RunState::Running || run.started_at.is_none())
+                {
+                    run.state = RunState::Running;
+                    run.started_at.get_or_insert(now);
+                    tx.put_run(run)?;
+                }
+                Ok((acquired, wake))
+            })
+            .await?;
+        self.wake(&wake);
+        let mut requests = Vec::new();
+        for pool in acquired {
+            self.waiting_pools.remove(&pool);
+            self.in_pools.insert(pool.clone());
+            self.run.state = RunState::Running;
+            requests.extend(js.deliver(Event::StartPool { name: pool }).await?);
+        }
+        Ok(requests)
+    }
+
+    /// Releases a Pool place and settles its `within` call once `fn` finishes.
+    async fn end_pool(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+        name: String,
+        error: Option<Thrown>,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        self.in_pools.remove(&name);
+        let now = self.host.now();
+        let done = error.is_none();
+        let outcome = match error {
+            None => CallOutcome::Done { value: None },
+            Some(Thrown { error, calls, .. }) => CallOutcome::Failed {
+                error,
+                calls,
+                retry: false,
+            },
+        };
+        let mut record = self.records[&name].clone();
+        record.settled = Some(Settled {
+            order: self.next_order,
+            at: now,
+            outcome: outcome.clone(),
+        });
+        let journaled = record.clone();
+        let wake = self
+            .commit(move |tx, run| {
+                let wake = release_pool_place(tx, &journaled.name, &run.id, &journaled.name)?;
+                tx.put_call(&run.id, &journaled)?;
+                if done && run.resumes != 0 {
+                    run.resumes = 0;
+                    tx.put_run(run)?;
+                }
+                Ok(wake)
+            })
+            .await?;
+        self.next_order += 1;
+        self.records.insert(name.clone(), record);
+        if done {
+            self.finished.insert(name.clone());
+        } else {
+            let others = !self.called.is_empty()
+                || !self.running.is_empty()
+                || !self.backing_off.is_empty()
+                || !self.sleeping.is_empty()
+                || !self.waiting_pools.is_empty()
+                || !self.in_pools.is_empty();
+            if others {
+                self.failed_beside_others.insert(name.clone());
+            }
+        }
+        self.wake(&wake);
+        Ok(js.deliver(Event::FinishPool { name }).await?)
+    }
+
+    /// Starts or resumes a durable `sleep` call. If its timer has already elapsed (for example
+    /// while Steady was down, or for a zero duration), it settles immediately.
+    async fn start_sleep(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+        name: String,
+        duration: Duration,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        let now = self.host.now();
+        let earlier = self
+            .records
+            .get(&name)
+            .filter(|call| call.settled.is_none());
+        let started_at = earlier.map_or(now, |call| call.started_at);
+        let due_at = earlier
+            .and_then(|call| call.due_at)
+            .unwrap_or_else(|| after(now, duration));
+        let on_end = self.run.end.is_some();
+
+        if due_at <= now {
+            let outcome = CallOutcome::Done { value: None };
+            let record = CallRecord {
+                name: name.clone(),
+                kind: CallKind::Sleep,
+                on_end,
+                started_at,
+                due_at: Some(due_at),
+                retrying: None,
+                settled: Some(Settled {
+                    order: self.next_order,
+                    at: now,
+                    outcome: outcome.clone(),
+                }),
+                console: ConsoleLog::default(),
+            };
+            let journaled = record.clone();
+            let may_start = self
+                .commit(move |tx, run| {
+                    if run.upgrade_to.is_some() {
+                        return Ok(false);
+                    }
+                    tx.remove_timer(&TimerTarget::Call {
+                        run: run.id.clone(),
+                        call: journaled.name.clone(),
+                    })?;
+                    tx.put_call(&run.id, &journaled)?;
+                    if run.resumes != 0 || run.state != RunState::Running {
+                        run.resumes = 0;
+                        run.state = RunState::Running;
+                        tx.put_run(run)?;
+                    }
+                    Ok(true)
+                })
+                .await?;
+            if !may_start {
+                self.upgrading = true;
+                self.called.push_front(name);
+                return Ok(Vec::new());
+            }
+            self.run.state = RunState::Running;
+            self.next_order += 1;
+            self.records.insert(name.clone(), record);
+            self.finished.insert(name.clone());
+            return self.settle(js, name, outcome).await;
+        }
+
+        let record = CallRecord {
+            name: name.clone(),
+            kind: CallKind::Sleep,
+            on_end,
+            started_at,
+            due_at: Some(due_at),
+            retrying: None,
+            settled: None,
+            console: ConsoleLog::default(),
+        };
+        let enter_waiting = self.running.is_empty()
+            && self.backing_off.is_empty()
+            && self.open_host_calls == 0
+            && self.ending.is_empty()
+            && self.called.is_empty();
+        let journaled = record.clone();
+        let may_start = self
+            .commit(move |tx, run| {
+                if run.upgrade_to.is_some() {
+                    return Ok(false);
+                }
+                tx.put_call(&run.id, &journaled)?;
+                tx.put_timer(&Timer {
+                    target: TimerTarget::Call {
+                        run: run.id.clone(),
+                        call: journaled.name.clone(),
+                    },
+                    due_at,
+                })?;
+                if enter_waiting && run.state != RunState::Waiting {
+                    run.state = RunState::Waiting;
+                    tx.put_run(run)?;
+                }
+                Ok(true)
+            })
+            .await?;
+        if !may_start {
+            self.upgrading = true;
+            self.called.push_front(name);
+            return Ok(Vec::new());
+        }
+        if enter_waiting {
+            self.run.state = RunState::Waiting;
+        }
+        self.records.insert(name.clone(), record);
+        self.sleeping.insert(name.clone());
+        let host = Rc::clone(&self.host);
+        self.waits.push(Box::pin(async move {
+            host.sleep_until(due_at).await;
+            Waited::Sleep { name }
+        }));
+        Ok(Vec::new())
+    }
+
+    /// Settles a durable `sleep` whose timer has elapsed.
+    async fn finish_sleep(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+        name: String,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        let now = self.host.now();
+        let outcome = CallOutcome::Done { value: None };
+        let mut record = self.records[&name].clone();
+        record.settled = Some(Settled {
+            order: self.next_order,
+            at: now,
+            outcome: outcome.clone(),
+        });
+        let journaled = record.clone();
+        self.commit(move |tx, run| {
+            tx.remove_timer(&TimerTarget::Call {
+                run: run.id.clone(),
+                call: journaled.name.clone(),
+            })?;
+            tx.put_call(&run.id, &journaled)?;
+            if run.resumes != 0 || run.state != RunState::Running {
+                run.resumes = 0;
+                run.state = RunState::Running;
+                tx.put_run(run)?;
+            }
+            Ok(())
+        })
+        .await?;
+        self.run.state = RunState::Running;
+        self.next_order += 1;
+        self.records.insert(name.clone(), record);
+        self.finished.insert(name.clone());
+        self.settle(js, name, outcome).await
     }
 
     /// Runs a Step's function, once the wait after its last failed attempt is over.
@@ -676,19 +1233,26 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             .get(&name)
             .filter(|call| call.settled.is_none());
         let record = CallRecord {
-            kind: self.made[&name].kind,
+            kind: self.made[&name].kind(),
             on_end: self.run.end.is_some(),
             started_at: self.host.now(),
+            due_at: None,
             retrying: earlier.and_then(|call| call.retrying.clone()),
             settled: None,
             console: earlier.map_or_else(ConsoleLog::default, |call| call.console.clone()),
             name: name.clone(),
         };
         let journaled = record.clone();
+        let now = record.started_at;
         let may_start = self
             .commit(move |tx, run| {
                 if run.upgrade_to.is_some() {
                     return Ok(false);
+                }
+                if run.state != RunState::Running || run.started_at.is_none() {
+                    run.state = RunState::Running;
+                    run.started_at.get_or_insert(now);
+                    tx.put_run(run)?;
                 }
                 tx.put_call(&run.id, &journaled)?;
                 Ok(true)
@@ -699,6 +1263,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             self.called.push_front(name);
             return Ok(Vec::new());
         }
+        self.run.state = RunState::Running;
         self.recorder.open_console(&name, &record.console);
         self.records.insert(name.clone(), record);
         self.running.insert(name.clone());
@@ -730,7 +1295,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
 
         let attempts = record.retrying.as_ref().map_or(0, |earlier| earlier.failed) + 1;
         let policy = self.made[&name]
-            .retry
+            .retry()
             .filter(|retry| attempts <= retry.times);
         if let (Err(thrown), Some(policy)) = (&result, policy) {
             let next_at = after(self.host.now(), policy.wait(attempts));
@@ -813,12 +1378,31 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         name: String,
         outcome: CallOutcome,
     ) -> Result<Vec<Request>, Halt<H::JournalError>> {
-        let others =
-            !self.called.is_empty() || !self.running.is_empty() || !self.backing_off.is_empty();
+        let others = !self.called.is_empty()
+            || !self.running.is_empty()
+            || !self.backing_off.is_empty()
+            || !self.sleeping.is_empty()
+            || !self.waiting_pools.is_empty()
+            || !self.in_pools.is_empty();
         if others && matches!(outcome, CallOutcome::Failed { .. }) {
             self.failed_beside_others.insert(name.clone());
         }
         Ok(js.deliver(Event::SettleCall { name, outcome }).await?)
+    }
+
+    /// Takes the next already-settled `within` call in `self.called` so its body replays without
+    /// acquiring the Pool again.
+    fn next_replaying_pool(&mut self) -> Option<String> {
+        let index = self.called.iter().position(|name| {
+            self.made
+                .get(name)
+                .is_some_and(|spec| matches!(spec, CallSpec::Pool { .. }))
+                && self
+                    .records
+                    .get(name)
+                    .is_some_and(|call| call.settled.is_some() && !failed(call, true))
+        })?;
+        self.called.remove(index)
     }
 
     /// Takes the next call that the code made and that the last pause marked to run again.
@@ -833,18 +1417,47 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     /// Takes the call to answer from the journal next: of those the code made, the one that ended
     /// first. A call to run again has no answer yet. It stays until [`Self::next_retry`] takes it,
     /// or until the Run moves to another version, where it runs.
-    fn next_recorded(&mut self) -> Option<(String, CallOutcome)> {
-        let (index, settled) = self
+    fn next_recorded(&mut self) -> Option<Recorded> {
+        let next_call = self
             .called
             .iter()
             .enumerate()
             .filter_map(|(index, name)| {
+                if matches!(self.made.get(name), Some(CallSpec::Pool { .. })) {
+                    return None;
+                }
                 let call = self.records.get(name).filter(|call| !failed(call, true))?;
                 Some((index, call.settled.as_ref()?))
             })
-            .min_by_key(|(_, settled)| settled.order)?;
-        let outcome = settled.outcome.clone();
-        Some((self.called.remove(index)?, outcome))
+            .min_by_key(|(_, settled)| settled.order);
+        let next_pool_end = self
+            .replayed_pool_ends
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                let settled = self.records.get(name)?.settled.as_ref()?;
+                Some((index, settled.order))
+            })
+            .min_by_key(|(_, order)| *order);
+
+        match (next_call, next_pool_end) {
+            (Some((call_idx, settled)), Some((pool_idx, pool_order))) => {
+                if settled.order <= pool_order {
+                    let outcome = settled.outcome.clone();
+                    Some(Recorded::Call(self.called.remove(call_idx)?, outcome))
+                } else {
+                    Some(Recorded::PoolEnd(self.replayed_pool_ends.remove(pool_idx)))
+                }
+            }
+            (Some((call_idx, settled)), None) => {
+                let outcome = settled.outcome.clone();
+                Some(Recorded::Call(self.called.remove(call_idx)?, outcome))
+            }
+            (None, Some((pool_idx, _))) => {
+                Some(Recorded::PoolEnd(self.replayed_pool_ends.remove(pool_idx)))
+            }
+            (None, None) => None,
+        }
     }
 
     /// Takes a Step whose function and host calls have all ended. If its function returned, but
@@ -866,6 +1479,70 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             (result, _) => result,
         };
         Ok(Some((name, result)))
+    }
+
+    /// Applies and journals a `title()`, `tags()`, or `subject()` update immediately.
+    ///
+    /// Outside Steps, a replay of an already-journaled update with the same value is a no-op so
+    /// replaying earlier code never overwrites a newer update made inside a finished Step.
+    async fn set_metadata(
+        &mut self,
+        js: &JsRun<PinnedModules>,
+        id: u32,
+        step: Option<String>,
+        after: Option<String>,
+        change: MetadataChange,
+    ) -> Result<Vec<Request>, Halt<H::JournalError>> {
+        let on_end = self.run.end.is_some();
+        let (ordinal, key) = if step.is_none() {
+            let field = change.field();
+            let entry = self
+                .metadata_ordinals
+                .entry((field, after.clone()))
+                .or_default();
+            let ordinal = *entry;
+            *entry += 1;
+            let key = (field, on_end, after.clone(), ordinal);
+            if self.recorded_metadata.get(&key) == Some(&change) {
+                return Ok(js
+                    .deliver(Event::SettleHostCall {
+                        id,
+                        result: Ok(None),
+                    })
+                    .await?);
+            }
+            (ordinal, Some(key))
+        } else {
+            (0, None)
+        };
+
+        let update = MetadataUpdate {
+            sequence: self.next_metadata_seq,
+            at: self.host.now(),
+            on_end,
+            step,
+            after,
+            ordinal,
+            change: change.clone(),
+        };
+        let journaled = update.clone();
+        self.commit(move |tx, run| {
+            journaled.change.apply_to(run);
+            tx.put_run(run)?;
+            tx.put_metadata_update(&run.id, &journaled)?;
+            Ok(())
+        })
+        .await?;
+        self.next_metadata_seq += 1;
+        if let Some(key) = key {
+            self.recorded_metadata.insert(key, change);
+        }
+        Ok(js
+            .deliver(Event::SettleHostCall {
+                id,
+                result: Ok(None),
+            })
+            .await?)
     }
 
     async fn call_host(
@@ -928,9 +1605,11 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 key,
                 payload,
             } => {
-                let Some(source) = newest_source(&host.workflows(), &workflow) else {
+                let folder = host.workflows();
+                let Some(source) = newest_source(&folder, &workflow) else {
                     return Ok(refuse(format!("there is no workflow named '{workflow}'")));
                 };
+                let concurrency = workflow_concurrency(&folder, &workflow);
                 let new = NewRun {
                     id: host.new_run_id(),
                     workflow,
@@ -944,6 +1623,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                         existing: existing.map_err(CallFailure::Journal)?,
                         run,
                         source: Box::new(source),
+                        concurrency,
                     })
                 })
             }
@@ -989,6 +1669,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 existing,
                 run,
                 source,
+                concurrency,
             } => {
                 let existing = existing.or_else(|| {
                     started(self.writes_of(step))
@@ -1001,6 +1682,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 let start = StepWrite::Start {
                     run: run.clone(),
                     source,
+                    concurrency,
                 };
                 if self.write(step, start).await? {
                     return Ok(Ok(Some(json!(run.id))));
@@ -1067,28 +1749,37 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         let waits = waits.unwrap_or_else(|| self.host.resume_after());
         let wait = usize::try_from(used).ok().and_then(|used| waits.get(used));
         let due_at = wait.map(|wait| after(self.host.now(), *wait));
-        self.commit(move |tx, run| {
-            for record in &again {
-                tx.put_call(&run.id, record)?;
-                // They were read after the failure, which is before the retry ends.
-                tx.remove_clock_reads(&run.id, &record.name)?;
-            }
-            run.error = Some(thrown.error);
-            if let Some(due_at) = due_at {
-                run.state = RunState::Paused;
-                run.resumes = used + 1;
-                let target = TimerTarget::Resume {
-                    run: run.id.clone(),
-                };
-                tx.put_timer(&Timer { target, due_at })?;
-            } else {
-                run.state = RunState::Held;
-                run.resumes = used;
-            }
-            tx.put_run(run)?;
-            Ok(run.state)
-        })
-        .await
+        let (state, wake) = self
+            .commit(move |tx, run| {
+                remove_run_call_timers(tx, &run.id, false)?;
+                let mut wake = release_run_pools(tx, &run.id)?;
+                merge_wake(
+                    &mut wake,
+                    release_run_concurrency(tx, &run.workflow, &run.id)?,
+                );
+                for record in &again {
+                    tx.put_call(&run.id, record)?;
+                    // They were read after the failure, which is before the retry ends.
+                    tx.remove_clock_reads(&run.id, &record.name)?;
+                }
+                run.error = Some(thrown.error);
+                if let Some(due_at) = due_at {
+                    run.state = RunState::Paused;
+                    run.resumes = used + 1;
+                    let target = TimerTarget::Resume {
+                        run: run.id.clone(),
+                    };
+                    tx.put_timer(&Timer { target, due_at })?;
+                } else {
+                    run.state = RunState::Held;
+                    run.resumes = used;
+                }
+                tx.put_run(run)?;
+                Ok((run.state, wake))
+            })
+            .await?;
+        self.wake(&wake);
+        Ok(state)
     }
 
     /// The calls to run again after an error: those it came from, and the failed calls whose errors
@@ -1152,18 +1843,26 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     ) -> Result<T, Halt<H::JournalError>> {
         let id = self.run.id.clone();
         let on_end = self.run.end.is_some();
+        let expected_state = self.run.state;
         let reads = self.recorder.take_unsaved();
         self.host
             .transact(move |tx| {
                 let Some(mut run) = tx.run(&id)? else {
                     return Ok(Err(Halt::Broken(RunError::UnknownRun(id))));
                 };
-                if run.state != RunState::Running {
+                if run.state.is_finished() {
                     return Ok(Err(Halt::Moved(run.state)));
                 }
                 // It was cancelled in its body.
                 if run.end.is_some() != on_end {
-                    return Ok(Err(Halt::Reload));
+                    return Ok(Err(if run.state == RunState::Running {
+                        Halt::Reload
+                    } else {
+                        Halt::Moved(run.state)
+                    }));
+                }
+                if run.state != expected_state {
+                    return Ok(Err(Halt::Moved(run.state)));
                 }
                 for read in &reads {
                     tx.put_clock_read(&id, read)?;

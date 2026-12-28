@@ -31,14 +31,15 @@ pub use engine::{Engine, RunError};
 pub use host::{DEFAULT_RESUME_AFTER, ExecOutput, ExecRequest, HostError, WorkflowHost};
 pub use jiff::tz::TimeZone;
 pub use journal::{
-    CallKind, CallOutcome, CallRecord, ClockKey, ClockRead, ClockSource, JournalStore, PoolPlace,
-    Retrying, Settled, StoreEntry, Timer, TimerTarget, VersionSource,
+    CallKind, CallOutcome, CallRecord, ClockKey, ClockRead, ClockSource, ConcurrencyPlace,
+    JournalStore, MetadataChange, MetadataUpdate, PoolPlace, Retrying, Settled, StoreEntry, Timer,
+    TimerTarget, VersionSource,
 };
 pub use js::JsError;
 pub use load::{LoadError, LoadedEntry, LoadedFolder, RegisteredWorkflow, load_folder};
 pub use memory::{MemoryHost, MemoryJournalError, MemoryTx};
 pub use modules::ModuleError;
-pub use run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
+pub use run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState, RunSubject};
 pub use schema::{Mismatch, SchemaError, validate};
 pub use strip::{StackFrame, StripError};
 pub use triggers::{

@@ -101,6 +101,20 @@ pub struct RunEnd {
     pub reason: Option<String>,
 }
 
+/// What a Run is about: an issue or pull request URL, or a Thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RunSubject {
+    /// An issue or pull request URL.
+    Url(String),
+    /// A Thread, matching `ThreadRef` (`{ threadId }`) in `@stead/workflow`.
+    Thread {
+        /// The Thread's id.
+        #[serde(rename = "threadId")]
+        thread_id: String,
+    },
+}
+
 /// One execution of a Workflow, as the journal stores it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Run {
@@ -121,7 +135,7 @@ pub struct Run {
     /// The tags it gave itself.
     pub tags: Vec<String>,
     /// The URL or Thread it is about.
-    pub subject: Option<String>,
+    pub subject: Option<RunSubject>,
     /// Its state.
     pub state: RunState,
     /// How its body ended. The body never runs again after that: `onEnd` runs, and then the state

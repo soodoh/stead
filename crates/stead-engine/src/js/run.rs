@@ -17,7 +17,7 @@ use crate::console::ConsoleLevel;
 use crate::definition::DefinitionError;
 use crate::duration::parse_duration;
 use crate::host::ExecRequest;
-use crate::journal::{CallKind, CallOutcome, ClockSource};
+use crate::journal::{CallKind, CallOutcome, ClockSource, MetadataChange};
 use crate::run::{RunEnd, RunId, RunOutcome};
 
 /// Something for a Run's code to react to.
@@ -39,6 +39,10 @@ pub(crate) enum Event {
     StartStep { name: String },
     /// Ends an attempt of a Step whose function will run once more.
     GiveUpAttempt { name: String },
+    /// Runs a `within(pool, …)` body once its place is acquired (or replayed).
+    StartPool { name: String },
+    /// Resolves or rejects a `within(pool, …)` call once its place has been released.
+    FinishPool { name: String },
     /// Ends a durable call.
     SettleCall { name: String, outcome: CallOutcome },
     /// Ends a host call.
@@ -51,26 +55,58 @@ pub(crate) enum Event {
 /// Something a Run's code did that the engine has to act on.
 pub(crate) enum Request {
     /// It made a durable call. Its name is new in this Run.
-    Call {
-        name: String,
-        kind: CallKind,
-        retry: Option<RetryPolicy>,
-    },
+    Call { name: String, spec: CallSpec },
     /// It made a host call from a Step or `onEnd`.
     HostCall {
         id: u32,
         step: Option<String>,
         call: HostCall,
     },
+    /// It updated the Run's title, tags or subject.
+    SetMetadata {
+        id: u32,
+        step: Option<String>,
+        after: Option<String>,
+        change: MetadataChange,
+    },
     /// A Step's function ended.
     StepEnded {
         name: String,
         result: Result<Option<JsonValue>, Thrown>,
     },
+    /// A `within(pool, …)` function ended.
+    PoolEnded { name: String, error: Option<Thrown> },
     /// The body called `stop` or `skip`.
     EndBody(RunEnd),
     /// The body, or `onEnd`, ended.
     CodeEnded(Result<Option<JsonValue>, Thrown>),
+}
+
+/// What kind of durable call the workflow made, with its options.
+#[derive(Clone, Copy)]
+pub(crate) enum CallSpec {
+    Step { retry: Option<RetryPolicy> },
+    StepTry { retry: Option<RetryPolicy> },
+    Sleep { duration: Duration },
+    Pool { limit: u32 },
+}
+
+impl CallSpec {
+    pub(crate) fn kind(self) -> CallKind {
+        match self {
+            Self::Step { .. } => CallKind::Step,
+            Self::StepTry { .. } => CallKind::StepTry,
+            Self::Sleep { .. } => CallKind::Sleep,
+            Self::Pool { .. } => CallKind::Pool,
+        }
+    }
+
+    pub(crate) fn retry(self) -> Option<RetryPolicy> {
+        match self {
+            Self::Step { retry } | Self::StepTry { retry } => retry,
+            Self::Sleep { .. } | Self::Pool { .. } => None,
+        }
+    }
 }
 
 /// How often a failed Step tries again.
@@ -158,6 +194,8 @@ pub(crate) struct JsRun<H> {
     outbox: Rc<RefCell<Vec<Request>>>,
     /// The Workflow's `resumeAfter`.
     pub(crate) resume_after: Option<Vec<Duration>>,
+    /// The Workflow's `concurrency` cap.
+    pub(crate) concurrency: Option<u32>,
     pub(crate) has_on_end: bool,
 }
 
@@ -165,6 +203,7 @@ pub(crate) struct JsRun<H> {
 struct Opened {
     control: Persistent<Object<'static>>,
     resume_after: Option<Vec<Duration>>,
+    concurrency: Option<u32>,
     has_on_end: bool,
 }
 
@@ -201,11 +240,13 @@ impl<H: ModuleHost + 'static> JsRun<H> {
                         // `workflow()` has refused what isn't a length of time.
                         let resume_after = extract_resume_after(&eval, &options)?
                             .map(|waits| waits.iter().filter_map(|w| parse_duration(w)).collect());
+                        let concurrency: Option<u32> = eval.catch(options.get("concurrency"))?;
                         let bind: Function<'_> = eval.catch(control.get("bind"))?;
                         eval.catch(bind.call::<_, ()>((definition,)))?;
                         return Ok(Opened {
                             control: Persistent::save(&ctx, control),
                             resume_after,
+                            concurrency,
                             has_on_end: on_end.is_function(),
                         });
                     }
@@ -229,6 +270,7 @@ impl<H: ModuleHost + 'static> JsRun<H> {
             realm,
             outbox,
             resume_after: opened.resume_after,
+            concurrency: opened.concurrency,
             has_on_end: opened.has_on_end,
         })
     }
@@ -265,6 +307,8 @@ impl<H: ModuleHost + 'static> JsRun<H> {
                 }
                 Event::StartStep { name } => function("startStep")?.call((name,)),
                 Event::GiveUpAttempt { name } => function("giveUpAttempt")?.call((name,)),
+                Event::StartPool { name } => function("startPool")?.call((name,)),
+                Event::FinishPool { name } => function("finishPool")?.call((name,)),
                 Event::SettleCall { name, outcome } => match outcome {
                     CallOutcome::Done { value } => {
                         function("resolveCall")?.call((name, value.map(|value| value.to_string())))
@@ -392,10 +436,41 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
     bridge.set("call", {
         let send = send.clone();
         Func::from(
-            move |ctx: Ctx<'js>, name: String, kind: String, retry: Option<String>| {
-                let retry = retry.map(|json| from_json(&ctx, &json)).transpose()?;
+            move |ctx: Ctx<'js>, name: String, kind: String, options: Option<String>| {
                 let kind: CallKind = from_name(&ctx, kind)?;
-                send(Request::Call { name, kind, retry });
+                let spec = match kind {
+                    CallKind::Step => CallSpec::Step {
+                        retry: options.map(|json| from_json(&ctx, &json)).transpose()?,
+                    },
+                    CallKind::StepTry => CallSpec::StepTry {
+                        retry: options.map(|json| from_json(&ctx, &json)).transpose()?,
+                    },
+                    CallKind::Sleep => {
+                        #[derive(Deserialize)]
+                        struct SleepOptions {
+                            duration: u64,
+                        }
+                        let json = options.ok_or_else(|| {
+                            rquickjs::Exception::throw_type(&ctx, "sleep() missing duration")
+                        })?;
+                        let opts: SleepOptions = from_json(&ctx, &json)?;
+                        CallSpec::Sleep {
+                            duration: Duration::from_millis(opts.duration),
+                        }
+                    }
+                    CallKind::Pool => {
+                        #[derive(Deserialize)]
+                        struct PoolOptions {
+                            limit: u32,
+                        }
+                        let json = options.ok_or_else(|| {
+                            rquickjs::Exception::throw_type(&ctx, "within() missing limit")
+                        })?;
+                        let opts: PoolOptions = from_json(&ctx, &json)?;
+                        CallSpec::Pool { limit: opts.limit }
+                    }
+                };
+                send(Request::Call { name, spec });
                 rquickjs::Result::Ok(())
             },
         )
@@ -406,6 +481,25 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
             move |ctx: Ctx<'js>, id: u32, step: Option<String>, json: String| {
                 let call = from_json(&ctx, &json)?;
                 send(Request::HostCall { id, step, call });
+                rquickjs::Result::Ok(())
+            },
+        )
+    })?;
+    bridge.set("setMetadata", {
+        let send = send.clone();
+        Func::from(
+            move |ctx: Ctx<'js>,
+                  id: u32,
+                  step: Option<String>,
+                  after: Option<String>,
+                  json: String| {
+                let change: MetadataChange = from_json(&ctx, &json)?;
+                send(Request::SetMetadata {
+                    id,
+                    step,
+                    after,
+                    change,
+                });
                 rquickjs::Result::Ok(())
             },
         )
@@ -444,6 +538,33 @@ fn create_bridge<'js, H: ModuleHost + 'static>(
                     late_step: None,
                 });
                 send(Request::StepEnded { name, result });
+            },
+        )
+    })?;
+    bridge.set("poolReturned", {
+        let send = send.clone();
+        Func::from(move |name: String| {
+            send(Request::PoolEnded { name, error: None });
+        })
+    })?;
+    bridge.set("poolThrew", {
+        let send = send.clone();
+        let describe = describe.clone();
+        Func::from(
+            move |ctx: Ctx<'js>,
+                  name: String,
+                  error: Value<'js>,
+                  journaled: Option<String>,
+                  calls: Vec<String>| {
+                let error = describe(&ctx, error, journaled);
+                send(Request::PoolEnded {
+                    name,
+                    error: Some(Thrown {
+                        error,
+                        calls,
+                        late_step: None,
+                    }),
+                });
             },
         )
     })?;
