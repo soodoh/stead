@@ -57,6 +57,8 @@ describe("parseReplies", () => {
 			'[{"delayMs":-1,"text":"a"}]',
 			'[{"error":{"code":200,"message":"ok"}}]',
 			'[{"error":{"code":500}}]',
+			'[{"to":"","text":"a"}]',
+			'[{"to":1,"text":"a"}]',
 		]) {
 			expect(() => parseReplies(raw), raw).toThrow();
 		}
@@ -185,6 +187,91 @@ describe("startFakeGeminiServer", () => {
 		}
 	});
 
+	// As agy sends it: the conversation's id in the system prompt, and its task
+	// in its first message.
+	const conversation = (id: string, task: string, ...later: string[]) => ({
+		tools: TOOLS,
+		systemInstruction: { parts: [{ text: `Conversation ID: ${id}\n` }] },
+		contents: [task, ...later].map((text) => ({
+			role: "user",
+			parts: [{ text }],
+		})),
+	});
+
+	test("keeps a script for each conversation that replies name", async () => {
+		const server = startFakeGeminiServer([
+			{ to: "CHILD", text: "child one" },
+			{ text: "root one" },
+			{ to: "NESTED", text: "nested one" },
+			{ to: "CHILD", text: "child two" },
+		]);
+		const answer = async (body: unknown) =>
+			(await (await generate(server, body)).text()).match(
+				/"text":"([^"]*)"/,
+			)?.[1];
+		try {
+			// The root's history quotes its child's task, which is not its own.
+			expect(await answer(conversation("a", "ROOT", "Start CHILD"))).toBe(
+				"root one",
+			);
+			expect(await answer(conversation("c", "NESTED"))).toBe("nested one");
+			expect(await answer(conversation("b", "CHILD"))).toBe("child one");
+			expect(await answer(conversation("b", "CHILD"))).toBe("child two");
+			expect(await answer(conversation("b", "CHILD"))).toBe("done");
+			expect(await answer(conversation("a", "ROOT"))).toBe("done");
+			expect(server.requests.map((r) => [r.conversation, r.reply])).toEqual([
+				["a", 1],
+				["c", 2],
+				["b", 0],
+				["b", 3],
+				["b", null],
+				["a", null],
+			]);
+		} finally {
+			server.stop();
+		}
+	});
+
+	test("fills in the id of the conversation a placeholder names", async () => {
+		const server = startFakeGeminiServer([
+			{ to: "CHILD", text: "ready" },
+			{
+				parts: [
+					{
+						toolCall: {
+							name: "manage_subagents",
+							args: { Action: "kill", ConversationIds: ["{{id:CHILD}}"] },
+						},
+					},
+					{ text: "Killed {{id:CHILD}}." },
+				],
+			},
+			{ text: "{{id:NOBODY}}" },
+		]);
+		try {
+			await (await generate(server, conversation("b-2", "CHILD"))).text();
+			const killed = await generate(server, conversation("a-1", "ROOT"));
+			const [call, text] = await chunks(killed);
+			expect(call).toEqual(
+				chunk([
+					{
+						functionCall: {
+							name: "manage_subagents",
+							args: { Action: "kill", ConversationIds: ["b-2"] },
+						},
+					},
+				]),
+			);
+			expect(text).toEqual(chunk([{ text: "Killed b-2." }]));
+
+			const unknown = await generate(server, conversation("a-1", "ROOT"));
+			expect(unknown.status).toBe(400);
+			expect(await unknown.text()).toContain("{{id:NOBODY}}");
+		} finally {
+			server.stop();
+		}
+	});
+
 	test("answers a scripted error with its HTTP status", async () => {
 		const server = startFakeGeminiServer([
 			{ error: { code: 429, message: "slow down" } },
@@ -247,6 +334,12 @@ describe("SCENARIOS", () => {
 			"tool",
 			"wake-cancel",
 			"wake-cancel-stream",
+			"nested-message",
+			"nested-kill",
+			"nested-kill-all",
+			"nested-kill-finished",
+			"nested-cancel",
+			"nested-cancel-finished",
 		]);
 		for (const { replies, messages } of Object.values(SCENARIOS)) {
 			expect(parseReplies(JSON.stringify(replies))).toEqual(replies);
@@ -261,7 +354,7 @@ describe("SCENARIOS", () => {
  */
 const FAKE_AGY = `#!/usr/bin/env bun
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 
 if (process.argv.includes("--version")) {
 	console.log("9.9.9");
@@ -285,6 +378,9 @@ const orphaner = spawn(process.execPath, ["-e", \`
 const orphan = await new Promise((resolve) => orphaner.stdout.once("data", resolve));
 pids.push(Number(String(orphan)));
 writeFileSync("state.json", JSON.stringify({ pids, env: process.env, args: process.argv.slice(2) }));
+const logs = process.env.HOME + "/.gemini/antigravity-cli/brain/c1/.system_generated/logs";
+mkdirSync(logs, { recursive: true });
+writeFileSync(logs + "/transcript_full.jsonl", '{"step_index":0}\\n');
 
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
 const askModel = async () => {
@@ -406,6 +502,7 @@ describe("runProbe", () => {
 			});
 			expect(state.env.PROBE_AGY_AMBIENT).toBeUndefined();
 			expect(readFileSync(agyBin, "utf8")).toBe(FAKE_AGY);
+			expect(result.transcripts).toEqual({ c1: '{"step_index":0}\n' });
 			expectNothingLeft(state);
 		});
 	}, 30_000);
