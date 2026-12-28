@@ -178,6 +178,8 @@ jobs:
             scripts/probe-agy.ts
             scripts/probe-claude.test.ts
             scripts/probe-claude.ts
+            scripts/with-macos-tmpdir.test.ts
+            scripts/with-macos-tmpdir.ts
             xtask/src/record/pty.rs
           )
           # A path that was moved or deleted would silently stop matching.
