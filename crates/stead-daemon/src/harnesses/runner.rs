@@ -501,8 +501,8 @@ impl Runner {
             };
             // Commit anything our live process just wrote before checking disk for external
             // writes or starting a new Turn, so a Turn the Harness started itself is recorded as
-            // live first. A message also never shares a batch with records because its delivery can
-            // be aborted, which would lose them.
+            // live first. An abortable command also never shares a batch with records because its
+            // delivery can be aborted, which would lose them.
             if !arrived.records.is_empty()
                 && agenda.replacement != Replacement::Stopped
                 && let Some(first_abortable) = agenda.commands.iter().position(is_abortable)
@@ -534,12 +534,7 @@ impl Runner {
             }
             if process.ending.is_none()
                 && agenda.replacement == Replacement::NotNeeded
-                && agenda.commands.iter().any(|command| {
-                    matches!(
-                        command.body,
-                        CommandBody::Prompt { .. } | CommandBody::RewindTo { .. }
-                    )
-                })
+                && agenda.commands.iter().any(needs_eligible_process)
             {
                 self.replace_without_directory()?;
                 let _ = catch_up::check_thread(
@@ -1068,15 +1063,21 @@ impl Delivers {
         let a_prompt = commands
             .iter()
             .any(|command| matches!(command.body, CommandBody::Prompt { .. }));
-        let a_rewind = commands
-            .iter()
-            .any(|command| matches!(command.body, CommandBody::RewindTo { .. }));
         Self {
             abortable: abortable.map(|command| command.id.clone()).collect(),
             a_prompt,
-            needs_eligible_process: a_prompt || a_rewind,
+            needs_eligible_process: commands.iter().any(needs_eligible_process),
         }
     }
+}
+
+/// Whether the command requires a non-stale, non-leaving process before delivery (`Prompt` or
+/// `RewindTo`).
+fn needs_eligible_process(command: &Command) -> bool {
+    matches!(
+        command.body,
+        CommandBody::Prompt { .. } | CommandBody::RewindTo { .. }
+    )
 }
 
 /// Whether the command can be taken back or superseded before delivery, so it never shares a
@@ -3103,7 +3104,8 @@ mod tests {
                 Some(AgyAccess::fork_only(&reader)),
             )
             .unwrap();
-        // Fork opens with `poll_agy = false` (matching `before_message` and initial serve batches).
+        // Fork opens with `poll_agy = false` (matching `before_abortable` and initial serve
+        // batches).
         let open_batch = process
             .digest(
                 vec![SpooledRecord {

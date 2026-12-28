@@ -245,7 +245,12 @@ pub fn record_events(
         }
         if event.scope.is_none()
             && is_rewind_refusal_notice(&event.kind)
-            && threads::next_session(tx, thread_id)?.is_none()
+            && matches!(
+                threads::next_session(tx, thread_id)?,
+                None | Some(SessionStart::Handoff {
+                    reason: HandoffReason::ProfileSwitch
+                })
+            )
         {
             crate::threads::leave_session(
                 tx,
@@ -1116,5 +1121,223 @@ mod tests {
             .read(|c| harness_sessions::current(c, &fixture.thread_id))
             .unwrap();
         assert_eq!(session.last_anchor, Some(Anchor::agy_step_index("10")));
+    }
+
+    #[test]
+    fn rewind_refusal_upgrades_reversible_profile_switch_and_preserves_fresh() {
+        use stead_protocol::thread::ThreadOptions;
+
+        use crate::harnesses::replacement::{self, Replacement, RunsWith};
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-ingest-rewind-refusal-{}",
+            random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("steady.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[profiles.pi_a]\nharness = \"pi\"\nhome = \"{}\"\n\n\
+                 [profiles.pi_b]\nharness = \"pi\"\nhome = \"{}\"\n",
+                dir.join("home-a").display(),
+                dir.join("home-b").display(),
+            ),
+        )
+        .unwrap();
+
+        let (path, note) = (dir.join("steady.db"), dir.join("progress"));
+        let database = Database::open(&path, &note, MIGRATIONS, at(0), |_| ()).unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            config_path,
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profiles = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let created = database
+            .write({
+                let current = profiles.current();
+                move |tx| {
+                    let new = requests::NewThread {
+                        cwd: "/".to_owned(),
+                        options: ThreadOptions {
+                            profile: Some("pi_a".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        ..requests::NewThread::default()
+                    };
+                    requests::create(tx, new, None, &current, at(1_000))
+                }
+            })
+            .unwrap();
+        let Outcome::Result(ResponseBody::ThreadCreated { thread }) = created else {
+            panic!("the Thread wasn't created: {created:?}");
+        };
+        let thread_id = thread.id.clone();
+
+        // Start a resumable running process P0 on `pi_a`.
+        let holder_id = HolderId::new("01JFQ0000000000000000000RR").unwrap();
+        let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
+        database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                let thread = (*thread).clone();
+                move |tx| {
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: holder_id.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths,
+                            pid: None,
+                            protocol_version: None,
+                            state: HolderState::Running,
+                            cursor: 0,
+                        },
+                    )?;
+                    let profile = current.find("pi_a").unwrap();
+                    let session_id = NativeSessionId::new("pi-sess-0");
+                    let adapter =
+                        HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(session_id.clone())));
+                    let process = SessionProcess {
+                        holder_id,
+                        adapter_state: adapter.save_state().unwrap(),
+                        runs_with: Some(RunsWith::of(&thread, &profile)),
+                        stale: false,
+                    };
+                    let key = current.continuation_key(&profile);
+                    harness_sessions::start_process(
+                        tx,
+                        &thread_id,
+                        Some(&session_id),
+                        &key,
+                        &process,
+                    )?;
+                    harness_sessions::set_resumable(tx, &thread_id)
+                }
+            })
+            .unwrap();
+
+        // 1. Switch profile away to `pi_b` (different Continuation key) while P0 is still running.
+        let switched = database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| {
+                    requests::set_options(
+                        tx,
+                        &thread_id,
+                        ThreadOptions {
+                            profile: Some("pi_b".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        &current,
+                        at(1_500),
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(switched, Outcome::Result(_)));
+        assert_eq!(
+            database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::ProfileSwitch,
+            })
+        );
+
+        // 2. P0 reports a rewind refusal notice before exiting -> must upgrade reversible
+        //    `ProfileSwitch` to irreversible `Handoff { Rewind }`.
+        let refusal = vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Error,
+            text: "pi couldn't rewind the session: unknown entry".to_owned(),
+        })];
+        database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| record_events(tx, &thread_id, &refusal, false, &current, at(2_000))
+            })
+            .unwrap();
+        assert_eq!(
+            database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+
+        // 3. Switch profile back to `pi_a` before P0 exits -> `stay()` must NOT clear
+        //    `next_session`, and P0 must still be scheduled for replacement.
+        let switched_back = database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| {
+                    requests::set_options(
+                        tx,
+                        &thread_id,
+                        ThreadOptions {
+                            profile: Some("pi_a".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        &current,
+                        at(2_500),
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(switched_back, Outcome::Result(_)));
+        assert_eq!(
+            database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+        let current = profiles.current();
+        let agenda = database
+            .read(|c| replacement::agenda(c, &thread_id, &current))
+            .unwrap();
+        assert_eq!(agenda.replacement, Replacement::Now);
+
+        // 4. A pending `SessionStart::Fresh` must NOT be overwritten by a rewind refusal.
+        let fresh = database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| requests::start_fresh_session(tx, &thread_id, &current, at(3_000))
+            })
+            .unwrap();
+        assert!(matches!(fresh, Outcome::Result(_)));
+        let acp_refusal = vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: "the agent doesn't offer a way to rewind to that point".to_owned(),
+        })];
+        database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| record_events(tx, &thread_id, &acp_refusal, false, &current, at(3_500))
+            })
+            .unwrap();
+        assert_eq!(
+            database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Fresh)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
