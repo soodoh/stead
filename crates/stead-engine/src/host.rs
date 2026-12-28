@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::journal::JournalStore;
@@ -45,6 +46,11 @@ pub trait WorkflowHost {
 
     /// The time, in milliseconds since the Unix epoch.
     fn now(&self) -> i64;
+
+    /// The Environment's local time zone, in which `daily` Triggers are evaluated.
+    fn time_zone(&self) -> TimeZone {
+        TimeZone::system()
+    }
 
     /// Waits until the clock reaches `due`, in milliseconds since the Unix epoch.
     async fn sleep_until(&self, due: i64);
