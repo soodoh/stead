@@ -134,13 +134,18 @@ pub(crate) fn release_pool_place<S: JournalStore>(
         .collect())
 }
 
-/// Releases every Pool place a Run holds or waits for, and returns the next waiting Run in each
-/// affected Pool.
+/// Releases Pool places a Run holds or waits for (or only queued unheld places when `only_waiting`
+/// is true), and returns the next waiting Run in each affected Pool.
 pub(crate) fn release_run_pools<S: JournalStore>(
     tx: &mut S,
     run: &RunId,
+    only_waiting: bool,
 ) -> Result<Vec<RunId>, S::Error> {
-    let places = tx.run_pool_places(run)?;
+    let places: Vec<PoolPlace> = tx
+        .run_pool_places(run)?
+        .into_iter()
+        .filter(|place| !only_waiting || !place.held)
+        .collect();
     if places.is_empty() {
         return Ok(Vec::new());
     }
@@ -163,8 +168,8 @@ pub(crate) fn release_run_pools<S: JournalStore>(
 
 /// Tries to acquire or confirm a Run's slot in its Workflow's `concurrency` cap in FIFO order.
 ///
-/// When this call transitions from waiting to holding, it wakes the next queued Run only if
-/// another slot remains open under `limit`.
+/// When this call transitions from waiting to holding, it wakes the next queued Run so a Run
+/// pinned to a newer version with a higher `concurrency` cap can also acquire if a slot is open.
 pub(crate) fn try_acquire_concurrency<S: JournalStore>(
     tx: &mut S,
     workflow: &str,
@@ -192,17 +197,13 @@ pub(crate) fn try_acquire_concurrency<S: JournalStore>(
             wake: Vec::new(),
         });
     }
-    let (can_acquire, held_count) = can_acquire_fifo(&places, pos, limit, |p| p.held);
+    let (can_acquire, _) = can_acquire_fifo(&places, pos, limit, |p| p.held);
     if can_acquire {
         places[pos].held = true;
         tx.put_concurrency_place(&places[pos])?;
-        let wake = if held_count + 1 < limit as usize {
-            next_waiter(&places, run, |p| p.held, |p| &p.run)
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let wake = next_waiter(&places, run, |p| p.held, |p| &p.run)
+            .into_iter()
+            .collect();
         return Ok(AcquireOutcome {
             acquired: true,
             was_held: false,

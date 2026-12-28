@@ -675,7 +675,8 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     /// rule for `daily`). Each fired Run and its next timer commit together in one transaction,
     /// keyed by `<workflow>/<due time>` with payload `{ scheduledAt }`.
     ///
-    /// Returns the newly started Run ids, which have already been passed to [`WorkflowHost::wake`].
+    /// Returns the newly started Run ids. Those not queued behind a Workflow `concurrency` cap have
+    /// already been passed to [`WorkflowHost::wake`]; queued Runs are woken once a slot frees up.
     pub async fn fire_due_triggers(
         &self,
         enabled: bool,

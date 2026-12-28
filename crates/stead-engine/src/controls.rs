@@ -321,7 +321,7 @@ pub(crate) fn cancel_run<S: JournalStore>(
     });
     run.resumes = 0;
     remove_run_call_timers(tx, &run.id, false)?;
-    let mut wake = release_run_pools(tx, &run.id)?;
+    let mut wake = release_run_pools(tx, &run.id, false)?;
     mark_running(tx, run)?;
     if over {
         merge_wake(&mut wake, finish_run(tx, run, now)?);
@@ -342,7 +342,7 @@ pub(crate) fn finish_run<S: JournalStore>(
     now: i64,
 ) -> Result<Vec<RunId>, S::Error> {
     remove_run_call_timers(tx, &run.id, false)?;
-    let mut wake = release_run_pools(tx, &run.id)?;
+    let mut wake = release_run_pools(tx, &run.id, false)?;
     merge_wake(
         &mut wake,
         release_run_concurrency(tx, &run.workflow, &run.id, false)?,
