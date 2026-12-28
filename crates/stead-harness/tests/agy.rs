@@ -8390,33 +8390,7 @@ fn idle_subagent_completes_with_response_and_is_not_stopped_later() {
 }
 
 fn start_nested_idle_session(temp: &home::Home) -> (AgyAdapter, AgyReader) {
-    let start = json!({ "Role": "W", "Prompt": "Go" });
-    let reader = temp.reader();
-    let (mut adapter, _) = open_session("1.6.4", None, "parent");
-    feed_live_tool(
-        &mut adapter,
-        "parent",
-        "call",
-        "invoke_subagent",
-        &start,
-        "",
-    );
-    let _ = drain_events(&mut adapter);
-    append_steps(
-        temp,
-        "parent",
-        &tool_steps("invoke_subagent", &start, &started_output("child")),
-    );
-    append_steps(temp, "child", &[message_step("parent", "Go")]);
-    append_steps(
-        temp,
-        "child",
-        &tool_steps("invoke_subagent", &start, &started_output("nested")),
-    );
-    assert_eq!(
-        poll_and_restore(&mut adapter, &reader),
-        ["child started", "nested started"]
-    );
+    let (mut adapter, reader) = session_with_nested(temp, true);
     append_steps(temp, "child", &[idle_report_step("nested", "NESTED-1")]);
     assert_eq!(
         poll_and_restore(&mut adapter, &reader),

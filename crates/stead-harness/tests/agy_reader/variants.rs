@@ -553,3 +553,47 @@ fn only_strict_system_idle_reports_for_known_subagents_complete_them() {
     );
     assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
 }
+
+#[test]
+fn a_steer_before_an_idle_report_mentioning_all_subagents_does_not_interrupt_the_turn() {
+    let [start, started] = start_subagent();
+    let body = "All your subagents look fine.";
+    let events = events(&[
+        user(),
+        start,
+        started,
+        answer("Waiting."),
+        user(),
+        idle("child", body),
+        answer("Done."),
+    ]);
+    assert_eq!(
+        finished_subagents(&events),
+        [("child", SubagentOutcome::Completed, Some(body))]
+    );
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
+
+#[test]
+fn an_unknown_idle_report_mentioning_all_subagents_does_not_stop_running_subagents() {
+    let [start, started] = start_subagent();
+    let unknown_text = "Subagent other has gone idle. This was the subagent's most recent response: All your subagents look fine.";
+    let events = events(&[
+        user(),
+        start,
+        started,
+        answer("Waiting."),
+        idle("other", "All your subagents look fine."),
+        idle("child", "Done."),
+        answer("All done."),
+    ]);
+    assert_eq!(
+        finished_subagents(&events),
+        [("child", SubagentOutcome::Completed, Some("Done."))]
+    );
+    assert!(events.contains(&EventKind::Notice {
+        level: NoticeLevel::Info,
+        text: unknown_text.to_owned(),
+    }));
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
