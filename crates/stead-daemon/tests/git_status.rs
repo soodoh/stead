@@ -15,10 +15,10 @@ use std::time::Duration;
 use common::{Home, next_event, outcome, wait_for};
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::WriteTx;
-use stead_daemon::git_status;
+use stead_daemon::git_status::{self, StatusIntervals};
 use stead_daemon::profile::Profiles;
 use stead_daemon::projects::git::{self, RepoStatus, ResolveError};
-use stead_daemon::serve::Options;
+use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::{Requests, SteadyRequests};
 use stead_protocol::Timestamp;
 use stead_protocol::git_status::{
@@ -321,6 +321,19 @@ fn configure(home: &Home, text: &str) {
     fs::rename(unfinished, config.join("steady.toml")).unwrap();
 }
 
+/// The tests' options, with status refreshes short enough that no test waits out the default
+/// cadence.
+fn polling_options(home: &Home) -> Options {
+    Options {
+        requests: Arc::new(SteadyRequests),
+        status_intervals: StatusIntervals {
+            viewed: Duration::from_millis(50),
+            unviewed: Duration::from_millis(100),
+        },
+        ..home.options()
+    }
+}
+
 fn request_ok(client: &Client, body: RequestBody) -> ResponseBody {
     let id = client.request(body);
     match outcome(client, id) {
@@ -397,6 +410,17 @@ fn ts(secs: i64) -> Timestamp {
 }
 
 #[test]
+fn options_default_to_the_production_status_intervals() {
+    assert_eq!(
+        Options::default().status_intervals,
+        StatusIntervals {
+            viewed: Duration::from_secs(1),
+            unviewed: Duration::from_secs(5),
+        }
+    );
+}
+
+#[test]
 fn project_and_thread_publish_git_status_preserve_pr_badge_and_clean_up() {
     let home = Home::new();
     let tmp = TempDir::new("seam1-status");
@@ -419,7 +443,7 @@ fn project_and_thread_publish_git_status_preserve_pr_badge_and_clean_up() {
     });
     let _steady = home.start(Options {
         requests: Arc::clone(&badge_hook) as Arc<dyn Requests>,
-        ..home.options()
+        ..polling_options(&home)
     });
     let (client, _) = home.connect();
     let index = subscribe_index(&client);
@@ -485,132 +509,176 @@ fn project_and_thread_publish_git_status_preserve_pr_badge_and_clean_up() {
     });
 }
 
-#[test]
-fn git_fetch_runs_only_while_viewed_and_stops_on_close_and_disconnect() {
-    let home = Home::new();
-    configure(&home, "[git]\nfetch_interval = \"1s\"\n");
-    let tmp = TempDir::new("seam1-fetch");
-    let (_bare, seed, work) = init_bare_and_clone(tmp.path());
-    let fetch_head = work.join(".git/FETCH_HEAD");
-    assert!(!fetch_head.exists());
+/// A Steady that fetches every second, with a Project whose clone is in sync with its remote
+/// and has never been fetched.
+struct FetchWorld {
+    client: Client,
+    steady: RunningSteady,
+    index: SubscriptionId,
+    project_id: ProjectId,
+    seed: PathBuf,
+    work: PathBuf,
+    home: Home,
+    _tmp: TempDir,
+}
 
-    let steady = home.start(Options {
-        requests: Arc::new(SteadyRequests),
-        ..home.options()
-    });
-    let (client, _) = home.connect();
-    let index = subscribe_index(&client);
+impl FetchWorld {
+    fn new(label: &str) -> Self {
+        let home = Home::new();
+        configure(&home, "[git]\nfetch_interval = \"1s\"\n");
+        let tmp = TempDir::new(label);
+        let (_bare, seed, work) = init_bare_and_clone(tmp.path());
 
-    let project_id = add_project(&client, &work);
-    let project_view = ViewedObject::Project {
-        project_id: project_id.clone(),
-    };
-    wait_git_status(&client, index, project_id.as_str(), |s| {
-        s.branch.as_deref() == Some("main") && s.behind == Some(0)
-    });
+        let steady = home.start(polling_options(&home));
+        let (client, _) = home.connect();
+        let index = subscribe_index(&client);
 
-    // 1. No View open: pushing to the bare remote must not trigger git fetch.
-    let commit1 = push_commit(&seed, "c1.txt");
-    thread::sleep(Duration::from_millis(1_800));
-    assert_eq!(
-        read_git_status(&client, index, project_id.as_str())
+        let project_id = add_project(&client, &work);
+        wait_git_status(&client, index, project_id.as_str(), |s| {
+            s.branch.as_deref() == Some("main") && s.behind == Some(0)
+        });
+        assert!(!work.join(".git/FETCH_HEAD").exists());
+
+        Self {
+            client,
+            steady,
+            index,
+            project_id,
+            seed,
+            work,
+            home,
+            _tmp: tmp,
+        }
+    }
+
+    fn behind(&self, key: &str) -> Option<u64> {
+        read_git_status(&self.client, self.index, key)
             .unwrap()
-            .behind,
-        Some(0)
-    );
-    assert!(
-        !fetch_head.exists(),
-        "git fetch must not run while unviewed"
-    );
+            .behind
+    }
 
-    // 2. Viewing an unrelated page still must not trigger git fetch.
+    fn wait_behind(&self, key: &str, behind: u64) {
+        wait_git_status(&self.client, self.index, key, |s| s.behind == Some(behind));
+    }
+
+    fn fetched(&self) -> bool {
+        self.work.join(".git/FETCH_HEAD").exists()
+    }
+
+    fn remote_head(&self) -> String {
+        run_git(&self.work, &["rev-parse", "origin/main"])
+    }
+}
+
+fn view(client: &Client, object: ViewedObject, focused: bool) {
     let noted = request_ok(
-        &client,
+        client,
         RequestBody::ViewActivity {
-            object: ViewedObject::Page { page: Page::Usage },
-            focused: true,
+            object,
+            focused,
             last_input: ts(1_700_000_000),
         },
     );
     assert_eq!(noted, ResponseBody::ViewActivityNoted);
-    thread::sleep(Duration::from_millis(1_300));
-    assert!(!fetch_head.exists(), "viewing a Page must not fetch repos");
+}
 
-    // 3. Viewing the Project (even unfocused) triggers fetch immediately and periodically.
-    request_ok(
-        &client,
-        RequestBody::ViewActivity {
-            object: project_view.clone(),
-            focused: false,
-            last_input: ts(1_700_000_000),
-        },
+#[test]
+fn git_fetch_does_not_run_while_unviewed() {
+    let world = FetchWorld::new("seam1-unviewed");
+
+    push_commit(&world.seed, "c1.txt");
+    thread::sleep(Duration::from_millis(1_800));
+    assert_eq!(world.behind(world.project_id.as_str()), Some(0));
+    assert!(!world.fetched(), "git fetch must not run while unviewed");
+}
+
+#[test]
+fn git_fetch_does_not_run_while_only_an_unrelated_page_is_viewed() {
+    let world = FetchWorld::new("seam1-page");
+
+    push_commit(&world.seed, "c1.txt");
+    view(
+        &world.client,
+        ViewedObject::Page { page: Page::Usage },
+        true,
     );
-    assert!(steady.view_activity().is_viewed(&project_view));
-    assert!(!steady.view_activity().is_focused(&project_view));
-    wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(1));
-    assert_eq!(run_git(&work, &["rev-parse", "origin/main"]), commit1);
+    thread::sleep(Duration::from_millis(1_300));
+    assert!(!world.fetched(), "viewing a Page must not fetch repos");
+}
 
-    let commit2 = push_commit(&seed, "c2.txt");
-    wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(2));
-    assert_eq!(run_git(&work, &["rev-parse", "origin/main"]), commit2);
+#[test]
+fn git_fetch_runs_while_a_project_is_viewed_and_stops_on_close() {
+    let world = FetchWorld::new("seam1-project-view");
+    let project = world.project_id.as_str();
+    let project_view = ViewedObject::Project {
+        project_id: world.project_id.clone(),
+    };
 
-    // 4. Closing the Project View stops fetching.
+    // Viewing the Project (even unfocused) triggers fetch immediately and periodically.
+    let commit1 = push_commit(&world.seed, "c1.txt");
+    view(&world.client, project_view.clone(), false);
+    assert!(world.steady.view_activity().is_viewed(&project_view));
+    assert!(!world.steady.view_activity().is_focused(&project_view));
+    world.wait_behind(project, 1);
+    assert_eq!(world.remote_head(), commit1);
+
+    let commit2 = push_commit(&world.seed, "c2.txt");
+    world.wait_behind(project, 2);
+    assert_eq!(world.remote_head(), commit2);
+
+    // Closing the Project View stops fetching.
     assert_eq!(
         request_ok(
-            &client,
+            &world.client,
             RequestBody::ViewClose {
                 object: project_view.clone(),
             },
         ),
         ResponseBody::ViewClosed
     );
-    assert!(!steady.view_activity().is_viewed(&project_view));
-    let _commit3 = push_commit(&seed, "c3.txt");
+    assert!(!world.steady.view_activity().is_viewed(&project_view));
+    let commit3 = push_commit(&world.seed, "c3.txt");
     thread::sleep(Duration::from_millis(2_200));
-    assert_eq!(
-        read_git_status(&client, index, project_id.as_str())
-            .unwrap()
-            .behind,
-        Some(2)
-    );
-    assert_eq!(run_git(&work, &["rev-parse", "origin/main"]), commit2);
+    assert_eq!(world.behind(project), Some(2));
+    assert_eq!(world.remote_head(), commit2);
 
-    // 5. A second client viewing a Thread fetches the shared repo; dropping it stops fetching.
-    let thread_id = create_thread(&client, &work);
+    // Viewing it again resumes fetching.
+    view(&world.client, project_view, false);
+    world.wait_behind(project, 3);
+    assert_eq!(world.remote_head(), commit3);
+}
+
+#[test]
+fn git_fetch_runs_while_a_thread_is_viewed_and_stops_on_disconnect() {
+    let world = FetchWorld::new("seam1-thread-view");
+    let project = world.project_id.as_str();
+    let thread_id = create_thread(&world.client, &world.work);
+    let thread = thread_id.as_str();
     let thread_view = ViewedObject::Thread {
         thread_id: thread_id.clone(),
     };
-    let (client_b, _) = home.connect();
-    request_ok(
-        &client_b,
-        RequestBody::ViewActivity {
-            object: thread_view.clone(),
-            focused: true,
-            last_input: ts(1_700_000_000),
-        },
-    );
-    assert!(steady.view_activity().is_focused_and_active(
+
+    // A second client viewing a Thread fetches the shared repo; dropping it stops fetching.
+    let commit1 = push_commit(&world.seed, "c1.txt");
+    let (client_b, _) = world.home.connect();
+    view(&client_b, thread_view.clone(), true);
+    assert!(world.steady.view_activity().is_focused_and_active(
         &thread_view,
         ts(1_700_000_030),
         Duration::from_secs(120)
     ));
-    wait_git_status(&client, index, thread_id.as_str(), |s| s.behind == Some(3));
-    wait_git_status(&client, index, project_id.as_str(), |s| s.behind == Some(3));
-    let commit3 = run_git(&work, &["rev-parse", "origin/main"]);
+    world.wait_behind(thread, 1);
+    world.wait_behind(project, 1);
+    assert_eq!(world.remote_head(), commit1);
 
     drop(client_b);
     wait_for("disconnect clears Thread view", || {
-        (!steady.view_activity().is_viewed(&thread_view)).then_some(())
+        (!world.steady.view_activity().is_viewed(&thread_view)).then_some(())
     });
-    let _commit4 = push_commit(&seed, "c4.txt");
+    push_commit(&world.seed, "c2.txt");
     thread::sleep(Duration::from_millis(2_200));
-    assert_eq!(
-        read_git_status(&client, index, thread_id.as_str())
-            .unwrap()
-            .behind,
-        Some(3)
-    );
-    assert_eq!(run_git(&work, &["rev-parse", "origin/main"]), commit3);
+    assert_eq!(world.behind(thread), Some(1));
+    assert_eq!(world.remote_head(), commit1);
 }
 
 #[test]
@@ -620,10 +688,7 @@ fn hot_reloading_fetch_interval_wakes_periodic_fetch_without_restart() {
     let (_bare, seed, work) = init_bare_and_clone(tmp.path());
 
     // Default git.fetch_interval is 60s.
-    let _steady = home.start(Options {
-        requests: Arc::new(SteadyRequests),
-        ..home.options()
-    });
+    let _steady = home.start(polling_options(&home));
     let (client, _) = home.connect();
     let index = subscribe_index(&client);
     let project_id = add_project(&client, &work);
@@ -655,10 +720,7 @@ fn fetch_interval_overflowing_instant_does_not_loop() {
     let tmp = TempDir::new("seam1-overflow");
     let (_bare, seed, work) = init_bare_and_clone(tmp.path());
 
-    let _steady = home.start(Options {
-        requests: Arc::new(SteadyRequests),
-        ..home.options()
-    });
+    let _steady = home.start(polling_options(&home));
     let (client, _) = home.connect();
     let index = subscribe_index(&client);
     let project_id = add_project(&client, &work);
@@ -746,10 +808,7 @@ fn multi_remote_viewed_project_and_worktree_thread_fetch_both_remotes() {
         ],
     );
 
-    let _steady = home.start(Options {
-        requests: Arc::new(SteadyRequests),
-        ..home.options()
-    });
+    let _steady = home.start(polling_options(&home));
     let (client, _) = home.connect();
     let index = subscribe_index(&client);
     let project_id = add_project(&client, &work);
@@ -801,10 +860,7 @@ fn viewing_non_git_thread_recovers_after_git_init() {
     let plain = tmp.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
 
-    let _steady = home.start(Options {
-        requests: Arc::new(SteadyRequests),
-        ..home.options()
-    });
+    let _steady = home.start(polling_options(&home));
     let (client, _) = home.connect();
     let index = subscribe_index(&client);
     let thread_id = create_thread(&client, &plain);
