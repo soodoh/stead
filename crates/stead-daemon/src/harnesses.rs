@@ -25,6 +25,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::connections::Clock;
 use crate::database::{Database, holders, outbox};
+use crate::mcp::McpServer;
 use crate::paths::Paths;
 use crate::profile::ProfileSource;
 use crate::upgrade::Upgrader;
@@ -63,6 +64,8 @@ pub struct Context {
     pub upgrader: Arc<Upgrader>,
     /// Makes a missing Worktree again before a Turn starts there.
     pub worktrees: Arc<Worktrees>,
+    /// Steady's caller-bound MCP server.
+    pub mcp: Arc<McpServer>,
 }
 
 #[cfg(test)]
@@ -93,6 +96,7 @@ impl Context {
             profiles,
             upgrader,
             worktrees: Arc::new(worktrees.unwrap()),
+            mcp: Arc::new(McpServer::v1()),
         }
     }
 }
@@ -252,7 +256,7 @@ impl Supervisor {
                 },
                 Event::SettingsChanged => {
                     for runner in self.runners.values() {
-                        runner.control.nudge();
+                        runner.control.settings_changed();
                     }
                 }
                 Event::ThreadDeleted(thread_id) => self.end_deleted(thread_id),

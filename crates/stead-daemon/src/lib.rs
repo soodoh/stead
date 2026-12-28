@@ -29,6 +29,7 @@
 //! - [`upgrade`]: replacing this Steady with another in place;
 //! - [`model_options`]: which model options a Harness has, and what they can be set to;
 //! - [`mapper`]: Harness events mapped into Thread log entries;
+//! - [`mcp`]: Steady's caller-bound MCP server, tool registry, call policy and link frames;
 //! - [`prices`]: the bundled model price table;
 //! - [`t3_store`]: T3 Code's store, read for Migration's metadata overlay;
 //! - [`logging`]: JSON-lines logs rotated by size;
@@ -48,6 +49,7 @@ pub mod listener;
 pub mod lock;
 pub mod logging;
 pub mod mapper;
+pub mod mcp;
 pub mod model_options;
 pub mod needs_you;
 pub mod paths;

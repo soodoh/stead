@@ -261,7 +261,7 @@ impl E2e {
     }
 
     /// Starts a detached `steady hold --pty` Terminal holder inside this isolated `STEAD_HOME`
-    /// and connects to it over holder protocol v0.
+    /// and connects to it over holder protocol v1.
     pub fn spawn_pty_holder(
         &self,
         id: &str,
@@ -385,10 +385,10 @@ impl Drop for E2e {
     }
 }
 
-/// Holder protocol v0 frame limit (16 MiB).
+/// Holder protocol v1 frame limit (16 MiB).
 const MAX_HOLDER_FRAME_LEN: usize = 16 * 1024 * 1024;
 
-// Client-to-holder message tags (holder protocol v0).
+// Client-to-holder message tags (holder protocol v1).
 const TAG_HELLO: u8 = 0;
 const TAG_READ_FROM: u8 = 1;
 const TAG_ACKNOWLEDGE: u8 = 2;
@@ -396,7 +396,7 @@ const TAG_WRITE_INPUT: u8 = 3;
 const TAG_ATTACH: u8 = 7;
 const TAG_RESIZE: u8 = 8;
 
-// Holder-to-client message tags (holder protocol v0).
+// Holder-to-client message tags (holder protocol v1).
 const TAG_WELCOME: u8 = 0;
 const TAG_RECORD: u8 = 2;
 const TAG_SNAPSHOT: u8 = 6;
@@ -417,7 +417,7 @@ pub enum HolderExit {
     Signal(i32),
 }
 
-/// Message received from a [`PtyHolder`] over holder protocol v0.
+/// Message received from a [`PtyHolder`] over holder protocol v1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HolderEvent {
     Snapshot {
@@ -433,7 +433,7 @@ pub enum HolderEvent {
     },
 }
 
-/// A real detached `steady hold --pty` Terminal holder driven over holder protocol v0.
+/// A real detached `steady hold --pty` Terminal holder driven over holder protocol v1.
 pub struct PtyHolder {
     pid: i32,
     socket: PathBuf,
@@ -626,8 +626,8 @@ fn set_read_timeout(stream: &UnixStream, timeout: Duration) {
 fn connect_holder(socket: &Path) -> UnixStream {
     let mut stream = UnixStream::connect(socket).expect("connect to holder socket");
     set_read_timeout(&stream, PATIENCE);
-    // Hello: protocol_version = 0 (u32), role = Steady (0u8).
-    send_holder_frame(&mut stream, TAG_HELLO, &[0, 0, 0, 0, 0]);
+    // Hello: protocol_version = 1 (u32), role = Steady (0u8).
+    send_holder_frame(&mut stream, TAG_HELLO, &[0, 0, 0, 1, 0]);
     let mut len_buf = [0; 4];
     stream.read_exact(&mut len_buf).unwrap();
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -643,7 +643,7 @@ fn connect_holder(socket: &Path) -> UnixStream {
         frame[0]
     );
     let version = u32::from_be_bytes(frame[1..5].try_into().unwrap());
-    assert_eq!(version, 0, "expected holder protocol v0, got v{version}");
+    assert_eq!(version, 1, "expected holder protocol v1, got v{version}");
     stream
 }
 

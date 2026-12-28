@@ -29,6 +29,7 @@ use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads, un
 use crate::harnesses::adapter;
 use crate::harnesses::can_resume;
 use crate::harnesses::replacement::RunsWith;
+use crate::mcp::policy::access_rank;
 use crate::model_options::{self, Chosen, Defaults, EFFORT, LeftOut, ModelOptions};
 use crate::profile::{HarnessProfile, IMPLICIT_CLAUDE, ProfileError, Profiles};
 use crate::settings::Warning;
@@ -513,16 +514,6 @@ fn own_changes(
         commands.push(CommandBody::SetPlanMode { enabled });
     }
     commands
-}
-
-/// How permissive an access level is, from most restricted to unrestricted.
-fn access_rank(level: AccessLevel) -> u8 {
-    match level {
-        AccessLevel::Supervised => 0,
-        AccessLevel::AutoAcceptEdits => 1,
-        AccessLevel::Auto => 2,
-        AccessLevel::FullAccess => 3,
-    }
 }
 
 /// Gives the Harness profile `from` its new slug `to` on every Thread that runs under it, and
