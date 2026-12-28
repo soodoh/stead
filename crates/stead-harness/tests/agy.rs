@@ -6035,6 +6035,187 @@ fn a_nested_subagent_messaged_before_its_start_was_read_is_stopped_once() {
     }
 }
 
+/// The parent resumes `nested` in the Turn after an interrupt, which ends its earlier run once.
+#[test]
+fn a_nested_subagent_that_the_parent_resumes_after_an_interrupt_keeps_its_answer() {
+    let more = json!({ "Recipient": "nested", "Message": "More" });
+    let send_steps = tool_steps("send_message", &more, "Sent.");
+    // Polls know that `nested` runs when it is interrupted, or only the transcript says so later.
+    for (is_known, child_answered, same_poll, is_live) in all_cases() {
+        for answers in [false, true] {
+            let case = format!(
+                "known {is_known}, child answered {child_answered}, same poll {same_poll}, \
+                 live {is_live}, answers {answers}"
+            );
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = if is_known {
+                session_with_nested(&temp, true)
+            } else {
+                session_with_nested_stopped_first(&temp, &more)
+            };
+            if child_answered {
+                append_steps(&temp, "parent", &[message_step("child", "Bye")]);
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["child completed: Bye"],
+                    "{case}"
+                );
+            }
+            let stopped: &[&str] = if child_answered {
+                &["nested stopped"]
+            } else {
+                &["nested stopped", "child stopped"]
+            };
+            let mut late = stopped;
+            if is_known {
+                let told = LiveStop::Interrupt.feed(&mut adapter, "stop");
+                assert_eq!(told, stopped, "{case}");
+                late = &[];
+            } else {
+                append_steps(&temp, "parent", &send_steps);
+            }
+            send_prompt(&mut adapter, "next", "Go on");
+            let _ = drain_events(&mut adapter);
+            append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+            if !same_poll {
+                assert_eq!(poll_and_restore(&mut adapter, &reader), late, "{case}");
+                late = &[];
+            }
+
+            // The new run starts one of its own.
+            if is_live {
+                feed_live_tool(
+                    &mut adapter,
+                    "parent",
+                    "again",
+                    "send_message",
+                    &more,
+                    "Sent.",
+                );
+                let _ = drain_events(&mut adapter);
+            } else {
+                feed_live_text(&mut adapter, "parent", 40);
+            }
+            append_steps(&temp, "parent", &send_steps);
+            assert_eq!(poll_and_restore(&mut adapter, &reader), late, "{case}");
+            let start = json!({ "Role": "W", "Prompt": "Go" });
+            let start_steps = tool_steps("invoke_subagent", &start, &started_output("deepest"));
+            append_steps(&temp, "nested", &start_steps);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["deepest started"],
+                "{case}"
+            );
+
+            if !answers {
+                assert_eq!(
+                    LiveStop::KillAll.feed(&mut adapter, "kill"),
+                    ["deepest stopped", "nested stopped"],
+                    "{case}"
+                );
+                append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+                // `nested` had started it before the stop.
+                let late_steps = tool_steps("invoke_subagent", &start, &started_output("late"));
+                append_steps(&temp, "nested", &late_steps);
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["late started", "late stopped"],
+                    "{case}"
+                );
+                continue;
+            }
+            append_steps(&temp, "child", &[message_step("nested", "New")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["nested completed: New"],
+                "{case}"
+            );
+            append_steps(&temp, "nested", &[message_step("deepest", "Deep")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["deepest completed: Deep"],
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Only a transcript says that `nested`, which the parent resumed after an interrupt, is stopped
+/// again: `child` kills it, or the parent kills `child` after `nested` answered.
+#[test]
+fn a_transcript_stop_of_a_resumed_nested_subagent_ends_what_it_started() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    for by_child in [false, true] {
+        let case = format!("by child {by_child}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        assert_eq!(
+            LiveStop::Interrupt.feed(&mut adapter, "stop"),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        send_prompt(&mut adapter, "next", "Go on");
+        let _ = drain_events(&mut adapter);
+        append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+        for id in ["nested", "child"] {
+            let more = json!({ "Recipient": id, "Message": "More" });
+            feed_live_tool(&mut adapter, "parent", id, "send_message", &more, "Sent.");
+            append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
+        }
+        let _ = drain_events(&mut adapter);
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+
+        let expected: &[&str] = if by_child {
+            let kill = tool_steps("manage_subagents", &kill_nested, "Killed.");
+            append_steps(&temp, "child", &kill);
+            &["late started", "late stopped", "nested stopped"]
+        } else {
+            append_steps(&temp, "child", &[message_step("nested", "New")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["nested completed: New"]
+            );
+            append_steps(&temp, "parent", &LiveStop::Kill.steps());
+            feed_live_text(&mut adapter, "parent", 40);
+            &["late started", "late stopped", "child stopped"]
+        };
+        let late_steps = tool_steps("invoke_subagent", &start, &started_output("late"));
+        append_steps(&temp, "nested", &late_steps);
+        assert_eq!(poll_and_restore(&mut adapter, &reader), expected, "{case}");
+    }
+}
+
+/// Every combination of four conditions.
+fn all_cases() -> impl Iterator<Item = (bool, bool, bool, bool)> {
+    (0..16).map(|bits| (bits & 1 > 0, bits & 2 > 0, bits & 4 > 0, bits & 8 > 0))
+}
+
+/// Polls a session whose `child` started `nested`, after live output reported the parent's message
+/// `more` to `nested` and an interrupt.
+fn session_with_nested_stopped_first(temp: &home::Home, more: &Value) -> (AgyAdapter, AgyReader) {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    for (id, name, input) in [
+        ("call", "invoke_subagent", &start),
+        ("send", "send_message", more),
+    ] {
+        feed_live_tool(&mut adapter, "parent", id, name, input, "");
+    }
+    let _ = drain_events(&mut adapter);
+    assert_eq!(LiveStop::Interrupt.feed(&mut adapter, "stop"), [""; 0]);
+    let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+    append_steps(temp, "parent", &start_steps);
+    let nested_steps = tool_steps("invoke_subagent", &start, &started_output("nested"));
+    append_steps(temp, "child", &nested_steps);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child started", "nested started"]
+    );
+    (adapter, reader)
+}
+
 /// `child` kills `nested`, which the parent messaged, before the parent kills `child`. One poll
 /// reads both transcripts, the parent's first. No poll had read of either Subagent when live output
 /// reported the parent's kill.

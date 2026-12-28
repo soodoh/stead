@@ -10,14 +10,9 @@
 			"first_access": null,
 			"session_id": "00000000-0000-4000-8000-000000000020",
 			"fork": null,
-			"phase": {
-				"type": "ready"
-			},
+			"phase": { "type": "ready" },
 			"connection": {
-				"lines": {
-					"text": "",
-					"rest": []
-				},
+				"lines": { "text": "", "rest": [] },
 				"requests_sent": 4,
 				"pending": {}
 			},
@@ -25,11 +20,7 @@
 				"name": "Antigravity ACP Server",
 				"version": "1.6.4",
 				"reopens": "resume",
-				"takes": {
-					"image": true,
-					"audio": false,
-					"embedded_context": false
-				},
+				"takes": { "image": true, "audio": false, "embedded_context": false },
 				"forks": true,
 				"renames": false,
 				"takes_instructions": false,
@@ -71,10 +62,7 @@
 			"requests_opened": 0,
 			"process_id": "c-prompt",
 			"config": {
-				"mode": {
-					"option_id": null,
-					"current": "default"
-				},
+				"mode": { "option_id": null, "current": "default" },
 				"modes": ["default", "accept-edits", "plan"],
 				"requested_mode": null,
 				"normal_mode": "default",
@@ -84,17 +72,9 @@
 				"reported_mode": ["supervised", false],
 				"reported_model": null
 			},
-			"cursors": {
-				"timeline": [],
-				"cursors": [],
-				"keeps_all": false
-			},
-			"plans": {
-				"plans": []
-			},
-			"subagents": {
-				"children": {}
-			},
+			"cursors": { "timeline": [], "cursors": [], "keeps_all": false },
+			"plans": { "plans": [] },
+			"subagents": { "children": {} },
 			"background": null,
 			"commands": [],
 			"title": null,
@@ -116,28 +96,37 @@
 			],
 			"outputs": []
 		},
-		"version_notice": {
-			"checked": true
+		"version_notice": { "checked": true },
+		"subagent_cursors": {
+			"00000000-0000-4000-8000-000000000021": {
+				"kind": "agy_step_index",
+				"value": "2"
+			}
 		},
-		"subagent_cursors": {},
-		"parent_cursor": {
-			"kind": "agy_step_index",
-			"value": "2"
-		},
+		"parent_cursor": { "kind": "agy_step_index", "value": "2" },
 		"highest_parent_step": 2,
-		"active_subagents": ["00000000-0000-4000-8000-000000000021"],
-		"started_subagents": ["00000000-0000-4000-8000-000000000021"],
+		"active_subagents": [
+			"00000000-0000-4000-8000-000000000021",
+			"00000000-0000-4000-8000-000000000022"
+		],
+		"started_subagents": [
+			"00000000-0000-4000-8000-000000000021",
+			"00000000-0000-4000-8000-000000000022"
+		],
 		"running_subagents": [],
 		"running_nested": [],
 		"subagent_parents": {
-			"00000000-0000-4000-8000-000000000021": "00000000-0000-4000-8000-000000000020"
+			"00000000-0000-4000-8000-000000000021": "00000000-0000-4000-8000-000000000020",
+			"00000000-0000-4000-8000-000000000022": "00000000-0000-4000-8000-000000000021"
 		},
-		"suppress_nested_completed": [],
+		"suppress_nested_completed": ["00000000-0000-4000-8000-000000000022"],
+		"resumed_nested": [],
 		"unread_live": [
 			{
 				"call": null,
 				"prompt": "quickly",
-				"stopped": []
+				"stopped": [],
+				"stopped_nested": []
 			},
 			{
 				"call": null,
