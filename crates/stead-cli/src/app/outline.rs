@@ -28,6 +28,8 @@ pub struct Outline {
     /// The keys that act on the whole page, for the bottom line after the ones of what is
     /// selected.
     pub hints: Vec<Hint>,
+    /// The row that a click selected, and where it keeps to.
+    pub held: Option<Held>,
     /// Whether the screen is narrow. The tabs' names are the short ones then, and the detail
     /// isn't under its row but in a [`Sheet`].
     pub is_narrow: bool,
@@ -103,6 +105,16 @@ pub enum Target {
     Group(String),
     /// The row with this id.
     Row(String),
+}
+
+/// A row that a click selected. While it is selected, its title keeps to the line of the screen
+/// that it was clicked on, so that a second click there is on it too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// The row's id.
+    pub row: String,
+    /// The screen's line, from 0 at its top.
+    pub line: u16,
 }
 
 /// A part of the page that can be clicked.
@@ -221,8 +233,15 @@ impl Outline {
         (count > 1).then(|| Outcome::Tab((tab + by).rem_euclid(count).unsigned_abs()))
     }
 
-    /// Takes a click. A first one on a row selects it, and one on the selected row opens it.
-    pub fn click(&self, selection: &mut Option<Target>, part: Part) -> Option<Outcome> {
+    /// Takes a click on a part that was drawn on the screen's line `line`. A first one on a row
+    /// selects it and holds it there, and one on the selected row opens it.
+    pub fn click(
+        &self,
+        selection: &mut Option<Target>,
+        held: &mut Option<Held>,
+        part: Part,
+        line: u16,
+    ) -> Option<Outcome> {
         match part {
             Part::Tab(tab) => (tab != self.tab).then_some(Outcome::Tab(tab)),
             Part::FilterBar => Some(Outcome::Filter),
@@ -233,6 +252,7 @@ impl Outline {
                     return Some(Outcome::Open(id));
                 }
                 *selection = Some(target);
+                *held = Some(Held { row: id, line });
                 None
             }
         }

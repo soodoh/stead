@@ -24,7 +24,7 @@ use stead_protocol::settings::{SettingsRevision, SettingsStatus};
 use stead_protocol::terminal::TerminalId;
 use toml_edit::Document;
 
-use super::outline::{Outline, TabLabel, Target};
+use super::outline::{Held, Outline, TabLabel, Target};
 use super::{App, ConnectionState, Effect, Memory, Popup, ViewState};
 use crate::config::value::{item_to_json, lookup_json};
 use crate::config::{self, ClientState, Config, ProjectKey, Revision, View};
@@ -212,6 +212,8 @@ pub(crate) struct Settings {
     forms: u64,
     /// What is selected in the settings over the conversation.
     over_conversation: Option<Target>,
+    /// The row that a click selected there, until the keys move on from it.
+    held_over_conversation: Option<Held>,
     /// What `sections` was built for: the tab, and the path of the open Project.
     built_for: Option<(SettingsTab, Option<String>)>,
     sections: Vec<Section>,
@@ -244,6 +246,7 @@ impl Default for Settings {
             writing: None,
             forms: 0,
             over_conversation: None,
+            held_over_conversation: None,
             built_for: None,
             sections: Vec::new(),
         }
@@ -412,6 +415,7 @@ impl ViewState<'_> {
     pub(crate) fn conversation_settings(&self) -> Outline {
         let mut outline = Outline {
             groups: self.setting_groups(),
+            held: self.settings.held_over_conversation.clone(),
             ..Outline::default()
         };
         let selection = self.settings.over_conversation.as_ref();
@@ -702,6 +706,7 @@ impl App {
     pub(super) fn open_conversation_settings(&mut self) {
         if self.view().is_thread() {
             self.settings.over_conversation = None;
+            self.settings.held_over_conversation = None;
             self.open_popup(Popup::ConversationSettings);
         }
     }

@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::request::{Page, RequestBody, ViewedObject};
 
 use super::filter_bar::{Filter, FilterBar, FilterOption};
-use super::outline::{Group, Hint, Move, Outcome, Outline, Part, Sheet, TabLabel, Target};
+use super::outline::{Group, Held, Hint, Move, Outcome, Outline, Part, Sheet, TabLabel, Target};
 use super::{App, Effect, Focus, Memory, Popup, ViewState};
 use crate::config::{ClientState, Filters, View};
 use crate::keymap::{Action, Context};
@@ -27,6 +27,9 @@ const NOT_BUILT: &str = "This page isn't built yet.";
 pub(crate) struct PageState {
     /// What the user moved to.
     pub(crate) selection: Option<Target>,
+    /// The row that a click selected, until the keys, the wheel, the search or the filters move
+    /// on from it.
+    held: Option<Held>,
     /// The row that a page route led to. Until the user folds or filters something, it shows
     /// whatever is folded or filtered.
     shown_record: Option<String>,
@@ -156,12 +159,14 @@ impl ViewState<'_> {
 
     /// The outline page that is open, if the View is one.
     pub(crate) fn outline(&self, is_narrow: bool) -> Option<Outline> {
-        match self.view? {
-            View::Thread { .. } => None,
-            View::NeedsYou => Some(self.needs_you()),
-            View::Settings => Some(self.settings_page()),
-            view => Some(self.page(view.page()?, is_narrow)),
-        }
+        let mut outline = match self.view? {
+            View::Thread { .. } => return None,
+            View::NeedsYou => self.needs_you(),
+            View::Settings => self.settings_page(),
+            view => self.page(view.page()?, is_narrow),
+        };
+        outline.held.clone_from(&self.page_state.held);
+        Some(outline)
     }
 
     /// The tab that is open, on a page that has any.
@@ -245,6 +250,7 @@ impl ViewState<'_> {
             // It is among the page's.
             fold_hints: Vec::new(),
             hints: hints.into_iter().flatten().collect(),
+            held: None,
             is_narrow,
         }
     }
@@ -304,6 +310,7 @@ impl App {
             let id = record.row_id();
             self.page_state = PageState {
                 selection: Some(Target::Row(id.clone())),
+                held: None,
                 shown_record: Some(id.clone()),
                 sheet: render::is_narrow(self.size).then(|| OpenSheet::new(id)),
                 is_searching: false,
@@ -354,14 +361,25 @@ impl App {
     pub(super) fn move_on_page(&mut self, to: Move) {
         if let Some(page) = self.outline() {
             self.page_state.sheet = None;
+            self.page_state.held = None;
             page.go(&mut self.page_state.selection, to);
         }
     }
 
-    pub(super) fn click_page(&mut self, part: Part) -> Vec<Effect> {
+    /// Takes a click on the page, on the screen's line `line`.
+    pub(super) fn click_page(&mut self, part: Part, line: u16) -> Vec<Effect> {
         self.set_focus(Focus::Page);
         self.page_state.sheet = None;
-        self.on_page(|page, selection| page.click(selection, part.clone()))
+        let Some(page) = self.outline() else {
+            return Vec::new();
+        };
+        let PageState {
+            selection, held, ..
+        } = &mut self.page_state;
+        match page.click(selection, held, part, line) {
+            Some(outcome) => self.page_outcome(&page, outcome),
+            None => Vec::new(),
+        }
     }
 
     fn page_outcome(&mut self, page: &Outline, outcome: Outcome) -> Vec<Effect> {
@@ -451,6 +469,7 @@ impl App {
         };
         let mut filters = self.view().filters(tab);
         write(&mut filters.text);
+        self.page_state.held = None;
         // The rows follow at once, and the file once the user is done.
         Memory::Filtered { tab, filters }.apply(&mut self.state);
         self.unsaved_search = Some(tab);
@@ -520,6 +539,7 @@ impl App {
         let (offered, mut filters) = self.view().offered_filters();
         let (filter, option) = filter_options(&offered).nth(at)?;
         filter.toggle(&mut filters, &option.name);
+        self.page_state.held = None;
         Some(self.remember(Memory::Filtered { tab, filters }))
     }
 }
