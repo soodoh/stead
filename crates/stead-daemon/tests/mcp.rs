@@ -19,7 +19,7 @@ use common::claude::{FakeClaude, Follower, says};
 use common::{Home, PATIENCE, wait_for};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use stead_daemon::database::{harness_sessions, holders, threads};
+use stead_daemon::database::{harness_sessions, holders, outbox, threads};
 use stead_daemon::mcp::link::{ServerMessage, ShimMessage, decode_server_frame, encode_shim_frame};
 use stead_daemon::mcp::registry::fn_handler;
 use stead_daemon::mcp::result::{MAX_RESULT_BYTES, ToolResult};
@@ -1095,16 +1095,24 @@ fn link_frame_with_same_batch_disconnect_replays_on_reconnect() {
     thread.send("Start");
     thread.wait_for_turns(1);
 
-    let (socket, base_cursor) = steady
-        .database()
-        .read(|c| {
-            let holder = holders::of_thread(c, &thread.thread_id)?
-                .into_iter()
-                .next()
-                .expect("holder recorded");
-            Ok((holder.paths.socket, holder.cursor))
-        })
-        .unwrap();
+    // Wait for Record::InputWritten to be ingested before reading base_cursor and stopping Steady:
+    // the holder writes child stdin outside its lock, so child stdout and TurnFinished can commit
+    // first, and otherwise steady2 replays the unwritten Turn 1 prompt via WriteInput on reconnect.
+    let (socket, base_cursor) = wait_for("Turn 1 input to be recorded as written", || {
+        steady
+            .database()
+            .read(|c| {
+                if !outbox::unwritten(c, &thread.thread_id)?.is_empty() {
+                    return Ok(None);
+                }
+                let holder = holders::of_thread(c, &thread.thread_id)?
+                    .into_iter()
+                    .next()
+                    .expect("holder recorded");
+                Ok(Some((holder.paths.socket, holder.cursor)))
+            })
+            .ok()?
+    });
     let _thread_id = thread.stop_with(steady);
 
     // Stop the real holder cleanly and wait until it closes the connection (after unlinking its
