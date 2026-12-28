@@ -249,13 +249,9 @@ macro_rules! defects {
 }
 
 defects! {
-    /// <https://github.com/soodoh/stead/issues/813>: a nested Subagent that the session's own agent
-    /// messaged still counts as running after it answered. If one poll reads the message and an
-    /// earlier answer, the new run counts as finished instead.
-    MessagedNestedAnswer,
-    /// One poll reads a nested Subagent's start, a message to it from the session's own agent
-    /// while it still worked, and its answer. That looks the same as answering before the message,
-    /// so the adapter keeps the run as running (accepted in #813).
+    /// One poll reads a message to a nested Subagent from the session's own agent while it still
+    /// worked, and its answer. That looks the same as answering before the message, so the adapter
+    /// keeps the run as running (accepted in #813).
     UntellableOrder,
     /// <https://github.com/soodoh/stead/issues/814>: a stop that only a transcript tells of does
     /// nothing if its target isn't running as far as that transcript says. That one can be idle, or
@@ -489,30 +485,22 @@ impl World {
             }) {
                 defects.insert(Defect::RunAfterStop);
             }
-            // The parent's transcript is read first, so the answer seems to end the later run.
-            let answers = || before.iter().filter(|act| act.action == Answer(who));
-            if !is_live
-                && has(before, Message(Parent, who), |sent| {
-                    answers().any(|answer| answer.index < sent.index && self.one_read(answer, sent))
-                })
-            {
-                defects.insert(Defect::MessagedNestedAnswer);
-            }
+            // The parent's transcript is read first, so the order of a message and an answer read
+            // in the same poll can't be told apart.
             if !is_running {
-                if let Some(answer) = answers().next_back() {
-                    // The session's own agent messaged it in the run that its last answer ended.
-                    let earlier = &before[..answer.index];
-                    let last_stop = earlier.iter().rposition(|act| act.action.stops(who));
-                    let since = &earlier[last_stop.unwrap_or_default()..];
-                    if is_live && has(since, Message(Parent, who), |_| true) {
-                        defects.insert(Defect::MessagedNestedAnswer);
-                    }
-                    if has(since, Message(Parent, who), |sent| {
-                        sent.was_running[who as usize]
-                            && has(before, Start(who), |start| self.one_read(start, answer))
-                    }) {
-                        defects.insert(Defect::UntellableOrder);
-                    }
+                let last_stop = before
+                    .iter()
+                    .rposition(|act| act.action.stops(who) && act.was_running[who as usize])
+                    .unwrap_or_default();
+                if before[last_stop..].iter().any(|answer| {
+                    answer.action == Answer(who)
+                        && has(
+                            &before[last_stop..answer.index],
+                            Message(Parent, who),
+                            |sent| sent.was_running[who as usize] && self.one_read(sent, answer),
+                        )
+                }) {
+                    defects.insert(Defect::UntellableOrder);
                 }
             } else {
                 if !stops_starter && !is_live {

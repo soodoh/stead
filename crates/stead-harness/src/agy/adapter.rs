@@ -169,9 +169,12 @@ struct ChildPollState {
 /// one place before committing.
 #[derive(Debug, Clone, Default)]
 struct PollScratch {
-    /// The Subagents that the parent messaged and whose start the same poll reads, from another
-    /// Subagent's transcript.
-    messaged_with_start: BTreeMap<NativeSessionId, RunCount>,
+    /// The nested Subagents that the parent messaged in this poll, or whose start this poll reads
+    /// alongside a parent message, from another Subagent's transcript.
+    nested_runs: BTreeMap<NativeSessionId, RunCount>,
+    /// The Subagents whose start this poll reads from another Subagent's transcript alongside a
+    /// message from the parent.
+    started_with_message: BTreeSet<NativeSessionId>,
     /// The Subagents that a `kill` of the parent named and that it hasn't messaged since, as far
     /// as the current poll has read. Agy lets no message resume those, so a message to one, or to
     /// one that it started, is from before the kill.
@@ -247,6 +250,14 @@ struct RunCount {
 }
 
 impl RunCount {
+    fn running() -> Self {
+        Self {
+            begun: 1,
+            answered: 0,
+            is_awaited: true,
+        }
+    }
+
     /// Counts a message from the parent, whose order with the answers is unknown.
     fn begin_from_parent(&mut self) {
         self.begun += 1;
@@ -613,20 +624,33 @@ impl ChildPollState {
 
     /// Records that the parent transcript reached a run of the Subagent `id`.
     fn begin_run(&mut self, id: NativeSessionId) {
+        let was_running =
+            self.running_nested.contains(&id) || self.transcript_running.contains(&id);
+        let parents = &self.subagent_parents;
+        let is_nested = parents.get(&id).is_some_and(|by| parents.contains_key(by));
         // If a stop that live output already reported comes after this run, a later live stop
         // isn't for it.
-        let parents = &self.subagent_parents;
         if !self.unread_live.iter().any(|step| step.ends(&id, parents)) {
             // An earlier stop isn't for this run either.
             self.suppress_nested_completed.remove(&id);
-            if parents.get(&id).is_some_and(|by| parents.contains_key(by)) {
+            if is_nested {
                 self.resumed_nested.insert(id.clone());
             }
             self.running_subagents.insert(id.clone());
         }
         self.scratch.note_resumed(&id);
-        if let Some(count) = self.scratch.messaged_with_start.get_mut(&id) {
-            count.begin_from_parent();
+        if is_nested || self.scratch.nested_runs.contains_key(&id) {
+            self.scratch
+                .nested_runs
+                .entry(id.clone())
+                .or_insert_with(|| {
+                    if was_running {
+                        RunCount::running()
+                    } else {
+                        RunCount::default()
+                    }
+                })
+                .begin_from_parent();
         }
         self.transcript_running.insert(id);
     }
@@ -703,8 +727,9 @@ impl ChildPollState {
                         .insert(id.clone(), conversation.clone());
                     if messaged.contains(&id) {
                         self.started_subagents.insert(id.clone());
+                        self.scratch.started_with_message.insert(id.clone());
                         self.scratch
-                            .messaged_with_start
+                            .nested_runs
                             .insert(id.clone(), RunCount::default());
                     }
                     queue.push_back(id);
@@ -1222,8 +1247,8 @@ impl AgyAdapter {
                                                 let (mut unread, read): (Vec<_>, Vec<_>) =
                                                     nested.into_iter().partition(|id| {
                                                         next.scratch
-                                                            .messaged_with_start
-                                                            .contains_key(id)
+                                                            .started_with_message
+                                                            .contains(id)
                                                     });
                                                 sort_deepest_first(
                                                     &mut unread,
@@ -1356,9 +1381,7 @@ impl AgyAdapter {
                                 || next.scratch.is_unresumed_after_stop_all(&sender);
                             let is_after_stop =
                                 !is_pre_stop && stopped_by_parent.contains(&recipient);
-                            if let Some(count) =
-                                next.scratch.messaged_with_start.get_mut(&recipient)
-                            {
+                            if let Some(count) = next.scratch.nested_runs.get_mut(&recipient) {
                                 if is_after_stop {
                                     count.begin_after_stop();
                                 } else {
@@ -1390,7 +1413,7 @@ impl AgyAdapter {
                         let id = NativeSessionId::new(subagent.as_str());
                         next.register_child(id.clone(), &conversation, &mut visited, &mut queue);
                         next.suppress_nested_completed.remove(&id);
-                        if let Some(count) = next.scratch.messaged_with_start.get_mut(&id) {
+                        if let Some(count) = next.scratch.nested_runs.get_mut(&id) {
                             count.begin_in_order();
                         }
                         // The parent can only have stopped it after this.
@@ -1408,16 +1431,18 @@ impl AgyAdapter {
                         next.register_child(id.clone(), &conversation, &mut visited, &mut queue);
                         next.running_nested.remove(&id);
                         // For those in it, the count tells at the end of the poll.
-                        if !next.scratch.messaged_with_start.contains_key(&id) {
+                        if !next.scratch.nested_runs.contains_key(&id) {
                             next.transcript_running.remove(&id);
                         }
                         if next.suppress_nested_completed.contains(&id) {
                             continue;
                         }
-                        if *outcome != SubagentOutcome::Stopped
-                            && let Some(count) = next.scratch.messaged_with_start.get_mut(&id)
-                        {
-                            count.answer();
+                        if *outcome != SubagentOutcome::Stopped {
+                            if let Some(count) = next.scratch.nested_runs.get_mut(&id) {
+                                count.answer();
+                            } else if !next.unread_live.iter().any(|live| live.resumes(&id)) {
+                                next.running_subagents.remove(&id);
+                            }
                         }
                         if *outcome == SubagentOutcome::Stopped {
                             next.end_resumed_under(&id);
@@ -1448,9 +1473,11 @@ impl AgyAdapter {
         }
         let scratch = std::mem::take(&mut next.scratch);
         let mut under_stopped = Vec::new();
-        for (id, count) in scratch.messaged_with_start {
+        for (id, count) in scratch.nested_runs {
             if count.is_over() {
-                next.running_subagents.remove(&id);
+                if !next.unread_live.iter().any(|live| live.resumes(&id)) {
+                    next.running_subagents.remove(&id);
+                }
                 next.transcript_running.remove(&id);
                 // A stopped Subagent sends nothing, so a stop came only after its last run.
                 for finished in &mut deferred_finished {

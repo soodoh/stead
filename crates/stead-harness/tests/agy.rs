@@ -8415,31 +8415,137 @@ fn nested_idle_subagent_completes_and_is_not_stopped_later() {
 #[test]
 fn root_messaged_nested_subagent_reports_idle_again() {
     let followup = json!({ "Recipient": "nested", "Message": "Follow up" });
-    let temp = home::Home::empty();
-    let (mut adapter, reader) = start_nested_idle_session(&temp);
+    for stop in LiveStop::ALL {
+        let case = format!("{stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = start_nested_idle_session(&temp);
 
-    // Root messages the idle nested Subagent; its plain-text answer goes to `child` as a second
-    // idle report even though `child` never saw the `send_message`.
-    feed_live_tool(
-        &mut adapter,
-        "parent",
-        "send",
-        "send_message",
-        &followup,
-        "Sent.",
-    );
-    let _ = drain_events(&mut adapter);
-    append_steps(
-        &temp,
-        "parent",
-        &tool_steps("send_message", &followup, "Sent."),
-    );
-    append_steps(&temp, "nested", &[message_step("parent", "Follow up")]);
-    append_steps(&temp, "child", &[idle_report_step("nested", "NESTED-2")]);
-    assert_eq!(
-        poll_and_restore(&mut adapter, &reader),
-        ["nested completed: NESTED-2"]
-    );
+        // Root messages the idle nested Subagent; its plain-text answer goes to `child` as a second
+        // idle report even though `child` never saw the `send_message`.
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send",
+            "send_message",
+            &followup,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        append_steps(
+            &temp,
+            "parent",
+            &tool_steps("send_message", &followup, "Sent."),
+        );
+        append_steps(&temp, "nested", &[message_step("parent", "Follow up")]);
+        append_steps(&temp, "child", &[idle_report_step("nested", "NESTED-2")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: NESTED-2"],
+            "{case}"
+        );
+
+        assert_eq!(stop.feed(&mut adapter, "stop"), ["child stopped"], "{case}");
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+    }
+}
+
+#[test]
+fn a_messaged_nested_subagent_is_not_stopped_after_it_answers() {
+    for stop in LiveStop::ALL {
+        let case = format!("{stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+
+        message_from_parent(&mut adapter, &temp, "nested");
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+
+        append_steps(&temp, "child", &[message_step("nested", "New")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: New"],
+            "{case}"
+        );
+
+        assert_eq!(stop.feed(&mut adapter, "stop"), ["child stopped"], "{case}");
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+    }
+}
+
+#[test]
+fn a_poll_reading_a_parent_message_and_an_earlier_answer_keeps_the_nested_subagent_running() {
+    for stop in LiveStop::ALL {
+        let case = format!("{stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+
+        append_steps(&temp, "child", &[message_step("nested", "Done")]);
+        message_from_parent(&mut adapter, &temp, "nested");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Done"],
+            "{case}"
+        );
+
+        assert_eq!(
+            stop.feed(&mut adapter, "stop"),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+    }
+}
+
+#[test]
+fn a_live_only_parent_message_keeps_a_nested_subagent_running_past_an_earlier_answer() {
+    let more_1 = json!({ "Recipient": "nested", "Message": "First" });
+    let more_2 = json!({ "Recipient": "nested", "Message": "Second" });
+    for stop in LiveStop::ALL {
+        let case = format!("{stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+
+        // First message is read with its answer while a second message is only reported live.
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send-1",
+            "send_message",
+            &more_1,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        append_steps(
+            &temp,
+            "parent",
+            &tool_steps("send_message", &more_1, "Sent."),
+        );
+        append_steps(&temp, "child", &[message_step("nested", "First answer")]);
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send-2",
+            "send_message",
+            &more_2,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: First answer"],
+            "{case}"
+        );
+
+        assert_eq!(
+            stop.feed(&mut adapter, "stop"),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+    }
 }
 
 #[test]
