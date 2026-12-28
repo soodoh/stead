@@ -31,7 +31,8 @@
 //!   after its answer, which starts another Turn.
 //! - **A message** from another conversation is the user's message only in a Subagent's own
 //!   conversation, where it is the task. Elsewhere it is the report of a Subagent or a notice.
-//!   Agy's own messages are notices.
+//!   Agy's `sender=system` Subagent idle reports finish the Subagent; its other messages are
+//!   notices.
 //!
 //! # Limits
 //!
