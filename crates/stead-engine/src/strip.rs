@@ -11,9 +11,12 @@ use oxc_semantic::SemanticBuilder;
 use oxc_sourcemap::SourceMap;
 use oxc_span::SourceType;
 use oxc_transformer::{TransformOptions, Transformer};
+use serde::{Deserialize, Serialize};
+
+use crate::awaits::wrap_awaits;
 
 /// A single stack frame in a JavaScript error trace, after source-map remapping when available.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackFrame {
     /// Function or method name, if present in the frame.
     pub function: Option<String>,
@@ -185,7 +188,15 @@ where
     }
 }
 
-/// Strip TypeScript syntax from `source`, retaining a source map pointing back to `module_name`.
+/// The 1-based line and column at a byte offset.
+fn line_and_column(source: &str, offset: u32) -> (usize, usize) {
+    let before = &source[..offset as usize];
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let line = before.matches('\n').count() + 1;
+    (line, before[line_start..].chars().count() + 1)
+}
+
+/// Strip TypeScript syntax from `source`, wrap its awaits, and keep a source map pointing back to `module_name`.
 pub(crate) fn strip_typescript(
     module_name: &str,
     source: &str,
@@ -217,6 +228,20 @@ pub(crate) fn strip_typescript(
     static_imports.sort();
 
     let mut program = parser_ret.program;
+    // Before the transformer, which could rewrite what has to be refused. Its scopes have to see the
+    // wrapped code, too.
+    let refused = wrap_awaits(&mut program, &allocator);
+    check_diagnostics(
+        module_name,
+        refused.iter().map(|refused| {
+            let (line, column) = line_and_column(source, refused.offset);
+            let construct = refused.construct;
+            format!(
+                "{module_name}:{line}:{column}: {construct} can't be used in a workflow; await each value in a plain loop"
+            )
+        }),
+    )?;
+
     let semantic_ret = SemanticBuilder::new()
         .with_excess_capacity(2.0)
         .with_enum_eval(true)
