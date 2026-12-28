@@ -8,8 +8,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, says, shape};
@@ -317,7 +318,8 @@ fn a_restart_that_fails_says_why_and_steady_goes_on() {
     assert_eq!(claude.launches().len(), 1);
 }
 
-/// Where [`act_as_a_newer_stead`] finds Steady, and where it writes what Steady said.
+/// Where [`act_as_a_newer_stead`] finds Steady, and where it writes what Steady said. Without
+/// the latter, it never reads.
 const SOCKET: &str = "STEAD_TEST_SOCKET";
 const ANSWER: &str = "STEAD_TEST_ANSWER";
 
@@ -328,12 +330,12 @@ fn newer() -> Build {
     }
 }
 
-/// Not a test: [`connect_as_a_newer_stead`] runs it from a copy of this test binary, because Steady looks
+/// Not a test: [`newer_stead`] runs it from a copy of this test binary, because Steady looks
 /// for the `steady` next to its client's executable.
 #[test]
 #[ignore = "other tests run it as their client"]
 fn act_as_a_newer_stead() {
-    let (Some(socket), Some(answer)) = (std::env::var_os(SOCKET), std::env::var_os(ANSWER)) else {
+    let Some(socket) = std::env::var_os(SOCKET) else {
         return;
     };
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -347,21 +349,34 @@ fn act_as_a_newer_stead() {
     stream
         .write_all(&length_prefixed::encode(&hello).unwrap())
         .unwrap();
+    let Some(answer) = std::env::var_os(ANSWER) else {
+        // Its test kills it long before this.
+        thread::sleep(PATIENCE);
+        return;
+    };
     let mut received = Vec::new();
     stream.read_to_end(&mut received).unwrap();
     fs::write(answer, received).unwrap();
 }
 
-/// Has a `stead` of a [`newer`] build, in `dir`, connect once, and returns what Steady sends
-/// it after its own hello, up to when Steady closes the connection.
-fn connect_as_a_newer_stead(scratch: &Scratch, dir: &Path) -> Vec<Frame> {
-    let (stead, answer) = (dir.join("stead"), dir.join("answer"));
+/// The command of a `stead` of a [`newer`] build, in `dir`, that connects once.
+fn newer_stead(scratch: &Scratch, dir: &Path) -> Command {
+    let stead = dir.join("stead");
     let this = std::env::current_exe().unwrap();
     let copied = Command::new("cp").arg(this).arg(&stead).status().unwrap();
     assert!(copied.success());
-    let output = Command::new(&stead)
+    let mut command = Command::new(stead);
+    command
         .args(["--exact", "act_as_a_newer_stead", "--ignored"])
-        .env(SOCKET, scratch.socket())
+        .env(SOCKET, scratch.socket());
+    command
+}
+
+/// Has a [`newer_stead`] connect, and returns what Steady sends it after its own hello, up to
+/// when Steady closes the connection.
+fn connect_as_a_newer_stead(scratch: &Scratch, dir: &Path) -> Vec<Frame> {
+    let answer = dir.join("answer");
+    let output = newer_stead(scratch, dir)
         .env(ANSWER, &answer)
         .output()
         .unwrap();
@@ -390,6 +405,23 @@ fn a_newer_local_client_upgrades_steady_into_the_steady_next_to_it() {
     let _client = scratch.connect();
     let pid = scratch.pid();
     assert_eq!(scratch.logged_pids(), [pid, pid]);
+}
+
+#[test]
+fn a_newer_local_client_that_never_reads_still_upgrades_steady() {
+    let mut scratch = Scratch::new();
+    scratch.serve();
+    let dir = scratch.root.join("newer");
+    fs::create_dir(&dir).unwrap();
+    let steady = SlowSteady::install(dir.join("steady"), &newer());
+
+    let mut client = newer_stead(&scratch, &dir)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(steady.wait_until_it_runs(), ["lock", "local"]);
+    client.kill().unwrap();
+    client.wait().unwrap();
 }
 
 #[test]

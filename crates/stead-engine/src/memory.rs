@@ -4,7 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::future::poll_fn;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use crate::host::{ExecOutput, ExecRequest, HostError, WorkflowHost};
@@ -12,6 +15,7 @@ use crate::journal::{
     CallRecord, ClockKey, ClockRead, JournalStore, PoolPlace, StoreEntry, Timer, TimerTarget,
     VersionSource,
 };
+use crate::load::LoadedFolder;
 use crate::run::{Run, RunId};
 use crate::version::VersionHash;
 
@@ -30,6 +34,11 @@ pub struct MemoryHost {
     journal: RefCell<MemoryTx>,
     now: Cell<i64>,
     random: Cell<u64>,
+    sleepers: RefCell<Vec<Waker>>,
+    workflows: RefCell<Arc<LoadedFolder>>,
+    started: Cell<u32>,
+    woken: RefCell<Vec<RunId>>,
+    stopped_agents: RefCell<Vec<RunId>>,
     exec: RefCell<ExecScript>,
     execs: RefCell<Vec<ExecRequest>>,
 }
@@ -47,6 +56,11 @@ impl MemoryHost {
             journal: RefCell::default(),
             now: Cell::new(START),
             random: Cell::new(0),
+            sleepers: RefCell::default(),
+            workflows: RefCell::default(),
+            started: Cell::new(0),
+            woken: RefCell::default(),
+            stopped_agents: RefCell::default(),
             exec: RefCell::new(Box::new(|request| {
                 let message = format!("no script for exec '{}'", request.cmd);
                 Box::pin(async move { Err(HostError::new(message)) })
@@ -55,10 +69,28 @@ impl MemoryHost {
         }
     }
 
-    /// Moves the clock forward.
+    /// Moves the clock forward, and wakes what waits for it.
     pub fn advance(&self, by: Duration) {
         let millis = i64::try_from(by.as_millis()).expect("a duration a test can wait");
         self.now.set(self.now.get() + millis);
+        for sleeper in self.sleepers.take() {
+            sleeper.wake();
+        }
+    }
+
+    /// Makes `folder` the newest good set of Workflows.
+    pub fn set_workflows(&self, folder: LoadedFolder) {
+        self.workflows.replace(Arc::new(folder));
+    }
+
+    /// The Runs that became ready to drive since this was last called, in order.
+    pub fn take_woken(&self) -> Vec<RunId> {
+        self.woken.take()
+    }
+
+    /// The Runs whose agents were stopped, in order.
+    pub fn stopped_agents(&self) -> Vec<RunId> {
+        self.stopped_agents.borrow().clone()
     }
 
     /// Answers every `exec` from now on with `script`. Its future can stay pending, like a program
@@ -92,6 +124,35 @@ impl WorkflowHost for MemoryHost {
 
     fn now(&self) -> i64 {
         self.now.get()
+    }
+
+    async fn sleep_until(&self, due: i64) {
+        poll_fn(|cx| {
+            if self.now.get() >= due {
+                return Poll::Ready(());
+            }
+            self.sleepers.borrow_mut().push(cx.waker().clone());
+            Poll::Pending
+        })
+        .await;
+    }
+
+    fn workflows(&self) -> Arc<LoadedFolder> {
+        Arc::clone(&self.workflows.borrow())
+    }
+
+    fn new_run_id(&self) -> RunId {
+        self.started.set(self.started.get() + 1);
+        RunId::new(format!("started-{}", self.started.get()))
+    }
+
+    fn wake(&self, run: &RunId) {
+        self.woken.borrow_mut().push(run.clone());
+    }
+
+    async fn stop_agents(&self, run: &RunId) -> Result<(), HostError> {
+        self.stopped_agents.borrow_mut().push(run.clone());
+        Ok(())
     }
 
     fn random(&self) -> f64 {
