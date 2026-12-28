@@ -6,6 +6,7 @@
 mod home;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
@@ -7470,12 +7471,67 @@ fn session_with_deep(temp: &home::Home, is_running: bool) -> (AgyAdapter, AgyRea
 }
 
 /// Sends a message from the parent to `id`, live and in its transcript.
-fn message_from_parent(adapter: &mut AgyAdapter, temp: &home::Home, id: &str) {
+fn message_from_parent(adapter: &mut AgyAdapter, temp: &home::Home, id: &str) -> ToolCallId {
+    static NEXT_CALL: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
     let more = json!({ "Recipient": id, "Message": "More" });
-    let call_id = format!("send-{id}");
+    let call_id = format!("send-{id}-{n}");
     feed_live_tool(adapter, "parent", &call_id, "send_message", &more, "Sent.");
-    let _ = drain_events(adapter);
+    let events = drain_events(adapter);
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ToolCallFinished {
+                call_id: finished,
+                status: ToolCallStatus::Completed,
+                ..
+            } if finished.as_str() == call_id
+        )),
+        "live send_message {call_id} did not finish in {events:?}"
+    );
     append_steps(temp, "parent", &tool_steps("send_message", &more, "Sent."));
+    ToolCallId::new(call_id)
+}
+
+#[test]
+fn message_from_parent_delivers_both_live_calls_for_the_same_subagent() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    append_steps(&temp, "parent", &[message_step("child", "First")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child started", "child completed: First"]
+    );
+
+    let first_call = message_from_parent(&mut adapter, &temp, "child");
+    append_steps(&temp, "parent", &[message_step("child", "Second")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child completed: Second"]
+    );
+
+    let second_call = message_from_parent(&mut adapter, &temp, "child");
+    assert_eq!(LiveStop::Kill.feed(&mut adapter, "stop"), ["child stopped"]);
+    assert_ne!(first_call, second_call);
+    append_steps(&temp, "parent", &LiveStop::Kill.steps());
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    assert_nothing_runs(&mut adapter, &reader, &temp, "after stop");
 }
 
 /// The parent messaged `deep`, and in some cases `nested`, before a transcript alone says that
