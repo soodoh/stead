@@ -1020,29 +1020,70 @@ fn every_order(first: &[Action], more: usize) -> Vec<Vec<Action>> {
 
 /// An order of `len` actions with fewer stops and prompts than others.
 fn some_order(len: usize, numbers: &mut Numbers) -> Vec<Action> {
-    let mut order = Vec::new();
-    for _ in 0..len {
+    some_order_from(
+        &[],
+        len,
+        |_, action| {
+            // Nothing much can come after this one.
+            if action == KillAll(Parent) {
+                0
+            } else if matches!(action, Start(_) | Message(..) | Answer(_)) {
+                3
+            } else {
+                1
+            }
+        },
+        numbers,
+    )
+}
+
+/// An order starting with `first` and `more` actions after it, choosing allowed actions by
+/// `weight`.
+fn some_order_from(
+    first: &[Action],
+    more: usize,
+    weight: impl Fn(&Truth, Action) -> usize,
+    numbers: &mut Numbers,
+) -> Vec<Action> {
+    let mut order = first.to_vec();
+    for _ in 0..more {
         let truth = Truth::after(&order);
         let next: Vec<Action> = Action::ALL
             .into_iter()
-            // Nothing much can come after this one.
-            .filter(|action| truth.allows(*action) && *action != KillAll(Parent))
-            .flat_map(|action| {
-                let is_work = matches!(action, Start(_) | Message(..) | Answer(_));
-                vec![action; if is_work { 3 } else { 1 }]
-            })
+            .filter(|action| truth.allows(*action))
+            .flat_map(|action| vec![action; weight(&truth, action)])
             .collect();
         order.push(numbers.pick(&next));
     }
     order
 }
 
+/// How often Stead polls while an order plays out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pacing {
+    /// Stead knows of everything before the next action.
+    KeepsUp,
+    /// Polls are interleaved freely with other steps.
+    Interleaved,
+    /// Settles and polls once before the first interrupt, then not again until the end.
+    PollBeforeInterrupt,
+    /// No poll until the order is done and everything is settled.
+    PollAtEnd,
+}
+
+impl Pacing {
+    const ALL: [Self; 4] = [
+        Self::KeepsUp,
+        Self::Interleaved,
+        Self::PollBeforeInterrupt,
+        Self::PollAtEnd,
+    ];
+}
+
 /// A history in which `order` happens, and every known defect that it runs into.
-///
-/// If `keeps_up`, Stead knows of everything before the next action.
 fn some_history(
     order: &[Action],
-    keeps_up: bool,
+    pacing: Pacing,
     numbers: &mut Numbers,
 ) -> (Vec<Step>, BTreeSet<Defect>) {
     let mut world = World::default();
@@ -1051,17 +1092,34 @@ fn some_history(
     }
     let mut history = Vec::new();
     let mut order = order.iter().peekable();
+    let mut polled_before_interrupt = false;
     while order.peek().is_some() || !world.is_settled() || !world.is_polled {
-        let is_known = world.is_settled() && (world.is_polled || history.is_empty());
-        let next = order.peek().filter(|_| is_known || !keeps_up);
+        let has_more = order.peek().is_some() || !world.is_settled();
+        let before_first_interrupt = order.peek() == Some(&&Interrupt) && !polled_before_interrupt;
+        let hold_for_poll = match pacing {
+            Pacing::KeepsUp => !(world.is_settled() && (world.is_polled || history.is_empty())),
+            Pacing::PollBeforeInterrupt => before_first_interrupt,
+            Pacing::Interleaved | Pacing::PollAtEnd => false,
+        };
+        let allow_poll = match pacing {
+            Pacing::KeepsUp | Pacing::Interleaved => true,
+            Pacing::PollBeforeInterrupt => {
+                !has_more || (before_first_interrupt && world.is_settled())
+            }
+            Pacing::PollAtEnd => !has_more,
+        };
+        let next = order.peek().filter(|_| !hold_for_poll);
         let steps: Vec<Step> = [Live, LeaveOut, Write, Poll]
             .into_iter()
-            .filter(|step| world.allows(*step))
+            .filter(|step| world.allows(*step) && (*step != Poll || allow_poll))
             .chain(next.map(|action| Do(**action)))
             .collect();
         let step = numbers.pick(&steps);
         if matches!(step, Do(_)) {
             order.next();
+        }
+        if pacing == Pacing::PollBeforeInterrupt && step == Poll && before_first_interrupt {
+            polled_before_interrupt = true;
         }
         world.step(step);
         history.push(step);
@@ -1079,7 +1137,7 @@ struct Suite {
 
 fn for_each_case(
     suite: &Suite,
-    mut visit: impl FnMut(&[Action], &[Action], bool, &mut Numbers) -> bool,
+    mut visit: impl FnMut(&[Action], &[Action], Pacing, &mut Numbers) -> bool,
 ) {
     for (index, order) in suite.orders.iter().enumerate() {
         // A stop at the end shows what the adapter believes to be running.
@@ -1088,10 +1146,10 @@ fn for_each_case(
             stopped.push(KillAll(Parent));
         }
         for number in 0..suite.histories {
-            let keeps_up = (index + number) % 2 == 0;
+            let pacing = Pacing::ALL[(index + number) % Pacing::ALL.len()];
             // Its own numbers keep a history the same when a rule for another one is removed.
             let mut numbers = Numbers((index * suite.histories + number) as u64);
-            if !visit(order, &stopped, keeps_up, &mut numbers) {
+            if !visit(order, &stopped, pacing, &mut numbers) {
                 return;
             }
         }
@@ -1101,13 +1159,13 @@ fn for_each_case(
 /// Draws up to `TRIES` histories of `order`, calling `on_defect` for each defective one.
 fn find_history(
     order: &[Action],
-    keeps_up: bool,
+    pacing: Pacing,
     numbers: &mut Numbers,
     on_defect: &mut impl FnMut(&[Step], &BTreeSet<Defect>),
 ) -> Result<Vec<Step>, Defect> {
     let mut defect = None;
     for _ in 0..TRIES {
-        let (history, defects) = some_history(order, keeps_up, numbers);
+        let (history, defects) = some_history(order, pacing, numbers);
         let Some(first) = defects.first().copied() else {
             return Ok(history);
         };
@@ -1117,17 +1175,17 @@ fn find_history(
     Err(defect.unwrap())
 }
 
-/// Plays each order in `suite` in some histories, half of which keep up.
+/// Plays each order in `suite` across all [`Pacing`] modes.
 fn play_orders(suite: &Suite) {
     let mut played = 0;
     let mut left_out: BTreeMap<Defect, usize> = BTreeMap::new();
     // Played, but only without the stop at the end.
     let mut without_stop: BTreeMap<Defect, usize> = BTreeMap::new();
     let mut failures = Vec::new();
-    for_each_case(suite, |order, stopped, keeps_up, numbers| {
+    for_each_case(suite, |order, stopped, pacing, numbers| {
         let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
-        let history = find_history(stopped, keeps_up, numbers, &mut ignore).or_else(|defect| {
-            let history = find_history(order, keeps_up, numbers, &mut ignore)?;
+        let history = find_history(stopped, pacing, numbers, &mut ignore).or_else(|defect| {
+            let history = find_history(order, pacing, numbers, &mut ignore)?;
             if stopped.len() > order.len() {
                 *without_stop.entry(defect).or_default() += 1;
             }
@@ -1198,6 +1256,78 @@ fn orders_after_an_interrupt() -> Suite {
     }
 }
 
+fn orders_after_interrupt_and_resume() -> Suite {
+    let prefixes: [&[Action]; 4] = [
+        &[
+            Start(Child),
+            Start(Nested),
+            Interrupt,
+            Prompt,
+            Message(Parent, Child),
+            Message(Child, Nested),
+        ],
+        &[
+            Start(Child),
+            Start(Nested),
+            Message(Parent, Nested),
+            Interrupt,
+            Prompt,
+            Message(Parent, Child),
+            Message(Child, Nested),
+        ],
+        &[
+            Start(Child),
+            Start(Nested),
+            Answer(Nested),
+            Interrupt,
+            Prompt,
+            Message(Parent, Child),
+            Message(Child, Nested),
+        ],
+        &[
+            Start(Child),
+            Start(Nested),
+            Answer(Nested),
+            Message(Parent, Nested),
+            Interrupt,
+            Prompt,
+            Message(Parent, Child),
+            Message(Child, Nested),
+        ],
+    ];
+    let orders = prefixes
+        .into_iter()
+        .flat_map(|prefix| every_order(prefix, 2))
+        .collect();
+    Suite {
+        orders,
+        histories: 2,
+    }
+}
+
+fn post_interrupt_nested_orders() -> Suite {
+    let mut numbers = Numbers(859);
+    let active = [Start(Child), Start(Nested)];
+    let idle = [Start(Child), Start(Nested), Answer(Nested)];
+    let weight = |truth: &Truth, action| match action {
+        // Nothing much can come after this one; `for_each_case` appends it anyway.
+        KillAll(Parent) => 0,
+        // Known `MessageToStopped` orders are already covered in the other suites.
+        Message(Parent, to) if truth.cut_off[to as usize] => 0,
+        Interrupt => 4,
+        Start(_) | Message(..) | Answer(_) => 3,
+        _ => 1,
+    };
+    let mut orders: Vec<_> = (0..150)
+        .map(|_| some_order_from(&active, 10, weight, &mut numbers))
+        .collect();
+    orders.extend((0..150).map(|_| some_order_from(&idle, 10, weight, &mut numbers)));
+    Suite {
+        orders,
+        histories: 2,
+    }
+}
+
 fn orders_of_six_actions() -> Suite {
     let mut numbers = Numbers(6);
     let orders = (0..400).map(|_| some_order(6, &mut numbers)).collect();
@@ -1245,6 +1375,16 @@ fn every_order_of_three_actions_after_an_interrupt() {
 }
 
 #[test]
+fn every_order_of_two_actions_after_interrupt_and_resume() {
+    play_orders(&orders_after_interrupt_and_resume());
+}
+
+#[test]
+fn some_post_interrupt_nested_orders() {
+    play_orders(&post_interrupt_nested_orders());
+}
+
+#[test]
 fn some_orders_of_six_actions() {
     play_orders(&orders_of_six_actions());
 }
@@ -1254,23 +1394,150 @@ fn some_orders_of_ten_actions() {
     play_orders(&orders_of_ten_actions());
 }
 
+const SUITES: &[fn() -> Suite] = &[
+    orders_after_a_start,
+    orders_after_two_starts,
+    orders_after_three_starts,
+    orders_after_a_message_to_a_nested_subagent,
+    orders_after_an_interrupt,
+    orders_after_interrupt_and_resume,
+    post_interrupt_nested_orders,
+    orders_of_six_actions,
+    orders_of_ten_actions,
+];
+
+fn has_resumed_nested_answer(order: &[Action]) -> bool {
+    let mut stage = 0;
+    for &action in order {
+        if stage >= 1 && action.stops(Nested) {
+            stage = usize::from(action == Interrupt);
+            continue;
+        }
+        stage = match (stage, action) {
+            (0, Interrupt) => 1,
+            (1, Prompt) => 2,
+            (2, Message(Parent, Child)) => 3,
+            (3, Message(Child, Nested)) => 4,
+            (4, Answer(Nested)) => return true,
+            _ => stage,
+        };
+    }
+    false
+}
+
+fn has_single_poll_resumed_nested_answer(history: &[Step]) -> bool {
+    let mut world = World::default();
+    for step in FIRST_PROMPT {
+        world.step(step);
+    }
+    let mut stage = 0;
+    let mut answer_end = None;
+    for &step in history {
+        world.step(step);
+        match step {
+            Do(action) => {
+                if (1..=4).contains(&stage) && action.stops(Nested) {
+                    stage = usize::from(action == Interrupt);
+                    answer_end = None;
+                } else {
+                    match (stage, action) {
+                        (0, Interrupt) => stage = 1,
+                        (1, Prompt) => stage = 2,
+                        (2, Message(Parent, Child)) => stage = 3,
+                        (3, Message(Child, Nested)) => stage = 4,
+                        (4, Answer(Nested)) => {
+                            stage = 5;
+                            answer_end = Some(world.line_count);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Poll => {
+                if stage == 5 && answer_end.is_some_and(|end| world.read() >= end) {
+                    return true;
+                }
+                stage = 0;
+                answer_end = None;
+            }
+            Live | LeaveOut | Write => {}
+        }
+    }
+    false
+}
+
+#[test]
+fn suites_cover_post_interrupt_resumes_multiple_interrupts_and_delayed_polls() {
+    let mut saw_resumed_answer = false;
+    let mut saw_resumed_answer_from_idle = false;
+    let mut saw_post_interrupt_parent_message = false;
+    let mut saw_two_interrupts = false;
+    let mut saw_single_poll_resume = false;
+    for suite in SUITES {
+        for_each_case(&suite(), |order, stopped, pacing, numbers| {
+            let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
+            let history = find_history(stopped, pacing, numbers, &mut ignore)
+                .or_else(|_| find_history(order, pacing, numbers, &mut ignore));
+            let Ok(history) = history else {
+                return true;
+            };
+            let played_order =
+                if history.iter().filter(|step| matches!(step, Do(_))).count() == stopped.len() {
+                    stopped
+                } else {
+                    order
+                };
+            let first_interrupt = played_order.iter().position(|&action| action == Interrupt);
+            let answered_before_interrupt =
+                first_interrupt.is_some_and(|at| played_order[..at].contains(&Answer(Nested)));
+            let resumed_answer = has_resumed_nested_answer(played_order);
+            saw_resumed_answer |= resumed_answer;
+            saw_resumed_answer_from_idle |= resumed_answer && answered_before_interrupt;
+            saw_post_interrupt_parent_message |= first_interrupt
+                .is_some_and(|at| played_order[at + 1..].contains(&Message(Parent, Nested)));
+            saw_two_interrupts |= played_order
+                .iter()
+                .filter(|&&action| action == Interrupt)
+                .count()
+                >= 2;
+            saw_single_poll_resume |= has_single_poll_resumed_nested_answer(&history);
+            !(saw_resumed_answer
+                && saw_resumed_answer_from_idle
+                && saw_post_interrupt_parent_message
+                && saw_two_interrupts
+                && saw_single_poll_resume)
+        });
+    }
+    assert!(
+        saw_resumed_answer,
+        "no played order has a resumed Nested answering after Interrupt -> Prompt -> Message(Parent, Child) -> Message(Child, Nested)"
+    );
+    assert!(
+        saw_resumed_answer_from_idle,
+        "no played order has an already-answered Nested resuming and answering after an interrupt"
+    );
+    assert!(
+        saw_post_interrupt_parent_message,
+        "no played order has Message(Parent, Nested) after an Interrupt"
+    );
+    assert!(
+        saw_two_interrupts,
+        "no played order contains at least two Interrupt actions"
+    );
+    assert!(
+        saw_single_poll_resume,
+        "no played history has a single Poll spanning Interrupt -> Prompt -> Message(Parent, Child) -> Message(Child, Nested) -> Answer(Nested)"
+    );
+}
+
 #[test]
 fn every_defect_reproduces_a_failure() {
     /// How many sole-defect histories to run through `try_play` per variant before calling it stale.
     const MAX_SAMPLES: usize = 200;
-    let suites = [
-        orders_after_a_start,
-        orders_after_two_starts,
-        orders_after_three_starts,
-        orders_after_a_message_to_a_nested_subagent,
-        orders_after_an_interrupt,
-        orders_of_six_actions,
-        orders_of_ten_actions,
-    ];
     let mut reproduced = BTreeSet::new();
     let mut attempts: BTreeMap<Defect, usize> = BTreeMap::new();
-    for suite in suites {
-        for_each_case(&suite(), |order, stopped, keeps_up, numbers| {
+    for suite in SUITES {
+        for_each_case(&suite(), |order, stopped, pacing, numbers| {
             let mut record = |history: &[Step], defects: &BTreeSet<Defect>| {
                 if reproduced.len() == Defect::ALL.len() || defects.len() != 1 {
                     return;
@@ -1288,8 +1555,8 @@ fn every_defect_reproduces_a_failure() {
                     reproduced.insert(defect);
                 }
             };
-            let _ = find_history(stopped, keeps_up, numbers, &mut record)
-                .or_else(|_| find_history(order, keeps_up, numbers, &mut record));
+            let _ = find_history(stopped, pacing, numbers, &mut record)
+                .or_else(|_| find_history(order, pacing, numbers, &mut record));
             reproduced.len() < Defect::ALL.len()
         });
         if reproduced.len() == Defect::ALL.len() {
