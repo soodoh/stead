@@ -68,6 +68,11 @@ impl WebSocketRoute {
         }
     }
 
+    /// The WebSocket URL this Route connects to.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     /// The same Route through `proxy`, such as `http://proxy.example.com:3128`, whatever the
     /// environment says. With `none`, it goes through no proxy.
     #[must_use]
@@ -75,6 +80,27 @@ impl WebSocketRoute {
         Self {
             proxy: Some(proxy.into()),
             ..self
+        }
+    }
+
+    /// Checks this Route's URL and per-Route `proxy` without doing DNS or network I/O.
+    ///
+    /// Error messages never repeat the `proxy` URL, which can hold a password.
+    pub(crate) fn validate_config(&self) -> Result<(), String> {
+        let target = Target::parse(&self.url).map_err(Failure::into_message)?;
+        if !target.tls {
+            check_literal_unencrypted(&target.host, &target.host)?;
+        }
+        match self.proxy.as_deref() {
+            None | Some("none") => Ok(()),
+            Some(url) => {
+                let proxy =
+                    Proxy::parse(url).map_err(|why| format!("this Route's `proxy` {why}"))?;
+                if !target.tls {
+                    check_literal_unencrypted(&proxy.host, "this Route's `proxy`")?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -181,6 +207,15 @@ enum Failure {
     Final(String),
 }
 
+impl Failure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Final(message) => message,
+            Self::Passing => "connection failed".to_owned(),
+        }
+    }
+}
+
 impl From<io::Error> for Failure {
     fn from(_: io::Error) -> Self {
         Self::Passing
@@ -252,10 +287,24 @@ fn addresses(host: &str, port: u16, anywhere: bool) -> Result<Vec<SocketAddr>, F
     if bare_host.parse::<IpAddr>().is_err() {
         return Err(Failure::Passing);
     }
-    Err(Failure::Final(format!(
-        "`ws://` isn't encrypted, so it only goes to loopback and tailnet addresses, and {host} \
-         isn't one: use `wss://`"
-    )))
+    Err(Failure::Final(refuse_unencrypted(host)))
+}
+
+/// Refuses a literal IP address that `ws://` may not reach, naming `subject` (never a proxy URL).
+fn check_literal_unencrypted(host: &str, subject: &str) -> Result<(), String> {
+    if let Ok(address) = without_brackets(host).parse::<IpAddr>()
+        && !may_go_unencrypted(address)
+    {
+        return Err(refuse_unencrypted(subject));
+    }
+    Ok(())
+}
+
+fn refuse_unencrypted(subject: &str) -> String {
+    format!(
+        "`ws://` isn't encrypted, so it only goes to loopback and tailnet addresses, and \
+         {subject} isn't one: use `wss://`"
+    )
 }
 
 /// The host of a URL as the address or name that it is.

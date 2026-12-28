@@ -31,16 +31,17 @@ impl Proxy {
     /// that starts with where the URL came from. It never repeats the URL, which can hold a
     /// password.
     pub(super) fn parse(url: &str) -> Result<Self, String> {
+        let invalid = || "isn't the URL of an HTTP proxy".to_owned();
         let address = match url.split_once("://") {
             None => url,
             Some((scheme, address)) if scheme.eq_ignore_ascii_case("http") => address,
-            Some((scheme, _)) => {
+            Some((scheme, _)) if is_uri_scheme(scheme) => {
                 return Err(format!(
                     "is a `{scheme}://` URL, but Stead can only go through an `http://` proxy"
                 ));
             }
+            Some(_) => return Err(invalid()),
         };
-        let invalid = || "isn't the URL of an HTTP proxy".to_owned();
         let address = address.strip_suffix('/').unwrap_or(address);
         // One of these in a password that isn't escaped would end the host there.
         if address.contains(['/', '?', '#']) {
@@ -121,6 +122,15 @@ impl Proxy {
             _ => Err(Failure::Passing),
         }
     }
+}
+
+/// Whether `text` matches RFC 3986 URI scheme syntax: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn is_uri_scheme(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 /// Whether one entry of `NO_PROXY` covers `host` and `port`. It is `*`, an address, a network such
@@ -240,8 +250,12 @@ mod tests {
             "http://me:1/2@proxy.test:3128",
             "http://me:1?2@proxy.test:3128",
             "http://:3128",
+            "me:secret@http://proxy.test:3128",
+            "me:secret://x@proxy.test:3128",
+            "://me:secret@proxy.test:3128",
         ] {
-            assert!(Proxy::parse(url).is_err(), "{url}");
+            let err = Proxy::parse(url).err().expect(url);
+            assert!(!err.contains("secret"), "{url}: leaked secret in `{err}`");
         }
     }
 
