@@ -23,11 +23,13 @@
 //! [`Client::environment_index`] the Environment index's records.
 //!
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
-//! [`local_socket_path`]. [`Client::with_dialer`] takes any other transport, such as the
-//! in-memory one the conformance fixtures use.
+//! [`local_socket_path`], and [`Client::connect_ssh`] a remote one over SSH.
+//! [`Client::with_dialer`] takes any other transport, such as the in-memory one the conformance
+//! fixtures use.
 #![deny(missing_docs)]
 
 mod socket;
+mod ssh;
 mod uuid;
 
 use std::io::{self, Read, Write};
@@ -49,6 +51,7 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Items, ThreadId};
 
 pub use socket::local_socket_path;
+pub use ssh::SshRoute;
 pub use stead_protocol::client::{ClientConfig, ClientEvent, RequestId};
 
 /// One open transport to Steady: a byte stream that carries length-prefixed frames.
@@ -56,6 +59,7 @@ pub struct Connection {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     shutdown: Box<dyn FnMut() + Send>,
+    why_final: WhyFinal,
     keepalive: Keepalive,
 }
 
@@ -72,6 +76,7 @@ impl Connection {
             reader: Box::new(reader),
             writer: Box::new(writer),
             shutdown: Box::new(shutdown),
+            why_final: Box::new(|_| None),
             keepalive: Keepalive::default(),
         }
     }
@@ -92,6 +97,11 @@ impl Connection {
         }))
     }
 }
+
+/// Says why Steady can't be reached however often the client tries, in words for the user, or
+/// `None` if another connection might work. The reader calls it when the connection has ended, or
+/// when what arrived first isn't a frame. It takes what arrived before the first frame.
+type WhyFinal = Box<dyn FnOnce(&[u8]) -> Option<String> + Send>;
 
 /// When the client [pings](stead_protocol::keepalive) over a connection, and when it takes the
 /// connection for dead.
@@ -188,6 +198,8 @@ enum Input {
     Broken(u64, ProtocolError),
     /// The connection of this generation dropped.
     Lost(u64),
+    /// The connection of this generation dropped, and for this reason another would too.
+    Unreachable(u64, String),
     /// The client was dropped.
     Stop,
 }
@@ -203,6 +215,12 @@ impl Client {
         Self::with_dialer(config, Backoff::default(), move || {
             Connection::unix(UnixStream::connect(&path)?)
         })
+    }
+
+    /// A client of the remote Steady that `route` leads to over SSH.
+    pub fn connect_ssh(config: ClientConfig, route: SshRoute) -> Self {
+        let build = config.build.clone();
+        Self::with_dialer(config, Backoff::default(), move || route.connect(&build))
     }
 
     /// A client that opens each connection with `dial`, and waits between attempts as
@@ -467,7 +485,11 @@ impl Worker {
                 Input::Lost(generation) if generation == self.generation => {
                     self.lose_connection();
                 }
-                Input::Frame(..) | Input::Broken(..) | Input::Lost(_) => {}
+                Input::Unreachable(generation, reason) if generation == self.generation => {
+                    self.close_connection();
+                    lock(&self.shared.session).unreachable(reason);
+                }
+                Input::Frame(..) | Input::Broken(..) | Input::Lost(_) | Input::Unreachable(..) => {}
                 Input::Stop => {
                     self.close_connection();
                     return;
@@ -477,9 +499,9 @@ impl Worker {
     }
 
     /// Whether the client has no connection and should get one: it does unless the server
-    /// refused it.
+    /// refused it or can't be reached.
     fn wants_connection(&self) -> bool {
-        self.live.is_none() && !lock(&self.shared.session).is_rejected()
+        self.live.is_none() && !lock(&self.shared.session).is_stopped()
     }
 
     /// How long until a ping is due, or `None` while the connection isn't open.
@@ -499,12 +521,12 @@ impl Worker {
             Ok(connection) => {
                 let generation = self.generation;
                 let inputs = self.shared.inputs.clone();
-                let reader = connection.reader;
+                let (reader, why_final) = (connection.reader, connection.why_final);
                 let last_alive: LastAlive = Arc::new(Mutex::new(Instant::now()));
                 let heard = Arc::clone(&last_alive);
                 thread::Builder::new()
                     .name("stead-client-reader".to_owned())
-                    .spawn(move || read_frames(reader, generation, &inputs, &heard))
+                    .spawn(move || read_frames(reader, why_final, generation, &inputs, &heard))
                     .expect("the OS can start a thread");
                 let Keepalive {
                     ping_after,
@@ -604,37 +626,47 @@ fn close_when_dead(
 /// thread. It notes each time that anything arrives.
 fn read_frames(
     mut reader: Box<dyn Read + Send>,
+    why_final: WhyFinal,
     generation: u64,
     inputs: &Sender<Input>,
     last_alive: &LastAlive,
 ) {
     let mut decoder = length_prefixed::Decoder::new();
     let mut buf = vec![0; 64 * 1024];
-    loop {
+    // What has arrived, until that makes a frame.
+    let mut before_first_frame = Some(Vec::new());
+    let end = 'connection: loop {
         let read = match reader.read(&mut buf) {
-            Ok(0) | Err(_) => {
-                let _ = inputs.send(Input::Lost(generation));
-                return;
-            }
+            Ok(0) | Err(_) => break Input::Lost(generation),
             Ok(read) => read,
         };
         *lock(last_alive) = Instant::now();
         decoder.push(&buf[..read]);
+        if let Some(bytes) = &mut before_first_frame {
+            bytes.extend_from_slice(&buf[..read]);
+        }
         loop {
             match decoder.next_frame() {
                 Ok(Some(frame)) => {
+                    before_first_frame = None;
                     if inputs.send(Input::Frame(generation, frame)).is_err() {
                         return;
                     }
                 }
                 Ok(None) => break,
-                Err(error) => {
-                    let _ = inputs.send(Input::Broken(generation, error));
-                    return;
-                }
+                Err(error) => break 'connection Input::Broken(generation, error),
             }
         }
-    }
+    };
+    // A server that has spoken the protocol and then breaks it is there, so it can be tried again.
+    let reason = match (&end, before_first_frame) {
+        (Input::Broken(..), None) => None,
+        (_, bytes) => why_final(&bytes.unwrap_or_default()),
+    };
+    let _ = inputs.send(match reason {
+        Some(reason) => Input::Unreachable(generation, reason),
+        None => end,
+    });
 }
 
 #[cfg(test)]
