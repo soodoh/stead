@@ -197,7 +197,7 @@ pub fn agenda(
             let options = mapping.options();
             let holds_steers = options.holds_steers() || options.is_replaced_for_speed;
             commands.retain(|command| match command.body {
-                CommandBody::Prompt { .. } => false,
+                CommandBody::Prompt { .. } | CommandBody::RewindTo { .. } => false,
                 CommandBody::Steer { .. } => !holds_steers,
                 _ => true,
             });
@@ -323,5 +323,135 @@ mod tests {
             decide(same, false, true, &working, &[]),
             Replacement::AfterTurn
         );
+    }
+
+    #[test]
+    fn agenda_excludes_rewind_to_while_replacement_waits_for_turn_end() {
+        use std::fs;
+        use std::sync::Arc;
+
+        use stead_harness::{Adapter, Anchor, ClaudeAdapter, NativeSessionId};
+        use stead_holder::paths::{HolderId, HolderPaths};
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread::ThreadState;
+
+        use crate::database::harness_sessions::{SessionProcess, SessionStart};
+        use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
+        use crate::database::{Database, MIGRATIONS};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-replacement-rewind-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = profile_source.current();
+        let profile = profiles.find("claude").unwrap();
+        let thread_id = ThreadId::new("t-repl-rewind");
+        let holder_id = HolderId::new("01JFQ0000000000000000000RP").unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let thread = Thread {
+            id: thread_id.clone(),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Working,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: None,
+        };
+        let runs_with = RunsWith::of(&thread, &profile);
+        let key = profiles.continuation_key(&profile);
+        let state_blob = ClaudeAdapter::new(NativeSessionId::new("sess-1"))
+            .save_state()
+            .unwrap();
+        let rewind = Command::new(
+            CommandId::new("cmd-rw"),
+            CommandBody::RewindTo {
+                anchor: Anchor::claude_uuid("a1"),
+            },
+        );
+        let interrupt = Command::new(CommandId::new("cmd-int"), CommandBody::Interrupt);
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let rewind = rewind.clone();
+            let interrupt = interrupt.clone();
+            let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
+            move |tx| {
+                threads::create(tx, &thread, now)?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(thread_id.clone()),
+                        paths,
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    },
+                )?;
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("sess-1")),
+                    &key,
+                    &SessionProcess {
+                        holder_id,
+                        adapter_state: state_blob,
+                        runs_with: Some(runs_with),
+                        stale: false,
+                    },
+                )?;
+                let mut working = MappingState::new(0);
+                working.user_message_accepted(CommandId::new("in-flight"), ItemId::new("u1"));
+                harness_sessions::set_mapping(tx, &thread_id, &working)?;
+                threads::set_next_session(tx, &thread_id, Some(SessionStart::Fresh))?;
+                outbox::push(tx, &thread_id, &rewind)?;
+                outbox::push(tx, &thread_id, &interrupt)?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let planned = db.read(|conn| agenda(conn, &thread_id, &profiles)).unwrap();
+        assert_eq!(planned.replacement, Replacement::AfterTurn);
+        assert_eq!(
+            planned.commands.iter().map(|c| &c.id).collect::<Vec<_>>(),
+            vec![&interrupt.id],
+            "Replacement::AfterTurn must exclude RewindTo while still allowing in-turn commands"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

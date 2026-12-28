@@ -2583,9 +2583,11 @@ fn a_whole_fork_takes_its_first_prompt_at_once() {
 #[test]
 fn a_fork_that_cannot_be_cut_ends_without_taking_a_prompt() {
     let mut adapter = forked(Some("e5"));
+    assert!(!adapter.exit_requested());
     adapter.handle_command(Command::new(CommandId::new("cmd-1"), prompt("hi")));
     feed(&mut adapter, &[state(&json!({}))]);
     let _ = adapter.drain_outputs();
+    assert!(!adapter.exit_requested());
     let lines = [rewind_error("no entry"), disposition("stead-2", "handled")];
     feed(&mut adapter, &lines);
     let outputs = adapter.drain_outputs();
@@ -2598,6 +2600,8 @@ fn a_fork_that_cannot_be_cut_ends_without_taking_a_prompt() {
         ),
         "{outputs:?}"
     );
+    assert!(adapter.exit_requested());
+    assert!(restart(&adapter).exit_requested());
 }
 
 // --- Dialogs ------------------------------------------------------------------------------

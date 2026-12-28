@@ -660,14 +660,13 @@ fn invalid_answer(message: &str) -> Outcome {
 
 /// Has a Thread go on in another Harness session, which starts with `start`: at once, or, while a
 /// process runs the current one, once that has ended. Its runner sees to that.
-fn leave_session(
+pub(crate) fn leave_session(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     start: SessionStart,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     threads::set_next_session(tx, thread_id, Some(start))?;
-    outbox::remove_rewinds(tx, thread_id)?;
     if harness_sessions::current(tx, thread_id)?.process.is_some() {
         tx.wake_harness(thread_id);
         return Ok(());

@@ -83,6 +83,10 @@ impl Identity {
         self.has_staged_rewind() || self.restart_for_held || self.exit_requested
     }
 
+    pub(super) fn exit_requested(&self) -> bool {
+        self.exit_requested
+    }
+
     /// Clears a pending Rewind once a resumed process launched at the cut has persisted a Turn.
     pub(super) fn settle_rewind(&mut self) {
         if self

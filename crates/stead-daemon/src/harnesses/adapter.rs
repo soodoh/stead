@@ -394,6 +394,11 @@ impl HarnessAdapter {
         with!(self, adapter => adapter.has_saved_session())
     }
 
+    /// [`Adapter::exit_requested`].
+    pub fn exit_requested(&self) -> bool {
+        with!(self, adapter => adapter.exit_requested())
+    }
+
     /// [`Adapter::tick`].
     pub fn tick(&mut self, now: ClockTick) {
         with!(self, adapter => adapter.tick(now));

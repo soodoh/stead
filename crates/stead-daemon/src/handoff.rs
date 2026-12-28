@@ -7,12 +7,12 @@
 
 pub mod digest;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 use stead_harness::{Command, CommandBody, ContentBlock};
 use stead_protocol::Timestamp;
-use stead_protocol::thread_log::{HandoffReason, ItemKind, ThreadId};
+use stead_protocol::thread_log::{HandoffReason, ItemId, ItemKind, ThreadId};
 
 use self::digest::Digest;
 use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
@@ -143,8 +143,8 @@ fn digest_of(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<
     let is_waiting = |item: &stead_protocol::thread_log::Item| {
         mapping.accepted_items().any(|waiting| *waiting == item.id)
     };
-    let kept_sessions: BTreeSet<u32> = items
-        .as_slice()
+    let slice = items.as_slice();
+    let kept_sessions: BTreeSet<u32> = slice
         .iter()
         .filter(|item| {
             item.rewound_by.is_none()
@@ -168,13 +168,34 @@ fn digest_of(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<
     if kept_sessions.is_empty() {
         return Ok(None);
     }
+    let item_sessions: BTreeMap<&ItemId, u32> = slice
+        .iter()
+        .map(|item| (&item.id, item.session_index))
+        .collect();
+    let is_rewound_past = |session_index: u32| -> bool {
+        let rewound_fresh = slice.iter().any(|item| {
+            item.session_index == session_index
+                && item.scope.is_none()
+                && item.rewound_by.is_some()
+                && matches!(item.kind, ItemKind::FreshSession)
+        });
+        let rewound_before = slice.iter().any(|item| {
+            item.rewound_by.is_none()
+                && item.scope.is_none()
+                && item.session_index >= session_index
+                && matches!(&item.kind, ItemKind::Rewind { target_item_id, .. }
+                    if item_sessions
+                        .get(target_item_id)
+                        .is_some_and(|&target_session| target_session < session_index))
+        });
+        rewound_fresh || rewound_before
+    };
     let since = harness_sessions::without_handoff(connection, thread_id)?
         .into_iter()
-        .filter(|index| *index == 0 || kept_sessions.contains(index))
+        .filter(|&index| index == 0 || kept_sessions.contains(&index) || !is_rewound_past(index))
         .max()
         .unwrap_or(0);
-    let known = items
-        .as_slice()
+    let known = slice
         .iter()
         .filter(|item| item.session_index >= since && !is_waiting(item));
     Ok(digest::build(known, digest::BUDGET))
@@ -401,6 +422,217 @@ mod tests {
             "{}",
             after_rewind.text
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_of_does_not_leak_history_across_empty_or_in_session_rewound_harness_session() {
+        use stead_harness::NativeSessionId;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-handoff-harness-clear-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let thread_id = ThreadId::new("t-handoff-clear");
+        let thread = Thread {
+            id: thread_id.clone(),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: None,
+        };
+
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                threads::create(tx, &thread, now)?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                // Session 0: Turn 1 ("Remember secret" -> "Got it").
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        Some("t1"),
+                        "s0-u",
+                        0,
+                        None,
+                        ItemKind::UserMessage {
+                            text: "Remember secret".to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    ),
+                )?;
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        Some("t1"),
+                        "s0-a",
+                        0,
+                        None,
+                        ItemKind::AssistantMessage {
+                            text: "Got it".to_owned(),
+                        },
+                    ),
+                )?;
+                // Session 1: Harness-initiated switch (`/clear` or `/new-ext`) with no
+                // `ItemKind::FreshSession` and no conversation items yet.
+                harness_sessions::follow(
+                    tx,
+                    &thread_id,
+                    &NativeSessionId::new("sess-after-clear"),
+                    false,
+                )?;
+                let mapping = harness_sessions::mapping(tx, &thread_id)?.into_next_session();
+                harness_sessions::set_mapping(tx, &thread_id, &mapping)?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        // 1. Untouched empty `SessionStart::Harness` session must block pre-`/clear` history.
+        assert_eq!(db.read(|conn| digest_of(conn, &thread_id)).unwrap(), None);
+
+        // 2. Rewinding to an item *within* Session 1 (leaving Session 1 with only an un-rewound
+        //    Notice and rewound Turn 2) must still block pre-`/clear` history.
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        None,
+                        "s1-notice",
+                        1,
+                        None,
+                        ItemKind::Notice {
+                            level: NoticeLevel::Info,
+                            text: "Cleared".to_owned(),
+                        },
+                    ),
+                )?;
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        Some("t2"),
+                        "s1-u",
+                        1,
+                        None,
+                        ItemKind::UserMessage {
+                            text: "After clear".to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    ),
+                )?;
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        None,
+                        "s1-rw-inner",
+                        1,
+                        None,
+                        ItemKind::Rewind {
+                            rewind_id: RewindId::new("rw-inner"),
+                            target_item_id: ItemId::new("s1-notice"),
+                        },
+                    ),
+                )?;
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    NewEntry {
+                        timestamp: now,
+                        turn_id: None,
+                        body: EntryBody::Patch {
+                            item_id: ItemId::new("s1-u"),
+                            patch: Patch::MarkRewound {
+                                rewind_id: RewindId::new("rw-inner"),
+                            },
+                        },
+                    },
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(db.read(|conn| digest_of(conn, &thread_id)).unwrap(), None);
+
+        // 3. Rewinding *past* Session 1 back to Session 0 (`s0-a`) restores Session 0's history.
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        None,
+                        "s1-rw-back",
+                        1,
+                        None,
+                        ItemKind::Rewind {
+                            rewind_id: RewindId::new("rw-back"),
+                            target_item_id: ItemId::new("s0-a"),
+                        },
+                    ),
+                )?;
+                for id in ["s1-notice", "s1-rw-inner"] {
+                    thread_log::append(
+                        tx,
+                        &thread_id,
+                        NewEntry {
+                            timestamp: now,
+                            turn_id: None,
+                            body: EntryBody::Patch {
+                                item_id: ItemId::new(id),
+                                patch: Patch::MarkRewound {
+                                    rewind_id: RewindId::new("rw-back"),
+                                },
+                            },
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+        let after_rewind = db
+            .read(|conn| digest_of(conn, &thread_id))
+            .unwrap()
+            .expect("rewinding past a Harness-switched session must keep Session 0 history");
+        assert!(after_rewind.text.contains("Remember secret"));
+        assert!(after_rewind.text.contains("Got it"));
+        assert!(!after_rewind.text.contains("After clear"));
 
         let _ = fs::remove_dir_all(&dir);
     }

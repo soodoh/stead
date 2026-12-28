@@ -247,19 +247,14 @@ pub fn record_events(
             && is_rewind_refusal_notice(&event.kind)
             && threads::next_session(tx, thread_id)?.is_none()
         {
-            outbox::remove_rewinds(tx, thread_id)?;
-            threads::set_next_session(
+            crate::threads::leave_session(
                 tx,
                 thread_id,
-                Some(SessionStart::Handoff {
+                SessionStart::Handoff {
                     reason: HandoffReason::Rewind,
-                }),
+                },
+                now,
             )?;
-            if harness_sessions::current(tx, thread_id)?.process.is_some() {
-                tx.wake_harness(thread_id);
-            } else {
-                handoff::start_next_session(tx, thread_id, now)?;
-            }
         }
     }
     ids.check()?;

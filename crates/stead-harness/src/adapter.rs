@@ -535,6 +535,16 @@ pub trait Adapter: Sized {
         true
     }
 
+    /// Whether this adapter has already emitted [`AdapterOutput::RequestExit`] for the current
+    /// process and is waiting for it to exit.
+    ///
+    /// Persisted across [`save_state`](Self::save_state) / [`restore_state`](Self::restore_state)
+    /// so Steady still terminates the holder if it restarts between committing the batch that
+    /// emitted `RequestExit` and signalling the holder.
+    fn exit_requested(&self) -> bool {
+        false
+    }
+
     /// Advances the adapter's logical clock to `now`.
     fn tick(&mut self, now: ClockTick);
 

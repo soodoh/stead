@@ -195,8 +195,9 @@ pub struct AcpAdapter {
     /// What the session was last reported to support.
     #[serde(default)]
     capabilities: Capabilities,
-    /// Whether a `session/rewind` RPC failed on this process, so later prompts wait for Steady to
-    /// replace the un-rewound process with a Handoff.
+    /// Whether a Rewind failed on this process (either because a `session/rewind` RPC was refused
+    /// or because no rewind cursor was known for the target anchor), so later prompts wait for
+    /// Steady to replace the un-rewound process with a Handoff.
     #[serde(default)]
     rewind_failed: bool,
     outputs: VecDeque<AdapterOutput>,
@@ -964,13 +965,12 @@ impl AcpAdapter {
                 Ok(Err(_)) => self.unrecognized(None, raw),
                 Err(error) => self.refused("rename the session", &error),
             },
-            Request::Rewind => match result {
-                Ok(_) => self.rewind_failed = false,
-                Err(error) => {
+            Request::Rewind => {
+                if let Err(error) = result {
                     self.rewind_failed = true;
                     self.refused("rewind the session", &error);
                 }
-            },
+            }
         }
     }
 
@@ -2320,6 +2320,10 @@ impl Adapter for AcpAdapter {
 
     fn has_saved_session(&self) -> bool {
         self.session_saved
+    }
+
+    fn exit_requested(&self) -> bool {
+        matches!(self.phase, Phase::Failed { .. })
     }
 
     fn tick(&mut self, _now: ClockTick) {}

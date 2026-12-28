@@ -95,7 +95,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             let id = CommandId::new(random::ulid(now)?.to_string());
             opening.push(Command::new(id, body));
         }
-        let opening = process.digest(Vec::new(), opening, now, None, false)?;
+        let opening = process.digest(Vec::new(), opening, now, None)?;
         let holder = Holder {
             id: holder_id.clone(),
             kind: HolderKind::Pipe,
@@ -309,7 +309,8 @@ fn prepare(
         false
     };
     if must_recover {
-        let is_fork = matches!(session.start, Some(SessionStart::Fork { .. }));
+        let is_fork =
+            !session.resumable && matches!(session.start, Some(SessionStart::Fork { .. }));
         let (thread_id, now) = (thread_id.clone(), (context.clock)());
         session = context.database.write(move |tx| {
             if is_fork {
@@ -2140,6 +2141,226 @@ mod tests {
             !db.read(|conn| parent_still_at_fork_tip(conn, &fork_thread, &parent_native))
                 .unwrap()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_classifies_recovery_handoff_on_resumable_native_fork_as_recovery_not_fork() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadParent, ThreadState};
+        use stead_protocol::thread_log::{
+            EntryBody, HandoffReason, Item, ItemId, ItemKind, Origin, ThreadId, TurnId,
+        };
+
+        use crate::database::thread_log::NewEntry;
+        use crate::database::{Database, MIGRATIONS, harness_sessions, thread_log, threads};
+        use crate::mapper::SessionUpdate;
+        use crate::profile::{ContinuationKey, ProfileSource};
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-launch-fork-recovery-{}",
+            crate::random::uuid().unwrap()
+        ));
+        let new_home = dir.join("claude-new");
+        let old_home = dir.join("claude-old");
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("steady.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[profiles.claude]\nharness = \"claude\"\nhome = \"{}\"\n",
+                new_home.display()
+            ),
+        )
+        .unwrap();
+
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            config_path,
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let old_key = ContinuationKey {
+            harness: "claude".to_owned(),
+            home_dir: old_home,
+        };
+
+        let make_fork = move |tx: &mut crate::database::WriteTx<'_>,
+                              id: &ThreadId,
+                              resumable: bool|
+              -> rusqlite::Result<()> {
+            threads::create(
+                tx,
+                &Thread {
+                    id: id.clone(),
+                    project_id: None,
+                    cwd: "/".to_owned(),
+                    title: None,
+                    state: ThreadState::Idle,
+                    profile: "claude".to_owned(),
+                    model: None,
+                    effort: None,
+                    model_options: BTreeMap::new(),
+                    access_level: AccessLevel::FullAccess,
+                    plan_mode: false,
+                    parent: Some(Box::new(ThreadParent::Fork {
+                        thread_id: ThreadId::new("parent-1"),
+                        item_id: ItemId::new("p-a1"),
+                    })),
+                },
+                now,
+            )?;
+            harness_sessions::create_first_fork(
+                tx,
+                id,
+                SessionStart::Fork {
+                    parent_session_id: NativeSessionId::new("claude-parent-1"),
+                    at: Some(Anchor::claude_uuid("u-parent-1")),
+                },
+                Some(&old_key),
+                None,
+            )?;
+            if resumable {
+                harness_sessions::report(
+                    tx,
+                    id,
+                    &SessionUpdate {
+                        native_session_id: NativeSessionId::new("claude-fork-saved"),
+                        harness_version: None,
+                        capabilities: stead_harness::Capabilities::default(),
+                    },
+                )?;
+                harness_sessions::set_resumable(tx, id)?;
+            }
+            thread_log::append(
+                tx,
+                id,
+                NewEntry {
+                    timestamp: now,
+                    turn_id: Some(TurnId::new("turn-1")),
+                    body: EntryBody::Create {
+                        item: Item {
+                            id: ItemId::new("u1"),
+                            turn_id: None,
+                            scope: None,
+                            session_index: 0,
+                            anchor: None,
+                            origin: Origin::Live,
+                            rewound_by: None,
+                            resolution: None,
+                            kind: ItemKind::UserMessage {
+                                text: "Hello".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: None,
+                            },
+                        },
+                    },
+                },
+            )?;
+            Ok(())
+        };
+
+        let resumable_fork_id = ThreadId::new("fork-resumable");
+        let unresumable_fork_id = ThreadId::new("fork-unresumable");
+        db.write({
+            let r = resumable_fork_id.clone();
+            let u = unresumable_fork_id.clone();
+            move |tx| {
+                make_fork(tx, &r, true)?;
+                make_fork(tx, &u, false)?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Context::for_test(db, profile_source, paths, lock, now);
+
+        // 1. Resumable native Fork whose home changed must get a Recovery Handoff from session 0.
+        let holder_1 = HolderId::new("01JFQ0000000000000000000R1").unwrap();
+        let _ = prepare(&context, &resumable_fork_id, &holder_1).unwrap();
+        let (session_r, items_r) = context
+            .database
+            .read(|conn| {
+                Ok((
+                    harness_sessions::current(conn, &resumable_fork_id)?,
+                    thread_log::snapshot(conn, &resumable_fork_id)?.unwrap().1,
+                ))
+            })
+            .unwrap();
+        assert_eq!(session_r.index, 1);
+        assert_eq!(
+            session_r.start,
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Recovery,
+            })
+        );
+        assert!(items_r.as_slice().iter().any(|item| matches!(
+            item.kind,
+            ItemKind::Handoff {
+                from_session_index: Some(0),
+                to_session_index: 1,
+                reason: HandoffReason::Recovery,
+                ..
+            }
+        )));
+
+        // 2. Unresumable native Fork whose home changed still gets a Fork fallback Handoff.
+        let holder_2 = HolderId::new("01JFQ0000000000000000000R2").unwrap();
+        let _ = prepare(&context, &unresumable_fork_id, &holder_2).unwrap();
+        let (session_u, items_u) = context
+            .database
+            .read(|conn| {
+                Ok((
+                    harness_sessions::current(conn, &unresumable_fork_id)?,
+                    thread_log::snapshot(conn, &unresumable_fork_id)?.unwrap().1,
+                ))
+            })
+            .unwrap();
+        assert_eq!(session_u.index, 1);
+        assert_eq!(
+            session_u.start,
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Fork,
+            })
+        );
+        assert!(items_u.as_slice().iter().any(|item| matches!(
+            item.kind,
+            ItemKind::Handoff {
+                from_session_index: None,
+                to_session_index: 1,
+                reason: HandoffReason::Fork,
+                ..
+            }
+        )));
 
         let _ = fs::remove_dir_all(&dir);
     }

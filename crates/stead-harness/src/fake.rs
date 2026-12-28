@@ -300,6 +300,10 @@ impl Adapter for FakeAdapter {
         self.claude.has_saved_session()
     }
 
+    fn exit_requested(&self) -> bool {
+        self.claude.exit_requested()
+    }
+
     fn tick(&mut self, now: ClockTick) {
         self.claude.tick(now);
         self.take_outputs();

@@ -1873,6 +1873,10 @@ impl Adapter for AgyAdapter {
         self.inner.has_saved_session()
     }
 
+    fn exit_requested(&self) -> bool {
+        self.inner.exit_requested()
+    }
+
     fn tick(&mut self, now: ClockTick) {
         self.inner.tick(now);
     }
