@@ -988,14 +988,19 @@ fn result(usage: [u64; 4], total_cost_usd: f64) -> Value {
 /// An adapter whose session had cost `total_cost_usd` when the process started.
 fn costing(total_cost_usd: f64) -> ClaudeAdapter {
     let mut adapter = common::adapter();
-    let [initialize, _, usage] = startup(&mut adapter);
+    let [initialize, _, usage, settings] = startup(&mut adapter);
     let cost = answered(
         &usage,
         json!({"session": {"total_cost_usd": total_cost_usd}, "rate_limits": null}),
     );
+    let applied = json!({"model": "claude-haiku-5-5", "effort": "high"});
     feed(
         &mut adapter,
-        &[common::initialize_response(&initialize["request_id"]), cost],
+        &[
+            common::initialize_response(&initialize["request_id"]),
+            cost,
+            common::settings_response(&settings["request_id"], applied),
+        ],
     );
     adapter.drain_outputs();
     adapter
@@ -1036,7 +1041,7 @@ fn used_by(model: &str, tokens: [u64; 4], cost_nanos: Option<u64>) -> EventKind 
 
 #[test]
 fn a_new_adapter_turns_off_automatic_continue_and_asks_the_cost_so_far() {
-    let [initialize, settings, usage] = startup(&mut common::adapter());
+    let [initialize, settings, usage, current] = startup(&mut common::adapter());
 
     assert_eq!(
         initialize["request"],
@@ -1049,12 +1054,13 @@ fn a_new_adapter_turns_off_automatic_continue_and_asks_the_cost_so_far() {
     );
     // Without `skip_behaviors` Claude answers before it takes the first prompt.
     assert_eq!(usage["request"], json!({"subtype": "get_usage"}));
+    assert_eq!(current["request"], json!({"subtype": "get_settings"}));
 }
 
 #[test]
 fn the_fixed_settings_are_applied_quietly_and_a_refusal_is_shown() {
     let mut adapter = common::adapter();
-    let [_, settings, usage] = startup(&mut adapter);
+    let [_, settings, usage, _] = startup(&mut adapter);
 
     let applied = answered(&settings, json!({}));
     assert_eq!(after(&mut adapter, &[applied]), []);
@@ -1064,7 +1070,7 @@ fn the_fixed_settings_are_applied_quietly_and_a_refusal_is_shown() {
     assert_eq!(after(&mut adapter, &[cost]), []);
 
     let mut adapter = common::adapter();
-    let [_, settings, _] = startup(&mut adapter);
+    let [_, settings, _, _] = startup(&mut adapter);
     assert_eq!(
         after(&mut adapter, &[refused(&settings, "no")]),
         [notice(NoticeLevel::Error, "Claude refused: no")]

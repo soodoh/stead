@@ -368,9 +368,9 @@ fn an_option_or_value_that_is_not_on_offer_is_refused_with_the_valid_ones() {
     }
     let refused = refused_new(on_profile("fake", [("style", text("fancy"))]));
     assert!(refused.contains(r#""plain", "true""#), "{refused}");
-    // No real Harness offers any yet.
+    // Claude offers only `ultracode`.
     let refused = refused_new(on_profile("claude", [("fast", on())]));
-    assert!(refused.contains("offers no model options"), "{refused}");
+    assert!(refused.contains("`ultracode` (true or false)"), "{refused}");
     // The effort has a field of its own, also where nobody knows the options.
     refused_new(on_profile("unknown", [("effort", text("high"))]));
     refused_new(on_profile("unknown", [("", on())]));
@@ -1559,4 +1559,93 @@ fn rusqlite_text(
     id: &str,
 ) -> rusqlite::Result<String> {
     connection.query_row(query, [id], |row| row.get(0))
+}
+
+#[test]
+fn claude_ultracode_survives_a_fresh_session() {
+    let home = Home::new();
+    let stdin_log = home.paths().state.join("claude-ultracode-stdin.jsonl");
+    fs::create_dir_all(home.paths().state).unwrap();
+    let script = format!(
+        r#"
+ultracode=false
+model="claude-opus-5-5"
+effort="high"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{stdin_log}"
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","commands":[],"models":[{{"value":"default","supportsEffort":true}}]}}}}}}\n' "$id"
+            ;;
+        *'"subtype":"apply_flag_settings"'*)
+            case "$line" in *'"ultracode":true'*) ultracode=true ;; *'"ultracode":false'*) ultracode=false ;; esac
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$id"
+            ;;
+        *'"subtype":"get_settings"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"effective":{{}},"applied":{{"model":"%s","effort":"%s","ultracode":%s,"ultracodeRequested":%s,"ultracodeAvailable":true}}}}}}}}\n' "$id" "$model" "$effort" "$ultracode" "$ultracode"
+            ;;
+        *'"subtype":"get_usage"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"session":{{"total_cost_usd":0}}}}}}}}\n' "$id"
+            ;;
+        *'"type":"user"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            printf '{{"type":"system","subtype":"init","session_id":"s-ultra","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-ultra","message":{{"role":"user","content":[{{"type":"text","text":"ok"}}]}}}}\n' "$uuid"
+            printf '{{"type":"assistant","uuid":"a-%s","session_id":"s-ultra","message":{{"id":"m-%s","role":"assistant","model":"%s","content":[{{"type":"text","text":"ok"}}],"stop_reason":"end_turn"}}}}\n' "$uuid" "$uuid" "$model"
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-ultra","result":"ok"}}\n'
+            ;;
+    esac
+done
+"#,
+        stdin_log = stdin_log.display(),
+    );
+    home.install(&script);
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("claude", [("ultracode", on())]));
+    let record = Record::of(&home, &thread);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    record.wait_for(&["ultracode=true"]);
+    assert_eq!(chosen(&thread.thread()), json!({"ultracode": true}));
+
+    assert_eq!(
+        thread.try_fresh_session(),
+        Outcome::Result(ResponseBody::ThreadFreshSessionStarted)
+    );
+    assert_eq!(chosen(&thread.thread()), json!({"ultracode": true}));
+    thread.send("Second");
+    thread.wait_for_turns(2);
+    record.wait_for(&["ultracode=true"]);
+    assert_eq!(chosen(&thread.thread()), json!({"ultracode": true}));
+
+    let lines: Vec<Value> = fs::read_to_string(&stdin_log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let second_init = lines
+        .iter()
+        .rposition(|line| line["request"]["subtype"] == "initialize")
+        .unwrap();
+    let after: Vec<String> = lines[second_init..]
+        .iter()
+        .map(|line| {
+            line["request"]["subtype"]
+                .as_str()
+                .map_or_else(|| line["type"].as_str().unwrap().to_owned(), str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        after,
+        [
+            "initialize",
+            "apply_flag_settings",
+            "get_usage",
+            "get_settings",
+            "apply_flag_settings",
+            "get_settings",
+            "user",
+        ]
+    );
 }
