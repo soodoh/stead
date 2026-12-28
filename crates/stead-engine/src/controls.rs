@@ -41,7 +41,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
 
     async fn unpause(&self, id: &RunId, latest: bool) -> Result<(), RunError<H::JournalError>> {
         self.change(id, move |tx, run, folder| {
-            if !is_paused(run) {
+            if !is_paused_or_held(run) {
                 return Ok(Err(RunError::WrongState(run.state)));
             }
             if latest {
@@ -63,7 +63,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     /// durable call. The Steps that run by then finish first.
     pub async fn upgrade(&self, id: &RunId) -> Result<(), RunError<H::JournalError>> {
         self.change(id, |tx, run, folder| {
-            if is_paused(run) {
+            if is_paused_or_held(run) {
                 return Ok(Err(RunError::WrongState(run.state)));
             }
             let Some(newest) = keep_newest(tx, folder, &run.workflow)? else {
@@ -170,7 +170,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     }
 }
 
-fn is_paused(run: &Run) -> bool {
+fn is_paused_or_held(run: &Run) -> bool {
     matches!(run.state, RunState::Paused | RunState::Held)
 }
 
@@ -268,7 +268,7 @@ pub(crate) fn cancel_run<S: JournalStore>(
     // `onEnd` doesn't run before the agents have stopped.
     let on_end_began = run.end.as_ref().filter(|_| !run.stop_agents);
     if let Some(end) = on_end_began
-        && !is_paused(run)
+        && !is_paused_or_held(run)
     {
         return Ok(Cancel::TooLate(end.outcome));
     }

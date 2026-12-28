@@ -917,6 +917,70 @@ async fn upgrade_reaches_a_step_that_backs_off_with_its_next_attempt() {
     assert_eq!(steady.call(&id, "a").await.retrying.unwrap().failed, 1);
 }
 
+/// "merge" failed as the Run paused, so the resumed Run owes it another try. The upgrade comes before
+/// that starts.
+#[tokio::test]
+async fn upgrade_does_not_replay_a_failure_that_the_run_still_has_to_retry() {
+    let version = |name: &str| {
+        format!(
+            r#"
+            const go = (name: string) => step(name, {{}}, () => exec("print", [name, "{name}"]));
+            const a = async () => {{
+                try {{ await go("lint"); }} catch {{ throw new Error("lint failed"); }}
+            }};
+            const b = async () => {{
+                try {{ await go("slow"); }} catch {{}}
+                try {{ await go("merge"); }} catch {{ stop("conflict"); }}
+            }};
+            await Promise.all([a(), b()]);
+            return "{name}";
+            "#
+        )
+    };
+    let steady = Steady::new();
+    let broken = Rc::new(Cell::new(true));
+    let breaks = Rc::clone(&broken);
+    steady.host.script_exec(move |request| {
+        let broken = breaks.get();
+        async move {
+            // "slow" fails first, then "lint", and "merge" only once the body has failed.
+            polls(match request.args[0].as_str() {
+                "slow" => 2,
+                "lint" => 4,
+                _ => 8,
+            })
+            .await;
+            if broken {
+                return Err(HostError::new("broke"));
+            }
+            Ok(printed(""))
+        }
+    });
+    let id = steady
+        .start(&load_with("", &version("old")).await, json!(null))
+        .await;
+    steady.drive_to(&id, RunState::Paused).await;
+    assert_eq!(steady.error(&id).await, "lint failed");
+    let merge = steady.call(&id, "merge").await.settled.unwrap().outcome;
+    assert!(matches!(merge, CallOutcome::Failed { retry: true, .. }));
+
+    broken.set(false);
+    {
+        let mut drive = pin!(steady.engine.drive(&id));
+        assert_waits(drive.as_mut());
+        steady
+            .host
+            .set_workflows(load_with("", &version("new")).await);
+        steady.engine.upgrade(&id).await.unwrap();
+        assert_eq!(drive.await, Ok(RunState::Completed));
+    }
+    assert_eq!(steady.run(&id).await.result, Some(json!("new")));
+    assert_eq!(
+        steady.printed()[3..],
+        ["lint old", "slow old", "merge new"].map(str::to_owned)
+    );
+}
+
 #[tokio::test]
 async fn upgrade_is_not_for_paused_runs() {
     let steady = Steady::new();
@@ -1180,6 +1244,27 @@ async fn agents_that_do_not_stop_pause_the_run_before_on_end() {
     assert_eq!(engine.drive(&id).await, Ok(RunState::Cancelled));
     assert_eq!(host.inner.stopped_agents().len(), 3);
     assert_eq!(host.inner.execs().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_stops_the_agents_even_if_the_source_no_longer_opens() {
+    let steady = Steady::new();
+    let id = steady
+        .start(&load_with("", TWO_STEPS).await, json!(null))
+        .await;
+    let version = steady.run(&id).await.version;
+    let broken = steady.host.transact(move |tx| {
+        let mut source = tx.version(&version)?.unwrap();
+        for text in source.sources.values_mut() {
+            "throw new Error('refused');".clone_into(text);
+        }
+        tx.put_version(&source)
+    });
+    broken.await.unwrap();
+    steady.engine.cancel(&id, "enough").await.unwrap();
+    steady.drive_to(&id, RunState::Paused).await;
+    assert_eq!(steady.error(&id).await, "refused");
+    assert_eq!(steady.host.stopped_agents(), std::slice::from_ref(&id));
 }
 
 // What a Step changes outside its Run

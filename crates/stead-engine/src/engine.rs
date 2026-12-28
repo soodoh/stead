@@ -405,9 +405,12 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     async fn execute(&mut self, source: VersionSource) -> Result<RunState, Halt<H::JournalError>> {
         let modules = Rc::new(RefCell::new(PinnedModules::new(source.sources)));
         let observer: Rc<dyn RunObserver> = self.recorder.clone();
-        let js = JsRun::open(&source.entry_path, &self.run.workflow, modules, observer).await?;
-        self.resume_after.clone_from(&js.resume_after);
+        let js = JsRun::open(&source.entry_path, &self.run.workflow, modules, observer).await;
+        if let Ok(js) = &js {
+            self.resume_after.clone_from(&js.resume_after);
+        }
 
+        // A source that doesn't open is no reason to leave the agents at work.
         if self.run.stop_agents {
             self.host.stop_agents(&self.run.id).await.map_err(|err| {
                 let error = format!("the Run's agents couldn't be stopped: {err}");
@@ -420,6 +423,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             .await?;
         }
 
+        let js = js?;
         let (payload, id) = (self.run.payload.clone(), self.run.id.clone());
         let Some(end) = self.run.end.clone() else {
             let key = self.run.key.clone();
@@ -808,13 +812,17 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     }
 
     /// Takes the call to answer from the journal next: of those the code made, the one that ended
-    /// first. [`Self::next_retry`] has taken the calls to run again.
+    /// first. A call to run again has no answer yet. It stays until [`Self::next_retry`] takes it,
+    /// or until the Run moves to another version, where it runs.
     fn next_recorded(&mut self) -> Option<(String, CallOutcome)> {
         let (index, settled) = self
             .called
             .iter()
             .enumerate()
-            .filter_map(|(index, name)| Some((index, self.records.get(name)?.settled.as_ref()?)))
+            .filter_map(|(index, name)| {
+                let call = self.records.get(name).filter(|call| !failed(call, true))?;
+                Some((index, call.settled.as_ref()?))
+            })
             .min_by_key(|(_, settled)| settled.order)?;
         let outcome = settled.outcome.clone();
         Some((self.called.remove(index)?, outcome))
