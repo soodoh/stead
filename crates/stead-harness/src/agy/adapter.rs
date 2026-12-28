@@ -745,6 +745,12 @@ impl ChildPollState {
         self.unread_live.iter().any(|later| later.is_told(id))
     }
 
+    /// Whether a message to `id` is waiting in [`unread_live`](Self::unread_live) ahead of the
+    /// parent transcript.
+    fn is_resumed_later(&self, id: &NativeSessionId) -> bool {
+        self.unread_live.iter().any(|live| live.resumes(id))
+    }
+
     /// Does what `step`, just taken from [`unread_live`](Self::unread_live), did to the runs that
     /// the transcript has reached. Adds the stops that Steady doesn't know of, or no longer shows,
     /// to `finished`.
@@ -1215,8 +1221,7 @@ impl AgyAdapter {
                                             &mut visited,
                                             &mut queue,
                                         );
-                                        let resumed_later =
-                                            next.unread_live.iter().any(|live| live.resumes(&id));
+                                        let resumed_later = next.is_resumed_later(&id);
                                         if *outcome == SubagentOutcome::Stopped {
                                             let stopped_later = next
                                                 .unread_live
@@ -1440,7 +1445,7 @@ impl AgyAdapter {
                         if *outcome != SubagentOutcome::Stopped {
                             if let Some(count) = next.scratch.nested_runs.get_mut(&id) {
                                 count.answer();
-                            } else if !next.unread_live.iter().any(|live| live.resumes(&id)) {
+                            } else if !next.is_resumed_later(&id) {
                                 next.running_subagents.remove(&id);
                             }
                         }
@@ -1475,7 +1480,7 @@ impl AgyAdapter {
         let mut under_stopped = Vec::new();
         for (id, count) in scratch.nested_runs {
             if count.is_over() {
-                if !next.unread_live.iter().any(|live| live.resumes(&id)) {
+                if !next.is_resumed_later(&id) {
                     next.running_subagents.remove(&id);
                 }
                 next.transcript_running.remove(&id);

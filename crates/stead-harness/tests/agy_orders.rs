@@ -488,17 +488,18 @@ impl World {
             // The parent's transcript is read first, so the order of a message and an answer read
             // in the same poll can't be told apart.
             if !is_running {
-                let last_stop = before
+                let start = before
                     .iter()
-                    .rposition(|act| act.action.stops(who) && act.was_running[who as usize])
-                    .unwrap_or_default();
-                if before[last_stop..].iter().any(|answer| {
+                    .rposition(|act| {
+                        act.action.stops(who)
+                            && (act.was_running[who as usize] || act.live == LiveReport::Reported)
+                    })
+                    .map_or(0, |index| index + 1);
+                if before[start..].iter().any(|answer| {
                     answer.action == Answer(who)
-                        && has(
-                            &before[last_stop..answer.index],
-                            Message(Parent, who),
-                            |sent| sent.was_running[who as usize] && self.one_read(sent, answer),
-                        )
+                        && has(&before[start..answer.index], Message(Parent, who), |sent| {
+                            sent.was_running[who as usize] && self.one_read(sent, answer)
+                        })
                 }) {
                     defects.insert(Defect::UntellableOrder);
                 }
