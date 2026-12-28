@@ -1,6 +1,6 @@
 //! The holder runtime: spawns one child process, delivers each input command to it at most
 //! once, retains its exit status in a durable [`Spool`] until acknowledged, relays link frames
-//! between its link shims and Steady, and serves holder protocol v0 on its Unix socket
+//! between its link shims and Steady, and serves holder protocol v1 on its Unix socket
 //! (ADR 0007).
 //!
 //! What a pipe holder does on top of that is here too: it owns a headless child's stdio pipes

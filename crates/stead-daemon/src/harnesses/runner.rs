@@ -51,7 +51,8 @@ use super::{Context, incompatible, launch};
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
 use crate::database::{
-    WriteTx, harness_sessions, holders, open_requests, outbox, projects, threads, worktrees,
+    Database, WriteTx, harness_sessions, holders, open_requests, outbox, projects, threads,
+    worktrees,
 };
 use crate::mcp::link::{ShimMessage, decode_shim_frame, encode_server_frame};
 use crate::mcp::policy::{self, CallerContext, ThreadOrigin};
@@ -717,9 +718,13 @@ impl Runner {
             }
             IngestTx::ProcessGone => return Ok(IngestOutcome::ProcessGone),
         };
-        if read && writer.acknowledge(batch.cursor).is_err() && batch.end.is_some() {
+        let ack_ok = !read || writer.acknowledge(batch.cursor).is_ok();
+        if !ack_ok && batch.end.is_some() {
             // Any other batch is acknowledged with the next one, but this is the last.
             let _ = acknowledge_exit(&process.socket, batch.cursor);
+        }
+        if batch.end.is_some() || !ack_ok || self.is_stopping() {
+            mcp_workers.signal_stop();
         }
         database.publish(&changes);
         for input in &batch.inputs {
@@ -728,10 +733,11 @@ impl Runner {
         // Link frames are dispatched only after the batch commits and its cursor is acknowledged so
         // non-idempotent tools (`delegate_task`, `send_to_user`, `request_secret`) run at most once
         // per spooled record. Skip them when the Harness already exited in the same batch (the
-        // holder exit has been acknowledged and its link sockets are closing). If Steady crashes
-        // mid-handler, the shim's deadline timeout reports that the call won't run again unless
-        // Steady had already started it (ADR 0012).
-        if batch.end.is_none() {
+        // holder exit has been acknowledged and its link sockets are closing) or when acknowledging
+        // failed on a dead holder socket (`!ack_ok`, so replies could not be delivered). If Steady
+        // crashes mid-handler, the shim's deadline timeout reports that the call won't run again
+        // unless Steady had already started it (ADR 0012).
+        if batch.end.is_none() && ack_ok {
             for (link, bytes) in batch.link_frames {
                 self.dispatch_link_frame(&process.holder_id, link, bytes, writer, mcp_workers);
             }
@@ -831,40 +837,7 @@ impl Runner {
                         services: Some(services),
                     },
                     &context.clock,
-                    move |caller_id| {
-                        db.read(|connection| {
-                            let Some(thread) = threads::get(connection, caller_id)? else {
-                                return Ok(None);
-                            };
-                            let archived = threads::is_archived(connection, caller_id)?;
-                            let delegation_depth =
-                                threads::delegation_depth(connection, caller_id)?;
-                            // While a mid-Turn option widening or profile switch waits for process
-                            // replacement, cap this holder to the stricter of what the Thread wants
-                            // and what the running process actually runs with.
-                            let runs_with =
-                                harness_sessions::current_optional(connection, caller_id)?
-                                    .and_then(|session| session.process)
-                                    .filter(|process| process.holder_id == holder_id)
-                                    .and_then(|process| process.runs_with);
-                            let access_level = policy::cap_access_level(
-                                runs_with.as_ref().map(|runs| runs.access_level),
-                                thread.access_level,
-                            );
-                            let plan_mode = policy::cap_plan_mode(
-                                runs_with.as_ref().map(|runs| runs.plan_mode),
-                                thread.plan_mode,
-                            );
-                            Ok(Some(CallerContext {
-                                origin: ThreadOrigin::from_parent(thread.parent.as_deref()),
-                                archived,
-                                access_level,
-                                plan_mode,
-                                delegation_depth,
-                            }))
-                        })
-                        .map_err(|err| err.to_string())
-                    },
+                    move |caller_id| load_caller_for_holder(&db, caller_id, &holder_id),
                 );
                 match encode_server_frame(&reply) {
                     Ok(encoded) => {
@@ -1083,6 +1056,56 @@ impl AgyPollSchedule {
     }
 }
 
+/// Loads the MCP [`CallerContext`] for `thread_id` bound to `holder_id`.
+///
+/// Fails closed when `thread_id`'s current Harness session has no live process owned by
+/// `holder_id` (for example after the process exited or was replaced by another holder), so a
+/// racing MCP worker can never fall back to widened Thread options without the ended holder's
+/// `runs_with` cap. Falls back to Thread options only when the matching live process has
+/// `runs_with == None` (legacy pre-migration rows).
+fn load_caller_for_holder(
+    database: &Database,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+) -> Result<Option<CallerContext>, String> {
+    database
+        .read(|connection| {
+            let Some(thread) = threads::get(connection, thread_id)? else {
+                return Ok(Ok(None));
+            };
+            let Some(process) = harness_sessions::current_optional(connection, thread_id)?
+                .and_then(|session| session.process)
+                .filter(|process| process.holder_id == *holder_id)
+            else {
+                return Ok(Err(
+                    "calling Harness process is no longer running".to_owned()
+                ));
+            };
+            let archived = threads::is_archived(connection, thread_id)?;
+            let delegation_depth = threads::delegation_depth(connection, thread_id)?;
+            // While a mid-Turn option widening or profile switch waits for process replacement,
+            // cap this holder to the stricter of what the Thread wants and what the running
+            // process actually runs with.
+            let runs_with = process.runs_with;
+            let access_level = policy::cap_access_level(
+                runs_with.as_ref().map(|runs| runs.access_level),
+                thread.access_level,
+            );
+            let plan_mode = policy::cap_plan_mode(
+                runs_with.as_ref().map(|runs| runs.plan_mode),
+                thread.plan_mode,
+            );
+            Ok(Ok(Some(CallerContext {
+                origin: ThreadOrigin::from_parent(thread.parent.as_deref()),
+                archived,
+                access_level,
+                plan_mode,
+                delegation_depth,
+            })))
+        })
+        .map_err(|err| err.to_string())?
+}
+
 /// Sends an immediate MCP tool error reply for `request`'s JSON-RPC `id` when Steady cannot
 /// dispatch a worker thread for it.
 fn send_tool_error_reply(
@@ -1130,6 +1153,10 @@ impl JoinOnDrop {
         Arc::clone(&self.attempt_stopping)
     }
 
+    fn signal_stop(&self) {
+        self.attempt_stopping.store(true, Ordering::SeqCst);
+    }
+
     fn try_acquire_slot(&self) -> Option<InflightSlot> {
         self.inflight
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -1150,7 +1177,7 @@ impl JoinOnDrop {
 
 impl Drop for JoinOnDrop {
     fn drop(&mut self) {
-        self.attempt_stopping.store(true, Ordering::SeqCst);
+        self.signal_stop();
         for handle in std::mem::take(&mut self.handles) {
             let _ = handle.join();
         }
@@ -2222,5 +2249,320 @@ mod tests {
         // `None` (no reader, ending, or unopened) suppresses periodic polling.
         assert!(!schedule.take_due(None, t1 + Duration::from_secs(10)));
         assert_eq!(schedule.wait_duration(None, t1), None);
+    }
+
+    #[test]
+    fn load_caller_fails_closed_for_ended_or_replaced_holder_and_respects_stopping_after_widening()
+    {
+        use std::sync::Arc;
+
+        use serde_json::json;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::harness_sessions::SessionProcess;
+        use crate::database::holders::{Holder, HolderKind, HolderOwner};
+        use crate::database::{Database, MIGRATIONS};
+        use crate::mcp::McpServer;
+        use crate::mcp::link::ServerMessage;
+        use crate::mcp::registry::fn_handler;
+        use crate::mcp::result::ToolResult;
+        use crate::mcp::tools::v1_registry;
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir =
+            std::env::temp_dir().join(format!("stead-runner-mcp-{}", random::uuid().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = profile_source.current();
+        let claude_profile = profiles.find("claude").unwrap();
+        let continuation_key = profiles.continuation_key(&claude_profile);
+
+        let thread_id = ThreadId::new("t-mcp-race");
+        let h1 = HolderId::new("01JFQ0000000000000000000B1").unwrap();
+        let h2 = HolderId::new("01JFQ0000000000000000000B2").unwrap();
+        let now = Timestamp::from_unix_millis(10_000).unwrap();
+        let future = Timestamp::from_unix_millis(60_000).unwrap();
+        let clock: crate::connections::Clock = Arc::new(move || now);
+        let saved_adapter = HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(
+            NativeSessionId::new("session-1"),
+        )))
+        .save_state()
+        .unwrap();
+
+        let narrow_thread = Thread {
+            id: thread_id.clone(),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::Supervised,
+            plan_mode: true,
+            parent: None,
+        };
+        let h1_runs_with = replacement::RunsWith::of(&narrow_thread, &claude_profile);
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let h1 = h1.clone();
+            let h2 = h2.clone();
+            let saved_adapter = saved_adapter.clone();
+            let continuation_key = continuation_key.clone();
+            let p1 = HolderPaths::from_dirs(&dir, &dir, &h1);
+            let p2 = HolderPaths::from_dirs(&dir, &dir, &h2);
+            move |tx| {
+                threads::create(tx, &narrow_thread, now)?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                for (id, paths) in [(&h1, p1), (&h2, p2)] {
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: id.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths,
+                            pid: None,
+                            protocol_version: None,
+                            state: HolderState::Running,
+                            cursor: 0,
+                        },
+                    )?;
+                }
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("session-1")),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id: h1,
+                        adapter_state: saved_adapter,
+                        runs_with: Some(h1_runs_with),
+                        stale: false,
+                    },
+                )?;
+                // Mid-Turn widening on the Thread row while H1 still runs under Supervised + plan.
+                let mut widened = narrow_thread.clone();
+                widened.access_level = AccessLevel::FullAccess;
+                widened.plan_mode = false;
+                threads::set_options(tx, &widened)
+            }
+        })
+        .unwrap();
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut reg = v1_registry();
+        {
+            let invocations = Arc::clone(&invocations);
+            reg.set_handler(
+                "delegate_task",
+                fn_handler(move |ctx, _| {
+                    invocations.fetch_add(1, Ordering::SeqCst);
+                    ToolResult::text(json!({ "cap": ctx.write_cap }).to_string())
+                }),
+            );
+        }
+        let server = McpServer::with_registry(reg);
+        let worktree_call = || {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "delegate_task",
+                    "arguments": { "task": "edit", "isolation": "worktree" }
+                }
+            })
+        };
+
+        // 1. While H1 is live (including after harness_sessions::follow), H1 stays capped at
+        //    Supervised + plan_mode: true even though `threads` was widened.
+        let ctx = load_caller_for_holder(&db, &thread_id, &h1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx.access_level, AccessLevel::Supervised);
+        assert!(ctx.plan_mode);
+
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                harness_sessions::follow(tx, &thread_id, &NativeSessionId::new("session-2"), true)
+            }
+        })
+        .unwrap();
+        let ctx_after_follow = load_caller_for_holder(&db, &thread_id, &h1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx_after_follow.access_level, AccessLevel::Supervised);
+        assert!(ctx_after_follow.plan_mode);
+
+        // 2. H1 exits (`end_process` clears holder_id and runs_with): load_caller fails closed and
+        //    refuses the worktree write instead of collapsing runs_with to None and failing open.
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| harness_sessions::end_process(tx, &thread_id)
+        })
+        .unwrap();
+        let ended_err = load_caller_for_holder(&db, &thread_id, &h1).unwrap_err();
+        assert!(ended_err.contains("no longer running"), "{ended_err}");
+        let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+            IncomingCall {
+                thread_id: thread_id.clone(),
+                deadline: future,
+                request: worktree_call(),
+                stopping: Arc::new(AtomicBool::new(false)),
+                services: None,
+            },
+            &clock,
+            |caller_id| load_caller_for_holder(&db, caller_id, &h1),
+        ) else {
+            panic!("expected tools_call_response");
+        };
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no longer running")
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        // 3. H2 replaces H1 with widened runs_with: H1 still fails closed; H2 is permitted.
+        let wide_thread = db.read(|c| threads::get(c, &thread_id)).unwrap().unwrap();
+        let h2_runs_with = replacement::RunsWith::of(&wide_thread, &claude_profile);
+        db.write({
+            let thread_id = thread_id.clone();
+            let h2 = h2.clone();
+            let saved_adapter = saved_adapter.clone();
+            let continuation_key = continuation_key.clone();
+            move |tx| {
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("session-2")),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id: h2,
+                        adapter_state: saved_adapter,
+                        runs_with: Some(h2_runs_with),
+                        stale: false,
+                    },
+                )
+            }
+        })
+        .unwrap();
+        assert!(load_caller_for_holder(&db, &thread_id, &h1).is_err());
+
+        let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+            IncomingCall {
+                thread_id: thread_id.clone(),
+                deadline: future,
+                request: worktree_call(),
+                stopping: Arc::new(AtomicBool::new(false)),
+                services: None,
+            },
+            &clock,
+            |caller_id| load_caller_for_holder(&db, caller_id, &h2),
+        ) else {
+            panic!("expected tools_call_response");
+        };
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // 4. Legacy pre-migration row: matching live holder with runs_with == None falls back to
+        //    the Thread's options.
+        db.write({
+            let thread_id = thread_id.clone();
+            let h2 = h2.clone();
+            move |tx| {
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("session-2")),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id: h2,
+                        adapter_state: saved_adapter,
+                        runs_with: None,
+                        stale: false,
+                    },
+                )
+            }
+        })
+        .unwrap();
+        let legacy_ctx = load_caller_for_holder(&db, &thread_id, &h2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_ctx.access_level, AccessLevel::FullAccess);
+        assert!(!legacy_ctx.plan_mode);
+
+        // 5. stopping == true refuses both before load_caller and right before tool.handler.call.
+        let loader_called = Arc::new(AtomicBool::new(false));
+        let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+            IncomingCall {
+                thread_id: thread_id.clone(),
+                deadline: future,
+                request: worktree_call(),
+                stopping: Arc::new(AtomicBool::new(true)),
+                services: None,
+            },
+            &clock,
+            |caller_id| {
+                loader_called.store(true, Ordering::SeqCst);
+                load_caller_for_holder(&db, caller_id, &h2)
+            },
+        ) else {
+            panic!("expected tools_call_response");
+        };
+        assert_eq!(response["result"]["isError"], true);
+        assert!(!loader_called.load(Ordering::SeqCst));
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&stopping);
+        let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+            IncomingCall {
+                thread_id,
+                deadline: future,
+                request: worktree_call(),
+                stopping,
+                services: None,
+            },
+            &clock,
+            |caller_id| {
+                let loaded = load_caller_for_holder(&db, caller_id, &h2);
+                flip.store(true, Ordering::SeqCst);
+                loaded
+            },
+        ) else {
+            panic!("expected tools_call_response");
+        };
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

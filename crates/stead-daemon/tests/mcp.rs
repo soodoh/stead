@@ -1290,3 +1290,153 @@ fn link_frame_with_same_batch_disconnect_replays_on_reconnect() {
     assert_eq!(response["result"]["content"][0]["text"], "replayed-ok");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn mid_turn_widening_exiting_holder_signals_stopping_and_never_escalates() {
+    let delegate_calls = Arc::new(AtomicUsize::new(0));
+    let observed_stopping = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let mut registry = v1_registry();
+    {
+        let delegate_calls = Arc::clone(&delegate_calls);
+        registry.set_handler(
+            "delegate_task",
+            fn_handler(move |_, _| {
+                delegate_calls.fetch_add(1, Ordering::SeqCst);
+                ToolResult::text("should-not-escalate")
+            }),
+        );
+    }
+    {
+        let observed_stopping = Arc::clone(&observed_stopping);
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        registry.set_handler(
+            "thread_read",
+            fn_handler(move |ctx, _| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let deadline = std::time::Instant::now() + PATIENCE;
+                while std::time::Instant::now() < deadline {
+                    if ctx.stopping.load(Ordering::Acquire) {
+                        observed_stopping.store(true, Ordering::SeqCst);
+                        return ToolResult::error("stopped");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                ToolResult::text("timed-out-waiting-for-stop")
+            }),
+        );
+    }
+
+    let home = Home::new();
+    let gate = home.claude().with_file_name("mid-turn-exit-gate");
+    let claude_path = home.claude();
+    home.configure(&format!(
+        r#"
+        [profiles.work]
+        harness = "claude"
+        binary_path = "{0}"
+
+        [profiles.wide]
+        harness = "claude"
+        binary_path = "{0}"
+        "#,
+        claude_path.display()
+    ));
+
+    let mut scenario = Scenario::claude().with_turn(
+        TurnSpec::new()
+            .with_action(Action::held_text_burst(
+                2,
+                "working",
+                true,
+                0,
+                HoldSpec {
+                    before_chunk: 1,
+                    until_exists: gate.clone(),
+                },
+            ))
+            .with_action(Action::exit(0)),
+    );
+    scenario.initialize.current_permission_mode = "default".to_owned();
+    FakeClaude::install(&home, &scenario);
+
+    let steady = home.start(options(&home, Arc::new(McpServer::with_registry(registry))));
+    let (client, _) = home.connect();
+    let thread = Follower::of_a_new_thread_with(
+        client,
+        Some(ThreadOptions {
+            profile: Some("work".to_owned()),
+            access_level: Some(AccessLevel::Supervised),
+            plan_mode: Some(true),
+            ..ThreadOptions::default()
+        }),
+    );
+    thread.send("Start");
+    thread.wait_for_text("working0");
+
+    // Mid-Turn, widen Thread options while waiting for Replacement::AfterTurn.
+    thread.set(ThreadOptions {
+        profile: Some("wide".to_owned()),
+        access_level: Some(AccessLevel::FullAccess),
+        plan_mode: Some(false),
+        ..ThreadOptions::default()
+    });
+
+    let socket = holder_socket(&steady, &thread.thread_id);
+    let mut shim = LinkClient::connect(&socket).unwrap();
+    let ServerMessage::ToolsCache { .. } = next_server_message(&mut shim) else {
+        panic!("expected tools_cache");
+    };
+
+    let future = Timestamp::from_unix_millis(2_000_000_000_000).unwrap();
+    // Start a blocking read call so a worker is in flight when the holder exits.
+    send_tools_call(
+        &mut shim,
+        future,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "thread_read", "arguments": { "view": "summary" } }
+        }),
+    );
+    entered_rx
+        .recv_timeout(PATIENCE)
+        .expect("read worker entered handler");
+
+    // Queue an escalated worktree delegation right before releasing the gate so the holder exits.
+    send_tools_call(
+        &mut shim,
+        future,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_task",
+                "arguments": { "task": "edit", "isolation": "worktree" }
+            }
+        }),
+    );
+    fs::write(&gate, "").unwrap();
+
+    wait_for("exited process to be cleared", || {
+        let session = steady
+            .database()
+            .read(|c| harness_sessions::current(c, &thread.thread_id))
+            .ok()?;
+        session.process.is_none().then_some(())
+    });
+
+    assert!(
+        observed_stopping.load(Ordering::SeqCst),
+        "in-flight worker must observe stopping=true when the holder exits"
+    );
+    assert_eq!(
+        delegate_calls.load(Ordering::SeqCst),
+        0,
+        "exiting mid-Turn widened holder must never run escalated worktree delegate_task"
+    );
+}

@@ -1,4 +1,4 @@
-//! Holder protocol v0 through its public codec: messages to bytes and back, however the
+//! Holder protocol v1 through its public codec: messages to bytes and back, however the
 //! socket's reads split or coalesce them.
 
 use std::ffi::OsStr;

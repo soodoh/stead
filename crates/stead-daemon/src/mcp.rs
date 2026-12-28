@@ -9,7 +9,7 @@
 //! - [`tools`]: the ten v1 tool declarations and profile summary formatting.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value, json};
 use stead_protocol::Timestamp;
@@ -152,9 +152,10 @@ impl McpServer {
     /// Handles one forwarded MCP JSON-RPC `tools/call` request for `call.thread_id` (bound
     /// strictly from its holder connection).
     ///
-    /// Checks `call.deadline` before starting work and again right before invoking the handler,
-    /// evaluates the pure call policy against the caller returned by `load_caller`, ignores
-    /// unknown arguments, and caps every returned result to [`MAX_RESULT_BYTES`] bytes of UTF-8.
+    /// Checks `call.stopping` and `call.deadline` before loading the caller and again right before
+    /// invoking the handler, evaluates the pure call policy against the caller returned by
+    /// `load_caller`, ignores unknown arguments, and caps every returned result to
+    /// [`MAX_RESULT_BYTES`] bytes of UTF-8.
     pub fn handle_call(
         &self,
         call: IncomingCall,
@@ -177,6 +178,10 @@ impl McpServer {
             Ok(parsed) => parsed,
             Err(response) => return ServerMessage::ToolsCallResponse { response },
         };
+
+        if stopping.load(Ordering::Acquire) {
+            return tool_error_response(id, "Calling Harness is stopping; tool was not started.");
+        }
 
         if clock() >= deadline {
             return tool_error_response(id, "Call deadline has passed; tool was not started.");
@@ -217,6 +222,10 @@ impl McpServer {
             PolicyDecision::Allow { cap } => cap,
             PolicyDecision::Refuse { reason, .. } => return tool_error_response(id, reason),
         };
+
+        if stopping.load(Ordering::Acquire) {
+            return tool_error_response(id, "Calling Harness is stopping; tool was not started.");
+        }
 
         if clock() >= deadline {
             return tool_error_response(id, "Call deadline has passed; tool was not started.");

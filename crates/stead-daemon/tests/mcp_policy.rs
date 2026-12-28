@@ -951,3 +951,97 @@ fn mcp_server_checks_deadline_policy_unknown_args_and_8kb_result_cap() {
     assert!(text.contains("truncated") && text.contains("offset="));
     assert_eq!(invocations.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn mcp_server_refuses_call_when_stopping_before_load_or_handler() {
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let mut registry = v1_registry();
+    {
+        let invocations = Arc::clone(&invocations);
+        registry.set_handler(
+            "delegate_task",
+            fn_handler(move |_, _| {
+                invocations.fetch_add(1, Ordering::SeqCst);
+                ToolResult::text("delegated")
+            }),
+        );
+    }
+    let server = McpServer::with_registry(registry);
+    let now_ts = Timestamp::from_unix_millis(10_000).unwrap();
+    let future = Timestamp::from_unix_millis(20_000).unwrap();
+    let clock: stead_daemon::connections::Clock = Arc::new(move || now_ts);
+    let wide_caller = CallerContext {
+        origin: ThreadOrigin::User,
+        archived: false,
+        access_level: AccessLevel::FullAccess,
+        plan_mode: false,
+        delegation_depth: 0,
+    };
+    let request = || {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_task",
+                "arguments": { "task": "edit", "isolation": "worktree" }
+            }
+        })
+    };
+
+    // 1. Already stopping before load_caller: neither load_caller nor handler runs.
+    let loaded = Arc::new(AtomicBool::new(false));
+    let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+        IncomingCall {
+            thread_id: ThreadId::new("t-stop"),
+            deadline: future,
+            request: request(),
+            stopping: Arc::new(AtomicBool::new(true)),
+            services: None,
+        },
+        &clock,
+        |_| {
+            loaded.store(true, Ordering::SeqCst);
+            Ok(Some(wide_caller))
+        },
+    ) else {
+        panic!("expected tools_call_response");
+    };
+    assert_eq!(response["result"]["isError"], true);
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("stopping")
+    );
+    assert!(!loaded.load(Ordering::SeqCst));
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+    // 2. Stopping flips true while load_caller runs: handler is still refused before start.
+    let stopping = Arc::new(AtomicBool::new(false));
+    let flip = Arc::clone(&stopping);
+    let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+        IncomingCall {
+            thread_id: ThreadId::new("t-stop"),
+            deadline: future,
+            request: request(),
+            stopping,
+            services: None,
+        },
+        &clock,
+        |_| {
+            flip.store(true, Ordering::SeqCst);
+            Ok(Some(wide_caller))
+        },
+    ) else {
+        panic!("expected tools_call_response");
+    };
+    assert_eq!(response["result"]["isError"], true);
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("stopping")
+    );
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
+}

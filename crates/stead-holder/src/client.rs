@@ -1,5 +1,5 @@
 //! Public client for spawning, reconnecting to, reading from, acknowledging, writing to,
-//! and signaling a holder over holder protocol v0, for attaching to and resizing a PTY
+//! and signaling a holder over holder protocol v1, for attaching to and resizing a PTY
 //! holder's Terminal, and for link shims to exchange frames with Steady through a holder.
 //!
 //! A PTY holder is one spawned with [`SpawnSpec::pty`]. After [`HolderClient::attach`] its
@@ -221,7 +221,7 @@ pub fn spawn_detached(request: &HolderSpawnRequest) -> Result<SpawnedHolder, Cli
     })
 }
 
-/// A connected client speaking holder protocol v0 as [`Role::Steady`].
+/// A connected client speaking holder protocol v1 as [`Role::Steady`].
 pub struct HolderClient {
     protocol_version: u32,
     reader: HolderReader,
