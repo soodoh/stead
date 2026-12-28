@@ -652,12 +652,16 @@ impl ClaudeAdapter {
                 }
                 wire::LifecycleState::Other => {}
             },
+            wire::Message::RateLimitEvent { rate_limit_info } => {
+                if let Some(info) = rate_limit_info {
+                    self.report_rate_limit_event(&info);
+                }
+            }
             wire::Message::System(_)
             | wire::Message::ActiveGoal
             | wire::Message::AuthStatus
             | wire::Message::KeepAlive
             | wire::Message::PromptSuggestion
-            | wire::Message::RateLimitEvent
             | wire::Message::ToolProgress
             | wire::Message::ToolUseSummary => {}
         }

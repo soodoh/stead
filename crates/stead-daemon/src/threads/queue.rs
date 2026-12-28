@@ -18,6 +18,7 @@ use crate::database::stead_messages as db_stead_messages;
 use crate::database::{WriteTx, harness_sessions, thread_log, thread_queue, threads};
 use crate::mapper::MappingState;
 use crate::profile::Profiles;
+use crate::usage_limits;
 
 /// Puts a message at the end of a Thread's queue. That sets a queue going again that was held.
 pub(super) fn add(
@@ -123,6 +124,7 @@ pub fn send_now(
         Ok(found) => found,
         Err(refusal) => return Ok(refusal),
     };
+    usage_limits::cancel(tx, thread_id, true, now)?;
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     let path = messages::path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
     // An interrupt ends the question along with its Turn.
@@ -243,7 +245,7 @@ pub(super) fn last_sent_first(
 }
 
 /// Sets a Thread's queue going again if it is held.
-pub(super) fn release(
+pub(crate) fn release(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,

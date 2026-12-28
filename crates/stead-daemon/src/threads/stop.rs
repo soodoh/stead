@@ -10,6 +10,7 @@ use crate::database::{WriteTx, harness_sessions, outbox, threads};
 use crate::harnesses;
 use crate::mapper::MappingState;
 use crate::profile::Profiles;
+use crate::usage_limits;
 
 /// Answers `thread_stop`.
 ///
@@ -27,8 +28,12 @@ pub fn stop(
         return Ok(unknown_thread());
     }
     let mut has_stopped = false;
+    if usage_limits::cancel(tx, thread_id, false, now)? {
+        index::publish(tx, thread_id, profiles, now)?;
+        has_stopped = true;
+    }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if mapping.is_working() {
+    if mapping.is_working() && !mapping.is_scheduled_resume_suppressed() {
         queue::hold(tx, thread_id, now)?;
         forget_interrupted_turn(tx, thread_id)?;
         if messages::return_unread(tx, thread_id, now)?.is_working() {

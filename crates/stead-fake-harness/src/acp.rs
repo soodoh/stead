@@ -904,6 +904,8 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     return Ok(AcpFlow::Exited(*code));
                 }
                 Action::Result(_)
+                | Action::UsageLimit { .. }
+                | Action::RateLimitEvent { .. }
                 | Action::Question { .. }
                 | Action::Dialog(_)
                 | Action::Subagent(_) => {

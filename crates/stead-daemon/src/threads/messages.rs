@@ -19,6 +19,7 @@ use crate::harnesses::replacement::{self, Replacement};
 use crate::mapper::{MappingState, Unread};
 use crate::profile::Profiles;
 use crate::settings::sections;
+use crate::usage_limits;
 
 /// Which way a message goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +70,9 @@ pub(super) fn path(
     follow_up: FollowUp,
     profiles: &Profiles,
 ) -> rusqlite::Result<Path> {
-    let path = if mapping.is_working() {
+    let path = if mapping.is_scheduled_resume_suppressed() {
+        Path::Harness(Delivery::Prompt)
+    } else if mapping.is_working() {
         let can_steer = follow_up == FollowUp::Steer
             && harness_sessions::current(connection, thread_id)?.supports(Capability::Steer)
             && replacement::agenda(connection, thread_id, profiles)?.replacement
@@ -102,6 +105,7 @@ pub fn send(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
+    usage_limits::cancel(tx, thread_id, true, now)?;
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     let follow_up = follow_up.unwrap_or(match profiles.threads().follow_up {
         sections::FollowUp::Steer => FollowUp::Steer,
@@ -132,8 +136,9 @@ pub fn interrupt_and_send(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
+    usage_limits::cancel(tx, thread_id, true, now)?;
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if mapping.is_working() {
+    if mapping.is_working() && !mapping.is_scheduled_resume_suppressed() {
         interrupt_turn(tx, thread_id, now)?;
     } else if mapping.has_blocking_question() {
         return Ok(question_pending());

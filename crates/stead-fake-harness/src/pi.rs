@@ -976,6 +976,8 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     return Ok(PiFlow::Exited(*code));
                 }
                 Action::Result(_)
+                | Action::UsageLimit { .. }
+                | Action::RateLimitEvent { .. }
                 | Action::Approval(_)
                 | Action::Subagent(_)
                 | Action::Plan { .. }

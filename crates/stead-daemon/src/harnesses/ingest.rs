@@ -13,6 +13,7 @@ use stead_harness::{
 };
 use stead_holder::paths::HolderId;
 use stead_holder::spool::{LinkId, Seq};
+use stead_protocol::quota::{QuotaSource, QuotaWindow};
 use stead_protocol::thread_log::{
     EntryBody, HandoffReason, HarnessAnchor, InterruptReason, ItemId, Patch, ThreadId, TurnOutcome,
 };
@@ -23,16 +24,19 @@ use crate::database::harness_sessions::SessionStart;
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
+use crate::database::quota::{self, HARNESS_STALE_AFTER_SECS};
 use crate::database::thread_log::{self, NewEntry};
-use crate::database::{WriteTx, harness_sessions, threads};
+use crate::database::turn_usage::{self, TurnUsageRow};
+use crate::database::{WriteTx, harness_sessions, threads, usage_limit_resumes};
 use crate::mapper::{
     self, MappedEntry, MappingState, ModeUpdate, ModelOptionsUpdate, ModelUpdate, RequestChange,
-    Resent, StateUpdates,
+    Resent, ScheduledResumeEvent, StateUpdates, TurnUsageUpdate,
 };
 use crate::model_options::{Report, SetBackBy, Settled, Situation};
+use crate::notifications::NotificationFact;
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
-use crate::{handoff, model_options, random};
+use crate::{handoff, model_options, random, usage_limits};
 
 /// A Claude Fork anchor translation map computed outside the SQLite write lock.
 pub struct ForkAnchorTranslation {
@@ -214,9 +218,30 @@ pub fn record_events(
     for event in events {
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
-        let mut ended = mapped.entries.iter().filter_map(MappedEntry::turn_outcome);
-        if ended.any(|outcome| outcome == TurnOutcome::Completed) {
+        let mut has_completed = false;
+        let mut has_failed = false;
+        for outcome in mapped.entries.iter().filter_map(MappedEntry::turn_outcome) {
+            match outcome {
+                TurnOutcome::Completed => has_completed = true,
+                TurnOutcome::Failed => has_failed = true,
+                TurnOutcome::Interrupted { .. } => {}
+            }
+        }
+        if has_completed {
             threads::set_recoveries(tx, thread_id, 0)?;
+        }
+        if has_failed {
+            let reason = match &event.kind {
+                EventKind::TurnFinished {
+                    outcome: stead_harness::TurnOutcome::Failed { error },
+                } if !error.is_empty() => Some(error.clone()),
+                _ => None,
+            };
+            tx.notify(NotificationFact::ThreadFailed {
+                thread_id: thread_id.clone(),
+                reason,
+                at: now,
+            });
         }
         append(tx, thread_id, mapped.entries, now)?;
         is_record_changed |= mapped.session.is_some() || !mapped.updates.is_empty();
@@ -225,7 +250,14 @@ pub fn record_events(
         }
         let mut updates = mapped.updates;
         let model_options = updates.model_options.take();
-        apply_updates(tx, thread_id, updates, now)?;
+        apply_updates(
+            tx,
+            thread_id,
+            updates,
+            state.has_scheduled_resume(),
+            profiles,
+            now,
+        )?;
         if let Some(update) = model_options {
             apply_model_options(tx, thread_id, &mut state, update, &mut ids, now)?;
         }
@@ -334,6 +366,8 @@ fn apply_updates(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     updates: StateUpdates,
+    in_scheduled_resume: bool,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     for change in &updates.requests {
@@ -376,13 +410,174 @@ fn apply_updates(
     if updates.withdrawal_settled {
         tx.withdrawal_settled();
     }
+    if let Some(usage) = &updates.turn_usage {
+        record_turn_usage(tx, thread_id, usage, profiles, now)?;
+    }
+    if let Some(windows) = &updates.rate_limits {
+        record_harness_rate_limits(tx, thread_id, windows, profiles, now)?;
+    }
     if let Some(usage_limit) = &updates.usage_limit {
-        threads::set_resets_at(tx, thread_id, usage_limit.resets_at)?;
+        record_harness_usage_limit(
+            tx,
+            thread_id,
+            usage_limit.limit.as_deref(),
+            usage_limit.resets_at,
+            profiles,
+            now,
+        )?;
+        if !in_scheduled_resume {
+            threads::set_resets_at(tx, thread_id, usage_limit.resets_at)?;
+            usage_limit_resumes::clear(tx, thread_id)?;
+        }
+    }
+    if let Some(event) = updates.scheduled_resume {
+        match event {
+            ScheduledResumeEvent::Resumed => {
+                usage_limit_resumes::clear(tx, thread_id)?;
+                queue::release(tx, thread_id, now)?;
+                tx.notify(NotificationFact::ResumedAtReset {
+                    thread_id: thread_id.clone(),
+                    at: now,
+                });
+            }
+            ScheduledResumeEvent::UsageLimited { limit, resets_at } => {
+                usage_limits::on_scheduled_resume_refused(tx, thread_id, limit, resets_at, now)?;
+            }
+            ScheduledResumeEvent::Failed => {
+                usage_limit_resumes::clear(tx, thread_id)?;
+            }
+        }
     }
     if updates.owner_activity {
         threads::touch_activity(tx, thread_id, now)?;
     }
     Ok(())
+}
+
+/// Resolves `(profile_slug, harness_id, billing_account)` for the running (or current) process
+/// of `thread_id`.
+fn billing_identity(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+) -> rusqlite::Result<Option<(String, String, String)>> {
+    let Some(thread) = threads::get(tx, thread_id)? else {
+        return Ok(None);
+    };
+    let session = harness_sessions::current_optional(tx, thread_id)?;
+    let profile_slug = session
+        .as_ref()
+        .and_then(|s| s.process.as_ref())
+        .and_then(|p| p.runs_with.as_ref())
+        .map(|rw| rw.profile.clone())
+        .unwrap_or(thread.profile);
+    let profile = profiles.find(&profile_slug).ok();
+    let harness = session
+        .as_ref()
+        .and_then(|s| s.continuation_key.as_ref())
+        .map(|key| key.harness.clone())
+        .or_else(|| profile.as_ref().map(|p| p.harness.id.to_owned()))
+        .unwrap_or_default();
+    let billing_account = match &profile {
+        Some(profile) => profiles.billing_account(profile),
+        None => match session.as_ref().and_then(|s| s.continuation_key.as_ref()) {
+            Some(key) => format!("{}:{}", key.harness, key.home_dir.display()),
+            None => format!("{harness}:"),
+        },
+    };
+    Ok(Some((profile_slug, harness, billing_account)))
+}
+
+fn record_turn_usage(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    usage: &TurnUsageUpdate,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some((profile, harness, billing_account)) = billing_identity(tx, thread_id, profiles)?
+    else {
+        return Ok(());
+    };
+    let row = TurnUsageRow {
+        thread_id: thread_id.clone(),
+        turn_id: usage
+            .turn_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_default(),
+        ended_at: now,
+        harness,
+        profile,
+        billing_account,
+        model: usage.model.clone(),
+        speed: usage.speed.clone().unwrap_or_default(),
+        input_tokens: usage.input_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        output_tokens: usage.output_tokens,
+        cost_nanos: usage.cost.as_ref().map(|cost| cost.nanos),
+        cost_currency: usage.cost.as_ref().map(|cost| cost.currency.clone()),
+    };
+    turn_usage::record(tx, &row)
+}
+
+fn record_harness_rate_limits(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    windows: &[stead_harness::launch::UsageWindow],
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some((_, harness, billing_account)) = billing_identity(tx, thread_id, profiles)? else {
+        return Ok(());
+    };
+    let quota_windows: Vec<QuotaWindow> = windows
+        .iter()
+        .map(|window| QuotaWindow {
+            name: window.name.clone(),
+            used: f64::from(window.used_percent),
+            limit: 100.0,
+            resets_at: window
+                .resets_at
+                .and_then(|ts| Timestamp::from_unix_millis(ts.unix_millis())),
+        })
+        .collect();
+    let reading = quota::QuotaReading {
+        account: billing_account,
+        source: QuotaSource::Harness { harness },
+        windows: quota_windows,
+        updated_at: now,
+        stale_after_secs: HARNESS_STALE_AFTER_SECS,
+    };
+    quota::merge_windows(tx, &reading, profiles, now)
+}
+
+fn record_harness_usage_limit(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    limit: Option<&str>,
+    resets_at: Option<Timestamp>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some((_, harness, billing_account)) = billing_identity(tx, thread_id, profiles)? else {
+        return Ok(());
+    };
+    let window = QuotaWindow {
+        name: limit.unwrap_or("usage_limit").to_owned(),
+        used: 100.0,
+        limit: 100.0,
+        resets_at,
+    };
+    let reading = quota::QuotaReading {
+        account: billing_account,
+        source: QuotaSource::Harness { harness },
+        windows: vec![window],
+        updated_at: now,
+        stale_after_secs: HARNESS_STALE_AFTER_SECS,
+    };
+    quota::merge_windows(tx, &reading, profiles, now)
 }
 
 /// Copies a Harness-reported mode update onto the Thread and `RunsWith` in the same transaction,
@@ -609,8 +804,26 @@ fn settle(
                 })
             )
         });
+    let failed_in_settle = mapped
+        .entries
+        .iter()
+        .any(|entry| entry.turn_outcome() == Some(TurnOutcome::Failed));
+    if failed_in_settle {
+        tx.notify(NotificationFact::ThreadFailed {
+            thread_id: thread_id.clone(),
+            reason: problem.map(str::to_owned),
+            at: now,
+        });
+    }
     append(tx, thread_id, mapped.entries, now)?;
-    apply_updates(tx, thread_id, mapped.updates, now)?;
+    apply_updates(
+        tx,
+        thread_id,
+        mapped.updates,
+        mapped.state.has_scheduled_resume(),
+        profiles,
+        now,
+    )?;
     save(tx, thread_id, &mapped.state)?;
     if matches!(current_session.start, Some(SessionStart::Fork { .. }))
         && !current_session.resumable

@@ -19,7 +19,7 @@ use stead_harness::event::{
     SwitchCause, TodoItem, TodoStatus, ToolCallId, TurnOutcome,
 };
 use stead_harness::launch::{
-    HeadlessLaunchRequest, LaunchProfile, OneShotLaunchRequest, OutputError,
+    HeadlessLaunchRequest, LaunchProfile, OneShotLaunchRequest, OutputError, UsageWindow,
 };
 use stead_harness::time::Timestamp;
 
@@ -1444,6 +1444,102 @@ fn getting_close_to_a_usage_limit_is_not_reported() {
         "status": "allowed_warning", "resetsAt": 1_798_099_200, "rateLimitType": "five_hour"}});
 
     assert_eq!(after(&mut adapter, &[warning]), []);
+}
+
+#[test]
+fn rate_limit_events_with_utilization_or_rejection_report_rate_limits() {
+    let mut adapter = ready();
+    let allowed = json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "status": "allowed",
+            "rateLimitType": "five_hour",
+            "utilization": 0.424,
+            "resetsAt": 1_798_099_200
+        }
+    });
+    let rejected = json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "status": "rejected",
+            "rateLimitType": "seven_day",
+            "resetsAt": 1_798_500_000
+        }
+    });
+    assert_eq!(
+        after(&mut adapter, &[allowed, rejected]),
+        [
+            Event::new(EventKind::RateLimits {
+                windows: vec![UsageWindow {
+                    name: "five_hour".to_owned(),
+                    used_percent: 42,
+                    resets_at: Some(Timestamp::from_unix_millis(1_798_099_200_000)),
+                }],
+            }),
+            Event::new(EventKind::RateLimits {
+                windows: vec![UsageWindow {
+                    name: "seven_day".to_owned(),
+                    used_percent: 100,
+                    resets_at: Some(Timestamp::from_unix_millis(1_798_500_000_000)),
+                }],
+            }),
+        ]
+    );
+}
+
+#[test]
+fn get_usage_reports_rate_limit_windows_when_available() {
+    let mut adapter = common::adapter();
+    let [_, _, usage, _] = startup(&mut adapter);
+    let response = answered(
+        &usage,
+        json!({
+            "session": { "total_cost_usd": 0.25 },
+            "rate_limits_available": true,
+            "rate_limits": {
+                "five_hour": { "utilization": 37.6, "resets_at": "2026-12-28T17:00:00Z" },
+                "seven_day": { "utilization": 12.0, "resets_at": "2027-01-03T00:00:00Z" },
+                "seven_day_opus": null,
+                "model_scoped": [
+                    { "display_name": "Opus", "utilization": 65.0, "resets_at": "2027-01-03T00:00:00Z" }
+                ],
+                "extra_usage": {
+                    "is_enabled": true,
+                    "monthly_limit": 5000,
+                    "used_credits": 1250,
+                    "utilization": 25.0,
+                    "currency": "USD"
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        after(&mut adapter, &[response]),
+        [Event::new(EventKind::RateLimits {
+            windows: vec![
+                UsageWindow {
+                    name: "five_hour".to_owned(),
+                    used_percent: 38,
+                    resets_at: Timestamp::from_rfc3339("2026-12-28T17:00:00Z"),
+                },
+                UsageWindow {
+                    name: "seven_day".to_owned(),
+                    used_percent: 12,
+                    resets_at: Timestamp::from_rfc3339("2027-01-03T00:00:00Z"),
+                },
+                UsageWindow {
+                    name: "Opus".to_owned(),
+                    used_percent: 65,
+                    resets_at: Timestamp::from_rfc3339("2027-01-03T00:00:00Z"),
+                },
+                UsageWindow {
+                    name: "extra_usage".to_owned(),
+                    used_percent: 25,
+                    resets_at: None,
+                },
+            ],
+        })]
+    );
 }
 
 // --- Title, compacting and Fresh sessions --------------------------------------------------

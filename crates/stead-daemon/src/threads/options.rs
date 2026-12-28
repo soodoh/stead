@@ -33,6 +33,7 @@ use crate::mcp::policy::access_rank;
 use crate::model_options::{self, Chosen, Defaults, EFFORT, LeftOut, ModelOptions};
 use crate::profile::{HarnessProfile, IMPLICIT_CLAUDE, ProfileError, Profiles};
 use crate::settings::Warning;
+use crate::usage_limits;
 
 /// What a new Thread runs on.
 pub struct RunsOn {
@@ -181,7 +182,7 @@ pub fn set(
     let session = harness_sessions::current(tx, thread_id)?;
     let is_leaving = threads::next_session(tx, thread_id)?.is_some();
     let Changed {
-        after,
+        mut after,
         profile,
         dropped_speeds,
     } = match changed(&before, options, &session, is_leaving, profiles) {
@@ -190,7 +191,9 @@ pub fn set(
     };
     threads::set_options(tx, &after)?;
     if after.profile != before.profile {
+        usage_limits::cancel(tx, thread_id, true, now)?;
         switch_profile(tx, &before, &profile, &session, profiles, now)?;
+        after.state = threads::state(tx, thread_id)?.unwrap_or(after.state);
     }
     if !dropped_speeds.is_empty() {
         let dropped = dropped_speeds.iter().map(|id| format!("`{id}`"));

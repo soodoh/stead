@@ -9,13 +9,15 @@ use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
 use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{
     THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, Thread, ThreadParent, ThreadState,
+    UsageLimitResume,
 };
 use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
 use super::{
-    WriteTx, environment_index, get_timestamp, json, links, open_items, terminals, worktrees,
+    WriteTx, environment_index, get_timestamp, json, links, open_items, terminals,
+    usage_limit_resumes, worktrees,
 };
 use crate::needs_you::{self, Owner};
 use crate::threads::index::created_at_from_id;
@@ -29,6 +31,8 @@ pub struct ThreadMetadata {
     pub owner_activity_at: Option<Timestamp>,
     /// When a usage limit resets, while the Thread is `waiting_for_reset`.
     pub resets_at: Option<Timestamp>,
+    /// Scheduled resume or refusal state, while the Thread is `waiting_for_reset`.
+    pub usage_limit_resume: Option<UsageLimitResume>,
 }
 
 /// Selects the columns that [`decode`] reads.
@@ -108,6 +112,7 @@ pub fn metadata(
     connection: &Connection,
     thread_id: &ThreadId,
 ) -> rusqlite::Result<Option<ThreadMetadata>> {
+    let usage_limit_resume = usage_limit_resumes::get(connection, thread_id)?;
     connection
         .prepare_cached(
             "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
@@ -119,6 +124,7 @@ pub fn metadata(
                 thread: decode(row)?,
                 owner_activity_at: get_optional_timestamp(row, 12)?,
                 resets_at: get_optional_timestamp(row, 13)?,
+                usage_limit_resume: usage_limit_resume.clone(),
             })
         })
         .optional()
@@ -552,6 +558,7 @@ pub fn delete(
     if let Some(project_id) = affected_project {
         open_items::publish(tx, &project_id, now)?;
     }
+    usage_limit_resumes::clear(tx, thread_id)?;
     for table in [
         "open_requests",
         "outbox",

@@ -2049,3 +2049,178 @@ fn a_message_from_stead_that_is_only_in_the_harness_session_is_still_not_the_use
     let reasons = Vec::new();
     assert_eq!(senders, [Some(MessageSender::Stead { reasons }), None]);
 }
+
+#[test]
+fn turn_usage_and_rate_limits_produce_state_updates_and_no_log_entries() {
+    let mut new_id = sequential_ids();
+    let (state, _) = step_with(MappingState::new(0), turn_started(), &mut new_id);
+    let turn_id = state.current_turn_id().unwrap().clone();
+
+    let usage_event = Event::new(EventKind::TurnUsage {
+        input_tokens: 100,
+        cache_read_tokens: 50,
+        cache_write_tokens: 25,
+        output_tokens: 40,
+        model: "claude-opus-4-7".to_owned(),
+        cost: Some(stead_harness::Cost {
+            nanos: 12_500_000,
+            currency: "USD".to_owned(),
+        }),
+        speed: Some("fast".to_owned()),
+    });
+    let mapped = map_event(state, &usage_event, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    let usage = mapped.updates.turn_usage.expect("turn_usage update");
+    assert_eq!(usage.turn_id, Some(turn_id));
+    assert_eq!(usage.model, "claude-opus-4-7");
+    assert_eq!(usage.speed.as_deref(), Some("fast"));
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.cache_read_tokens, 50);
+    assert_eq!(usage.cache_write_tokens, 25);
+    assert_eq!(usage.output_tokens, 40);
+    assert_eq!(usage.cost.as_ref().map(|c| c.nanos), Some(12_500_000));
+
+    let window = stead_harness::launch::UsageWindow {
+        name: "five_hour".to_owned(),
+        used_percent: 65,
+        resets_at: Some(stead_harness::Timestamp::from_unix_millis(
+            1_800_000_000_000,
+        )),
+    };
+    let rate_event = Event::new(EventKind::RateLimits {
+        windows: vec![window.clone()],
+    });
+    let mapped = map_event(mapped.state, &rate_event, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    assert_eq!(mapped.updates.rate_limits, Some(vec![window]));
+}
+
+#[test]
+fn scheduled_resume_probe_stays_silent_on_refusal_and_commits_on_real_work() {
+    use stead_daemon::mapper::{MappedEntry, ScheduledResumeEvent};
+
+    let make_probe_state = || {
+        let mut new_id = sequential_ids();
+        let (state, _) = step_with(MappingState::new(0), turn_started(), &mut new_id);
+        let (state, _) = step_with(
+            state,
+            Event::new(EventKind::UsageLimit {
+                limit: Some("five_hour".to_owned()),
+                resets_at: Some(stead_harness::Timestamp::from_unix_millis(
+                    1_700_000_060_000,
+                )),
+            }),
+            &mut new_id,
+        );
+        let (mut state, _) = step_with(
+            state,
+            Event::new(EventKind::TurnFinished {
+                outcome: stead_harness::TurnOutcome::Completed,
+            }),
+            &mut new_id,
+        );
+        assert_eq!(
+            state.thread_state(),
+            stead_protocol::thread::ThreadState::WaitingForReset
+        );
+        let user_entry = MappedEntry {
+            turn_id: None,
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new("resume-item"),
+                    turn_id: None,
+                    scope: None,
+                    session_index: 0,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind: ItemKind::UserMessage {
+                        text: "Resume".to_owned(),
+                        attachments: Vec::new(),
+                        withdrawn: false,
+                        sender: None,
+                    },
+                },
+            },
+        };
+        state.begin_scheduled_resume(
+            CommandId::new("cmd-probe"),
+            ItemId::new("resume-item"),
+            user_entry,
+        );
+        (state, new_id)
+    };
+
+    // Case 1: Refusal by usage limit produces ZERO log entries and emits UsageLimited.
+    let (state, mut new_id) = make_probe_state();
+    let m1 = map_event(state, &turn_started(), &mut new_id);
+    assert!(m1.entries.is_empty());
+    assert_eq!(
+        m1.state.thread_state(),
+        stead_protocol::thread::ThreadState::WaitingForReset
+    );
+    let m2 = map_event(
+        m1.state,
+        &Event::new(EventKind::UsageLimit {
+            limit: Some("five_hour".to_owned()),
+            resets_at: None,
+        }),
+        &mut new_id,
+    );
+    assert!(m2.entries.is_empty());
+    let m3 = map_event(
+        m2.state,
+        &Event::new(EventKind::TurnFinished {
+            outcome: stead_harness::TurnOutcome::Failed {
+                error: "limit".to_owned(),
+            },
+        }),
+        &mut new_id,
+    );
+    assert!(m3.entries.is_empty());
+    assert_eq!(
+        m3.updates.scheduled_resume,
+        Some(ScheduledResumeEvent::UsageLimited {
+            limit: Some("five_hour".to_owned()),
+            resets_at: None,
+        })
+    );
+    assert_eq!(
+        m3.state.thread_state(),
+        stead_protocol::thread::ThreadState::WaitingForReset
+    );
+
+    // Case 2: Real work flushes buffered user_message + turn_started and emits Resumed.
+    let (state, mut new_id) = make_probe_state();
+    let m1 = map_event(state, &turn_started(), &mut new_id);
+    assert!(m1.entries.is_empty());
+    let m2 = map_event(
+        m1.state,
+        &Event::new(EventKind::AssistantMessageStarted {
+            message_id: MessageId::new("m1"),
+        }),
+        &mut new_id,
+    );
+    assert_eq!(
+        m2.updates.scheduled_resume,
+        Some(ScheduledResumeEvent::Resumed)
+    );
+    assert!(
+        m2.entries.len() >= 3,
+        "buffered user_message + turn_started + assistant_message"
+    );
+    assert_eq!(
+        m2.state.thread_state(),
+        stead_protocol::thread::ThreadState::Working
+    );
+}
+
+fn step_with(
+    state: MappingState,
+    event: Event,
+    new_id: &mut impl FnMut() -> Ulid,
+) -> (MappingState, StateUpdates) {
+    let mapped = map_event(state, &event, new_id);
+    (mapped.state, mapped.updates)
+}

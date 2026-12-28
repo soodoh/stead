@@ -22,7 +22,7 @@ impl Timestamp {
     }
 
     /// Parses an RFC 3339 instant. A space may stand in for the `T`, as in SQLite.
-    pub(crate) fn from_rfc3339(text: &str) -> Option<Self> {
+    pub fn from_rfc3339(text: &str) -> Option<Self> {
         let number = |from: usize, to: usize| -> Option<i64> {
             let digits = text.get(from..to)?;
             let all_digits = digits.bytes().all(|byte| byte.is_ascii_digit());

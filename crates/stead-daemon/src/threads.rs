@@ -235,6 +235,7 @@ pub fn start_fresh_session(
             "the Thread is working; interrupt it or wait for it first",
         ));
     }
+    crate::usage_limits::cancel(tx, thread_id, true, now)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;
     threads::set_state(tx, thread_id, ThreadState::Idle)?;
     threads::set_resets_at(tx, thread_id, None)?;
