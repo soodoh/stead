@@ -21,7 +21,7 @@ use stead_daemon::threads::stead_messages::{self, SteadMessage, SteadMessageId};
 use stead_fake_harness::{Action, ApprovalSpec, PiExtensionCompaction, Scenario, TurnSpec};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{
-    FollowUp, Outcome, RequestBody, RequestError, ResponseBody, WithdrawalOutcome,
+    Outcome, RequestBody, RequestError, ResponseBody, WithdrawalOutcome,
 };
 use stead_protocol::server::Principal;
 use stead_protocol::thread::{THREAD_RECORD_KIND, ThreadOptions, ThreadParent, ThreadState};
@@ -187,20 +187,6 @@ fn start_held(thread: &Follower) {
     thread.wait_until("the approval request", is_held);
 }
 
-fn enqueue(thread: &Follower, text: &str) {
-    let request = thread.client.request(RequestBody::ThreadSend {
-        thread_id: thread.thread_id.clone(),
-        text: text.to_owned(),
-        follow_up: Some(FollowUp::Queue),
-    });
-    let sent = outcome(&thread.client, request);
-    let is_queued = matches!(
-        sent,
-        Outcome::Result(ResponseBody::ThreadSent { queued: true, .. })
-    );
-    assert!(is_queued, "{sent:?}");
-}
-
 /// The messages in the log that weren't taken back: each one's text and sender.
 fn messages(items: &[Item]) -> Vec<(&str, Option<MessageSender>)> {
     let messages = items.iter().filter_map(|item| match &item.kind {
@@ -241,7 +227,7 @@ fn everything_from_stead_goes_out_as_one_message_after_the_ones_the_user_queued(
     let thread = Follower::of_a_new_thread(&home);
     start_held(&thread);
     internal.queue(&thread, interrupted_turn(), "Continue where you left off.");
-    enqueue(&thread, "Second");
+    thread.enqueue("Second");
     internal.queue(&thread, lost_work(), "The dev server stopped.");
     // What waits isn't in the conversation.
     assert_eq!(messages(&thread.items()), [("Start", None)]);
@@ -486,7 +472,7 @@ fn a_message_from_stead_that_a_stop_takes_back_stays_one_and_waits_for_the_user(
     let internal = Internal::default();
     let _steady = home.start(internal.options(&home));
     let thread = pi_thread(&home);
-    internal.queue(&thread, interrupted_turn(), "Go on.");
+    internal.queue(&thread, lost_work(), "Go on.");
     wait_for_refusal(&home);
     let request = thread.client.request(RequestBody::ThreadStop {
         thread_id: thread.thread_id.clone(),
@@ -502,7 +488,7 @@ fn a_message_from_stead_that_a_stop_takes_back_stays_one_and_waits_for_the_user(
     thread.send("Start");
     let items = thread.wait_for_turns(2);
     let text = format!("{OPENING}\n\nGo on.");
-    let sender = from_stead(&[interrupted_turn()]);
+    let sender = from_stead(&[lost_work()]);
     assert_eq!(messages(&items), [("Start", None), (&text, sender)]);
 }
 
@@ -530,7 +516,7 @@ fn a_message_from_stead_that_a_stop_from_above_leaves_unread_waits_for_the_user(
             [child_id.as_str(), &by_parent],
         )
     });
-    internal.queue(&child, interrupted_turn(), "Go on.");
+    internal.queue(&child, lost_work(), "Go on.");
     wait_for_refusal(&home);
 
     let request = parent.client.request(RequestBody::ThreadStop {
@@ -550,6 +536,6 @@ fn a_message_from_stead_that_a_stop_from_above_leaves_unread_waits_for_the_user(
 
     child.send("Start");
     let items = child.wait_for_turns(2);
-    let sender = from_stead(&[interrupted_turn()]);
+    let sender = from_stead(&[lost_work()]);
     assert_eq!(messages(&items), [("Start", None), (&text, sender)]);
 }

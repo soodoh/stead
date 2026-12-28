@@ -4,6 +4,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, Outcome, ResponseBody};
 use stead_protocol::thread_log::ThreadId;
 
+use super::stead_messages::forget_interrupted_turn;
 use super::{index, messages, queue, refuse, unknown_thread};
 use crate::database::{WriteTx, harness_sessions, outbox, threads};
 use crate::harnesses;
@@ -29,6 +30,7 @@ pub fn stop(
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     if mapping.is_working() {
         queue::hold(tx, thread_id, now)?;
+        forget_interrupted_turn(tx, thread_id)?;
         if messages::return_unread(tx, thread_id, now)?.is_working() {
             messages::interrupt_turn(tx, thread_id, now)?;
         }
@@ -64,6 +66,7 @@ fn end_all(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     queue::hold(tx, thread_id, now)?;
+    forget_interrupted_turn(tx, thread_id)?;
     messages::end_never_sent(tx, thread_id, now)?;
     outbox::clear(tx, thread_id)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::stop)?;
