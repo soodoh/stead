@@ -1,0 +1,23 @@
+{"sessionId":"00000000-0000-4000-8000-000000000001","projectHash":"5d1bad084eab5269bef4f133f98aaedd4f460ed3287d4f8f2645fe4ae0985648","startTime":"2026-12-27T23:50:20.651Z","lastUpdated":"2026-12-27T23:50:20.651Z","kind":"main"}
+{"id":"d04923d38bb0f6017037e74183378ef4","timestamp":"2026-12-27T23:50:20.652Z","type":"user","content":[{"text":"<session_context>\nThis is the Gemini CLI. We are setting up the context for our chat.\nToday's date is Sunday, December 27, 2026 (formatted according to the user's locale).\nMy operating system is: linux\nThe project's temporary directory is: /home/user/.gemini/tmp/work\n- **Workspace Directories:**\n  - /work\n- **Directory Structure:**\n\nShowing up to 200 items (files + folders).\n\n/work/\n\n\n\n</session_context>"}]}
+{"$set":{"lastUpdated":"2026-12-27T23:50:20.653Z"}}
+{"id":"00000000-0000-4000-8000-000000000002","timestamp":"2026-12-27T23:50:20.904Z","type":"user","content":[{"text":"Name a bird that stands still in shallow water."}]}
+{"$set":{"lastUpdated":"2026-12-27T23:50:20.904Z"}}
+{"id":"00000000-0000-4000-8000-000000000003","timestamp":"2026-12-27T23:50:20.987Z","type":"gemini","content":"A heron.","thoughts":[],"tokens":{"input":10000,"output":5,"cached":0,"thoughts":0,"tool":0,"total":10005},"model":"gemini-2.5-flash"}
+{"$set":{"lastUpdated":"2026-12-27T23:50:20.987Z"}}
+{"id":"00000000-0000-4000-8000-000000000004","timestamp":"2026-12-27T23:50:21.500Z","type":"user","content":[{"text":"Name a bird that sleeps on the wing."}]}
+{"$set":{"lastUpdated":"2026-12-27T23:50:21.500Z"}}
+{"id":"00000000-0000-4000-8000-000000000005","timestamp":"2026-12-27T23:50:21.522Z","type":"gemini","content":"A swift.","thoughts":[],"tokens":{"input":10000,"output":5,"cached":0,"thoughts":0,"tool":0,"total":10005},"model":"gemini-2.5-flash"}
+{"$set":{"lastUpdated":"2026-12-27T23:50:21.522Z"}}
+{"$set":{"sessionId":"00000000-0000-4000-8000-000000000001"}}
+{"id":"00000000-0000-4000-8000-000000000006","timestamp":"2026-12-27T23:50:22.041Z","type":"user","content":[{"text":"<state_snapshot>The user asks about birds.</state_snapshot>"}]}
+{"id":"00000000-0000-4000-8000-000000000007","timestamp":"2026-12-27T23:50:22.041Z","type":"gemini","content":[{"text":"Got it. Thanks for the additional context!"}]}
+{"id":"00000000-0000-4000-8000-000000000008","timestamp":"2026-12-27T23:50:22.041Z","type":"user","content":[{"text":"Name a bird that sleeps on the wing."}]}
+{"id":"00000000-0000-4000-8000-000000000009","timestamp":"2026-12-27T23:50:22.041Z","type":"gemini","content":[{"text":"A swift."}]}
+{"$patch":{"removeIds":["00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000003","00000000-0000-4000-8000-000000000004","00000000-0000-4000-8000-000000000005"]}}
+{"$set":{"lastUpdated":"2026-12-27T23:50:22.041Z"}}
+{"id":"00000000-0000-4000-8000-000000000010","timestamp":"2026-12-27T23:50:22.041Z","type":"info","content":""}
+{"$set":{"lastUpdated":"2026-12-27T23:50:22.041Z"}}
+{"id":"00000000-0000-4000-8000-000000000011","timestamp":"2026-12-27T23:50:22.563Z","type":"info","content":"Conversation checkpoint saved with tag: birds."}
+{"$set":{"lastUpdated":"2026-12-27T23:50:22.563Z"}}
+{"$set":{"summary":"Birds of the shallows and the sky","memoryScratchpad":{"version":1}}}
