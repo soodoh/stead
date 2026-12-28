@@ -34,6 +34,10 @@ pub struct OptionsState {
     /// The speeds that the Thread didn't choose and the Harness didn't set back.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub refused: BTreeMap<String, ModelOptionValue>,
+    /// The speeds that were set back while a change of model had no answer yet, which the user is
+    /// still to be told.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    set_back_before: Vec<AskedOption>,
     /// Whether the process is to be replaced to set a speed back.
     #[serde(skip_serializing_if = "is_false")]
     pub is_replaced_for_speed: bool,
@@ -61,6 +65,8 @@ pub struct ModelOptionsUpdate {
     pub is_answer: bool,
     /// The changes that it answers, whether they were carried out or not.
     pub answered: Vec<AskedOption>,
+    /// The speeds that were set back since the last update, for the model before this one.
+    pub set_back_before: Vec<AskedOption>,
     /// The options with a change that is still to be answered.
     pub unsettled: BTreeSet<String>,
     /// The options that have another value than in the report before.
@@ -107,23 +113,29 @@ impl OptionsState {
         self.reported.is_some()
     }
 
-    /// Whether the Harness hasn't answered yet that it set a speed back.
-    fn sets_speed_back(&self) -> bool {
+    /// The changes that the Harness hasn't made yet, each with what it last said of the option.
+    fn not_made(&self) -> impl Iterator<Item = (&AskedOption, Option<&ReportedModelOption>)> {
         let reported = self.reported.as_deref().unwrap_or_default();
-        self.pending.iter().any(|asked| {
-            asked.instead_of.is_some() && value(reported, &asked.option) != Some(&asked.value)
-        })
+        let pending = self.pending.iter();
+        let pending = pending.map(|asked| (asked, find(reported, &asked.option)));
+        pending.filter(|(asked, now)| now.is_none_or(|now| now.value != asked.value))
     }
 
     /// Whether a message that starts a Turn has to wait, because it could run at a speed that the
-    /// Thread didn't choose.
+    /// Thread didn't choose: a report is due, or a speed other than standard is still to change, also
+    /// when the user asked for that.
     pub fn holds_prompts(&self) -> bool {
-        self.awaits_report || self.sets_speed_back()
+        let is_fast =
+            |now: &ReportedModelOption| now.option.is_speed() && now.value != now.option.standard();
+        self.awaits_report
+            || self.holds_steers()
+            || self.not_made().any(|(_, now)| now.is_some_and(is_fast))
     }
 
-    /// Whether a message for the running Turn has to wait for the same reason.
+    /// Whether a message for the running Turn has to wait: Steady sets back a speed that the Thread
+    /// didn't choose, and the Harness hasn't answered.
     pub fn holds_steers(&self) -> bool {
-        self.sets_speed_back()
+        self.not_made().any(|(asked, _)| asked.instead_of.is_some())
     }
 
     /// Takes in a report. It `is_current` unless a change of model has no answer yet, and is then
@@ -142,6 +154,11 @@ impl OptionsState {
             None => Vec::new(),
         };
         if !is_current {
+            // One that wasn't set back is looked at again with the next model.
+            self.set_back_before
+                .extend(answered.into_iter().filter(|it| {
+                    it.instead_of.is_some() && value(options, &it.option) == Some(&it.value)
+                }));
             return None;
         }
         let launched = std::mem::take(&mut self.launched_with).into_iter();
@@ -167,6 +184,7 @@ impl OptionsState {
             options: options.to_vec(),
             is_answer: is_due || before.is_none() || !answered.is_empty(),
             answered,
+            set_back_before: std::mem::take(&mut self.set_back_before),
             unsettled: self.pending.iter().map(|it| it.option.clone()).collect(),
             changed,
         })

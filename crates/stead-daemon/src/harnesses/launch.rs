@@ -65,13 +65,16 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         let paths =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
         let Prepared {
-            adapter,
-            spawn,
+            built:
+                Built {
+                    adapter,
+                    spawn,
+                    opening: bodies,
+                    launched_with,
+                },
             native_id,
             continuation_key,
             runs_with,
-            opening: bodies,
-            launched_with,
             awaits_options,
             profile_slug,
             harness,
@@ -236,16 +239,11 @@ struct ExpectedSession {
 
 /// What a launch needs.
 struct Prepared {
-    adapter: HarnessAdapter,
-    spawn: SpawnSpec,
+    built: Built,
     /// The session's id, unless the Harness is to choose it.
     native_id: Option<NativeSessionId>,
     continuation_key: ContinuationKey,
     runs_with: RunsWith,
-    /// The commands to start with.
-    opening: Vec<CommandBody>,
-    /// The model options that are given at launch.
-    launched_with: BTreeMap<String, ModelOptionValue>,
     /// Whether the Harness is sure to report its model options before its first Turn, and any of
     /// them changes the speed.
     awaits_options: bool,
@@ -258,7 +256,9 @@ struct Prepared {
 struct Built {
     adapter: HarnessAdapter,
     spawn: SpawnSpec,
+    /// The commands to start with.
     opening: Vec<CommandBody>,
+    /// The model options that are given at launch.
     launched_with: BTreeMap<String, ModelOptionValue>,
 }
 
@@ -470,13 +470,10 @@ fn prepare(
         })
     };
     Ok(build().map(|built| Prepared {
-        adapter: built.adapter,
-        spawn: built.spawn,
+        built,
         native_id,
         continuation_key,
         runs_with: RunsWith::of(&thread, &profile),
-        opening: built.opening,
-        launched_with: built.launched_with,
         awaits_options,
         profile_slug: profile.slug,
         harness: profile.harness,
@@ -1002,7 +999,7 @@ mod tests {
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
-        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+        let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
         assert_eq!(
@@ -1310,7 +1307,7 @@ mod tests {
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AG").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
-        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+        let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
         while adapter.poll_output().is_some() {}
@@ -1768,7 +1765,7 @@ mod tests {
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AH").unwrap();
         let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
-        let HarnessAdapter::Agy(mut adapter) = prepared.adapter else {
+        let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
         assert_eq!(

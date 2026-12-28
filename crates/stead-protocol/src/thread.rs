@@ -53,9 +53,10 @@ pub struct Thread {
     /// uses by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The values of the [model options](ModelOption) that were chosen, by the options' ids. A speed
-    /// that isn't here runs at standard, and any other option is left to the Harness. An option goes
-    /// when the model no longer offers it, and a change that the Harness makes by itself is added.
+    /// The values of the [model options](ModelOption) that were chosen, by the options' ids. Steady
+    /// asks for standard for a speed that isn't here, and leaves any other option to the Harness. An
+    /// option goes when the model no longer offers it. A change that the Harness makes by itself is
+    /// added, unless it is to a faster speed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[cfg_attr(
         feature = "ts",

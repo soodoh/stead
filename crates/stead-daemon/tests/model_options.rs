@@ -1074,6 +1074,56 @@ fn a_speed_that_a_session_starts_with_is_set_back_before_the_first_message() {
 }
 
 #[test]
+fn an_interrupt_stops_the_message_that_waits_for_the_speed() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_model_options("", vec![fast().at(true).after_ms(1000)])
+        .with_turn(works())
+        .with_turn(says("Two"));
+    let harness = install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", []));
+    thread.send("Go");
+    wait_for("the speed to be set back", || {
+        harness.was_sent("set_model_option").then_some(())
+    });
+    thread.interrupt();
+    thread.wait_for_turns(1);
+    assert_eq!(
+        received(&harness),
+        [
+            "initialize",
+            "set_model_option fast=false",
+            "Go",
+            "interrupt"
+        ]
+    );
+}
+
+#[test]
+fn a_message_waits_until_the_speed_that_was_cleared_is_off() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_model_options("", vec![fast().after_ms(1000)])
+        .with_turn(says("One"))
+        .with_turn(says("Two"));
+    let harness = install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", [("fast", on())]));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    thread.set(set([("fast", None)]));
+    thread.send("Slower");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let is_sent = harness.was_sent("Slower");
+    let record = Record::of(&home, &thread);
+    record.wait_for(&["fast=false"]);
+    assert!(!is_sent, "it was sent before the answer");
+    thread.wait_for_turns(2);
+    check_notices(&thread, &[]);
+}
+
+#[test]
 fn a_speed_that_the_harness_changes_by_itself_is_set_back_to_the_chosen_one() {
     let home = Home::new();
     let changed = vec![fast().at(true), tier().at("turbo")];
@@ -1166,7 +1216,7 @@ fn a_harness_that_takes_options_only_at_launch_is_launched_at_standard_speed() {
     thread.wait_for_text("Working");
     // It has changed the speed by itself, which only another process can set back.
     thread.wait_until("the notice", |_| notices(&thread).len() == 1);
-    check_notices(&thread, &[&["`fast`", "at on", "back to off"]]);
+    check_notices(&thread, &[&["`fast`", "to on", "back to off"]]);
     let next = Scenario::claude().with_model_options("", on_by_default());
     harness.script(&next.with_turn(says("Two")));
     // Not even a steer goes to the one that runs.

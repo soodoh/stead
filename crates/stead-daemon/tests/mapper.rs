@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stead_daemon::mapper::{
-    MappingState, ModeUpdate, ModelUpdate, Resent, StateUpdates, map_event, map_external_events,
-    process_ended,
+    AskedOption, MappingState, ModeUpdate, ModelUpdate, Resent, StateUpdates, map_event,
+    map_external_events, process_ended,
 };
 use stead_harness::{
     AccessLevel, Anchor, Capabilities, Capability, Command, CommandBody, CommandId, ContentBlock,
@@ -415,6 +415,46 @@ fn options_wait_for_the_last_of_several_model_changes() {
     assert!(state.options().holds_prompts());
     let (state, updates) = step(state, report());
     assert!(updates.model_options.unwrap().is_answer);
+    assert!(!state.options().holds_prompts());
+}
+
+#[test]
+fn a_speed_set_back_while_the_model_changes_is_still_told() {
+    let model = |model: &str| EventKind::ModelChanged {
+        model: model.to_owned(),
+        effort: None,
+    };
+    let report = |fast: bool| EventKind::ModelOptionsChanged {
+        options: vec![ReportedModelOption {
+            option: ModelOption {
+                id: "fast".to_owned(),
+                name: "Fast mode".to_owned(),
+                description: String::new(),
+                category: Some("speed".to_owned()),
+                choices: Vec::new(),
+            },
+            value: ModelOptionValue::Switch(fast),
+            held_back: None,
+        }],
+    };
+    let (state, _) = step(MappingState::new(0), model("big"));
+    let (mut state, _) = step(state, report(true));
+    let asked = AskedOption {
+        option: "fast".to_owned(),
+        value: ModelOptionValue::Switch(false),
+        instead_of: Some(ModelOptionValue::Switch(true)),
+    };
+    state.options_mut().ask(asked.clone());
+    assert!(state.options().holds_steers());
+    state.expect_change(&CommandBody::SetModel {
+        model: "small".to_owned(),
+    });
+    let (state, updates) = step(state, report(false));
+    assert_eq!(updates, StateUpdates::default());
+    assert!(!state.options().holds_steers() && state.options().holds_prompts());
+    let (state, _) = step(state, model("small"));
+    let (state, updates) = step(state, report(false));
+    assert_eq!(updates.model_options.unwrap().set_back_before, [asked]);
     assert!(!state.options().holds_prompts());
 }
 

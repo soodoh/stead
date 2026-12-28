@@ -101,13 +101,13 @@ pub fn declared_model_options(harness: &Harness) -> DeclaredModelOptions {
 /// What the process that runs `session` can do: as its Harness said, if it has, and otherwise what
 /// its adapter supports whatever the session.
 pub fn capabilities(session: &HarnessSession) -> Capabilities {
-    let adapter = || {
+    let static_capabilities = || {
         let process = session.process.as_ref()?;
         let adapter = HarnessAdapter::restore(&process.adapter_state).ok()?;
         Some(adapter.static_capabilities())
     };
     let live = session.capabilities.clone();
-    live.or_else(adapter).unwrap_or_default()
+    live.or_else(static_capabilities).unwrap_or_default()
 }
 
 /// The versions of this Harness that Stead was tested with.
