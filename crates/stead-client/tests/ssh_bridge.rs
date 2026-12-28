@@ -117,6 +117,11 @@ exit 1"#
         connections
     }
 
+    fn read(&self, file: &str) -> String {
+        let text = fs::read_to_string(self.dir.join(file)).unwrap();
+        text.trim().to_owned()
+    }
+
     fn route(&self) -> SshRoute {
         SshRoute::new("vps").with_program(self.dir.join("ssh"))
     }
@@ -325,6 +330,68 @@ fn a_missing_program_in_a_custom_remote_command_gives_the_hint_and_its_name() {
     assert!(reason.contains("docker: command not found"), "{reason}");
 }
 
+/// `docker exec` prints why it can't start a command on stdout, where frames would be. It exits
+/// with 126 before Docker 28, and with 127 since.
+#[test]
+fn a_container_without_steady_gives_the_hint_and_dockers_own_words() {
+    for (code, why) in [
+        (
+            "126",
+            "wasn't found on the SSH session's PATH, or couldn't be run.",
+        ),
+        ("127", "wasn't found on the SSH session's PATH."),
+    ] {
+        let remote = Remote::new();
+        let words = "OCI runtime exec failed: exec: \"steady\": executable file not found in $PATH";
+        remote.install("docker", &format!("echo '{words}'\nexit {code}"));
+        let command = "docker exec -i steady steady bridge";
+        let reason = why_unreachable(&remote, remote.route().with_remote_command(command));
+        let hint = format!(
+            "`docker exec -i steady steady bridge` failed on vps: `steady`, or another program in \
+             the command, {why} It may be installed elsewhere on vps"
+        );
+        assert!(reason.starts_with(&hint), "{reason}");
+        assert!(reason.ends_with(words), "{reason}");
+    }
+}
+
+/// The shell can greet the user before it runs the command, and Steady can take a moment to fail.
+#[test]
+fn a_bridge_that_cannot_start_steady_is_final_after_other_output_too() {
+    let remote = Remote::new();
+    remote.install(
+        "steady",
+        "echo Welcome to vps\nsleep 0.2\necho 'steady: the database is locked' >&2\nexit 69",
+    );
+    assert_eq!(
+        why_unreachable(&remote, remote.route()),
+        "no Steady could be started on vps\nWelcome to vps\nsteady: the database is locked"
+    );
+}
+
+unsafe extern "C" {
+    /// POSIX `getsid`, which only reads the session of a process.
+    safe fn getsid(pid: i32) -> i32;
+}
+
+/// `ssh` and what it starts, such as another `ssh` for a jump host, can't ask the user anything:
+/// a process in a session of its own has no terminal to open.
+#[test]
+fn ssh_runs_without_the_terminal_and_without_askpass() {
+    let remote = Remote::new();
+    let bridges = remote.install_bridge("steady", &["bridge"]);
+    let ssh = FAKE_SSH.replace(
+        "while getopts",
+        "echo $$ > \"$here/pid\"; echo \"$SSH_ASKPASS_REQUIRE\" > \"$here/askpass\"\nwhile getopts",
+    );
+    remote.write_script("ssh", &ssh);
+    let _client = Client::connect_ssh(config(), remote.route());
+    let _server = accept(&bridges);
+    let pid = remote.read("pid").parse().unwrap();
+    assert_eq!(getsid(pid), pid);
+    assert_eq!(remote.read("askpass"), "never");
+}
+
 /// Exit 255 is `ssh`'s own, such as when the network is down.
 #[test]
 fn an_ssh_that_fails_is_run_again() {
@@ -344,8 +411,9 @@ fn an_ssh_that_fails_is_run_again() {
 
 /// Whether the process that wrote its id to `file` is still there.
 fn is_running(remote: &Remote, file: &str) -> bool {
-    let pid = fs::read_to_string(remote.dir.join(file)).unwrap();
-    let kill = Command::new("kill").args(["-0", pid.trim()]).output();
+    let kill = Command::new("kill")
+        .args(["-0", &remote.read(file)])
+        .output();
     kill.unwrap().status.success()
 }
 
@@ -353,10 +421,11 @@ fn is_running(remote: &Remote, file: &str) -> bool {
 fn an_ssh_whose_connection_is_dead_is_killed_and_replaced() {
     let remote = Remote::new();
     let bridges = remote.install_bridge("steady", &["bridge"]);
-    // Only the first one hangs.
+    // Only the first one hangs, and so does what it started, as `ssh` does for a jump host.
     let ssh = FAKE_SSH.replace(
         "while getopts",
-        "[[ -e $here/hung ]] || { echo $$ > \"$here/hung\"; exec sleep 600; }\nwhile getopts",
+        "[[ -e $here/hung ]] || { sleep 600 & echo $! > \"$here/jump\"; \
+         echo $$ > \"$here/hung\"; exec sleep 600; }\nwhile getopts",
     );
     remote.write_script("ssh", &ssh);
     let route = remote.route();
@@ -372,6 +441,10 @@ fn an_ssh_whose_connection_is_dead_is_killed_and_replaced() {
     server.shake_hands();
     assert_connected(&client);
     assert!(!is_running(&remote, "hung"));
+    // It has no parent left, so the system reaps it in its own time.
+    wait_until("the jump host's ssh is gone", || {
+        !is_running(&remote, "jump")
+    });
 }
 
 /// Such as when the remote shell greets the user.

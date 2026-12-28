@@ -32,8 +32,6 @@ mod socket;
 mod ssh;
 mod uuid;
 
-use std::error::Error;
-use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -61,6 +59,7 @@ pub struct Connection {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     shutdown: Box<dyn FnMut() + Send>,
+    why_final: WhyFinal,
     keepalive: Keepalive,
 }
 
@@ -77,6 +76,7 @@ impl Connection {
             reader: Box::new(reader),
             writer: Box::new(writer),
             shutdown: Box::new(shutdown),
+            why_final: Box::new(|_| None),
             keepalive: Keepalive::default(),
         }
     }
@@ -98,29 +98,10 @@ impl Connection {
     }
 }
 
-/// Why Steady can't be reached however often the client tries, in words for the user. A
-/// connection's reader fails with it, as the inner error of an [`io::Error`], and the client then
-/// stops with [`ClientEvent::Unreachable`]. After any other error it connects again.
-#[derive(Debug)]
-struct Unreachable {
-    reason: String,
-}
-
-impl Unreachable {
-    /// The reason in `error`, if this is what it holds.
-    fn reason_in(error: &io::Error) -> Option<String> {
-        let unreachable: &Self = error.get_ref()?.downcast_ref()?;
-        Some(unreachable.reason.clone())
-    }
-}
-
-impl fmt::Display for Unreachable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-impl Error for Unreachable {}
+/// Says why Steady can't be reached however often the client tries, in words for the user, or
+/// `None` if another connection might work. The reader calls it when the connection has ended, or
+/// when what arrived first isn't a frame. It takes what arrived before the first frame.
+type WhyFinal = Box<dyn FnOnce(&[u8]) -> Option<String> + Send>;
 
 /// When the client [pings](stead_protocol::keepalive) over a connection, and when it takes the
 /// connection for dead.
@@ -540,12 +521,12 @@ impl Worker {
             Ok(connection) => {
                 let generation = self.generation;
                 let inputs = self.shared.inputs.clone();
-                let reader = connection.reader;
+                let (reader, why_final) = (connection.reader, connection.why_final);
                 let last_alive: LastAlive = Arc::new(Mutex::new(Instant::now()));
                 let heard = Arc::clone(&last_alive);
                 thread::Builder::new()
                     .name("stead-client-reader".to_owned())
-                    .spawn(move || read_frames(reader, generation, &inputs, &heard))
+                    .spawn(move || read_frames(reader, why_final, generation, &inputs, &heard))
                     .expect("the OS can start a thread");
                 let Keepalive {
                     ping_after,
@@ -645,41 +626,47 @@ fn close_when_dead(
 /// thread. It notes each time that anything arrives.
 fn read_frames(
     mut reader: Box<dyn Read + Send>,
+    why_final: WhyFinal,
     generation: u64,
     inputs: &Sender<Input>,
     last_alive: &LastAlive,
 ) {
     let mut decoder = length_prefixed::Decoder::new();
     let mut buf = vec![0; 64 * 1024];
-    loop {
+    // What has arrived, until that makes a frame.
+    let mut before_first_frame = Some(Vec::new());
+    let end = 'connection: loop {
         let read = match reader.read(&mut buf) {
-            Ok(read @ 1..) => read,
-            end => {
-                let reason = end.err().as_ref().and_then(Unreachable::reason_in);
-                let _ = inputs.send(match reason {
-                    Some(reason) => Input::Unreachable(generation, reason),
-                    None => Input::Lost(generation),
-                });
-                return;
-            }
+            Ok(0) | Err(_) => break Input::Lost(generation),
+            Ok(read) => read,
         };
         *lock(last_alive) = Instant::now();
         decoder.push(&buf[..read]);
+        if let Some(bytes) = &mut before_first_frame {
+            bytes.extend_from_slice(&buf[..read]);
+        }
         loop {
             match decoder.next_frame() {
                 Ok(Some(frame)) => {
+                    before_first_frame = None;
                     if inputs.send(Input::Frame(generation, frame)).is_err() {
                         return;
                     }
                 }
                 Ok(None) => break,
-                Err(error) => {
-                    let _ = inputs.send(Input::Broken(generation, error));
-                    return;
-                }
+                Err(error) => break 'connection Input::Broken(generation, error),
             }
         }
-    }
+    };
+    // A server that has spoken the protocol and then breaks it is there, so it can be tried again.
+    let reason = match (&end, before_first_frame) {
+        (Input::Broken(..), None) => None,
+        (_, bytes) => why_final(&bytes.unwrap_or_default()),
+    };
+    let _ = inputs.send(match reason {
+        Some(reason) => Input::Unreachable(generation, reason),
+        None => end,
+    });
 }
 
 #[cfg(test)]
