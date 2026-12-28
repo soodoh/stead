@@ -46,6 +46,7 @@ pub fn run(script: &Script) -> Result<(), String> {
         capabilities: setup.capabilities.clone(),
         client_kind: setup.client_kind.unwrap_or(ClientKind::Stead),
         auth,
+        pinned_environment_id: None,
     };
     let (dial, connections) = transport::dialer();
     // The script's reconnects shouldn't wait.

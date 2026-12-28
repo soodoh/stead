@@ -84,6 +84,16 @@ impl SshRoute {
         }
     }
 
+    /// The destination passed to `ssh`.
+    pub fn dest(&self) -> &str {
+        &self.dest
+    }
+
+    /// The remote command passed to `ssh` (`steady bridge` by default).
+    pub fn remote_command(&self) -> &str {
+        &self.remote_command
+    }
+
     /// The same Route with a remote command in place of `steady bridge`, such as `docker exec -i
     /// steady steady bridge` or one with the full path of `steady`. It goes to `ssh` as written,
     /// and the login shell on the remote machine runs it.
