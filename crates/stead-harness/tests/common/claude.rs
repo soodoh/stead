@@ -63,9 +63,17 @@ pub fn initialize_response(request_id: &Value) -> Value {
     }})
 }
 
+pub fn settings_response(request_id: &Value, applied: Value) -> Value {
+    json!({"type": "control_response", "response": {
+        "subtype": "success",
+        "request_id": request_id,
+        "response": {"effective": {}, "sources": [], "applied": applied},
+    }})
+}
+
 /// Drains what a new adapter writes, as JSON lines: `initialize`, the settings Stead always
-/// sets, and the question what the session has cost so far.
-pub fn startup(adapter: &mut ClaudeAdapter) -> [Value; 3] {
+/// sets, the question what the session has cost so far, and the initial `get_settings`.
+pub fn startup(adapter: &mut ClaudeAdapter) -> [Value; 4] {
     let outputs = adapter.drain_outputs().into_iter();
     let lines: Vec<Value> = outputs
         .map(|output| match output {
@@ -76,14 +84,27 @@ pub fn startup(adapter: &mut ClaudeAdapter) -> [Value; 3] {
             other => panic!("expected only writes, got {other:?}"),
         })
         .collect();
-    lines.try_into().expect("three writes")
+    lines.try_into().expect("four writes")
 }
 
-/// An adapter that finished its handshake, with nothing left to drain.
+/// An adapter that finished its handshake and initial settings read, with nothing left to drain.
 pub fn ready() -> ClaudeAdapter {
     let mut adapter = adapter();
-    let [request, ..] = startup(&mut adapter);
-    feed(&mut adapter, &[initialize_response(&request["request_id"])]);
+    let [initialize, _, _, settings] = startup(&mut adapter);
+    let applied = json!({
+        "model": "claude-haiku-5-5",
+        "effort": "high",
+        "ultracode": false,
+        "ultracodeRequested": false,
+        "ultracodeAvailable": false,
+    });
+    feed(
+        &mut adapter,
+        &[
+            initialize_response(&initialize["request_id"]),
+            settings_response(&settings["request_id"], applied),
+        ],
+    );
     adapter.drain_outputs();
     adapter
 }

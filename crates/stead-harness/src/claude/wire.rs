@@ -578,6 +578,12 @@ pub(super) struct AppliedSettings {
     pub(super) model: String,
     /// `null` for a model without effort levels.
     pub(super) effort: Option<String>,
+    #[serde(default)]
+    pub(super) ultracode: bool,
+    #[serde(default, rename = "ultracodeRequested")]
+    pub(super) ultracode_requested: bool,
+    #[serde(default, rename = "ultracodeAvailable")]
+    pub(super) ultracode_available: bool,
 }
 
 /// Names a message for the log by its `type` and, where it has one, its subtype.

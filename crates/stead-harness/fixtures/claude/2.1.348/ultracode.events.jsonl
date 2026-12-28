@@ -1,0 +1,10 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","set_model_option","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"model_options_changed","options":[{"id":"ultracode","name":"Ultracode","description":"Claude may run larger workflows on its own. Uses more tokens and time per task.","value":false}]}
+{"type":"model_options_changed","options":[{"id":"ultracode","name":"Ultracode","description":"Claude may run larger workflows on its own. Uses more tokens and time per task.","value":true}]}
+{"type":"model_changed","model":"claude-haiku-5-5","effort":"low"}
+{"type":"model_changed","model":"claude-haiku-4-5"}
+{"type":"model_options_changed","options":[]}
+{"type":"model_changed","model":"claude-haiku-5-5","effort":"low"}
+{"type":"model_options_changed","options":[{"id":"ultracode","name":"Ultracode","description":"Claude may run larger workflows on its own. Uses more tokens and time per task.","value":false}]}

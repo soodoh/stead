@@ -212,6 +212,7 @@ mod tests {
             "Ulid",
             "UuidV7",
             "Nonce",
+            "Ed25519Signature",
             "ThreadId",
             "ProjectId",
             "TerminalId",

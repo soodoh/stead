@@ -544,6 +544,8 @@ while IFS= read -r line; do
     case "$line" in
         *'"subtype":"initialize"'*)
             printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"claude_code_version":"2.1.348","commands":[],"models":[]}}}}}}\n' "$id";;
+        *'"subtype":"get_settings"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"applied":{{"model":"claude-haiku-5-5","effort":"high"}}}}}}}}\n' "$id";;
         *Start*)
             printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s","message":{{"role":"user","content":[]}}}}\n' "$uuid";;
     esac

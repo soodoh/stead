@@ -1,6 +1,7 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","set_model_option","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
 {"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"model_options_changed","options":[{"id":"ultracode","name":"Ultracode","description":"Claude may run larger workflows on its own. Uses more tokens and time per task.","value":false}]}
 {"type":"steer_withdrawal_finished","steer":"cmd-1","outcome":"withdrawn"}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with the single word: ok"}]}
