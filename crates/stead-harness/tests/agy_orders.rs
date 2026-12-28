@@ -234,16 +234,17 @@ impl Truth {
     }
 }
 
-/// A known defect that makes some histories fail.
+/// A known defect or untellable order that makes some histories fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Defect {
-    /// <https://github.com/soodoh/stead/issues/812>: a message to a nested Subagent begins no run if
-    /// the same poll first reads its start.
-    MessageWithStart,
     /// <https://github.com/soodoh/stead/issues/813>: a nested Subagent that the session's own agent
     /// messaged still counts as running after it answered. If one poll reads the message and an
     /// earlier answer, the new run counts as finished instead.
     MessagedNestedAnswer,
+    /// One poll reads a nested Subagent's start, a message to it from the session's own agent
+    /// while it still worked, and its answer. That looks the same as answering before the message,
+    /// so the adapter keeps the run as running (accepted in #813).
+    UntellableOrder,
     /// <https://github.com/soodoh/stead/issues/814>: a stop that only a transcript tells of does
     /// nothing if its target isn't running as far as that transcript says. That one can be idle, or
     /// have work from a message or answer that is in another transcript. The stop can also be a
@@ -477,15 +478,20 @@ impl World {
                 return Some(Defect::MessagedNestedAnswer);
             }
             if !is_running {
-                // The session's own agent messaged it in the run that its last answer ended.
-                let is_messaged = answers().next_back().is_some_and(|answer| {
+                if let Some(answer) = answers().next_back() {
+                    // The session's own agent messaged it in the run that its last answer ended.
                     let earlier = &before[..answer.index];
                     let last_stop = earlier.iter().rposition(|act| act.action.stops(who));
                     let since = &earlier[last_stop.unwrap_or_default()..];
-                    has(since, Message(Parent, who), |_| true)
-                });
-                if is_live && is_messaged {
-                    return Some(Defect::MessagedNestedAnswer);
+                    if is_live && has(since, Message(Parent, who), |_| true) {
+                        return Some(Defect::MessagedNestedAnswer);
+                    }
+                    if has(since, Message(Parent, who), |sent| {
+                        sent.was_running[who as usize]
+                            && has(before, Start(who), |start| self.one_read(start, answer))
+                    }) {
+                        return Some(Defect::UntellableOrder);
+                    }
                 }
             } else if !stops_starter && !is_live {
                 return Some(Defect::StopOfIdle);
@@ -507,7 +513,6 @@ impl World {
         let read = self.read();
         let is_new = |act: &Act| act.end > before && act.end <= read;
         for act in &self.acts {
-            let earlier = &self.acts[..act.index];
             let defect = match (act.action, act.live) {
                 (_, LiveReport::Reported) if act.start >= read => self.defect_of_overtaking(act),
                 (_, LiveReport::None | LiveReport::LeftOut) if is_new(act) => {
@@ -517,13 +522,6 @@ impl World {
             };
             if defect.is_some() {
                 return defect;
-            }
-            if let Message(Parent, who @ (Nested | Deep)) = act.action
-                && is_new(act)
-                && !act.was_running[who as usize]
-                && has(earlier, Start(who), is_new)
-            {
-                return Some(Defect::MessageWithStart);
             }
             if act.live == LiveReport::Reported
                 && act.end > before
@@ -1157,4 +1155,42 @@ fn some_orders_of_ten_actions() {
     let mut numbers = Numbers(10);
     let orders: Vec<_> = (0..300).map(|_| some_order(10, &mut numbers)).collect();
     play_orders(&orders, 2);
+}
+
+#[test]
+fn a_subagent_started_by_a_resumed_child_after_an_interrupt_can_resume_its_own_child() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write,
+        Write,
+        Poll,
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Live,
+        Write,
+        Write,
+        Do(Message(Parent, Child)),
+        Live,
+        Write,
+        Write,
+        Do(Start(Nested)),
+        Write,
+        Write,
+        Do(Start(Deep)),
+        Write,
+        Write,
+        Do(Answer(Deep)),
+        Write,
+        Do(Message(Nested, Deep)),
+        Write,
+        Write,
+        Poll,
+        Do(KillAll(Parent)),
+        Live,
+        Write,
+        Write,
+        Poll,
+    ]);
 }
