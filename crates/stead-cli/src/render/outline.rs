@@ -205,8 +205,8 @@ impl Areas {
         let has_tabs = outline.tabs.len() > 1;
         // However many filters there are, the rows stay in sight.
         let filter_bar = filter_bar::height(&outline.filter_bar, area.width).min(area.height / 3);
-        // A held row isn't covered by its own keys, where they take more lines than the ones that
-        // were there when it was clicked.
+        // What is held isn't covered by its own keys, where they take more lines than the ones
+        // that were there when it was clicked.
         let under_held = held_line(outline, selected)
             .map(|line| area.bottom().saturating_sub(line.saturating_add(1)))
             .filter(|under| *under > 0);
@@ -299,8 +299,8 @@ fn tabs(outline: &Outline, width: u16) -> Vec<(Span<'static>, Option<Part>)> {
 }
 
 /// The groups' lines that show in `area`, with what a click on each is on. They are the ones that
-/// put a [held](Outline::held) row on its line, under empty lines if there are too few over it.
-/// With none held, they are the first ones, or enough further down for the selected row and its
+/// put what is [held](Outline::held) on its line, under empty lines if there are too few over it.
+/// With nothing held, they are the first ones, or enough further down for the selected row and its
 /// detail.
 fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> {
     if outline.groups.is_empty() {
@@ -346,7 +346,7 @@ fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> 
         }
     }
     let height = usize::from(area.height);
-    // How far down `area` the selected row is held, if it is held within it.
+    // How far down `area` the selection is held, if it is held within it.
     let down = held_line(outline, selected)
         .filter(|line| (area.y..area.bottom()).contains(line))
         .map(|line| usize::from(line - area.y));
@@ -364,11 +364,10 @@ fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> 
         .collect()
 }
 
-/// The screen's line that the selected row is held on, if it is the [held](Outline::held) one.
+/// The screen's line that the selection is held on, if it is what is [held](Outline::held).
 fn held_line(outline: &Outline, selected: Option<&Target>) -> Option<u16> {
     let held = outline.held.as_ref()?;
-    let is_selected = matches!(selected, Some(Target::Row(id)) if *id == held.row);
-    is_selected.then_some(held.line)
+    (selected == Some(&held.target)).then_some(held.line)
 }
 
 fn mark(is_selected: bool) -> Span<'static> {

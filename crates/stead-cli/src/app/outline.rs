@@ -28,7 +28,7 @@ pub struct Outline {
     /// The keys that act on the whole page, for the bottom line after the ones of what is
     /// selected.
     pub hints: Vec<Hint>,
-    /// The row that a click selected, and where it keeps to.
+    /// What a click selected, and where it keeps to.
     pub held: Option<Held>,
     /// Whether the screen is narrow. The tabs' names are the short ones then, and the detail
     /// isn't under its row but in a [`Sheet`].
@@ -107,12 +107,12 @@ pub enum Target {
     Row(String),
 }
 
-/// A row that a click selected. While it is selected, its title keeps to the line of the screen
-/// that it was clicked on, so that a second click there is on it too.
+/// A row or a group's line that a click selected. While it is selected, it keeps to the line of
+/// the screen that it was clicked on, so that a second click there is on it too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
-    /// The row's id.
-    pub row: String,
+    /// What was clicked.
+    pub target: Target,
     /// The screen's line, from 0 at its top.
     pub line: u16,
 }
@@ -234,7 +234,8 @@ impl Outline {
     }
 
     /// Takes a click on a part that was drawn on the screen's line `line`. A first one on a row
-    /// selects it and holds it there, and one on the selected row opens it.
+    /// selects it, and one on the selected row opens it. One on a group's line folds or unfolds
+    /// it. What it selects is held on that line.
     pub fn click(
         &self,
         selection: &mut Option<Target>,
@@ -245,14 +246,18 @@ impl Outline {
         match part {
             Part::Tab(tab) => (tab != self.tab).then_some(Outcome::Tab(tab)),
             Part::FilterBar => Some(Outcome::Filter),
-            Part::Group(name) => Some(self.fold_group(selection, name)),
+            Part::Group(name) => {
+                let target = Target::Group(name.clone());
+                *held = Some(Held { target, line });
+                Some(self.fold_group(selection, name))
+            }
             Part::Row(id) => {
                 let target = Target::Row(id.clone());
                 if self.selected(selection.as_ref()).as_ref() == Some(&target) {
                     return Some(Outcome::Open(id));
                 }
-                *selection = Some(target);
-                *held = Some(Held { row: id, line });
+                *selection = Some(target.clone());
+                *held = Some(Held { target, line });
                 None
             }
         }

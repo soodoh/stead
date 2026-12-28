@@ -212,8 +212,9 @@ pub(crate) struct Settings {
     forms: u64,
     /// What is selected in the settings over the conversation.
     over_conversation: Option<Target>,
-    /// The row that a click selected there, until the keys move on from it.
-    held_over_conversation: Option<Held>,
+    /// What a click selected there, until the keys, the wheel or a resize of the screen let go of
+    /// it.
+    pub(super) held_over_conversation: Option<Held>,
     /// What `sections` was built for: the tab, and the path of the open Project.
     built_for: Option<(SettingsTab, Option<String>)>,
     sections: Vec<Section>,

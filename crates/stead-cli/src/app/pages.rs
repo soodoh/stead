@@ -27,8 +27,8 @@ const NOT_BUILT: &str = "This page isn't built yet.";
 pub(crate) struct PageState {
     /// What the user moved to.
     pub(crate) selection: Option<Target>,
-    /// The row that a click selected, until the keys, the wheel, the search or the filters move
-    /// on from it.
+    /// What a click selected, until the keys, the wheel, the search, the filters or a resize of
+    /// the screen let go of it.
     held: Option<Held>,
     /// The row that a page route led to. Until the user folds or filters something, it shows
     /// whatever is folded or filtered.
@@ -356,6 +356,12 @@ impl App {
 
     pub(super) fn turn_page(&mut self, by: isize) -> Vec<Effect> {
         self.on_page(|page, _| page.turn(by))
+    }
+
+    /// Lets go of what clicks hold in place, as the screen's lines are no longer the same ones.
+    pub(super) fn let_go_of_held(&mut self) {
+        self.page_state.held = None;
+        self.settings.held_over_conversation = None;
     }
 
     pub(super) fn move_on_page(&mut self, to: Move) {

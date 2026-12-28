@@ -3,7 +3,6 @@ source: crates/stead-cli/tests/needs_you.rs
 ---
 " ≡ All Projects / Needs you                                 "
 "────────────────────────────────────────────────────────────"
-"┃                                                           "
 "┃   ▾ Approvals                                          1  "
 "┃     ◆ Run `git push --tags`?                  local · 2h  "
 "┃                                                           "
@@ -14,6 +13,7 @@ source: crates/stead-cli/tests/needs_you.rs
 "┃ ›   ◆ steady.toml was refused                 local · 3h  "
 "┃       /home/me/.config/stead/steady.toml                  "
 "┃       line 3: unknown field `colour`                      "
+"┃                                                           "
 "┃                                                           "
 "┃                                                           "
 "┃                                                           "
