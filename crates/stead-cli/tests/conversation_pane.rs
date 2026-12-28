@@ -40,8 +40,9 @@ fn is_detached_from(event: &ClientEvent, id: SubscriptionId) -> bool {
     )
 }
 
-/// Waits for Steady to receive the Pane's attach at `view`, and returns its subscription id.
-fn wait_for_attach(steady: &FakeSteady, view: TerminalSize) -> SubscriptionId {
+/// Waits for Steady to receive the Pane's attach request at `view_size`, and returns its
+/// subscription id.
+fn wait_for_attach_request(steady: &FakeSteady, view_size: TerminalSize) -> SubscriptionId {
     let request = steady.wait_for_request(|body| {
         matches!(
             body,
@@ -51,7 +52,7 @@ fn wait_for_attach(steady: &FakeSteady, view: TerminalSize) -> SubscriptionId {
                     size,
                 },
                 ..
-            } if terminal_id == &pane() && *size == view
+            } if terminal_id == &pane() && *size == view_size
         )
     });
     match request.body {
@@ -234,7 +235,7 @@ fn terminal_panel_says_where_the_pane_goes() {
 #[test]
 fn over_the_conversation_prefix_t_goes_from_the_one_to_the_other() {
     let full = "[terminal]\npanel = \"full\"\n";
-    for (config, screen, view) in [
+    for (config, screen, view_size) in [
         (full, SIZES[0], size(86, 36)),
         (full, SIZES[1], size(46, 20)),
         ("", SIZES[2], size(60, 16)),
@@ -245,12 +246,12 @@ fn over_the_conversation_prefix_t_goes_from_the_one_to_the_other() {
         driver.resize(screen);
         assert_hides(&driver, "$ here");
         prefix(&mut driver, 't');
-        let attached = wait_for_attach(&steady, view);
-        driver.wait_for(|event| is_attached_to(event, attached));
+        let subscription_id = wait_for_attach_request(&steady, view_size);
+        driver.wait_for(|event| is_attached_to(event, subscription_id));
         assert_shows(&driver, "$ here");
         assert_hides(&driver, "connected");
         prefix(&mut driver, 't');
-        driver.wait_for(|event| is_detached_from(event, attached));
+        driver.wait_for(|event| is_detached_from(event, subscription_id));
         assert_hides(&driver, "$ here");
         assert_shows(&driver, "connected");
         // For the other Devices it shows all along.
