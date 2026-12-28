@@ -117,6 +117,11 @@ fn address_schema(_: &mut SchemaGenerator) -> Schema {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Web {
+    /// Serve the web UI on the network listener.
+    pub enabled: bool,
+    /// An absolute directory to serve the web UI from, instead of the files that are built into
+    /// Steady. It is for working on the web UI.
+    pub dir: Option<String>,
     /// The origins whose pages may connect to Steady, besides Steady's own.
     pub allowed_origins: Vec<String>,
 }
