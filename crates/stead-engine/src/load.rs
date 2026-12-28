@@ -36,8 +36,8 @@ pub struct RegisteredWorkflow {
     pub definition: WorkflowDefinition,
 }
 
-/// All-or-nothing result of loading a workflows folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// All-or-nothing result of loading a workflows folder. The default one has no Workflows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedFolder {
     entries: Vec<LoadedEntry>,
     workflows: BTreeMap<String, RegisteredWorkflow>,

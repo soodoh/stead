@@ -7,11 +7,14 @@
 
 mod awaits;
 mod console;
+mod controls;
 mod definition;
+mod duration;
 mod engine;
 mod host;
 mod journal;
 mod js;
+mod live;
 mod load;
 mod memory;
 mod modules;
@@ -19,20 +22,21 @@ mod run;
 mod schema;
 mod strip;
 mod version;
+mod writes;
 
 pub use console::{ConsoleLevel, ConsoleLine, ConsoleLog, STEP_CONSOLE_CAP};
 pub use definition::{DefinitionError, TriggerSpec, WorkflowDefinition};
 pub use engine::{Engine, RunError};
-pub use host::{ExecOutput, ExecRequest, HostError, WorkflowHost};
+pub use host::{DEFAULT_RESUME_AFTER, ExecOutput, ExecRequest, HostError, WorkflowHost};
 pub use journal::{
     CallKind, CallOutcome, CallRecord, ClockKey, ClockRead, ClockSource, JournalStore, PoolPlace,
-    Settled, StoreEntry, Timer, TimerTarget, VersionSource,
+    Retrying, Settled, StoreEntry, Timer, TimerTarget, VersionSource,
 };
 pub use js::JsError;
 pub use load::{LoadError, LoadedEntry, LoadedFolder, RegisteredWorkflow, load_folder};
 pub use memory::{MemoryHost, MemoryJournalError, MemoryTx};
 pub use modules::ModuleError;
-pub use run::{NewRun, Run, RunId, RunState};
+pub use run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
 pub use schema::{Mismatch, SchemaError, validate};
 pub use strip::{StackFrame, StripError};
 pub use version::VersionHash;

@@ -35,6 +35,16 @@
 			"description": "The web UI and other browser clients.",
 			"type": "object",
 			"properties": {
+				"enabled": {
+					"type": "boolean",
+					"description": "Serve the web UI on the network listener.",
+					"default": false
+				},
+				"dir": {
+					"type": ["string", "null"],
+					"description": "An absolute directory to serve the web UI from, instead of the files that are built into\nSteady. It is for working on the web UI.",
+					"default": null
+				},
 				"allowed_origins": {
 					"type": "array",
 					"items": {

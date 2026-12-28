@@ -22,6 +22,6 @@ source: crates/stead-cli/tests/settings.rs
 " ▶ Workflows                     │┃       name               not set · default  "
 " ⇅ Pull requests                 │┃       icon               not set · default  "
 " ◎ Issues                        │┃                                             "
-" ▤ Usage                         │┃   ▾ web                                  1  "
+" ▤ Usage                         │┃   ▾ web                                  3  "
 "▌⚙ Settings                      │┃   Enter edit · Tab next tab                 "
 " stead  ● local                                                         F1 keys "
