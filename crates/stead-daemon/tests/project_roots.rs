@@ -21,6 +21,7 @@ use notify::{
 };
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::{Database, MIGRATIONS, projects as db_projects};
+use stead_daemon::lock::InstanceLock;
 use stead_daemon::profile::ProfileSource;
 use stead_daemon::projects::Monitor;
 use stead_daemon::projects::roots::{MAX_DEPTH, scan_root};
@@ -29,6 +30,7 @@ use stead_daemon::session::SteadyRequests;
 use stead_daemon::settings;
 use stead_daemon::settings::files::SettingsFiles;
 use stead_daemon::settings::watch::Watcher as SettingsWatcher;
+use stead_daemon::upgrade::Upgrader;
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::project::{PROJECT_RECORD_KIND, Project};
@@ -355,6 +357,7 @@ fn start_monitor_with_watcher<W: Watcher + Send + 'static>(
         variables: home.variables(),
     };
     let clock = home.options().clock;
+    let lock = InstanceLock::acquire(&paths.lock()).unwrap();
     let (inject_tx, inject_rx) = mpsc::channel::<notify::Result<Event>>();
 
     let monitor = Monitor::start_with_watcher(
@@ -363,6 +366,7 @@ fn start_monitor_with_watcher<W: Watcher + Send + 'static>(
         profiles,
         settings_watcher.reloader(),
         Arc::default(),
+        Arc::new(Upgrader::new(lock)),
         move |mut handler| {
             thread::spawn(move || {
                 while let Ok(event) = inject_rx.recv() {

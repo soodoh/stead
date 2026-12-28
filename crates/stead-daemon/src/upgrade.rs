@@ -108,7 +108,7 @@ impl Upgrader {
     }
 
     /// Holds off an upgrade until the guard is dropped, after waiting for the one under way,
-    /// if there is one. Whatever accepts a connection, starts a Harness, writes `steady.toml` or
+    /// if there is one. Whatever accepts a connection, starts a process, writes `steady.toml` or
     /// clones a repository holds this.
     ///
     /// Until then, the caller may use the database, but must not call this again.
@@ -222,6 +222,23 @@ impl Upgrader {
                 Err(TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
             }
         }
+    }
+
+    /// Runs `work` while an upgrade is under way, asserts that it can't finish before the upgrade
+    /// is over, and returns what it then returns. It is for tests of what starts a process.
+    #[cfg(test)]
+    pub(crate) fn assert_waits_for_an_upgrade<T: Send>(
+        &self,
+        work: impl FnOnce() -> T + Send,
+    ) -> T {
+        let under_way = self.begin().expect("nothing holds an upgrade off");
+        thread::scope(|scope| {
+            let work = scope.spawn(work);
+            thread::sleep(Duration::from_millis(300));
+            assert!(!work.is_finished(), "it didn't wait for the upgrade");
+            drop(under_way);
+            work.join().unwrap()
+        })
     }
 
     /// Takes the steps of an upgrade into `target`, which must be of the `expected` build if

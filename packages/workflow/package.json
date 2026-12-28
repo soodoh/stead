@@ -5,6 +5,9 @@
 	"description": "The TypeScript API that Stead workflows are written against.",
 	"license": "MIT OR Apache-2.0",
 	"type": "module",
+	"exports": {
+		"./stead.d.ts": "./src/stead.d.ts"
+	},
 	"scripts": {
 		"typecheck": "tsc -p ."
 	}
