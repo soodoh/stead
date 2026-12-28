@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use stead_fake_harness::{
-    AcpConfigSpec, Action, ApprovalSpec, CliOptions, DialogSpec, PiConfigSpec, PlanEntrySpec,
-    Scenario, SessionFlag, SubagentSpec, TurnResultSpec, TurnSpec, TurnUsageSpec, read_stdin_log,
+    AcpConfigSpec, Action, ApprovalSpec, CliOptions, DialogSpec, ModelOptionSpec, PiConfigSpec,
+    PlanEntrySpec, Scenario, SessionFlag, SubagentSpec, TurnResultSpec, TurnSpec, TurnUsageSpec,
+    read_stdin_log,
 };
 use stead_harness::acp::AcpAdapter;
 use stead_harness::adapter::{Adapter, AdapterOutput, ExitRequest, OutputStream};
@@ -21,7 +22,9 @@ use stead_harness::event::{
     Anchor, AnchorKind, Event, EventKind, NativeSessionId, SubagentOutcome, ToolCallStatus,
     TurnOutcome,
 };
+use stead_harness::fake::FakeAdapter;
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
+use stead_harness::model_option::ModelOptionValue;
 use stead_harness::pi::PiAdapter;
 use stead_harness::request::{ApprovalOptionKind, QuestionAnswer};
 
@@ -1355,4 +1358,98 @@ fn acp_v2_adapter_round_trips_config_options_stream_approval_interrupt_and_resum
         "after v2 resume",
         "V2 resumed.",
     );
+}
+
+/// Each list of model options that was reported, as `<id>=<value in force>`.
+fn reported_options(events: &[Event]) -> Vec<Vec<String>> {
+    let lists = events.iter().filter_map(|event| match &event.kind {
+        EventKind::ModelOptionsChanged { options } => Some(options),
+        _ => None,
+    });
+    lists
+        .map(|options| {
+            let options = options.iter();
+            options
+                .map(|it| format!("{}={}", it.option.id, json!(it.value)))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn the_fake_harness_offers_model_options_and_takes_them_live_or_at_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_id = NativeSessionId::new("11111111-1111-4111-8111-111111111111");
+    let fast = || ModelOptionSpec::switch("fast").in_category("speed");
+    let style = || ModelOptionSpec::choice("style", &["plain", "true"]);
+    let scenario = Scenario::claude()
+        .with_model_options("", vec![fast(), style()])
+        .with_model_options("small", vec![style()]);
+    let set = |id: &str, option: &str, value: ModelOptionValue| {
+        let option = option.to_owned();
+        let body = CommandBody::SetModelOption { option, value };
+        Command::new(CommandId::new(id), body)
+    };
+    let text = |text: &str| ModelOptionValue::Choice(text.to_owned());
+    let on = ModelOptionValue::Switch(true);
+
+    let request = HeadlessLaunchRequest::new_session(dir.path());
+    let adapter = FakeAdapter::new("fake", session_id.clone()).unwrap();
+    assert!(!adapter.launch_settings().model_options);
+    let (cli, env) = parse_launch_cli(&adapter, &request);
+    let mut bridge = Bridge::start(adapter, cli, scenario.clone(), env);
+    bridge.send(set("c-1", "fast", on.clone()));
+    bridge.send(set("c-2", "style", text("fancy")));
+    bridge.send(set("c-3", "style", text("true")));
+    let model = "small".to_owned();
+    bridge.send(Command::new(
+        CommandId::new("c-4"),
+        CommandBody::SetModel { model },
+    ));
+    bridge.wait_until("the options of the other model", |events| {
+        reported_options(events).len() == 5
+    });
+    let can_set = |event: &Event| {
+        matches!(&event.kind, EventKind::SessionStarted { capabilities, .. }
+            if capabilities.supports(Capability::SetModelOption))
+    };
+    assert!(bridge.events.iter().any(can_set));
+    assert_eq!(
+        reported_options(&bridge.events),
+        [
+            vec!["fast=false", "style=\"plain\""],
+            vec!["fast=true", "style=\"plain\""],
+            // It refused the value that isn't one.
+            vec!["fast=true", "style=\"plain\""],
+            vec!["fast=true", "style=\"true\""],
+            vec!["style=\"true\""],
+        ]
+    );
+    let position = |found: fn(&EventKind) -> bool| {
+        let mut events = bridge.events.iter();
+        events.rposition(|event| found(&event.kind)).unwrap()
+    };
+    let refused =
+        |kind: &EventKind| matches!(kind, EventKind::Notice { text, .. } if text.contains("fancy"));
+    assert!(bridge.events.iter().any(|event| refused(&event.kind)));
+    // Steady tells by this which model the options are of.
+    assert!(
+        position(|kind| matches!(kind, EventKind::ModelChanged { .. }))
+            < position(|kind| matches!(kind, EventKind::ModelOptionsChanged { .. }))
+    );
+    bridge.finish();
+
+    let adapter = FakeAdapter::new("fake-launch", session_id).unwrap();
+    let request = HeadlessLaunchRequest {
+        model_options: [("fast".to_owned(), on), ("style".to_owned(), text("true"))].into(),
+        ..request
+    };
+    let (cli, env) = parse_launch_cli(&adapter, &request);
+    let mut bridge = Bridge::start(adapter, cli, scenario, env);
+    bridge.wait_until("the options", |events| !reported_options(events).is_empty());
+    assert_eq!(
+        reported_options(&bridge.events),
+        [["fast=true", "style=\"true\""]]
+    );
+    bridge.finish();
 }

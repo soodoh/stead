@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Adds the fake Harnesses that offer model options, which exist only in tests. No released
+# build enables it.
+test-support = []
+
 [dependencies]
 # Only the schema types: the ACP adapter keeps its own JSON-RPC state, so that it can be saved.
 agent-client-protocol = { version = "5.9.0", default-features = false, features = [
@@ -36,6 +41,8 @@ libc = "0.2.192"
 [dev-dependencies]
 # Drives `stead-fake-harness` in-process against the real adapters.
 stead-fake-harness = { path = "../stead-fake-harness" }
+# The adapter of the fake Harnesses, for this crate's own tests.
+stead-harness = { path = ".", features = ["test-support"] }
 # `tests/impl_scan` finds the reader and adapter impls in `src`.
 syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3.27.0"

@@ -21,6 +21,9 @@ use stead_harness::launch::{
     OneShotLaunchRequest, ProbeKind, ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
     StateFile, UsageWindow,
 };
+use stead_harness::model_option::{
+    ModelOption, ModelOptionChoice, ModelOptionValue, ReportedModelOption,
+};
 use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionEvent};
 use stead_harness::request::{
     AnswerError, ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer,
@@ -885,6 +888,7 @@ fn usage_events_carry_tokens_reset_time_and_cost() {
             output_tokens: 995,
             model: "claude-haiku-5-5".to_owned(),
             cost: Cost::from_amount(0.000_583_96, "USD"),
+            speed: Some("standard".to_owned()),
         }),
         json!({
             "type": "turn_usage",
@@ -893,7 +897,8 @@ fn usage_events_carry_tokens_reset_time_and_cost() {
             "cache_write_tokens": 462,
             "output_tokens": 995,
             "model": "claude-haiku-5-5",
-            "cost": { "nanos": 583_960, "currency": "USD" }
+            "cost": { "nanos": 583_960, "currency": "USD" },
+            "speed": "standard"
         }),
     );
     assert_json_roundtrip(
@@ -904,6 +909,7 @@ fn usage_events_carry_tokens_reset_time_and_cost() {
             output_tokens: 2,
             model: "local".to_owned(),
             cost: None,
+            speed: None,
         }),
         json!({
             "type": "turn_usage",
@@ -1145,6 +1151,61 @@ fn session_mode_model_command_and_notice_events_roundtrip() {
         }),
         json!({ "type": "model_changed", "model": "claude-opus-5-5", "effort": "high" }),
     );
+    let choice = |value: &str, name: &str| ModelOptionChoice {
+        value: value.to_owned(),
+        name: name.to_owned(),
+    };
+    assert_json_roundtrip(
+        &Event::new(EventKind::ModelOptionsChanged {
+            options: vec![
+                ReportedModelOption {
+                    option: ModelOption {
+                        id: "fast".to_owned(),
+                        name: "Fast mode".to_owned(),
+                        description: "Faster replies that cost more.".to_owned(),
+                        category: Some("speed".to_owned()),
+                        choices: Vec::new(),
+                    },
+                    value: ModelOptionValue::Switch(false),
+                    held_back: Some("Rate limited.".to_owned()),
+                },
+                ReportedModelOption {
+                    option: ModelOption {
+                        id: "style".to_owned(),
+                        name: "Style".to_owned(),
+                        description: String::new(),
+                        category: None,
+                        choices: vec![choice("plain", "Plain"), choice("true", "True")],
+                    },
+                    value: ModelOptionValue::Choice("true".to_owned()),
+                    held_back: None,
+                },
+            ],
+        }),
+        json!({
+            "type": "model_options_changed",
+            "options": [
+                {
+                    "id": "fast",
+                    "name": "Fast mode",
+                    "description": "Faster replies that cost more.",
+                    "category": "speed",
+                    "value": false,
+                    "held_back": "Rate limited."
+                },
+                {
+                    "id": "style",
+                    "name": "Style",
+                    "description": "",
+                    "choices": [
+                        { "value": "plain", "name": "Plain" },
+                        { "value": "true", "name": "True" }
+                    ],
+                    "value": "true"
+                }
+            ]
+        }),
+    );
     assert_json_roundtrip(
         &Event::new(EventKind::CommandsChanged {
             commands: vec![
@@ -1264,6 +1325,13 @@ fn m2_commands_roundtrip_with_their_command_id() {
                 effort: "high".to_owned(),
             },
             json!({ "type": "set_effort", "effort": "high" }),
+        ),
+        (
+            CommandBody::SetModelOption {
+                option: "fast".to_owned(),
+                value: ModelOptionValue::Switch(true),
+            },
+            json!({ "type": "set_model_option", "option": "fast", "value": true }),
         ),
         (
             CommandBody::Compact {
@@ -1602,4 +1670,38 @@ fn a_harness_offers_only_the_access_levels_it_has_the_capability_for() {
             AccessLevel::FullAccess,
         ]
     );
+}
+
+#[test]
+fn a_model_option_takes_only_its_own_values() {
+    let switch = ModelOption {
+        id: "fast".to_owned(),
+        name: "Fast mode".to_owned(),
+        description: String::new(),
+        category: Some("speed".to_owned()),
+        choices: Vec::new(),
+    };
+    let choice = |value: &str| ModelOptionChoice {
+        value: value.to_owned(),
+        name: value.to_owned(),
+    };
+    let one_of = ModelOption {
+        category: None,
+        choices: vec![choice("plain"), choice("true")],
+        ..switch.clone()
+    };
+    let on = ModelOptionValue::Switch(true);
+    let text = |text: &str| ModelOptionValue::Choice(text.to_owned());
+
+    assert_eq!(switch.accept(&on), Some(on.clone()));
+    assert_eq!(switch.accept(&text("true")), Some(on.clone()));
+    assert_eq!(switch.accept(&text("on")), None);
+    // The text `true` is one of its values, and a boolean never is.
+    assert_eq!(one_of.accept(&text("true")), Some(text("true")));
+    assert_eq!(one_of.accept(&on), None);
+    assert_eq!(one_of.accept(&text("fancy")), None);
+
+    assert_eq!(switch.standard(), ModelOptionValue::Switch(false));
+    assert_eq!(one_of.standard(), text("plain"));
+    assert!(switch.is_speed() && !one_of.is_speed());
 }

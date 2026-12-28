@@ -1030,6 +1030,7 @@ fn used_by(model: &str, tokens: [u64; 4], cost_nanos: Option<u64>) -> EventKind 
             nanos,
             currency: "USD".to_owned(),
         }),
+        speed: None,
     }
 }
 

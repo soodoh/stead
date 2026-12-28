@@ -21,6 +21,7 @@ use super::holders::decode_id;
 use super::{WriteTx, json, thread_log, threads};
 use crate::harnesses::replacement::RunsWith;
 use crate::mapper::{MappingState, SessionUpdate};
+use crate::model_options::Report;
 use crate::profile::ContinuationKey;
 
 /// Selects the current Harness session of the Thread `?1`.
@@ -52,6 +53,9 @@ pub struct HarnessSession {
     pub capabilities: Option<Capabilities>,
     /// Slash commands and skills advertised by the running Harness.
     pub commands: Vec<HarnessCommand>,
+    /// The model options that the Harness last said it offers. They can be for a profile or model
+    /// that the Thread no longer runs on, and stay when the process ends.
+    pub model_options: Option<Report>,
     /// Live Background work reported by the running Harness.
     pub background_work: BackgroundWorkReport,
     /// The last Harness-native anchor seen on an unscoped event of this session.
@@ -105,6 +109,14 @@ pub fn begin(
 ) -> rusqlite::Result<()> {
     let state = mapping(tx, thread_id)?.into_next_session();
     insert(tx, thread_id, Some(start), &state)?;
+    // They are the last that is known, as long as the Thread runs on what they are for.
+    tx.prepare_cached(
+        "UPDATE harness_sessions SET model_options =
+             (SELECT model_options FROM harness_sessions
+              WHERE thread_id = ?1 AND session_index = ?2 - 1)
+         WHERE thread_id = ?1 AND session_index = ?2",
+    )?
+    .execute(params![thread_id.as_str(), state.session_index()])?;
     take_waiting_messages(tx, thread_id, &state, now)
 }
 
@@ -175,10 +187,10 @@ pub fn follow(
         "INSERT INTO harness_sessions
          (thread_id, session_index, start, native_id, resumable, harness_version, capabilities,
           commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
-          runs_with)
+          runs_with, model_options)
          SELECT thread_id, session_index + 1, ?2, ?3, ?4, harness_version, capabilities,
              commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
-             runs_with
+             runs_with, model_options
          FROM harness_sessions"
     ))?
     .execute(params![
@@ -206,7 +218,7 @@ pub fn current_optional(
         .prepare_cached(current!(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
-                 runs_with, process_stale
+                 runs_with, process_stale, model_options
              FROM harness_sessions"
         ))?
         .query_row([thread_id.as_str()], |row| {
@@ -231,6 +243,7 @@ pub fn current_optional(
                 continuation_key: json::get_optional(row, 4)?,
                 capabilities: json::get_optional(row, 5)?,
                 commands: json::get_optional::<Vec<HarnessCommand>>(row, 6)?.unwrap_or_default(),
+                model_options: json::get_optional(row, 14)?,
                 background_work: json::get_optional::<BackgroundWorkReport>(row, 7)?
                     .unwrap_or_default(),
                 last_anchor: json::get_optional(row, 8)?,
@@ -316,11 +329,16 @@ pub fn set_runs_with(
 }
 
 /// Gives the profile `from` its new slug `to` in what every process runs with, so that the new
-/// name replaces none.
+/// name replaces none, and in what the model options are for.
 pub fn rename_profile(tx: &mut WriteTx<'_>, from: &str, to: &str) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "UPDATE harness_sessions SET runs_with = json_set(runs_with, '$.profile', ?2)
          WHERE runs_with ->> '$.profile' = ?1",
+    )?
+    .execute([from, to])?;
+    tx.prepare_cached(
+        "UPDATE harness_sessions SET model_options = json_set(model_options, '$.profile', ?2)
+         WHERE model_options ->> '$.profile' = ?1",
     )?
     .execute([from, to])?;
     Ok(())
@@ -359,6 +377,17 @@ pub fn set_commands(
         .transpose()?;
     tx.prepare_cached(current!("UPDATE harness_sessions SET commands = ?2"))?
         .execute(params![thread_id.as_str(), encoded])?;
+    Ok(())
+}
+
+/// Records the model options that the running Harness says it offers.
+pub fn set_model_options(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    report: &Report,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!("UPDATE harness_sessions SET model_options = ?2"))?
+        .execute(params![thread_id.as_str(), json::encode(report)?])?;
     Ok(())
 }
 

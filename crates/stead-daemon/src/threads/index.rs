@@ -9,13 +9,14 @@ use serde::Serialize;
 use stead_protocol::environment_index::{IndexRecord, MAX_RECORD_LEN};
 use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{
-    AccessLevel, BackgroundWorkReport, HarnessCommand, THREAD_RECORD_KIND, ThreadParent,
-    ThreadState,
+    AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, THREAD_RECORD_KIND,
+    ThreadParent, ThreadState,
 };
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::database::{WriteTx, environment_index, harness_sessions, thread_log, threads};
+use crate::model_options::{Chosen, ModelOptions};
 use crate::profile::Profiles;
 
 /// One `thread` record published to the Environment index.
@@ -52,6 +53,13 @@ pub struct ThreadIndexRecord {
     /// The effort level the Thread is configured with, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The model options the Thread chose, by their ids.
+    #[serde(skip_serializing_if = "Chosen::is_empty")]
+    pub model_options: Chosen,
+    /// The model options on offer. One without a value hasn't been checked for the Thread's model:
+    /// no session has said yet whether that has it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offered_model_options: Vec<ModelOption>,
     /// The access level the Thread is configured with.
     pub access_level: AccessLevel,
     /// Whether plan mode is enabled.
@@ -81,9 +89,13 @@ pub fn publish(
     let session = harness_sessions::current_optional(tx, thread_id)?;
     let empty = !thread_log::has_conversation(tx, thread_id)?;
     let thread = meta.thread;
-    let harness = profiles
-        .find(&thread.profile)
-        .ok()
+    let profile = profiles.find(&thread.profile).ok();
+    let report = session.as_ref().and_then(|s| s.model_options.as_ref());
+    let offered_model_options = profile
+        .as_ref()
+        .map(|profile| ModelOptions::of(profile.harness, report).offered(&thread))
+        .unwrap_or_default();
+    let harness = profile
         .map(|profile| profile.harness.id.to_owned())
         .or_else(|| {
             session
@@ -133,6 +145,8 @@ pub fn publish(
         capabilities,
         model: thread.model,
         effort: thread.effort,
+        model_options: thread.model_options,
+        offered_model_options,
         access_level: thread.access_level,
         plan_mode: thread.plan_mode,
         commands,
@@ -163,8 +177,8 @@ pub fn publish_all(
     Ok(())
 }
 
-/// Builds an [`IndexRecord`] that fits within [`MAX_RECORD_LEN`], shedding optional command
-/// details and long background-work descriptions before failing.
+/// Builds an [`IndexRecord`] that fits within [`MAX_RECORD_LEN`], shedding optional details of
+/// commands and model options and long background-work descriptions before failing.
 fn bounded_record(thread_id: &ThreadId, payload: &mut ThreadIndexRecord) -> IndexRecord {
     let make = |payload: &ThreadIndexRecord| IndexRecord {
         kind: THREAD_RECORD_KIND.to_owned(),
@@ -194,7 +208,20 @@ fn bounded_record(thread_id: &ThreadId, payload: &mut ThreadIndexRecord) -> Inde
     if fits(&record) {
         return record;
     }
-    // 3. Trim background-work descriptions, then entries, if still over the limit.
+    // 3. The same for the model options on offer.
+    for option in &mut payload.offered_model_options {
+        option.description.clear();
+    }
+    let record = make(payload);
+    if fits(&record) {
+        return record;
+    }
+    payload.offered_model_options.clear();
+    let record = make(payload);
+    if fits(&record) {
+        return record;
+    }
+    // 4. Trim background-work descriptions, then entries, if still over the limit.
     if let BackgroundWorkReport::Reported { entries } = &mut payload.background_work {
         for entry in entries.iter_mut() {
             if entry.description.len() > 256 {

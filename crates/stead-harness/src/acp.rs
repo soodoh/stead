@@ -2270,6 +2270,7 @@ impl Adapter for AcpAdapter {
             | CommandBody::FreshSession
             | CommandBody::BackgroundSubagent { .. }
             | CommandBody::StopBackgroundWork { .. }
+            | CommandBody::SetModelOption { .. }
             | CommandBody::SteerSubagent { .. } => {
                 let text = format!("Stead can't do that with {} yet.", self.name());
                 self.notice(NoticeLevel::Warning, text);

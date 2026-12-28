@@ -674,7 +674,7 @@
 					"additionalProperties": {
 						"$ref": "#/$defs/OptionValue"
 					},
-					"description": "The model's options, such as `effort`.",
+					"description": "The model's options: `effort`, and the ones that its Harness offers. One that the Harness\ncan't have is ignored.",
 					"default": {}
 				}
 			},

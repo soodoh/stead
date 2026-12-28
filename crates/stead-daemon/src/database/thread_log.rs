@@ -412,6 +412,7 @@ pub(super) fn from_sql(seq: i64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
 
     use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
@@ -467,6 +468,7 @@ mod tests {
                     profile: "claude".to_owned(),
                     model: None,
                     effort: None,
+                    model_options: BTreeMap::new(),
                     access_level: AccessLevel::FullAccess,
                     plan_mode: false,
                     parent: None,
@@ -565,6 +567,7 @@ mod tests {
                     profile: "claude".to_owned(),
                     model: None,
                     effort: None,
+                    model_options: BTreeMap::new(),
                     access_level: AccessLevel::FullAccess,
                     plan_mode: false,
                     parent: None,
@@ -693,6 +696,7 @@ mod tests {
                     profile: "agy".to_owned(),
                     model: None,
                     effort: None,
+                    model_options: BTreeMap::new(),
                     access_level: AccessLevel::FullAccess,
                     plan_mode: false,
                     parent: None,

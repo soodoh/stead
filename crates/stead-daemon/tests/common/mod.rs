@@ -5,6 +5,7 @@ pub mod claude;
 pub mod pi;
 pub mod process;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -275,6 +276,7 @@ pub fn create_thread(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
         profile: "claude".to_owned(),
         model: None,
         effort: None,
+        model_options: BTreeMap::new(),
         access_level: AccessLevel::FullAccess,
         plan_mode: false,
         parent: None,

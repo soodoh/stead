@@ -73,7 +73,7 @@ fn refused_new(client: &Client, options: ThreadOptions) -> ErrorCode {
     let request = client.request(RequestBody::ThreadCreate {
         cwd: "/".to_owned(),
         title: None,
-        options: Some(options),
+        options: Some(Box::new(options)),
         workspace: None,
     });
     refusal(outcome(client, request))
@@ -158,6 +158,7 @@ fn a_new_thread_launches_its_harness_as_its_profile_and_options_say() {
             effort: Some("high".to_owned()),
             access_level: Some(AccessLevel::Supervised),
             plan_mode: Some(true),
+            ..ThreadOptions::default()
         }),
     );
     let created = thread.thread();
@@ -461,6 +462,7 @@ fn a_harness_that_can_change_its_settings_does_so_at_once() {
         effort: Some("high".to_owned()),
         access_level: Some(AccessLevel::Supervised),
         plan_mode: Some(true),
+        ..ThreadOptions::default()
     });
     assert_eq!(thread.thread(), changed);
     // It needs none of them again.

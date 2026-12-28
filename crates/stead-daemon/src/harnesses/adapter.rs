@@ -5,6 +5,8 @@ use std::path::Path;
 
 use stead_harness::agy::{AgyAdapter, AgyReader};
 use stead_harness::catalogue::{Harness, Protocol};
+#[cfg(feature = "test-support")]
+use stead_harness::fake::FakeAdapter;
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchProfile, ProbeKind, ProbeLaunchRequest,
     ProbeReport, SignInLaunchRequest,
@@ -13,8 +15,9 @@ use stead_harness::reader::ReaderError;
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
     AcpAdapter, Adapter, AdapterOutput, Anchor, Capabilities, ClaudeAdapter, ClockTick, Command,
-    CommandId, Event, LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputError,
-    OutputStream, PiAdapter, StateBlob, StateError, TestedVersionRange,
+    CommandId, DeclaredModelOptions, Event, LaunchError, LaunchSettings, LaunchSpec,
+    NativeSessionId, OutputError, OutputStream, PiAdapter, StateBlob, StateError,
+    TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -32,6 +35,9 @@ pub enum HarnessAdapter {
     Acp(Box<AcpAdapter>),
     /// Antigravity's (`agy acp`), layered on ACP v1 and `AgyReader`.
     Agy(Box<AgyAdapter>),
+    /// That of a fake Harness with model options.
+    #[cfg(feature = "test-support")]
+    Fake(Box<FakeAdapter>),
 }
 
 /// Runs `$body` with the adapter that `$self` is.
@@ -42,6 +48,8 @@ macro_rules! with {
             HarnessAdapter::Pi($adapter) => $body,
             HarnessAdapter::Acp($adapter) => $body,
             HarnessAdapter::Agy($adapter) => $body,
+            #[cfg(feature = "test-support")]
+            HarnessAdapter::Fake($adapter) => $body,
         }
     };
 }
@@ -83,6 +91,12 @@ pub fn supported(harness: &Harness) -> (Capabilities, LaunchSettings) {
     (adapter.static_capabilities(), adapter.launch_settings())
 }
 
+/// What an adapter for this Harness can say about its model options without a session.
+pub fn declared_model_options(harness: &Harness) -> DeclaredModelOptions {
+    let adapter = HarnessAdapter::without_session(harness);
+    with!(&adapter, adapter => adapter.model_options())
+}
+
 /// The versions of this Harness that Stead was tested with.
 pub fn tested_versions(harness: &Harness) -> TestedVersionRange {
     HarnessAdapter::without_session(harness).tested_versions()
@@ -112,6 +126,14 @@ impl HarnessAdapter {
         cwd: &Path,
         session: &HeadlessSession,
     ) -> Result<Self, LaunchError> {
+        #[cfg(feature = "test-support")]
+        {
+            let id = session.session_id().cloned();
+            let id = id.unwrap_or_else(|| NativeSessionId::new(""));
+            if let Some(adapter) = FakeAdapter::new(harness.id, id) {
+                return Ok(Self::Fake(Box::new(adapter)));
+            }
+        }
         Ok(match (harness.id, harness.protocol) {
             ("agy", _) => Self::Agy(Box::new(AgyAdapter::new(cwd, session.clone())?)),
             (_, Protocol::Claude) => {
@@ -229,6 +251,8 @@ impl HarnessAdapter {
             PiAdapter::ID => Self::Pi(Box::new(PiAdapter::restore_state(state)?)),
             AcpAdapter::ID => Self::Acp(Box::new(AcpAdapter::restore_state(state)?)),
             AgyAdapter::ID => Self::Agy(Box::new(AgyAdapter::restore_state(state)?)),
+            #[cfg(feature = "test-support")]
+            FakeAdapter::ID => Self::Fake(Box::new(FakeAdapter::restore_state(state)?)),
             // It refuses the state of any other.
             _ => Self::Claude(Box::new(ClaudeAdapter::restore_state(state)?)),
         })

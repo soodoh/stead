@@ -33,7 +33,7 @@ use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderStat
 use crate::database::{outbox, thread_log, threads, untested_notices};
 use crate::profile::{ContinuationKey, Profiles};
 use crate::settings::atomic;
-use crate::{handoff, random};
+use crate::{handoff, model_options, random};
 
 /// How many times `launch` immediately re-prepares when concurrent catch-up or a Handoff changes
 /// the current session between `prepare` and claiming the process slot.
@@ -400,6 +400,16 @@ fn prepare(
             let effort = effort.take();
             opening.extend(effort.map(|effort| CommandBody::SetEffort { effort }));
         }
+        let chosen = thread.model_options.iter();
+        let mut model_options: BTreeMap<_, _> = chosen
+            .map(|(id, value)| (id.clone(), model_options::to_harness(value)))
+            .collect();
+        if !at_launch.model_options && capabilities.supports(Capability::SetModelOption) {
+            let options = std::mem::take(&mut model_options).into_iter();
+            opening.extend(
+                options.map(|(option, value)| CommandBody::SetModelOption { option, value }),
+            );
+        }
         if thread.plan_mode {
             opening.push(CommandBody::SetPlanMode { enabled: true });
         }
@@ -408,6 +418,7 @@ fn prepare(
             access_level,
             model,
             effort,
+            model_options,
             state_dir: Some(context.paths.state.clone()),
             profile: profiles.resolve(&profile)?,
             ..HeadlessLaunchRequest::new_session(cwd)
@@ -929,6 +940,7 @@ mod tests {
                         profile: "agy".to_owned(),
                         model: None,
                         effort: None,
+                        model_options: BTreeMap::new(),
                         access_level: AccessLevel::FullAccess,
                         plan_mode: false,
                         parent: None,
@@ -1236,6 +1248,7 @@ mod tests {
                         profile: "agy".to_owned(),
                         model: None,
                         effort: None,
+                        model_options: BTreeMap::new(),
                         access_level: AccessLevel::FullAccess,
                         plan_mode: false,
                         parent: None,
@@ -1682,6 +1695,7 @@ mod tests {
                         profile: "agy".to_owned(),
                         model: None,
                         effort: None,
+                        model_options: BTreeMap::new(),
                         access_level: AccessLevel::FullAccess,
                         plan_mode: false,
                         parent: None,

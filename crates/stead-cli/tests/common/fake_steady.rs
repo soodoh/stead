@@ -4,7 +4,7 @@
 //! socket ([`FakeSteady::listen`]), appends to Thread logs and changes Environment index
 //! records while clients watch, and asserts on the [requests](FakeSteady::requests) it received.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -1002,6 +1002,7 @@ pub fn a_thread(id: &str, cwd: &str, title: Option<&str>, state: ThreadState) ->
         profile: "claude".to_owned(),
         model: None,
         effort: None,
+        model_options: BTreeMap::new(),
         access_level: AccessLevel::FullAccess,
         plan_mode: false,
         parent: None,
