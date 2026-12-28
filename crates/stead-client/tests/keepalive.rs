@@ -1,5 +1,6 @@
-//! The client's keepalive over a real socket, whose far end the test plays by hand: the client
-//! pings when it has nothing else to send, and drops a connection that brings nothing.
+//! The client over a real socket, whose far end the test plays by hand: it pings when it has
+//! nothing else to send, drops a connection that brings nothing, and can be dropped itself while
+//! the server takes nothing.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -262,6 +263,79 @@ fn a_dead_connection_is_dropped_even_while_a_write_to_it_blocks() {
     });
     assert_connected(&client);
     assert_eq!(next_event(&client), ClientEvent::Disconnected);
+}
+
+/// Drops `client`, and says how long that took.
+fn time_to_drop(client: Client) -> Duration {
+    let (dropped, took) = mpsc::channel();
+    // On a thread of its own, so that a drop that hangs fails the test.
+    thread::spawn(move || {
+        let started = Instant::now();
+        drop(client);
+        let _ = dropped.send(started.elapsed());
+    });
+    took.recv_timeout(PATIENCE).expect("the drop returns")
+}
+
+/// As when the network goes away, and the user quits before the keepalive notices.
+#[test]
+fn a_client_is_dropped_promptly_even_while_a_write_blocks() {
+    let (client, connections) = client(NEVER, NEVER);
+    let mut server = accept(&connections);
+    server.shake_hands();
+    assert_connected(&client);
+    // More than a socket buffers.
+    client.request(RequestBody::ThreadCreate {
+        cwd: "/".repeat(8 * 1024 * 1024),
+        title: None,
+        options: None,
+        workspace: None,
+    });
+    // Once some of it is here, the client is writing it, and the rest has nowhere to go.
+    server.stream.read_exact(&mut [0]).unwrap();
+    time_to_drop(client);
+}
+
+#[test]
+fn what_is_queued_when_the_client_is_dropped_still_goes_out() {
+    let (client, connections) = client(NEVER, NEVER);
+    let mut server = accept(&connections);
+    server.shake_hands();
+    assert_connected(&client);
+    // The first is more than a socket buffers, so the second is still queued behind it.
+    let cwd = "/".repeat(1024 * 1024);
+    client.request(RequestBody::ThreadCreate {
+        cwd: cwd.clone(),
+        title: None,
+        options: None,
+        workspace: None,
+    });
+    client.request(RequestBody::Ping);
+    let dropping = thread::spawn(move || time_to_drop(client));
+    // The server is busy for a moment, so the drop starts with both still to send.
+    thread::sleep(Duration::from_millis(100));
+    let first = server.receive();
+    assert!(
+        matches!(
+            &first,
+            ControlFrame::Request(Request { body: RequestBody::ThreadCreate { cwd: sent, .. }, .. })
+                if *sent == cwd
+        ),
+        "not the long request"
+    );
+    assert_eq!(server.receive(), ping(2));
+    dropping.join().unwrap();
+}
+
+#[test]
+fn an_idle_client_is_dropped_without_a_wait() {
+    let (client, connections) = client(NEVER, NEVER);
+    let mut server = accept(&connections);
+    server.shake_hands();
+    assert_connected(&client);
+    // Less than the grace that a client with something left to send gets.
+    let took = time_to_drop(client);
+    assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
 #[test]
