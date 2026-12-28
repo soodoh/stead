@@ -6410,9 +6410,60 @@ fn assert_nothing_runs(
     temp: &home::Home,
     case: &str,
 ) {
-    assert_eq!(LiveStop::KillAll.feed(adapter, "again"), [""; 0], "{case}");
+    static NEXT_CALL: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+    let call_id = format!("again-{n}");
+    feed_live_tool(
+        adapter,
+        "parent",
+        &call_id,
+        "manage_subagents",
+        &LiveStop::KillAll.args(),
+        "Killed.",
+    );
+    let events = drain_events(adapter);
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ToolCallFinished {
+                call_id: finished,
+                status: ToolCallStatus::Completed,
+                ..
+            } if finished.as_str() == call_id
+        )),
+        "live kill_all {call_id} did not finish in {events:?}: {case}"
+    );
+    assert_eq!(lifecycle(&events), [""; 0], "{case}");
     append_steps(temp, "parent", &LiveStop::KillAll.steps());
     assert_eq!(poll_and_restore(adapter, reader), [""; 0], "{case}");
+}
+
+#[test]
+#[should_panic(expected = "child stopped")]
+fn assert_nothing_runs_catches_a_running_subagent_on_a_second_call() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    assert_nothing_runs(&mut adapter, &reader, &temp, "first");
+
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+
+    assert_nothing_runs(&mut adapter, &reader, &temp, "second");
 }
 
 /// One poll reads that `nested` started and answered, and that the parent then messaged it.
