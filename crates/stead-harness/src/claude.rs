@@ -690,7 +690,7 @@ impl ClaudeAdapter {
             (Some(ControlRequest::GetUsage), answer) => {
                 // Without it only the first Turn's cost is unknown.
                 if let Ok(answer) = answer {
-                    self.record_cost_so_far(&answer);
+                    self.record_usage_answer(&answer);
                 }
                 return;
             }

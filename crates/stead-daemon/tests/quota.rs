@@ -423,7 +423,30 @@ enabled = false
     .unwrap();
     assert!(!refreshed.stale);
 
-    // Disable `agy-work` via hot reload -> record is pruned and probing stops.
+    // Reload `agy-work` to `business` auth (unsupported by agy usage probe) -> prior reading is pruned.
+    home.configure(&format!(
+        r#"
+[profiles.agy-work]
+harness = "agy"
+home = "{agy_home}"
+auth_method = "business"
+usage.account = "google-work"
+
+[profiles.agy]
+enabled = false
+"#,
+        agy_home = agy_home.display(),
+    ));
+    let removed_business = wait_for_quota(
+        &client,
+        index_sub,
+        "google-work",
+        "pruned agy quota after switching to business auth",
+        |rec| rec.is_none(),
+    );
+    assert!(removed_business.is_none());
+
+    // Re-enable `personal` auth briefly, then disable -> verifies disabled stops probing.
     home.configure(&format!(
         r#"
 [profiles.agy-work]
@@ -438,14 +461,6 @@ enabled = false
 "#,
         agy_home = agy_home.display(),
     ));
-    let removed = wait_for_quota(
-        &client,
-        index_sub,
-        "google-work",
-        "pruned agy quota after disabling",
-        |rec| rec.is_none(),
-    );
-    assert!(removed.is_none());
 
     let count_before = fs::read_to_string(&log_file).unwrap().lines().count();
     home.advance_clock(Duration::from_secs(120));
@@ -750,4 +765,169 @@ interval = "60s"
             harness: "claude".to_owned()
         }
     );
+}
+
+#[test]
+fn http_quota_source_refuses_redirects_without_forwarding_secret_headers() {
+    let home = Home::new();
+    let target_server = MockHttpServer::start(
+        200,
+        json!({
+            "version": 1,
+            "accounts": [{ "id": "leaked", "windows": [{ "name": "5h", "used": 1.0, "limit": 100.0 }] }]
+        })
+        .to_string(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let redirect_addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let hits_bg = Arc::clone(&redirect_hits);
+    let location = target_server.url();
+    let redirect_thread = thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let reply = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let _steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    secret_set(&client, "api_secret", "never-leak-this");
+
+    home.configure(&format!(
+        r#"
+[usage.sources.redirected]
+url = "http://{redirect_addr}/quota"
+interval = "60s"
+headers = {{ "X-Api-Key" = {{ secret = "api_secret" }} }}
+"#
+    ));
+
+    wait_for("redirect endpoint polled", || {
+        (redirect_hits.load(Ordering::SeqCst) >= 1).then_some(())
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        target_server.hits(),
+        0,
+        "HTTP quota client must not follow redirects or forward custom secret headers"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = redirect_thread.join();
+}
+
+#[test]
+fn harness_quota_tracks_per_window_staleness_and_clears_fallback_usage_limit() {
+    let home = Home::new();
+    let now = home.now();
+    let resets_at_secs = (now.unix_millis() + 3_600_000) / 1000;
+
+    let scenario = Scenario::claude()
+        // Turn 1: unnamed usage_limit -> inserts fallback `"usage_limit"` window.
+        .with_turn(
+            TurnSpec::new()
+                .with_action(Action::usage_limit(None::<&str>, Some(resets_at_secs)))
+                .with_result(TurnResultSpec::failed("limit reached")),
+        )
+        // Turn 2: named `five_hour` rate_limit_event -> clears fallback `"usage_limit"`.
+        .with_turn(
+            TurnSpec::new()
+                .with_action(Action::RateLimitEvent {
+                    rate_limit_type: Some("five_hour".to_owned()),
+                    status: Some("allowed".to_owned()),
+                    utilization: Some(0.30),
+                    resets_at_secs: Some(resets_at_secs),
+                })
+                .with_action(Action::text(["OK 1"])),
+        )
+        // Turn 3 (5m later): reports `seven_day` -> must NOT refresh `five_hour`'s staleness.
+        .with_turn(
+            TurnSpec::new()
+                .with_action(Action::RateLimitEvent {
+                    rate_limit_type: Some("seven_day".to_owned()),
+                    status: Some("allowed".to_owned()),
+                    utilization: Some(0.10),
+                    resets_at_secs: Some(resets_at_secs),
+                })
+                .with_action(Action::text(["OK 2"])),
+        );
+    FakeClaude::install(&home, &scenario);
+
+    let default_account = format!("claude:{}", home.root().join("user/.claude").display());
+    let _steady = home.start(steady_options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    let (index_client, _) = home.connect();
+    let index_sub = index_client.subscribe_environment_index();
+
+    thread.send("Hit unnamed limit");
+    thread.wait_for_turns(1);
+    wait_for_quota(
+        &index_client,
+        index_sub,
+        &default_account,
+        "fallback usage_limit window",
+        |rec| rec.is_some_and(|r| r.windows.len() == 1 && r.windows[0].name == "usage_limit"),
+    );
+
+    // Turn 2 reports `five_hour`: fallback `"usage_limit"` is cleared.
+    thread.send("Recover with five_hour");
+    thread.wait_for_turns(2);
+    let with_five_hour = wait_for_quota(
+        &index_client,
+        index_sub,
+        &default_account,
+        "named five_hour replaces fallback",
+        |rec| rec.is_some_and(|r| r.windows.len() == 1 && r.windows[0].name == "five_hour"),
+    )
+    .unwrap();
+    assert_eq!(with_five_hour.windows[0].used, 30.0);
+
+    // Advance 5 minutes and report `seven_day`: both windows are fresh now.
+    home.advance_clock(Duration::from_secs(5 * 60));
+    thread.send("Report seven_day");
+    thread.wait_for_turns(3);
+    wait_for_quota(
+        &index_client,
+        index_sub,
+        &default_account,
+        "both five_hour and seven_day fresh",
+        |rec| rec.is_some_and(|r| !r.stale && r.windows.len() == 2),
+    );
+
+    // Advance 10 more minutes (15m after `five_hour`, 10m after `seven_day`):
+    // `five_hour` ages out while `seven_day` remains fresh!
+    home.advance_clock(Duration::from_secs(10 * 60));
+    let only_seven_day = wait_for_quota(
+        &index_client,
+        index_sub,
+        &default_account,
+        "five_hour expires independently of seven_day",
+        |rec| {
+            rec.is_some_and(|r| {
+                !r.stale && r.windows.len() == 1 && r.windows[0].name == "seven_day"
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(only_seven_day.windows[0].used, 10.0);
 }

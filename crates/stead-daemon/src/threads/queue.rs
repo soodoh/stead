@@ -157,7 +157,7 @@ pub fn advance(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    if mapping.is_working() || mapping.has_blocking_request() {
+    if mapping.is_working() || mapping.has_scheduled_resume() || mapping.has_blocking_request() {
         return Ok(());
     }
     let is_from_user = thread_queue::has_messages(tx, thread_id)?;

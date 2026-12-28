@@ -525,6 +525,15 @@ fn fixed_retry_schedule_2_5_15_minutes_survives_restart_stays_silent_and_exhaust
         &snapshot[0],
         NotificationFact::ThreadFailed { thread_id: id, .. } if *id == thread_id
     ));
+
+    // Once refused, `thread_resume_at_reset` is refused (only Resume now or profile switch remain).
+    let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+        thread_id: thread_id.clone(),
+    });
+    assert!(matches!(
+        outcome(&thread.client, req),
+        Outcome::Error(err) if err.code == ErrorCode::NotWaitingForReset
+    ));
 }
 
 #[test]
@@ -833,4 +842,125 @@ fn profile_switch_cancels_remaining_retries_and_leaves_waiting_for_reset() {
     std::thread::sleep(Duration::from_millis(120));
     assert_eq!(claude.received().len(), count_before);
     assert!(facts.snapshot().is_empty());
+}
+
+#[test]
+fn cancelling_in_flight_scheduled_resume_probe_with_new_message_and_profile_switch_never_wedges() {
+    // Part A: New message arrives while a scheduled-resume probe is in flight inside the Harness.
+    {
+        let home = Home::new();
+        let facts = FactRecorder::new();
+        let reset_secs = unix_secs(home.now()) + 5 * 60;
+        let scenario = Scenario::claude()
+            .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+            .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
+            .with_turn(ok_turn("New message answered cleanly"));
+        let claude = FakeClaude::install(&home, &scenario);
+
+        let _steady = home.start(facts.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        let index_sub = thread.client.subscribe_environment_index();
+
+        thread.send("Start");
+        thread.wait_for_turns(1);
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+        facts.clear();
+
+        // Fire the scheduled probe and wait until the Harness has actually received it.
+        home.advance_clock(5 * MINUTE);
+        wait_for("in-flight probe received by Harness", || {
+            claude.was_sent("The usage limit has reset").then_some(())
+        });
+
+        // Send a new message while the probe is in flight: cancels probe via Interrupt, queues
+        // new message, then dispatches it cleanly once the interrupted probe winds down.
+        thread.send("Override while probe is running");
+        let items = thread.wait_for_turns(2);
+        assert_eq!(
+            common::claude::outcomes(&items),
+            [TurnOutcome::Failed, TurnOutcome::Completed]
+        );
+        assert!(items.iter().any(
+            |i| matches!(&i.kind, ItemKind::AssistantMessage { text } if text == "New message answered cleanly")
+        ));
+        // The cancelled probe never leaked a Stead resume message into the Thread log.
+        assert!(items.iter().all(|i| !matches!(
+            &i.kind,
+            ItemKind::UserMessage {
+                sender: Some(MessageSender::Stead { .. }),
+                ..
+            }
+        )));
+        wait_for_index(
+            &thread.client,
+            index_sub,
+            thread.thread_id.as_str(),
+            "idle after in-flight cancel by new message",
+            |r| r["state"] == "idle" && r.get("usage_limit_resume").is_none(),
+        );
+        assert!(facts.snapshot().is_empty());
+    }
+
+    // Part B: Profile switch while a scheduled-resume probe is in flight cancels and replaces cleanly.
+    {
+        let home = Home::new();
+        let facts = FactRecorder::new();
+        let alt_home = home.claude().parent().unwrap().join("alt-inflight");
+        home.configure(&format!(
+            r#"
+            [profiles.alt]
+            harness = "claude"
+            home = "{}"
+            "#,
+            alt_home.display()
+        ));
+        let reset_secs = unix_secs(home.now()) + 5 * 60;
+        let scenario = Scenario::claude()
+            .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+            .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
+            .with_turn(ok_turn("Answered on alt profile"));
+        let claude = FakeClaude::install(&home, &scenario);
+
+        let _steady = home.start(facts.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        let index_sub = thread.client.subscribe_environment_index();
+
+        thread.send("Start");
+        thread.wait_for_turns(1);
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+        facts.clear();
+
+        home.advance_clock(5 * MINUTE);
+        wait_for("in-flight probe received before profile switch", || {
+            claude.was_sent("The usage limit has reset").then_some(())
+        });
+
+        let updated = thread.set(on_profile("alt"));
+        assert_eq!(updated.profile, "alt");
+        assert_eq!(updated.state, ThreadState::Idle);
+        wait_for_index(
+            &thread.client,
+            index_sub,
+            thread.thread_id.as_str(),
+            "switched to alt cleanly",
+            |r| {
+                r["profile"] == "alt"
+                    && r["state"] == "idle"
+                    && r.get("usage_limit_resume").is_none()
+            },
+        );
+        assert!(facts.snapshot().is_empty());
+    }
 }

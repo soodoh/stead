@@ -71,7 +71,9 @@ pub(super) fn path(
     profiles: &Profiles,
 ) -> rusqlite::Result<Path> {
     let path = if mapping.is_scheduled_resume_suppressed() {
-        Path::Harness(Delivery::Prompt)
+        // A cancelled in-flight scheduled-resume probe is still unwinding on the Harness; queue
+        // the new message so `queue::advance` dispatches it cleanly once the probe ends.
+        Path::Queue
     } else if mapping.is_working() {
         let can_steer = follow_up == FollowUp::Steer
             && harness_sessions::current(connection, thread_id)?.supports(Capability::Steer)

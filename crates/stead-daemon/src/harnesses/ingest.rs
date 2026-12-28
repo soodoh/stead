@@ -534,14 +534,8 @@ fn record_harness_rate_limits(
     };
     let quota_windows: Vec<QuotaWindow> = windows
         .iter()
-        .map(|window| QuotaWindow {
-            name: window.name.clone(),
-            used: f64::from(window.used_percent),
-            limit: 100.0,
-            resets_at: window
-                .resets_at
-                .and_then(|ts| Timestamp::from_unix_millis(ts.unix_millis())),
-        })
+        .cloned()
+        .map(quota::window_from_harness)
         .collect();
     let reading = quota::QuotaReading {
         account: billing_account,
@@ -565,7 +559,9 @@ fn record_harness_usage_limit(
         return Ok(());
     };
     let window = QuotaWindow {
-        name: limit.unwrap_or("usage_limit").to_owned(),
+        name: limit
+            .unwrap_or(quota::FALLBACK_USAGE_LIMIT_WINDOW)
+            .to_owned(),
         used: 100.0,
         limit: 100.0,
         resets_at,

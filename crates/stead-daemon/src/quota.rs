@@ -25,7 +25,6 @@ use stead_harness::launch::{ProbeKind, ProbeLaunchRequest, ProbeReport};
 use stead_protocol::Timestamp;
 use stead_protocol::quota::{QuotaSource, QuotaWindow};
 use ureq::Agent;
-use ureq::config::RedirectAuthHeaders;
 
 use crate::connections::Clock;
 use crate::database::Database;
@@ -112,7 +111,9 @@ impl Monitor {
         let agent = Agent::config_builder()
             .timeout_global(Some(HTTP_TIMEOUT))
             .http_status_as_error(false)
-            .redirect_auth_headers(RedirectAuthHeaders::SameHost)
+            // Refuse redirects so custom secret headers (e.g. X-Api-Key) can never be forwarded
+            // to another host or downgraded to plaintext HTTP.
+            .max_redirects(0)
             .user_agent("steady")
             .build()
             .into();
@@ -203,6 +204,8 @@ impl State {
     }
 
     fn step(&mut self) -> Option<Timestamp> {
+        // Clear the dirty flag before snapshotting settings so a concurrent reload is never lost.
+        let settings_dirty = self.settings_dirty.swap(false, Ordering::SeqCst);
         let profiles = self.context.profiles.current();
         let usage = profiles.settings().get::<Usage>().clone();
         let agy_targets = enabled_agy_targets(&profiles);
@@ -214,7 +217,7 @@ impl State {
         self.http_polled
             .retain(|source_id, _| active_http_ids.contains(source_id));
 
-        if self.settings_dirty.swap(false, Ordering::SeqCst) {
+        if settings_dirty {
             let now = (self.context.clock)();
             let current_profiles = self.context.profiles.current();
             let agy_accounts = active_agy_accounts.clone();
@@ -346,6 +349,20 @@ impl State {
                     %reason,
                     "agy usage probe unsupported for profile"
                 );
+                let now = (self.context.clock)();
+                let account = account.to_owned();
+                let current_profiles = self.context.profiles.current();
+                if let Err(error) = self.context.database.write(move |tx| {
+                    db_quota::delete_reading(
+                        tx,
+                        &account,
+                        &QuotaSource::AgyUsage,
+                        &current_profiles,
+                        now,
+                    )
+                }) {
+                    tracing::error!(%error, "cannot clear unsupported agy usage quota");
+                }
                 return;
             }
             Err(error) => {
@@ -406,14 +423,7 @@ impl State {
         let windows = match adapter.parse_probe(ProbeKind::Usage, &stdout) {
             Ok(ProbeReport::Usage { windows }) => windows
                 .into_iter()
-                .map(|window| QuotaWindow {
-                    name: window.name,
-                    used: f64::from(window.used_percent),
-                    limit: 100.0,
-                    resets_at: window
-                        .resets_at
-                        .and_then(|ts| Timestamp::from_unix_millis(ts.unix_millis())),
-                })
+                .map(db_quota::window_from_harness)
                 .collect(),
             Ok(other) => {
                 tracing::warn!(
@@ -550,12 +560,7 @@ impl State {
 fn enabled_agy_targets(profiles: &Profiles) -> BTreeMap<String, Vec<HarnessProfile>> {
     let mut by_account: BTreeMap<String, Vec<HarnessProfile>> = BTreeMap::new();
     for profile in profiles.all() {
-        if profile.harness.id != "agy" || !profile.settings.enabled {
-            continue;
-        }
-        let active =
-            profiles.is_configured(&profile.slug) || profiles.offered(&profile.slug).is_ok();
-        if !active {
+        if profile.harness.id != "agy" || !profiles.is_active(&profile) {
             continue;
         }
         let account = profiles.billing_account(&profile);

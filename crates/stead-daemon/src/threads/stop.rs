@@ -46,6 +46,10 @@ pub fn stop(
         has_stopped = true;
     }
     for delegated in threads::delegated_below(tx, thread_id)? {
+        if usage_limits::cancel(tx, &delegated, false, now)? {
+            index::publish(tx, &delegated, profiles, now)?;
+            has_stopped = true;
+        }
         let mapping = harness_sessions::mapping(tx, &delegated)?;
         if mapping.is_working() || mapping.has_background_work() || mapping.has_open_requests() {
             end_all(tx, &delegated, profiles, now)?;

@@ -2214,6 +2214,57 @@ fn scheduled_resume_probe_stays_silent_on_refusal_and_commits_on_real_work() {
         m2.state.thread_state(),
         stead_protocol::thread::ThreadState::Working
     );
+
+    // Case 3: Cancelled refused probe absorbs pending TurnFinished silently and never orphans
+    // a subsequent Resume now command, even if the new command echoes before TurnFinished.
+    let (state, mut new_id) = make_probe_state();
+    let m1 = map_event(state, &turn_started(), &mut new_id);
+    let mut m2 = map_event(
+        m1.state,
+        &Event::new(EventKind::UsageLimit {
+            limit: Some("five_hour".to_owned()),
+            resets_at: None,
+        }),
+        &mut new_id,
+    );
+    // Simulate `resume_now` arriving after UsageLimit but before TurnFinished:
+    m2.state.cancel_scheduled_resume();
+    m2.state.stead_message_accepted(
+        CommandId::new("cmd-resume-now"),
+        ItemId::new("item-resume-now"),
+    );
+    // Refused probe's TurnFinished arrives -> absorbed silently with ZERO log entries!
+    let m3 = map_event(
+        m2.state,
+        &Event::new(EventKind::TurnFinished {
+            outcome: stead_harness::TurnOutcome::Failed {
+                error: "limit".to_owned(),
+            },
+        }),
+        &mut new_id,
+    );
+    assert!(
+        m3.entries.is_empty(),
+        "refused cancelled probe must not emit orphan TurnFinished"
+    );
+    assert!(!m3.state.has_scheduled_resume());
+    assert!(m3.state.is_working(), "resume_now command remains accepted");
+
+    // And if Interrupt drops a cancelled probe without TurnFinished and a new accepted command
+    // echoes, the new command clears the cancelled probe instead of being swallowed.
+    let (mut state, mut new_id) = make_probe_state();
+    state.cancel_scheduled_resume();
+    state.user_message_accepted(CommandId::new("cmd-next"), ItemId::new("item-next"));
+    let echoed = map_event(
+        state,
+        &Event::new(EventKind::UserMessage {
+            command_id: Some(CommandId::new("cmd-next")),
+            content: vec![ContentBlock::text("Hello")],
+        }),
+        &mut new_id,
+    );
+    assert!(!echoed.state.has_scheduled_resume());
+    assert!(echoed.updates.owner_activity);
 }
 
 fn step_with(

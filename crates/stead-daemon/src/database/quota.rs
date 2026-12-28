@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use stead_harness::launch::UsageWindow;
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::quota::{QUOTA_RECORD_KIND, QuotaRecord, QuotaSource, QuotaWindow};
@@ -14,6 +16,9 @@ use crate::profile::Profiles;
 
 /// Staleness threshold for Harness-reported quota (`usage_limit` and `rate_limits`): 15 minutes.
 pub const HARNESS_STALE_AFTER_SECS: u64 = 15 * 60;
+
+/// Fallback window name used when a Harness `usage_limit` event carries no limit name.
+pub const FALLBACK_USAGE_LIMIT_WINDOW: &str = "usage_limit";
 
 /// One source's stored quota reading for a billing account.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +35,37 @@ pub struct QuotaReading {
     pub stale_after_secs: u64,
 }
 
+/// Converts a Harness-layer [`UsageWindow`] (whole percent 0..=100) into a protocol
+/// [`QuotaWindow`].
+pub fn window_from_harness(window: UsageWindow) -> QuotaWindow {
+    QuotaWindow {
+        name: window.name,
+        used: f64::from(window.used_percent),
+        limit: 100.0,
+        resets_at: window
+            .resets_at
+            .and_then(|ts| Timestamp::from_unix_millis(ts.unix_millis())),
+    }
+}
+
+/// Internal persisted window carrying its own timestamp so merging one Harness window never
+/// refreshes the staleness of unrelated windows from an earlier report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StoredWindow {
+    #[serde(flatten)]
+    window: QuotaWindow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<Timestamp>,
+}
+
+struct StoredReading {
+    account: String,
+    source: QuotaSource,
+    windows: Vec<StoredWindow>,
+    updated_at: Timestamp,
+    stale_after_secs: u64,
+}
+
 /// Replaces the reading for `(reading.account, reading.source)` and republishes that account's
 /// `quota` Environment index record.
 pub fn replace_reading(
@@ -38,16 +74,50 @@ pub fn replace_reading(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    save_reading(tx, reading)?;
+    let stored = StoredReading {
+        account: reading.account.clone(),
+        source: reading.source.clone(),
+        windows: reading
+            .windows
+            .iter()
+            .cloned()
+            .map(|window| StoredWindow {
+                window,
+                updated_at: Some(reading.updated_at),
+            })
+            .collect(),
+        updated_at: reading.updated_at,
+        stale_after_secs: reading.stale_after_secs,
+    };
+    save_reading(tx, &stored)?;
     publish_account(tx, &reading.account, profiles, now)?;
     tx.quota_changed();
     Ok(())
 }
 
+/// Deletes the reading for `(account, source)` if present and republishes `account`.
+pub fn delete_reading(
+    tx: &mut WriteTx<'_>,
+    account: &str,
+    source: &QuotaSource,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let source_json = json::encode(source)?;
+    let deleted = tx
+        .prepare_cached("DELETE FROM quota_readings WHERE account = ?1 AND source = ?2")?
+        .execute([account, &source_json])?;
+    if deleted > 0 {
+        publish_account(tx, account, profiles, now)?;
+        tx.quota_changed();
+    }
+    Ok(())
+}
+
 /// Merges `incoming.windows` by window name into any existing reading for
-/// `(incoming.account, incoming.source)`, preserving other windows previously reported by the
-/// same source (for example Claude's `rate_limit_event` updating one window while keeping another
-/// window from `get_usage`).
+/// `(incoming.account, incoming.source)`, preserving each surviving window's own timestamp so
+/// unrelated older windows expire on schedule, and dropping any stale windows or fallback
+/// `"usage_limit"` placeholder once real named windows arrive.
 pub fn merge_windows(
     tx: &mut WriteTx<'_>,
     incoming: &QuotaReading,
@@ -55,22 +125,61 @@ pub fn merge_windows(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     let source_json = json::encode(&incoming.source)?;
-    let existing: Option<Vec<QuotaWindow>> = tx
-        .prepare_cached("SELECT windows FROM quota_readings WHERE account = ?1 AND source = ?2")?
+    let existing: Option<(Vec<StoredWindow>, Timestamp, u64)> = tx
+        .prepare_cached(
+            "SELECT windows, updated_at, stale_after_secs
+             FROM quota_readings
+             WHERE account = ?1 AND source = ?2",
+        )?
         .query_row([incoming.account.as_str(), &source_json], |row| {
-            json::get(row, 0)
+            Ok((
+                json::get(row, 0)?,
+                get_timestamp(row, 1)?,
+                from_sql(row.get(2)?),
+            ))
         })
         .optional()?;
-    let mut windows = existing.unwrap_or_default();
-    merge_window_list(&mut windows, incoming.windows.clone());
-    let reading = QuotaReading {
+    let has_named_incoming = incoming
+        .windows
+        .iter()
+        .any(|window| window.name != FALLBACK_USAGE_LIMIT_WINDOW);
+    let mut windows: Vec<StoredWindow> = match existing {
+        Some((prev_windows, prev_updated_at, prev_stale_after)) => prev_windows
+            .into_iter()
+            .filter(|stored| {
+                let updated = stored.updated_at.unwrap_or(prev_updated_at);
+                if is_stale(updated, prev_stale_after, now) {
+                    return false;
+                }
+                if has_named_incoming && stored.window.name == FALLBACK_USAGE_LIMIT_WINDOW {
+                    return false;
+                }
+                true
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let incoming_stored: Vec<StoredWindow> = incoming
+        .windows
+        .iter()
+        .cloned()
+        .map(|window| StoredWindow {
+            window,
+            updated_at: Some(incoming.updated_at),
+        })
+        .collect();
+    merge_stored_window_list(&mut windows, incoming_stored);
+    let stored = StoredReading {
         account: incoming.account.clone(),
         source: incoming.source.clone(),
         windows,
         updated_at: incoming.updated_at,
         stale_after_secs: incoming.stale_after_secs,
     };
-    replace_reading(tx, &reading, profiles, now)
+    save_reading(tx, &stored)?;
+    publish_account(tx, &incoming.account, profiles, now)?;
+    tx.quota_changed();
+    Ok(())
 }
 
 /// Replaces every reading reported by HTTP source `source_id`, removing accounts that the source
@@ -100,10 +209,16 @@ pub fn replace_http_source(
         affected.insert(account.clone());
         save_reading(
             tx,
-            &QuotaReading {
+            &StoredReading {
                 account,
                 source: source.clone(),
-                windows,
+                windows: windows
+                    .into_iter()
+                    .map(|window| StoredWindow {
+                        window,
+                        updated_at: Some(updated_at),
+                    })
+                    .collect(),
                 updated_at,
                 stale_after_secs,
             },
@@ -118,8 +233,8 @@ pub fn replace_http_source(
     Ok(())
 }
 
-/// Replaces all `AgyUsage` readings for accounts in `active_accounts` (pruning `AgyUsage` readings
-/// for accounts that no longer have an enabled `agy` profile) and republishes affected accounts.
+/// Removes `AgyUsage` readings for accounts that no longer have an enabled `agy` profile and
+/// republishes affected accounts.
 pub fn prune_agy_accounts(
     tx: &mut WriteTx<'_>,
     active_accounts: &BTreeSet<String>,
@@ -205,44 +320,55 @@ pub fn publish_all(
     Ok(())
 }
 
-/// The earliest timestamp `> now` when any currently-fresh reading becomes stale, if any.
+/// The earliest timestamp `> now` when any currently-fresh reading or window becomes stale, if
+/// any.
 pub fn next_stale_at(
     connection: &Connection,
     now: Timestamp,
 ) -> rusqlite::Result<Option<Timestamp>> {
-    let readings: Vec<(Timestamp, u64)> = connection
-        .prepare_cached("SELECT updated_at, stale_after_secs FROM quota_readings")?
-        .query_map([], |row| {
-            Ok((get_timestamp(row, 0)?, from_sql(row.get(1)?)))
-        })?
+    let readings: Vec<StoredReading> = connection
+        .prepare_cached(
+            "SELECT account, source, windows, updated_at, stale_after_secs FROM quota_readings",
+        )?
+        .query_map([], decode_reading)?
         .collect::<rusqlite::Result<_>>()?;
     let now_ms = now.unix_millis();
     let mut earliest: Option<i64> = None;
-    for (updated_at, stale_after_secs) in readings {
+    let mut consider = |updated_at: Timestamp, stale_after_secs: u64| {
         let stale_at = stale_at_millis(updated_at, stale_after_secs);
         if stale_at > now_ms {
             earliest = Some(earliest.map_or(stale_at, |cur| cur.min(stale_at)));
+        }
+    };
+    for reading in readings {
+        if reading.windows.is_empty() {
+            consider(reading.updated_at, reading.stale_after_secs);
+        } else {
+            for stored in reading.windows {
+                let ts = stored.updated_at.unwrap_or(reading.updated_at);
+                consider(ts, reading.stale_after_secs);
+            }
         }
     }
     Ok(earliest.and_then(Timestamp::from_unix_millis))
 }
 
 /// Whether any `quota` Environment index record would change if [`publish_all`] ran at `now`
-/// (for example because a reading crossed its staleness threshold or profile configuration
-/// changed).
+/// (for example because a reading or window crossed its staleness threshold or profile
+/// configuration changed).
 pub fn index_needs_refresh(
     connection: &Connection,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
-    let rows: Vec<QuotaReading> = connection
+    let rows: Vec<StoredReading> = connection
         .prepare_cached(
             "SELECT account, source, windows, updated_at, stale_after_secs
              FROM quota_readings",
         )?
         .query_map([], decode_reading)?
         .collect::<rusqlite::Result<_>>()?;
-    let mut by_account: BTreeMap<String, Vec<QuotaReading>> = BTreeMap::new();
+    let mut by_account: BTreeMap<String, Vec<StoredReading>> = BTreeMap::new();
     for reading in rows {
         by_account
             .entry(reading.account.clone())
@@ -296,7 +422,7 @@ pub fn publish_account(
     Ok(())
 }
 
-fn save_reading(tx: &mut WriteTx<'_>, reading: &QuotaReading) -> rusqlite::Result<()> {
+fn save_reading(tx: &mut WriteTx<'_>, reading: &StoredReading) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO quota_readings (account, source, windows, updated_at, stale_after_secs)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -328,7 +454,7 @@ fn accounts_for_source(
 fn readings_for_account(
     connection: &Connection,
     account: &str,
-) -> rusqlite::Result<Vec<QuotaReading>> {
+) -> rusqlite::Result<Vec<StoredReading>> {
     connection
         .prepare_cached(
             "SELECT account, source, windows, updated_at, stale_after_secs
@@ -339,8 +465,8 @@ fn readings_for_account(
         .collect()
 }
 
-fn decode_reading(row: &Row<'_>) -> rusqlite::Result<QuotaReading> {
-    Ok(QuotaReading {
+fn decode_reading(row: &Row<'_>) -> rusqlite::Result<StoredReading> {
+    Ok(StoredReading {
         account: row.get(0)?,
         source: json::get(row, 1)?,
         windows: json::get(row, 2)?,
@@ -349,18 +475,67 @@ fn decode_reading(row: &Row<'_>) -> rusqlite::Result<QuotaReading> {
     })
 }
 
+struct EffectiveReading {
+    source: QuotaSource,
+    windows: Vec<QuotaWindow>,
+    updated_at: Timestamp,
+    stale_after_secs: u64,
+}
+
 fn aggregate(
     account: &str,
-    readings: Vec<QuotaReading>,
+    readings: Vec<StoredReading>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> Option<QuotaRecord> {
     if readings.is_empty() {
         return None;
     }
-    let (fresh, stale): (Vec<_>, Vec<_>) = readings
-        .into_iter()
-        .partition(|reading| !is_stale(reading.updated_at, reading.stale_after_secs, now));
+    let mut fresh = Vec::new();
+    let mut stale = Vec::new();
+    for reading in readings {
+        if reading.windows.is_empty() {
+            let entry = EffectiveReading {
+                source: reading.source,
+                windows: Vec::new(),
+                updated_at: reading.updated_at,
+                stale_after_secs: reading.stale_after_secs,
+            };
+            if is_stale(reading.updated_at, reading.stale_after_secs, now) {
+                stale.push(entry);
+            } else {
+                fresh.push(entry);
+            }
+            continue;
+        }
+        let mut fresh_windows = Vec::new();
+        let mut max_fresh_at: Option<Timestamp> = None;
+        let mut all_windows = Vec::with_capacity(reading.windows.len());
+        for stored in reading.windows {
+            let ts = stored.updated_at.unwrap_or(reading.updated_at);
+            if !is_stale(ts, reading.stale_after_secs, now) {
+                fresh_windows.push(stored.window.clone());
+                max_fresh_at = Some(max_fresh_at.map_or(ts, |cur| cur.max(ts)));
+            }
+            all_windows.push(stored.window);
+        }
+        if let Some(updated_at) = max_fresh_at {
+            fresh.push(EffectiveReading {
+                source: reading.source,
+                windows: fresh_windows,
+                updated_at,
+                stale_after_secs: reading.stale_after_secs,
+            });
+        } else {
+            stale.push(EffectiveReading {
+                source: reading.source,
+                windows: all_windows,
+                updated_at: reading.updated_at,
+                stale_after_secs: reading.stale_after_secs,
+            });
+        }
+    }
+
     let all_stale = fresh.is_empty();
     let mut active = if all_stale { stale } else { fresh };
     // Sort oldest to newest; tie-break Harness < AgyUsage < Http so richer HTTP data wins ties.
@@ -386,21 +561,32 @@ fn aggregate(
     })
 }
 
-/// Enabled profiles (either configured in `steady.toml` or offered on PATH) that bill to `account`,
-/// sorted by slug.
+/// Active profiles (enabled and either configured in `steady.toml` or offered on PATH) that bill
+/// to `account`, sorted by slug.
 fn billing_profiles(profiles: &Profiles, account: &str) -> Vec<String> {
     let mut slugs = BTreeSet::new();
     for profile in profiles.all() {
-        if !profile.settings.enabled {
-            continue;
-        }
-        let active =
-            profiles.is_configured(&profile.slug) || profiles.offered(&profile.slug).is_ok();
-        if active && profiles.billing_account(&profile) == account {
+        if profiles.is_active(&profile) && profiles.billing_account(&profile) == account {
             slugs.insert(profile.slug);
         }
     }
     slugs.into_iter().collect()
+}
+
+fn merge_stored_window_list(target: &mut Vec<StoredWindow>, incoming: Vec<StoredWindow>) {
+    let mut positions: BTreeMap<String, usize> = target
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.window.name.clone(), index))
+        .collect();
+    for item in incoming {
+        if let Some(&index) = positions.get(&item.window.name) {
+            target[index] = item;
+        } else {
+            positions.insert(item.window.name.clone(), target.len());
+            target.push(item);
+        }
+    }
 }
 
 fn merge_window_list(target: &mut Vec<QuotaWindow>, incoming: Vec<QuotaWindow>) {

@@ -676,7 +676,10 @@ pub(crate) fn leave_session(
 }
 
 /// The index of the Harness session that a message sent now goes to.
-fn next_message_session(tx: &WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<u32> {
+pub(crate) fn next_message_session(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<u32> {
     let current = harness_sessions::current(tx, thread_id)?.index;
     let is_leaving = threads::next_session(tx, thread_id)?.is_some();
     Ok(current + u32::from(is_leaving))

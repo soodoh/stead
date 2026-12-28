@@ -86,20 +86,6 @@ pub fn clear(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<boo
     Ok(deleted > 0)
 }
 
-/// The earliest scheduled timer across all Threads, if any.
-pub fn next_scheduled(connection: &Connection) -> rusqlite::Result<Option<ScheduledTimer>> {
-    connection
-        .prepare_cached(
-            "SELECT thread_id, resume_at, retry
-             FROM usage_limit_resumes
-             WHERE status = ?1 AND resume_at IS NOT NULL
-             ORDER BY resume_at ASC, thread_id ASC
-             LIMIT 1",
-        )?
-        .query_row([STATUS_SCHEDULED], decode_timer)
-        .optional()
-}
-
 /// Every scheduled timer across all Threads, earliest first.
 pub fn all_scheduled(connection: &Connection) -> rusqlite::Result<Vec<ScheduledTimer>> {
     connection

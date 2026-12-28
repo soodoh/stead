@@ -162,3 +162,62 @@ fn turn_usage_uses_configured_usage_account_and_survives_restart() {
     assert_eq!(rows[0].cost_nanos, Some(50_000_000));
     assert_eq!(rows[0].cost_currency.as_deref(), Some("USD"));
 }
+
+#[test]
+fn turn_usage_persists_non_empty_speed_and_empty_model() {
+    let home = Home::new();
+    let steady = home.start(steady_options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    let now = home.now();
+
+    let fast_row = turn_usage::TurnUsageRow {
+        thread_id: thread.thread_id.clone(),
+        turn_id: "turn-fast".to_owned(),
+        ended_at: now,
+        harness: "claude".to_owned(),
+        profile: "claude".to_owned(),
+        billing_account: "acme".to_owned(),
+        model: "claude-opus-4-6".to_owned(),
+        speed: "fast".to_owned(),
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 50,
+        cost_nanos: None,
+        cost_currency: None,
+    };
+    let empty_model_row = turn_usage::TurnUsageRow {
+        thread_id: thread.thread_id.clone(),
+        turn_id: "turn-acp".to_owned(),
+        ended_at: stead_protocol::Timestamp::from_unix_millis(now.unix_millis() + 1000).unwrap(),
+        harness: "acp".to_owned(),
+        profile: "custom-acp".to_owned(),
+        billing_account: "acp:/home/dev".to_owned(),
+        model: String::new(),
+        speed: String::new(),
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        cost_nanos: Some(5_000_000),
+        cost_currency: Some("USD".to_owned()),
+    };
+
+    steady
+        .database()
+        .write({
+            let fast = fast_row.clone();
+            let empty = empty_model_row.clone();
+            move |tx| {
+                turn_usage::record(tx, &fast)?;
+                turn_usage::record(tx, &empty)
+            }
+        })
+        .unwrap();
+
+    let rows = steady
+        .database()
+        .read(|conn| turn_usage::by_thread(conn, &thread.thread_id))
+        .unwrap();
+    assert_eq!(rows, vec![fast_row, empty_model_row]);
+}

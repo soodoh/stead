@@ -127,15 +127,17 @@ impl ClaudeAdapter {
     }
 
     /// Takes the answer to `get_usage`: the session's cost so far and any rate-limit windows
-    /// reported for the account. An answer that can't be read isn't passed on, because the rest
-    /// of it is about the account.
-    pub(super) fn record_cost_so_far(&mut self, answer: &Value) {
+    /// reported for the account (unless `rate_limits_available` is explicitly `false`). An answer
+    /// that can't be read isn't passed on, because the rest of it is about the account.
+    pub(super) fn record_usage_answer(&mut self, answer: &Value) {
         if let Some(total) = answer["session"]["total_cost_usd"].as_f64() {
             self.usage.record_total(total);
         }
-        let windows = parse_get_usage_rate_limits(&answer["rate_limits"]);
-        if !windows.is_empty() {
-            self.emit(None, None, EventKind::RateLimits { windows });
+        if answer.get("rate_limits_available").and_then(Value::as_bool) != Some(false) {
+            let windows = parse_get_usage_rate_limits(&answer["rate_limits"]);
+            if !windows.is_empty() {
+                self.emit(None, None, EventKind::RateLimits { windows });
+            }
         }
     }
 

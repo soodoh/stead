@@ -178,10 +178,7 @@ pub fn resume_now(
         ));
     }
     let mut mapping = harness_sessions::mapping(tx, thread_id)?;
-    let waiting = mapping.is_usage_limited()
-        && !mapping.has_blocking_request()
-        && (mapping.has_scheduled_resume() || !mapping.is_working());
-    if !waiting {
+    if !mapping.is_waiting_for_reset() {
         return Ok(thread_requests::refuse(
             ErrorCode::NotWaitingForReset,
             "the Thread isn't waiting for a usage-limit reset",
@@ -192,8 +189,14 @@ pub fn resume_now(
     let mut promoted = false;
     if let Some(cmd_id) = mapping.scheduled_resume_command().cloned() {
         let taken_back = outbox::take_back(tx, &cmd_id)?;
-        if taken_back || mapping.is_scheduled_resume_suppressed() {
+        if taken_back {
             mapping.discard_scheduled_resume();
+            harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+        } else if mapping.is_scheduled_resume_suppressed() {
+            // The probe was already refused/cancelled and its TurnFinished is still in flight;
+            // keep it marked cancelled so that TurnFinished is absorbed silently rather than
+            // orphaning a TurnFinished entry in the log.
+            mapping.cancel_scheduled_resume();
             harness_sessions::set_mapping(tx, thread_id, &mapping)?;
         } else {
             let buffered = mapping.promote_scheduled_resume();
@@ -224,7 +227,7 @@ pub fn resume_now(
                 threads: Vec::new(),
             }],
         });
-        let session_index = next_message_session(tx, thread_id)?;
+        let session_index = thread_requests::next_message_session(tx, thread_id)?;
         let kind = ItemKind::UserMessage {
             text: text.clone(),
             attachments: Vec::new(),
@@ -286,13 +289,16 @@ pub fn resume_at_reset(
         ));
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    let waiting = mapping.is_usage_limited()
-        && !mapping.has_blocking_request()
-        && (mapping.has_scheduled_resume() || !mapping.is_working());
-    if !waiting {
+    if !mapping.is_waiting_for_reset() {
         return Ok(thread_requests::refuse(
             ErrorCode::NotWaitingForReset,
             "the Thread isn't waiting for a usage-limit reset",
+        ));
+    }
+    if matches!(meta.usage_limit_resume, Some(UsageLimitResume::Refused)) {
+        return Ok(thread_requests::refuse(
+            ErrorCode::NotWaitingForReset,
+            "the scheduled resume was already refused; use Resume now or switch profiles",
         ));
     }
     let Some(resets_at) = meta.resets_at else {
@@ -355,6 +361,7 @@ pub fn cancel(
     if clear_waiting_for_reset {
         mapping.clear_usage_limit();
         threads::set_resets_at(tx, thread_id, None)?;
+        queue::release(tx, thread_id, now)?;
     }
 
     if had_probe || clear_waiting_for_reset {
@@ -460,7 +467,7 @@ fn fire_one(
     let item_id = ItemId::new(thread_requests::fresh_id(now)?.to_string());
     let command_id = CommandId::new(thread_requests::fresh_id(now)?.to_string());
     let text = format!("{OPENING}\n\n{RESUME_AT_RESET_TEXT}");
-    let session_index = next_message_session(tx, thread_id)?;
+    let session_index = thread_requests::next_message_session(tx, thread_id)?;
     let user_entry = MappedEntry {
         turn_id: None,
         body: EntryBody::Create {
@@ -499,12 +506,6 @@ fn fire_one(
             },
         ),
     )
-}
-
-fn next_message_session(tx: &WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<u32> {
-    let current = harness_sessions::current(tx, thread_id)?.index;
-    let is_leaving = threads::next_session(tx, thread_id)?.is_some();
-    Ok(current + u32::from(is_leaving))
 }
 
 fn after(at: Timestamp, delay: Duration) -> Timestamp {

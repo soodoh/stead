@@ -721,10 +721,9 @@ impl MappingState {
     /// message without one is still `waiting` to be given to it.
     pub fn is_between_turns(&self, waiting: &[Command]) -> bool {
         let is_waiting = |id: &CommandId| waiting.iter().any(|command| command.id == *id);
-        let probe_in_flight = self
-            .scheduled_resume
-            .as_ref()
-            .is_some_and(|probe| !is_waiting(&probe.command_id));
+        let probe_in_flight = self.scheduled_resume.as_ref().is_some_and(|probe| {
+            !is_waiting(&probe.command_id) && !(probe.cancelled && self.turn_id.is_none())
+        });
         self.turn_id.is_none()
             && self.echoed.is_empty()
             && !probe_in_flight
@@ -878,6 +877,14 @@ impl MappingState {
             refusal: None,
             cancelled: false,
         });
+    }
+
+    /// Whether the Thread is eligible for usage-limit recovery (`waiting_for_reset` with no
+    /// blocking request and no ordinary Turn running).
+    pub fn is_waiting_for_reset(&self) -> bool {
+        self.usage_limited
+            && !self.has_blocking_request()
+            && (self.has_scheduled_resume() || !self.is_working())
     }
 
     /// Whether a tentative scheduled-resume probe is currently armed or in flight.
@@ -2168,30 +2175,34 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         true
     }
 
+    /// Clears ephemeral Turn state left behind by a silent scheduled-resume probe that never
+    /// committed to the Thread log.
+    fn clear_probe_turn_state(&mut self) {
+        self.state.messages.clear();
+        self.state.reasoning.clear();
+        self.state.tool_calls.clear();
+        self.state.open_requests.clear();
+        self.state.unconfirmed.clear();
+        self.state.echoed.clear();
+        self.state.live = LiveItems::default();
+        self.state.turn_id = None;
+        self.state.turn_cause = None;
+        self.state.is_stead_turn = false;
+        self.state.interrupt_requested = false;
+    }
+
     /// Settles `TurnFinished` when a tentative scheduled-resume probe is still active.
     /// Returns `true` if handled.
     fn finish_scheduled_resume_turn(&mut self, outcome: &TurnOutcome) -> bool {
         let Some(probe) = self.state.scheduled_resume.take() else {
             return false;
         };
-        self.state.messages.clear();
-        self.state.reasoning.clear();
-        self.state.tool_calls.clear();
-        self.state.unconfirmed.clear();
-        self.state.echoed.clear();
-        self.state.live = LiveItems::default();
         if probe.cancelled {
-            self.state.turn_id = None;
-            self.state.turn_cause = None;
-            self.state.is_stead_turn = false;
-            self.state.interrupt_requested = false;
+            self.clear_probe_turn_state();
             return true;
         }
         if probe.refused {
-            self.state.turn_id = None;
-            self.state.turn_cause = None;
-            self.state.is_stead_turn = false;
-            self.state.interrupt_requested = false;
+            self.clear_probe_turn_state();
             self.state.usage_limited = true;
             let refusal = probe.refusal.unwrap_or(UsageLimitUpdate {
                 limit: None,
@@ -2203,6 +2214,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             });
             return true;
         }
+        self.state.messages.clear();
+        self.state.reasoning.clear();
+        self.state.tool_calls.clear();
+        self.state.unconfirmed.clear();
+        self.state.echoed.clear();
+        self.state.live = LiveItems::default();
         let log_outcome = self.outcome(outcome);
         self.entries.extend(probe.buffered);
         self.state.usage_limited = false;
@@ -2269,25 +2286,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 // The probe command was kept for the replacement process; preserve it intact.
                 self.state.scheduled_resume = Some(probe);
             } else if probe.cancelled {
-                self.state.messages.clear();
-                self.state.reasoning.clear();
-                self.state.tool_calls.clear();
-                self.state.open_requests.clear();
-                self.state.echoed.clear();
-                self.state.unconfirmed.clear();
-                self.state.turn_id = None;
-                self.state.turn_cause = None;
-                self.state.is_stead_turn = false;
+                self.clear_probe_turn_state();
             } else if probe.refused {
-                self.state.messages.clear();
-                self.state.reasoning.clear();
-                self.state.tool_calls.clear();
-                self.state.open_requests.clear();
-                self.state.echoed.clear();
-                self.state.unconfirmed.clear();
-                self.state.turn_id = None;
-                self.state.turn_cause = None;
-                self.state.is_stead_turn = false;
+                self.clear_probe_turn_state();
                 self.state.usage_limited = true;
                 let refusal = probe.refusal.unwrap_or(UsageLimitUpdate {
                     limit: None,
@@ -2465,6 +2466,19 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.set_turn(item_id);
             }
             return;
+        }
+        if let Some(command_id) = command_id
+            && self.state.accepted.contains_key(command_id)
+            && self
+                .state
+                .scheduled_resume
+                .as_ref()
+                .is_some_and(|probe| probe.cancelled)
+        {
+            // The Harness moved on to a newer user/resume_now command after a cancelled probe
+            // (for example when Interrupt dropped the probe without emitting TurnFinished).
+            self.state.scheduled_resume = None;
+            self.clear_probe_turn_state();
         }
         if self.state.is_scheduled_resume_suppressed() {
             return;
