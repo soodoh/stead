@@ -125,6 +125,12 @@ pub enum ClientEvent {
         /// Why the server refused it.
         reason: RejectReason,
     },
+    /// The transport can't reach a server, and trying again wouldn't help. The session stops, as
+    /// it does when it is rejected.
+    Unreachable {
+        /// Why, and what the user can do about it, in words for them.
+        reason: String,
+    },
     /// The server answered a request made through [`ClientSession::request`].
     Response {
         /// The request.
@@ -279,8 +285,8 @@ enum State {
     AwaitingWelcome(Ulid),
     /// The handshake succeeded.
     Open,
-    /// The server refused the client. The session does nothing more.
-    Rejected,
+    /// The server refused the client, or can't be reached. The session does nothing more.
+    Stopped,
 }
 
 /// A request made through [`ClientSession::request`], kept until it is answered.
@@ -429,7 +435,7 @@ impl ClientSession {
     /// `server_hello`. A call while a transport is already up first treats that one as
     /// dropped.
     pub fn connected(&mut self) {
-        if self.state == State::Rejected {
+        if self.state == State::Stopped {
             return;
         }
         if self.state != State::Disconnected {
@@ -444,7 +450,7 @@ impl ClientSession {
     /// attached again.
     pub fn disconnected(&mut self) {
         match self.state {
-            State::Disconnected | State::Rejected => return,
+            State::Disconnected | State::Stopped => return,
             State::Open => self.event(ClientEvent::Disconnected),
             State::AwaitingServerHello | State::AwaitingWelcome(_) => {}
         }
@@ -476,6 +482,17 @@ impl ClientSession {
         }
     }
 
+    /// The transport can't reach a server, and its owner won't try again, because of `reason`.
+    /// Like a refusal by the server, that stops the session.
+    pub fn unreachable(&mut self, reason: String) {
+        if self.state == State::Stopped {
+            return;
+        }
+        self.disconnected();
+        self.state = State::Stopped;
+        self.event(ClientEvent::Unreachable { reason });
+    }
+
     /// Handles one frame from the server.
     pub fn handle_frame(&mut self, frame: Frame) {
         let frame = match frame {
@@ -496,7 +513,7 @@ impl ClientSession {
                 self.open(environment_id);
             }
             (State::AwaitingWelcome(_), ControlFrame::Rejected { reason }) => {
-                self.state = State::Rejected;
+                self.state = State::Stopped;
                 self.event(ClientEvent::Rejected { reason });
                 self.outputs.push_back(Output::Close);
             }
@@ -709,9 +726,10 @@ impl ClientSession {
         self.state == State::Open
     }
 
-    /// Whether the server refused the client, so its owner should stop reconnecting.
-    pub fn is_rejected(&self) -> bool {
-        self.state == State::Rejected
+    /// Whether the server refused the client or can't be reached, so its owner should stop
+    /// reconnecting.
+    pub fn is_stopped(&self) -> bool {
+        self.state == State::Stopped
     }
 
     /// The next thing the owner must do, or `None` until the session is fed more input.

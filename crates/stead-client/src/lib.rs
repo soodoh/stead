@@ -23,13 +23,18 @@
 //! [`Client::environment_index`] the Environment index's records.
 //!
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
-//! [`local_socket_path`]. [`Client::with_dialer`] takes any other transport, such as the
-//! in-memory one the conformance fixtures use.
+//! [`local_socket_path`], and [`Client::connect_ssh`] a remote one over SSH.
+//! [`Client::with_dialer`] takes any other transport, such as the in-memory one the conformance
+//! fixtures use. A transport that knows that trying again is no use says so with
+//! [`Unreachable`].
 #![deny(missing_docs)]
 
 mod socket;
+mod ssh;
 mod uuid;
 
+use std::error::Error;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -49,6 +54,7 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Items, ThreadId};
 
 pub use socket::local_socket_path;
+pub use ssh::SshRoute;
 pub use stead_protocol::client::{ClientConfig, ClientEvent, RequestId};
 
 /// One open transport to Steady: a byte stream that carries length-prefixed frames.
@@ -92,6 +98,37 @@ impl Connection {
         }))
     }
 }
+
+/// Why a server can't be reached however often the client tries, in words for the user. A dialer
+/// or a connection's reader fails with it, as the inner error of an [`io::Error`], and the client
+/// then stops with [`ClientEvent::Unreachable`]. After any other error it tries again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreachable {
+    reason: String,
+}
+
+impl Unreachable {
+    /// The error for this reason.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    /// The reason in `error`, if this is what it holds.
+    fn reason_in(error: &io::Error) -> Option<String> {
+        let unreachable: &Self = error.get_ref()?.downcast_ref()?;
+        Some(unreachable.reason.clone())
+    }
+}
+
+impl fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl Error for Unreachable {}
 
 /// When the client [pings](stead_protocol::keepalive) over a connection, and when it takes the
 /// connection for dead.
@@ -188,6 +225,8 @@ enum Input {
     Broken(u64, ProtocolError),
     /// The connection of this generation dropped.
     Lost(u64),
+    /// The connection of this generation dropped, and for this reason another would too.
+    Unreachable(u64, String),
     /// The client was dropped.
     Stop,
 }
@@ -203,6 +242,12 @@ impl Client {
         Self::with_dialer(config, Backoff::default(), move || {
             Connection::unix(UnixStream::connect(&path)?)
         })
+    }
+
+    /// A client of the remote Steady that `route` leads to over SSH.
+    pub fn connect_ssh(config: ClientConfig, route: SshRoute) -> Self {
+        let build = config.build.clone();
+        Self::with_dialer(config, Backoff::default(), move || route.connect(&build))
     }
 
     /// A client that opens each connection with `dial`, and waits between attempts as
@@ -467,7 +512,11 @@ impl Worker {
                 Input::Lost(generation) if generation == self.generation => {
                     self.lose_connection();
                 }
-                Input::Frame(..) | Input::Broken(..) | Input::Lost(_) => {}
+                Input::Unreachable(generation, reason) if generation == self.generation => {
+                    self.close_connection();
+                    lock(&self.shared.session).unreachable(reason);
+                }
+                Input::Frame(..) | Input::Broken(..) | Input::Lost(_) | Input::Unreachable(..) => {}
                 Input::Stop => {
                     self.close_connection();
                     return;
@@ -477,9 +526,9 @@ impl Worker {
     }
 
     /// Whether the client has no connection and should get one: it does unless the server
-    /// refused it.
+    /// refused it or can't be reached.
     fn wants_connection(&self) -> bool {
-        self.live.is_none() && !lock(&self.shared.session).is_rejected()
+        self.live.is_none() && !lock(&self.shared.session).is_stopped()
     }
 
     /// How long until a ping is due, or `None` while the connection isn't open.
@@ -528,7 +577,10 @@ impl Worker {
                 });
                 lock(&self.shared.session).connected();
             }
-            Err(_) => self.next_dial = now + self.retry.next_wait(),
+            Err(error) => match Unreachable::reason_in(&error) {
+                Some(reason) => lock(&self.shared.session).unreachable(reason),
+                None => self.next_dial = now + self.retry.next_wait(),
+            },
         }
     }
 
@@ -612,11 +664,15 @@ fn read_frames(
     let mut buf = vec![0; 64 * 1024];
     loop {
         let read = match reader.read(&mut buf) {
-            Ok(0) | Err(_) => {
-                let _ = inputs.send(Input::Lost(generation));
+            Ok(read @ 1..) => read,
+            end => {
+                let reason = end.err().as_ref().and_then(Unreachable::reason_in);
+                let _ = inputs.send(match reason {
+                    Some(reason) => Input::Unreachable(generation, reason),
+                    None => Input::Lost(generation),
+                });
                 return;
             }
-            Ok(read) => read,
         };
         *lock(last_alive) = Instant::now();
         decoder.push(&buf[..read]);
