@@ -27,6 +27,7 @@ use crate::js::{
 use crate::live::{Interrupt, LiveRuns};
 use crate::load::PinnedModules;
 use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
+use crate::triggers::TriggerError;
 use crate::version::VersionHash;
 use crate::writes::{StepWrite, apply, started, written_entry};
 
@@ -57,6 +58,15 @@ pub enum RunError<E> {
     Ending(RunOutcome),
     /// The Run has a live context already.
     Live(RunId),
+    /// A Workflow declared or kept a Trigger schedule that could not be parsed or evaluated.
+    InvalidTrigger {
+        /// The Workflow's name.
+        workflow: String,
+        /// The Trigger's index in the Workflow's `triggers`.
+        index: u32,
+        /// Why the Trigger could not be parsed or evaluated.
+        error: TriggerError,
+    },
 }
 
 impl<E: fmt::Display> fmt::Display for RunError<E> {
@@ -77,6 +87,14 @@ impl<E: fmt::Display> fmt::Display for RunError<E> {
                 )
             }
             Self::Live(id) => write!(f, "Run '{id}' is running already"),
+            Self::InvalidTrigger {
+                workflow,
+                index,
+                error,
+            } => write!(
+                f,
+                "invalid trigger #{index} on workflow '{workflow}': {error}"
+            ),
         }
     }
 }
