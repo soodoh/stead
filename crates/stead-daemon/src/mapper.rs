@@ -131,7 +131,8 @@ pub struct MappingState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_model: Option<String>,
     /// The models that Steady asked for before that one, and that `model_changed` hasn't confirmed
-    /// yet either, in order.
+    /// yet either, in order. There are only some for a process that has reported model options, since
+    /// no other is sure to answer each change.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     superseded_models: Vec<String>,
     /// An effort change Steady queued for this process that `model_changed` hasn't confirmed yet.
@@ -775,7 +776,7 @@ impl MappingState {
             }
             CommandBody::SetPlanMode { enabled } => self.pending_plan_mode = Some(*enabled),
             CommandBody::SetModel { model } => {
-                let is_unanswered = self.awaits_model();
+                let is_unanswered = self.awaits_model() && self.options.has_report();
                 let last = self.pending_model.replace(model.clone());
                 self.superseded_models
                     .extend(last.filter(|_| is_unanswered));
@@ -805,6 +806,15 @@ impl MappingState {
     /// Records that the Harness has said that it runs `model`, and returns whether that answers a
     /// change that Steady asked for.
     fn answer_model(&mut self, model: &str) -> bool {
+        let is_answer = self.take_asked_model(model);
+        if is_answer {
+            self.options.model_answered();
+        }
+        is_answer
+    }
+
+    /// Takes out the change of model that `model` answers, and returns whether there is one.
+    fn take_asked_model(&mut self, model: &str) -> bool {
         let mut superseded = self.superseded_models.iter();
         if let Some(index) = superseded.position(|asked| asked == model) {
             self.superseded_models.drain(..=index);

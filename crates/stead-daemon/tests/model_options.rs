@@ -1022,6 +1022,41 @@ fn a_chosen_option_that_the_first_report_lacks_is_removed() {
 }
 
 #[test]
+fn a_first_report_that_lacks_one_option_leaves_the_others_as_chosen() {
+    let home = Home::new();
+    let offered = vec![fast(), tier().at("turbo")];
+    let scenario = Scenario::claude()
+        .with_model_options("", offered)
+        .with_turn(says("One"));
+    let harness = install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let all = [("deep", on()), ("fast", on()), ("tier", text("quick"))];
+    let thread = new_thread(&home, on_profile("fake", all));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    Record::of(&home, &thread).wait_for(&["fast=true", r#"tier="quick""#]);
+    assert_eq!(
+        chosen(&thread.thread()),
+        json!({"fast": true, "tier": "quick"})
+    );
+    // The adapter tells of the refusal, and Steady only of what the Thread lost.
+    check_notices(
+        &thread,
+        &[&["`deep`", "doesn't offer"], &["The fake Harness refused"]],
+    );
+    assert_eq!(
+        received(&harness),
+        [
+            "initialize",
+            "set_model_option deep=true",
+            "set_model_option fast=true",
+            r#"set_model_option tier="quick""#,
+            "Go",
+        ]
+    );
+}
+
+#[test]
 fn an_option_that_goes_during_a_turn_is_removed() {
     let home = Home::new();
     let scenario = Scenario::claude()

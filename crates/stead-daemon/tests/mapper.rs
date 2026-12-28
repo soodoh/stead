@@ -517,6 +517,143 @@ fn a_report_answers_the_changes_that_steady_asked_for_in_order() {
     assert_eq!(answers(updates), (none(), false));
 }
 
+/// A report of these switches, of which `fast` is a speed.
+fn switches(values: &[(&str, bool)]) -> EventKind {
+    let option = |(id, value): &(&str, bool)| ReportedModelOption {
+        option: ModelOption {
+            id: (*id).to_owned(),
+            name: (*id).to_owned(),
+            description: String::new(),
+            category: (*id == "fast").then(|| "speed".to_owned()),
+            choices: Vec::new(),
+        },
+        value: ModelOptionValue::Switch(*value),
+        held_back: None,
+    };
+    EventKind::ModelOptionsChanged {
+        options: values.iter().map(option).collect(),
+    }
+}
+
+fn set_switch(id: &str, value: bool) -> CommandBody {
+    CommandBody::SetModelOption {
+        option: id.to_owned(),
+        value: ModelOptionValue::Switch(value),
+    }
+}
+
+fn runs_model(model: &str) -> EventKind {
+    EventKind::ModelChanged {
+        model: model.to_owned(),
+        effort: None,
+    }
+}
+
+fn set_model(model: &str) -> CommandBody {
+    CommandBody::SetModel {
+        model: model.to_owned(),
+    }
+}
+
+/// The options whose changes a report answers, and the ones with a change still to be answered.
+fn settled_by(updates: StateUpdates) -> (Vec<String>, Vec<String>) {
+    let update = updates.model_options.unwrap();
+    let answered = update.answered.into_iter().map(|asked| asked.option);
+    (answered.collect(), update.unsettled.into_iter().collect())
+}
+
+#[test]
+fn the_refusal_of_an_option_that_the_model_lacks_is_not_that_of_the_next_one() {
+    let fast = || vec!["fast".to_owned()];
+    let mut state = MappingState::new(0);
+    state.expect_change(&set_switch("deep", true));
+    state.expect_change(&set_switch("fast", true));
+    let (state, updates) = step(state, switches(&[("fast", false)]));
+    assert_eq!(settled_by(updates), (vec![], fast()));
+    // This one is about `deep`.
+    let (state, updates) = step(state, switches(&[("fast", false)]));
+    assert_eq!(settled_by(updates), (vec!["deep".to_owned()], fast()));
+    let (_, updates) = step(state, switches(&[("fast", true)]));
+    assert_eq!(settled_by(updates), (fast(), vec![]));
+
+    // A speed that the model lacks holds no message back, and its answer still counts.
+    let (mut state, _) = step(
+        MappingState::new(0),
+        switches(&[("fast", true), ("deep", false)]),
+    );
+    state.options_mut().ask(AskedOption {
+        option: "fast".to_owned(),
+        value: ModelOptionValue::Switch(false),
+        instead_of: Some(ModelOptionValue::Switch(true)),
+    });
+    state.expect_change(&set_switch("deep", true));
+    assert!(state.options().holds_prompts() && state.options().holds_steers());
+    let (state, _) = step(state, runs_model("small"));
+    let (state, _) = step(state, runs_model("tiny"));
+    let (state, updates) = step(state, switches(&[("deep", false)]));
+    assert_eq!(settled_by(updates), (vec![], vec!["deep".to_owned()]));
+    assert!(!state.options().holds_prompts() && !state.options().holds_steers());
+    let (_, updates) = step(state, switches(&[("deep", false)]));
+    assert_eq!(settled_by(updates), (fast(), vec!["deep".to_owned()]));
+}
+
+#[test]
+fn the_report_after_a_change_of_model_answers_no_change_of_an_option() {
+    // The Harness refuses the model, or has another name for the one that it runs.
+    for asked in ["small", "large"] {
+        for (option, value) in [("deep", true), ("fast", false)] {
+            let before = || switches(&[("deep", false), ("fast", true)]);
+            let (state, _) = step(MappingState::new(0), runs_model("claude-large"));
+            let (mut state, _) = step(state, before());
+            state.expect_change(&set_model(asked));
+            state.expect_change(&set_switch(option, value));
+            let (state, _) = step(state, runs_model("claude-large"));
+            let (state, updates) = step(state, before());
+            let option = || vec![option.to_owned()];
+            assert_eq!(settled_by(updates), (vec![], option()));
+            assert_eq!(state.options().holds_prompts(), option() == ["fast"]);
+            let after = match value {
+                true => switches(&[("deep", true), ("fast", true)]),
+                false => switches(&[("deep", false), ("fast", false)]),
+            };
+            let (state, updates) = step(state, after);
+            assert_eq!(settled_by(updates), (option(), vec![]));
+            assert!(!state.options().holds_prompts());
+        }
+    }
+}
+
+#[test]
+fn a_change_of_an_option_can_be_answered_before_the_change_of_model_is_reported() {
+    // The report is about the next model already, which differs in something else too.
+    for next in [vec![("fast", true), ("loud", true)], vec![("fast", true)]] {
+        let (state, _) = step(MappingState::new(0), runs_model("large"));
+        let (mut state, _) = step(state, switches(&[("fast", true), ("loud", false)]));
+        state.expect_change(&set_model("small"));
+        state.expect_change(&set_switch("fast", false));
+        let (state, updates) = step(state, switches(&next));
+        assert_eq!(updates, StateUpdates::default());
+        let (state, _) = step(state, runs_model("small"));
+        let (state, updates) = step(state, switches(&next));
+        // Nothing is left to come, so no message waits for it.
+        assert_eq!(settled_by(updates), (vec![], vec![]));
+        assert!(!state.options().holds_prompts());
+    }
+}
+
+#[test]
+fn a_model_change_without_an_answer_does_not_take_the_next_ones() {
+    // Only a Harness that has reported options is sure to answer each change of model.
+    let (mut state, _) = step(MappingState::new(0), runs_model("claude-haiku"));
+    state.expect_change(&set_model("broken"));
+    state.expect_change(&set_model("opus"));
+    let (state, updates) = step(state, runs_model("claude-opus"));
+    assert_eq!(updates, StateUpdates::default());
+    let (_, updates) = step(state, runs_model("claude-sonnet"));
+    let changed = updates.model.and_then(|update| update.model);
+    assert_eq!(changed.as_deref(), Some("claude-sonnet"));
+}
+
 #[test]
 fn only_a_model_the_harness_changed_to_by_itself_is_the_threads() {
     let model = |model: &str, effort: Option<&str>| EventKind::ModelChanged {

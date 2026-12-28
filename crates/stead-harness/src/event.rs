@@ -727,6 +727,10 @@ pub enum EventKind {
     ///   that was refused;
     /// - one for each change of an option. When that was refused, the report is the last one again,
     ///   but for that option. One that changes only others counts as the Harness's own.
+    ///
+    /// Nothing in a report says what it answers, so an adapter must not send any other that repeats
+    /// the last one, such as after a change of effort, or a second one for the same change. Steady
+    /// could take it for a refusal.
     ModelOptionsChanged {
         /// All of them, which replaces the previous list. Empty means that the model has none.
         options: Vec<ReportedModelOption>,

@@ -15,7 +15,8 @@ use super::is_false;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OptionsState {
-    /// The changes that Steady asked for and the Harness hasn't answered, in order.
+    /// The changes that Steady asked for and the Harness hasn't answered, in order. That can be
+    /// for an option that the model lacks, which the Harness answers too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pending: Vec<AskedOption>,
     /// What the process was launched with. Its first report answers that.
@@ -25,6 +26,13 @@ pub struct OptionsState {
     /// knows at what speed a Turn would run.
     #[serde(skip_serializing_if = "is_false")]
     awaits_report: bool,
+    /// Whether the Harness has answered a change of model, so that its next report is the one that
+    /// goes with it, and answers no change of an option.
+    #[serde(skip_serializing_if = "is_false")]
+    is_model_report_next: bool,
+    /// Whether the process has reported its options, for any model.
+    #[serde(skip_serializing_if = "is_false")]
+    has_report: bool,
     /// The last report, unless the model has changed since.
     #[serde(skip_serializing_if = "Option::is_none")]
     reported: Option<Vec<ReportedModelOption>>,
@@ -67,7 +75,7 @@ pub struct ModelOptionsUpdate {
     pub answered: Vec<AskedOption>,
     /// The speeds that were set back since the last update, for the model before this one.
     pub set_back_before: Vec<AskedOption>,
-    /// The options with a change that is still to be answered.
+    /// The options on offer with a change that is still to be answered.
     pub unsettled: BTreeSet<String>,
     /// The options that have another value than in the report before.
     pub changed: BTreeSet<String>,
@@ -102,23 +110,34 @@ impl OptionsState {
         self.awaits_report |= self.has_report();
     }
 
+    /// Records that the Harness has answered a change of model.
+    pub fn model_answered(&mut self) {
+        self.is_model_report_next = self.has_report;
+    }
+
     /// Records that another model is in force, whose options can't be compared with the last one's.
     pub fn model_changed(&mut self) {
         self.reported = None;
         self.refused.clear();
     }
 
-    /// Whether the process has reported the options of its model.
+    /// Whether the process has reported its options, for any model. Only such a Harness is sure to
+    /// answer each change of model.
     pub fn has_report(&self) -> bool {
-        self.reported.is_some()
+        self.has_report
     }
 
-    /// The changes that the Harness hasn't made yet, each with what it last said of the option.
+    /// The changes that the Harness hasn't made yet, each with what it last said of the option. The
+    /// ones of options that the model lacks aren't among them, since there is nothing left to set.
     fn not_made(&self) -> impl Iterator<Item = (&AskedOption, Option<&ReportedModelOption>)> {
-        let reported = self.reported.as_deref().unwrap_or_default();
         let pending = self.pending.iter();
-        let pending = pending.map(|asked| (asked, find(reported, &asked.option)));
-        pending.filter(|(asked, now)| now.is_none_or(|now| now.value != asked.value))
+        pending.filter_map(|asked| match &self.reported {
+            None => Some((asked, None)),
+            Some(reported) => {
+                let now = find(reported, &asked.option)?;
+                (now.value != asked.value).then_some((asked, Some(now)))
+            }
+        })
     }
 
     /// Whether a message that starts a Turn has to wait, because it could run at a speed that the
@@ -145,14 +164,14 @@ impl OptionsState {
         options: &[ReportedModelOption],
         is_current: bool,
     ) -> Option<ModelOptionsUpdate> {
+        self.has_report = true;
+        let is_of_model = std::mem::take(&mut self.is_model_report_next);
         let before = self.reported.replace(options.to_vec());
-        let mut answered = match &before {
-            Some(before) => {
-                let count = self.answers(before, options);
-                self.pending.drain(..count).collect()
-            }
-            None => Vec::new(),
+        let count = match &before {
+            Some(before) if !is_of_model => self.answers(before, options, is_current),
+            _ => 0,
         };
+        let mut answered: Vec<AskedOption> = self.pending.drain(..count).collect();
         if !is_current {
             // One that wasn't set back is looked at again with the next model.
             self.set_back_before
@@ -168,9 +187,6 @@ impl OptionsState {
             instead_of: None,
         }));
         let is_due = std::mem::take(&mut self.awaits_report);
-        // There is nothing left to set.
-        self.pending
-            .retain(|asked| find(options, &asked.option).is_some());
         let is_other = |id: &str, new: &ModelOptionValue| {
             let old = before.as_deref().and_then(|before| value(before, id));
             old.is_some_and(|old| old != new)
@@ -180,12 +196,14 @@ impl OptionsState {
             .filter(|it| is_other(&it.option.id, &it.value))
             .map(|it| it.option.id.clone())
             .collect();
+        let unsettled = self.pending.iter().map(|asked| &asked.option);
+        let unsettled = unsettled.filter(|id| find(options, id).is_some());
         Some(ModelOptionsUpdate {
             options: options.to_vec(),
             is_answer: is_due || before.is_none() || !answered.is_empty(),
             answered,
             set_back_before: std::mem::take(&mut self.set_back_before),
-            unsettled: self.pending.iter().map(|it| it.option.clone()).collect(),
+            unsettled: unsettled.cloned().collect(),
             changed,
         })
     }
@@ -195,8 +213,14 @@ impl OptionsState {
     /// A Harness reports its options after every change that it was asked for, in order. So a
     /// report answers the first one, or a later one that it shows to be carried out. A refusal
     /// changes nothing else, so a report that does, while the first one's option is as it was, is
-    /// about what the Harness did by itself.
-    fn answers(&self, before: &[ReportedModelOption], now: &[ReportedModelOption]) -> usize {
+    /// about what the Harness did by itself. Unless it `is_current`, though, it can be about the next
+    /// model already, where the others differ anyway.
+    fn answers(
+        &self,
+        before: &[ReportedModelOption],
+        now: &[ReportedModelOption],
+        is_current: bool,
+    ) -> usize {
         let Some(first) = self.pending.first() else {
             return 0;
         };
@@ -209,6 +233,6 @@ impl OptionsState {
             return index + 1;
         }
         let is_first_as_it_was = find(before, &first.option) == find(now, &first.option);
-        usize::from(!is_first_as_it_was || before == now)
+        usize::from(!is_first_as_it_was || before == now || !is_current)
     }
 }
