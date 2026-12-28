@@ -840,11 +840,11 @@ fn drain_outputs(session: &mut ClientSession) -> (Vec<SentRequest>, Vec<ClientEv
     (requests, events)
 }
 
-fn apply_effects_to_session(
+fn feed_effects_to_session(
     app: &mut App,
     session: &mut ClientSession,
     effects: &[Effect],
-) -> (Vec<SentRequest>, Vec<Subscribed>) {
+) -> Vec<Subscribed> {
     let mut subscribed = Vec::new();
     for effect in effects {
         match effect {
@@ -872,6 +872,15 @@ fn apply_effects_to_session(
             _ => {}
         }
     }
+    subscribed
+}
+
+fn apply_effects_to_session(
+    app: &mut App,
+    session: &mut ClientSession,
+    effects: &[Effect],
+) -> (Vec<SentRequest>, Vec<Subscribed>) {
+    let subscribed = feed_effects_to_session(app, session, effects);
     let (requests, _) = drain_outputs(session);
     (requests, subscribed)
 }
@@ -1145,4 +1154,119 @@ fn thread_retired_twice_ignores_older_refusal_and_reports_newer() {
     let screen = h.screen();
     assert!(screen.contains("Needs you"), "{screen}");
     assert!(screen.contains("error 2"), "{screen}");
+}
+
+fn drain_frames(session: &mut ClientSession) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    while let Some(output) = session.poll_output() {
+        if let Output::Send(frame) = output {
+            frames.push(frame);
+        }
+    }
+    frames
+}
+
+#[test]
+fn focus_out_runs_before_unsubscribe_when_switching_threads() {
+    let mut session = open_session();
+    let mut app = App::new(CWD.to_owned(), ClientState::default());
+    app.handle(AppInput::Tty(Event::Resize(SCREEN.width, SCREEN.height)));
+    let effects = app.handle(env_event(ClientEvent::Connected {
+        environment_id: ENVIRONMENT_ID.parse().unwrap(),
+    }));
+    apply_effects_to_session(&mut app, &mut session, &effects);
+
+    let effects = app.handle(env_event(ClientEvent::EnvironmentIndexSnapshot {
+        subscription_id: INDEX_SUB,
+        cursor: cursor(1),
+        records: base_records(TERM_A, json!({ "pane": TERM_A })),
+    }));
+    let (_, subscribed) = apply_effects_to_session(&mut app, &mut session, &effects);
+    let term_a_sub = terminal_sub(&subscribed, TERM_A);
+
+    // Focus TERM_A in its terminal tab and enable DECSET 1004 focus reporting.
+    app.handle(AppInput::Tty(Event::Key(control(' '))));
+    let tab_effects = app.handle(AppInput::Tty(Event::Key(KeyEvent::new(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+    ))));
+    apply_effects_to_session(&mut app, &mut session, &tab_effects);
+    let attach_effects = app.handle(env_event(ClientEvent::TerminalAttached {
+        subscription_id: term_a_sub,
+        size: term_size(),
+        snapshot: b"$ \x1b[?1004h".to_vec(),
+    }));
+    assert!(
+        attach_effects.iter().any(|e| matches!(
+            e,
+            Effect::TerminalInput(id, bytes) if *id == term_a_sub && bytes == b"\x1b[I"
+        )),
+        "focused terminal with DECSET 1004 should receive focus-in: {attach_effects:?}"
+    );
+    apply_effects_to_session(&mut app, &mut session, &attach_effects);
+
+    // Switch threads away from the focused terminal.
+    app.handle(env_event(add_thread_change(2, THREAD_B, "Other thread")));
+    app.handle(AppInput::Tty(Event::Key(control(' '))));
+    let effects = app.handle(AppInput::Tty(Event::Key(KeyEvent::new(
+        KeyCode::Char('j'),
+        KeyModifiers::NONE,
+    ))));
+
+    let focus_out_pos = effects
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                Effect::TerminalInput(id, bytes) if *id == term_a_sub && bytes == b"\x1b[O"
+            )
+        })
+        .expect("should send focus-out to TERM_A");
+    let unsub_term_pos = effects
+        .iter()
+        .position(|e| matches!(e, Effect::Unsubscribe(id) if *id == term_a_sub))
+        .expect("should unsubscribe TERM_A");
+    let sub_thread_b_pos = effects
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                Effect::Subscribe(Topic::ThreadLog(t)) if t == &ThreadId::new(THREAD_B)
+            )
+        })
+        .expect("should subscribe THREAD_B");
+    assert!(
+        focus_out_pos < unsub_term_pos,
+        "focus-out must precede Unsubscribe({term_a_sub}): {effects:?}"
+    );
+    assert!(
+        unsub_term_pos < sub_thread_b_pos,
+        "Unsubscribe({term_a_sub}) must precede Subscribe(THREAD_B): {effects:?}"
+    );
+
+    // Replay effects in exact order through ClientSession and verify focus-out hits the wire
+    // before Unsubscribe detaches TERM_A.
+    feed_effects_to_session(&mut app, &mut session, &effects);
+    let frames = drain_frames(&mut session);
+    let stream_focus_out = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                Frame::Stream { stream_id, bytes } if *stream_id == term_a_sub && bytes == b"\x1b[O"
+            )
+        })
+        .expect("ClientSession must send focus-out stream frame before unsubscribe");
+    let wire_unsub = frames
+        .iter()
+        .position(|f| matches!(
+            f,
+            Frame::Control(ControlFrame::Request(req))
+                if matches!(req.body, RequestBody::Unsubscribe { subscription_id } if subscription_id == term_a_sub)
+        ))
+        .expect("ClientSession must send Unsubscribe request for TERM_A");
+    assert!(
+        stream_focus_out < wire_unsub,
+        "wire focus-out frame must precede wire Unsubscribe({term_a_sub}): {frames:?}"
+    );
 }

@@ -449,17 +449,17 @@ impl App {
     }
 
     /// Detaches the View holding `id` so its id can go to a new subscription while waiting for
-    /// the queued `SubscribeFailed` matching `token`.
+    /// its queued `SubscribeFailed`.
     pub(super) fn retire_terminal_subscription(
         &mut self,
         id: SubscriptionId,
-        token: u64,
-    ) -> Option<TerminalId> {
-        let (terminal, view) = self.terminals.by_subscription(id)?;
-        let terminal = terminal.clone();
+    ) -> Option<(TerminalId, u64)> {
+        let terminal = self.terminals.by_subscription(id)?.0.clone();
+        let token = self.next_retirement();
+        let view = self.terminals.views.get_mut(&terminal)?;
         view.attachment = Attachment::AwaitingRefusal(token);
         view.mirror = None;
-        Some(terminal)
+        Some((terminal, token))
     }
 
     /// Takes Steady's refusal to attach a View, if it is about one.

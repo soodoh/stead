@@ -1042,7 +1042,7 @@ impl App {
         }
     }
 
-    fn next_retirement(&mut self) -> u64 {
+    pub(super) fn next_retirement(&mut self) -> u64 {
         let token = self.next_retirement;
         self.next_retirement += 1;
         token
@@ -1054,18 +1054,19 @@ impl App {
             self.index_subscription = None;
             return Some(RetiredSubscription::Index);
         }
-        if let Some(thread) = &mut self.thread
-            && thread.subscription == Some(id)
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.subscription == Some(id))
         {
-            let token = self.next_retirement;
-            self.next_retirement += 1;
+            let token = self.next_retirement();
+            let thread = self.thread.as_mut()?;
             thread.subscription = None;
             thread.retired_subscription = Some(token);
             return Some(RetiredSubscription::Thread(thread.id.clone(), token));
         }
-        let token = self.next_retirement();
-        self.retire_terminal_subscription(id, token)
-            .map(|terminal| RetiredSubscription::Terminal(terminal, token))
+        self.retire_terminal_subscription(id)
+            .map(|(terminal, token)| RetiredSubscription::Terminal(terminal, token))
     }
 
     /// Tells the app that an [`Effect::Remember`] couldn't be carried out, for this reason.
@@ -2392,9 +2393,11 @@ enum RetiredSubscription {
     Terminal(TerminalId, u64),
 }
 
-/// Places `Effect::Unsubscribe` and `Effect::ResizeTerminal` from `synced` before any
-/// `Effect::Subscribe` already in `effects` (without crossing an `Exit` or `Configure`), so stale
-/// unsubscribes mark freed ids closing and stale resizes run before new subscriptions allocate ids.
+/// Places `Effect::TerminalInput`, `Effect::Unsubscribe`, and `Effect::ResizeTerminal` from
+/// `synced` before any `Effect::Subscribe` already in `effects` (without crossing an `Exit` or
+/// `Configure`), preserving `tell_focus -> unsubscribe -> resize` order so focus-out reaches a
+/// detaching terminal before its unsubscribe, stale unsubscribes mark freed ids closing, and
+/// existing-subscription input or resizes run before new subscriptions allocate ids.
 fn merge_terminal_effects(effects: &mut Vec<Effect>, synced: Vec<Effect>) {
     let boundary = effects
         .iter()
@@ -2407,9 +2410,12 @@ fn merge_terminal_effects(effects: &mut Vec<Effect>, synced: Vec<Effect>) {
         effects.extend(synced);
         return;
     };
-    let (before_subscribe, rest): (Vec<_>, Vec<_>) = synced
-        .into_iter()
-        .partition(|effect| matches!(effect, Effect::Unsubscribe(_) | Effect::ResizeTerminal(..)));
+    let (before_subscribe, rest): (Vec<_>, Vec<_>) = synced.into_iter().partition(|effect| {
+        matches!(
+            effect,
+            Effect::TerminalInput(..) | Effect::Unsubscribe(_) | Effect::ResizeTerminal(..)
+        )
+    });
     effects.splice(insert_at..insert_at, before_subscribe);
     effects.extend(rest);
 }
