@@ -12,6 +12,8 @@
 //! one, but for a steer, which is for the running Turn. It doesn't know yet of
 //! Background work, which ends with the process (#468).
 
+use std::collections::BTreeMap;
+
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use stead_harness::{Command, CommandBody};
@@ -20,6 +22,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::database::{harness_sessions, outbox, threads};
 use crate::mapper::MappingState;
+use crate::model_options::Chosen;
 use crate::profile::{HarnessProfile, Profiles};
 
 /// What a Harness's process runs with, as far as another process may have to take its place.
@@ -33,6 +36,9 @@ pub struct RunsWith {
     pub model: Option<String>,
     /// The Harness's name for the effort, if the Thread names one.
     pub effort: Option<String>,
+    /// The model options that the Thread chose. What was kept before there were any has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_options: Chosen,
     /// What the agent may do without asking.
     pub access_level: AccessLevel,
     /// Whether it is in plan mode.
@@ -47,6 +53,7 @@ impl RunsWith {
             settings: profile.fingerprint(),
             model: thread.model.clone(),
             effort: thread.effort.clone(),
+            model_options: thread.model_options.clone(),
             access_level: thread.access_level,
             plan_mode: thread.plan_mode,
         }
@@ -185,6 +192,7 @@ mod tests {
     use stead_harness::request::RequestId;
     use stead_harness::{CommandId, Event, EventKind};
     use stead_protocol::Ulid;
+    use stead_protocol::thread::ModelOptionValue;
     use stead_protocol::thread_log::ItemId;
 
     use super::*;
@@ -197,6 +205,7 @@ mod tests {
             settings: "f1".to_owned(),
             model: None,
             effort: None,
+            model_options: BTreeMap::new(),
             access_level: AccessLevel::FullAccess,
             plan_mode: false,
         };
@@ -235,6 +244,10 @@ mod tests {
             change(|it| it.settings = "f2".to_owned()),
             change(|it| it.model = Some("opus".to_owned())),
             change(|it| it.effort = Some("high".to_owned())),
+            change(|it| {
+                let on = ModelOptionValue::Switch(true);
+                it.model_options.insert("fast".to_owned(), on);
+            }),
             change(|it| it.access_level = AccessLevel::Supervised),
             change(|it| it.plan_mode = true),
         ] {

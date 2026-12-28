@@ -1,15 +1,19 @@
 //! From the text of a `steady.toml` to the settings that apply.
 
+use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 
 use serde_ignored::Path;
+use stead_harness::catalogue;
 use toml_edit::de::Error;
 use toml_edit::{Document, Item, Key, Table, TableLike};
 
 use super::registry::{KeyPath, PROFILES, PROJECTS, Registry, Scope, parse};
+use super::sections::{DefaultModel, Profile, Threads};
 use super::{Settings, SettingsError, Values, Warning};
+use crate::model_options::Defaults;
 
 impl Registry {
     /// Loads the text of a `steady.toml`, for a Steady whose Projects have their repositories at
@@ -47,11 +51,19 @@ impl Registry {
         }
 
         let values = loader.values(&environment, None)?;
+        let mut default_models = vec![(None, default_model(&values))];
         let projects = overrides
             .into_iter()
-            .map(|(repo_path, layer)| Ok((repo_path, loader.values(&environment, Some(&layer))?)))
+            .map(|(repo_path, layer)| {
+                let values = loader.values(&environment, Some(&layer))?;
+                // One that it inherits is warned of already.
+                if layer.get(Some("threads"), "default_model").is_some() {
+                    default_models.push((layer.key.clone(), default_model(&values)));
+                }
+                Ok((repo_path, values))
+            })
             .collect::<Result<_, _>>()?;
-        let profiles = profiles
+        let profiles: BTreeMap<String, Profile> = profiles
             .iter()
             .map(|(slug, item)| {
                 let key = dotted(PROFILES, slug);
@@ -60,6 +72,11 @@ impl Registry {
                 Ok((slug.to_owned(), profile))
             })
             .collect::<Result<_, _>>()?;
+        for (scope, default) in &default_models {
+            if let Some(default) = default {
+                loader.check_options(scope.as_deref(), default, &profiles);
+            }
+        }
         Ok(Settings {
             environment: values,
             projects,
@@ -67,6 +84,12 @@ impl Registry {
             warnings: loader.warnings,
         })
     }
+}
+
+/// The `threads.default_model` in these values, if the registry has one.
+fn default_model(values: &Values) -> Option<DefaultModel> {
+    let threads: &Threads = values.get(&TypeId::of::<Threads>())?.downcast_ref()?;
+    threads.default_model.clone()
 }
 
 /// The key of `name` in `table`, as TOML writes it.
@@ -234,6 +257,26 @@ impl Loader<'_> {
         self.check(table, key, item)?;
         self.warnings.push(warning);
         Ok(())
+    }
+
+    /// Warns of the options in the `threads.default_model` of a `scope` that its profile's Harness
+    /// can't have.
+    fn check_options(
+        &mut self,
+        scope: Option<&str>,
+        default: &DefaultModel,
+        profiles: &BTreeMap<String, Profile>,
+    ) {
+        let slug = &default.profile;
+        let named = profiles.get(slug).and_then(|it| it.harness.as_deref());
+        // A Thread can't run under a profile whose Harness Stead doesn't know.
+        let Some(harness) = catalogue::harness(named.unwrap_or(slug)) else {
+            return;
+        };
+        for (id, reason) in Defaults::of(default, harness, |_| true).left_out {
+            self.warnings
+                .push(Warning::unusable_option(scope, &id, reason));
+        }
     }
 
     /// Refuses the file when `item`, which is ignored, is not a value that the setting `key` in

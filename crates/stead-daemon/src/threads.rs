@@ -50,7 +50,7 @@ mod stop;
 pub mod withdrawals;
 
 pub use messages::{Withdrawal, interrupt_and_send, send, withdraw};
-pub use options::{rename_profile, set as set_options};
+pub use options::{NewThreadDefaults, rename_profile, set as set_options};
 pub use stop::stop;
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
@@ -125,13 +125,24 @@ pub(crate) fn check_text(
     })
 }
 
+/// A Thread to start.
+#[derive(Clone, Debug, Default)]
+pub struct NewThread {
+    /// The directory that its Harness runs in.
+    pub cwd: String,
+    /// Its title, if it has one.
+    pub title: Option<String>,
+    /// What it runs on, where that isn't left to the settings.
+    pub options: ThreadOptions,
+    /// What the settings choose for it.
+    pub defaults: NewThreadDefaults,
+}
+
 /// Answers a `thread_create` that passed [`check`]. `resolved_repo` is the canonical repository
-/// path resolved from `cwd` outside the transaction, if `cwd` lies inside a git repository.
+/// path resolved from the `cwd` outside the transaction, if that lies inside a git repository.
 pub fn create(
     tx: &mut WriteTx<'_>,
-    cwd: String,
-    title: Option<String>,
-    options: ThreadOptions,
+    new: NewThread,
     resolved_repo: Option<&str>,
     profiles: &Profiles,
     now: Timestamp,
@@ -141,19 +152,21 @@ pub fn create(
         None => None,
     };
     let project_path = project.as_ref().map(|project| project.path.as_str());
-    let options = match options::for_new_thread(options, project_path, profiles) {
+    let chosen = options::for_new_thread(new.options, new.defaults, project_path, profiles);
+    let options = match chosen {
         Ok(options) => options,
         Err(refusal) => return Ok(Outcome::Error(refusal)),
     };
     let mut thread = Thread {
         id: ThreadId::new(fresh_id(now)?.to_string()),
         project_id: project.map(|project| project.id),
-        cwd,
-        title,
+        cwd: new.cwd,
+        title: new.title,
         state: ThreadState::Idle,
         profile: options.profile,
         model: options.model,
         effort: options.effort,
+        model_options: options.model_options,
         access_level: options.access_level,
         plan_mode: options.plan_mode,
         parent: None,
@@ -161,6 +174,10 @@ pub fn create(
     threads::create(tx, &thread, now)?;
     threads::touch_activity(tx, &thread.id, now)?;
     harness_sessions::create_first(tx, &thread.id)?;
+    for left_out in options.left_out {
+        let (level, text) = (NoticeLevel::Warning, left_out.to_string());
+        add_item(tx, &thread.id, 0, ItemKind::Notice { level, text }, now)?;
+    }
     // The setup of an existing Worktree can have failed.
     threads::set_state(tx, &thread.id, thread.state)?;
     thread.state = threads::state(tx, &thread.id)?.unwrap_or(thread.state);

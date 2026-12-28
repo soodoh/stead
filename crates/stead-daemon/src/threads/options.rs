@@ -1,4 +1,5 @@
-//! What a Thread runs on: its Harness profile, model, effort, access level and plan mode.
+//! What a Thread runs on: its Harness profile, model, effort, model options, access level and plan
+//! mode.
 //!
 //! A change is stored on the Thread first. The process that runs is then told of it where its
 //! Harness can change it, and what it [runs with](RunsWith) says so. While a switch to another
@@ -7,11 +8,18 @@
 //! next process on. Where it can't change a setting now, that stays as it was, and
 //! [`replacement`](crate::harnesses::replacement) sees the difference.
 
+use std::collections::BTreeMap;
+
 use stead_harness::{Capabilities, Capability, Command, CommandBody};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, Outcome, RequestError, ResponseBody};
-use stead_protocol::thread::{AccessLevel, MAX_OPTION_LEN, Thread, ThreadOptions, ThreadState};
-use stead_protocol::thread_log::{HandoffReason, ItemKind, ProfileSlug, ProfileSwitch, ThreadId};
+use stead_protocol::thread::{
+    AccessLevel, MAX_MODEL_OPTIONS, MAX_OPTION_LEN, ModelOptionValue, Thread, ThreadOptions,
+    ThreadState,
+};
+use stead_protocol::thread_log::{
+    HandoffReason, ItemKind, NoticeLevel, ProfileSlug, ProfileSwitch, ThreadId,
+};
 
 use super::{
     add_item, fresh_command_id, index, leave_session, next_message_session, unknown_thread,
@@ -21,16 +29,31 @@ use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads, un
 use crate::harnesses::adapter::{self, HarnessAdapter};
 use crate::harnesses::can_resume;
 use crate::harnesses::replacement::RunsWith;
+use crate::model_options::{self, Chosen, Defaults, EFFORT, ModelOptions};
 use crate::profile::{HarnessProfile, IMPLICIT_CLAUDE, ProfileError, Profiles};
-use crate::settings::sections::{DefaultModel, OptionValue};
+use crate::settings::Warning;
 
 /// What a new Thread runs on.
-pub struct Chosen {
+pub struct ForNewThread {
     pub profile: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub model_options: Chosen,
     pub access_level: AccessLevel,
     pub plan_mode: bool,
+    /// What the settings chose that the Harness can't have.
+    pub left_out: Vec<Warning>,
+}
+
+/// Which of the settings' options a new Thread gets where it names none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewThreadDefaults {
+    /// All of them, for a Thread that the owner starts.
+    #[default]
+    All,
+    /// None that changes the speed, for a Thread that nobody watches: one that another Thread or a
+    /// Workflow starts. While nobody knows yet what an option does, it isn't given either.
+    WithoutSpeed,
 }
 
 /// Refuses a new Thread that couldn't run on these `options`. This looks for the profile's
@@ -42,7 +65,8 @@ pub fn check_for_new_thread(
 ) -> Result<(), RequestError> {
     let is_named =
         options.profile.is_some() || profiles.threads_for(project_path).default_model.is_some();
-    let chosen = for_new_thread(options, project_path, profiles)?;
+    let defaults = NewThreadDefaults::All;
+    let chosen = for_new_thread(options, defaults, project_path, profiles)?;
     if is_named {
         profiles.offered(&chosen.profile)?;
     }
@@ -53,9 +77,10 @@ pub fn check_for_new_thread(
 /// What a new Thread runs on: the `options`, and the settings where those say nothing.
 pub fn for_new_thread(
     options: ThreadOptions,
+    wanted: NewThreadDefaults,
     project_path: Option<&str>,
     profiles: &Profiles,
-) -> Result<Chosen, RequestError> {
+) -> Result<ForNewThread, RequestError> {
     check_names(&options)?;
     let defaults = profiles.threads_for(project_path);
     let default_model = defaults.default_model.as_ref();
@@ -69,19 +94,37 @@ pub fn for_new_thread(
     }
     // The model that the settings name is one of their profile's.
     let default_model = default_model.filter(|default| default.profile == slug);
-    let chosen = Chosen {
+    let known = ModelOptions::of(profile.harness, None);
+    let from_settings = default_model.map(|default| {
+        Defaults::of(default, profile.harness, |key| match key {
+            EFFORT => options.effort.is_none(),
+            _ if options.model_options.contains_key(key) => false,
+            _ => wanted == NewThreadDefaults::All || !known.may_be_speed(key),
+        })
+    });
+    let from_settings = from_settings.unwrap_or_default();
+    let mut model_options = from_settings.model_options;
+    let supported = Supported::by(&profile, None);
+    supported.set_model_options(&mut model_options, &known, None, options.model_options)?;
+    let left_out = from_settings.left_out.into_iter();
+    let chosen = ForNewThread {
         profile: slug,
         model: name_or(options.model, || default_model?.model.clone()),
-        effort: name_or(options.effort, || default_effort(default_model?)),
+        effort: name_or(options.effort, || from_settings.effort),
+        model_options,
         access_level: options
             .access_level
             .unwrap_or_else(|| adapter::wire_access_level(defaults.default_access)),
         plan_mode: options.plan_mode.unwrap_or_default(),
+        left_out: left_out
+            .map(|(id, reason)| Warning::unusable_option(None, &id, reason))
+            .collect(),
     };
-    Supported::by(&profile, None).check(&ThreadOptions {
+    supported.check(&ThreadOptions {
         profile: None,
         model: chosen.model.clone(),
         effort: chosen.effort.clone(),
+        model_options: BTreeMap::new(),
         access_level: Some(chosen.access_level),
         plan_mode: Some(chosen.plan_mode),
     })?;
@@ -94,14 +137,6 @@ fn name_or(name: Option<String>, was: impl FnOnce() -> Option<String>) -> Option
     match name {
         Some(name) => Some(name).filter(|name| !name.is_empty()),
         None => was(),
-    }
-}
-
-/// The effort in `threads.default_model`.
-fn default_effort(default: &DefaultModel) -> Option<String> {
-    match default.options.get("effort")? {
-        OptionValue::Choice(effort) => Some(effort.clone()),
-        OptionValue::Switch(_) => None,
     }
 }
 
@@ -125,6 +160,9 @@ fn check_names(options: &ThreadOptions) -> Result<(), RequestError> {
             )));
         }
     }
+    for (id, value) in &options.model_options {
+        model_options::check_form(id, value.as_ref()).map_err(unsupported)?;
+    }
     Ok(())
 }
 
@@ -141,13 +179,35 @@ pub fn set(
     };
     let session = harness_sessions::current(tx, thread_id)?;
     let is_leaving = threads::next_session(tx, thread_id)?.is_some();
-    let (after, profile) = match changed(&before, options, &session, is_leaving, profiles) {
+    let Changed {
+        after,
+        profile,
+        dropped_speeds,
+    } = match changed(&before, options, &session, is_leaving, profiles) {
         Ok(changed) => changed,
         Err(refusal) => return Ok(Outcome::Error(refusal)),
     };
     threads::set_options(tx, &after)?;
     if after.profile != before.profile {
         switch_profile(tx, &before, &profile, &session, profiles, now)?;
+    }
+    if !dropped_speeds.is_empty() {
+        let dropped = dropped_speeds.iter().map(|id| format!("`{id}`"));
+        let dropped = dropped.collect::<Vec<_>>().join(", ");
+        let text = format!(
+            "The Harness profile `{}` bills another account, so the Thread no longer has the speed \
+             that was chosen for the last one ({dropped}).",
+            after.profile
+        );
+        let session_index = next_message_session(tx, thread_id)?;
+        let level = NoticeLevel::Info;
+        add_item(
+            tx,
+            thread_id,
+            session_index,
+            ItemKind::Notice { level, text },
+            now,
+        )?;
     }
     tell_process(tx, &after, &profile, &session, now)?;
     index::publish(tx, thread_id, profiles, now)?;
@@ -156,14 +216,23 @@ pub fn set(
     }))
 }
 
-/// The Thread `before` with these options, and its profile then.
+/// What a change of its options makes of a Thread.
+struct Changed {
+    after: Thread,
+    /// Its profile then.
+    profile: HarnessProfile,
+    /// The ids of the speeds that it lost because the new profile bills another account.
+    dropped_speeds: Vec<String>,
+}
+
+/// The Thread `before` with these options.
 fn changed(
     before: &Thread,
     options: ThreadOptions,
     session: &HarnessSession,
     is_leaving: bool,
     profiles: &Profiles,
-) -> Result<(Thread, HarnessProfile), RequestError> {
+) -> Result<Changed, RequestError> {
     let slug = options.profile.as_ref().unwrap_or(&before.profile);
     let profile = profiles.find(slug)?;
     let mut after = Thread {
@@ -172,10 +241,31 @@ fn changed(
     };
     let is_switch = after.profile != before.profile;
     let old_profile = profiles.find(&before.profile).ok();
-    if old_profile.is_none_or(|old| old.harness != profile.harness) {
+    let known = ModelOptions::of(profile.harness, session.model_options.as_ref());
+    let mut dropped_speeds = Vec::new();
+    match old_profile {
+        Some(old) if old.harness == profile.harness => {
+            // The user agreed to what a speed costs on the last account, not on this one.
+            let is_billed_elsewhere =
+                profiles.billing_account(&old) != profiles.billing_account(&profile);
+            let named = &options.model_options;
+            let names_speed =
+                |(id, value): (&String, &Option<_>)| value.is_some() && known.is_speed(id);
+            if is_billed_elsewhere && !named.iter().any(names_speed) {
+                let is_dropped = |id: &String| known.may_be_speed(id) && !named.contains_key(id);
+                let chosen = after.model_options.keys();
+                dropped_speeds = chosen.filter(|id| is_dropped(id)).cloned().collect();
+                after
+                    .model_options
+                    .retain(|id, _| !dropped_speeds.contains(id));
+            }
+        }
         // Each Harness has names of its own for these.
-        after.model = None;
-        after.effort = None;
+        _ => {
+            after.model = None;
+            after.effort = None;
+            after.model_options.clear();
+        }
     }
     let to_check = if is_switch {
         // What the Thread keeps has to work with the new profile too. Running at another access
@@ -191,12 +281,26 @@ fn changed(
     // Only trust live capabilities when the running process belongs to this profile and Harness
     // and isn't already leaving for another session.
     let running = (!is_switch && !is_leaving && runs_as(session, &profile)).then_some(session);
-    Supported::by(&profile, running).check(&to_check)?;
+    let supported = Supported::by(&profile, running);
+    supported.check(&to_check)?;
     after.model = name_or(options.model, || after.model.take());
     after.effort = name_or(options.effort, || after.effort.take());
     after.access_level = options.access_level.unwrap_or(after.access_level);
     after.plan_mode = options.plan_mode.unwrap_or(after.plan_mode);
-    Ok((after, profile))
+    let mut model_options = std::mem::take(&mut after.model_options);
+    // What the session says is about the model that it runs.
+    let unchanged = (after.model == before.model).then_some(&after);
+    let supported = match unchanged {
+        Some(_) => supported,
+        None => Supported::by(&profile, None),
+    };
+    supported.set_model_options(&mut model_options, &known, unchanged, options.model_options)?;
+    after.model_options = model_options;
+    Ok(Changed {
+        after,
+        profile,
+        dropped_speeds,
+    })
 }
 
 /// Records that a Thread switched to `profile`, and has it go on in another Harness session if
@@ -317,6 +421,7 @@ fn tell_process(
         thread,
         runs_as_profile,
         &capabilities.unwrap_or_default(),
+        &ModelOptions::of(profile.harness, session.model_options.as_ref()),
     );
     harness_sessions::update_mapping(tx, &thread.id, |mapping| {
         commands
@@ -337,11 +442,12 @@ fn own_changes(
     thread: &Thread,
     runs_as_profile: bool,
     capabilities: &Capabilities,
+    known: &ModelOptions<'_>,
 ) -> Vec<CommandBody> {
     let mut commands = Vec::new();
     // While a switch to another profile (or a reload that changes the profile's Harness) waits
-    // for the Turn to end, the running process goes on under its old profile: model and effort
-    // wait for the next process, and so do widening access or leaving plan mode.
+    // for the Turn to end, the running process goes on under its old profile: model, effort and
+    // model options wait for the next process, and so do widening access or leaving plan mode.
     if runs_as_profile {
         if runs_with.model != thread.model
             && let Some(model) = &thread.model
@@ -358,6 +464,31 @@ fn own_changes(
             runs_with.effort.clone_from(&thread.effort);
             let effort = effort.clone();
             commands.push(CommandBody::SetEffort { effort });
+        }
+        // The options are for the model, which waits for the next process if it still differs.
+        if runs_with.model == thread.model && capabilities.supports(Capability::SetModelOption) {
+            let chosen = thread.model_options.iter();
+            for (id, value) in chosen {
+                if runs_with.model_options.get(id) != Some(value) {
+                    commands.push(CommandBody::SetModelOption {
+                        option: id.clone(),
+                        value: model_options::to_harness(value),
+                    });
+                    runs_with.model_options.insert(id.clone(), value.clone());
+                }
+            }
+            runs_with.model_options.retain(|id, _| {
+                if thread.model_options.contains_key(id) {
+                    return true;
+                }
+                let Some(value) = known.cleared(id) else {
+                    // What the Harness would choose is only known to a new process.
+                    return true;
+                };
+                let option = id.clone();
+                commands.push(CommandBody::SetModelOption { option, value });
+                false
+            });
         }
     }
     let level = adapter::access_level(thread.access_level);
@@ -417,6 +548,7 @@ struct Supported {
     capabilities: Capabilities,
     model: bool,
     effort: bool,
+    model_options: bool,
 }
 
 impl Supported {
@@ -438,11 +570,44 @@ impl Supported {
             harness: profile.harness.name,
             model: takes(Capability::SetModel, at_launch.model),
             effort: takes(Capability::SetEffort, at_launch.effort),
+            model_options: takes(Capability::SetModelOption, at_launch.model_options),
             capabilities: live,
         }
     }
 
-    /// Refuses `options` with one that the Harness doesn't have. Their profile isn't looked at.
+    /// Changes `chosen` as a request says, or refuses it. `known` is what the Harness has, and the
+    /// Thread is `unchanged` if the request leaves its profile and model alone.
+    fn set_model_options(
+        &self,
+        chosen: &mut Chosen,
+        known: &ModelOptions<'_>,
+        unchanged: Option<&Thread>,
+        request: BTreeMap<String, Option<ModelOptionValue>>,
+    ) -> Result<(), RequestError> {
+        for (id, value) in request {
+            let Some(value) = value else {
+                chosen.remove(&id);
+                continue;
+            };
+            let value = known.check(unchanged, &id, &value).map_err(unsupported)?;
+            if !self.model_options {
+                let harness = self.harness;
+                return Err(unsupported(format!(
+                    "{harness} offers no model options now, so not `{id}`"
+                )));
+            }
+            chosen.insert(id, value);
+        }
+        if chosen.len() > MAX_MODEL_OPTIONS {
+            return Err(unsupported(format!(
+                "a Thread can't have more than {MAX_MODEL_OPTIONS} model options"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuses `options` with one that the Harness doesn't have. Their profile and their model
+    /// options aren't looked at.
     fn check(&self, options: &ThreadOptions) -> Result<(), RequestError> {
         let harness = self.harness;
         let is_named = |name: &Option<String>| name.as_ref().is_some_and(|it| !it.is_empty());

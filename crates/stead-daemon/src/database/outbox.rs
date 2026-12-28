@@ -241,6 +241,7 @@ pub fn settle(
             | CommandBody::SetPlanMode { .. }
             | CommandBody::SetModel { .. }
             | CommandBody::SetEffort { .. }
+            | CommandBody::SetModelOption { .. }
             | CommandBody::AnswerApproval { .. }
             | CommandBody::AnswerQuestion { .. }
             | CommandBody::DismissQuestion { .. }

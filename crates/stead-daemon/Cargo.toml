@@ -11,6 +11,10 @@ publish = false
 name = "steady"
 path = "src/main.rs"
 
+[features]
+# Knows the fake Harnesses that offer model options, for the tests. Nothing that is released has it.
+test-support = ["stead-harness/test-support"]
+
 [dependencies]
 stead-harness = { path = "../stead-harness" }
 stead-holder = { path = "../stead-holder" }
@@ -49,6 +53,8 @@ uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 stead-client = { path = "../stead-client" }
+# Runs the fake Harnesses that offer model options.
+stead-daemon = { path = ".", features = ["test-support"] }
 stead-fake-harness = { path = "../stead-fake-harness" }
 # `test_increment` lets tests of the database and the session do without a feature's requests.
 stead-protocol = { path = "../stead-protocol", features = ["test-support"] }

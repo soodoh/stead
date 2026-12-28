@@ -35,7 +35,7 @@ use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
 use crate::terminals::Terminals;
 use crate::threads::withdrawals::Withdrawals;
-use crate::threads::{self, Withdrawal};
+use crate::threads::{self, NewThread, NewThreadDefaults, Withdrawal};
 use crate::upgrade::{self, Upgrader};
 use crate::view_activity::ViewActivityTracker;
 use crate::worktrees::{self, Placement, Worktrees};
@@ -107,9 +107,12 @@ impl Requests for SteadyRequests {
                 workspace: _,
             } => threads::create(
                 tx,
-                cwd,
-                title,
-                options.unwrap_or_default(),
+                NewThread {
+                    cwd,
+                    title,
+                    options: options.unwrap_or_default(),
+                    defaults: NewThreadDefaults::All,
+                },
                 repo,
                 profiles,
                 now,

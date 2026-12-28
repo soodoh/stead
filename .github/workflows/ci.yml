@@ -120,6 +120,7 @@ jobs:
             crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
             crates/stead-daemon/tests/messages.rs
+            crates/stead-daemon/tests/model_options.rs
             crates/stead-daemon/tests/needs_you.rs
             crates/stead-daemon/tests/open_items.rs
             crates/stead-daemon/tests/profiles.rs
