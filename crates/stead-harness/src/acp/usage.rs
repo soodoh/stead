@@ -122,6 +122,7 @@ impl Meter {
             output_tokens: usage.output,
             model: usage.model.or(self.model.clone()).unwrap_or_default(),
             cost,
+            speed: None,
         })
     }
 

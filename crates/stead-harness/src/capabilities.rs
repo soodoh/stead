@@ -62,6 +62,9 @@ pub enum Capability {
     SetModel,
     /// Changes the model's effort during a session.
     SetEffort,
+    /// Changes a [model option](crate::model_option) during a session. A live session that offers
+    /// none may lack this.
+    SetModelOption,
     /// Compacts the context on demand.
     Compact,
     /// Takes a new title for the session.

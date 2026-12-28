@@ -49,9 +49,9 @@ run = [
   "bun run check:os-paths",
   "cargo fmt --all --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
-  # Workspace builds unify features, which turns stead-protocol's `test-support` on. A single-package
-  # lib build resolves its features alone, so this lints the shape downstream crates and releases see.
-  "cargo clippy -p stead-protocol --lib --locked -- -D warnings",
+  # Workspace builds unify features, which turns these crates' `test-support` on. A build of only their
+  # libs leaves it off, so this lints the shape downstream crates and releases see.
+  "cargo clippy -p stead-protocol -p stead-harness -p stead-daemon --lib --locked -- -D warnings",
   # Lints macOS-only code on Linux, without waiting for a macOS runner. On a Mac, the first clippy
   # command above covers it.
   # Clippy only type-checks, so it needs no macOS SDK or linker. DOCS_RS makes libghostty-vt-sys

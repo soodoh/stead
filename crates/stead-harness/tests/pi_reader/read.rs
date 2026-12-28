@@ -21,6 +21,7 @@ fn usage(turns: u64) -> EventKind {
             nanos: 560_000 * turns,
             currency: "USD".to_owned(),
         }),
+        speed: None,
     }
 }
 

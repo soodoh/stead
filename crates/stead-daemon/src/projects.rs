@@ -1501,6 +1501,7 @@ mod tests {
             profile: "claude".to_owned(),
             model: None,
             effort: None,
+            model_options: BTreeMap::new(),
             access_level: AccessLevel::FullAccess,
             plan_mode: false,
             parent: None,

@@ -357,7 +357,8 @@ pub struct DefaultModel {
     /// The model, instead of the profile's own default.
     #[serde(default)]
     pub model: Option<String>,
-    /// The model's options, such as `effort`.
+    /// The model's options: `effort`, and the ones that its Harness offers. One that the Harness
+    /// can't have is ignored.
     #[serde(default)]
     pub options: BTreeMap<String, OptionValue>,
 }

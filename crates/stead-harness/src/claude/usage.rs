@@ -179,6 +179,7 @@ impl ClaudeAdapter {
                 nanos,
                 currency: "USD".to_owned(),
             }),
+            speed: None,
         };
         self.emit(None, None, used);
     }

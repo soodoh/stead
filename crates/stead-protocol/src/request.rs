@@ -171,8 +171,9 @@ pub enum RequestBody {
         title: Option<String>,
         /// What it runs on. Steady's settings say what it is where this doesn't, and without
         /// them it is the Claude profile at full access.
+        // Boxed, as `workspace` is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        options: Option<ThreadOptions>,
+        options: Option<Box<ThreadOptions>>,
         /// Where it works. Without this, `threads.default_workspace` decides for a `cwd` in a
         /// Project's own checkout, and a Thread works in any other `cwd` itself.
         // Boxed, so that not every request and frame is as large as one that has it.
@@ -317,8 +318,10 @@ pub enum RequestBody {
     /// Another Harness profile always takes a new process, and the Thread log gets a
     /// [`ProfileChanged`](crate::thread_log::ItemKind::ProfileChanged) item at once. The Harness
     /// session goes on when both profiles have the same Continuation key, and otherwise a
-    /// Handoff starts another. A profile of another Harness drops the model and the effort that
-    /// the request doesn't name, because each Harness has its own.
+    /// Handoff starts another. A profile of another Harness drops the model, the effort and
+    /// the model options that the request doesn't name, because each Harness has its own. One that
+    /// bills another account drops the options of the category `speed`, unless the request names
+    /// one, and the Thread log says so.
     ThreadSetOptions {
         /// The Thread.
         thread_id: ThreadId,
@@ -1089,9 +1092,10 @@ pub enum ErrorCode {
     /// A `profile_sign_in` names a profile whose Harness has no TUI that Steady can start, such as
     /// one that Stead only drives over ACP, or whose sign-in method the Harness doesn't have.
     SignInUnsupported,
-    /// A `thread_create` or `thread_set_options` comes to a model, effort, access level or plan
-    /// mode that the profile's Harness doesn't have. That can be one the Thread has already,
-    /// which a switch to another profile would keep.
+    /// A `thread_create` or `thread_set_options` comes to a model, effort, model option, access
+    /// level or plan mode that the profile's Harness doesn't have. That can be one the Thread has
+    /// already, which a switch to another profile would keep. For a model option, the message lists
+    /// the valid ones.
     UnsupportedOption,
     /// `steady.toml` has changed since the revision that a `settings_edit` or `settings_replace`
     /// is for. Nothing was written, unless Steady stopped just before it could answer: then the

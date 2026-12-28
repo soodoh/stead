@@ -5,13 +5,14 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{ErrorCode, FollowUp, RequestBody, ResponseBody, WithdrawalOutcome};
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
-    QueuedMessage, RunId, Thread, ThreadOptions, ThreadParent, ThreadQueue, ThreadState,
-    WorkspaceStrategy,
+    ModelOption, ModelOptionChoice, ModelOptionValue, QueuedMessage, RunId, Thread, ThreadOptions,
+    ThreadParent, ThreadQueue, ThreadState, WorkspaceStrategy,
 };
 use stead_protocol::thread_log::{
     ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, SubagentId,
@@ -57,18 +58,27 @@ fn thread_options_leave_out_what_they_do_not_choose() {
         profile: Some("work".to_owned()),
         model: Some("opus".to_owned()),
         effort: Some("high".to_owned()),
+        model_options: BTreeMap::from([
+            ("deep".to_owned(), None),
+            ("fast".to_owned(), Some(ModelOptionValue::Switch(true))),
+            (
+                "style".to_owned(),
+                Some(ModelOptionValue::Choice("true".to_owned())),
+            ),
+        ]),
         access_level: Some(AccessLevel::AutoAcceptEdits),
         plan_mode: Some(true),
     };
     let golden = json!({
         "profile": "work", "model": "opus", "effort": "high",
+        "model_options": { "deep": null, "fast": true, "style": "true" },
         "access_level": "auto_accept_edits", "plan_mode": true,
     });
     assert_golden(
         RequestBody::ThreadCreate {
             cwd: "/".to_owned(),
             title: None,
-            options: Some(options.clone()),
+            options: Some(Box::new(options.clone())),
             workspace: None,
         },
         json!({ "type": "thread_create", "cwd": "/", "options": golden }),
@@ -441,6 +451,7 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
         profile: "claude".to_owned(),
         model: Some("opus".to_owned()),
         effort: Some("high".to_owned()),
+        model_options: BTreeMap::from([("fast".to_owned(), ModelOptionValue::Switch(true))]),
         access_level: AccessLevel::Supervised,
         plan_mode: true,
         parent: Some(Box::new(ThreadParent::Delegated {
@@ -456,6 +467,7 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
         "profile": "claude",
         "model": "opus",
         "effort": "high",
+        "model_options": { "fast": true },
         "access_level": "supervised",
         "plan_mode": true,
         "parent": { "type": "delegated", "thread_id": "parent" },
@@ -466,6 +478,7 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
         state: ThreadState::Idle,
         model: None,
         effort: None,
+        model_options: BTreeMap::new(),
         access_level: AccessLevel::FullAccess,
         plan_mode: false,
         parent: None,
@@ -636,6 +649,45 @@ fn approvals_questions_background_work_and_m2_states_match_the_wire() {
         json!({
             "type": "reported",
             "entries": [{ "id": "bg-1", "kind": "monitor", "description": "watch tests" }],
+        }),
+    );
+}
+
+#[test]
+fn a_model_option_is_a_switch_or_a_choice_with_the_value_in_force_once_that_is_known() {
+    let fast = ModelOption {
+        id: "fast".to_owned(),
+        name: "Fast mode".to_owned(),
+        description: "Faster replies that cost more.".to_owned(),
+        category: Some("speed".to_owned()),
+        choices: Vec::new(),
+        value: Some(ModelOptionValue::Switch(false)),
+        held_back: Some("Rate limited.".to_owned()),
+    };
+    assert_golden(
+        fast,
+        json!({
+            "id": "fast", "name": "Fast mode", "description": "Faster replies that cost more.",
+            "category": "speed", "value": false, "held_back": "Rate limited.",
+        }),
+    );
+    let style = ModelOption {
+        id: "style".to_owned(),
+        name: "Style".to_owned(),
+        description: String::new(),
+        category: None,
+        choices: vec![ModelOptionChoice {
+            value: "plain".to_owned(),
+            name: "Plain".to_owned(),
+        }],
+        value: None,
+        held_back: None,
+    };
+    assert_golden(
+        style,
+        json!({
+            "id": "style", "name": "Style", "description": "",
+            "choices": [{ "value": "plain", "name": "Plain" }],
         }),
     );
 }

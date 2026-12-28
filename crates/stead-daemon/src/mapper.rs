@@ -25,7 +25,7 @@ use stead_harness::{
     BackgroundWorkReport as HarnessBackgroundWorkReport, Capabilities, Capability, Command,
     CommandBody, CommandId, ContentBlock, Event, EventKind, HarnessCommand as LiveCommand,
     HarnessCommandKind as LiveCommandKind, MessageId, NativeSessionId, NoticeLevel, PlanContent,
-    ReasoningId, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
+    ReasoningId, ReportedModelOption, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
     TodoItem as HarnessTodoItem, TodoStatus as HarnessTodoStatus, ToolCallId, ToolCallStatus,
     ToolKind, TurnCause as HarnessTurnCause, TurnOutcome, WithdrawalOutcome,
 };
@@ -462,6 +462,9 @@ pub struct StateUpdates {
     /// Live commands/skills advertised by the Harness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<HarnessCommand>>,
+    /// The model options that the Harness says it offers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_options: Option<Vec<ReportedModelOption>>,
     /// Live Background work report, or cleared list on process end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_work: Option<BackgroundWorkReport>,
@@ -496,6 +499,7 @@ impl StateUpdates {
             && self.mode.is_none()
             && self.model.is_none()
             && self.commands.is_none()
+            && self.model_options.is_none()
             && self.background_work.is_none()
             && self.usage_limit.is_none()
             && self.withdrawn.is_empty()
@@ -725,6 +729,12 @@ impl MappingState {
             CommandBody::SetEffort { effort } => self.pending_effort = Some(effort.clone()),
             _ => {}
         }
+    }
+
+    /// Whether the Harness hasn't answered a change to another model yet.
+    fn awaits_model(&self) -> bool {
+        let reported = self.reported_model.as_ref().map(|(model, _)| model);
+        self.pending_model.is_some() && self.pending_model.as_ref() != reported
     }
 
     /// Records that an open approval or question was resolved by Steady, returning its Thread log
@@ -1329,6 +1339,13 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     self.updates.commands = Some(commands.iter().map(wire_command).collect());
                 }
             }
+            EventKind::ModelOptionsChanged { options } => {
+                // Until the Harness has answered a change of model, they are the last model's. The
+                // answer brings the new one's.
+                if self.event.scope.is_none() && !self.state.awaits_model() {
+                    self.updates.model_options = Some(options.clone());
+                }
+            }
             EventKind::BackgroundWorkChanged { report } => {
                 if self.event.scope.is_none() {
                     let report = wire_background_work_report(report);
@@ -1387,6 +1404,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             | EventKind::SessionSwitched { .. }
             | EventKind::ModeChanged { .. }
             | EventKind::ModelChanged { .. }
+            | EventKind::ModelOptionsChanged { .. }
             | EventKind::CommandsChanged { .. }
             | EventKind::BackgroundWorkChanged { .. }
             | EventKind::TitleChanged { .. }

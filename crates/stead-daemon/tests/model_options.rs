@@ -1,0 +1,942 @@
+//! The model options of a Thread, through `stead-client` against a real Steady, with
+//! `stead-fake-harness` as Harnesses that offer some: what is on offer, what a Thread can be set
+//! to, and how its Harness gets it.
+//!
+//! The fake Harnesses `fake` and `fake-launch` declare the switches `fast` (a speed) and `deep`,
+//! and the choices `tier` (a speed, `standard` or `quick`) and `style` (`plain` or `true`). `fake`
+//! takes a change while it runs, and `fake-launch` only at launch. `fake-unknown` is as `fake`, but
+//! declares nothing.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
+
+use common::claude::{FakeClaude, Follower, says, shape};
+use common::{Home, outcome, wait_for};
+use serde_json::{Value, json};
+use stead_client::{Client, RequestId};
+use stead_daemon::database::{Database, MIGRATIONS, WriteTx};
+use stead_daemon::profile::Profiles;
+use stead_daemon::serve::Options;
+use stead_daemon::session::{Requests, SteadyRequests};
+use stead_daemon::threads::{self, NewThread, NewThreadDefaults};
+use stead_fake_harness::{Action, ModelOptionSpec, Scenario, TurnSpec};
+use stead_protocol::Timestamp;
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
+use stead_protocol::server::Principal;
+use stead_protocol::settings::SettingsEdit;
+use stead_protocol::stream::SubscriptionId;
+use stead_protocol::thread::{ModelOptionValue, THREAD_RECORD_KIND, Thread, ThreadOptions};
+use stead_protocol::thread_log::ThreadId;
+
+fn options(home: &Home) -> Options {
+    Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    }
+}
+
+/// Installs the fake Harnesses, with a profile for each: `fake`, `launch` and `unknown`. `twin` is
+/// another of `fake`'s, and `paid` one that bills another account. `threads` goes under
+/// `[threads]`.
+fn install(home: &Home, scenario: &Scenario, threads: &str) -> FakeClaude {
+    let binary = home.claude().with_file_name("fake-harness");
+    let harness = FakeClaude::install_at(&binary, scenario);
+    let binary = binary.display();
+    let profile = |slug: &str, harness: &str, more: &str| {
+        format!("[profiles.{slug}]\nharness = \"{harness}\"\nbinary_path = \"{binary}\"\n{more}\n")
+    };
+    let text = [
+        format!("[threads]\n{threads}\n"),
+        profile("fake", "fake", ""),
+        profile("twin", "fake", ""),
+        profile("paid", "fake", "usage = { account = \"other\" }"),
+        profile("launch", "fake-launch", ""),
+        profile("unknown", "fake-unknown", ""),
+        profile("claude", "claude", ""),
+    ];
+    let config = home.paths().config;
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("steady.toml"), text.concat()).unwrap();
+    harness
+}
+
+/// What the fake Harnesses declare, as a model that has all of it offers it.
+fn all_options() -> Vec<ModelOptionSpec> {
+    vec![
+        ModelOptionSpec::switch("fast").in_category("speed"),
+        ModelOptionSpec::choice("tier", &["standard", "quick"]).in_category("speed"),
+        ModelOptionSpec::switch("deep"),
+        ModelOptionSpec::choice("style", &["plain", "true"]),
+    ]
+}
+
+/// A Harness whose models offer all options, and that says these texts.
+fn offers_all(texts: &[&str]) -> Scenario {
+    let scenario = Scenario::claude().with_model_options("", all_options());
+    let turns = texts.iter().map(|text| says(text));
+    turns.fold(scenario, Scenario::with_turn)
+}
+
+/// A Turn that says it is working, until it is interrupted.
+fn works() -> TurnSpec {
+    says("Working").with_action(Action::wait_for_interrupt())
+}
+
+fn on() -> Option<ModelOptionValue> {
+    Some(ModelOptionValue::Switch(true))
+}
+
+fn text(text: &str) -> Option<ModelOptionValue> {
+    Some(ModelOptionValue::Choice(text.to_owned()))
+}
+
+/// A request for these model options.
+fn set<const N: usize>(options: [(&str, Option<ModelOptionValue>); N]) -> ThreadOptions {
+    let options = options.into_iter();
+    ThreadOptions {
+        model_options: options.map(|(id, value)| (id.to_owned(), value)).collect(),
+        ..ThreadOptions::default()
+    }
+}
+
+/// The same, with a switch to this profile.
+fn on_profile<const N: usize>(
+    slug: &str,
+    options: [(&str, Option<ModelOptionValue>); N],
+) -> ThreadOptions {
+    ThreadOptions {
+        profile: Some(slug.to_owned()),
+        ..set(options)
+    }
+}
+
+fn new_thread(home: &Home, options: ThreadOptions) -> Follower {
+    Follower::of_a_new_thread_with(home.connect().0, Some(options))
+}
+
+/// What `thread` chose, as JSON.
+fn chosen(thread: &Thread) -> Value {
+    json!(thread.model_options)
+}
+
+fn request_new(client: &Client, options: ThreadOptions) -> RequestId {
+    client.request(RequestBody::ThreadCreate {
+        cwd: "/".to_owned(),
+        title: None,
+        options: Some(Box::new(options)),
+        workspace: None,
+    })
+}
+
+/// Why it was refused, which is for an option that the Harness doesn't have.
+fn refusal(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Error(error) => {
+            assert_eq!(error.code, ErrorCode::UnsupportedOption, "{error:?}");
+            error.message
+        }
+        Outcome::Result(result) => panic!("it wasn't refused: {result:?}"),
+    }
+}
+
+/// The Thread's Environment index record.
+struct Record {
+    client: Client,
+    subscription: SubscriptionId,
+    key: ThreadId,
+}
+
+impl Record {
+    fn of(home: &Home, thread: &Follower) -> Self {
+        let client = home.connect().0;
+        let subscription = client.subscribe_environment_index();
+        let key = thread.thread_id.clone();
+        Self {
+            client,
+            subscription,
+            key,
+        }
+    }
+
+    fn get(&self) -> Option<Value> {
+        let (_, records) = self.client.environment_index(self.subscription)?;
+        records.get(THREAD_RECORD_KIND, self.key.as_str()).cloned()
+    }
+
+    /// Each option on offer, as `<id>=<value in force>`, or as `<id>` without one.
+    fn offered(&self) -> Option<Vec<String>> {
+        let record = self.get()?;
+        let options = record["offered_model_options"].as_array().cloned();
+        let options = options.unwrap_or_default().into_iter();
+        let brief = options.map(|option| {
+            let id = option["id"].as_str().unwrap().to_owned();
+            match option.get("value") {
+                Some(value) => format!("{id}={value}"),
+                None => id,
+            }
+        });
+        Some(brief.collect())
+    }
+
+    /// Waits until these are on offer.
+    #[track_caller]
+    fn wait_for(&self, offered: &[&str]) {
+        let mut last = None;
+        let deadline = std::time::Instant::now() + common::PATIENCE;
+        while std::time::Instant::now() < deadline {
+            last = self.offered();
+            if last.as_ref().is_some_and(|last| last == offered) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{offered:?} was never on offer, but {last:?}");
+    }
+}
+
+const DECLARED: [&str; 4] = ["fast", "tier", "deep", "style"];
+const ALL_AT_FIRST: [&str; 4] = [
+    "fast=false",
+    r#"tier="standard""#,
+    "deep=false",
+    r#"style="plain""#,
+];
+
+/// What the Harness was sent, without what its adapter asks by itself.
+fn received(harness: &FakeClaude) -> Vec<String> {
+    let mut received = harness.received();
+    received.retain(|what| what != "get_settings");
+    received
+}
+
+/// The `--model-option`s of a launch.
+fn launched_with(args: &str) -> Vec<String> {
+    let args: Vec<&str> = args.split(' ').collect();
+    let pairs = args.windows(2).filter(|pair| pair[0] == "--model-option");
+    pairs.map(|pair| pair[1].to_owned()).collect()
+}
+
+#[test]
+fn the_index_record_has_what_was_chosen_and_what_is_on_offer() {
+    let home = Home::new();
+    let mut offered = all_options();
+    offered[0].held_back = Some("Rate limited.".to_owned());
+    offered[0].name = "Fast mode".to_owned();
+    offered[0].description = "Costs more.".to_owned();
+    let scenario = Scenario::claude()
+        .with_model_options("", offered)
+        .with_model_options("small", vec![ModelOptionSpec::switch("deep")])
+        .with_turn(says("One"));
+    install(&home, &scenario, "");
+    let steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", [("deep", on())]));
+    let record = Record::of(&home, &thread);
+    // No session has said yet what its model has.
+    record.wait_for(&DECLARED);
+    assert_eq!(
+        record.get().unwrap()["model_options"],
+        json!({"deep": true})
+    );
+
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    record.wait_for(&[
+        "fast=false",
+        r#"tier="standard""#,
+        "deep=true",
+        r#"style="plain""#,
+    ]);
+    let shown = record.get().unwrap()["offered_model_options"].clone();
+    assert_eq!(
+        shown[0],
+        json!({
+            "id": "fast", "name": "Fast mode", "description": "Costs more.",
+            "category": "speed", "value": false, "held_back": "Rate limited.",
+        })
+    );
+    assert_eq!(
+        shown[3]["choices"],
+        json!([{"value": "plain", "name": "plain"}, {"value": "true", "name": "true"}])
+    );
+
+    // Another model has others, and says so once it is in force.
+    thread.set(ThreadOptions {
+        model: Some("small".to_owned()),
+        ..ThreadOptions::default()
+    });
+    record.wait_for(&["deep=true"]);
+    // The report is about the other profile until this one's process has said something.
+    thread.set(on_profile("twin", []));
+    record.wait_for(&DECLARED);
+    // It outlives the process that made it, and Steady.
+    thread.set(on_profile("fake", []));
+    record.wait_for(&["deep=true"]);
+    drop(record);
+    let thread_id = thread.stop_with(steady);
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    Record::of(&home, &thread).wait_for(&["deep=true"]);
+}
+
+#[test]
+fn a_renamed_profile_keeps_what_its_threads_are_offered() {
+    let home = Home::new();
+    let harness = install(&home, &offers_all(&["One"]), "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("twin", []));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    let record = Record::of(&home, &thread);
+    record.wait_for(&ALL_AT_FIRST);
+    let request = thread.client.request(RequestBody::SettingsText);
+    let Outcome::Result(ResponseBody::SettingsText { revision, .. }) =
+        outcome(&thread.client, request)
+    else {
+        panic!("there is no text");
+    };
+    let request = thread.client.request(RequestBody::SettingsEdit {
+        base: revision,
+        edits: vec![SettingsEdit::RenameProfile {
+            from: "twin".to_owned(),
+            to: "job".to_owned(),
+        }],
+    });
+    let edited = outcome(&thread.client, request);
+    assert!(matches!(edited, Outcome::Result(_)), "{edited:?}");
+    assert_eq!(thread.thread().profile, "job");
+    record.wait_for(&ALL_AT_FIRST);
+    thread.set(set([("deep", on())]));
+    record.wait_for(&[
+        "fast=false",
+        r#"tier="standard""#,
+        "deep=true",
+        r#"style="plain""#,
+    ]);
+    assert_eq!(harness.launches().len(), 1);
+}
+
+#[test]
+fn a_request_keeps_the_options_it_does_not_name_and_null_clears_one() {
+    let home = Home::new();
+    install(&home, &offers_all(&[]), "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(
+        &home,
+        on_profile("fake", [("fast", on()), ("style", text("true"))]),
+    );
+    assert_eq!(
+        chosen(&thread.thread()),
+        json!({"fast": true, "style": "true"})
+    );
+    let changed = thread.set(set([("deep", on())]));
+    assert_eq!(
+        chosen(&changed),
+        json!({"deep": true, "fast": true, "style": "true"})
+    );
+    // Nothing is wrong with clearing one that isn't set, or that nobody has.
+    let changed = thread.set(set([("fast", None), ("tier", None), ("gone", None)]));
+    assert_eq!(chosen(&changed), json!({"deep": true, "style": "true"}));
+    // A change of something else leaves them alone.
+    let changed = thread.set(ThreadOptions {
+        effort: Some("high".to_owned()),
+        ..ThreadOptions::default()
+    });
+    assert_eq!(chosen(&changed), json!({"deep": true, "style": "true"}));
+    assert_eq!(thread.thread(), changed);
+}
+
+#[test]
+fn an_option_or_value_that_is_not_on_offer_is_refused_with_the_valid_ones() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_model_options(
+            "",
+            vec![ModelOptionSpec::choice("style", &["plain", "new"])],
+        )
+        .with_turn(says("One"));
+    install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let client = home.connect().0;
+    let refused_new = |options| refusal(outcome(&client, request_new(&client, options)));
+
+    let refused = refused_new(on_profile("fake", [("turbo", on())]));
+    for valid in ["`fast` (true or false)", r#"`style` ("plain", "true")"#] {
+        assert!(refused.contains(valid), "{refused}");
+    }
+    let refused = refused_new(on_profile("fake", [("style", text("fancy"))]));
+    assert!(refused.contains(r#""plain", "true""#), "{refused}");
+    // No real Harness offers any yet.
+    let refused = refused_new(on_profile("claude", [("fast", on())]));
+    assert!(refused.contains("offers no model options"), "{refused}");
+    // The effort has a field of its own, also where nobody knows the options.
+    refused_new(on_profile("unknown", [("effort", text("high"))]));
+    refused_new(on_profile("unknown", [("", on())]));
+
+    // What the session said counts instead of what the adapter declares.
+    let thread = new_thread(&home, on_profile("fake", []));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    Record::of(&home, &thread).wait_for(&[r#"style="plain""#]);
+    let refused = refusal(thread.try_set(set([("fast", on())])));
+    assert!(refused.contains(r#"`style` ("plain", "new")"#), "{refused}");
+    assert!(!refused.contains("true or false"), "{refused}");
+    refusal(thread.try_set(set([("style", text("true"))])));
+    assert_eq!(chosen(&thread.thread()), json!({}));
+    thread.set(set([("style", text("new"))]));
+
+    // It says nothing about another model.
+    let other = |options| ThreadOptions {
+        model: Some("small".to_owned()),
+        ..options
+    };
+    refusal(thread.try_set(other(set([("style", text("new"))]))));
+    assert_eq!(thread.thread().model, None);
+    let changed = thread.set(other(set([("fast", on())])));
+    assert_eq!(chosen(&changed), json!({"fast": true, "style": "new"}));
+}
+
+#[test]
+fn a_value_takes_the_form_that_its_option_has() {
+    let home = Home::new();
+    let harness = install(&home, &offers_all(&["One"]), "");
+    let _steady = home.start(options(&home));
+    // The text sets the switch, and is the value of the choice.
+    let words = [("deep", text("true")), ("style", text("true"))];
+    let thread = new_thread(&home, on_profile("fake", words.clone()));
+    let known = json!({"deep": true, "style": "true"});
+    assert_eq!(chosen(&thread.thread()), known);
+    let changed = thread.set(set([("deep", text("false"))]));
+    assert_eq!(chosen(&changed), json!({"deep": false, "style": "true"}));
+    // A boolean never is one of a choice's values.
+    let refused = refusal(thread.try_set(set([("style", on())])));
+    assert!(refused.contains(r#""plain", "true""#), "{refused}");
+
+    // While nobody knows the options, a value stays as it is.
+    let thread = new_thread(&home, on_profile("unknown", words));
+    let changed = thread.set(set([("other", text("x"))]));
+    assert_eq!(
+        chosen(&changed),
+        json!({"deep": "true", "other": "x", "style": "true"})
+    );
+    Record::of(&home, &thread).wait_for(&[]);
+    thread.set(set([("other", None)]));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    Record::of(&home, &thread).wait_for(&[
+        "fast=false",
+        r#"tier="standard""#,
+        "deep=true",
+        r#"style="true""#,
+    ]);
+    // The session has said that one of them is a switch, and it was set as one.
+    assert_eq!(chosen(&thread.thread()), known);
+    assert_eq!(
+        received(&harness),
+        [
+            "initialize",
+            "set_model_option deep=true",
+            r#"set_model_option style="true""#,
+            "Go",
+        ]
+    );
+}
+
+#[test]
+fn a_harness_that_can_change_an_option_does_so_at_once() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_model_options("", all_options())
+        .with_turn(works())
+        .with_turn(says("Two"));
+    let harness = install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let chosen_first = [("fast", on()), ("tier", text("quick")), ("deep", on())];
+    let thread = new_thread(&home, on_profile("fake", chosen_first));
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    // One that is set already needs no change.
+    thread.set(set([("style", text("true")), ("deep", on())]));
+    // A speed that is cleared goes back to standard.
+    let changed = thread.set(set([("fast", None), ("tier", None)]));
+    assert_eq!(chosen(&changed), json!({"deep": true, "style": "true"}));
+    let record = Record::of(&home, &thread);
+    record.wait_for(&[
+        "fast=false",
+        r#"tier="standard""#,
+        "deep=true",
+        r#"style="true""#,
+    ]);
+    thread.interrupt();
+    thread.wait_for_turns(1);
+    thread.send("Again");
+    thread.wait_for_turns(2);
+    assert_eq!(
+        received(&harness),
+        [
+            // The ones that were chosen before come ahead of the first message.
+            "initialize",
+            "set_model_option deep=true",
+            "set_model_option fast=true",
+            r#"set_model_option tier="quick""#,
+            "Go",
+            r#"set_model_option style="true""#,
+            "set_model_option fast=false",
+            r#"set_model_option tier="standard""#,
+            "interrupt",
+            "Again",
+        ]
+    );
+    assert_eq!(harness.launches().len(), 1);
+}
+
+#[test]
+fn any_other_cleared_option_replaces_the_process_at_the_end_of_the_turn() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_model_options("", all_options())
+        .with_turn(works());
+    let harness = install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", [("deep", on()), ("fast", on())]));
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    harness.script(&offers_all(&["Two"]));
+    thread.set(set([("deep", None)]));
+    thread.send("Queued");
+    assert_eq!(harness.launches().len(), 1);
+    thread.interrupt();
+    thread.wait_for_text("Two");
+    let received = received(&harness);
+    assert_eq!(harness.launches().len(), 2);
+    let second = received.iter().rposition(|it| it == "initialize").unwrap();
+    assert_eq!(
+        received[second..],
+        ["initialize", "set_model_option fast=true", "Queued"]
+    );
+}
+
+#[test]
+fn a_harness_that_takes_options_only_at_launch_gets_them_with_the_next_process() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_model_options("", all_options())
+        .with_turn(works());
+    let harness = install(&home, &scenario, "");
+    let steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("launch", [("fast", on())]));
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    Record::of(&home, &thread).wait_for(&[
+        "fast=true",
+        r#"tier="standard""#,
+        "deep=false",
+        r#"style="plain""#,
+    ]);
+    harness.script(&offers_all(&["Two"]));
+    thread.set(set([("style", text("true"))]));
+    thread.send("Queued");
+    thread.interrupt();
+    thread.wait_for_text("Two");
+    thread.wait_for_turns(2);
+
+    // A speed that is cleared takes a new process too, without the option.
+    harness.script(&offers_all(&["Three", "Four"]));
+    thread.set(set([("fast", None)]));
+    thread.send("Slower");
+    thread.wait_for_turns(3);
+    Record::of(&home, &thread).wait_for(&[
+        "fast=false",
+        r#"tier="standard""#,
+        "deep=false",
+        r#"style="true""#,
+    ]);
+
+    // The same options need no other process, also for the next Steady.
+    let thread_id = thread.stop_with(steady);
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    thread.set(set([("style", text("true"))]));
+    thread.send("More");
+    thread.wait_for_turns(4);
+    let launches = harness.launches();
+    let launched: Vec<_> = launches
+        .iter()
+        .map(|(_, args)| launched_with(args))
+        .collect();
+    assert_eq!(
+        launched,
+        [
+            vec!["fast=true".to_owned()],
+            vec!["fast=true".to_owned(), r#"style="true""#.to_owned()],
+            vec![r#"style="true""#.to_owned()],
+        ]
+    );
+    let sent = received(&harness);
+    assert!(
+        !sent.iter().any(|it| it.starts_with("set_model_option")),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_fresh_session_keeps_the_options() {
+    let home = Home::new();
+    let harness = install(&home, &offers_all(&["One"]), "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", [("fast", on()), ("deep", on())]));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    let record = Record::of(&home, &thread);
+    let in_force = [
+        "fast=true",
+        r#"tier="standard""#,
+        "deep=true",
+        r#"style="plain""#,
+    ];
+    record.wait_for(&in_force);
+    let started = Outcome::Result(ResponseBody::ThreadFreshSessionStarted);
+    assert_eq!(thread.try_fresh_session(), started);
+    assert_eq!(
+        chosen(&thread.thread()),
+        json!({"deep": true, "fast": true})
+    );
+    thread.send("Again");
+    thread.wait_for_turns(2);
+    record.wait_for(&in_force);
+    let sent = received(&harness);
+    let second = sent.iter().rposition(|it| it == "initialize").unwrap();
+    assert_eq!(
+        sent[second..],
+        [
+            "initialize",
+            "set_model_option deep=true",
+            "set_model_option fast=true",
+            "Again"
+        ]
+    );
+}
+
+#[test]
+fn a_switch_keeps_the_options_that_the_new_profile_can_have_and_pay_for() {
+    let home = Home::new();
+    install(&home, &offers_all(&["One"]), "");
+    let _steady = home.start(options(&home));
+    let all = || {
+        [
+            ("fast", on()),
+            ("tier", text("quick")),
+            ("deep", on()),
+            ("style", text("true")),
+        ]
+    };
+    let notices = |thread: &Follower| -> Vec<String> {
+        let items = shape(&thread.items()).into_iter();
+        items.filter(|item| item.starts_with("notice")).collect()
+    };
+    let after_switch = |thread: &Follower, count: usize| {
+        thread.wait_until("the switch", |items| {
+            let switches = shape(items);
+            switches
+                .iter()
+                .filter(|it| it.starts_with("profile"))
+                .count()
+                == count
+        });
+    };
+
+    let thread = new_thread(&home, on_profile("fake", all()));
+    let everything = chosen(&thread.thread());
+    let changed = thread.set(on_profile("twin", []));
+    assert_eq!(chosen(&changed), everything);
+    after_switch(&thread, 1);
+    assert_eq!(notices(&thread), [""; 0]);
+
+    // Nobody agreed to pay for a speed from another account.
+    let changed = thread.set(on_profile("paid", []));
+    assert_eq!(chosen(&changed), json!({"deep": true, "style": "true"}));
+    let items = thread.wait_until("the notice", |items| items.len() >= 3);
+    let last = shape(&items).pop().unwrap();
+    assert!(
+        last.starts_with("notice") && last.contains("`fast`, `tier`"),
+        "{last}"
+    );
+    // They don't come back with the first account.
+    let changed = thread.set(on_profile("fake", []));
+    assert_eq!(chosen(&changed), json!({"deep": true, "style": "true"}));
+    after_switch(&thread, 3);
+    assert_eq!(notices(&thread).len(), 1);
+
+    // Unless the request says so.
+    let thread = new_thread(&home, on_profile("fake", all()));
+    let changed = thread.set(on_profile("paid", [("tier", text("quick"))]));
+    assert_eq!(chosen(&changed), everything);
+    after_switch(&thread, 1);
+    assert_eq!(notices(&thread), [""; 0]);
+    // Another Harness has options of its own.
+    let changed = thread.set(on_profile("launch", []));
+    assert_eq!(chosen(&changed), json!({}));
+    let changed = thread.set(on_profile("fake", [("deep", on())]));
+    assert_eq!(chosen(&changed), json!({"deep": true}));
+    after_switch(&thread, 3);
+    assert_eq!(notices(&thread), [""; 0]);
+}
+
+#[test]
+fn a_change_during_a_pending_switch_waits_for_the_next_process() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_model_options("", all_options())
+        .with_turn(works());
+    let harness = install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", [("fast", on())]));
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    // The running Turn goes on as the profile that it started with.
+    thread.set(on_profile("paid", [("deep", on())]));
+    assert_eq!(received(&harness).len(), 3);
+    // Back on that one, its process gets what has changed since. The speed is gone.
+    let changed = thread.set(on_profile("fake", []));
+    assert_eq!(chosen(&changed), json!({"deep": true}));
+    Record::of(&home, &thread).wait_for(&[
+        "fast=false",
+        r#"tier="standard""#,
+        "deep=true",
+        r#"style="plain""#,
+    ]);
+    assert_eq!(
+        received(&harness),
+        [
+            "initialize",
+            "set_model_option fast=true",
+            "Go",
+            "set_model_option deep=true",
+            "set_model_option fast=false",
+        ]
+    );
+    assert_eq!(harness.launches().len(), 1);
+}
+
+#[test]
+fn an_option_that_nobody_knows_yet_may_be_a_speed_when_another_account_pays() {
+    let home = Home::new();
+    let binary = home.claude().with_file_name("fake-harness");
+    install(&home, &offers_all(&["One"]), "");
+    let config = home.paths().config.join("steady.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let paid = format!(
+        "[profiles.other]\nharness = \"fake-unknown\"\nbinary_path = \"{}\"\n\
+         usage = {{ account = \"other\" }}\n",
+        binary.display()
+    );
+    fs::write(&config, text + &paid).unwrap();
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("unknown", [("deep", on())]));
+    assert_eq!(chosen(&thread.set(on_profile("other", []))), json!({}));
+    // A session has said that this one isn't.
+    let thread = new_thread(
+        &home,
+        on_profile("unknown", [("deep", on()), ("fast", on())]),
+    );
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    Record::of(&home, &thread).wait_for(&[
+        "fast=true",
+        r#"tier="standard""#,
+        "deep=true",
+        r#"style="plain""#,
+    ]);
+    let changed = thread.set(on_profile("other", []));
+    assert_eq!(chosen(&changed), json!({"deep": true}));
+}
+
+#[test]
+fn a_new_thread_gets_the_options_of_the_settings() {
+    let home = Home::new();
+    let default = r#"default_model = { profile = "fake", options = { effort = "high", fast = true, deep = "true", style = "plain" } }"#;
+    let harness = install(&home, &offers_all(&["One"]), default);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    let created = thread.thread();
+    assert_eq!(
+        chosen(&created),
+        json!({"deep": true, "fast": true, "style": "plain"})
+    );
+    assert_eq!(created.effort.as_deref(), Some("high"));
+    assert_eq!(shape(&thread.items()), [""; 0]);
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    assert_eq!(
+        received(&harness)[1..],
+        [
+            "set_model_option deep=true",
+            "set_model_option fast=true",
+            r#"set_model_option style="plain""#,
+            "Go",
+        ]
+    );
+    // What the request names wins, key by key.
+    let named = set([("fast", None), ("style", text("true"))]);
+    let thread = new_thread(&home, named);
+    assert_eq!(
+        chosen(&thread.thread()),
+        json!({"deep": true, "style": "true"})
+    );
+    // They are one profile's.
+    let thread = new_thread(&home, on_profile("twin", []));
+    assert_eq!(chosen(&thread.thread()), json!({}));
+}
+
+#[test]
+fn a_default_that_the_harness_cannot_have_is_left_out_with_a_notice() {
+    let home = Home::new();
+    let default = r#"default_model = { profile = "fake", options = { effort = true, turbo = true, style = true, deep = true } }"#;
+    install(&home, &offers_all(&["One"]), default);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    let created = thread.thread();
+    assert_eq!(chosen(&created), json!({"deep": true}));
+    assert_eq!(created.effort, None);
+    let items = thread.wait_until("the notices", |items| items.len() == 3);
+    for (item, (key, reason)) in shape(&items).iter().zip([
+        ("effort", "text"),
+        ("style", r#""plain", "true""#),
+        ("turbo", "`fast` (true or false)"),
+    ]) {
+        let key = format!("notice: `threads.default_model.options.{key}` is ignored, because ");
+        assert!(item.starts_with(&key) && item.contains(reason), "{item}");
+    }
+    // One that the request names isn't taken from the settings.
+    let named = ThreadOptions {
+        effort: Some("low".to_owned()),
+        ..set([("style", None)])
+    };
+    let thread = new_thread(&home, named);
+    let items = thread.wait_until("the notice", |items| !items.is_empty());
+    assert!(items.len() == 1 && shape(&items)[0].contains("turbo"));
+}
+
+/// Answers as a released Steady does, but starts each Thread as one that nobody watches.
+struct Unwatched;
+
+impl Requests for Unwatched {
+    fn apply(
+        &self,
+        tx: &mut WriteTx<'_>,
+        principal: Principal,
+        body: RequestBody,
+        profiles: &Profiles,
+        repo: Option<&str>,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        match body {
+            RequestBody::ThreadCreate { cwd, options, .. } => {
+                let new = NewThread {
+                    cwd,
+                    options: options.map(|it| *it).unwrap_or_default(),
+                    defaults: NewThreadDefaults::WithoutSpeed,
+                    ..NewThread::default()
+                };
+                threads::create(tx, new, repo, profiles, now)
+            }
+            body => SteadyRequests.apply(tx, principal, body, profiles, repo, now),
+        }
+    }
+
+    fn answer(
+        &self,
+        connection: &rusqlite::Connection,
+        principal: Principal,
+        body: RequestBody,
+    ) -> rusqlite::Result<Outcome> {
+        SteadyRequests.answer(connection, principal, body)
+    }
+}
+
+#[test]
+fn a_thread_that_nobody_watches_gets_no_speed_from_the_settings() {
+    let started_with = |default: &str, options: ThreadOptions| {
+        let home = Home::new();
+        install(&home, &offers_all(&[]), default);
+        let _steady = home.start(Options {
+            requests: Arc::new(Unwatched),
+            ..home.options()
+        });
+        let thread = new_thread(&home, options);
+        let notices = shape(&thread.items());
+        assert_eq!(notices, [""; 0]);
+        let thread = thread.thread();
+        (chosen(&thread), thread.effort)
+    };
+    let default = r#"default_model = { profile = "fake", options = { effort = "high", fast = true, tier = "bogus", deep = true } }"#;
+    let high = Some("high".to_owned());
+    assert_eq!(
+        started_with(default, set([])),
+        (json!({"deep": true}), high.clone())
+    );
+    // It can name one itself.
+    assert_eq!(
+        started_with(default, set([("tier", text("quick"))])),
+        (json!({"deep": true, "tier": "quick"}), high.clone())
+    );
+    // Nobody can say that these don't change the speed.
+    let default = default.replace(r#""fake""#, r#""unknown""#);
+    assert_eq!(started_with(&default, set([])), (json!({}), high));
+}
+
+#[test]
+fn what_an_older_steady_kept_still_loads() {
+    let home = Home::new();
+    let harness = install(&home, &offers_all(&["One", "Two"]), "");
+    let steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", []));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    let thread_id = thread.stop_with(steady);
+
+    // As it was before: no options in what the process runs with, or anywhere else.
+    let paths = home.paths();
+    let open = || {
+        let start = Timestamp::from_unix_millis(0).unwrap();
+        let (path, note) = (paths.database(), paths.progress_note());
+        Database::open(&path, &note, MIGRATIONS, start, |_| ())
+    };
+    let database = wait_for("the database", || open().ok());
+    let runs_with = |id: ThreadId| {
+        move |connection: &_| {
+            let query = "SELECT runs_with FROM harness_sessions WHERE thread_id = ?1";
+            rusqlite_text(connection, query, id.as_str())
+        }
+    };
+    let kept = database.read(runs_with(thread_id.clone())).unwrap();
+    let kept: BTreeMap<String, Value> = serde_json::from_str(&kept).unwrap();
+    assert!(!kept.contains_key("model_options"), "{kept:?}");
+    let id = thread_id.clone();
+    database
+        .write(move |tx| {
+            let clear = "UPDATE harness_sessions SET model_options = NULL WHERE thread_id = ?1";
+            tx.execute(clear, [id.as_str()])
+        })
+        .unwrap();
+    drop(database);
+
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    Record::of(&home, &thread).wait_for(&DECLARED);
+    thread.send("Again");
+    thread.wait_for_turns(2);
+    // The process went on.
+    assert_eq!(harness.launches().len(), 1);
+}
+
+/// The text that `query` finds for `id`.
+fn rusqlite_text(
+    connection: &rusqlite::Connection,
+    query: &str,
+    id: &str,
+) -> rusqlite::Result<String> {
+    connection.query_row(query, [id], |row| row.get(0))
+}
