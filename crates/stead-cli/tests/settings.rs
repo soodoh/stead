@@ -1642,3 +1642,63 @@ fn a_boolean_whose_value_is_not_known_is_chosen() {
     let expected = set(SettingsScope::Environment, &["keep_awake"], json!(false));
     assert_eq!(steady.edits(), [[expected]]);
 }
+
+#[test]
+fn an_old_name_beside_something_that_is_no_table_still_shows() {
+    // Steady refuses each of these, and the View is where they can be mended.
+    let environment = "archive = false\n[settle]\nafter_days = 3\n";
+    let project = "[projects.'/work/stead']\narchive = false\nsettle.after_days = 3\n";
+    for text in [environment, project] {
+        let steady = Steady::new(text);
+        let status = json!({ "file": "steady.toml", "message": "`archive` has to be a table" });
+        steady
+            .fake
+            .upsert_index_record("settings_status", "steady.toml", status);
+        for tab in ["environment", "project", "profiles"] {
+            let driver = start(&steady, tab);
+            assert_shows(&driver, "`archive` has to be a table");
+        }
+        let mut driver = start(&steady, "environment");
+        go_to(&mut driver, "after_days");
+        assert!(line(&driver, "after_days").contains("default"));
+        steady.write("[settle]\nafter_days = 3\n");
+        steady
+            .fake
+            .delete_index_record("settings_status", "steady.toml");
+        driver.wait_for(is_change);
+        driver.wait_for(is_answer);
+        assert!(line(&driver, "after_days").contains("3 · Environment"));
+    }
+}
+
+#[test]
+fn a_conflict_with_a_file_that_is_not_toml_names_no_value() {
+    let steady = Steady::new("[archive]\nafter_days = 3\n");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "after_days");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "0");
+    steady.write("[archive]\nafter_days = 5\n[worktree\n");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    assert_shows(&driver, "Mend it, then save again.");
+    assert_hides(&driver, "It says");
+    assert_shows(&driver, "› 30");
+    // Mended, it says what is there before anything is written over it.
+    steady.write("[archive]\nafter_days = 5\n");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    assert_shows(&driver, "It says 5 now.");
+
+    let mut driver = start_with(&steady, "conversation", CONFIG);
+    go_to(&mut driver, "output_lines");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "0");
+    let changed = CONFIG.replace("output_lines = 8", "output_lines = 2") + "[tabs\n";
+    driver.write_config_unnoticed(&changed);
+    driver.key(KeyCode::Enter);
+    assert_eq!(driver.saved_config(), changed, "nothing is written");
+    assert_shows(&driver, "Mend it, then save again.");
+    assert_hides(&driver, "It says");
+    assert_shows(&driver, "› 80");
+}

@@ -144,6 +144,8 @@ struct DeviceFile {
     /// What the file has itself, also when it is refused: an edit is made to that. Of a version that
     /// isn't TOML, which can't be edited, it is what the one before had.
     own: Json,
+    /// Whether this version is TOML, so that `own` is what it has.
+    is_toml: bool,
     /// Every setting as it shows: what is in force, or while the file is refused, what it has over
     /// the defaults.
     all: Json,
@@ -156,6 +158,8 @@ struct SteadysFile {
     text: String,
     /// What the last version that is TOML has.
     own: Json,
+    /// Whether this version is, so that `own` is what it has.
+    is_toml: bool,
     /// Whether `revision` is from an edit whose text hasn't come yet.
     is_behind: bool,
 }
@@ -222,6 +226,7 @@ impl Default for Settings {
             device: DeviceFile {
                 revision: Revision::MISSING,
                 own: json!({}),
+                is_toml: true,
                 all: as_json(&Config::default()),
             },
             schema: None,
@@ -313,11 +318,13 @@ impl SteadysFile {
             projects.for_each(|(_, project)| rename(project));
             own
         });
+        let is_toml = own.is_some();
         let own = own.or_else(|| Some(before?.own.clone()));
         Self {
             revision,
             text,
             own: own.unwrap_or_else(|| json!({})),
+            is_toml,
             is_behind: false,
         }
     }
@@ -333,13 +340,20 @@ impl SteadysFile {
     }
 }
 
-/// Gives the keys of `table` that have an old name their new one, unless that is there too.
+/// Gives the keys of `table` that have an old name their new one, unless that is there too. As in
+/// Steady, it does nothing when something else is where the new one's table would be. Such a file
+/// is refused, but still shows.
 fn rename(table: &mut Json) {
     for (old, new) in RENAMED {
         let value = lookup_json(table, &old.map(str::to_owned)).cloned();
         let is_there = lookup_json(table, &new.map(str::to_owned)).is_some();
-        if let Some(value) = value.filter(|_| !is_there) {
-            table[new[0]][new[1]] = value;
+        let Some(value) = value.filter(|_| !is_there) else {
+            continue;
+        };
+        let outer = table.as_object_mut();
+        let inner = outer.map(|it| it.entry(new[0]).or_insert_with(|| json!({})));
+        if let Some(inner) = inner.and_then(Json::as_object_mut) {
+            inner.insert(new[1].to_owned(), value);
         }
     }
 }
@@ -443,9 +457,9 @@ impl App {
     pub(super) fn device_settings_changed(&mut self, text: &str, revision: Revision) {
         let settings = &mut self.settings;
         settings.device.revision = revision;
-        if revision != Revision::UNREADABLE
-            && let Some(own) = parse(text)
-        {
+        let own = parse(text).filter(|_| revision != Revision::UNREADABLE);
+        settings.device.is_toml = own.is_some();
+        if let Some(own) = own {
             settings.device.all = if self.config_error.is_none() {
                 as_json(&self.loaded.config)
             } else {

@@ -230,6 +230,15 @@ impl Settings {
         }
     }
 
+    /// Whether the version of the file that an edit in `scope` is for is TOML. If it isn't, what
+    /// [`own`](Self::own) gives is from the one before.
+    fn is_toml(&self, scope: &Scope) -> bool {
+        match scope {
+            Scope::Device => self.device.is_toml,
+            _ => self.steadys.as_ref().is_some_and(|it| it.is_toml),
+        }
+    }
+
     /// Whether what the file has for `scope` is still being asked for after an edit. Until then, a
     /// list or a table can't be built again from it without losing that edit.
     fn is_behind(&self, scope: &Scope) -> bool {
@@ -1030,14 +1039,20 @@ impl App {
                     }
                 },
             );
+        let file = scope.file();
+        let message = if self.settings.is_toml(&scope) {
+            let now = now.unwrap_or_default();
+            format!("{file} has changed since you opened this.{now} Save again to put yours in.")
+        } else {
+            format!(
+                "{file} has changed since you opened this, and it isn't valid TOML now. Mend it, \
+                 then save again."
+            )
+        };
         let base = self.settings.base(&scope);
         if let Some(Popup::Form(form)) = &mut self.popup {
             form.base = base;
-            form.message = Some(format!(
-                "{} has changed since you opened this.{} Save again to put yours in.",
-                scope.file(),
-                now.unwrap_or_default()
-            ));
+            form.message = Some(message);
             self.changed = true;
         }
     }
