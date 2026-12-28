@@ -213,12 +213,15 @@ fn a_turn_the_harness_finished_before_it_exited_stays_finished() {
     let claude = FakeClaude::install(&home, &scenario);
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
-    // Each message races the exit of the process that answered the last one.
+    // Wait for each process to finish exiting before sending the next message, so Steady
+    // ingests the exit instead of writing the next prompt into a dying process's stdin pipe
+    // (input recorded as written is never replayed).
     for turn in 1..=8 {
         thread.send(&format!("Message {turn}"));
         let items = thread.wait_for_turns(turn);
         assert_eq!(items.len(), turn * 5, "{:#?}", shape(&items));
         assert_eq!(outcomes(&items)[turn - 1], TurnOutcome::Completed);
+        home.wait_for_no_process();
     }
     let received = claude.received();
     let prompts: Vec<_> = received
