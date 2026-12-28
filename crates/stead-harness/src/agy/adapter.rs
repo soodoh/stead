@@ -160,6 +160,120 @@ struct ChildPollState {
     /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, recipient)`.
     #[serde(default)]
     child_transcript_send_calls: BTreeMap<ToolCallId, (NativeSessionId, NativeSessionId)>,
+    /// Single-poll scratch state, cleared before committing `self.child_poll = next`.
+    #[serde(skip)]
+    scratch: PollScratch,
+}
+
+/// Per-poll scratch state kept on [`ChildPollState`] during [`AgyAdapter::poll`] and cleared in
+/// one place before committing.
+#[derive(Debug, Clone, Default)]
+struct PollScratch {
+    /// The Subagents that the parent messaged and whose start the same poll reads, from another
+    /// Subagent's transcript.
+    messaged_with_start: BTreeMap<NativeSessionId, RunCount>,
+    /// The Subagents that a `kill` of the parent named and that it hasn't messaged since, as far
+    /// as the current poll has read. Agy lets no message resume those, so a message to one, or to
+    /// one that it started, is from before the kill.
+    killed_by_name: BTreeSet<NativeSessionId>,
+    /// Subagents started or resumed after the latest whole-session stop (`kill_all` or an
+    /// interrupted Turn) in this poll, when such a stop occurred.
+    resumed_after_stop_all: Option<BTreeSet<NativeSessionId>>,
+}
+
+impl PollScratch {
+    fn note_stop_all(&mut self) {
+        self.resumed_after_stop_all = Some(BTreeSet::new());
+    }
+
+    /// Records the Subagents that a successful `call` of the parent stops.
+    fn note_parent_stop(&mut self, call: &SubagentCall) {
+        match call.stops() {
+            Some(StopTarget::All) => self.note_stop_all(),
+            Some(StopTarget::Ids(ids)) => {
+                self.killed_by_name
+                    .extend(ids.into_iter().map(NativeSessionId::new));
+            }
+            None => {}
+        }
+    }
+
+    fn note_resumed(&mut self, id: &NativeSessionId) {
+        self.killed_by_name.remove(id);
+        if let Some(resumed) = &mut self.resumed_after_stop_all {
+            resumed.insert(id.clone());
+        }
+    }
+
+    fn note_started_by_child(&mut self, parent: &NativeSessionId, child: &NativeSessionId) {
+        if let Some(resumed) = &mut self.resumed_after_stop_all
+            && resumed.contains(parent)
+        {
+            resumed.insert(child.clone());
+        }
+    }
+
+    fn note_unread_live_step(&mut self, step: &LiveStep) {
+        if let Some(live) = step.call.as_ref().filter(|live| live.succeeded) {
+            self.note_parent_stop(&live.call);
+            if let Some(id) = &live.started {
+                self.note_resumed(id);
+            }
+            if let Some(id) = live.call.recipient() {
+                self.note_resumed(&NativeSessionId::new(id));
+            }
+        } else if step.is_interrupt() {
+            self.note_stop_all();
+        }
+    }
+
+    fn is_unresumed_after_stop_all(&self, id: &NativeSessionId) -> bool {
+        self.resumed_after_stop_all
+            .as_ref()
+            .is_some_and(|resumed| !resumed.contains(id))
+    }
+}
+
+/// How many runs of a Subagent one poll reads of, and how many answers. The parent's messages to it
+/// are in another transcript than its answers, with only times in whole seconds to order them by,
+/// so counting tells whether the last run has ended.
+#[derive(Debug, Clone, Default)]
+struct RunCount {
+    begun: usize,
+    answered: usize,
+    /// Whether the transcript that holds the answers has a start or message after the last one. A
+    /// further message there begins no other run.
+    is_awaited: bool,
+}
+
+impl RunCount {
+    /// Counts a message from the parent, whose order with the answers is unknown.
+    fn begin_from_parent(&mut self) {
+        self.begun += 1;
+    }
+
+    /// Counts a start or message in the transcript that holds the answers.
+    fn begin_in_order(&mut self) {
+        if !self.is_awaited {
+            self.begun += 1;
+        }
+        self.is_awaited = true;
+    }
+
+    /// Counts a message there that came after a stop, which ended every run before it.
+    fn begin_after_stop(&mut self) {
+        self.begun = self.answered + 1;
+        self.is_awaited = true;
+    }
+
+    fn answer(&mut self) {
+        self.answered += 1;
+        self.is_awaited = false;
+    }
+
+    fn is_over(&self) -> bool {
+        self.answered >= self.begun
+    }
 }
 
 /// The tools with which agy starts, messages and stops Subagents.
@@ -510,7 +624,95 @@ impl ChildPollState {
             }
             self.running_subagents.insert(id.clone());
         }
+        self.scratch.note_resumed(&id);
+        if let Some(count) = self.scratch.messaged_with_start.get_mut(&id) {
+            count.begin_from_parent();
+        }
         self.transcript_running.insert(id);
+    }
+
+    /// Whether a `kill` of the parent named `id` or one that it descends from.
+    fn is_killed_or_under(&self, id: &NativeSessionId) -> bool {
+        let is_killed = |id: &NativeSessionId| self.scratch.killed_by_name.contains(id);
+        is_killed(id) || has_ancestor(id, &self.subagent_parents, is_killed)
+    }
+
+    /// Applies parent stops and resumes still in [`unread_live`](Self::unread_live) to the
+    /// per-poll scratch state so child transcripts never treat pre-stop messages as resumes.
+    fn note_unread_live_stops(&mut self) {
+        for step in &self.unread_live {
+            self.scratch.note_unread_live_step(step);
+        }
+    }
+
+    /// Records as started every Subagent that the parent messaged, according to live output or
+    /// `parent_read`, and whose start is still unread in another Subagent's transcript. The poll
+    /// reads that transcript after the parent's, but a message begins a run only of a Subagent
+    /// that has started.
+    ///
+    /// Returns what it read of each transcript. The poll must use that instead of reading again,
+    /// so that it emits every start recorded here.
+    fn register_messaged_starts(
+        &mut self,
+        reader: &AgyReader,
+        parent: &NativeSessionId,
+        parent_read: &[SessionEvent],
+    ) -> BTreeMap<NativeSessionId, Vec<SessionEvent>> {
+        let mut own = BTreeSet::new();
+        let resumed = self.unread_live.iter().filter_map(LiveStep::resumed);
+        let mut messaged: BTreeSet<NativeSessionId> = resumed.map(NativeSessionId::new).collect();
+        for SessionEvent { event, .. } in parent_read {
+            match &event.kind {
+                EventKind::SubagentStarted { subagent, .. } => {
+                    own.insert(NativeSessionId::new(subagent.as_str()));
+                }
+                EventKind::ToolCallStarted {
+                    tool_name, input, ..
+                } => {
+                    let call = SubagentCall::new(tool_name, input);
+                    let recipient = call.as_ref().and_then(SubagentCall::recipient);
+                    messaged.extend(recipient.map(NativeSessionId::new));
+                }
+                _ => {}
+            }
+        }
+        messaged.retain(|id| !own.contains(id) && !self.started_subagents.contains(id));
+        let mut reads = BTreeMap::new();
+        if messaged.is_empty() {
+            return reads;
+        }
+        // The poll can skip one that the parent started until it has read that start.
+        let is_readable = |id: &&NativeSessionId| {
+            self.subagent_parents.get(*id) != Some(parent) || self.started_subagents.contains(*id)
+        };
+        let known = self.active_subagents.iter().filter(is_readable);
+        let mut queue: VecDeque<NativeSessionId> = known.chain(&own).cloned().collect();
+        while let Some(conversation) = queue.pop_front() {
+            if conversation == *parent || reads.contains_key(&conversation) {
+                continue;
+            }
+            // The poll reads it again and handles the error.
+            let after = self.subagent_cursors.get(&conversation);
+            let Ok(read) = reader.read(&conversation, after) else {
+                continue;
+            };
+            for SessionEvent { event, .. } in &read {
+                if let EventKind::SubagentStarted { subagent, .. } = &event.kind {
+                    let id = NativeSessionId::new(subagent.as_str());
+                    self.subagent_parents
+                        .insert(id.clone(), conversation.clone());
+                    if messaged.contains(&id) {
+                        self.started_subagents.insert(id.clone());
+                        self.scratch
+                            .messaged_with_start
+                            .insert(id.clone(), RunCount::default());
+                    }
+                    queue.push_back(id);
+                }
+            }
+            reads.insert(conversation, read);
+        }
+        reads
     }
 
     /// Whether Steady was told that `id` stopped, at a step that the transcript hasn't reached.
@@ -542,7 +744,14 @@ impl ChildPollState {
             }
         }
         step.apply_to(&mut self.stopped_subagents);
+        if let Some(live) = step.call.as_ref().filter(|live| live.succeeded) {
+            self.scratch.note_parent_stop(&live.call);
+            if let Some(id) = &live.started {
+                self.scratch.note_resumed(id);
+            }
+        }
         if step.is_interrupt() {
+            self.scratch.note_stop_all();
             self.interrupted_subagents
                 .extend(step.stopped.iter().cloned());
         }
@@ -823,9 +1032,12 @@ impl AgyAdapter {
         // after. What their own parents' transcripts say about the same run must not report it
         // again.
         let mut stopped_by_parent: BTreeSet<NativeSessionId> = BTreeSet::new();
+        // Those whose stop another Subagent's transcript told of in this poll.
+        let mut stopped_by_child: BTreeSet<NativeSessionId> = BTreeSet::new();
         let mut killed_descendants: Vec<NativeSessionId> = Vec::new();
         let mut first_error: Option<ReaderError> = None;
         let mut is_start_pending = false;
+        let mut early_reads = BTreeMap::new();
         loop {
             if queue.is_empty() {
                 let remaining: BTreeSet<NativeSessionId> = next
@@ -894,6 +1106,7 @@ impl AgyAdapter {
                 let mut open_calls = BTreeMap::new();
                 match reader.read(&parent, next.parent_cursor.as_ref()) {
                     Ok(read) => {
+                        early_reads = next.register_messaged_starts(reader, &parent, &read);
                         for step in read.chunk_by(|a, b| a.event.anchor == b.event.anchor) {
                             if !live_ended && !next.live_reported(step, &open_calls) {
                                 return Ok(Vec::new());
@@ -925,12 +1138,14 @@ impl AgyAdapter {
                                             );
                                             if live_call.is_none()
                                                 && *status == ToolCallStatus::Completed
-                                                && let Some(recipient) = call.recipient()
                                             {
-                                                let id = NativeSessionId::new(recipient);
-                                                next.stopped_subagents.remove(&id);
-                                                if next.started_subagents.contains(&id) {
-                                                    next.begin_run(id);
+                                                next.scratch.note_parent_stop(&call);
+                                                if let Some(recipient) = call.recipient() {
+                                                    let id = NativeSessionId::new(recipient);
+                                                    next.stopped_subagents.remove(&id);
+                                                    if next.started_subagents.contains(&id) {
+                                                        next.begin_run(id);
+                                                    }
                                                 }
                                             }
                                         }
@@ -1002,7 +1217,21 @@ impl AgyAdapter {
                                                     })
                                                     .collect();
                                                 next.drop_stopped_nested(&nested);
-                                                killed_descendants.extend(nested);
+                                                // This poll still has to emit the start and the
+                                                // earlier answers of some, and then their stop.
+                                                let (mut unread, read): (Vec<_>, Vec<_>) =
+                                                    nested.into_iter().partition(|id| {
+                                                        next.scratch
+                                                            .messaged_with_start
+                                                            .contains_key(id)
+                                                    });
+                                                sort_deepest_first(
+                                                    &mut unread,
+                                                    &next.subagent_parents,
+                                                );
+                                                parent_finished
+                                                    .extend(unread.iter().map(stopped_event));
+                                                killed_descendants.extend(read);
                                                 next.transcript_running.remove(&id);
                                                 parent_finished.push(stopped_event(&id));
                                             }
@@ -1059,19 +1288,11 @@ impl AgyAdapter {
                     next.reach_through(last, &mut parent_finished);
                 }
                 next.reach_interrupts(&mut parent_finished);
+                next.note_unread_live_stops();
                 // Their unpolled descendants were stopped with them.
                 stopped_in_poll.extend(next.suppress_nested_completed.iter().cloned());
                 stopped_in_poll.extend(next.stopped_live());
-                stopped_by_parent.extend(parent_finished.iter().filter_map(
-                    |event| match &event.kind {
-                        EventKind::SubagentFinished {
-                            subagent,
-                            outcome: SubagentOutcome::Stopped,
-                            ..
-                        } => Some(NativeSessionId::new(subagent.as_str())),
-                        _ => None,
-                    },
-                ));
+                stopped_by_parent.extend(parent_finished.iter().filter_map(stopped_subagent));
                 stopped_by_parent.retain(|id| !next.transcript_running.contains(id));
                 if !parent_finished.is_empty() {
                     deferred_finished.push(parent_finished);
@@ -1085,7 +1306,10 @@ impl AgyAdapter {
             }
             next.active_subagents.insert(conversation.clone());
             let after = next.subagent_cursors.get(&conversation);
-            let read = match reader.read(&conversation, after) {
+            let read = early_reads
+                .remove(&conversation)
+                .map_or_else(|| reader.read(&conversation, after), Ok);
+            let read = match read {
                 Ok(read) => read,
                 Err(
                     ReaderError::Flagged(FlagReason::MissingTranscript)
@@ -1097,6 +1321,7 @@ impl AgyAdapter {
                 }
             };
             let mut child_finished = Vec::new();
+            let mut restore_suppressed = Vec::new();
             for session_event in read {
                 if let Some(anchor) = session_event.event.anchor.clone() {
                     next.subagent_cursors.insert(conversation.clone(), anchor);
@@ -1123,21 +1348,56 @@ impl AgyAdapter {
                             next.child_transcript_send_calls.remove(call_id)
                             && *status == ToolCallStatus::Completed
                             && next.subagent_parents.get(&recipient) == Some(&sender)
-                            && !next.is_stopped_or_under(&sender, &stopped_in_poll)
                         {
-                            next.suppress_nested_completed.remove(&recipient);
-                            // A stop still in `unread_live` applies again once it is reached.
-                            next.stopped_subagents.remove(&recipient);
-                            stopped_in_poll.remove(&recipient);
-                            stopped_by_parent.remove(&recipient);
-                            next.running_nested.insert(recipient);
+                            let is_sender_stopped =
+                                next.is_stopped_or_under(&sender, &stopped_in_poll);
+                            let is_pre_stop = is_sender_stopped
+                                || next.is_killed_or_under(&recipient)
+                                || next.scratch.is_unresumed_after_stop_all(&sender);
+                            let is_after_stop =
+                                !is_pre_stop && stopped_by_parent.contains(&recipient);
+                            if let Some(count) =
+                                next.scratch.messaged_with_start.get_mut(&recipient)
+                            {
+                                if is_after_stop {
+                                    count.begin_after_stop();
+                                } else {
+                                    count.begin_in_order();
+                                }
+                            }
+                            if !is_sender_stopped {
+                                let was_suppressed =
+                                    next.suppress_nested_completed.remove(&recipient);
+                                if was_suppressed && is_pre_stop {
+                                    // The poll can still read pre-stop answers from this
+                                    // transcript, then restore suppression so later polls still
+                                    // see the stop.
+                                    restore_suppressed.push(recipient.clone());
+                                }
+                            }
+                            if !is_pre_stop {
+                                // A stop still in `unread_live` applies again once it is reached.
+                                next.stopped_subagents.remove(&recipient);
+                                stopped_in_poll.remove(&recipient);
+                                stopped_by_parent.remove(&recipient);
+                                stopped_by_child.remove(&recipient);
+                                next.scratch.note_resumed(&recipient);
+                                next.running_nested.insert(recipient);
+                            }
                         }
                     }
                     EventKind::SubagentStarted { subagent, .. } => {
                         let id = NativeSessionId::new(subagent.as_str());
                         next.register_child(id.clone(), &conversation, &mut visited, &mut queue);
                         next.suppress_nested_completed.remove(&id);
-                        stopped_in_poll.remove(&id);
+                        if let Some(count) = next.scratch.messaged_with_start.get_mut(&id) {
+                            count.begin_in_order();
+                        }
+                        // The parent can only have stopped it after this.
+                        if !stopped_by_parent.contains(&id) {
+                            stopped_in_poll.remove(&id);
+                        }
+                        next.scratch.note_started_by_child(&conversation, &id);
                         next.started_subagents.insert(id.clone());
                         next.running_nested.insert(id);
                     }
@@ -1147,14 +1407,23 @@ impl AgyAdapter {
                         let id = NativeSessionId::new(subagent.as_str());
                         next.register_child(id.clone(), &conversation, &mut visited, &mut queue);
                         next.running_nested.remove(&id);
-                        next.transcript_running.remove(&id);
+                        // For those in it, the count tells at the end of the poll.
+                        if !next.scratch.messaged_with_start.contains_key(&id) {
+                            next.transcript_running.remove(&id);
+                        }
                         if next.suppress_nested_completed.contains(&id) {
                             continue;
+                        }
+                        if *outcome != SubagentOutcome::Stopped
+                            && let Some(count) = next.scratch.messaged_with_start.get_mut(&id)
+                        {
+                            count.answer();
                         }
                         if *outcome == SubagentOutcome::Stopped {
                             next.end_resumed_under(&id);
                             next.drop_stopped_nested(std::slice::from_ref(&id));
                             stopped_in_poll.insert(id.clone());
+                            stopped_by_child.insert(id.clone());
                             if stopped_by_parent.contains(&id) {
                                 continue;
                             }
@@ -1168,6 +1437,7 @@ impl AgyAdapter {
                     events.push(session_event.event);
                 }
             }
+            next.suppress_nested_completed.extend(restore_suppressed);
             if !child_finished.is_empty() {
                 deferred_finished.push(child_finished);
             }
@@ -1175,6 +1445,42 @@ impl AgyAdapter {
         // What the children did can come after parent steps that this poll hasn't seen.
         if !live_ended && parent_end() != end_before {
             return Ok(Vec::new());
+        }
+        let scratch = std::mem::take(&mut next.scratch);
+        let mut under_stopped = Vec::new();
+        for (id, count) in scratch.messaged_with_start {
+            if count.is_over() {
+                next.running_subagents.remove(&id);
+                next.transcript_running.remove(&id);
+                // A stopped Subagent sends nothing, so a stop came only after its last run.
+                for finished in &mut deferred_finished {
+                    finished.retain(|event| *event != stopped_event(&id));
+                }
+            } else if next.transcript_running.contains(&id)
+                && next.is_under_stopped(&id, &stopped_by_child)
+            {
+                under_stopped.push(id);
+            }
+        }
+        for id in &under_stopped {
+            next.running_nested.remove(id);
+        }
+        next.drop_stopped_nested(&under_stopped);
+        sort_deepest_first(&mut under_stopped, &next.subagent_parents);
+        for id in under_stopped {
+            // After its own answers, which are in a deeper transcript than the stop above it.
+            let stop = deferred_finished.iter_mut().rev().find_map(|finished| {
+                let parents = &next.subagent_parents;
+                let position = finished.iter().position(|event| {
+                    stopped_subagent(event)
+                        .is_some_and(|stopped| has_ancestor(&id, parents, |by| *by == stopped))
+                })?;
+                Some((finished, position))
+            });
+            match stop {
+                Some((finished, position)) => finished.insert(position, stopped_event(&id)),
+                None => deferred_finished.insert(0, vec![stopped_event(&id)]),
+            }
         }
         let told: Vec<NativeSessionId> = next
             .running_nested
@@ -1371,6 +1677,18 @@ fn stopped_event(subagent: &NativeSessionId) -> Event {
         outcome: SubagentOutcome::Stopped,
         result: None,
     })
+}
+
+/// The Subagent that `event` reports as stopped.
+fn stopped_subagent(event: &Event) -> Option<NativeSessionId> {
+    match &event.kind {
+        EventKind::SubagentFinished {
+            subagent,
+            outcome: SubagentOutcome::Stopped,
+            ..
+        } => Some(NativeSessionId::new(subagent.as_str())),
+        _ => None,
+    }
 }
 
 fn stopped(subagent: &NativeSessionId) -> AdapterOutput {
