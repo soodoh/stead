@@ -1619,7 +1619,8 @@ fn database_migration_from_before_projects_preserves_threads_and_found_by_root_p
         let db = Database::open(
             &paths.database(),
             &paths.progress_note(),
-            &MIGRATIONS[..MIGRATIONS.len() - 1],
+            // Migration 8 adds `projects`.
+            &MIGRATIONS[..7],
             Timestamp::from_unix_millis(0).unwrap(),
             |_| (),
         )
@@ -1652,6 +1653,10 @@ fn database_migration_from_before_projects_preserves_threads_and_found_by_root_p
             |_| (),
         )
         .unwrap();
+        assert!(
+            paths.data.join("steady.db.bak-7").exists(),
+            "Steady should migrate from version 7 and run migration 8"
+        );
         let project = root_project.clone();
         db.write(move |tx| {
             db_projects::create(tx, &project, Timestamp::from_unix_millis(1).unwrap())
