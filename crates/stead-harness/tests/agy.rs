@@ -9428,6 +9428,357 @@ fn a_nested_subagent_started_after_an_in_poll_interrupt_tracks_parent_messages_c
 }
 
 #[test]
+fn a_child_kill_after_an_in_poll_interrupt_is_not_dropped_when_the_earlier_stop_was_idle() {
+    let m1 = json!({ "Recipient": "nested", "Message": "M1" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+
+    for started_with_message in [false, true] {
+        for end_stop in LiveStop::ALL {
+            let case =
+                format!("started_with_message={started_with_message}, end_stop={end_stop:?}");
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = if started_with_message {
+                session_with_unread_start(&temp, &["Init"])
+            } else {
+                session_with_nested(&temp, false)
+            };
+
+            if started_with_message {
+                send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+            } else {
+                append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+                feed_live_text(&mut adapter, "parent", 4);
+            }
+            append_steps(&temp, "child", &[message_step("nested", "A1")]);
+            let live_i1: &[&str] = if started_with_message {
+                &[]
+            } else {
+                &["child stopped"]
+            };
+            assert_eq!(
+                LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+                live_i1,
+                "{case}"
+            );
+
+            let next = resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", None);
+            append_steps(
+                &temp,
+                "child",
+                &tool_steps("manage_subagents", &kill_nested, "Killed."),
+            );
+            let live_end: &[&str] = if started_with_message {
+                &[]
+            } else {
+                &["child stopped"]
+            };
+            assert_eq!(
+                feed_trailing_stop(&mut adapter, end_stop, next),
+                live_end,
+                "{case}"
+            );
+
+            let expected_poll_1: &[&str] = match (started_with_message, end_stop) {
+                (true, LiveStop::Interrupt) => &[
+                    "child started",
+                    "nested started",
+                    "nested completed: Init",
+                    "nested completed: A1",
+                    "nested stopped",
+                    "child stopped",
+                    "child stopped",
+                ],
+                (true, LiveStop::Kill | LiveStop::KillAll) => &[
+                    "child started",
+                    "nested started",
+                    "nested completed: Init",
+                    "nested completed: A1",
+                    "nested stopped",
+                    "child stopped",
+                ],
+                (false, _) => &["nested completed: A1", "nested stopped"],
+            };
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll_1,
+                "{case}"
+            );
+
+            append_steps(&temp, "parent", &end_stop.steps());
+            let expected_poll_2: &[&str] =
+                if started_with_message && end_stop != LiveStop::Interrupt {
+                    &["child stopped"]
+                } else {
+                    &[]
+                };
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll_2,
+                "{case}"
+            );
+            assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+        }
+    }
+}
+
+#[test]
+fn an_end_of_poll_stop_after_a_post_interrupt_child_message_still_stops_nested() {
+    let m1 = json!({ "Recipient": "nested", "Message": "M1" });
+
+    for started_with_message in [false, true] {
+        for end_stop in LiveStop::ALL {
+            let case =
+                format!("started_with_message={started_with_message}, end_stop={end_stop:?}");
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = if started_with_message {
+                session_with_unread_start(&temp, &["Init"])
+            } else {
+                session_with_nested(&temp, false)
+            };
+
+            if started_with_message {
+                send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+            } else {
+                append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+                feed_live_text(&mut adapter, "parent", 4);
+            }
+            append_steps(&temp, "child", &[message_step("nested", "A1")]);
+            let live_i1: &[&str] = if started_with_message {
+                &[]
+            } else {
+                &["child stopped"]
+            };
+            assert_eq!(
+                LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+                live_i1,
+                "{case}"
+            );
+
+            let next = resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", None);
+            let live_end: &[&str] = if started_with_message {
+                &[]
+            } else {
+                &["child stopped"]
+            };
+            assert_eq!(
+                feed_trailing_stop(&mut adapter, end_stop, next),
+                live_end,
+                "{case}"
+            );
+
+            let expected_poll_1: &[&str] = match (started_with_message, end_stop) {
+                (true, LiveStop::Interrupt) => &[
+                    "child started",
+                    "nested started",
+                    "nested completed: Init",
+                    "nested completed: A1",
+                    "nested stopped",
+                    "child stopped",
+                    "child stopped",
+                ],
+                (true, LiveStop::Kill | LiveStop::KillAll) => &[
+                    "child started",
+                    "nested started",
+                    "nested completed: Init",
+                    "nested completed: A1",
+                    "child stopped",
+                ],
+                (false, LiveStop::Interrupt) => &["nested completed: A1", "nested stopped"],
+                (false, LiveStop::Kill | LiveStop::KillAll) => &["nested completed: A1"],
+            };
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll_1,
+                "{case}"
+            );
+
+            append_steps(&temp, "parent", &end_stop.steps());
+            let expected_poll_2: &[&str] = match (started_with_message, end_stop) {
+                (true, LiveStop::Kill | LiveStop::KillAll) => &["nested stopped", "child stopped"],
+                (false, LiveStop::Kill | LiveStop::KillAll) => &["nested stopped"],
+                (_, LiveStop::Interrupt) => &[],
+            };
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll_2,
+                "{case}"
+            );
+            assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+        }
+    }
+}
+
+#[test]
+fn a_parent_transcript_stop_records_an_epoch_boundary_even_when_emission_is_skipped() {
+    let m1 = json!({ "Recipient": "nested", "Message": "M1" });
+    let c1 = json!({ "Recipient": "child", "Message": "C1" });
+    let m2 = json!({ "Recipient": "nested", "Message": "M2" });
+
+    // Case 1 (`resumed_later == true`): live C1/M2 after a parent-transcript stop notice.
+    for stop in LiveStop::ALL {
+        for m1_live in [false, true] {
+            for m2_answered in [false, true] {
+                let case = format!(
+                    "resumed_later, {stop:?}, m1_live={m1_live}, m2_answered={m2_answered}"
+                );
+                let temp = home::Home::empty();
+                let (mut adapter, reader) = session_with_nested(&temp, false);
+
+                if m1_live {
+                    send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+                } else {
+                    append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+                    feed_live_text(&mut adapter, "parent", 4);
+                }
+                append_steps(&temp, "parent", &[prompt_step("Go on"), stop_notice_step()]);
+                send_live_message(&mut adapter, &temp, "c1", "child", "C1");
+                send_child_message(&temp, "child", "nested", "R1");
+                append_steps(&temp, "child", &[message_step("nested", "A1")]);
+                send_live_message(&mut adapter, &temp, "m2", "nested", "M2");
+                let mut expected_poll = vec!["nested completed: A1"];
+                if m2_answered {
+                    append_steps(&temp, "child", &[message_step("nested", "A2")]);
+                    expected_poll.push("nested completed: A2");
+                }
+
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    expected_poll,
+                    "{case}"
+                );
+                let expected_stopped: &[&str] = if m2_answered {
+                    &["child stopped"]
+                } else {
+                    &["nested stopped", "child stopped"]
+                };
+                assert_eq!(
+                    stop.feed(&mut adapter, "trailing"),
+                    expected_stopped,
+                    "{case}"
+                );
+                append_steps(&temp, "parent", &stop.steps());
+                assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+            }
+        }
+    }
+
+    // Case 2 (`running_subagents.remove(&id) == false`): resumed session seeded with `with_cursors`,
+    // `with_tracked_subagents`, and `with_subagent_parents` across an unpolled M1 + interrupt.
+    for stop in LiveStop::ALL {
+        for m2_answered in [false, true] {
+            let case = format!("resumed_session, {stop:?}, m2_answered={m2_answered}");
+            let temp = home::Home::empty();
+            let (first, reader) = session_with_nested(&temp, false);
+            let child_cursor = first
+                .subagent_cursor(&NativeSessionId::new("child"))
+                .cloned()
+                .unwrap();
+            drop(first);
+
+            // Unpolled M1 + interrupt from the previous process, then new-process resume.
+            append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+            let child_id = NativeSessionId::new("child");
+            let nested_id = NativeSessionId::new("nested");
+            let parent_id = NativeSessionId::new("parent");
+            let mut adapter = AgyAdapter::new(
+                Path::new("/work"),
+                HeadlessSession::Resume {
+                    session_id: parent_id.clone(),
+                },
+            )
+            .unwrap()
+            .with_cursors(
+                Some(Anchor::agy_step_index("1")),
+                [(child_id.clone(), child_cursor)].into(),
+            )
+            .with_tracked_subagents([child_id.clone(), nested_id.clone()])
+            .with_subagent_parents([
+                (child_id, parent_id),
+                (nested_id, NativeSessionId::new("child")),
+            ]);
+            let init = drain_writes(&mut adapter);
+            feed_json(
+                &mut adapter,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": init[0]["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "sessionCapabilities": { "resume": {} } },
+                        "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                        "authMethods": []
+                    }
+                }),
+            );
+            let open = drain_writes(&mut adapter);
+            feed_json(
+                &mut adapter,
+                &json!({ "jsonrpc": "2.0", "id": open[0]["id"], "result": {} }),
+            );
+            let _ = drain_events(&mut adapter);
+
+            let next = send_prompt(&mut adapter, "next", "Go on");
+            let _ = drain_events(&mut adapter);
+            append_steps(&temp, "parent", &[prompt_step("Go on"), stop_notice_step()]);
+            send_live_message(&mut adapter, &temp, "c1", "child", "C1");
+            send_child_message(&temp, "child", "nested", "R1");
+            append_steps(&temp, "child", &[message_step("nested", "A1")]);
+            send_live_message(&mut adapter, &temp, "m2", "nested", "M2");
+            let mut expected_poll = vec!["nested completed: A1"];
+            if m2_answered {
+                append_steps(&temp, "child", &[message_step("nested", "A2")]);
+                expected_poll.push("nested completed: A2");
+            }
+            feed_live_text(&mut adapter, "parent", 4);
+
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll,
+                "{case}"
+            );
+            let expected_stopped: &[&str] = if m2_answered {
+                &["child stopped"]
+            } else {
+                &["nested stopped", "child stopped"]
+            };
+            assert_eq!(
+                feed_trailing_stop(&mut adapter, stop, next),
+                expected_stopped,
+                "{case}"
+            );
+        }
+    }
+
+    // Case 3 (`stopped_later == true`): live-only KillAll in `unread_live` stops `child` after an
+    // earlier un-observed parent-transcript stop notice.
+    {
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+
+        append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+        append_steps(&temp, "parent", &[prompt_step("Go on"), stop_notice_step()]);
+        append_steps(&temp, "parent", &tool_steps("send_message", &c1, "Sent."));
+        send_child_message(&temp, "child", "nested", "R1");
+        append_steps(&temp, "child", &[message_step("nested", "A1")]);
+        append_steps(&temp, "parent", &tool_steps("send_message", &m2, "Sent."));
+        append_steps(&temp, "child", &[message_step("nested", "A2")]);
+        feed_live_text(&mut adapter, "parent", 40);
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "kill-end"),
+            ["child stopped"]
+        );
+
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: A1", "nested completed: A2"]
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+        assert_nothing_runs(&mut adapter, &reader, &temp, "stopped_later");
+    }
+}
+
+#[test]
 fn direct_message_followed_by_idle_report_does_not_complete_twice_across_polls() {
     let start = json!({ "Role": "W", "Prompt": "Go" });
     let temp = home::Home::empty();
