@@ -623,6 +623,7 @@ impl Recovery for Steady {
         tracing::info!(socket = %socket.display(), inherited = is_inherited, "listening");
         let web = WebListener::start(
             settings.settings(),
+            Arc::clone(&self.options.variables),
             Arc::clone(&sessions),
             Arc::clone(&self.upgrader),
         )?;

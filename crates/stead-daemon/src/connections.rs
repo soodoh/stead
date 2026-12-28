@@ -456,7 +456,7 @@ impl Activity {
 enum Reader {
     /// It reads.
     Reading,
-    /// It handed over what came, and waits to be told to go on.
+    /// It waits to be told to go on: at first, and after it hands over what came.
     Held,
     /// It is gone: the client closed its side, or broke the protocol.
     Done,
@@ -485,7 +485,10 @@ fn run_session(
     peer: &Peer,
 ) -> io::Result<()> {
     let mut writing = false;
-    let mut reader = Reader::Reading;
+    // The reader starts only once the `server_hello`, which goes first, is written. The client's
+    // `hello` can upgrade Steady, which ends this process and whatever it hasn't written.
+    let mut reader = Reader::Held;
+    let mut greeted = false;
     // How the connection ends, once everything before that is written.
     let mut end = None;
     // What the WebSocket itself has to answer. The reader waits until it goes out, so a client
@@ -515,7 +518,7 @@ fn run_session(
                 return Ok(());
             }
         }
-        if reader == Reader::Held && session.accepts_frames() && reply.is_empty() {
+        if reader == Reader::Held && greeted && session.accepts_frames() && reply.is_empty() {
             // The client wasn't quiet while nobody listened.
             *peer.activity.heard() = Instant::now();
             // It fails only when the reader has gone, which it has told the inbox.
@@ -582,6 +585,7 @@ fn run_session(
             Input::Written(written) => {
                 written?;
                 writing = false;
+                greeted = true;
             }
             Input::Answered(id, outcome) => {
                 if let Some(outcome) = failure.check(outcome) {
@@ -650,8 +654,9 @@ fn write_batches(
     }
 }
 
-/// Reads frames until the connection closes, and hands them to the session one at a time. After
-/// each it waits until it may `resume`, so a client that sends faster than it is answered waits.
+/// Reads frames until the connection closes, and hands them to the session one at a time. Before
+/// it first reads, and after each frame, it waits until it may `resume`, so a client that sends
+/// faster than it is answered waits.
 fn read_frames(
     mut socket: &Socket,
     mut decoder: Decoder,
@@ -660,6 +665,9 @@ fn read_frames(
     activity: &Activity,
 ) {
     let mut buf = vec![0; 64 * 1024];
+    if resume.recv().is_err() {
+        return;
+    }
     loop {
         let read = match socket.read(&mut buf) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,

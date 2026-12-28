@@ -69,6 +69,8 @@ fn an_empty_file_gives_every_default() {
     assert_eq!(worktree.branch_prefix, "stead");
     assert!(worktree.fetch_base && worktree.cleanup);
     assert_eq!(worktree.cleanup_after_days, 7);
+    let web = settings.get::<Web>();
+    assert_eq!((web.enabled, web.dir.as_deref()), (false, None));
     let notifications = settings.get::<Notifications>();
     assert!(notifications.needs_you && notifications.turn_finished);
     assert!(notifications.thread_failed && notifications.run_failed);
@@ -618,12 +620,12 @@ impl Section for Workflows {
 /// Settings of another feature, in a table that [`Web`] is in too.
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(default)]
-struct WebUi {
-    enabled: bool,
-    dir: Option<String>,
+struct Push {
+    push: bool,
+    subject: Option<String>,
 }
 
-impl Section for WebUi {
+impl Section for Push {
     const TABLE: Option<&'static str> = Some("web");
 }
 
@@ -631,12 +633,12 @@ impl Section for WebUi {
 fn other_features_add_sections_even_to_a_table_that_is_there() {
     let registry = Registry::builder()
         .section::<Web>()
-        .section::<WebUi>()
+        .section::<Push>()
         .section::<Workflows>()
         .build();
     let text = r#"
         [web]
-        enabled = true
+        push = true
         allowed_origins = ["https://stead.example"]
         port = 80
 
@@ -646,8 +648,8 @@ fn other_features_add_sections_even_to_a_table_that_is_there() {
     let settings = registry.load(text, &BTreeSet::new()).unwrap();
     assert_eq!(warnings(&settings), ["unknown setting `web.port`"]);
     assert_eq!(settings.get::<Web>().allowed_origins.len(), 1);
-    assert!(settings.get::<WebUi>().enabled && settings.get::<Workflows>().enabled);
-    assert_eq!(settings.get::<WebUi>().dir, None);
+    assert!(settings.get::<Push>().push && settings.get::<Workflows>().enabled);
+    assert_eq!(settings.get::<Push>().subject, None);
 
     let tables = &registry.schema()["properties"];
     let mut keys: Vec<_> = tables["web"]["properties"]
@@ -656,7 +658,10 @@ fn other_features_add_sections_even_to_a_table_that_is_there() {
         .keys()
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["allowed_origins", "dir", "enabled"]);
+    assert_eq!(
+        keys,
+        ["allowed_origins", "dir", "enabled", "push", "subject"]
+    );
     let enabled = &tables["workflows"]["properties"]["enabled"];
     assert_eq!(enabled["default"], json!(false));
 }
