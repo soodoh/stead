@@ -10,6 +10,10 @@ const ALLOWED_WORKFLOW_OPTIONS = new Set([
 
 const ALLOWED_DAILY_OPTIONS = new Set(["weekdays"]);
 
+const WEEKDAYS = new Set(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]);
+
+const DAILY_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
 const ALLOWED_STEP_OPTIONS = new Set(["returns", "retry"]);
 
 const ALLOWED_RETRY_OPTIONS = new Set(["times", "backoff"]);
@@ -724,23 +728,34 @@ export function createSteadRuntime(findMismatches, parseDuration, bridge) {
 	const triggers = new WeakSet();
 
 	function every(interval) {
-		assertNonEmptyString(interval, "every() interval");
+		const millis = readDuration(interval, "every() interval");
+		if (millis === 0) {
+			throw new TypeError("every() interval must be greater than zero");
+		}
 		const trigger = Object.freeze({ kind: "every", interval });
 		triggers.add(trigger);
 		return trigger;
 	}
 
 	function daily(time, options) {
-		assertNonEmptyString(time, "daily() time");
+		if (typeof time !== "string" || !DAILY_TIME.test(time)) {
+			throw new TypeError('daily() time must be 24-hour "HH:MM"');
+		}
 		let weekdays;
 		if (options !== undefined) {
 			assertOptions(options, ALLOWED_DAILY_OPTIONS, "daily()");
 			if (options.weekdays !== undefined) {
-				if (!Array.isArray(options.weekdays)) {
-					throw new TypeError("daily() weekdays must be an array of strings");
+				if (!Array.isArray(options.weekdays) || options.weekdays.length === 0) {
+					throw new TypeError(
+						"daily() weekdays must be a non-empty array of weekday names",
+					);
 				}
 				for (const day of options.weekdays) {
-					assertNonEmptyString(day, "daily() weekday");
+					if (typeof day !== "string" || !WEEKDAYS.has(day)) {
+						throw new TypeError(
+							`daily() weekday must be one of mon, tue, wed, thu, fri, sat, sun; got ${String(day)}`,
+						);
+					}
 				}
 				weekdays = Object.freeze([...options.weekdays]);
 			}

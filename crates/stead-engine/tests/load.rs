@@ -1715,3 +1715,85 @@ async fn an_import_equals_declaration_that_names_no_file_is_refused_at_load() {
         }
     }
 }
+
+#[tokio::test]
+async fn rejects_malformed_every_and_daily_triggers_at_load() {
+    let invalid = [
+        r#"every("")"#,
+        r#"every("0s")"#,
+        r#"every("0ms")"#,
+        r#"every("0 minutes")"#,
+        r#"every("-5m")"#,
+        r#"every("1.5h")"#,
+        r#"every("5")"#,
+        r#"every("minutes")"#,
+        r#"every("soon")"#,
+        r#"daily("")"#,
+        r#"daily("9:00")"#,
+        r#"daily("24:00")"#,
+        r#"daily("09:60")"#,
+        r#"daily("09:00:00")"#,
+        r#"daily(" 09:00")"#,
+        r#"daily("09:00 ")"#,
+        r#"daily("09:0")"#,
+        r#"daily("09:00", { weekdays: [] })"#,
+        r#"daily("09:00", { weekdays: ["monday"] as any })"#,
+        r#"daily("09:00", { weekdays: ["Mon"] as any })"#,
+        r#"daily("09:00", { weekdays: ["tues"] as any })"#,
+        r#"daily("09:00", { weekdays: ["mon", "funday"] as any })"#,
+        r#"daily("09:00", { weekdays: [""] as any })"#,
+    ];
+
+    for expr in invalid {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "bad.ts",
+            &format!(
+                r#"
+import {{ workflow, every, daily }} from "stead";
+export default workflow("bad", {{ triggers: [{expr}] }}, async () => {{}});
+"#
+            ),
+        );
+        let err = load_folder(dir.path())
+            .await
+            .expect_err(&format!("{expr} should be rejected"));
+        assert!(
+            matches!(
+                err,
+                LoadError::Script { ref error, .. }
+                if error.name.as_deref() == Some("TypeError")
+            ),
+            "{expr}: expected Script TypeError, got {err:?}"
+        );
+    }
+
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "valid.ts",
+        r#"
+import { workflow, every, daily } from "stead";
+export default workflow(
+    "valid",
+    {
+        triggers: [
+            every("250ms"),
+            every("3 seconds"),
+            every("5m"),
+            every("45 minutes"),
+            every("2h"),
+            every("1 day"),
+            daily("00:00"),
+            daily("23:59", { weekdays: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }),
+        ],
+    },
+    async () => {},
+);
+"#,
+    );
+    load_folder(dir.path())
+        .await
+        .expect("valid triggers should load");
+}

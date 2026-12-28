@@ -21,6 +21,7 @@ mod modules;
 mod run;
 mod schema;
 mod strip;
+mod triggers;
 mod version;
 mod writes;
 
@@ -28,6 +29,7 @@ pub use console::{ConsoleLevel, ConsoleLine, ConsoleLog, STEP_CONSOLE_CAP};
 pub use definition::{DefinitionError, TriggerSpec, WorkflowDefinition};
 pub use engine::{Engine, RunError};
 pub use host::{DEFAULT_RESUME_AFTER, ExecOutput, ExecRequest, HostError, WorkflowHost};
+pub use jiff::tz::TimeZone;
 pub use journal::{
     CallKind, CallOutcome, CallRecord, ClockKey, ClockRead, ClockSource, JournalStore, PoolPlace,
     Retrying, Settled, StoreEntry, Timer, TimerTarget, VersionSource,
@@ -39,4 +41,8 @@ pub use modules::ModuleError;
 pub use run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
 pub use schema::{Mismatch, SchemaError, validate};
 pub use strip::{StackFrame, StripError};
+pub use triggers::{
+    DAILY_LATE_GRACE, ParsedTrigger, TriggerError, TriggerFire, TriggerMode, TriggerPlan, Weekday,
+    format_due_time, next_due_after, plan_trigger,
+};
 pub use version::VersionHash;
