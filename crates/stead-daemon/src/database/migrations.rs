@@ -583,6 +583,11 @@ pub const MIGRATIONS: &[&str] = &[
     -- has said nothing. It outlasts the process, and says which profile and model it is for.
     ALTER TABLE harness_sessions ADD COLUMN model_options TEXT;
 ",
+    "
+    -- How often in a row Steady has had each Thread's agent go on after an interruption, since its
+    -- last completed Turn.
+    ALTER TABLE threads ADD COLUMN recoveries INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

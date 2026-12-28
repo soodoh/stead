@@ -231,6 +231,7 @@ pub fn start_fresh_session(
     threads::set_state(tx, thread_id, ThreadState::Idle)?;
     threads::set_resets_at(tx, thread_id, None)?;
     threads::touch_activity(tx, thread_id, now)?;
+    stead_messages::forget_interrupted_turn(tx, thread_id)?;
     leave_session(tx, thread_id, SessionStart::Fresh, now)?;
     let session_index = next_message_session(tx, thread_id)?;
     add_item(tx, thread_id, session_index, ItemKind::FreshSession, now)?;
@@ -688,7 +689,7 @@ pub(crate) fn add_notice(
 }
 
 /// Adds an item of Steady's own to the Thread log, outside any Turn.
-fn add_item(
+pub(crate) fn add_item(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     session_index: u32,
