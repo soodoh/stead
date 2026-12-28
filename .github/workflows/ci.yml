@@ -79,6 +79,7 @@ jobs:
             crates/stead-client/src/websocket
             crates/stead-client/src/websocket.rs
             crates/stead-client/tests/device_key.rs
+            crates/stead-client/tests/environments.rs
             crates/stead-client/tests/keepalive.rs
             crates/stead-client/tests/ssh_bridge.rs
             crates/stead-client/tests/unix_socket.rs
