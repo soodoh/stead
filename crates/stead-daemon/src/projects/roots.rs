@@ -22,6 +22,7 @@ use crate::settings::sections::{ProjectRoot, ProjectRoots};
 use crate::settings::watch::SettingsReloader;
 use crate::settings::{self, RootExclusion};
 use crate::threads::fresh_id;
+use crate::upgrade::Upgrader;
 
 /// Maximum directory depth scanned under a Project root.
 pub const MAX_DEPTH: u8 = 3;
@@ -540,6 +541,7 @@ pub(crate) struct WatchState<W> {
     profiles: ProfileSource,
     settings_reloader: SettingsReloader,
     clones: Arc<Clones>,
+    upgrader: Arc<Upgrader>,
 }
 
 impl<W: Watcher> WatchState<W> {
@@ -550,6 +552,7 @@ impl<W: Watcher> WatchState<W> {
         profiles: ProfileSource,
         settings_reloader: SettingsReloader,
         clones: Arc<Clones>,
+        upgrader: Arc<Upgrader>,
     ) -> Self {
         Self {
             watcher,
@@ -562,6 +565,7 @@ impl<W: Watcher> WatchState<W> {
             profiles,
             settings_reloader,
             clones,
+            upgrader,
         }
     }
 
@@ -868,13 +872,14 @@ impl<W: Watcher> WatchState<W> {
                 self.unready.remove(dir);
                 continue;
             }
-            match git::resolve_repo(dir) {
+            match git::resolve_repo_with_upgrader(dir, Some(&self.upgrader)) {
                 Ok(repo_path) if Path::new(&repo_path) == dir => {
                     self.unready.remove(dir);
                     if known.contains(&repo_path) {
                         continue;
                     }
-                    let remote_url = git::remote_url(Path::new(&repo_path));
+                    let remote_url =
+                        git::remote_url_with_upgrader(Path::new(&repo_path), Some(&self.upgrader));
                     known.insert(repo_path.clone());
                     to_add.push((repo_path, remote_url));
                 }
@@ -949,7 +954,8 @@ impl<W: Watcher> WatchState<W> {
         })?;
 
         if added > 0 {
-            link_threads(&self.database, &self.profiles, (self.clock)())?;
+            let upgrader = Some(&*self.upgrader);
+            link_threads(&self.database, &self.profiles, (self.clock)(), upgrader)?;
             self.profiles.settings.catch_up(&self.profiles.files);
             self.settings_reloader.reload();
         }
@@ -1442,6 +1448,11 @@ mod tests {
         assert!(update.hit_watch_limit);
     }
 
+    fn scratch_upgrader(dir: &Path) -> Arc<Upgrader> {
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("lock")).unwrap();
+        Arc::new(Upgrader::new(lock))
+    }
+
     #[test]
     fn replaced_root_hitting_unknown_origin_watch_limit_suppresses_unwatched_check() {
         let scratch = Scratch::new();
@@ -1488,6 +1499,7 @@ mod tests {
             profiles,
             settings_watcher.reloader(),
             Arc::default(),
+            scratch_upgrader(&temp_home),
         );
         // Seed `active_watches` with a stale `DirIdentity` for `root` so the real directory on
         // disk looks replaced while `origin: None` with non-empty `remaining` leaves the old
@@ -1559,6 +1571,7 @@ mod tests {
             profiles,
             settings_watcher.reloader(),
             Arc::default(),
+            scratch_upgrader(&temp_home),
         );
         state.sync(false, &BTreeSet::new()).unwrap();
         assert_eq!(state.watcher.batches.len(), 1);
@@ -1713,6 +1726,7 @@ mod tests {
             profiles,
             settings_watcher.reloader(),
             Arc::default(),
+            scratch_upgrader(&temp_home),
         );
         state.sync(false, &BTreeSet::new()).unwrap();
 
@@ -1765,6 +1779,7 @@ mod tests {
             profiles,
             settings_watcher.reloader(),
             Arc::default(),
+            scratch_upgrader(&temp_home),
         );
         (state, settings_watcher)
     }

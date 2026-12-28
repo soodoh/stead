@@ -1,0 +1,1 @@
+{"session_id":"00000000-0000-4000-8000-000000000001","flagged":{"type":"unsupported","detail":"a saved checkpoint was loaded into it, as with `/resume resume`, or its log can't be told from one where that was done, and such sessions of Gemini CLI 0.65.0 and newer aren't supported"}}
