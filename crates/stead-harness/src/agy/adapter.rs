@@ -183,6 +183,9 @@ struct PollScratch {
     /// Subagents started or resumed after the latest whole-session stop (`kill_all` or an
     /// interrupted Turn) in this poll, when such a stop occurred.
     resumed_after_stop_all: Option<BTreeSet<NativeSessionId>>,
+    /// Subagents whose start `register_messaged_starts` registered ahead of the child transcript
+    /// walk, until that walk processes their `SubagentStarted` event.
+    unread_child_starts: BTreeSet<NativeSessionId>,
 }
 
 impl PollScratch {
@@ -516,14 +519,14 @@ impl ChildPollState {
             .running_nested
             .extract_if(.., |id| is_target(id))
             .collect();
-        let direct_nested: Vec<NativeSessionId> = direct
+        let stopped_direct_nested: Vec<NativeSessionId> = direct
             .iter()
-            .filter(|id| parents.get(*id).is_some_and(|by| parents.contains_key(by)))
+            .filter(|id| is_nested(id, parents))
             .cloned()
             .collect();
         self.resumed_nested.retain(|id| !is_target(id));
         self.suppress_nested_completed
-            .extend(nested.iter().cloned().chain(direct_nested));
+            .extend(nested.iter().cloned().chain(stopped_direct_nested));
         // A message from the parent puts a nested one in both sets.
         nested.retain(|id| !direct.contains(id));
         let mut killed: Vec<NativeSessionId> = direct.union(&nested).cloned().collect();
@@ -628,7 +631,7 @@ impl ChildPollState {
         if !self.unread_live.iter().any(|step| step.ends(&id, parents)) {
             // An earlier stop isn't for this run either.
             self.suppress_nested_completed.remove(&id);
-            if parents.get(&id).is_some_and(|by| parents.contains_key(by)) {
+            if is_nested(&id, parents) {
                 self.resumed_nested.insert(id.clone());
             }
             self.running_subagents.insert(id.clone());
@@ -715,6 +718,7 @@ impl ChildPollState {
                         self.scratch
                             .messaged_with_start
                             .insert(id.clone(), RunCount::default());
+                        self.scratch.unread_child_starts.insert(id.clone());
                     }
                     queue.push_back(id);
                 }
@@ -1248,6 +1252,16 @@ impl AgyAdapter {
                                                                 && target.names(id)
                                                                 && !mapper_stopped_parent
                                                                     .contains(*id)
+                                                                && !next.unread_live.iter().any(
+                                                                    |step| {
+                                                                        step.call.as_ref().and_then(
+                                                                            |live| {
+                                                                                live.started
+                                                                                    .as_ref()
+                                                                            },
+                                                                        ) == Some(*id)
+                                                                    },
+                                                                )
                                                         })
                                                         .cloned()
                                                         .collect();
@@ -1480,7 +1494,12 @@ impl AgyAdapter {
                                 let targets: Vec<NativeSessionId> = next
                                     .subagent_parents
                                     .iter()
-                                    .filter(|(id, par)| **par == sender && target.names(id))
+                                    .filter(|(id, par)| {
+                                        **par == sender
+                                            && target.names(id)
+                                            && next.started_subagents.contains(*id)
+                                            && !next.scratch.unread_child_starts.contains(*id)
+                                    })
                                     .map(|(id, _)| id.clone())
                                     .collect();
                                 for id in targets {
@@ -1523,6 +1542,7 @@ impl AgyAdapter {
                                 stopped_in_poll.remove(&id);
                             }
                             next.scratch.note_started_by_child(&conversation, &id);
+                            next.scratch.unread_child_starts.remove(&id);
                             next.started_subagents.insert(id.clone());
                             next.running_nested.insert(id);
                         }
@@ -1833,6 +1853,10 @@ fn stopped_subagent(event: &Event) -> Option<NativeSessionId> {
 
 fn stopped(subagent: &NativeSessionId) -> AdapterOutput {
     AdapterOutput::event(stopped_event(subagent))
+}
+
+fn is_nested(id: &NativeSessionId, parents: &BTreeMap<NativeSessionId, NativeSessionId>) -> bool {
+    parents.get(id).is_some_and(|by| parents.contains_key(by))
 }
 
 fn has_ancestor(

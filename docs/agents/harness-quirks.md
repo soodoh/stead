@@ -265,7 +265,7 @@ agy speaks ACP v1 only.
 
 ### agy nested Subagents
 
-A nested Subagent is one that another Subagent started. Each line names the `bun scripts/probe-agy.ts --scenario <name>` scenarios that show it.
+A nested Subagent is one that another Subagent started. Each line names the `bun scripts/probe-agy.ts --scenario <name>` scenarios that show it, or notes one-off `runProbe` runs.
 
 - **A message from the session's own agent:** `send_message` reaches an idle nested Subagent. If that one then ends with plain text, the answer goes to its own parent, not to the sender: the parent's `transcript_full.jsonl` gets `Subagent <id> has gone idle. …` with the text. The sender's gets the call and `Message sent to "<id>".`, not the answer, and the recipient's holds the message (`sender=<sender's id>`) and the answer. The answer reaches the sender only if the Subagent sends it there with `send_message`, and its parent still gets the idle report, with its last text. (`nested-message`) **[tested]** 1.6.4
 - **A Subagent woken by a report:** the idle report of a Subagent that it started makes a Subagent work again, though nothing messaged it, and it is then reported idle to its own parent once more. (`nested-message`) **[tested]** 1.6.4
