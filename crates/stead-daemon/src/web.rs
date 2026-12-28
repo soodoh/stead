@@ -2,7 +2,7 @@
 //! It is off by default.
 //!
 //! It follows the settings by itself. When `listen` changes, it moves to the new address, and the
-//! connections that are open stay so. `listen.public_url` and `web.allowed_origins` count from the
+//! connections that are open stay so. `listen.public_url` and the `web` settings count from the
 //! next request. An address it can't have, such as Tailscale's while that is off, is tried
 //! again until it can, and never keeps Steady from starting.
 //!
@@ -18,6 +18,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
@@ -34,10 +35,13 @@ use tungstenite::http::{HeaderValue, Response, StatusCode};
 
 use crate::connections::{Sessions, tcp};
 use crate::listener::is_transient;
-use crate::settings::sections::Listen;
+use crate::profile::{Variables, expand_home};
+use crate::settings::Settings;
+use crate::settings::sections::{Listen, Web};
 use crate::settings::watch::LiveSettings;
 use crate::upgrade::Upgrader;
 
+mod assets;
 mod origin;
 
 /// How long a client may take to send its request, and then to take the answer.
@@ -47,8 +51,16 @@ const MAX_HEAD_LEN: usize = 32 * 1024;
 /// How long until an address that couldn't be bound is tried again.
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 
-/// The page at `/pair`, where the links that pair a Device lead.
+/// The page at `/pair`, where the links that pair a Device lead, while the web UI is off.
 const PAIR_PAGE: &str = include_str!("web/pair.html");
+
+/// What a browser holds every page to. The hashes are of the style and the script in the built-in
+/// pages.
+const CONTENT_SECURITY: &str = "default-src 'self'; \
+    script-src 'self' 'sha256-c7BojE/hPCa0LKhfVspKb1UZg02P9AK35rmqPGitvOs='; \
+    style-src 'self' 'sha256-y7JxPrPfbqxZ7M6XpoxefFFWviZTwlZl1oW+njyaD7Q='; \
+    connect-src 'self' wss:; object-src 'none'; base-uri 'none'; form-action 'self'; \
+    frame-ancestors 'none'";
 
 /// Where Steady listens on the network now, if it does. Its clones share it.
 #[derive(Clone, Default)]
@@ -76,9 +88,10 @@ pub struct WebListener {
 
 impl WebListener {
     /// Listens as `settings` say, now and after every change, and hands the connections to `/ws`
-    /// over to `sessions`.
+    /// over to `sessions`. `variables` say where `~` is in `web.dir`.
     pub fn start(
         settings: &LiveSettings,
+        variables: Variables,
         sessions: Arc<Sessions>,
         upgrader: Arc<Upgrader>,
     ) -> io::Result<Self> {
@@ -91,6 +104,7 @@ impl WebListener {
         let address = BoundAddress::default();
         let mut acceptor = Acceptor {
             settings: settings.clone(),
+            variables,
             sessions,
             upgrader,
             address: address.clone(),
@@ -141,6 +155,7 @@ fn wake_up(mut wake: &UnixStream) {
 /// The thread that listens.
 struct Acceptor {
     settings: LiveSettings,
+    variables: Variables,
     sessions: Arc<Sessions>,
     upgrader: Arc<Upgrader>,
     address: BoundAddress,
@@ -263,11 +278,12 @@ impl Acceptor {
         self.requests.retain(|(_, thread)| !thread.is_finished());
         let connection = Arc::downgrade(&stream);
         let (settings, sessions) = (self.settings.clone(), Arc::clone(&self.sessions));
+        let variables = Arc::clone(&self.variables);
         let thread = thread::Builder::new()
             .name("steady-http".to_owned())
             .spawn(move || {
                 // It fails when the client leaves or takes too long, as a health check may.
-                if let Err(error) = serve(stream, &settings, &sessions) {
+                if let Err(error) = serve(stream, &settings, &variables, &sessions) {
                     tracing::debug!(%error, "a request from the network came to nothing");
                 }
             });
@@ -288,16 +304,26 @@ fn bind(address: SocketAddr) -> io::Result<(TcpListener, SocketAddr)> {
 }
 
 /// Answers the one request on `stream`, and starts a session on it if that was for `/ws`.
-fn serve(stream: Arc<TcpStream>, settings: &LiveSettings, sessions: &Sessions) -> io::Result<()> {
+fn serve(
+    stream: Arc<TcpStream>,
+    settings: &LiveSettings,
+    variables: &Variables,
+    sessions: &Sessions,
+) -> io::Result<()> {
     // On macOS a connection starts out as its listener is.
     stream.set_nonblocking(false)?;
     // Output comes in small pieces, and each should arrive at once.
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    let response = match read_request(&stream)? {
-        Ok(request) => answer(&request, settings),
+    let mut response = match read_request(&stream)? {
+        Ok(request) => answer(&request, &settings.current(), variables),
         Err(refusal) => refusal,
     };
+    // Here, so that no answer is without them.
+    let headers = response.headers_mut();
+    let policy = HeaderValue::from_static(CONTENT_SECURITY);
+    headers.insert(CONTENT_SECURITY_POLICY, policy);
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     let mut bytes = Vec::new();
     write_response(&mut bytes, &response).map_err(io::Error::other)?;
     bytes.extend_from_slice(response.body());
@@ -351,8 +377,8 @@ fn read_request(stream: &TcpStream) -> io::Result<Result<Request, Response<Body>
 type Body = Cow<'static, [u8]>;
 
 /// What a `GET` request is answered with. When that switches protocols, a session follows.
-fn answer(request: &Request, settings: &LiveSettings) -> Response<Body> {
-    if !origin::may_connect(request.headers(), &settings.current()) {
+fn answer(request: &Request, settings: &Settings, variables: &Variables) -> Response<Body> {
+    if !origin::may_connect(request.headers(), settings) {
         let origin = request.headers().get("origin");
         tracing::warn!(
             ?origin,
@@ -370,30 +396,49 @@ fn answer(request: &Request, settings: &LiveSettings) -> Response<Body> {
             headers.insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
             response
         }),
-        path => page(path),
+        path => page(path, settings.get::<Web>(), variables),
     }
 }
 
 /// What every path but `/ws` gets.
 ///
-/// The web UI's files belong here, before the built-in answers: it has a `/pair` of its own, and
-/// takes every path that nothing else does. While it is off, these are all there is.
-fn page(path: &str) -> Response<Body> {
-    match path {
-        "/pair" => {
-            let mut response = response(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                PAIR_PAGE.as_bytes(),
-            );
-            let policy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
-                          form-action 'none'; frame-ancestors 'none'";
-            let headers = response.headers_mut();
-            headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
-            response
+/// While the web UI is on, it has every path, `/pair` among them. While it is off, or `web.dir`
+/// holds none, there is only the built-in page at `/pair`.
+fn page(path: &str, web: &Web, variables: &Variables) -> Response<Body> {
+    let missing = if web.enabled {
+        match web_ui(path, web.dir.as_deref(), variables) {
+            Ok(response) => return response,
+            Err(why) => why,
         }
-        _ => text(StatusCode::NOT_FOUND, "Not found.\n"),
+    } else {
+        "Not found.\n"
+    };
+    match path {
+        "/pair" => response(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            PAIR_PAGE.as_bytes(),
+        ),
+        _ => text(StatusCode::NOT_FOUND, missing),
     }
+}
+
+/// The web UI's answer to `path`, from `dir` if that is set, or why `dir` can't give one.
+fn web_ui(
+    path: &str,
+    dir: Option<&str>,
+    variables: &Variables,
+) -> Result<Response<Body>, &'static str> {
+    let dir = dir.filter(|dir| !dir.trim().is_empty());
+    let dir = dir.map(|dir| expand_home(dir, variables));
+    if dir.as_deref().is_some_and(Path::is_relative) {
+        return Err("`web.dir` must be an absolute path.\n");
+    }
+    let asset = assets::get(dir.as_deref(), path).ok_or("`web.dir` has no index.html.\n")?;
+    let mut response = response(StatusCode::OK, asset.content_type, asset.bytes);
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(asset.cache_control));
+    Ok(response)
 }
 
 fn text(status: StatusCode, body: &'static str) -> Response<Body> {
@@ -416,7 +461,6 @@ fn response(
         (CONNECTION, "close"),
         // The web UI can be turned on at any time, which changes the answer.
         (CACHE_CONTROL, "no-store"),
-        (REFERRER_POLICY, "no-referrer"),
         (X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));

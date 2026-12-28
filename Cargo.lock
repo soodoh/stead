@@ -3129,6 +3129,7 @@ dependencies = [
 name = "stead-daemon"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "getrandom 0.4.4",
  "globset",
  "libc",
@@ -3146,6 +3147,7 @@ dependencies = [
  "stead-harness",
  "stead-holder",
  "stead-protocol",
+ "tempfile",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
