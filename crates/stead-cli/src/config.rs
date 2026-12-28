@@ -14,6 +14,7 @@ mod edit;
 mod files;
 mod look;
 mod settings;
+pub(crate) mod value;
 
 use std::fmt;
 use std::io;
@@ -205,6 +206,8 @@ pub struct ConfigFile {
     current: LoadedConfig,
     error: Option<ConfigError>,
     revision: Revision,
+    /// The text at `revision`, as far as it could be read.
+    text: String,
     next_poll: Option<Instant>,
 }
 
@@ -216,6 +219,7 @@ impl ConfigFile {
             current: LoadedConfig::default(),
             error: None,
             revision: Revision::MISSING,
+            text: String::new(),
             next_poll: None,
         };
         file.reload();
@@ -242,6 +246,12 @@ impl ConfigFile {
         self.revision
     }
 
+    /// The text of the version at [`revision`](Self::revision), good or not. It is empty for a file
+    /// that is missing or that can't be read.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Watches the file: call it often, with the time. Every half second it
     /// [reloads](Self::reload), and it returns whether anything changed.
     ///
@@ -265,6 +275,7 @@ impl ConfigFile {
                 let changed = self.error != error;
                 self.error = error;
                 self.revision = Revision::UNREADABLE;
+                self.text.clear();
                 return changed;
             }
         };
@@ -273,7 +284,8 @@ impl ConfigFile {
             return false;
         }
         self.revision = revision;
-        match text.unwrap_or_default().parse() {
+        self.text = text.unwrap_or_default();
+        match self.text.parse() {
             Ok(loaded) => {
                 self.current = loaded;
                 self.error = None;
@@ -329,6 +341,7 @@ impl ConfigFile {
         } else {
             self.revision = base;
         }
+        self.text = new;
         self.current = loaded;
         self.error = None;
         Ok(())

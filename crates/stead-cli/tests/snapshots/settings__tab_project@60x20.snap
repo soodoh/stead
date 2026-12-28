@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"────────────────────────────────────────────────────────────"
+"┃   Environment   Project   Harness profiles   Conversati…› "
+"┃                                                           "
+"┃   ▾ general                                            1  "
+"┃ ›     text_generation        claude, haiku · Environment  "
+"┃       The Harness profile and model that write text for   "
+"┃       Steady, such as the titles of Threads. Without      "
+"┃       this, Steady picks a small model.                   "
+"┃       ○ Project      not set                              "
+"┃       ● Environment  profile claude, model haiku          "
+"┃       ○ default      not set                              "
+"┃                                                           "
+"┃   ▾ threads                                            4  "
+"┃       default_model           claude, opus · Environment  "
+"┃     ● default_access                supervised · Project  "
+"┃       default_workspace               checkout · default  "
+"┃       continue_after_interruption           on · default  "
+"┃   Enter edit · Tab next tab                               "
+" stead  ● local                                     F1 keys "

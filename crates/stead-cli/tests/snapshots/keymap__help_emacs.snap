@@ -76,6 +76,7 @@ D                       Archive or delete the Thread
 C-o                     Thread options
 C-x C-c                 Quit; Steady keeps running
 C-x o                   Focus the next region
+C-c a                   What the conversation shows
 S-Tab                   Cycle supervised, accept edits and plan
 C-c C-s                 Stop the Turn
 j, Down                 Down
@@ -156,6 +157,7 @@ Esc, Enter              Leave resize mode
 C-o                     Thread options
 C-x C-c                 Quit; Steady keeps running
 C-x o                   Focus the next region
+C-c a                   What the conversation shows
 Enter                   Send the message
 C-j, S-Enter            New line
 S-Tab                   Cycle supervised, accept edits and plan

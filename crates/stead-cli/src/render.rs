@@ -23,6 +23,7 @@ mod pane;
 mod popup;
 mod quick_select;
 mod rows;
+mod settings;
 mod sidebar;
 mod streaming;
 mod subagents;

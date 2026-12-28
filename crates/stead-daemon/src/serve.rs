@@ -96,6 +96,8 @@ pub struct Options {
     /// How long a client may be [quiet](stead_protocol::keepalive) before Steady closes its
     /// connection.
     pub dead_after: Duration,
+    /// How often it refreshes the [git status](crate::git_status) of Projects and Threads.
+    pub status_intervals: git_status::StatusIntervals,
     /// The base URL of GitHub's API.
     pub github_api: String,
 }
@@ -111,6 +113,7 @@ impl Default for Options {
             steady_binary: std::env::current_exe().unwrap_or_else(|_| "steady".into()),
             variables: profile::process_variables(),
             dead_after: keepalive::DEAD_AFTER,
+            status_intervals: git_status::StatusIntervals::default(),
             github_api: github::API.to_owned(),
         }
     }
@@ -455,6 +458,7 @@ impl Recovery for Steady {
             self.profiles(),
             Arc::clone(&self.view_activity),
             Arc::clone(&self.upgrader),
+            self.options.status_intervals,
             &self.git_status_notifier,
             git_status_notifications,
         )?);

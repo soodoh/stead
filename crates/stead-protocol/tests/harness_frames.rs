@@ -38,6 +38,7 @@ fn a_harness_list_tells_found_and_missing_binaries_apart() {
                         configured: false,
                         enabled: true,
                         binary: found("/usr/bin/claude", Some("2.1.348"), true),
+                        instructions: Some("# Stead".to_owned()),
                     },
                     HarnessProfileInfo {
                         slug: "work".to_owned(),
@@ -45,6 +46,7 @@ fn a_harness_list_tells_found_and_missing_binaries_apart() {
                         configured: true,
                         enabled: false,
                         binary: found("/opt/claude", None, false),
+                        instructions: None,
                     },
                 ],
             },
@@ -62,6 +64,7 @@ fn a_harness_list_tells_found_and_missing_binaries_apart() {
                     binary: HarnessBinary::Missing {
                         looked_for: Some("/opt/agent".to_owned()),
                     },
+                    instructions: None,
                 }],
             },
         ],
@@ -91,6 +94,7 @@ fn a_harness_list_tells_found_and_missing_binaries_apart() {
                             "version": "2.1.348",
                             "tested": true,
                         },
+                        "instructions": "# Stead",
                     },
                     {
                         "slug": "work",

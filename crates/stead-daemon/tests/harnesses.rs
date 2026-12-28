@@ -323,6 +323,7 @@ fn a_dropped_holder_connection_neither_loses_nor_repeats_anything() {
 #[test]
 fn a_lost_holder_interrupts_the_turn_and_the_next_message_resumes_the_session() {
     let home = Home::new();
+    home.configure("[threads]\ncontinue_after_interruption = false");
     let waits = says("Working").with_action(Action::wait_for_interrupt());
     let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(waits));
     let _steady = home.start(options(&home));
@@ -630,6 +631,7 @@ fn holder_states(home: &Home) -> Vec<String> {
 #[test]
 fn a_holder_that_died_while_no_steady_ran_interrupts_its_turn() {
     let home = Home::new();
+    home.configure("[threads]\ncontinue_after_interruption = false");
     let waits = says("Working").with_action(Action::wait_for_interrupt());
     let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(waits));
     let steady = home.start(options(&home));

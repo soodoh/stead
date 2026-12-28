@@ -58,8 +58,12 @@ pub(super) fn name(page: Page) -> String {
 
 /// Where the keys of the page that `view` shows are looked up.
 pub(super) fn context(view: Option<&View>) -> Context {
-    let page = view.and_then(View::page);
-    page.map_or(Context::Page, Context::OnPage)
+    match view {
+        Some(View::Settings) => Context::Settings,
+        view => view
+            .and_then(View::page)
+            .map_or(Context::Page, Context::OnPage),
+    }
 }
 
 /// The tab of `page` that was open last, or else its first.
@@ -155,10 +159,7 @@ impl ViewState<'_> {
         match self.view? {
             View::Thread { .. } => None,
             View::NeedsYou => Some(self.needs_you()),
-            View::Settings => Some(Outline {
-                empty: NOT_BUILT.to_owned(),
-                ..Outline::default()
-            }),
+            View::Settings => Some(self.settings_page()),
             view => Some(self.page(view.page()?, is_narrow)),
         }
     }
@@ -367,6 +368,7 @@ impl App {
         match outcome {
             // Opening never answers anything.
             Outcome::Open(id) if self.view == Some(View::NeedsYou) => self.open_needs_you(&id),
+            Outcome::Open(id) if self.view == Some(View::Settings) => self.open_setting(&id),
             // On a wide screen, the detail shows already. What else opening a row does comes with
             // each page.
             Outcome::Open(id) => {
@@ -380,6 +382,9 @@ impl App {
                 let folded = !shown.is_some_and(|it| it.folded);
                 self.page_state.shown_record = None;
                 vec![self.remember(Memory::Folded { group, folded })]
+            }
+            Outcome::Tab(at) if self.view == Some(View::Settings) => {
+                self.turn_settings(at).into_iter().collect()
             }
             Outcome::Tab(at) => {
                 let tabs = self.view.as_ref().and_then(View::page).map(PageTab::of);
