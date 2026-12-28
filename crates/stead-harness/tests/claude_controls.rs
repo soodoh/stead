@@ -2271,3 +2271,30 @@ fn setting_ultracode_then_effort_holds_effort_until_ultracode_reads_back() {
         json!({"effortLevel": "low", "ultracode": true})
     );
 }
+
+#[test]
+fn an_interrupt_follows_a_prompt_held_at_launch() {
+    let mut adapter = adapter();
+    let [initialize, _, _, settings] = common::startup(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p"), "hi"));
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-i")));
+    assert_eq!(adapter.drain_outputs(), []);
+    assert_eq!(
+        adapter.held_commands(),
+        [CommandId::new("cmd-p"), CommandId::new("cmd-i")]
+    );
+    feed(
+        &mut adapter,
+        &[
+            common::initialize_response(&initialize["request_id"]),
+            common::settings_response(
+                &settings["request_id"],
+                json!({"model": "claude-haiku-5-5", "effort": "high"}),
+            ),
+        ],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert_eq!(writes[0]["type"], "user");
+    assert_eq!(writes[1]["request"], json!({"subtype": "interrupt"}));
+}

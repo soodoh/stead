@@ -425,6 +425,14 @@ impl ClaudeAdapter {
     }
 
     fn should_defer(&self, body: &CommandBody) -> bool {
+        if matches!(body, CommandBody::Interrupt) {
+            return self.deferred_commands.iter().any(|command| {
+                matches!(
+                    command.body,
+                    CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+                )
+            });
+        }
         let waitable = matches!(
             body,
             CommandBody::Prompt { .. }
