@@ -346,6 +346,12 @@ pub fn shape(items: &[Item]) -> Vec<String> {
                 switch,
             } => format!("profile: {from_profile} to {to_profile} ({switch:?})"),
             ItemKind::FreshSession => "fresh session".to_owned(),
+            ItemKind::Handoff {
+                from_session_index,
+                to_session_index,
+                reason,
+                ..
+            } => format!("handoff: {reason:?} {from_session_index:?} to {to_session_index}"),
             kind => format!("{kind:?}"),
         })
         .collect()

@@ -36,11 +36,7 @@ fn options(home: &Home) -> Options {
 
 /// Makes `text` the `steady.toml`, in one step.
 fn configure(home: &Home, text: &str) {
-    let config = home.paths().config;
-    fs::create_dir_all(&config).unwrap();
-    let unfinished = config.join("unfinished");
-    fs::write(&unfinished, text).unwrap();
-    fs::rename(unfinished, config.join("steady.toml")).unwrap();
+    home.configure(text);
 }
 
 /// Makes `text` the `steady.toml` of a running Steady, and returns once it applies.
@@ -379,6 +375,7 @@ fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
             "context: 10/None",
             "interrupted: User",
             "user: Next",
+            "handoff: ProfileSwitch Some(0) to 1",
             "started",
             "assistant: Elsewhere",
             "context: 10/None",
@@ -386,7 +383,7 @@ fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
         ]
     );
     // The Turn that ran goes on in the old session.
-    assert_eq!(sessions(&items), [0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1]);
+    assert_eq!(sessions(&items), [0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1]);
     let launches = claude.launches();
     let session = |launch: usize| session_after(&launches[launch].1, "--session-id");
     assert!(session(1).is_some() && session(1) != session(0));
@@ -397,8 +394,14 @@ fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
     claude.script(&turns(&["Back"]));
     thread.send("Again");
     let items = thread.wait_for_turns(3);
-    assert_eq!(shape(&items)[11], "profile: work to claude (Handoff)");
-    assert_eq!(sessions(&items)[11..], [2; 6]);
+    assert_eq!(
+        shape(&items)[12..14],
+        [
+            "profile: work to claude (Handoff)",
+            "handoff: ProfileSwitch Some(1) to 2"
+        ]
+    );
+    assert_eq!(sessions(&items)[12..], [2; 7]);
     let launches = claude.launches();
     assert!(session_after(&launches[2].1, "--session-id").is_some());
 }
@@ -695,7 +698,8 @@ fn a_profile_that_moves_its_home_starts_another_session() {
     claude.script(&turns(&["Two"]));
     thread.send("Second");
     let items = thread.wait_for_turns(2);
-    assert_eq!(sessions(&items)[5..], [1; 5]);
+    assert_eq!(sessions(&items)[5..], [1; 6]);
+    assert!(shape(&items).contains(&"handoff: Recovery Some(0) to 1".to_owned()));
     // The old home's sessions aren't there.
     assert!(session_after(&claude.launches()[1].1, "--session-id").is_some());
 }
@@ -1205,8 +1209,14 @@ fn a_session_from_before_profiles_is_resumed_and_belongs_to_claude() {
 
     let thread = Follower::follow(home.connect().0, ThreadId::new("leaves"));
     thread.set(on_profile("work"));
-    let items = thread.wait_until("the switch", |items| !items.is_empty());
-    assert_eq!(shape(&items), ["profile: claude to work (Handoff)"]);
+    let items = thread.wait_until("the switch", |items| items.len() == 2);
+    assert_eq!(
+        shape(&items),
+        [
+            "profile: claude to work (Handoff)",
+            "handoff: ProfileSwitch Some(0) to 1"
+        ]
+    );
 }
 
 #[test]
@@ -1407,6 +1417,7 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
         shape(&items)[5..],
         [
             "profile: gemini to gemini-two (Handoff)",
+            "handoff: ProfileSwitch Some(0) to 1",
             "user: Again",
             UNTESTED_GEMINI,
             "started",
@@ -1414,7 +1425,7 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
             "completed"
         ]
     );
-    assert_eq!(sessions(&items)[5..], [1; 6]);
+    assert_eq!(sessions(&items)[5..], [1; 7]);
     assert_eq!(agent.sent("session/new").len(), 2);
 
     // Switching back during a Turn also stays a Handoff, never claiming Native.
@@ -1500,7 +1511,7 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
             said[switch_at], "profile: pi to claude (Handoff)",
             "{first}: {said:?}"
         );
-        assert_eq!(sessions(&items)[switch_at..], [1; 6], "{first}: {items:?}");
+        assert_eq!(sessions(&items)[switch_at..], [1; 7], "{first}: {items:?}");
         assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
     }
 
@@ -1534,7 +1545,7 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
         said[switch_at], "profile: pi to claude (Handoff)",
         "{said:?}"
     );
-    assert_eq!(sessions(&items)[switch_at..], [2; 6], "{items:?}");
+    assert_eq!(sessions(&items)[switch_at..], [2; 7], "{items:?}");
     assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
 
     // Moving the profile's home after an unsaved refused prompt starts a Recovery Handoff too.
@@ -1581,7 +1592,7 @@ fn switching_from_acp_to_claude_after_refused_session_new_records_a_handoff() {
         said[switch_at], "profile: gemini to claude (Handoff)",
         "{said:?}"
     );
-    assert_eq!(sessions(&items)[switch_at..], [1; 6], "{items:?}");
+    assert_eq!(sessions(&items)[switch_at..], [1; 7], "{items:?}");
     assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
 }
 
@@ -1614,7 +1625,7 @@ fn switching_after_a_failed_launch_compares_with_the_old_profiles_continuation_k
     let items = work.wait_for_turns(2);
     let said = shape(&items);
     assert_eq!(said[4], "profile: work to claude (Handoff)", "{said:?}");
-    assert_eq!(sessions(&items)[4..], [1; 6], "{items:?}");
+    assert_eq!(sessions(&items)[4..], [1; 7], "{items:?}");
 
     // `same` shares `claude`'s Continuation key, so switching after a failed launch stays Native.
     let same = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("same")));

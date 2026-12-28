@@ -47,14 +47,14 @@ use super::adapter::HarnessAdapter;
 use super::catch_up;
 use super::ingest::{self, Batch, PendingRewindChange, ProcessEnd};
 use super::replacement::{self, Agenda, Replacement};
-use super::{Context, launch};
+use super::{Context, incompatible, launch};
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
 use crate::database::{
     WriteTx, harness_sessions, holders, open_requests, outbox, threads, worktrees,
 };
 use crate::profile::Profiles;
-use crate::random;
+use crate::{handoff, random};
 
 /// How long a batch waits for more records after its first, so that streamed text doesn't
 /// cost a commit per token.
@@ -250,7 +250,11 @@ impl Runner {
             ProcessEnd::NeverCameUp => SPAWN_GRACE,
             _ => Duration::ZERO,
         };
-        let mut client = match self.connect(&process.socket, grace) {
+        let connected = self.connect(&process.socket, grace);
+        if let Some(version) = incompatible::other_version(&connected) {
+            return self.replace_holder(process, version);
+        }
+        let mut client = match connected {
             Ok(client) => client,
             Err(_) if self.is_stopping() => return Ok(Attempt::Done),
             Err(error) if is_gone(&error) => {
@@ -336,6 +340,33 @@ impl Runner {
                 connected => return connected,
             }
         }
+    }
+
+    /// Stops a process whose holder speaks another protocol `version`, after committing everything that
+    /// the holder spooled. The next process goes on with what it was doing.
+    fn replace_holder(&self, mut process: Process, version: u32) -> Result<Attempt, Error> {
+        let database = &self.context.database;
+        let holder = database.read(|connection| holders::get(connection, &process.holder_id))?;
+        let Some(holder) = holder else {
+            return Ok(Attempt::Done);
+        };
+        let (thread_id, holder_id) = (self.thread_id.clone(), holder.id);
+        tracing::warn!(%thread_id, %holder_id, version, "stopping an incompatible holder");
+        incompatible::stop(&holder.paths.socket, holder.pid)?;
+        let records = incompatible::drain(&holder.paths.spool, process.cursor);
+        let records = records.unwrap_or_else(|error| {
+            // Trying again would find no holder, and nothing more of the spool.
+            tracing::error!(%thread_id, %holder_id, %error, "cannot read a holder's spool");
+            Vec::new()
+        });
+        let now = (self.context.clock)();
+        let profiles = self.context.profiles.current();
+        let mut batch = process.digest(records, Vec::new(), now, None)?;
+        batch.end.get_or_insert(ProcessEnd::Incompatible);
+        database
+            .write(move |tx| ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now))?;
+        remove_files(&holder.paths)?;
+        Ok(Attempt::Done)
     }
 
     /// Stops what is left of a process that Steady can't go on with, and records that it is
@@ -561,7 +592,7 @@ impl Runner {
         &self,
         process: &mut Process,
         records: Vec<SpooledRecord>,
-        commands: Vec<Command>,
+        mut commands: Vec<Command>,
         writer: &HolderWriter,
         agy_reader: Option<&AgyReader>,
         only_if_changed: bool,
@@ -575,6 +606,11 @@ impl Runner {
             .then(|| process.adapter.save_state())
             .transpose()?;
         let current_profiles = self.context.profiles.current();
+        if delivers.a_prompt {
+            database.read(|connection| {
+                handoff::add_digest(connection, &self.thread_id, &mut commands)
+            })?;
+        }
         let batch = process.digest(records, commands, now, agy_reader)?;
         if let Some(before) = state_before
             && batch.events.is_empty()
@@ -914,15 +950,19 @@ pub(super) fn end_holder(holder: &Holder) -> Result<(), ClientError> {
             stopped => return stopped,
         }
     }
-    // A holder that ends in order removes these itself.
-    let HolderPaths { socket, spool } = &holder.paths;
+    remove_files(&holder.paths)?;
+    Ok(())
+}
+
+/// Removes the files of a holder that has ended. One that ends in order does that itself.
+fn remove_files(HolderPaths { socket, spool }: &HolderPaths) -> io::Result<()> {
     let mut unfinished_spool = spool.clone().into_os_string();
     unfinished_spool.push(".tmp");
     for path in [socket.as_os_str(), spool.as_os_str(), &unfinished_spool] {
         if let Err(error) = fs::remove_file(path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            return Err(error.into());
+            return Err(error);
         }
     }
     Ok(())

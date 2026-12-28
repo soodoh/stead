@@ -688,7 +688,7 @@ pub(crate) fn add_notice(
 }
 
 /// Adds an item of Steady's own to the Thread log, outside any Turn.
-fn add_item(
+pub(crate) fn add_item(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     session_index: u32,
