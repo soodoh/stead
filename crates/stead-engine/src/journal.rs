@@ -1,0 +1,243 @@
+//! The journal: what the engine records about Runs, and the storage it needs for that.
+//!
+//! The engine doesn't own a database (ADR 0014). [`JournalStore`] is implemented by the transaction
+//! handle that [`WorkflowHost::transact`](crate::WorkflowHost::transact) passes in, so every write
+//! commits together with the other changes in that transaction.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::console::ConsoleLog;
+use crate::js::JsError;
+use crate::run::{Run, RunId};
+use crate::version::VersionHash;
+
+/// The engine's storage, within one transaction. Reads see the transaction's own writes.
+///
+/// A `put_` method replaces what has the same identity.
+pub trait JournalStore {
+    /// How the database fails.
+    type Error: Error + Send + 'static;
+
+    /// Reads a Run.
+    fn run(&mut self, id: &RunId) -> Result<Option<Run>, Self::Error>;
+    /// Finds the Run of a Workflow that has this key, whatever its state and version.
+    fn run_by_key(&mut self, workflow: &str, key: &str) -> Result<Option<Run>, Self::Error>;
+    /// Writes a Run, by its id.
+    fn put_run(&mut self, run: &Run) -> Result<(), Self::Error>;
+
+    /// Reads a version's source.
+    fn version(&mut self, version: &VersionHash) -> Result<Option<VersionSource>, Self::Error>;
+    /// Keeps a version's source, by its hash.
+    fn put_version(&mut self, source: &VersionSource) -> Result<(), Self::Error>;
+
+    /// Reads every durable call of a Run, in any order.
+    fn calls(&mut self, run: &RunId) -> Result<Vec<CallRecord>, Self::Error>;
+    /// Writes a durable call, by its Run and name.
+    fn put_call(&mut self, run: &RunId, call: &CallRecord) -> Result<(), Self::Error>;
+
+    /// Reads every journaled clock and random value of a Run, in any order.
+    fn clock_reads(&mut self, run: &RunId) -> Result<Vec<ClockRead>, Self::Error>;
+    /// Writes a clock or random value, by its Run and [`ClockRead::key`].
+    fn put_clock_read(&mut self, run: &RunId, read: &ClockRead) -> Result<(), Self::Error>;
+    /// Deletes a Run's values whose [`ClockKey::after`] is this call.
+    fn remove_clock_reads(&mut self, run: &RunId, after: &str) -> Result<(), Self::Error>;
+
+    /// Reads the places in a Pool, held and waited for, in the order they were first written.
+    fn pool_places(&mut self, pool: &str) -> Result<Vec<PoolPlace>, Self::Error>;
+    /// Writes a place, by its Pool, Run and call. A new one goes to the end of the queue, and a
+    /// known one keeps its position.
+    fn put_pool_place(&mut self, place: &PoolPlace) -> Result<(), Self::Error>;
+    /// Gives a place back, if there is one.
+    fn remove_pool_place(&mut self, pool: &str, run: &RunId, call: &str)
+    -> Result<(), Self::Error>;
+
+    /// Reads a Store entry.
+    fn store_entry(&mut self, key: &str) -> Result<Option<StoreEntry>, Self::Error>;
+    /// Reads the Store entries whose key starts with exactly `prefix`, by key.
+    fn store_entries(&mut self, prefix: &str) -> Result<Vec<StoreEntry>, Self::Error>;
+    /// Writes a Store entry, by its key.
+    fn put_store_entry(&mut self, entry: &StoreEntry) -> Result<(), Self::Error>;
+    /// Deletes a Store entry, if there is one.
+    fn remove_store_entry(&mut self, key: &str) -> Result<(), Self::Error>;
+
+    /// Reads the timers due at or before `now`, the earliest first.
+    fn due_timers(&mut self, now: i64) -> Result<Vec<Timer>, Self::Error>;
+    /// Sets a timer, by its target.
+    fn put_timer(&mut self, timer: &Timer) -> Result<(), Self::Error>;
+    /// Clears a timer, if there is one.
+    fn remove_timer(&mut self, target: &TimerTarget) -> Result<(), Self::Error>;
+}
+
+/// The source closure of one version of an entry point, which outlives changes to the files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionSource {
+    /// The hash over the rest.
+    pub version: VersionHash,
+    /// The entry point's path in the workflows folder.
+    pub entry_path: String,
+    /// The TypeScript source of the entry point and of every file it imports, by path.
+    pub sources: BTreeMap<String, String>,
+}
+
+/// One durable call of a Run, which its name identifies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallRecord {
+    /// Its name, unique in the Run.
+    pub name: String,
+    /// What kind of call it is.
+    pub kind: CallKind,
+    /// When it last started, in milliseconds since the Unix epoch.
+    pub started_at: i64,
+    /// How it ended. `None` while it runs, and after a crash or restart cut it off.
+    pub settled: Option<Settled>,
+    /// What it wrote to `console`.
+    pub console: ConsoleLog,
+}
+
+/// The kinds of durable call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallKind {
+    /// `step(name, …)`
+    Step,
+}
+
+/// The end of a durable call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settled {
+    /// Its place in the order the Run's calls ended. Replay hands results back in this order, so
+    /// calls that ran at the same time finish as they did before.
+    pub order: u64,
+    /// When it ended, in milliseconds since the Unix epoch.
+    pub at: i64,
+    /// What came of it.
+    pub outcome: CallOutcome,
+}
+
+/// What came of a durable call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CallOutcome {
+    /// It returned.
+    Done {
+        /// The value's JSON form. `None` is JavaScript's `undefined`, and `null` is `Some`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        value: Option<Value>,
+    },
+    /// It threw.
+    Failed {
+        /// The error, which replay throws again.
+        error: JsError,
+        /// The failed calls whose errors it was made from. A retry runs them again, too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        calls: Vec<String>,
+        /// Whether the next replay runs the call again. A pause marks the failures that caused it,
+        /// and those that may have, which can include ones the workflow handled.
+        retry: bool,
+    },
+}
+
+/// Reads a field that is there, so that a JSON `null` stays a value.
+pub(crate) fn present<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(de).map(Some)
+}
+
+/// What a workflow read outside a Step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockSource {
+    /// `Date.now()` or `new Date()`
+    Now,
+    /// `Math.random()`
+    Random,
+}
+
+/// The identity of a [`ClockRead`] in its Run.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ClockKey {
+    /// What was read.
+    pub source: ClockSource,
+    /// The name of the durable call that ended before the read, if one had.
+    pub after: Option<String>,
+    /// How many reads of the same source came before it after that call.
+    pub ordinal: u32,
+}
+
+/// A journaled value of `Date.now()` or `Math.random()`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClockRead {
+    /// Which read it was.
+    pub key: ClockKey,
+    /// The value it returned.
+    pub value: f64,
+}
+
+/// A Run's place in a Pool, either held or in the queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolPlace {
+    /// The Pool's name.
+    pub pool: String,
+    /// The Run.
+    pub run: RunId,
+    /// The name of the durable call that asked for the place.
+    pub call: String,
+    /// Whether the Run holds the place. Otherwise it waits for it.
+    pub held: bool,
+}
+
+/// An entry of the Store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoreEntry {
+    /// Its key.
+    pub key: String,
+    /// Its value.
+    pub value: Value,
+    /// Its revision, which every write raises.
+    pub revision: u64,
+    /// The Run that last wrote it. `None` when the last write came from outside a Run.
+    pub writer: Option<RunId>,
+    /// When it was last written, in milliseconds since the Unix epoch.
+    pub updated_at: i64,
+}
+
+/// A durable timer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timer {
+    /// What it wakes, which also identifies it.
+    pub target: TimerTarget,
+    /// When it is due, in milliseconds since the Unix epoch.
+    pub due_at: i64,
+}
+
+/// What a [`Timer`] wakes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimerTarget {
+    /// A durable call that waits, such as a sleep.
+    Call {
+        /// The Run.
+        run: RunId,
+        /// The call's name.
+        call: String,
+    },
+    /// The retry of a paused Run.
+    Resume {
+        /// The Run.
+        run: RunId,
+    },
+    /// A Workflow's Trigger.
+    Trigger {
+        /// The Workflow's name.
+        workflow: String,
+        /// The Trigger's index in the Workflow's `triggers`.
+        index: u32,
+    },
+}
