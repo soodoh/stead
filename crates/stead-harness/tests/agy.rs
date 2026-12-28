@@ -5721,19 +5721,46 @@ fn a_resumed_run_keeps_every_answer_that_the_transcript_has_before_its_stop() {
     }
 }
 
+/// Sends `text` as a prompt, or as a steer of the running Turn, and returns its request id.
+fn send_prompt(adapter: &mut AgyAdapter, id: &str, text: &str) -> Value {
+    adapter.handle_command(Command::prompt_text(CommandId::new(id), text));
+    drain_writes(adapter)[0]["id"].clone()
+}
+
+/// Interrupts the Turn of the prompts with the request ids `prompts`, and returns what came of it.
+fn interrupt_prompts(adapter: &mut AgyAdapter, prompts: &[Value]) -> Vec<String> {
+    let id = CommandId::new(format!("interrupt-{}", prompts[0]));
+    adapter.handle_command(Command::new(id, CommandBody::Interrupt));
+    let _ = drain_writes(adapter);
+    for prompt in prompts {
+        let result = json!({ "stopReason": "cancelled" });
+        feed_json(
+            adapter,
+            &json!({ "jsonrpc": "2.0", "id": prompt, "result": result }),
+        );
+    }
+    lifecycle(&drain_events(adapter))
+}
+
+/// The record of a prompt in the parent transcript.
+fn prompt_step(text: &str) -> Value {
+    let content = format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>");
+    json!({ "type": "USER_INPUT", "status": "DONE", "content": content })
+}
+
 /// Turn 2 starts or resumes a Subagent before any poll saw the interrupt of Turn 1, and live
-/// output leaves that call out.
+/// output leaves that call out. Both Turns have the same prompt.
 #[test]
 fn an_interrupt_stops_no_run_of_a_later_turn() {
     let start = json!({ "Role": "W", "Prompt": "Go" });
     let more = json!({ "Recipient": "child", "Message": "More" });
-    let prompt = json!({ "type": "USER_INPUT", "status": "DONE", "content": "Go on" });
     for resumes in [false, true] {
         let case = format!("resumes {resumes}");
         let temp = home::Home::empty();
         let reader = temp.reader();
         let (mut adapter, _) = open_session("1.6.4", None, "parent");
         let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+        let first = send_prompt(&mut adapter, "first", "Go on");
         if resumes {
             feed_live_tool(
                 &mut adapter,
@@ -5744,7 +5771,7 @@ fn an_interrupt_stops_no_run_of_a_later_turn() {
                 "",
             );
             let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", std::slice::from_ref(&prompt));
+            append_steps(&temp, "parent", &[prompt_step("Go on")]);
             append_steps(&temp, "parent", &start_steps);
             append_steps(&temp, "parent", &[message_step("child", "First")]);
             assert_eq!(
@@ -5752,9 +5779,14 @@ fn an_interrupt_stops_no_run_of_a_later_turn() {
                 ["child started", "child completed: First"]
             );
         }
-        assert_eq!(LiveStop::Interrupt.feed(&mut adapter, "stop"), [""; 0]);
+        assert_eq!(interrupt_prompts(&mut adapter, &[first]), [""; 0]);
+        send_prompt(&mut adapter, "second", "Go on");
+        let _ = drain_events(&mut adapter);
 
-        append_steps(&temp, "parent", std::slice::from_ref(&prompt));
+        if !resumes {
+            append_steps(&temp, "parent", &[prompt_step("Go on")]);
+        }
+        append_steps(&temp, "parent", &[prompt_step("Go on")]);
         if resumes {
             append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
         } else {
@@ -5769,6 +5801,199 @@ fn an_interrupt_stops_no_run_of_a_later_turn() {
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["child completed: Second"],
+            "{case}"
+        );
+    }
+}
+
+/// The interrupted Turn's own prompt and a steer of it are no sign of a later Turn.
+#[test]
+fn a_prompt_of_the_interrupted_turn_leaves_the_interrupt_waiting() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    let first = send_prompt(&mut adapter, "first", "Go");
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    let steer = send_prompt(&mut adapter, "steer", "Also this");
+    assert_eq!(interrupt_prompts(&mut adapter, &[first, steer]), [""; 0]);
+
+    append_steps(&temp, "parent", &[prompt_step("Go")]);
+    let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+    append_steps(&temp, "parent", &start_steps);
+    append_steps(&temp, "parent", &[prompt_step("Also this")]);
+    append_steps(&temp, "parent", &[message_step("child", "Answer")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child started", "child completed: Answer"]
+    );
+}
+
+/// Live output leaves out the start, so that the interrupt has no call before it in the queue
+/// when the interrupted Turn's prompt is read.
+#[test]
+fn an_interrupt_stops_a_run_of_its_turn_that_live_output_never_reported() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    // Whether another Turn was interrupted before this one, with no poll in between.
+    for is_second in [false, true] {
+        let temp = home::Home::empty();
+        let reader = temp.reader();
+        let (mut adapter, _) = open_session("1.6.4", None, "parent");
+        if is_second {
+            let earlier = send_prompt(&mut adapter, "earlier", "Wait");
+            assert_eq!(interrupt_prompts(&mut adapter, &[earlier]), [""; 0]);
+            append_steps(&temp, "parent", &[prompt_step("Wait")]);
+        }
+        let first = send_prompt(&mut adapter, "first", "Go");
+        feed_live_text(&mut adapter, "parent", 20);
+        assert_eq!(interrupt_prompts(&mut adapter, &[first]), [""; 0]);
+
+        append_steps(&temp, "parent", &[prompt_step("Go")]);
+        let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+        append_steps(&temp, "parent", &start_steps);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "child stopped"],
+            "second {is_second}"
+        );
+    }
+}
+
+/// Polls a session whose `child` started `nested`, which has answered unless `is_running`.
+fn session_with_nested(temp: &home::Home, is_running: bool) -> (AgyAdapter, AgyReader) {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+    append_steps(temp, "parent", &start_steps);
+    append_steps(temp, "child", &[message_step("parent", "Go")]);
+    let nested_steps = tool_steps("invoke_subagent", &start, &started_output("nested"));
+    append_steps(temp, "child", &nested_steps);
+    let mut expected = vec!["child started", "nested started"];
+    if !is_running {
+        append_steps(temp, "child", &[message_step("nested", "Done")]);
+        expected.push("nested completed: Done");
+    }
+    assert_eq!(poll_and_restore(&mut adapter, &reader), expected);
+    (adapter, reader)
+}
+
+/// A kill of `child` stops the finished Subagent it started, which the parent messaged, too.
+#[test]
+fn killing_an_ancestor_stops_a_messaged_nested_subagent_once() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Send {
+        PolledBeforeKill,
+        ReportedBeforeKill,
+        LeftOutByLive,
+    }
+    let more = json!({ "Recipient": "nested", "Message": "More" });
+    let send_steps = tool_steps("send_message", &more, "Sent.");
+    for send in [
+        Send::PolledBeforeKill,
+        Send::ReportedBeforeKill,
+        Send::LeftOutByLive,
+    ] {
+        for again in [LiveStop::KillAll, LiveStop::Interrupt] {
+            let case = format!("{send:?}, then {again:?}");
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = session_with_nested(&temp, false);
+            if send != Send::LeftOutByLive {
+                feed_live_tool(
+                    &mut adapter,
+                    "parent",
+                    "send",
+                    "send_message",
+                    &more,
+                    "Sent.",
+                );
+                let _ = drain_events(&mut adapter);
+            }
+            if send != Send::ReportedBeforeKill {
+                append_steps(&temp, "parent", &send_steps);
+            }
+            if send == Send::PolledBeforeKill {
+                assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+            }
+
+            // Live output can't say that a run it never reported is stopped.
+            let told: &[&str] = if send == Send::LeftOutByLive {
+                &["child stopped"]
+            } else {
+                &["nested stopped", "child stopped"]
+            };
+            assert_eq!(LiveStop::Kill.feed(&mut adapter, "kill"), told, "{case}");
+            if send == Send::ReportedBeforeKill {
+                append_steps(&temp, "parent", &send_steps);
+            }
+            append_steps(&temp, "parent", &LiveStop::Kill.steps());
+            feed_live_text(&mut adapter, "parent", 20);
+            let late: &[&str] = if send == Send::LeftOutByLive {
+                &["nested stopped"]
+            } else {
+                &[]
+            };
+            assert_eq!(poll_and_restore(&mut adapter, &reader), late, "{case}");
+
+            assert_eq!(again.feed(&mut adapter, "again"), [""; 0], "{case}");
+            append_steps(&temp, "parent", &again.steps());
+            assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        }
+    }
+}
+
+/// A transcript alone says that a running nested Subagent, which the parent messaged, is stopped:
+/// the parent's, of a kill that live output left out, or the one of its own parent.
+#[test]
+fn a_nested_stop_from_a_transcript_is_not_reported_again() {
+    let more = json!({ "Recipient": "nested", "Message": "More" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    for by_child in [false, true] {
+        let case = format!("by child {by_child}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send",
+            "send_message",
+            &more,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+
+        let (stopped, left): (&[&str], &[&str]) = if by_child {
+            let kill = tool_steps("manage_subagents", &kill_nested, "Killed.");
+            append_steps(&temp, "child", &kill);
+            (&["nested stopped"], &["child stopped"])
+        } else {
+            append_steps(&temp, "parent", &LiveStop::Kill.steps());
+            feed_live_text(&mut adapter, "parent", 20);
+            (&["nested stopped", "child stopped"], &[])
+        };
+        assert_eq!(poll_and_restore(&mut adapter, &reader), stopped, "{case}");
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "again"),
+            left,
             "{case}"
         );
     }
