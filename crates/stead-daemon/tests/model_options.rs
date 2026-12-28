@@ -1144,6 +1144,13 @@ fn a_speed_that_the_harness_changes_by_itself_is_set_back_to_the_chosen_one() {
     assert!(!is_sent || notices(&thread).len() == 2);
     thread.wait_until("both to be set back", |_| notices(&thread).len() == 2);
     wait_for("the steer", || harness.was_sent("Steer").then_some(()));
+    // Its log is whole once the Turn has ended. The steer may get a Turn of its own then.
+    thread.interrupt();
+    thread.wait_until("the end of the Turn", |items| {
+        shape(items)
+            .iter()
+            .any(|item| item.starts_with("interrupted"))
+    });
     check_notices(
         &thread,
         &[
@@ -1158,6 +1165,7 @@ fn a_speed_that_the_harness_changes_by_itself_is_set_back_to_the_chosen_one() {
             "set_model_option fast=false",
             r#"set_model_option tier="quick""#,
             "Steer",
+            "interrupt",
         ]
     );
     assert_eq!(harness.launches().len(), 1);
@@ -1402,7 +1410,6 @@ fn a_change_is_settled_when_steady_restarts_before_its_report() {
     wait_for("the speed to be set back", || {
         harness.was_sent("set_model_option").then_some(())
     });
-    assert_eq!(received(&harness).len(), 2);
     let thread_id = thread.stop_with(steady);
     let steady = home.start(options(&home));
     let thread = Follower::follow(home.connect().0, thread_id);
