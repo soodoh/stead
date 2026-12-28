@@ -104,7 +104,7 @@ pub struct ReportedModelOption {
 pub enum DeclaredModelOptions {
     /// These are all that the Harness can have, over all its models.
     Known(Vec<ModelOption>),
-    /// Only a session can say, as for an agent that Stead knows nothing about.
+    /// Only a session can say, as for a Harness that Stead knows no more of than its ACP.
     Unknown,
 }
 

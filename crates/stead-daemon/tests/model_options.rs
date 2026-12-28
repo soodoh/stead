@@ -535,20 +535,32 @@ fn a_harness_that_takes_options_only_at_launch_gets_them_with_the_next_process()
         "deep=false",
         r#"style="plain""#,
     ]);
-    harness.script(&offers_all(&["Two", "Three"]));
+    harness.script(&offers_all(&["Two"]));
     thread.set(set([("style", text("true"))]));
     thread.send("Queued");
     thread.interrupt();
     thread.wait_for_text("Two");
     thread.wait_for_turns(2);
 
+    // A speed that is cleared takes a new process too, without the option.
+    harness.script(&offers_all(&["Three", "Four"]));
+    thread.set(set([("fast", None)]));
+    thread.send("Slower");
+    thread.wait_for_turns(3);
+    Record::of(&home, &thread).wait_for(&[
+        "fast=false",
+        r#"tier="standard""#,
+        "deep=false",
+        r#"style="true""#,
+    ]);
+
     // The same options need no other process, also for the next Steady.
     let thread_id = thread.stop_with(steady);
     let _steady = home.start(options(&home));
     let thread = Follower::follow(home.connect().0, thread_id);
-    thread.set(set([("fast", on())]));
+    thread.set(set([("style", text("true"))]));
     thread.send("More");
-    thread.wait_for_turns(3);
+    thread.wait_for_turns(4);
     let launches = harness.launches();
     let launched: Vec<_> = launches
         .iter()
@@ -559,6 +571,7 @@ fn a_harness_that_takes_options_only_at_launch_gets_them_with_the_next_process()
         [
             vec!["fast=true".to_owned()],
             vec!["fast=true".to_owned(), r#"style="true""#.to_owned()],
+            vec![r#"style="true""#.to_owned()],
         ]
     );
     let sent = received(&harness);
@@ -669,6 +682,42 @@ fn a_switch_keeps_the_options_that_the_new_profile_can_have_and_pay_for() {
     assert_eq!(chosen(&changed), json!({"deep": true}));
     after_switch(&thread, 3);
     assert_eq!(notices(&thread), [""; 0]);
+}
+
+#[test]
+fn a_change_during_a_pending_switch_waits_for_the_next_process() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_model_options("", all_options())
+        .with_turn(works());
+    let harness = install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", [("fast", on())]));
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    // The running Turn goes on as the profile that it started with.
+    thread.set(on_profile("paid", [("deep", on())]));
+    assert_eq!(received(&harness).len(), 3);
+    // Back on that one, its process gets what has changed since. The speed is gone.
+    let changed = thread.set(on_profile("fake", []));
+    assert_eq!(chosen(&changed), json!({"deep": true}));
+    Record::of(&home, &thread).wait_for(&[
+        "fast=false",
+        r#"tier="standard""#,
+        "deep=true",
+        r#"style="plain""#,
+    ]);
+    assert_eq!(
+        received(&harness),
+        [
+            "initialize",
+            "set_model_option fast=true",
+            "Go",
+            "set_model_option deep=true",
+            "set_model_option fast=false",
+        ]
+    );
+    assert_eq!(harness.launches().len(), 1);
 }
 
 #[test]

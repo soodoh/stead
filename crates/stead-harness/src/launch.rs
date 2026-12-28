@@ -224,8 +224,8 @@ impl HeadlessLaunchRequest {
         Err(LaunchError::Unsupported(format!("{level:?} access")))
     }
 
-    /// Refuses a model, an effort or a model option that isn't among an adapter's launch `settings`. A Harness
-    /// launched anyway would use another.
+    /// Refuses a model, an effort or a model option that isn't among an adapter's launch `settings`.
+    /// A Harness launched anyway would use another.
     pub fn check_settings(&self, settings: LaunchSettings) -> Result<(), LaunchError> {
         let refused = [
             (self.model.is_some() && !settings.model, "a model"),

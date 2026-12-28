@@ -63,6 +63,13 @@ enum Kind {
     Unknown,
 }
 
+impl Kind {
+    /// Whether it takes a change during a session.
+    fn is_live(self) -> bool {
+        self != Self::AtLaunch
+    }
+}
+
 /// Drives `stead-fake-harness` as one of the [fake Harnesses](HARNESSES).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FakeAdapter {
@@ -110,7 +117,7 @@ impl FakeAdapter {
         while let Some(mut output) = self.claude.poll_output() {
             if let AdapterOutput::Event { event } = &mut output
                 && let EventKind::SessionStarted { capabilities, .. } = &mut event.kind
-                && self.kind != Kind::AtLaunch
+                && self.kind.is_live()
             {
                 capabilities.insert(Capability::SetModelOption);
             }
@@ -169,7 +176,7 @@ fn options() -> Vec<ModelOption> {
     let speed = Some(SPEED_CATEGORY);
     vec![
         option("fast", "Fast mode", speed, &[]),
-        option("tier", "Service tier", speed, &["standard", "quick"]),
+        option("tier", "Tier", speed, &["standard", "quick"]),
         option("deep", "Deep work", None, &[]),
         option("style", "Style", Some("model_config"), &["plain", "true"]),
     ]
@@ -181,7 +188,7 @@ impl Adapter for FakeAdapter {
 
     fn static_capabilities(&self) -> Capabilities {
         let mut capabilities = self.claude.static_capabilities();
-        if self.kind != Kind::AtLaunch {
+        if self.kind.is_live() {
             capabilities.insert(Capability::SetModelOption);
         }
         capabilities
@@ -189,7 +196,7 @@ impl Adapter for FakeAdapter {
 
     fn launch_settings(&self) -> LaunchSettings {
         LaunchSettings {
-            model_options: self.kind == Kind::AtLaunch,
+            model_options: !self.kind.is_live(),
             ..self.claude.launch_settings()
         }
     }

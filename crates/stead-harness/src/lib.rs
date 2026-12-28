@@ -28,6 +28,7 @@
 //! - [`codex`]: The [`CodexReader`] of Codex's rollout files, for Migration.
 //! - [`gemini`]: The read-only [`GeminiReader`] of Gemini CLI's chat files, for Migration.
 //! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
+//! - `fake`: The fake Harnesses that offer model options, only with the feature `test-support`.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]

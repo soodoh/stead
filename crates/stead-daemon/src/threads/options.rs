@@ -29,12 +29,12 @@ use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads, un
 use crate::harnesses::adapter::{self, HarnessAdapter};
 use crate::harnesses::can_resume;
 use crate::harnesses::replacement::RunsWith;
-use crate::model_options::{self, Chosen, Defaults, EFFORT, ModelOptions};
+use crate::model_options::{self, Chosen, Defaults, EFFORT, LeftOut, ModelOptions};
 use crate::profile::{HarnessProfile, IMPLICIT_CLAUDE, ProfileError, Profiles};
 use crate::settings::Warning;
 
 /// What a new Thread runs on.
-pub struct ForNewThread {
+pub struct RunsOn {
     pub profile: String,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -80,7 +80,7 @@ pub fn for_new_thread(
     wanted: NewThreadDefaults,
     project_path: Option<&str>,
     profiles: &Profiles,
-) -> Result<ForNewThread, RequestError> {
+) -> Result<RunsOn, RequestError> {
     check_names(&options)?;
     let defaults = profiles.threads_for(project_path);
     let default_model = defaults.default_model.as_ref();
@@ -107,7 +107,7 @@ pub fn for_new_thread(
     let supported = Supported::by(&profile, None);
     supported.set_model_options(&mut model_options, &known, None, options.model_options)?;
     let left_out = from_settings.left_out.into_iter();
-    let chosen = ForNewThread {
+    let chosen = RunsOn {
         profile: slug,
         model: name_or(options.model, || default_model?.model.clone()),
         effort: name_or(options.effort, || from_settings.effort),
@@ -117,7 +117,7 @@ pub fn for_new_thread(
             .unwrap_or_else(|| adapter::wire_access_level(defaults.default_access)),
         plan_mode: options.plan_mode.unwrap_or_default(),
         left_out: left_out
-            .map(|(id, reason)| Warning::unusable_option(None, &id, reason))
+            .map(|LeftOut { key, reason }| Warning::unusable_option(None, &key, reason))
             .collect(),
     };
     supported.check(&ThreadOptions {
@@ -195,8 +195,8 @@ pub fn set(
         let dropped = dropped_speeds.iter().map(|id| format!("`{id}`"));
         let dropped = dropped.collect::<Vec<_>>().join(", ");
         let text = format!(
-            "The Harness profile `{}` bills another account, so the Thread no longer has the speed \
-             that was chosen for the last one ({dropped}).",
+            "The Harness profile `{}` bills another account, so the Thread no longer has the options \
+             that change its speed and cost: {dropped}.",
             after.profile
         );
         let session_index = next_message_session(tx, thread_id)?;
@@ -221,7 +221,8 @@ struct Changed {
     after: Thread,
     /// Its profile then.
     profile: HarnessProfile,
-    /// The ids of the speeds that it lost because the new profile bills another account.
+    /// The ids of the options that it lost because they are speeds, or may be, and the new profile
+    /// bills another account.
     dropped_speeds: Vec<String>,
 }
 
@@ -599,9 +600,7 @@ impl Supported {
             chosen.insert(id, value);
         }
         if chosen.len() > MAX_MODEL_OPTIONS {
-            return Err(unsupported(format!(
-                "a Thread can't have more than {MAX_MODEL_OPTIONS} model options"
-            )));
+            return Err(unsupported(model_options::too_many()));
         }
         Ok(())
     }

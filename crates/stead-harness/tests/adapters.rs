@@ -207,11 +207,18 @@ fn fake() -> String {
                 (Capability::Approvals, vec![approval.clone()]),
                 (Capability::Questions, vec![question.clone()]),
             ],
-            frozen: &[Frozen {
-                file: "v1.json",
-                open_requests: &["r-approval"],
-                held_commands: &["c-option", "c-prompt"],
-            }],
+            frozen: &[
+                Frozen {
+                    file: "v1.json",
+                    open_requests: &["r-approval"],
+                    held_commands: &["c-option", "c-prompt"],
+                },
+                Frozen {
+                    file: "v1-offered.json",
+                    open_requests: &[],
+                    held_commands: &[],
+                },
+            ],
             migrate: |_| {},
         })
     });

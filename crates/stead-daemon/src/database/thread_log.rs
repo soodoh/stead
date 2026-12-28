@@ -413,7 +413,6 @@ pub(super) fn from_sql(seq: i64) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-
     use std::fs;
 
     use stead_protocol::thread::{AccessLevel, Thread, ThreadState};

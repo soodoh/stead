@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Adds the fake Harnesses that offer model options, which exist only in tests. Steady never enables
-# it.
+# Adds the fake Harnesses that offer model options, which exist only in tests. No released
+# build enables it.
 test-support = []
 
 [dependencies]

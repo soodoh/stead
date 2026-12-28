@@ -713,8 +713,10 @@ pub enum EventKind {
     ///
     /// It comes at the start of a session, and again after every
     /// [`SetModelOption`](crate::command::CommandBody::SetModelOption) that was carried out or
-    /// refused. When the model changes, it comes after the [`ModelChanged`](Self::ModelChanged),
-    /// also if the options are the same.
+    /// refused. When Steady asked for another model, it comes after the
+    /// [`ModelChanged`](Self::ModelChanged) that says which one is in force now, also if that or the
+    /// options are the same. Until then, Steady takes a report for one about the last model, and
+    /// ignores it.
     ModelOptionsChanged {
         /// All of them, which replaces the previous list. Empty means that the model has none.
         options: Vec<ReportedModelOption>,

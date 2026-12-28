@@ -13,7 +13,7 @@ use toml_edit::{Document, Item, Key, Table, TableLike};
 use super::registry::{KeyPath, PROFILES, PROJECTS, Registry, Scope, parse};
 use super::sections::{DefaultModel, Profile, Threads};
 use super::{Settings, SettingsError, Values, Warning};
-use crate::model_options::Defaults;
+use crate::model_options::{Defaults, LeftOut};
 
 impl Registry {
     /// Loads the text of a `steady.toml`, for a Steady whose Projects have their repositories at
@@ -273,9 +273,9 @@ impl Loader<'_> {
         let Some(harness) = catalogue::harness(named.unwrap_or(slug)) else {
             return;
         };
-        for (id, reason) in Defaults::of(default, harness, |_| true).left_out {
+        for LeftOut { key, reason } in Defaults::of(default, harness, |_| true).left_out {
             self.warnings
-                .push(Warning::unusable_option(scope, &id, reason));
+                .push(Warning::unusable_option(scope, &key, reason));
         }
     }
 

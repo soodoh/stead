@@ -98,7 +98,9 @@ impl<'a> ModelOptions<'a> {
                 })
                 .collect();
         }
-        let declared = known(&self.declared).unwrap_or_default().into_iter();
+        let declared = declared_options(&self.declared)
+            .unwrap_or_default()
+            .into_iter();
         declared.cloned().map(offered).collect()
     }
 
@@ -116,7 +118,7 @@ impl<'a> ModelOptions<'a> {
         let reported = unchanged.and_then(|thread| self.report_for(thread));
         let known = match (reported, &self.declared) {
             (Some(report), _) => Some(report.options.iter().map(|it| &it.option).collect()),
-            (None, declared) => known(declared),
+            (None, declared) => declared_options(declared),
         };
         check(self.harness, known.as_deref(), id, value)
     }
@@ -124,7 +126,7 @@ impl<'a> ModelOptions<'a> {
     /// What is known of the option `id`, for any model.
     fn find(&self, id: &str) -> Option<&ModelOption> {
         let reported = self.report.into_iter().flat_map(|report| &report.options);
-        let declared = known(&self.declared).unwrap_or_default();
+        let declared = declared_options(&self.declared).unwrap_or_default();
         let mut options = reported.map(|it| &it.option).chain(declared);
         options.find(|option| option.id == id)
     }
@@ -151,7 +153,7 @@ impl<'a> ModelOptions<'a> {
 }
 
 /// The options that an adapter declares, or `None` when it can't say.
-fn known(declared: &DeclaredModelOptions) -> Option<Vec<&ModelOption>> {
+fn declared_options(declared: &DeclaredModelOptions) -> Option<Vec<&ModelOption>> {
     match declared {
         DeclaredModelOptions::Known(options) => Some(options.iter().collect()),
         DeclaredModelOptions::Unknown => None,
@@ -256,6 +258,20 @@ fn values(option: &ModelOption) -> String {
     choices.collect::<Vec<_>>().join(", ")
 }
 
+/// Why a Thread can't have more model options than [`MAX_MODEL_OPTIONS`].
+pub fn too_many() -> String {
+    format!("a Thread can't have more than {MAX_MODEL_OPTIONS} model options")
+}
+
+/// An option in `threads.default_model.options` that the profile's Harness can't have.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Its key there.
+    pub key: String,
+    /// Why not.
+    pub reason: String,
+}
+
 /// What `threads.default_model.options` comes to for a Harness.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Defaults {
@@ -263,8 +279,8 @@ pub struct Defaults {
     pub effort: Option<String>,
     /// The model options.
     pub model_options: Chosen,
-    /// The options that the Harness can't have, by their keys, and why not.
-    pub left_out: Vec<(String, String)>,
+    /// The options that the Harness can't have.
+    pub left_out: Vec<LeftOut>,
 }
 
 impl Defaults {
@@ -275,7 +291,7 @@ impl Defaults {
         wanted: impl Fn(&str) -> bool,
     ) -> Self {
         let declared = adapter::declared_model_options(harness);
-        let known = known(&declared);
+        let known = declared_options(&declared);
         let mut defaults = Self::default();
         for (key, value) in &default.options {
             if !wanted(key) {
@@ -284,9 +300,7 @@ impl Defaults {
             let problem = if key == EFFORT {
                 effort(harness, value).map(|effort| defaults.effort = Some(effort))
             } else if defaults.model_options.len() == MAX_MODEL_OPTIONS {
-                Err(format!(
-                    "a Thread can't have more than {MAX_MODEL_OPTIONS} model options"
-                ))
+                Err(too_many())
             } else {
                 let value = match value {
                     OptionValue::Switch(on) => ModelOptionValue::Switch(*on),
@@ -297,7 +311,8 @@ impl Defaults {
                 })
             };
             if let Err(reason) = problem {
-                defaults.left_out.push((key.clone(), reason));
+                let key = key.clone();
+                defaults.left_out.push(LeftOut { key, reason });
             }
         }
         defaults
