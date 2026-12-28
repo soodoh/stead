@@ -11,7 +11,7 @@
 //! - [`adapter`] is whichever adapter the process's Harness needs;
 //! - `incompatible` stops a holder that Steady can't speak to;
 //! - `ingest` is the transaction that commits what a batch of both changed;
-//! - `recovery` has the agent go on after a holder was lost.
+//! - `recovery` has the agent go on after its holder was lost or stopped.
 
 use std::collections::BTreeMap;
 use std::io;

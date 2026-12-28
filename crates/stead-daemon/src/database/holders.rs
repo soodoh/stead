@@ -64,7 +64,8 @@ pub enum HolderState {
     /// It never started, or Steady lost it before its process was known to have exited.
     Lost,
     /// Steady couldn't speak to it, as happens during M2 when it speaks an incompatible holder
-    /// protocol version. It was left running, and its Terminal marked not attachable.
+    /// protocol version. A Terminal's was left running, and the Terminal marked not attachable. A
+    /// Thread's is being stopped.
     Incompatible,
 }
 
@@ -149,11 +150,12 @@ pub fn exited_for_threads(connection: &Connection) -> rusqlite::Result<Vec<Holde
     threads_in_state(connection, HolderState::Exited)
 }
 
-/// The Thread Harness holders that may still be there: those that were being started, and those
-/// that had started.
+/// The Thread Harness holders that may still be there: those that were being started, those that had
+/// started, and incompatible ones that were being stopped.
 pub fn open_for_threads(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
     let mut open = threads_in_state(connection, HolderState::Spawning)?;
     open.extend(threads_in_state(connection, HolderState::Running)?);
+    open.extend(threads_in_state(connection, HolderState::Incompatible)?);
     Ok(open)
 }
 
@@ -275,8 +277,7 @@ pub fn answered(
     Ok(())
 }
 
-/// Records that Steady couldn't speak to a holder and left it running, with the protocol version
-/// it speaks if it said so.
+/// Records that Steady couldn't speak to a holder, with the protocol version it speaks if it said so.
 pub fn incompatible(
     tx: &mut WriteTx<'_>,
     id: &HolderId,

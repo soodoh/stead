@@ -215,6 +215,12 @@ impl Runner {
         })?;
         let (process, end_if_gone) = match running {
             Some((holder, process)) => match HarnessAdapter::restore(&process.adapter_state) {
+                Ok(adapter) if holder.state == HolderState::Incompatible => {
+                    // The last Steady was stopping it.
+                    let socket = holder.paths.socket.clone();
+                    let process = Process::new(holder.id.clone(), socket, adapter, holder.cursor);
+                    return self.replace_holder(process, &holder);
+                }
                 Ok(adapter) => {
                     let socket = holder.paths.socket;
                     let process = Process::new(holder.id, socket, adapter, holder.cursor);
@@ -252,7 +258,17 @@ impl Runner {
         };
         let connected = self.connect(&process.socket, grace);
         if let Some(version) = incompatible::other_version(&connected) {
-            return self.replace_holder(process, version);
+            let holder_id = process.holder_id.clone();
+            tracing::warn!(thread_id = %self.thread_id, %holder_id, version, "incompatible holder");
+            // Should Steady end before it is done, the next one goes on from here.
+            let holder = database.write(move |tx| {
+                holders::incompatible(tx, &holder_id, Some(version))?;
+                holders::get(tx, &holder_id)
+            })?;
+            return match holder {
+                Some(holder) => self.replace_holder(process, &holder),
+                None => Ok(Attempt::Done),
+            };
         }
         let mut client = match connected {
             Ok(client) => client,
@@ -342,28 +358,24 @@ impl Runner {
         }
     }
 
-    /// Stops a process whose holder speaks another protocol `version`, after committing everything that
-    /// the holder spooled. The next process goes on with what it was doing.
-    fn replace_holder(&self, mut process: Process, version: u32) -> Result<Attempt, Error> {
-        let database = &self.context.database;
-        let holder = database.read(|connection| holders::get(connection, &process.holder_id))?;
-        let Some(holder) = holder else {
-            return Ok(Attempt::Done);
-        };
-        let (thread_id, holder_id) = (self.thread_id.clone(), holder.id);
-        tracing::warn!(%thread_id, %holder_id, version, "stopping an incompatible holder");
+    /// Stops a process whose `holder` is incompatible, and commits everything that the holder spooled.
+    /// The next process goes on with what it was doing.
+    fn replace_holder(&self, mut process: Process, holder: &Holder) -> Result<Attempt, Error> {
+        let (thread_id, holder_id) = (self.thread_id.clone(), holder.id.clone());
         incompatible::stop(&holder.paths.socket, holder.pid)?;
-        let records = incompatible::drain(&holder.paths.spool, process.cursor);
-        let records = records.unwrap_or_else(|error| {
-            // Trying again would find no holder, and nothing more of the spool.
-            tracing::error!(%thread_id, %holder_id, %error, "cannot read a holder's spool");
-            Vec::new()
-        });
+        let (records, end) = match incompatible::drain(&holder.paths.spool, process.cursor) {
+            Ok(records) => (records, ProcessEnd::Incompatible),
+            Err(error) => {
+                tracing::error!(%thread_id, %holder_id, %error, "cannot read a holder's spool");
+                (Vec::new(), ProcessEnd::HolderLost)
+            }
+        };
         let now = (self.context.clock)();
         let profiles = self.context.profiles.current();
         let mut batch = process.digest(records, Vec::new(), now, None)?;
-        batch.end.get_or_insert(ProcessEnd::Incompatible);
-        database
+        batch.end.get_or_insert(end);
+        self.context
+            .database
             .write(move |tx| ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now))?;
         remove_files(&holder.paths)?;
         Ok(Attempt::Done)

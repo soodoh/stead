@@ -21,7 +21,7 @@ use stead_holder::client::HolderClient;
 use stead_holder::protocol::{self, HolderMessage, PROTOCOL_VERSION};
 use stead_holder::spool::Record;
 use stead_protocol::project::{Project, ProjectId};
-use stead_protocol::request::{FollowUp, Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::thread::ThreadState;
 use stead_protocol::thread_log::{
     InterruptReason, Item, ItemKind, MessageSender, SteadReason, SteadReasonKind, ThreadId,
@@ -316,20 +316,6 @@ fn an_idle_thread_whose_holder_is_lost_does_not_go_on() {
     assert_eq!(claude.launches().len(), 1);
 }
 
-fn enqueue(thread: &Follower, text: &str) {
-    let request = thread.client.request(RequestBody::ThreadSend {
-        thread_id: thread.thread_id.clone(),
-        text: text.to_owned(),
-        follow_up: Some(FollowUp::Queue),
-    });
-    let sent = outcome(&thread.client, request);
-    let is_queued = matches!(
-        sent,
-        Outcome::Result(ResponseBody::ThreadSent { queued: true, .. })
-    );
-    assert!(is_queued, "{sent:?}");
-}
-
 #[test]
 fn an_agent_that_is_still_to_go_on_is_told_so_once() {
     let home = Home::new();
@@ -338,7 +324,7 @@ fn an_agent_that_is_still_to_go_on_is_told_so_once() {
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
     thread.wait_for_text("First");
-    enqueue(&thread, "Also this");
+    thread.enqueue("Also this");
     claude.script(&works("Second"));
     kill_last_holder(&claude);
     // The message to go on waits behind this Turn, whose holder is lost too.
@@ -358,7 +344,7 @@ fn what_the_user_queued_goes_first() {
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
     thread.wait_for_text("Working");
-    enqueue(&thread, "Also this");
+    thread.enqueue("Also this");
     let answers = Scenario::claude().with_turn(says("Did that"));
     claude.script(&answers.with_turn(says("Finished")));
     kill_last_holder(&claude);
@@ -369,33 +355,129 @@ fn what_the_user_queued_goes_first() {
     );
 }
 
+/// Asks for something that the Thread does at once.
+fn ask(thread: &Follower, body: RequestBody) {
+    let request = thread.client.request(body);
+    let answer = outcome(&thread.client, request);
+    assert!(matches!(answer, Outcome::Result(_)), "{answer:?}");
+}
+
+#[test]
+fn a_stop_or_an_interrupt_also_ends_what_the_agent_was_to_go_on_with() {
+    for is_stop in [true, false] {
+        let home = Home::new();
+        let claude = FakeClaude::install(&home, &works("First"));
+        let _steady = home.start(options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Go");
+        thread.wait_for_text("First");
+        thread.enqueue("Also this");
+        let second = says("Second").with_action(Action::wait_for_interrupt());
+        claude.script(&Scenario::claude().with_turn(second).with_turn(says("Else")));
+        kill_last_holder(&claude);
+        // The message to go on waits behind this Turn.
+        thread.wait_for_text("Second");
+        let thread_id = thread.thread_id.clone();
+        ask(
+            &thread,
+            if is_stop {
+                RequestBody::ThreadStop { thread_id }
+            } else {
+                RequestBody::ThreadInterrupt { thread_id }
+            },
+        );
+        thread.wait_for_turns(2);
+        assert_eq!(thread.state(), ThreadState::Interrupted);
+        thread.send("Something else");
+        let items = thread.wait_for_turns(3);
+        assert_eq!(thread.state(), ThreadState::Idle);
+        assert_eq!(from_stead(&items), [""; 0]);
+        assert_eq!(claude.received().last().unwrap(), "Something else");
+    }
+}
+
+#[test]
+fn a_fresh_session_has_nothing_to_go_on_with() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &works("Working"));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    // The next process can't be started, so the message waits for the user.
+    let aside = home.claude().with_extension("aside");
+    fs::rename(home.claude(), &aside).unwrap();
+    kill_last_holder(&claude);
+    thread.wait_until("the failed launch", |items| {
+        shape(items).iter().any(|it| it.starts_with("notice: "))
+    });
+    fs::rename(&aside, home.claude()).unwrap();
+    claude.script(&Scenario::claude().with_turn(says("Hello")));
+    let started = Outcome::Result(ResponseBody::ThreadFreshSessionStarted);
+    assert_eq!(thread.try_fresh_session(), started);
+    thread.send("Hi");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(outcomes(&items), [LOST, COMPLETED]);
+    assert_eq!(thread.state(), ThreadState::Idle);
+    assert_eq!(claude.received()[2..], ["initialize", "Hi"]);
+}
+
+/// Has the program that runs as `claude` take everything and answer nothing. It notes what it is
+/// sent.
+struct Deaf {
+    program: PathBuf,
+    script: String,
+}
+
+impl Deaf {
+    fn install(home: &Home) -> Self {
+        let program = home.claude();
+        let script = fs::read_to_string(&program).unwrap();
+        let deaf = Self { program, script };
+        deaf.replace(&format!(
+            r#"echo "$PPID $*" >> "{}"
+            while read -r line; do echo "$line" >> "{}"; done"#,
+            deaf.program.with_file_name("fake/launches").display(),
+            deaf.heard().display(),
+        ));
+        deaf
+    }
+
+    /// A process that starts has the old program or the new one.
+    fn replace(&self, script: &str) {
+        let next = self.program.with_extension("next");
+        common::write_script(&next, script);
+        fs::rename(next, &self.program).unwrap();
+    }
+
+    fn heard(&self) -> PathBuf {
+        self.program.with_file_name("deaf")
+    }
+
+    fn wait_for(&self, text: &str) {
+        wait_for("the message", || {
+            let heard = fs::read_to_string(self.heard()).unwrap_or_default();
+            heard.contains(text).then_some(())
+        });
+    }
+
+    /// Has the program be what it was before.
+    fn undo(&self) {
+        self.replace(self.script.trim_start_matches("#!/bin/sh\n"));
+    }
+}
+
 #[test]
 fn an_agent_that_lost_its_first_turn_unsaved_goes_on_with_a_handoff() {
     let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("Fixed")));
     // It never takes the message, so there is no session to resume.
-    let claude = FakeClaude::install(&home, &Scenario::claude());
-    let script = fs::read_to_string(home.claude()).unwrap();
-    common::write_script(
-        &home.claude(),
-        &format!(
-            r#"echo "$PPID $*" >> "{}"
-            while read -r line; do echo "$line" >> "{}"; done"#,
-            home.claude().with_file_name("fake/launches").display(),
-            home.claude().with_file_name("deaf").display(),
-        ),
-    );
+    let deaf = Deaf::install(&home);
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Fix the parser");
-    let deaf = home.claude().with_file_name("deaf");
-    wait_for("the message", || {
-        let sent = fs::read_to_string(&deaf).unwrap_or_default();
-        sent.contains("Fix the parser").then_some(())
-    });
-    claude.script(&Scenario::claude().with_turn(says("Fixed")));
-    let next = home.claude().with_extension("next");
-    common::write_script(&next, script.trim_start_matches("#!/bin/sh\n"));
-    fs::rename(next, home.claude()).unwrap();
+    deaf.wait_for("Fix the parser");
+    deaf.undo();
     kill_last_holder(&claude);
 
     let items = thread.wait_for_turns(2);
@@ -405,6 +487,34 @@ fn an_agent_that_lost_its_first_turn_unsaved_goes_on_with_a_handoff() {
     let prompt = received.last().unwrap();
     assert!(prompt.contains("User:\nFix the parser\n\n"), "{prompt}");
     assert!(prompt.ends_with(CONTINUE), "{prompt}");
+}
+
+#[test]
+fn an_agent_that_goes_on_is_told_what_it_may_not_have_read() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("One")));
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    let thread_id = thread.stop_with(steady);
+    kill_only_holder(&home, &claude);
+    let deaf = Deaf::install(&home);
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    thread.send("Fix the parser");
+    deaf.wait_for("Fix the parser");
+    deaf.undo();
+    claude.script(&Scenario::claude().with_turn(says("Fixed")));
+    kill_last_holder(&claude);
+
+    let items = thread.wait_for_turns(3);
+    assert_eq!(outcomes(&items), [COMPLETED, LOST, COMPLETED]);
+    let told = format!(
+        "{CONTINUE}\n\nYou may not have read this message from the user:\n\nFix the parser"
+    );
+    assert_eq!(from_stead(&items), [told.as_str()]);
+    assert_eq!(claude.received().last().unwrap(), &told);
 }
 
 /// Answers every connection as a holder of another protocol version does.
@@ -542,4 +652,51 @@ fn an_incompatible_holder_whose_turn_had_ended_is_stopped_without_a_word() {
     assert_eq!(thread.state(), ThreadState::Idle);
     assert!(left.is_gone());
     assert_eq!(claude.launches().len(), 1);
+}
+
+#[test]
+fn an_incompatible_holder_that_was_being_stopped_is_still_drained() {
+    let home = Home::new();
+    let turn = says_in_two_parts(&home).with_action(Action::wait_for_interrupt());
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("part0");
+    let left = leave_incompatible(&home, thread, steady, "part1");
+    // A Steady that crashed after it had killed the holder leaves this.
+    fs::remove_file(&left.files[0]).unwrap();
+    kill_last_holder(&claude);
+    let database = rusqlite::Connection::open(home.paths().database()).unwrap();
+    let marked = "UPDATE holders SET state = '\"incompatible\"'";
+    assert_eq!(database.execute(marked, []).unwrap(), 1);
+    drop(database);
+    claude.script(&Scenario::claude().with_turn(says("Finished")));
+
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, left.thread_id.clone());
+    let items = thread.wait_for_turns(2);
+    assert_eq!(outcomes(&items), [RESTARTED, COMPLETED]);
+    assert_eq!(shape(&items)[2], "assistant: part0part1");
+    assert!(left.is_gone());
+}
+
+#[test]
+fn an_incompatible_holder_whose_spool_cannot_be_read_is_lost() {
+    let home = Home::new();
+    let turn = says_in_two_parts(&home).with_action(Action::wait_for_interrupt());
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("part0");
+    let left = leave_incompatible(&home, thread, steady, "part1");
+    fs::write(&left.files[1], "not a spool").unwrap();
+    claude.script(&Scenario::claude().with_turn(says("Finished")));
+
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, left.thread_id.clone());
+    let items = thread.wait_for_turns(2);
+    assert_eq!(outcomes(&items), [LOST, COMPLETED]);
+    assert!(left.is_gone());
 }

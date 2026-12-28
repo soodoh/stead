@@ -42,7 +42,8 @@ pub struct Digest {
 /// when they have nothing to tell the agent. Rewound items, messages that were taken back unread and
 /// what Subagents did are left out.
 ///
-/// Items are kept whole. Only when the newest message alone is too long, it is cut short.
+/// Items are kept whole. Only one that doesn't fit is cut short when the digest would otherwise have
+/// nothing but tool calls.
 pub fn build<'a, I>(items: I, budget: u64) -> Option<Digest>
 where
     I: IntoIterator<Item = &'a Item, IntoIter: DoubleEndedIterator>,
@@ -51,20 +52,17 @@ where
     let budget = usize::try_from(budget).unwrap_or(usize::MAX);
     let mut room = budget.saturating_mul(CHARS_PER_TOKEN).saturating_sub(fixed);
     let mut newest_first = Vec::new();
-    let mut has_message = false;
+    let mut has_text = false;
     let mut is_cut = false;
     for item in items.into_iter().rev() {
         let Some(mut section) = section(item) else {
             continue;
         };
-        let is_message = matches!(
-            item.kind,
-            ItemKind::UserMessage { .. } | ItemKind::AssistantMessage { .. }
-        );
+        let is_text = !matches!(item.kind, ItemKind::ToolCall { .. });
         let available = room.saturating_sub(chars(SEPARATOR));
         if chars(&section) > available {
             is_cut = true;
-            if is_message && !has_message && available > chars(CUT) {
+            if is_text && !has_text && available > chars(CUT) {
                 section = section.chars().take(available - chars(CUT)).collect();
                 section.push_str(CUT);
                 newest_first.push(section);
@@ -72,7 +70,7 @@ where
             break;
         }
         room = available - chars(&section);
-        has_message |= is_message;
+        has_text |= is_text;
         newest_first.push(section);
     }
     if newest_first.is_empty() {

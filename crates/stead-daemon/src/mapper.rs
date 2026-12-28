@@ -731,6 +731,19 @@ impl MappingState {
         !self.has_blocking_request() && !self.interrupt_requested && !self.usage_limited
     }
 
+    /// The messages that end with the process, though the agent may not have read them: the next process
+    /// gets only the commands in `kept`. The ones that the user wants back aren't among them.
+    pub fn given_up<'a>(
+        &'a self,
+        kept: &'a BTreeSet<CommandId>,
+    ) -> impl Iterator<Item = &'a ItemId> {
+        let dropped = self.accepted.iter().filter(|(id, _)| !kept.contains(*id));
+        dropped.filter_map(|(id, item_id)| {
+            let is_wanted_back = self.withdrawing().any(|withdrawing| withdrawing == id);
+            (!is_wanted_back).then_some(item_id)
+        })
+    }
+
     /// Records that a Fresh session was requested, clearing any sticky `interrupted` or
     /// `waiting_for_reset` state.
     pub fn clear_sticky_state(&mut self) {

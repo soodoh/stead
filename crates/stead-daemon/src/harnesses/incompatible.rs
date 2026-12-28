@@ -34,11 +34,14 @@ pub fn other_version(connected: &Result<HolderClient, ClientError>) -> Option<u3
 }
 
 /// Kills the holder that listens on `socket`, and the process that it holds. `pid` is the holder's, if
-/// it is known.
+/// it is known. One that has gone already is fine: its pid can be another process's by now.
 pub fn stop(socket: &Path, pid: Option<u32>) -> io::Result<()> {
+    let Ok(stream) = UnixStream::connect(socket) else {
+        return Ok(());
+    };
     let holder = match pid {
         Some(pid) => libc::pid_t::try_from(pid).map_err(io::Error::other)?,
-        None => peer_pid(&UnixStream::connect(socket)?)?,
+        None => peer_pid(&stream)?,
     };
     // Nobody could tell which they were once the holder is gone.
     let held = children(holder)?;
@@ -75,7 +78,7 @@ fn kill(pid: libc::pid_t) -> io::Result<()> {
     }
 }
 
-/// The processes that `parent` started and that still run.
+/// The processes that `parent` started.
 #[cfg(target_os = "linux")]
 fn children(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
     let mut children = Vec::new();
@@ -98,7 +101,7 @@ fn children(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
     Ok(children)
 }
 
-/// The processes that `parent` started and that still run.
+/// The processes that `parent` started.
 #[cfg(target_os = "macos")]
 fn children(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
     // A holder has one.

@@ -108,6 +108,13 @@ impl Home {
         files_in(&self.root.join("h"))
     }
 
+    /// Waits until no Harness runs on this home.
+    pub fn wait_for_no_process(&self) {
+        wait_for("the end of the process", || {
+            self.holder_sockets().is_empty().then_some(())
+        });
+    }
+
     /// The spools of the holders on this home.
     pub fn spools(&self) -> Vec<PathBuf> {
         files_in(&self.root.join("state/holders"))

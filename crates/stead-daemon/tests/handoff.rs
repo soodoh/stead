@@ -6,15 +6,14 @@ mod common;
 use std::fs;
 use std::sync::Arc;
 
-use common::claude::{FakeClaude, Follower, outcomes, says, shape};
+use common::claude::{FakeClaude, Follower, on_profile, outcomes, shape, turns};
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, wait_for};
 use serde_json::json;
 use stead_daemon::handoff::digest::{self, Digest};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
-use stead_fake_harness::{PiExtensionCompaction, Scenario};
-use stead_protocol::thread::ThreadOptions;
+use stead_fake_harness::PiExtensionCompaction;
 use stead_protocol::thread_log::{
     Attachment, HandoffReason, Item, ItemId, ItemKind, ItemStatus, MessageSender, Origin, RewindId,
     SubagentId, Todo, TodoStatus, ToolCallId, ToolKind, TurnOutcome,
@@ -257,6 +256,20 @@ fn a_newest_message_too_long_for_the_budget_is_cut() {
     assert!(!text.contains("Old"), "{text}");
 }
 
+#[test]
+fn a_newest_plan_too_long_for_the_budget_is_cut_too() {
+    let plan = item(ItemKind::Plan {
+        text: "x".repeat(10_000),
+    });
+    let items = [user("Old"), plan, call("Run it", "", ItemStatus::Completed)];
+    let text = build(&items, 200).text;
+    assert!(text.contains("Plan:\nxxx"), "{text}");
+    assert!(
+        text.contains("x… (cut short)\n\nTool Bash: Run it (completed)"),
+        "{text}"
+    );
+}
+
 /// A profile with another Continuation key than `claude`'s, and one of the same key.
 const PROFILES: &str = r#"
     [profiles.work]
@@ -278,27 +291,6 @@ fn options(home: &Home) -> Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
     }
-}
-
-fn on_profile(slug: &str) -> ThreadOptions {
-    ThreadOptions {
-        profile: Some(slug.to_owned()),
-        ..ThreadOptions::default()
-    }
-}
-
-/// Turns that say these texts.
-fn turns(texts: &[&str]) -> Scenario {
-    let texts = texts.iter();
-    texts.fold(Scenario::claude(), |scenario, text| {
-        scenario.with_turn(says(text))
-    })
-}
-
-fn wait_for_no_process(home: &Home) {
-    wait_for("the end of the process", || {
-        home.holder_sockets().is_empty().then_some(())
-    });
 }
 
 /// The sessions, the reason and the tokens of each Handoff in the log.
@@ -339,7 +331,7 @@ fn a_switch_to_another_continuation_key_gives_the_new_session_a_digest_once() {
 
     claude.script(&turns(&["Tests added", "Done"]));
     thread.set(on_profile("work"));
-    wait_for_no_process(&home);
+    home.wait_for_no_process();
     thread.send("Add tests");
     thread.wait_for_turns(2);
     thread.send("Anything else?");
@@ -379,7 +371,7 @@ fn a_digest_goes_out_again_when_the_first_launch_of_its_session_fails() {
     thread.send("First");
     thread.wait_for_turns(1);
     thread.set(on_profile("broken"));
-    wait_for_no_process(&home);
+    home.wait_for_no_process();
     thread.send("Second");
     assert_eq!(
         outcomes(&thread.wait_for_turns(2)),
@@ -409,7 +401,7 @@ fn a_digest_has_nothing_from_before_a_fresh_session() {
     thread.send("First");
     thread.wait_for_turns(1);
     thread.try_fresh_session();
-    wait_for_no_process(&home);
+    home.wait_for_no_process();
     claude.script(&turns(&["Two"]));
     thread.send("Second");
     thread.wait_for_turns(2);
@@ -418,7 +410,7 @@ fn a_digest_has_nothing_from_before_a_fresh_session() {
 
     claude.script(&turns(&["Three"]));
     thread.set(on_profile("work"));
-    wait_for_no_process(&home);
+    home.wait_for_no_process();
     thread.send("Third");
     thread.wait_for_turns(3);
     let (digest, _) = digest_before(claude.received().last().unwrap(), "Third");
@@ -442,7 +434,7 @@ fn a_digest_reaches_another_harness() {
     thread.send("First");
     thread.wait_for_turns(1);
     thread.set(on_profile("pi"));
-    wait_for_no_process(&home);
+    home.wait_for_no_process();
     thread.send("Second");
     thread.wait_for_turns(2);
     thread.send("Third");

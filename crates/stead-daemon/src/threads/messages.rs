@@ -8,6 +8,7 @@ use stead_protocol::thread_log::{
     EntryBody, ItemId, ItemKind, MessageSender, Origin, Patch, ThreadId,
 };
 
+use super::stead_messages::forget_interrupted_turn;
 use super::{
     add_item_as, fresh_command_id, fresh_id, index, next_message_session, queue, refuse,
     unknown_thread,
@@ -142,12 +143,14 @@ pub fn interrupt_and_send(
     deliver(tx, thread_id, message, Delivery::Prompt, profiles, now)
 }
 
-/// Queues the command that interrupts the Turn that runs or is due.
+/// Queues the command that interrupts the Turn that runs or is due. The agent isn't to go on with an
+/// earlier one after that either.
 pub(super) fn interrupt_turn(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
+    forget_interrupted_turn(tx, thread_id)?;
     outbox::push(tx, thread_id, &Command::interrupt(fresh_command_id(now)?))?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::user_interrupted)
 }

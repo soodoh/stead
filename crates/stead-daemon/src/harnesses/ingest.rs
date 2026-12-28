@@ -10,7 +10,7 @@ use stead_harness::{
 };
 use stead_holder::paths::HolderId;
 use stead_holder::spool::Seq;
-use stead_protocol::thread_log::{InterruptReason, ThreadId, TurnOutcome};
+use stead_protocol::thread_log::{InterruptReason, ItemId, ThreadId, TurnOutcome};
 use stead_protocol::{Timestamp, Ulid};
 
 use super::{Context, recovery};
@@ -463,6 +463,7 @@ fn settle(
         outbox::remove(tx, command_id)?;
     }
     let kept = outbox::settle(tx, thread_id, keep)?;
+    let given_up: Vec<ItemId> = state.given_up(&kept).cloned().collect();
     let mut ids = Ids::new(now);
     let mapped = mapper::process_ended(state, outcome, &kept, problem, || ids.next());
     ids.check()?;
@@ -485,7 +486,7 @@ fn settle(
     }
     index::publish(tx, thread_id, profiles, now)?;
     if goes_on {
-        recovery::go_on(tx, thread_id, profiles, now)?;
+        recovery::go_on(tx, thread_id, &given_up, profiles, now)?;
     }
     let state = harness_sessions::mapping(tx, thread_id)?;
     queue::advance(tx, thread_id, &state, profiles, now)

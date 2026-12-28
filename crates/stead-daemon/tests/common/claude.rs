@@ -7,7 +7,7 @@ use std::time::Instant;
 use stead_client::Client;
 use stead_daemon::serve::RunningSteady;
 use stead_fake_harness::{Action, Scenario, TurnSpec, read_stdin_log};
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{FollowUp, Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::{Thread, ThreadOptions, ThreadState};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, ThreadId, TurnOutcome};
@@ -190,6 +190,22 @@ impl Follower {
         }
     }
 
+    /// Puts a message into the Thread's queue, behind the Turn that runs.
+    pub fn enqueue(&self, text: &str) -> ItemId {
+        let request = self.client.request(RequestBody::ThreadSend {
+            thread_id: self.thread_id.clone(),
+            text: text.to_owned(),
+            follow_up: Some(FollowUp::Queue),
+        });
+        match outcome(&self.client, request) {
+            Outcome::Result(ResponseBody::ThreadSent {
+                item_id,
+                queued: true,
+            }) => item_id,
+            other => panic!("the message wasn't queued: {other:?}"),
+        }
+    }
+
     /// Asks to change what the Thread runs on.
     pub fn try_set(&self, options: ThreadOptions) -> Outcome {
         let request = self.client.request(RequestBody::ThreadSetOptions {
@@ -359,4 +375,19 @@ pub fn shape(items: &[Item]) -> Vec<String> {
 
 pub fn says(text: &str) -> TurnSpec {
     TurnSpec::new().with_action(Action::text([text]))
+}
+
+/// Turns that say these texts.
+pub fn turns(texts: &[&str]) -> Scenario {
+    let texts = texts.iter();
+    texts.fold(Scenario::claude(), |scenario, text| {
+        scenario.with_turn(says(text))
+    })
+}
+
+pub fn on_profile(slug: &str) -> ThreadOptions {
+    ThreadOptions {
+        profile: Some(slug.to_owned()),
+        ..ThreadOptions::default()
+    }
 }
