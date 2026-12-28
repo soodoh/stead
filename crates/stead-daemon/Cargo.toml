@@ -54,11 +54,14 @@ ureq = "3.6.0"
 uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+# Checks the hashes by which the web listener's policy allows its built-in pages' style and script.
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 stead-client = { path = "../stead-client" }
 # Runs the fake Harnesses that offer model options.
 stead-daemon = { path = ".", features = ["test-support"] }
 stead-fake-harness = { path = "../stead-fake-harness" }
 # `test_increment` lets tests of the database and the session do without a feature's requests.
 stead-protocol = { path = "../stead-protocol", features = ["test-support"] }
+tempfile = "3.27.0"
 # Shows what a PTY holder's snapshots and output look like, independently of `stead-vt`.
 vt100 = "0.18.1"
