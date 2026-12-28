@@ -103,6 +103,7 @@ impl<E: Error + 'static> Error for RunError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Journal(err) => Some(err),
+            Self::InvalidTrigger { error, .. } => Some(error),
             _ => None,
         }
     }

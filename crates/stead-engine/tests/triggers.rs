@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
+use std::error::Error as _;
 use std::fs;
 use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::json;
 use stead_engine::{
-    DAILY_LATE_GRACE, Engine, JournalStore, MemoryHost, NewRun, ParsedTrigger, RunId, RunState,
-    TimeZone, TimerTarget, TriggerError, TriggerMode, TriggerPlan, TriggerSpec, Weekday,
-    WorkflowHost, format_due_time, load_folder, next_due_after, plan_trigger,
+    DAILY_LATE_GRACE, Engine, JournalStore, MemoryHost, MemoryJournalError, NewRun, ParsedTrigger,
+    RunError, RunId, RunState, TimeZone, TimerTarget, TriggerError, TriggerMode, TriggerPlan,
+    TriggerSpec, Weekday, WorkflowHost, format_due_time, load_folder, next_due_after, plan_trigger,
 };
 use tempfile::tempdir;
 
@@ -78,6 +79,41 @@ fn parsed_trigger_validates_specs_and_deduplicates_weekdays() {
         }),
         Err(TriggerError::InvalidWeekday("monday".to_owned()))
     );
+
+    assert_eq!(
+        parse_every("1 minute").canonical_key().unwrap(),
+        "every:60000"
+    );
+    assert_eq!(parse_every("60s").canonical_key().unwrap(), "every:60000");
+    assert_eq!(
+        parse_daily("09:00", None).canonical_key().unwrap(),
+        "daily:09:00"
+    );
+    assert_eq!(
+        parse_daily("09:00", Some(&["fri", "mon", "mon"]))
+            .canonical_key()
+            .unwrap(),
+        "daily:09:00:mon,fri"
+    );
+    assert_eq!(
+        parse_daily(
+            "09:00",
+            Some(&["sun", "sat", "fri", "thu", "wed", "tue", "mon"])
+        )
+        .canonical_key()
+        .unwrap(),
+        "daily:09:00"
+    );
+
+    let err = RunError::<MemoryJournalError>::InvalidTrigger {
+        workflow: "wf".to_owned(),
+        index: 0,
+        error: TriggerError::EmptyWeekdays,
+    };
+    assert_eq!(
+        err.source().map(ToString::to_string),
+        Some(TriggerError::EmptyWeekdays.to_string())
+    );
 }
 
 #[test]
@@ -129,6 +165,7 @@ fn every_trigger_arms_keeps_fires_and_coalesces_missed_slots() {
         panic!("expected Fire");
     };
     assert_eq!(fire.workflow, "tick");
+    assert_eq!(fire.trigger, "every:300000");
     assert_eq!(fire.index, 0);
     assert_eq!(fire.expected_armed_at, utc("2026-01-01T00:05:00Z"));
     assert_eq!(fire.scheduled_at, utc("2026-01-01T00:05:00Z"));
@@ -509,10 +546,10 @@ async fn load_source(source: &str) -> stead_engine::LoadedFolder {
     load_folder(dir.path()).await.unwrap()
 }
 
-async fn trigger_due(host: &MemoryHost, workflow: &str, index: u32) -> Option<i64> {
+async fn trigger_due(host: &MemoryHost, workflow: &str, trigger: &str) -> Option<i64> {
     let target = TimerTarget::Trigger {
         workflow: workflow.to_owned(),
-        index,
+        trigger: trigger.to_owned(),
     };
     host.transact(move |tx| {
         Ok(tx
@@ -565,11 +602,11 @@ export default workflow(
     // MemoryHost starts at 2026-01-01T00:00:00Z (Wed 2025-12-31 19:00 EST).
     engine.sync_triggers(true).await.unwrap();
     assert_eq!(
-        trigger_due(&host, "scheduled", 0).await,
+        trigger_due(&host, "scheduled", "every:300000").await,
         Some(utc("2026-01-01T00:05:00Z"))
     );
     assert_eq!(
-        trigger_due(&host, "scheduled", 1).await,
+        trigger_due(&host, "scheduled", "daily:09:00:mon,fri").await,
         Some(utc("2026-01-02T14:00:00Z"))
     );
 
@@ -604,7 +641,7 @@ export default workflow(
     let missed = engine.fire_due_triggers(true).await.unwrap();
     assert_eq!(missed.len(), 1);
     assert_eq!(
-        trigger_due(&host, "scheduled", 1).await,
+        trigger_due(&host, "scheduled", "daily:09:00:mon,fri").await,
         Some(utc("2026-01-02T14:00:00Z"))
     );
 
@@ -629,7 +666,7 @@ export default workflow(
         json!({ "scheduledAt": "2026-01-02T14:00:00Z" })
     );
     assert_eq!(
-        trigger_due(&host, "scheduled", 1).await,
+        trigger_due(&host, "scheduled", "daily:09:00:mon,fri").await,
         Some(utc("2026-01-05T14:00:00Z"))
     );
 }
@@ -676,7 +713,7 @@ export default workflow(
     assert!(engine.fire_due_triggers(true).await.unwrap().is_empty());
     assert!(host.take_woken().is_empty());
     assert_eq!(
-        trigger_due(&host, "tick", 0).await,
+        trigger_due(&host, "tick", "every:300000").await,
         Some(utc("2026-01-01T00:10:00Z"))
     );
 
@@ -765,7 +802,7 @@ export default workflow(
         ]
     );
     assert_eq!(
-        trigger_due(&host, "sweep", 1).await,
+        trigger_due(&host, "sweep", "daily:09:00").await,
         Some(utc("2026-01-03T09:00:00Z"))
     );
 }
@@ -796,11 +833,11 @@ export default workflow(
     advance_to(&host, "2026-03-08T05:00:00Z");
     engine.rearm_triggers().await.unwrap();
     assert_eq!(
-        trigger_due(&host, "dst", 0).await,
+        trigger_due(&host, "dst", "daily:02:30").await,
         Some(utc("2026-03-08T07:00:00Z"))
     );
     assert_eq!(
-        trigger_due(&host, "dst", 1).await,
+        trigger_due(&host, "dst", "daily:01:30").await,
         Some(utc("2026-03-08T06:30:00Z"))
     );
     // 01:30 EST fires at 06:30Z.
@@ -838,7 +875,7 @@ export default workflow(
         json!({ "scheduledAt": "2026-03-08T07:00:00Z" })
     );
     assert_eq!(
-        trigger_due(&host, "dst", 0).await,
+        trigger_due(&host, "dst", "daily:02:30").await,
         Some(utc("2026-03-09T06:30:00Z"))
     );
 
@@ -846,14 +883,14 @@ export default workflow(
     advance_to(&host, "2026-11-01T04:00:00Z");
     engine.rearm_triggers().await.unwrap();
     assert_eq!(
-        trigger_due(&host, "dst", 1).await,
+        trigger_due(&host, "dst", "daily:01:30").await,
         Some(utc("2026-11-01T05:30:00Z"))
     );
     advance_to(&host, "2026-11-01T05:30:00Z");
     let fold_fired = engine.fire_due_triggers(true).await.unwrap();
     assert_eq!(fold_fired.len(), 1);
     assert_eq!(
-        trigger_due(&host, "dst", 1).await,
+        trigger_due(&host, "dst", "daily:01:30").await,
         Some(utc("2026-11-02T06:30:00Z"))
     );
     // Second 01:30 EST at 06:30Z must not fire.
@@ -893,11 +930,11 @@ export default workflow(
     // Re-enable: nothing missed fires, and future slots are armed.
     assert!(engine.fire_due_triggers(true).await.unwrap().is_empty());
     assert_eq!(
-        trigger_due(&host, "gated", 0).await,
+        trigger_due(&host, "gated", "every:300000").await,
         Some(utc("2026-01-01T09:35:00Z"))
     );
     assert_eq!(
-        trigger_due(&host, "gated", 1).await,
+        trigger_due(&host, "gated", "daily:09:00").await,
         Some(utc("2026-01-02T09:00:00Z"))
     );
 
@@ -906,11 +943,11 @@ export default workflow(
     engine.rearm_triggers().await.unwrap();
     assert!(engine.fire_due_triggers(true).await.unwrap().is_empty());
     assert_eq!(
-        trigger_due(&host, "gated", 0).await,
+        trigger_due(&host, "gated", "every:300000").await,
         Some(utc("2026-01-03T10:05:00Z"))
     );
     assert_eq!(
-        trigger_due(&host, "gated", 1).await,
+        trigger_due(&host, "gated", "daily:09:00").await,
         Some(utc("2026-01-04T09:00:00Z"))
     );
 }
@@ -958,4 +995,290 @@ export default workflow(
         .unwrap()
         .unwrap();
     assert_eq!(run.version, pinned_version);
+}
+
+#[test]
+fn daily_plan_rearms_when_time_zone_changes_and_keeps_valid_dst_slots() {
+    let daily_0900 = parse_daily("09:00", None);
+    let london = tz("Europe/London");
+    let ny = tz("America/New_York");
+
+    // Armed for 09:00 GMT (09:00Z), then zone changes to NY at 08:30Z (03:30 EST).
+    assert_eq!(
+        plan_trigger(
+            "wf",
+            0,
+            &daily_0900,
+            Some(utc("2026-01-01T09:00:00Z")),
+            utc("2026-01-01T08:30:00Z"),
+            &ny,
+            TriggerMode::Enabled,
+        )
+        .unwrap(),
+        TriggerPlan::Arm {
+            due_at: utc("2026-01-01T14:00:00Z"),
+        }
+    );
+    // Armed for 09:00 EST (14:00Z), then zone changes to London at 08:30Z.
+    assert_eq!(
+        plan_trigger(
+            "wf",
+            0,
+            &daily_0900,
+            Some(utc("2026-01-01T14:00:00Z")),
+            utc("2026-01-01T08:30:00Z"),
+            &london,
+            TriggerMode::Enabled,
+        )
+        .unwrap(),
+        TriggerPlan::Arm {
+            due_at: utc("2026-01-01T09:00:00Z"),
+        }
+    );
+
+    // Valid DST gap slot (02:30 -> 03:00 EDT = 07:00Z) is kept.
+    assert_eq!(
+        plan_trigger(
+            "wf",
+            0,
+            &parse_daily("02:30", None),
+            Some(utc("2026-03-08T07:00:00Z")),
+            utc("2026-03-08T06:00:00Z"),
+            &ny,
+            TriggerMode::Enabled,
+        )
+        .unwrap(),
+        TriggerPlan::Keep {
+            due_at: utc("2026-03-08T07:00:00Z"),
+        }
+    );
+    // Valid first fold slot (01:30 EDT = 05:30Z) is kept; stale second fold (06:30Z) is replaced.
+    assert_eq!(
+        plan_trigger(
+            "wf",
+            0,
+            &parse_daily("01:30", None),
+            Some(utc("2026-11-01T05:30:00Z")),
+            utc("2026-11-01T04:00:00Z"),
+            &ny,
+            TriggerMode::Enabled,
+        )
+        .unwrap(),
+        TriggerPlan::Keep {
+            due_at: utc("2026-11-01T05:30:00Z"),
+        }
+    );
+    assert_eq!(
+        plan_trigger(
+            "wf",
+            0,
+            &parse_daily("01:30", None),
+            Some(utc("2026-11-01T06:30:00Z")),
+            utc("2026-11-01T05:45:00Z"),
+            &ny,
+            TriggerMode::Enabled,
+        )
+        .unwrap(),
+        TriggerPlan::Arm {
+            due_at: utc("2026-11-02T06:30:00Z"),
+        }
+    );
+    // Whole-day skip across midnight (Pacific/Apia Friday 2011-12-30 -> 2011-12-31T00:00+14) is kept.
+    assert_eq!(
+        plan_trigger(
+            "wf",
+            0,
+            &parse_daily("09:00", Some(&["fri"])),
+            Some(utc("2011-12-30T10:00:00Z")),
+            utc("2011-12-30T09:00:00Z"),
+            &tz("Pacific/Apia"),
+            TriggerMode::Enabled,
+        )
+        .unwrap(),
+        TriggerPlan::Keep {
+            due_at: utc("2011-12-30T10:00:00Z"),
+        }
+    );
+}
+
+#[tokio::test]
+async fn engine_reconciles_triggers_across_reloads_by_canonical_identity() {
+    let wf = |triggers: &str, body: &str| {
+        format!(
+            r#"
+import {{ workflow, every, daily, s }} from "stead";
+export default workflow(
+    "reload",
+    {{
+        payload: s.object({{ scheduledAt: s.string() }}),
+        triggers: [{triggers}],
+    }},
+    async ({{ scheduledAt }}) => {body},
+);
+"#
+        )
+    };
+
+    let host = Rc::new(MemoryHost::new());
+    let engine = Engine::new(Rc::clone(&host));
+    advance_to(&host, "2026-01-05T08:00:00Z"); // Monday
+
+    // Case 1: removing an earlier trigger keeps daily("09:00") at 09:00Z and drops every("1 minute").
+    host.set_workflows(
+        load_source(&wf(r#"every("1 minute"), daily("09:00")"#, "scheduledAt")).await,
+    );
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(
+        trigger_due(&host, "reload", "every:60000").await,
+        Some(utc("2026-01-05T08:01:00Z"))
+    );
+    assert_eq!(
+        trigger_due(&host, "reload", "daily:09:00").await,
+        Some(utc("2026-01-05T09:00:00Z"))
+    );
+
+    advance_to(&host, "2026-01-05T08:00:30Z");
+    host.set_workflows(load_source(&wf(r#"daily("09:00")"#, "scheduledAt")).await);
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(trigger_count(&host).await, 1);
+    assert_eq!(trigger_due(&host, "reload", "every:60000").await, None);
+    assert_eq!(
+        trigger_due(&host, "reload", "daily:09:00").await,
+        Some(utc("2026-01-05T09:00:00Z"))
+    );
+    advance_to(&host, "2026-01-05T08:01:00Z");
+    assert!(engine.fire_due_triggers(true).await.unwrap().is_empty());
+
+    // Case 2: reordering triggers preserves each trigger's exact armed due time.
+    host.set_workflows(load_source(&wf(r#"every("5m"), daily("09:00")"#, "scheduledAt")).await);
+    engine.sync_triggers(true).await.unwrap();
+    let every_due = trigger_due(&host, "reload", "every:300000").await;
+    let daily_due = trigger_due(&host, "reload", "daily:09:00").await;
+    assert_eq!(every_due, Some(utc("2026-01-05T08:06:00Z")));
+    assert_eq!(daily_due, Some(utc("2026-01-05T09:00:00Z")));
+
+    advance_to(&host, "2026-01-05T08:02:00Z");
+    host.set_workflows(load_source(&wf(r#"daily("09:00"), every("5m")"#, "scheduledAt")).await);
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(
+        trigger_due(&host, "reload", "every:300000").await,
+        every_due
+    );
+    assert_eq!(trigger_due(&host, "reload", "daily:09:00").await, daily_due);
+
+    // Body-only and equivalent syntax reloads preserve timers without duplicates.
+    host.set_workflows(
+        load_source(&wf(
+            r#"daily("09:00", { weekdays: ["sun", "sat", "fri", "thu", "wed", "tue", "mon"] }), every("300s"), every("5 minutes")"#,
+            "`v2:${scheduledAt}`",
+        ))
+        .await,
+    );
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(trigger_count(&host).await, 2);
+    assert_eq!(
+        trigger_due(&host, "reload", "every:300000").await,
+        every_due
+    );
+    assert_eq!(trigger_due(&host, "reload", "daily:09:00").await, daily_due);
+
+    // Case 3a: editing daily time in place (09:00 -> 08:30) replaces timer and fires at 08:30Z.
+    host.set_workflows(load_source(&wf(r#"daily("08:30")"#, "scheduledAt")).await);
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(trigger_count(&host).await, 1);
+    assert_eq!(
+        trigger_due(&host, "reload", "daily:08:30").await,
+        Some(utc("2026-01-05T08:30:00Z"))
+    );
+
+    // Case 3b: narrowing weekdays on Monday (08:30 -> 08:30 fri) replaces Monday timer with Friday.
+    host.set_workflows(
+        load_source(&wf(
+            r#"daily("08:30", { weekdays: ["fri"] })"#,
+            "scheduledAt",
+        ))
+        .await,
+    );
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(trigger_due(&host, "reload", "daily:08:30").await, None);
+    assert_eq!(
+        trigger_due(&host, "reload", "daily:08:30:fri").await,
+        Some(utc("2026-01-09T08:30:00Z"))
+    );
+    advance_to(&host, "2026-01-05T08:30:00Z");
+    assert!(engine.fire_due_triggers(true).await.unwrap().is_empty());
+
+    // Case 3c: editing every interval (24h -> 1m) replaces the 24h timer with now + 1m.
+    host.set_workflows(load_source(&wf(r#"every("24h")"#, "scheduledAt")).await);
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(
+        trigger_due(&host, "reload", "every:86400000").await,
+        Some(utc("2026-01-06T08:30:00Z"))
+    );
+    host.set_workflows(load_source(&wf(r#"every("1m")"#, "scheduledAt")).await);
+    engine.fire_due_triggers(true).await.unwrap();
+    assert_eq!(trigger_count(&host).await, 1);
+    assert_eq!(trigger_due(&host, "reload", "every:86400000").await, None);
+    assert_eq!(
+        trigger_due(&host, "reload", "every:60000").await,
+        Some(utc("2026-01-05T08:31:00Z"))
+    );
+
+    // Case 3d: switching every <-> daily replaces timer cleanly.
+    host.set_workflows(load_source(&wf(r#"daily("09:00")"#, "scheduledAt")).await);
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(trigger_count(&host).await, 1);
+    assert_eq!(trigger_due(&host, "reload", "every:60000").await, None);
+    assert_eq!(
+        trigger_due(&host, "reload", "daily:09:00").await,
+        Some(utc("2026-01-05T09:00:00Z"))
+    );
+}
+
+#[tokio::test]
+async fn engine_rearms_daily_trigger_when_host_time_zone_changes() {
+    let folder = load_source(
+        r#"
+import { workflow, daily, s } from "stead";
+export default workflow(
+    "tzshift",
+    {
+        payload: s.object({ scheduledAt: s.string() }),
+        triggers: [daily("09:00")],
+    },
+    async ({ scheduledAt }) => scheduledAt,
+);
+"#,
+    )
+    .await;
+
+    let host = Rc::new(MemoryHost::new());
+    host.set_time_zone(tz("Europe/London"));
+    host.set_workflows(folder);
+    let engine = Engine::new(Rc::clone(&host));
+
+    advance_to(&host, "2026-01-01T08:00:00Z");
+    engine.sync_triggers(true).await.unwrap();
+    assert_eq!(
+        trigger_due(&host, "tzshift", "daily:09:00").await,
+        Some(utc("2026-01-01T09:00:00Z"))
+    );
+
+    // Shift Europe/London -> America/New_York at 08:30Z (03:30 EST): re-arms to 09:00 EST (14:00Z).
+    advance_to(&host, "2026-01-01T08:30:00Z");
+    host.set_time_zone(tz("America/New_York"));
+    assert!(engine.fire_due_triggers(true).await.unwrap().is_empty());
+    assert_eq!(
+        trigger_due(&host, "tzshift", "daily:09:00").await,
+        Some(utc("2026-01-01T14:00:00Z"))
+    );
+
+    // Shift back to Europe/London at 08:45Z: re-arms to 09:00 GMT (09:00Z) instead of skipping it.
+    advance_to(&host, "2026-01-01T08:45:00Z");
+    host.set_time_zone(tz("Europe/London"));
+    assert!(engine.fire_due_triggers(true).await.unwrap().is_empty());
+    assert_eq!(
+        trigger_due(&host, "tzshift", "daily:09:00").await,
+        Some(utc("2026-01-01T09:00:00Z"))
+    );
 }
