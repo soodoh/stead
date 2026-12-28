@@ -1636,3 +1636,82 @@ export default workflow("example", {{}}, async () => {{}});
         }
     }
 }
+
+/// An entry that holds `declaration`, or that only type-imports the module that does: an
+/// `export import` is a `require` call in a module that runs.
+fn write_import_equals(root: &Path, holder: &str, declaration: &str) {
+    let import = if holder == "example.ts" {
+        declaration
+    } else {
+        write_file(root, holder, declaration);
+        r#"import type * as Held from "./_lib/held";"#
+    };
+    write_file(
+        root,
+        "example.ts",
+        &format!(
+            r#"
+import {{ workflow }} from "stead";
+{import}
+export default workflow("example", {{}}, async () => {{}});
+"#
+        ),
+    );
+}
+
+const IMPORT_EQUALS: [(&str, &str); 4] = [
+    ("example.ts", r#"import type X = require("{}");"#),
+    (
+        "example.ts",
+        r#"import X = require("{}"); let value: X.Config;"#,
+    ),
+    ("example.ts", r#"export import type X = require("{}");"#),
+    ("_lib/held.ts", r#"export import X = require("{}");"#),
+];
+
+#[tokio::test]
+async fn files_named_only_by_import_equals_declarations_are_part_of_the_version() {
+    for (holder, declaration) in IMPORT_EQUALS {
+        let specifier = if holder == "example.ts" {
+            "./_lib/types"
+        } else {
+            "./types"
+        };
+        let declaration = declaration.replace("{}", specifier);
+        let dir = tempdir().unwrap();
+        write_import_equals(dir.path(), holder, &declaration);
+        write_file(dir.path(), "_lib/types.ts", "export type Config = 1;\n");
+
+        let first = load_folder(dir.path()).await.expect(&declaration);
+        let entry = first.entry("example.ts").unwrap();
+        assert!(
+            entry.sources.contains_key("_lib/types.ts"),
+            "{declaration}: {:?}",
+            entry.sources.keys()
+        );
+
+        write_file(dir.path(), "_lib/types.ts", "export type Config = 2;\n");
+        let next = load_folder(dir.path()).await.unwrap();
+        assert_ne!(
+            next.entry("example.ts").unwrap().version,
+            entry.version,
+            "{declaration}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_import_equals_declaration_that_names_no_file_is_refused_at_load() {
+    for specifier in ["./missing", "zod", "node:fs", "../../outside"] {
+        for (holder, declaration) in IMPORT_EQUALS {
+            let declaration = declaration.replace("{}", specifier);
+            let dir = tempdir().unwrap();
+            write_import_equals(dir.path(), holder, &declaration);
+            let err = load_folder(dir.path()).await.unwrap_err();
+            let LoadError::Module(err) = err else {
+                panic!("{declaration}: {err:?}");
+            };
+            assert!(err.to_string().contains(specifier), "{err}");
+        }
+    }
+}

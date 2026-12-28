@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ImportExpression, TSImportType};
+use oxc_ast::ast::{Expression, ImportExpression, TSExternalModuleReference, TSImportType};
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{walk_import_expression, walk_ts_import_type};
 use oxc_codegen::{Codegen, CodegenOptions, CodegenReturn};
@@ -59,7 +59,7 @@ pub(crate) struct StrippedModule {
     pub(crate) code: String,
     pub(crate) source_map: SourceMap<'static>,
     /// Module specifiers from the original TypeScript AST: static ones (including `import type`),
-    /// those of `import()` calls and those of `import("…")` types.
+    /// those of `import()` calls, of `import("…")` types and of `import X = require("…")`.
     pub(crate) imports: Vec<String>,
 }
 
@@ -192,8 +192,9 @@ where
     }
 }
 
-/// The imports of a module that its module record leaves out: `import()` calls and `import("…")`
-/// types. Only a string literal says, before the code runs, which file has to be part of the version.
+/// The imports of a module that its module record leaves out: `import()` calls, `import("…")` types
+/// and `import X = require("…")`. Only a string literal says, before the code runs, which file has to
+/// be part of the version.
 #[derive(Default)]
 struct InlineImports {
     specifiers: Vec<String>,
@@ -219,6 +220,11 @@ impl<'a> Visit<'a> for InlineImports {
         self.specifiers
             .push(import.source.value.display().to_string());
         walk_ts_import_type(self, import);
+    }
+
+    fn visit_ts_external_module_reference(&mut self, reference: &TSExternalModuleReference<'a>) {
+        self.specifiers
+            .push(reference.expression.value.display().to_string());
     }
 }
 
