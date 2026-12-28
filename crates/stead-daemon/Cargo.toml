@@ -56,6 +56,8 @@ uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 [dev-dependencies]
 # Checks the hashes by which the web listener's policy allows its built-in pages' style and script.
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+# Lexes this crate's sources, with line numbers, for the check in `database::migrations`.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 stead-client = { path = "../stead-client" }
 # Runs the fake Harnesses that offer model options.
 stead-daemon = { path = ".", features = ["test-support"] }
