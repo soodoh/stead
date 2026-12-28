@@ -1790,6 +1790,122 @@ export default workflow("example", {
     );
 }
 
+/// Runs a Workflow whose body handles that "merge" failed and gives up. The clean-up program ends
+/// as `broken` says, and `on_end` has to throw. After two drives every program works, and the third
+/// has to complete the Run. Returns the result and every program that ran.
+async fn clean_up_after_giving_up(on_end: &str, broken: Result<ExecOutput, HostError>) -> String {
+    let steady = Steady::new();
+    steady.host.script_exec(move |request| {
+        let ended = match request.args.concat().as_str() {
+            "merge" => Err(HostError::new("merge broke")),
+            "clean" => broken.clone(),
+            name => Ok(printed(name)),
+        };
+        async move { ended }
+    });
+    let folder = load(&format!(
+        r#"import {{ workflow, step, exec }} from "stead";
+let failed: any;
+export default workflow("example", {{ async onEnd() {{ {on_end} }} }}, async () => {{
+    try {{
+        await step("merge", {{}}, () => exec("print", ["merge"]));
+    }} catch (error) {{
+        failed = error;
+        await step("comment", {{}}, () => exec("print", ["comment"]));
+        return "gave up";
+    }}
+    return "merged";
+}});"#
+    ))
+    .await;
+    let id = steady.start(&folder, json!(null)).await;
+    for _ in 0..2 {
+        assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+    }
+    steady
+        .host
+        .script_exec(|request| async move { Ok(printed(&request.args.concat())) });
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    let result = steady.run(&id).await.result.unwrap();
+    format!(
+        "{}: {}",
+        result.as_str().unwrap(),
+        steady.printed().join(" ")
+    )
+}
+
+#[tokio::test]
+async fn a_failed_host_call_in_on_end_keeps_the_failures_the_body_handled() {
+    let offline = Err(HostError::new("offline"));
+    assert_eq!(
+        clean_up_after_giving_up(r#"await exec("print", ["clean"]);"#, offline).await,
+        "gave up: merge comment clean clean clean"
+    );
+    let not_clean = ExecOutput {
+        code: Some(1),
+        ..ExecOutput::default()
+    };
+    let check = r#"
+        const cleaned = await exec("print", ["clean"]);
+        if (cleaned.code !== 0) throw new Error("not clean");
+    "#;
+    assert_eq!(
+        clean_up_after_giving_up(check, Ok(not_clean)).await,
+        "gave up: merge comment clean clean clean"
+    );
+}
+
+#[tokio::test]
+async fn an_error_in_on_end_that_has_a_failure_of_the_body_as_its_cause_retries_that() {
+    let on_end = r#"
+        await exec("print", ["clean"]);
+        if (failed) throw new Error("not merged", { cause: failed });
+    "#;
+    assert_eq!(
+        clean_up_after_giving_up(on_end, Ok(printed(""))).await,
+        "merged: merge comment clean merge clean merge clean"
+    );
+}
+
+#[tokio::test]
+async fn an_error_in_on_end_about_a_finished_steps_result_keeps_the_failures_the_body_handled() {
+    let on_end = |check: &str| {
+        format!(
+            r#"import {{ workflow, step, exec }} from "stead";
+export default workflow("example", {{
+    async onEnd() {{
+        const code = await step("clean", {{}}, async () => (await exec("print", ["clean"])).code);
+        {check}
+    }},
+}}, async () => {{
+    try {{ await step("merge", {{}}, () => exec("print", ["merge"])); }} catch {{ return "gave up"; }}
+    return "merged";
+}});"#
+        )
+    };
+    let steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        match request.args.concat().as_str() {
+            "merge" => Err(HostError::new("merge broke")),
+            _ => Ok(ExecOutput {
+                code: Some(1),
+                ..ExecOutput::default()
+            }),
+        }
+    });
+    let strict = load(&on_end(r#"if (code !== 0) throw new Error("not clean");"#)).await;
+    let id = steady.start(&strict, json!(null)).await;
+    // The second drive answers "clean" from the journal, so no program runs in it.
+    for _ in 0..2 {
+        assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Paused));
+        assert_eq!(steady.error(&id).await, "not clean");
+    }
+    steady.repin(&id, &load(&on_end("")).await).await;
+    assert_eq!(steady.engine.drive(&id).await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&id).await.result, Some(json!("gave up")));
+    assert_eq!(steady.printed(), ["merge", "clean"]);
+}
+
 #[tokio::test]
 async fn a_retried_call_drops_the_clock_values_read_after_its_failure() {
     let steady = Steady::new();

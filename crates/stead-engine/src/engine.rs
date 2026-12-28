@@ -177,6 +177,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
             ending: Vec::new(),
             host_calls_of: BTreeMap::new(),
             calls: BTreeSet::new(),
+            on_end_called_host: false,
             failed_beside_others: BTreeSet::new(),
             host_calls: FuturesUnordered::new(),
         };
@@ -312,6 +313,8 @@ struct Drive<H: WorkflowHost> {
     host_calls_of: BTreeMap<String, usize>,
     /// The durable calls the body made, or `onEnd` once that runs.
     calls: BTreeSet<String>,
+    /// Whether `onEnd` has made a host call outside a Step.
+    on_end_called_host: bool,
     /// The calls whose failures the last pause marked to run again.
     retried: BTreeSet<String>,
     /// The calls that failed while others that the code had made were still open.
@@ -516,8 +519,9 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         if self.recorder.has_unsaved() {
             self.commit(|_, _| Ok(())).await?;
         }
-        if let Some(step) = &step {
-            *self.host_calls_of.entry(step.clone()).or_default() += 1;
+        match &step {
+            Some(step) => *self.host_calls_of.entry(step.clone()).or_default() += 1,
+            None => self.on_end_called_host = true,
         }
         let host = Rc::clone(&self.host);
         self.host_calls.push(Box::pin(async move {
@@ -629,11 +633,17 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     /// three cases where that can't be told, and it runs again, too:
     ///
     /// - The error names no call, so any failure can be behind it. For an error in `onEnd`, that is
-    ///   any failure in `onEnd`, or in the body if `onEnd` had none.
+    ///   any failure in `onEnd`, or in the body if `onEnd` made no durable call and no host call.
     /// - A call it names has failed again after a retry. That call may depend on a failure that was
     ///   handled, and would then fail the same way for ever.
     /// - The failure came after that of a call to run again, which had others beside it. The
     ///   journal would hand it to the code before the retry ends, and the code may fail with it.
+    ///
+    /// If `onEnd` made a call of its own, its error may be about that call, such as a clean-up
+    /// command that exited with an error. The failures that the body handled then stay, even when
+    /// the error is about one of them and has only its message, and even when a Step in `onEnd`
+    /// fails again because of one. Such a Run pauses the same way until its source changes. An
+    /// error that has the body's failure as its `cause` names it, so that one does run again.
     fn culprits(&self, thrown: &Thrown) -> BTreeSet<String> {
         let mut found = thrown.calls.clone();
         found.extend(thrown.late_step.clone());
@@ -644,7 +654,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 .filter(|call| self.calls.contains(&call.name) && (unclear || failed(call, true)))
                 .map(|call| call.name.clone()),
         );
-        if found.is_empty() {
+        if found.is_empty() && self.calls.is_empty() && !self.on_end_called_host {
             found.extend(failures().map(|call| call.name.clone()));
         }
 
