@@ -220,20 +220,14 @@ struct PendingCall {
 /// One entry of [`ChildPollState::unread_live`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LiveStep {
-    entry: LiveEntry,
+    /// The finished call. A step with neither this nor a `prompt` is an interrupted Turn, which
+    /// stops every Subagent.
+    call: Option<LiveCall>,
+    /// The text of a prompt or steer sent to agy. It tells which interrupts came before it.
+    #[serde(default)]
+    prompt: Option<String>,
     /// The Subagents that this step stopped, which Steady has been told.
     stopped: BTreeSet<NativeSessionId>,
-}
-
-/// What a [`LiveStep`] is of.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-enum LiveEntry {
-    /// A finished call.
-    Call(LiveCall),
-    /// A prompt or steer sent to agy, with its text. It tells which interrupts came before it.
-    Prompt(String),
-    /// An interrupted Turn, which stops every Subagent.
-    Interrupt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,32 +250,23 @@ impl LiveCall {
 }
 
 impl LiveStep {
-    fn new(entry: LiveEntry) -> Self {
-        Self {
-            entry,
-            stopped: BTreeSet::new(),
-        }
-    }
-
-    fn call(&self) -> Option<&LiveCall> {
-        match &self.entry {
-            LiveEntry::Call(live) => Some(live),
-            LiveEntry::Prompt(_) | LiveEntry::Interrupt => None,
-        }
+    fn is_interrupt(&self) -> bool {
+        self.call.is_none() && self.prompt.is_none()
     }
 
     fn reports(&self, call: &SubagentCall, status: ToolCallStatus) -> bool {
-        self.call().is_some_and(|live| live.reports(call, status))
+        self.call
+            .as_ref()
+            .is_some_and(|live| live.reports(call, status))
     }
 
     /// Whether this step names `id` as one it stops.
     fn stops(&self, id: &NativeSessionId) -> bool {
-        match &self.entry {
-            LiveEntry::Call(live) => {
+        match &self.call {
+            Some(live) => {
                 live.succeeded && live.call.stops().is_some_and(|target| target.names(id))
             }
-            LiveEntry::Prompt(_) => false,
-            LiveEntry::Interrupt => true,
+            None => self.is_interrupt(),
         }
     }
 
@@ -299,7 +284,7 @@ impl LiveStep {
 
     /// The Subagent that this step messaged.
     fn resumed(&self) -> Option<&str> {
-        let live = self.call().filter(|live| live.succeeded)?;
+        let live = self.call.as_ref().filter(|live| live.succeeded)?;
         live.call.recipient()
     }
 
@@ -308,7 +293,7 @@ impl LiveStep {
     }
 
     fn is_unnamed_start(&self) -> bool {
-        self.call().is_some_and(|live| {
+        self.call.as_ref().is_some_and(|live| {
             live.succeeded
                 && live.started.is_none()
                 && live.call.tool == SubagentTool::InvokeSubagent
@@ -388,7 +373,8 @@ impl ChildPollState {
         // Queued even if it stopped none, as it also stops those that the transcript hasn't named
         // yet.
         self.unread_live.push_back(LiveStep {
-            entry: LiveEntry::Interrupt,
+            call: None,
+            prompt: None,
             stopped,
         });
     }
@@ -407,7 +393,8 @@ impl ChildPollState {
             }
         }
         self.unread_live.push_back(LiveStep {
-            entry: LiveEntry::Call(live),
+            call: Some(live),
+            prompt: None,
             stopped,
         });
     }
@@ -505,10 +492,7 @@ impl ChildPollState {
         {
             self.begin_run(id);
         }
-        match step.entry {
-            LiveEntry::Call(live) => Some(live),
-            LiveEntry::Prompt(_) | LiveEntry::Interrupt => None,
-        }
+        step.call
     }
 
     /// Reaches the live steps up to the one at `position`, and returns that one's call.
@@ -544,8 +528,8 @@ impl ChildPollState {
         let position = self
             .unread_live
             .iter()
-            .take_while(|step| step.call().is_none())
-            .position(|step| matches!(&step.entry, LiveEntry::Prompt(sent) if sent == text));
+            .take_while(|step| step.call.is_none())
+            .position(|step| step.prompt.as_deref() == Some(text));
         if let Some(position) = position {
             self.reach_through(position, finished);
         }
@@ -558,8 +542,8 @@ impl ChildPollState {
         while let Some(position) = self
             .unread_live
             .iter()
-            .position(|step| !matches!(step.entry, LiveEntry::Prompt(_)))
-            && matches!(self.unread_live[position].entry, LiveEntry::Interrupt)
+            .position(|step| step.prompt.is_none())
+            && self.unread_live[position].is_interrupt()
         {
             self.reach_through(position, finished);
         }
@@ -1115,8 +1099,11 @@ impl AgyAdapter {
         if let AdapterOutput::WriteBytes(write) = &output
             && let Some(text) = sent_prompt(&write.bytes)
         {
-            let prompt = LiveStep::new(LiveEntry::Prompt(text));
-            self.child_poll.unread_live.push_back(prompt);
+            self.child_poll.unread_live.push_back(LiveStep {
+                call: None,
+                prompt: Some(text),
+                stopped: BTreeSet::new(),
+            });
         }
         if let AdapterOutput::Event { ref mut event } = output
             && event.scope.is_none()
