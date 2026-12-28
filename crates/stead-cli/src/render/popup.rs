@@ -251,7 +251,7 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
         Popup::ConversationSettings => {
             let (outer, part) = settings::conversation_at(view, area, at);
             if let Some(part) = part {
-                return Hit::ConversationSetting(part);
+                return Hit::ConversationSetting(part, at.y);
             }
             outer
         }

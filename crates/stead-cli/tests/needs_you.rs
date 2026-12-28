@@ -11,6 +11,7 @@ use common::open_thread::{
 };
 use common::terminal_pane::is_change;
 use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Size;
 use serde_json::{Value, json};
 use stead_cli::config::{ClientState, ProjectKey, View};
 use stead_client::ClientEvent;
@@ -318,6 +319,73 @@ fn a_settings_error_shows_its_file_and_opens_the_settings_view() {
     driver.key(KeyCode::Enter);
     assert_shows(&driver, "All Projects / Settings");
     assert_eq!(opened(&steady), []);
+}
+
+#[test]
+fn a_second_click_where_a_row_was_clicked_opens_that_row() {
+    let steady = a_waiting_steady();
+    add_record(
+        &steady,
+        "more",
+        "settings_error",
+        "config.toml was refused",
+        "12",
+        json!({}),
+    );
+    let mut driver = start(&steady);
+    // The error's two lines of detail are over the other one once it is selected.
+    click_on(&mut driver, "steady.toml was refused");
+    assert_shows(&driver, "line 3: unknown field `colour`");
+    let at = find(&driver, "config.toml was refused");
+
+    click_on(&mut driver, "config.toml was refused");
+    assert_hides(&driver, "line 3: unknown field `colour`");
+    assert_eq!(find(&driver, "config.toml was refused"), at);
+
+    click_on(&mut driver, "config.toml was refused");
+    assert_shows(&driver, "All Projects / Settings");
+}
+
+#[test]
+fn a_clicked_heading_stays_where_it_was_clicked() {
+    let steady = a_waiting_steady();
+    let mut driver = start(&steady);
+    click_on(&mut driver, "steady.toml was refused");
+    let at = find(&driver, "Approvals");
+
+    // It folds, and a second click there unfolds it.
+    click_on(&mut driver, "Approvals");
+    assert_hides(&driver, "git push --tags");
+    assert_eq!(find(&driver, "Approvals"), at);
+    click_on(&mut driver, "Approvals");
+    assert_shows(&driver, "git push --tags");
+    assert_eq!(find(&driver, "Approvals"), at);
+}
+
+#[test]
+fn a_resize_lets_go_of_a_clicked_row() {
+    let steady = a_waiting_steady();
+    let mut driver = start(&steady);
+    let top = find(&driver, "Approvals");
+    click_on(&mut driver, "steady.toml was refused");
+    assert_eq!(find(&driver, "Approvals").y, top.y + 1);
+
+    driver.resize(Size::new(80, 23));
+    assert_eq!(find(&driver, "Approvals").y, top.y);
+}
+
+#[test]
+fn the_keys_let_go_of_a_clicked_row() {
+    let steady = a_waiting_steady();
+    let mut driver = start(&steady);
+    let top = find(&driver, "Approvals");
+    click_on(&mut driver, "steady.toml was refused");
+    // The approval's detail left an empty line over everything.
+    assert_eq!(find(&driver, "Approvals").y, top.y + 1);
+
+    // Even where the selection has no further to go.
+    driver.key(KeyCode::Down);
+    assert_eq!(find(&driver, "Approvals"), top);
 }
 
 #[test]

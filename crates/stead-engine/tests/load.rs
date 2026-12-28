@@ -1556,3 +1556,83 @@ export default workflow("example", {{}}, async () => await import("{specifier}")
         assert!(err.to_string().contains(specifier), "{err}");
     }
 }
+
+#[tokio::test]
+async fn files_named_only_by_import_types_are_part_of_the_version() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "example.ts",
+        r#"
+import { workflow } from "stead";
+const config: import("./_lib/types").Config = { retries: 1 };
+type Values = typeof import("./_lib/values");
+type Boxed = import("./_lib/box").Box<Array<import("./_lib/item").Item>>;
+const wait: import("stead").Duration = "5m";
+export default workflow("example", {}, async () => config.retries);
+"#,
+    );
+    let leaves = [
+        "_lib/box.ts",
+        "_lib/item.ts",
+        "_lib/nested.ts",
+        "_lib/values.ts",
+    ];
+    for path in leaves {
+        write_file(dir.path(), path, "export type Box<T> = T;\n");
+    }
+    write_file(
+        dir.path(),
+        "_lib/types.ts",
+        r#"export type Config = { retries: number; nested?: import("./nested").Box<1> };"#,
+    );
+
+    let first = load_folder(dir.path()).await.unwrap();
+    let entry = first.entry("example.ts").unwrap();
+    assert_eq!(
+        entry.sources.keys().collect::<Vec<_>>(),
+        [
+            "_lib/box.ts",
+            "_lib/item.ts",
+            "_lib/nested.ts",
+            "_lib/types.ts",
+            "_lib/values.ts",
+            "example.ts"
+        ]
+    );
+
+    let mut version = entry.version.clone();
+    for path in leaves.into_iter().chain(["_lib/types.ts"]) {
+        write_file(dir.path(), path, "export type Box<T> = [T];\n");
+        let next = load_folder(dir.path()).await.unwrap();
+        let changed = next.entry("example.ts").unwrap().version.clone();
+        assert_ne!(changed, version, "{path}");
+        version = changed;
+    }
+}
+
+#[tokio::test]
+async fn an_import_type_that_names_no_file_is_refused_at_load() {
+    for specifier in ["./_lib/missing", "zod", "node:fs", "../outside"] {
+        for annotation in ["import(\"{}\").T", "Array<typeof import(\"{}\")>"] {
+            let annotation = annotation.replace("{}", specifier);
+            let dir = tempdir().unwrap();
+            write_file(
+                dir.path(),
+                "example.ts",
+                &format!(
+                    r#"
+import {{ workflow }} from "stead";
+let value: {annotation};
+export default workflow("example", {{}}, async () => {{}});
+"#
+                ),
+            );
+            let err = load_folder(dir.path()).await.unwrap_err();
+            let LoadError::Module(err) = err else {
+                panic!("{annotation}: {err:?}");
+            };
+            assert!(err.to_string().contains(specifier), "{err}");
+        }
+    }
+}
