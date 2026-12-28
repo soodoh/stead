@@ -37,7 +37,8 @@
 //!   - `skip_client_run`, when set, says why the client run skips the script: its client
 //!     side sends something a conforming client of this build never sends, such as a frame
 //!     out of turn, or a request, stream or auth kind this build doesn't know. Only the
-//!     server run plays it.
+//!     server run plays it, so it doesn't count towards the script that every request and
+//!     response needs the client runs to play.
 //!
 //!   `server` may also set `snapshot_chunk_bytes`, the session's snapshot chunk budget; 1
 //!   puts each item in a chunk of its own. And it may set `outbound_queue_bytes`, how many

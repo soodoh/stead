@@ -6,7 +6,9 @@
 mod script;
 mod server;
 
+use script::Step;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -112,6 +114,68 @@ fn the_required_fixtures_exist() {
             assert!(path.is_file(), "{} is missing", path.display());
         }
     }
+}
+
+/// The wire tags of the variants of `name`, an enum in `src/request.rs` that serde tags in
+/// `snake_case`. They are read from the source, so that a new variant is among them with no
+/// list to add it to.
+fn wire_tags(name: &str) -> BTreeSet<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/request.rs");
+    let file = syn::parse_file(&fs::read_to_string(&path).unwrap())
+        .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    let found = file.items.iter().find_map(|item| match item {
+        syn::Item::Enum(found) if found.ident == name => Some(found),
+        _ => None,
+    });
+    let found = found.unwrap_or_else(|| panic!("no enum {name} in {}", path.display()));
+    let snake_case = |variant: &syn::Variant| {
+        let mut tag = String::new();
+        for letter in variant.ident.to_string().chars() {
+            if letter.is_ascii_uppercase() && !tag.is_empty() {
+                tag.push('_');
+            }
+            tag.push(letter.to_ascii_lowercase());
+        }
+        tag
+    };
+    found.variants.iter().map(snake_case).collect()
+}
+
+/// ADR 0011: a protocol change isn't done until both clients pass its fixtures. So every
+/// request and response needs a script that the client runs play.
+#[test]
+fn every_request_and_response_has_a_client_played_fixture() {
+    let mut requests = wire_tags("RequestBody");
+    // What a request of an unknown kind decodes to: no client sends it.
+    requests.remove("unsupported");
+    let mut responses = wire_tags("ResponseBody");
+    for path in scripts_under(&fixtures_dir()) {
+        let script = script::parse(&fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        if script.setup.skip_client_run.is_some() {
+            continue;
+        }
+        for step in &script.steps {
+            let (uncovered, tag) = match step {
+                Step::Client { frame } if frame["type"] == "request" => {
+                    (&mut requests, &frame["body"]["type"])
+                }
+                Step::Server { frame } if frame["type"] == "response" => {
+                    (&mut responses, &frame["result"]["type"])
+                }
+                _ => continue,
+            };
+            if let Some(tag) = tag.as_str() {
+                uncovered.remove(tag);
+            }
+        }
+    }
+    assert!(
+        requests.is_empty() && responses.is_empty(),
+        "no script that the client runs play has these requests {requests:?} or these \
+         responses {responses:?}: add them to one under fixtures/protocol/ that doesn't set \
+         setup.skip_client_run"
+    );
 }
 
 /// A script that resumes a client 599 entries behind, more than the session reads from
