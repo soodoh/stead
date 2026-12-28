@@ -134,8 +134,9 @@ struct ChildPollState {
     #[serde(default)]
     live_step: Option<u64>,
     /// Subagents that the parent started or messaged and that are stopped as far as the parent
-    /// transcript has been read. Their reports are stale until `send_message` resumes them, from
-    /// the parent or from the Subagent that started them.
+    /// transcript has been read. Until `send_message` resumes them, from the parent or from the
+    /// Subagent that started them, their reports are stale, except those of
+    /// [`interrupted_subagents`](Self::interrupted_subagents).
     #[serde(default)]
     stopped_subagents: BTreeSet<NativeSessionId>,
     /// Subagents that the parent started or messaged and that are in a run, as far as the
@@ -145,6 +146,16 @@ struct ChildPollState {
     /// [`running_subagents`](Self::running_subagents).
     #[serde(default)]
     transcript_running: BTreeSet<NativeSessionId>,
+    /// Subagents whose answer was emitted after Steady was told of a live stop that the parent
+    /// transcript has only after that answer. Steady shows the answer now, so if the stop also
+    /// ends a later run, it must be told again.
+    #[serde(default)]
+    answered_since_told: BTreeSet<NativeSessionId>,
+    /// Subagents that an interrupt stopped, until the parent transcript reaches a prompt or call
+    /// that live output reported after it. No step says when the interrupt stopped them, and a
+    /// stopped Subagent sends nothing, so an answer read until then is from before the stop.
+    #[serde(default)]
+    interrupted_subagents: BTreeSet<NativeSessionId>,
     /// Open `send_message` tool calls seen in child transcripts whose result step has not been
     /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, recipient)`.
     #[serde(default)]
@@ -394,6 +405,7 @@ impl ChildPollState {
         nested.retain(|id| !direct.contains(id));
         let mut killed: Vec<NativeSessionId> = direct.union(&nested).cloned().collect();
         sort_deepest_first(&mut killed, &self.subagent_parents);
+        self.answered_since_told.retain(|id| !killed.contains(id));
         out.extend(killed.iter().map(stopped));
         LiveStopped { direct, nested }
     }
@@ -501,8 +513,14 @@ impl ChildPollState {
         self.transcript_running.insert(id);
     }
 
+    /// Whether Steady was told that `id` stopped, at a step that the transcript hasn't reached.
+    fn is_told_later(&self, id: &NativeSessionId) -> bool {
+        self.unread_live.iter().any(|later| later.is_told(id))
+    }
+
     /// Does what `step`, just taken from [`unread_live`](Self::unread_live), did to the runs that
-    /// the transcript has reached. Adds the stops that Steady doesn't know of to `finished`.
+    /// the transcript has reached. Adds the stops that Steady doesn't know of, or no longer shows,
+    /// to `finished`.
     fn reach_live_step(
         &mut self,
         mut step: LiveStep,
@@ -516,14 +534,18 @@ impl ChildPollState {
         sort_deepest_first(&mut ended, parents);
         for id in ended {
             // Steady may know of this stop, or of one that live output reported for a later run.
-            let is_told =
-                step.is_told(&id) || self.unread_live.iter().any(|later| later.is_told(&id));
-            if !is_told {
+            let is_told = step.is_told(&id) || self.is_told_later(&id);
+            // An answer emitted since then replaced what Steady was told.
+            if self.answered_since_told.remove(&id) || !is_told {
                 step.stopped.insert(id.clone());
                 finished.push(stopped_event(&id));
             }
         }
         step.apply_to(&mut self.stopped_subagents);
+        if step.is_interrupt() {
+            self.interrupted_subagents
+                .extend(step.stopped.iter().cloned());
+        }
         if let Some(id) = step.resumed().map(NativeSessionId::new)
             && self.started_subagents.contains(&id)
         {
@@ -555,7 +577,9 @@ impl ChildPollState {
             .unread_live
             .iter()
             .position(|live| live.reports(call, status))?;
-        self.reach_through(position, finished)
+        let live = self.reach_through(position, finished);
+        self.interrupted_subagents.clear();
+        live
     }
 
     /// Moves past the live step of a prompt that the parent transcript holds, which reaches the
@@ -571,6 +595,7 @@ impl ChildPollState {
             .position(|step| step.prompt.as_deref() == Some(text));
         if let Some(position) = position {
             self.reach_through(position, finished);
+            self.interrupted_subagents.clear();
         }
     }
 
@@ -950,14 +975,15 @@ impl AgyAdapter {
                                             &mut visited,
                                             &mut queue,
                                         );
-                                        let stopped_later = next
-                                            .unread_live
-                                            .iter()
-                                            .any(|live| live.stopped.contains(&id));
                                         let resumed_later =
                                             next.unread_live.iter().any(|live| live.resumes(&id));
                                         if *outcome == SubagentOutcome::Stopped {
+                                            let stopped_later = next
+                                                .unread_live
+                                                .iter()
+                                                .any(|live| live.stopped.contains(&id));
                                             next.stopped_subagents.insert(id.clone());
+                                            next.interrupted_subagents.remove(&id);
                                             next.end_resumed_under(&id);
                                             // Live output emitted the stop of anything it knew to
                                             // be running, so this is left only for a stop it
@@ -982,10 +1008,15 @@ impl AgyAdapter {
                                             }
                                             continue;
                                         }
-                                        // A report from before a stop that Steady already knows
-                                        // of must not replace it.
-                                        if stopped_later || next.stopped_subagents.contains(&id) {
+                                        // A report from after a stop must not replace it, but
+                                        // one from before a stop that Steady was told of does.
+                                        if next.stopped_subagents.contains(&id)
+                                            && !next.interrupted_subagents.contains(&id)
+                                        {
                                             continue;
+                                        }
+                                        if next.is_told_later(&id) {
+                                            next.answered_since_told.insert(id.clone());
                                         }
                                         next.transcript_running.remove(&id);
                                         if !resumed_later {
