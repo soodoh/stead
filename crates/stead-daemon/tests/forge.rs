@@ -926,15 +926,15 @@ fn forge_on(github: &FakeGitHub, home: &Home) -> GitHub {
     )
 }
 
-fn stead() -> Repository {
-    Repository::from_remote("github.com/soodoh/stead").unwrap()
+fn repository() -> Repository {
+    Repository::from_remote(&format!("github.com/{REPO}")).unwrap()
 }
 
 #[test]
 fn recorded_answers_are_read_through_the_forge_interface_and_reused_by_etag() {
     let (github, home) = (FakeGitHub::start(), Home::new());
-    let pull_request = "/repos/soodoh/stead/pulls/782";
-    let issue = "/repos/soodoh/stead/issues/198";
+    let pull_request = &format!("/repos/{REPO}/pulls/782");
+    let issue = &format!("/repos/{REPO}/issues/198");
     github.answer("GET", pull_request, recording("pull_request"));
     github.answer("GET", issue, recording("issue"));
     github.answer_graphql(
@@ -966,10 +966,13 @@ fn recorded_answers_are_read_through_the_forge_interface_and_reused_by_etag() {
     };
     for _ in 0..2 {
         assert_eq!(
-            forge.pull_request(&stead(), 782).as_ref(),
+            forge.pull_request(&repository(), 782).as_ref(),
             Ok(&recorded_pull_request)
         );
-        assert_eq!(forge.issue(&stead(), 198).as_ref(), Ok(&recorded_issue));
+        assert_eq!(
+            forge.issue(&repository(), 198).as_ref(),
+            Ok(&recorded_issue)
+        );
     }
     // Neither had changed the second time.
     assert_eq!(github.answers_to(pull_request), [200, 304]);
@@ -979,7 +982,7 @@ fn recorded_answers_are_read_through_the_forge_interface_and_reused_by_etag() {
     let mut renamed = recording("issue");
     renamed["title"] = json!("renamed");
     github.answer("GET", issue, renamed);
-    assert_eq!(forge.issue(&stead(), 198).unwrap().title, "renamed");
+    assert_eq!(forge.issue(&repository(), 198).unwrap().title, "renamed");
     assert_eq!(github.answers_to(issue), [200, 304, 200]);
 
     // GraphQL is asked with a `POST`, and that writes nothing.
@@ -993,7 +996,7 @@ fn a_rate_limit_refusal_is_the_forge_interfaces_rate_limit_error() {
     let forge = forge_on(&github, &home);
     let until = at("2023-11-14T22:23:20.000Z");
     assert_eq!(
-        forge.issue(&stead(), 198),
+        forge.issue(&repository(), 198),
         Err(ForgeError::RateLimited { until })
     );
 }
@@ -1001,7 +1004,7 @@ fn a_rate_limit_refusal_is_the_forge_interfaces_rate_limit_error() {
 #[test]
 fn the_writes_that_github_receives_are_recorded() {
     let github = FakeGitHub::start();
-    let comments = "/repos/soodoh/stead/issues/198/comments";
+    let comments = &format!("/repos/{REPO}/issues/198/comments");
     let mutation = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) \
                     { clientMutationId } }";
     let comment = json!({ "body": "Looks good." });
@@ -1031,6 +1034,6 @@ fn the_writes_that_github_receives_are_recorded() {
 }
 
 #[test]
-fn only_a_test_has_steady_ask_another_github() {
+fn steady_asks_github_itself_by_default() {
     assert_eq!(Options::default().github_api, "https://api.github.com");
 }

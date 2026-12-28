@@ -37,6 +37,14 @@ pub struct Request {
     pub status: u16,
 }
 
+/// An answer to GraphQL requests whose query has `field` in it and whose variables include
+/// `variables`.
+struct GraphQlAnswer {
+    field: String,
+    variables: Value,
+    answer: Value,
+}
+
 #[derive(Default)]
 struct State {
     /// Each pull request as REST has it, by `owner/name` and number.
@@ -46,8 +54,7 @@ struct State {
     issues: BTreeMap<(String, u64), Value>,
     /// The answers that are set for a method and path.
     answers: BTreeMap<(String, String), Value>,
-    /// Those for GraphQL: what the query has in it, the variables that it has, and the answer.
-    graphql_answers: Vec<(String, Value, Value)>,
+    graphql_answers: Vec<GraphQlAnswer>,
     /// The headers of a refusal for too many requests.
     limit: Option<String>,
     requests: Vec<Request>,
@@ -140,8 +147,11 @@ impl FakeGitHub {
     /// Answers a GraphQL request with `answer`, if its query has `field` in it and its variables
     /// include `variables`. The one that was set last goes first.
     pub fn answer_graphql(&self, field: &str, variables: Value, answer: Value) {
-        let answers = &mut self.lock().graphql_answers;
-        answers.push((field.to_owned(), variables, answer));
+        self.lock().graphql_answers.push(GraphQlAnswer {
+            field: field.to_owned(),
+            variables,
+            answer,
+        });
     }
 
     /// Refuses every request with these headers, or takes them again.
@@ -157,9 +167,7 @@ impl FakeGitHub {
     /// but a `GET`, and every GraphQL mutation. One that was refused is here too.
     pub fn writes(&self) -> Vec<(String, String, Value)> {
         let is_write = |it: &Request| match it.body["query"].as_str() {
-            Some(query) if it.path.starts_with("graphql") => {
-                query.trim_start().starts_with("mutation")
-            }
+            Some(query) if it.path.starts_with("graphql") => is_mutation(query),
             _ => it.method != "GET",
         };
         let writes = self.requests().into_iter().filter(is_write);
@@ -259,21 +267,26 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
 fn ask_graphql(state: &State, asked: &Value) -> Value {
     let query = asked["query"].as_str().unwrap_or_default();
     let variables = &asked["variables"];
-    let is_for_it = |(field, wanted, _): &&(String, Value, Value)| {
-        let mut wanted = wanted.as_object().into_iter().flatten();
-        query.contains(field.as_str()) && wanted.all(|(name, value)| &variables[name] == value)
+    let is_for_it = |it: &&GraphQlAnswer| {
+        let mut wanted = it.variables.as_object().into_iter().flatten();
+        query.contains(&it.field) && wanted.all(|(name, value)| &variables[name] == value)
     };
-    if let Some((.., answer)) = state.graphql_answers.iter().rev().find(is_for_it) {
-        return answer.clone();
+    if let Some(set) = state.graphql_answers.iter().rev().find(is_for_it) {
+        return set.answer.clone();
     }
     let number = variables["number"].as_u64();
-    let is_mutation = query.trim_start().starts_with("mutation");
-    let Some(number) = number.filter(|_| !is_mutation) else {
+    let Some(number) = number.filter(|_| !is_mutation(query)) else {
         return json!({ "errors": [{ "type": "NOT_FOUND", "message": "Not Found" }] });
     };
     let readiness = state.readiness.get(&number).cloned();
     let readiness = readiness.unwrap_or_else(|| json!({ "mergeable": "UNKNOWN" }));
     json!({ "data": { "repository": { "pullRequest": readiness } } })
+}
+
+/// Whether a GraphQL document changes something. Fragments and comments can go before the word.
+fn is_mutation(query: &str) -> bool {
+    let mut lines = query.lines();
+    lines.any(|line| line.trim_start().starts_with("mutation"))
 }
 
 /// What there is at `path`: the pull requests from `head`, a pull request, or an issue.
