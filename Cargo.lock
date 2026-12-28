@@ -3135,6 +3135,7 @@ dependencies = [
  "globset",
  "libc",
  "notify",
+ "proc-macro2",
  "rusqlite",
  "schemars 1.2.3",
  "serde",
