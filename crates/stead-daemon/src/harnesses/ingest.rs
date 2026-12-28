@@ -5,24 +5,27 @@
 
 use std::io;
 
+use stead_harness::catalogue;
 use stead_harness::{
-    Anchor, CommandId, Event, EventKind, ExitRequest, ReportedModelOption, StateBlob, SwitchCause,
+    Anchor, Capability, Command, CommandBody, CommandId, Event, EventKind, ExitRequest, StateBlob,
+    SwitchCause,
 };
 use stead_holder::paths::HolderId;
 use stead_holder::spool::Seq;
 use stead_protocol::thread_log::{InterruptReason, ItemId, ThreadId, TurnOutcome};
 use stead_protocol::{Timestamp, Ulid};
 
-use super::{Context, recovery};
+use super::{Context, adapter, recovery};
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, threads};
 use crate::mapper::{
-    self, MappedEntry, MappingState, ModeUpdate, ModelUpdate, RequestChange, Resent, StateUpdates,
+    self, MappedEntry, MappingState, ModeUpdate, ModelOptionsUpdate, ModelUpdate, RequestChange,
+    Resent, StateUpdates,
 };
-use crate::model_options::Report;
+use crate::model_options::{Report, SetBackBy, Settled, Situation};
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
 use crate::{handoff, model_options, random};
@@ -157,7 +160,12 @@ pub fn record_events(
         if let Some(update) = mapped.session {
             harness_sessions::report(tx, thread_id, &update)?;
         }
-        apply_updates(tx, thread_id, mapped.updates, now)?;
+        let mut updates = mapped.updates;
+        let model_options = updates.model_options.take();
+        apply_updates(tx, thread_id, updates, now)?;
+        if let Some(update) = model_options {
+            apply_model_options(tx, thread_id, &mut state, update, &mut ids, now)?;
+        }
         match &event.kind {
             EventKind::TurnStarted { .. } if saves_session => {
                 harness_sessions::set_resumable(tx, thread_id)?;
@@ -270,9 +278,6 @@ fn apply_updates(
     if let Some(commands) = &updates.commands {
         harness_sessions::set_commands(tx, thread_id, commands)?;
     }
-    if let Some(options) = updates.model_options {
-        apply_model_options(tx, thread_id, options)?;
-    }
     if let Some(background_work) = &updates.background_work {
         harness_sessions::set_background_work(tx, thread_id, background_work)?;
     }
@@ -383,40 +388,82 @@ fn apply_model_update(
     Ok(())
 }
 
-/// Records the `options` that the Harness offers, with the profile and model that its process runs
-/// with. Now that their types are known, the values that the Thread chose take their form.
+/// Records the options that the Harness offers, with the profile and model that its process runs
+/// with. Now that their types are known, the values that the Thread chose take their form. Then it
+/// [settles](model_options::settle) what the Harness did with them, on the Thread and `RunsWith` in
+/// the same transaction, so that a change to both doesn't replace the process.
 fn apply_model_options(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    options: Vec<ReportedModelOption>,
+    state: &mut MappingState,
+    mut update: ModelOptionsUpdate,
+    ids: &mut Ids,
+    now: Timestamp,
 ) -> rusqlite::Result<()> {
+    // A message may have waited for it.
+    tx.wake_harness(thread_id);
     let Some(mut thread) = threads::get(tx, thread_id)? else {
         return Ok(());
     };
     let Some(session) = harness_sessions::current_optional(tx, thread_id)? else {
         return Ok(());
     };
-    let runs_with = session.process.and_then(|process| process.runs_with);
-    let (Some(mut runs_with), Some(key)) = (runs_with, session.continuation_key) else {
+    let process = session.process.as_ref();
+    let runs_with = process.and_then(|process| process.runs_with.clone());
+    let (Some(mut runs_with), Some(key)) = (runs_with, &session.continuation_key) else {
         return Ok(());
     };
+    let before = (thread.clone(), runs_with.clone());
+    model_options::accept(&mut runs_with.model_options, &update.options);
+    if thread.profile == runs_with.profile {
+        model_options::accept(&mut thread.model_options, &update.options);
+    }
+    let mut settled = Settled::default();
+    // Otherwise the process is to be replaced, and it isn't about what the Thread runs on now.
+    if thread.profile == runs_with.profile && thread.model == runs_with.model {
+        let harness = catalogue::harness(&key.harness);
+        let is_live = adapter::capabilities(&session).supports(Capability::SetModelOption);
+        let set_back_by = if is_live {
+            SetBackBy::Command
+        } else if harness.is_some_and(|it| adapter::supported(it).1.model_options) {
+            SetBackBy::Replacement
+        } else {
+            SetBackBy::Nothing
+        };
+        let model = runs_with.model.clone();
+        let model = model.or_else(|| state.reported_model().map(str::to_owned));
+        let situation = Situation {
+            harness: harness.map_or("The Harness", |harness| harness.name),
+            model: model.as_deref(),
+            set_back_by,
+            chosen: &mut thread.model_options,
+            runs_with: &mut runs_with.model_options,
+        };
+        settled = model_options::settle(&mut update, state.options_mut(), situation);
+    }
     let report = Report {
         profile: runs_with.profile.clone(),
-        harness: key.harness,
+        harness: key.harness.clone(),
         model: runs_with.model.clone(),
-        options,
+        options: update.options,
     };
     harness_sessions::set_model_options(tx, thread_id, &report)?;
-    let before = (thread.clone(), runs_with.clone());
-    model_options::accept(&mut runs_with.model_options, &report.options);
-    if thread.profile == report.profile {
-        model_options::accept(&mut thread.model_options, &report.options);
-    }
     if before != (thread.clone(), runs_with.clone()) {
         threads::set_options(tx, &thread)?;
         harness_sessions::set_runs_with(tx, thread_id, &runs_with)?;
     }
-    Ok(())
+    for asked in settled.set_back {
+        let command = CommandBody::SetModelOption {
+            option: asked.option.clone(),
+            value: asked.value.clone(),
+        };
+        state.options_mut().ask(asked);
+        let id = CommandId::new(ids.next().to_string());
+        outbox::push(tx, thread_id, &Command::new(id, command))?;
+    }
+    let notices = settled.notices.into_iter();
+    let notices = notices.map(|(level, text)| mapper::notice(state, level, text, ids.next()));
+    append(tx, thread_id, notices.collect(), now)
 }
 
 /// Settles everything that waited for a process that has ended.

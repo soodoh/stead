@@ -702,6 +702,15 @@ pub enum EventKind {
         plan_mode: bool,
     },
     /// The model or its effort changed. It carries both as they are now.
+    ///
+    /// A Harness that reports [model options](Self::ModelOptionsChanged) also answers every
+    /// [`SetModel`](crate::command::CommandBody::SetModel) and
+    /// [`SetEffort`](crate::command::CommandBody::SetEffort) with exactly one of these, in the order
+    /// of the commands, also when it refused the change or had that model or effort already. Nothing
+    /// in it says what it answers, so Steady goes by the order, and takes any that comes while such a
+    /// command has no answer for the answer to the first one. Until then, an adapter must send no
+    /// other: not one that only says how the session started, and not one for a change that the
+    /// Harness made by itself, which it holds back or puts in the answer.
     ModelChanged {
         /// The Harness's name for the model.
         model: String,
@@ -713,10 +722,26 @@ pub enum EventKind {
     ///
     /// It comes at the start of a session, and again after every
     /// [`SetModelOption`](crate::command::CommandBody::SetModelOption) that was carried out or
-    /// refused. When Steady asked for another model, it comes after the
+    /// refused. When Steady asked for a model, it comes after the
     /// [`ModelChanged`](Self::ModelChanged) that says which one is in force now, also if that or the
-    /// options are the same. Until then, Steady takes a report for one about the last model, and
-    /// ignores it.
+    /// options are the same. A report before that `ModelChanged` can answer a change of an option,
+    /// and can be about the last model or the next one already. Steady changes nothing about the
+    /// Thread for it.
+    ///
+    /// Steady starts no Turn while one of these is due, since it could run at a speed that the Thread
+    /// didn't choose. So all of them must come, or the Thread waits until its process ends:
+    ///
+    /// - the first one, before the first Turn, from a Harness whose adapter
+    ///   [declares](crate::adapter::Adapter::model_options) a speed. From any Harness, it comes before
+    ///   the answer to the first `SetModel` or `SetEffort`;
+    /// - from a Harness that has made one, another after the answer to a change of model, also when
+    ///   that was refused;
+    /// - one for each change of an option. When that was refused, the report is the last one again,
+    ///   but for that option. One that changes only others counts as the Harness's own.
+    ///
+    /// Nothing in a report says what it answers, so an adapter must not send any other that repeats
+    /// the last one, such as after a change of effort, or a second one for the same change. Steady
+    /// could take it for a refusal.
     ModelOptionsChanged {
         /// All of them, which replaces the previous list. Empty means that the model has none.
         options: Vec<ReportedModelOption>,
