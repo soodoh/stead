@@ -161,9 +161,9 @@ struct ChildPollState {
     #[serde(default)]
     child_transcript_send_calls: BTreeMap<ToolCallId, (NativeSessionId, NativeSessionId)>,
     /// Open `manage_subagents` stop calls seen in child transcripts whose result step has not been
-    /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, input)`.
+    /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, call)`.
     #[serde(default)]
-    child_transcript_manage_calls: BTreeMap<ToolCallId, (NativeSessionId, Value)>,
+    child_transcript_stop_calls: BTreeMap<ToolCallId, (NativeSessionId, SubagentCall)>,
     /// Single-poll scratch state, cleared before committing `self.child_poll = next`.
     #[serde(skip)]
     scratch: PollScratch,
@@ -843,6 +843,19 @@ impl ChildPollState {
             .extend(ended.filter(|nested| self.transcript_running.contains(nested)));
     }
 
+    /// Records that a child transcript stopped `id`, ending any parent-resumed Subagents below it
+    /// and marking `id` stopped for the remainder of the poll.
+    fn record_child_stop(
+        &mut self,
+        id: &NativeSessionId,
+        stopped_in_poll: &mut BTreeSet<NativeSessionId>,
+        stopped_by_child: &mut BTreeSet<NativeSessionId>,
+    ) {
+        self.end_resumed_under(id);
+        stopped_in_poll.insert(id.clone());
+        stopped_by_child.insert(id.clone());
+    }
+
     /// Records that the parent transcript stopped `id` (or that a stop call left out by live
     /// output targeted it), ending any running or parent-resumed Subagents below it.
     fn stop_parent_subagent(
@@ -1195,10 +1208,7 @@ impl AgyAdapter {
                                 return Ok(Vec::new());
                             }
                             let mut live_call = None;
-                            let mapper_stopped_parent: BTreeSet<NativeSessionId> = step
-                                .iter()
-                                .filter_map(|se| stopped_subagent(&se.event))
-                                .collect();
+                            let mapper_stopped_parent = mapper_stopped_in_step(step);
                             for SessionEvent { event, .. } in step {
                                 if let Some(anchor) = event.anchor.clone() {
                                     next.parent_cursor = Some(anchor);
@@ -1395,10 +1405,7 @@ impl AgyAdapter {
             let mut child_finished = Vec::new();
             let mut restore_suppressed = Vec::new();
             for step in read.chunk_by(|a, b| a.event.anchor == b.event.anchor) {
-                let mapper_stopped: BTreeSet<NativeSessionId> = step
-                    .iter()
-                    .filter_map(|se| stopped_subagent(&se.event))
-                    .collect();
+                let mapper_stopped = mapper_stopped_in_step(step);
                 for session_event in step {
                     if let Some(anchor) = session_event.event.anchor.clone() {
                         next.subagent_cursors.insert(conversation.clone(), anchor);
@@ -1417,10 +1424,8 @@ impl AgyAdapter {
                                         (conversation.clone(), NativeSessionId::new(recipient)),
                                     );
                                 } else if call.stops().is_some() {
-                                    next.child_transcript_manage_calls.insert(
-                                        call_id.clone(),
-                                        (conversation.clone(), call.input),
-                                    );
+                                    next.child_transcript_stop_calls
+                                        .insert(call_id.clone(), (conversation.clone(), call));
                                 }
                             }
                         }
@@ -1467,12 +1472,10 @@ impl AgyAdapter {
                                     next.scratch.note_resumed(&recipient);
                                     next.running_nested.insert(recipient);
                                 }
-                            } else if let Some((sender, input)) =
-                                next.child_transcript_manage_calls.remove(call_id)
+                            } else if let Some((sender, call)) =
+                                next.child_transcript_stop_calls.remove(call_id)
                                 && *status == ToolCallStatus::Completed
-                                && let Some(target) = SubagentCall::new("manage_subagents", &input)
-                                    .as_ref()
-                                    .and_then(SubagentCall::stops)
+                                && let Some(target) = call.stops()
                             {
                                 let targets: Vec<NativeSessionId> = next
                                     .subagent_parents
@@ -1482,16 +1485,20 @@ impl AgyAdapter {
                                     .collect();
                                 for id in targets {
                                     if next.suppress_nested_completed.contains(&id) {
-                                        next.end_resumed_under(&id);
-                                        stopped_in_poll.insert(id.clone());
-                                        stopped_by_child.insert(id);
+                                        next.record_child_stop(
+                                            &id,
+                                            &mut stopped_in_poll,
+                                            &mut stopped_by_child,
+                                        );
                                     } else if !mapper_stopped.contains(&id) {
                                         let was_running = next.transcript_running.contains(&id);
                                         next.running_nested.remove(&id);
-                                        next.end_resumed_under(&id);
+                                        next.record_child_stop(
+                                            &id,
+                                            &mut stopped_in_poll,
+                                            &mut stopped_by_child,
+                                        );
                                         next.drop_stopped_nested(std::slice::from_ref(&id));
-                                        stopped_in_poll.insert(id.clone());
-                                        stopped_by_child.insert(id.clone());
                                         if was_running && !stopped_by_parent.contains(&id) {
                                             child_finished.push(stopped_event(&id));
                                         }
@@ -1543,10 +1550,12 @@ impl AgyAdapter {
                                 count.answer();
                             }
                             if *outcome == SubagentOutcome::Stopped {
-                                next.end_resumed_under(&id);
+                                next.record_child_stop(
+                                    &id,
+                                    &mut stopped_in_poll,
+                                    &mut stopped_by_child,
+                                );
                                 next.drop_stopped_nested(std::slice::from_ref(&id));
-                                stopped_in_poll.insert(id.clone());
-                                stopped_by_child.insert(id.clone());
                                 if stopped_by_parent.contains(&id) {
                                     continue;
                                 }
@@ -1801,6 +1810,13 @@ fn stopped_event(subagent: &NativeSessionId) -> Event {
         outcome: SubagentOutcome::Stopped,
         result: None,
     })
+}
+
+/// The Subagents reported as stopped within one transcript step.
+fn mapper_stopped_in_step(step: &[SessionEvent]) -> BTreeSet<NativeSessionId> {
+    step.iter()
+        .filter_map(|se| stopped_subagent(&se.event))
+        .collect()
 }
 
 /// The Subagent that `event` reports as stopped.

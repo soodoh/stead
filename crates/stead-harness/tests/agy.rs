@@ -7593,16 +7593,13 @@ fn a_child_kill_of_an_idle_or_stopped_target_ends_what_it_started_once() {
     let start = json!({ "Role": "W", "Prompt": "Go" });
     let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
     let kill_all = LiveStop::KillAll.args();
-    for (name, kill) in [("kill", &kill_nested), ("kill_all", &kill_all)] {
-        // Case 1: target is idle while `deep` still runs; `done` and `sibling` get no new stop.
-        let case = format!("idle target, {name}");
-        let temp = home::Home::empty();
-        let (mut adapter, reader) = session_with_deep(&temp, true);
+    let setup = |temp: &home::Home, case: &str| {
+        let (mut adapter, reader) = session_with_deep(temp, true);
         let done_steps = tool_steps("invoke_subagent", &start, &started_output("done"));
-        append_steps(&temp, "nested", &done_steps);
-        append_steps(&temp, "nested", &[message_step("done", "Finished")]);
+        append_steps(temp, "nested", &done_steps);
+        append_steps(temp, "nested", &[message_step("done", "Finished")]);
         let sibling_steps = tool_steps("invoke_subagent", &start, &started_output("sibling"));
-        append_steps(&temp, "parent", &sibling_steps);
+        append_steps(temp, "parent", &sibling_steps);
         feed_live_text(&mut adapter, "parent", 10);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
@@ -7613,50 +7610,52 @@ fn a_child_kill_of_an_idle_or_stopped_target_ends_what_it_started_once() {
             ],
             "{case}"
         );
+        (adapter, reader)
+    };
+    let assert_kill_stops_only_deep = |adapter: &mut AgyAdapter,
+                                       reader: &AgyReader,
+                                       temp: &home::Home,
+                                       kill: &Value,
+                                       left: &[&str],
+                                       case: &str| {
+        append_steps(
+            temp,
+            "child",
+            &tool_steps("manage_subagents", kill, "Killed."),
+        );
+        assert_eq!(
+            poll_and_restore(adapter, reader),
+            ["deep stopped"],
+            "{case}"
+        );
+        assert_eq!(poll_and_restore(adapter, reader), [""; 0], "{case}");
+        assert_eq!(LiveStop::KillAll.feed(adapter, "again"), left, "{case}");
+    };
+    for (name, kill) in [("kill", &kill_nested), ("kill_all", &kill_all)] {
+        // Case 1: target is idle while `deep` still runs; `done` and `sibling` get no new stop.
+        let case = format!("idle target, {name}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = setup(&temp, &case);
         append_steps(&temp, "child", &[message_step("nested", "Done")]);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["nested completed: Done"],
             "{case}"
         );
-
-        append_steps(
+        assert_kill_stops_only_deep(
+            &mut adapter,
+            &reader,
             &temp,
-            "child",
-            &tool_steps("manage_subagents", kill, "Killed."),
-        );
-        assert_eq!(
-            poll_and_restore(&mut adapter, &reader),
-            ["deep stopped"],
-            "{case}"
-        );
-        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
-        assert_eq!(
-            LiveStop::KillAll.feed(&mut adapter, "again"),
-            ["child stopped", "sibling stopped"],
-            "{case}"
+            kill,
+            &["child stopped", "sibling stopped"],
+            &case,
         );
 
         // Case 2: target was already stopped by an interrupt; parent messages `child` and `deep`,
         // not `nested`, then `child` kills `nested`.
         let case = format!("already stopped target, {name}");
         let temp = home::Home::empty();
-        let (mut adapter, reader) = session_with_deep(&temp, true);
-        let done_steps = tool_steps("invoke_subagent", &start, &started_output("done"));
-        append_steps(&temp, "nested", &done_steps);
-        append_steps(&temp, "nested", &[message_step("done", "Finished")]);
-        let sibling_steps = tool_steps("invoke_subagent", &start, &started_output("sibling"));
-        append_steps(&temp, "parent", &sibling_steps);
-        feed_live_text(&mut adapter, "parent", 10);
-        assert_eq!(
-            poll_and_restore(&mut adapter, &reader),
-            [
-                "sibling started",
-                "done started",
-                "done completed: Finished"
-            ],
-            "{case}"
-        );
+        let (mut adapter, reader) = setup(&temp, &case);
         assert_eq!(
             LiveStop::Interrupt.feed(&mut adapter, "stop"),
             [
@@ -7673,22 +7672,13 @@ fn a_child_kill_of_an_idle_or_stopped_target_ends_what_it_started_once() {
         message_from_parent(&mut adapter, &temp, "child");
         message_from_parent(&mut adapter, &temp, "deep");
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
-
-        append_steps(
+        assert_kill_stops_only_deep(
+            &mut adapter,
+            &reader,
             &temp,
-            "child",
-            &tool_steps("manage_subagents", kill, "Killed."),
-        );
-        assert_eq!(
-            poll_and_restore(&mut adapter, &reader),
-            ["deep stopped"],
-            "{case}"
-        );
-        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
-        assert_eq!(
-            LiveStop::KillAll.feed(&mut adapter, "again"),
-            ["child stopped"],
-            "{case}"
+            kill,
+            &["child stopped"],
+            &case,
         );
     }
 }
