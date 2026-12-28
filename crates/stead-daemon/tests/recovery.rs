@@ -437,7 +437,16 @@ impl Deaf {
         let deaf = Self { program, script };
         deaf.replace(&format!(
             r#"echo "$PPID $*" >> "{}"
-            while read -r line; do echo "$line" >> "{}"; done"#,
+            while IFS= read -r line; do
+                printf '%s\n' "$line" >> "{}"
+                id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+                case "$line" in
+                    *'"subtype":"initialize"'*)
+                        printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"claude_code_version":"2.1.348","commands":[],"models":[]}}}}}}\n' "$id";;
+                    *'"subtype":"get_settings"'*)
+                        printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"applied":{{"model":"claude-haiku-5-5","effort":"high"}}}}}}}}\n' "$id";;
+                esac
+            done"#,
             deaf.program.with_file_name("fake/launches").display(),
             deaf.heard().display(),
         ));

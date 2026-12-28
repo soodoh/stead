@@ -7,7 +7,10 @@
 use serde_json::{Value, json};
 use stead_protocol::client::{ClientConfig, ClientEvent, ClientSession, Output};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
-use stead_protocol::handshake::{Build, Capabilities, ClientKind, PROTOCOL_MAJOR, ServerHello};
+use stead_protocol::handshake::{
+    Auth, Build, Capabilities, ClientKind, Ed25519SigningKey, Hello, PROTOCOL_MAJOR, RejectReason,
+    ServerHello, device_auth_challenge,
+};
 use stead_protocol::request::{
     ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
 };
@@ -16,7 +19,7 @@ use stead_protocol::stream::{
 };
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, Items, Origin, ThreadId, TurnCause};
-use stead_protocol::{ControlFrame, Nonce};
+use stead_protocol::{ControlFrame, Nonce, Ulid};
 
 fn build() -> Build {
     Build {
@@ -495,4 +498,143 @@ fn input_too_long_for_one_frame_is_split_into_frames_that_fit() {
         sent.extend(bytes);
     }
     assert!(sent == paste, "the frames hold the input, in order");
+}
+
+#[test]
+fn device_auth_signs_each_connections_fresh_nonce_and_binds_the_environment_id() {
+    let key = Ed25519SigningKey::from_seed([0x33; Ed25519SigningKey::SEED_LEN]);
+    let device_id: Ulid = "01KCRT0000DEVC000000000001".parse().unwrap();
+    let env_a: Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    let env_b: Ulid = "01KCRT0000ENVB000000000002".parse().unwrap();
+    let nonce_1 = Nonce::from_bytes([0x10; Nonce::LEN]);
+    let nonce_2 = Nonce::from_bytes([0x20; Nonce::LEN]);
+
+    let mut session = ClientSession::new(ClientConfig::device(
+        build(),
+        ClientKind::Stead,
+        device_id,
+        key.clone(),
+    ));
+    session.connected();
+    session.handle_frame(Frame::Control(ControlFrame::ServerHello(ServerHello {
+        protocol_major: PROTOCOL_MAJOR,
+        build: build(),
+        environment_id: env_a,
+        capabilities: Capabilities::new(),
+        nonce: nonce_1,
+    })));
+    let outputs = drain(&mut session);
+    let [Output::Send(Frame::Control(ControlFrame::Hello(hello_1)))] = outputs.as_slice() else {
+        panic!("expected a hello frame");
+    };
+    let Auth::Device {
+        device_id: sent_id_1,
+        signature: sig_1,
+    } = hello_1.auth
+    else {
+        panic!("expected device auth, got {:?}", hello_1.auth);
+    };
+    assert_eq!(sent_id_1, device_id);
+    assert!(
+        key.public_key()
+            .verify(&device_auth_challenge(env_a, &nonce_1, device_id), &sig_1)
+    );
+
+    // Reconnect with a fresh nonce: the client signs the new nonce, not the old one.
+    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    drain(&mut session);
+    session.disconnected();
+    drain(&mut session);
+    session.connected();
+    session.handle_frame(Frame::Control(ControlFrame::ServerHello(ServerHello {
+        protocol_major: PROTOCOL_MAJOR,
+        build: build(),
+        environment_id: env_a,
+        capabilities: Capabilities::new(),
+        nonce: nonce_2,
+    })));
+    let outputs = drain(&mut session);
+    let [Output::Send(Frame::Control(ControlFrame::Hello(hello_2)))] = outputs.as_slice() else {
+        panic!("expected a hello frame");
+    };
+    let Auth::Device {
+        signature: sig_2, ..
+    } = hello_2.auth
+    else {
+        panic!("expected device auth");
+    };
+    assert_ne!(sig_1, sig_2);
+    assert!(
+        key.public_key()
+            .verify(&device_auth_challenge(env_a, &nonce_2, device_id), &sig_2)
+    );
+    assert!(
+        !key.public_key()
+            .verify(&device_auth_challenge(env_a, &nonce_1, device_id), &sig_2)
+    );
+
+    // The same key shared with a second Environment signs a distinct challenge bound to env_b.
+    let mut session_b = ClientSession::new(ClientConfig::device(
+        build(),
+        ClientKind::Stead,
+        device_id,
+        key.clone(),
+    ));
+    session_b.connected();
+    session_b.handle_frame(Frame::Control(ControlFrame::ServerHello(ServerHello {
+        protocol_major: PROTOCOL_MAJOR,
+        build: build(),
+        environment_id: env_b,
+        capabilities: Capabilities::new(),
+        nonce: nonce_1,
+    })));
+    let outputs_b = drain(&mut session_b);
+    let [
+        Output::Send(Frame::Control(ControlFrame::Hello(Hello {
+            auth: Auth::Device {
+                signature: sig_b, ..
+            },
+            ..
+        }))),
+    ] = outputs_b.as_slice()
+    else {
+        panic!("expected device auth hello");
+    };
+    assert_ne!(sig_1, *sig_b);
+    assert!(
+        key.public_key()
+            .verify(&device_auth_challenge(env_b, &nonce_1, device_id), sig_b)
+    );
+    assert!(
+        !key.public_key()
+            .verify(&device_auth_challenge(env_a, &nonce_1, device_id), sig_b)
+    );
+}
+
+#[test]
+fn device_revoked_stops_the_client_session() {
+    let key = Ed25519SigningKey::from_seed([0x44; Ed25519SigningKey::SEED_LEN]);
+    let device_id: Ulid = "01KCRT0000DEVC000000000001".parse().unwrap();
+    let mut session = ClientSession::new(ClientConfig::device(
+        build(),
+        ClientKind::Stead,
+        device_id,
+        key,
+    ));
+    session.connected();
+    session.handle_frame(server_hello());
+    drain(&mut session);
+    session.handle_frame(Frame::Control(ControlFrame::Rejected {
+        reason: RejectReason::DeviceRevoked,
+    }));
+    assert!(session.is_stopped());
+    assert_eq!(
+        drain(&mut session),
+        [
+            Output::Event(ClientEvent::Rejected {
+                reason: RejectReason::DeviceRevoked,
+            }),
+            Output::Close,
+        ]
+    );
 }

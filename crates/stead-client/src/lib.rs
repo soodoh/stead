@@ -29,6 +29,7 @@
 //! fixtures use.
 #![deny(missing_docs)]
 
+mod device_key;
 mod socket;
 mod ssh;
 mod uuid;
@@ -52,9 +53,11 @@ use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Items, ThreadId};
 
+pub use device_key::{DeviceKeyStore, FileDeviceKeyStore, InMemoryDeviceKeyStore, device_key_path};
 pub use socket::local_socket_path;
 pub use ssh::SshRoute;
-pub use stead_protocol::client::{ClientConfig, ClientEvent, RequestId};
+pub use stead_protocol::client::{ClientAuth, ClientConfig, ClientEvent, RequestId};
+pub use stead_protocol::handshake::{DeviceSigner, Ed25519SigningKey};
 pub use websocket::WebSocketRoute;
 
 /// One open transport to Steady: a byte stream that carries frames, length-prefixed or in a

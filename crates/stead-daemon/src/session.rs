@@ -8,19 +8,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use rusqlite::Connection;
-use stead_protocol::Timestamp;
 use stead_protocol::handshake::Build;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::server::{
-    BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, EnvironmentIndexHead,
-    EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal, RecordedIndexChange,
-    RecordedResponse, RequestHandler, TerminalSnapshot, TerminalSource, TerminalViewId,
-    ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
+    BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, DeviceRegistry,
+    EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal,
+    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, TerminalSnapshot,
+    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::settings::SettingsEdit;
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ItemId, Items, ThreadId};
+use stead_protocol::{Timestamp, Ulid};
 
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
@@ -496,6 +496,13 @@ impl BuildMismatchPolicy for SteadyCore {
                 .follow(&self.database, &self.build, client_build, stream);
         }
         BuildMismatchDecision::Refuse
+    }
+}
+
+impl DeviceRegistry for SteadyCore {
+    fn device(&mut self, _device_id: Ulid) -> Option<RegisteredDevice> {
+        // Persistent paired Devices land in #211.
+        None
     }
 }
 

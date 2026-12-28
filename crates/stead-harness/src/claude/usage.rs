@@ -59,6 +59,10 @@ impl Usage {
         self.selected = Some(model);
     }
 
+    pub(super) fn selected_model(&self) -> Option<String> {
+        self.selected.clone()
+    }
+
     /// Notes that Claude sends a request. While it `is_switching`, the settings have changed but
     /// the answer to `get_settings` is still to come, and the request goes to the model it names.
     pub(super) fn send_request(&mut self, is_switching: bool) {

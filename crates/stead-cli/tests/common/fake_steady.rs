@@ -26,11 +26,11 @@ use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestError};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
-    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, EnvironmentIndexHead,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
     EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
-    RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig, ServerSession,
-    TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot,
-    ThreadLogSource,
+    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
+    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
+    ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{
@@ -39,7 +39,7 @@ use stead_protocol::terminal::{
 };
 use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
-use stead_protocol::{ControlFrame, Nonce, Timestamp};
+use stead_protocol::{ControlFrame, Nonce, Timestamp, Ulid};
 
 use super::PATIENCE;
 
@@ -140,6 +140,12 @@ impl Drop for ConnCore {
 impl BuildMismatchPolicy for ConnCore {
     fn local_build_mismatch(&mut self, _: &Build) -> BuildMismatchDecision {
         BuildMismatchDecision::Refuse
+    }
+}
+
+impl DeviceRegistry for ConnCore {
+    fn device(&mut self, _: Ulid) -> Option<RegisteredDevice> {
+        None
     }
 }
 
