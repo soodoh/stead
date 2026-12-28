@@ -119,6 +119,17 @@ describe("wire codec", () => {
 		});
 	});
 
+	test("decodes rejected with device_revoked", () => {
+		const frame: ControlFrame = {
+			type: "rejected",
+			reason: { type: "device_revoked" },
+		};
+		expect(decodeFrame(JSON.stringify(frame))).toEqual({
+			kind: "control",
+			frame,
+		});
+	});
+
 	test("rejects a terminal_attached response without a size and a snapshot length", () => {
 		for (const result of [
 			{ type: "terminal_attached", snapshot_len: 1 },

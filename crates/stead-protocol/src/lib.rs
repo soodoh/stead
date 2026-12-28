@@ -60,4 +60,6 @@ pub mod thread_log;
 mod wire;
 
 pub use control::ControlFrame;
-pub use wire::{Nonce, ParseWireValueError, Timestamp, Ulid, UuidV7};
+pub use wire::{
+    Ed25519PublicKey, Ed25519Signature, Nonce, ParseWireValueError, Timestamp, Ulid, UuidV7,
+};

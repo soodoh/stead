@@ -303,6 +303,28 @@ string_on_the_wire!(
     "a UUIDv7 in lowercase hyphenated hex, such as 017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
 );
 
+/// Parses exactly `2 * N` lowercase hex digits into `N` bytes.
+fn parse_hex<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
+    if text.len() != 2 * N {
+        return None;
+    }
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0; N];
+    for (byte, &[high, low]) in bytes.iter_mut().zip(text.as_chunks::<2>().0) {
+        *byte = digit(high)? << 4 | digit(low)?;
+    }
+    Some(bytes)
+}
+
+/// Writes `bytes` as lowercase hex.
+fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    bytes.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+}
+
 /// The 32 random bytes the server sends in its
 /// [`ServerHello`](crate::handshake::ServerHello), fresh for every connection.
 ///
@@ -327,17 +349,7 @@ impl Nonce {
     }
 
     fn parse(text: &[u8]) -> Option<Self> {
-        let text: &[u8; 2 * Self::LEN] = text.try_into().ok()?;
-        let digit = |byte: u8| match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            _ => None,
-        };
-        let mut bytes = [0; Self::LEN];
-        for (byte, &[high, low]) in bytes.iter_mut().zip(text.as_chunks::<2>().0) {
-            *byte = digit(high)? << 4 | digit(low)?;
-        }
-        Some(Self(bytes))
+        parse_hex(text).map(Self)
     }
 }
 
@@ -349,8 +361,103 @@ impl fmt::Debug for Nonce {
 
 impl fmt::Display for Nonce {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        write_hex(&self.0, f)
     }
 }
 
 string_on_the_wire!(Nonce, "a nonce: 64 lowercase hex digits");
+
+/// A 32-byte Ed25519 public key identifying a Device.
+///
+/// On the wire it is 64 lowercase hex digits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(type = "string"))]
+pub struct Ed25519PublicKey([u8; Ed25519PublicKey::LEN]);
+
+impl Ed25519PublicKey {
+    /// An Ed25519 public key's length in bytes.
+    pub const LEN: usize = 32;
+
+    /// The Ed25519 public key with these raw bytes.
+    pub fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw 32-byte public key.
+    pub fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+
+    /// Whether `signature` is a valid Ed25519 signature over `message` under this public key.
+    pub fn verify(&self, message: &[u8], signature: &Ed25519Signature) -> bool {
+        use aws_lc_rs::signature::{ED25519, VerificationAlgorithm as _};
+
+        ED25519
+            .verify_sig(&self.0, message, signature.as_bytes())
+            .is_ok()
+    }
+
+    fn parse(text: &[u8]) -> Option<Self> {
+        parse_hex(text).map(Self)
+    }
+}
+
+impl fmt::Debug for Ed25519PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ed25519PublicKey({self})")
+    }
+}
+
+impl fmt::Display for Ed25519PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_hex(&self.0, f)
+    }
+}
+
+string_on_the_wire!(
+    Ed25519PublicKey,
+    "an Ed25519 public key: 64 lowercase hex digits"
+);
+
+/// A 64-byte Ed25519 signature over a handshake challenge.
+///
+/// On the wire it is 128 lowercase hex digits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(type = "string"))]
+pub struct Ed25519Signature([u8; Ed25519Signature::LEN]);
+
+impl Ed25519Signature {
+    /// An Ed25519 signature's length in bytes.
+    pub const LEN: usize = 64;
+
+    /// The Ed25519 signature with these raw bytes.
+    pub fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw 64-byte signature.
+    pub fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+
+    fn parse(text: &[u8]) -> Option<Self> {
+        parse_hex(text).map(Self)
+    }
+}
+
+impl fmt::Debug for Ed25519Signature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ed25519Signature({self})")
+    }
+}
+
+impl fmt::Display for Ed25519Signature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_hex(&self.0, f)
+    }
+}
+
+string_on_the_wire!(
+    Ed25519Signature,
+    "an Ed25519 signature: 128 lowercase hex digits"
+);

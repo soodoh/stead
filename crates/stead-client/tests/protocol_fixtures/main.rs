@@ -67,6 +67,15 @@ fn every_fixture_passes_against_the_client() {
 fn the_client_run_skips_no_required_fixture() {
     let required: &[(&str, &[&str])] = &[
         (
+            "auth",
+            &[
+                "local_auth_not_allowed",
+                "device_valid_signature",
+                "device_bad_signature",
+                "device_revoked",
+            ],
+        ),
+        (
             "version",
             &[
                 "match",

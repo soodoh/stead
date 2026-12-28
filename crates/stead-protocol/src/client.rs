@@ -38,13 +38,15 @@
 //! re-sent: typing into a Terminal that isn't there does nothing.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
 
 use crate::codec::{Frame, MAX_STREAM_BYTES};
 use crate::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
-    Auth, Build, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, RejectReason,
+    Auth, Build, Capabilities, ClientKind, DeviceSigner, Hello, PROTOCOL_MAJOR, RejectReason,
+    ServerHello, device_auth_challenge,
 };
 use crate::request::{Outcome, Request, RequestBody, RequestError, Response, ResponseBody};
 use crate::stream::{
@@ -56,8 +58,24 @@ use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::{Entry, Item, Items, ThreadId, fold};
 use crate::{ControlFrame, Ulid, UuidV7};
 
+/// How a [`ClientSession`] proves who it is in every `hello`.
+#[derive(Clone, Debug)]
+pub enum ClientAuth {
+    /// For the Unix socket and SSH: the listener has already checked the peer's uid, so
+    /// the client proves nothing more. It isn't allowed over `/ws`.
+    Local,
+    /// A paired Device that proves its Ed25519 key by signing each connection's fresh
+    /// [`device_auth_challenge`].
+    Device {
+        /// The Device's id, assigned when it paired with this Environment.
+        device_id: Ulid,
+        /// Signs each connection's challenge with this Device's Ed25519 key.
+        signer: Arc<dyn DeviceSigner>,
+    },
+}
+
 /// What the client says about itself in every `hello`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ClientConfig {
     /// The protocol major the client speaks: [`PROTOCOL_MAJOR`], unless a test plays a
     /// client of another major.
@@ -69,7 +87,7 @@ pub struct ClientConfig {
     /// What kind of client this is.
     pub client_kind: ClientKind,
     /// How the client proves who it is.
-    pub auth: Auth,
+    pub auth: ClientAuth,
 }
 
 impl ClientConfig {
@@ -81,17 +99,51 @@ impl ClientConfig {
             build,
             capabilities: Capabilities::new(),
             client_kind,
-            auth: Auth::Local,
+            auth: ClientAuth::Local,
         }
     }
 
-    fn hello(&self) -> Hello {
+    /// A client of this build and kind, speaking [`PROTOCOL_MAJOR`] with no capability
+    /// flags, that authenticates as a paired Device using `signer`.
+    pub fn device(
+        build: Build,
+        client_kind: ClientKind,
+        device_id: Ulid,
+        signer: impl DeviceSigner + 'static,
+    ) -> Self {
+        Self {
+            protocol_major: PROTOCOL_MAJOR,
+            build,
+            capabilities: Capabilities::new(),
+            client_kind,
+            auth: ClientAuth::Device {
+                device_id,
+                signer: Arc::new(signer),
+            },
+        }
+    }
+
+    fn hello(&self, server_hello: &ServerHello) -> Hello {
+        let auth = match &self.auth {
+            ClientAuth::Local => Auth::Local,
+            ClientAuth::Device { device_id, signer } => {
+                let challenge = device_auth_challenge(
+                    server_hello.environment_id,
+                    &server_hello.nonce,
+                    *device_id,
+                );
+                Auth::Device {
+                    device_id: *device_id,
+                    signature: signer.sign(&challenge),
+                }
+            }
+        };
         Hello {
             protocol_major: self.protocol_major,
             build: self.build.clone(),
             capabilities: self.capabilities.clone(),
             client_kind: self.client_kind,
-            auth: self.auth.clone(),
+            auth,
         }
     }
 }
@@ -506,7 +558,7 @@ impl ClientSession {
         };
         match (self.state, frame) {
             (State::AwaitingServerHello, ControlFrame::ServerHello(server_hello)) => {
-                self.send(ControlFrame::Hello(self.config.hello()));
+                self.send(ControlFrame::Hello(self.config.hello(&server_hello)));
                 self.state = State::AwaitingWelcome(server_hello.environment_id);
             }
             (State::AwaitingWelcome(environment_id), ControlFrame::Welcome {}) => {

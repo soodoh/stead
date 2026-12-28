@@ -16,11 +16,11 @@ use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
-    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, EnvironmentIndexHead,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
     EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
-    RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig, ServerSession,
-    TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot,
-    ThreadLogSource,
+    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
+    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
+    ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -49,6 +49,12 @@ struct Storage {
 impl BuildMismatchPolicy for Steady {
     fn local_build_mismatch(&mut self, _: &Build) -> BuildMismatchDecision {
         BuildMismatchDecision::Refuse
+    }
+}
+
+impl DeviceRegistry for Steady {
+    fn device(&mut self, _: Ulid) -> Option<RegisteredDevice> {
+        None
     }
 }
 
