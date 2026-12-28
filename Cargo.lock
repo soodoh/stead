@@ -3227,6 +3227,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stead-protocol",
+ "syn 3.0.10",
  "ts-rs",
 ]
 
