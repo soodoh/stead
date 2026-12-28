@@ -126,6 +126,31 @@ fn file_store_rejects_corrupt_key_without_leaking_its_contents() {
 }
 
 #[test]
+fn file_store_rejects_symlinks_and_directories_without_mutating_permissions() {
+    let dir = scratch_dir("non-regular");
+
+    // A symlink must be rejected and must not alter its target's permissions.
+    let target = dir.join("target.txt");
+    fs::write(&target, "not-a-key").unwrap();
+    fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+    let link = dir.join("device.key");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let err = FileDeviceKeyStore::new(link).load().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
+
+    // A directory must be rejected and keep its execute bit.
+    let sub = dir.join("dir-as-key");
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, Permissions::from_mode(0o755)).unwrap();
+    let err = FileDeviceKeyStore::new(sub.clone()).load().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(fs::metadata(&sub).unwrap().mode() & 0o777, 0o755);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn concurrent_load_or_generate_agrees_on_one_key_and_leaves_no_temp_files() {
     let dir = scratch_dir("concurrent");
     let path = dir.join("stead/device.key");

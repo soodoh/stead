@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,16 +96,38 @@ impl FileDeviceKeyStore {
     }
 
     fn load_signing_key(&self) -> io::Result<Option<Ed25519SigningKey>> {
+        let link_meta = match fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !link_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{} must be a regular file", self.path.display()),
+            ));
+        }
         let file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        let open_meta = file.metadata()?;
+        if !open_meta.is_file()
+            || open_meta.dev() != link_meta.dev()
+            || open_meta.ino() != link_meta.ino()
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{} must be a regular file", self.path.display()),
+            ));
+        }
         // Tighten permissions if the file was copied or restored with wider access.
-        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        if open_meta.permissions().mode() & 0o077 != 0 {
             file.set_permissions(Permissions::from_mode(0o600))?;
         }
-        let mut text = Zeroizing::new(String::new());
+        // Pre-allocate to the read cap so secret bytes are never copied across heap reallocations.
+        let mut text = Zeroizing::new(String::with_capacity(MAX_KEY_FILE_LEN as usize));
         file.take(MAX_KEY_FILE_LEN).read_to_string(&mut text)?;
         let seed = parse_seed_hex(&text).ok_or_else(|| {
             io::Error::new(
@@ -143,7 +165,7 @@ impl DeviceKeyStore for FileDeviceKeyStore {
 
         // Hold an advisory lock on the parent directory while creating the file so filesystems
         // without hard-link support still serialize concurrent first-run generation.
-        let _dir_lock = File::open(parent).ok().and_then(|dir| {
+        let dir_lock = File::open(parent).ok().and_then(|dir| {
             dir.lock().ok()?;
             Some(dir)
         });
@@ -155,17 +177,11 @@ impl DeviceKeyStore for FileDeviceKeyStore {
         let seed = Zeroizing::new(key.seed_bytes());
         let encoded = encode_seed_hex(&seed);
 
-        let tmp = TempFile::create(parent, self.path.file_name())?;
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp.path)?;
-            file.set_permissions(Permissions::from_mode(0o600))?;
-            file.write_all(encoded.as_bytes())?;
-            file.sync_all()?;
-        }
+        let (mut file, tmp) = TempFile::create_new(parent, self.path.file_name())?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        file.write_all(encoded.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
 
         match fs::hard_link(&tmp.path, &self.path) {
             Ok(()) => {
@@ -182,7 +198,11 @@ impl DeviceKeyStore for FileDeviceKeyStore {
                     )
                 })
             }
-            Err(error) if error.kind() == ErrorKind::Unsupported => {
+            Err(error) if error.kind() == ErrorKind::Unsupported && dir_lock.is_some() => {
+                if let Some(existing) = self.load()? {
+                    drop(tmp);
+                    return Ok(existing);
+                }
                 fs::rename(&tmp.path, &self.path)?;
                 sync_dir(parent);
                 Ok(Arc::new(key))
@@ -228,21 +248,40 @@ impl DeviceKeyStore for InMemoryDeviceKeyStore {
     }
 }
 
-/// Removes the temporary key file on drop so errors never leave private key material behind.
+/// Removes a freshly created temporary key file on drop so errors never leave private key
+/// material behind, without ever deleting a pre-existing file.
 struct TempFile {
     path: PathBuf,
 }
 
 impl TempFile {
-    fn create(parent: &Path, base_name: Option<&std::ffi::OsStr>) -> io::Result<Self> {
+    fn create_new(parent: &Path, base_name: Option<&std::ffi::OsStr>) -> io::Result<(File, Self)> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut name = OsString::from(".");
-        name.push(base_name.unwrap_or_else(|| std::ffi::OsStr::new(DEVICE_KEY_NAME)));
-        name.push(format!(".{}.{n}.tmp", std::process::id()));
-        Ok(Self {
-            path: parent.join(name),
-        })
+        let base = base_name.unwrap_or_else(|| std::ffi::OsStr::new(DEVICE_KEY_NAME));
+        for _ in 0..64 {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut name = OsString::from(".");
+            name.push(base);
+            name.push(format!(".{}.{n}.tmp", std::process::id()));
+            let path = parent.join(name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => return Ok((file, Self { path })),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "could not allocate a temporary file in {}",
+                parent.display()
+            ),
+        ))
     }
 }
 

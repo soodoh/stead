@@ -183,9 +183,6 @@ pub struct RegisteredDevice {
 pub trait DeviceRegistry {
     /// Looks up the Device with `device_id`, if Steady knows it.
     fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice>;
-
-    /// Notes that the Device with `device_id` authenticated a connection at `now`.
-    fn device_authenticated(&mut self, _device_id: Ulid, _now: Timestamp) {}
 }
 
 /// What a mutating request is deduped by: who sent it and the client's id for it.
@@ -561,7 +558,7 @@ where
         match (self.state, frame) {
             (State::Closed, _) => {}
             (State::AwaitingHello, Frame::Control(ControlFrame::Hello(hello))) => {
-                self.handle_hello(hello, now);
+                self.handle_hello(hello);
             }
             (State::AwaitingHello, _) => {
                 self.close_with_protocol_error("the client's first frame must be a hello");
@@ -683,15 +680,7 @@ where
         matches!(self.state, State::Open(_))
     }
 
-    /// The authenticated principal if the connection is open, or `None` otherwise.
-    pub fn principal(&self) -> Option<Principal> {
-        match self.state {
-            State::Open(principal) => Some(principal),
-            State::AwaitingHello | State::Closed => None,
-        }
-    }
-
-    fn handle_hello(&mut self, hello: Hello, now: Timestamp) {
+    fn handle_hello(&mut self, hello: Hello) {
         let nonce = self.nonce.take();
         if hello.protocol_major != PROTOCOL_MAJOR {
             return self.reject(RejectReason::MajorMismatch);
@@ -735,7 +724,6 @@ where
                 if device.revoked {
                     return self.reject(RejectReason::DeviceRevoked);
                 }
-                self.steady.device_authenticated(device_id, now);
                 self.state = State::Open(Principal::Device(device_id));
                 self.send(ControlFrame::Welcome {});
             }

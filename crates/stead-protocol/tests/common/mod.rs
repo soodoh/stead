@@ -40,8 +40,6 @@ pub struct Steady {
     pub begun: Rc<RefCell<Vec<u64>>>,
     /// Paired Devices registered with this Steady.
     pub devices: Rc<RefCell<HashMap<Ulid, RegisteredDevice>>>,
-    /// Devices that authenticated, in order, with the timestamps of their handshakes.
-    pub authenticated: Rc<RefCell<Vec<(Ulid, Timestamp)>>>,
     /// Dedupe lookups observed by this Steady, recording `(principal, client_request_id)`.
     pub dedupe_lookups: Rc<RefCell<Vec<(Principal, UuidV7)>>>,
 }
@@ -85,10 +83,6 @@ impl BuildMismatchPolicy for Steady {
 impl DeviceRegistry for Steady {
     fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice> {
         self.devices.borrow().get(&device_id).copied()
-    }
-
-    fn device_authenticated(&mut self, device_id: Ulid, now: Timestamp) {
-        self.authenticated.borrow_mut().push((device_id, now));
     }
 }
 

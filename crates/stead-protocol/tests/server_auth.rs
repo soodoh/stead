@@ -1,7 +1,7 @@
 //! Device authentication edge cases against `ServerSession` that the conformance fixtures don't
 //! cover: unknown Devices, a bad signature for a revoked Device (which must not leak revocation),
-//! binding to Environment id and Device id, `Principal::Device` propagation, `device_authenticated`,
-//! and a second `hello` on the same connection.
+//! binding to Environment id and Device id, `Principal::Device` propagation, and a second `hello`
+//! on the same connection.
 
 mod common;
 
@@ -76,7 +76,7 @@ fn device_hello(
 }
 
 #[test]
-fn valid_device_auth_opens_as_device_principal_and_notifies_registry() {
+fn valid_device_auth_opens_as_device_principal() {
     let env: Ulid = ENV_A.parse().unwrap();
     let device: Ulid = DEVICE_A.parse().unwrap();
     let nonce = Nonce::from_bytes([0x42; Nonce::LEN]);
@@ -96,12 +96,10 @@ fn valid_device_auth_opens_as_device_principal_and_notifies_registry() {
     session.handle_frame(Frame::Control(device_hello(device, &key, env, &nonce)), now);
 
     assert!(session.is_open());
-    assert_eq!(session.principal(), Some(Principal::Device(device)));
     assert_eq!(
         drain(&mut session),
         [Output::Send(Frame::Control(ControlFrame::Welcome {}))]
     );
-    assert_eq!(*steady.authenticated.borrow(), [(device, now)]);
 
     // A mutating request is scoped under Principal::Device(device).
     let client_request_id: UuidV7 = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f".parse().unwrap();
@@ -127,11 +125,10 @@ fn unknown_device_is_rejected_with_auth_failed() {
     let key = key_a();
 
     let steady = Steady::default();
-    let mut session = session_for(steady.clone(), env, Listener::WebSocket, nonce);
+    let mut session = session_for(steady, env, Listener::WebSocket, nonce);
     send(&mut session, device_hello(device, &key, env, &nonce));
 
     assert!(!session.is_open());
-    assert_eq!(session.principal(), None);
     assert_eq!(
         drain(&mut session),
         [
@@ -141,7 +138,6 @@ fn unknown_device_is_rejected_with_auth_failed() {
             Output::Close,
         ]
     );
-    assert!(steady.authenticated.borrow().is_empty());
 }
 
 #[test]
@@ -160,7 +156,7 @@ fn revoked_device_with_valid_signature_is_rejected_with_device_revoked() {
         },
     );
 
-    let mut session = session_for(steady.clone(), env, Listener::WebSocket, nonce);
+    let mut session = session_for(steady, env, Listener::WebSocket, nonce);
     send(&mut session, device_hello(device, &key, env, &nonce));
 
     assert!(!session.is_open());
@@ -173,7 +169,6 @@ fn revoked_device_with_valid_signature_is_rejected_with_device_revoked() {
             Output::Close,
         ]
     );
-    assert!(steady.authenticated.borrow().is_empty());
 }
 
 #[test]
@@ -318,11 +313,24 @@ fn device_auth_also_works_over_a_local_listener() {
         },
     );
 
-    let mut session = session_for(steady, env, Listener::Local, nonce);
+    let mut session = session_for(steady.clone(), env, Listener::Local, nonce);
     send(&mut session, device_hello(device, &key, env, &nonce));
-    assert_eq!(session.principal(), Some(Principal::Device(device)));
+    assert!(session.is_open());
     assert_eq!(
         drain(&mut session),
         [Output::Send(Frame::Control(ControlFrame::Welcome {}))]
+    );
+    let client_request_id: UuidV7 = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f".parse().unwrap();
+    send(
+        &mut session,
+        ControlFrame::Request(Request {
+            id: 1,
+            client_request_id: Some(client_request_id),
+            body: RequestBody::TestIncrement,
+        }),
+    );
+    assert_eq!(
+        *steady.dedupe_lookups.borrow(),
+        [(Principal::Device(device), client_request_id)]
     );
 }
