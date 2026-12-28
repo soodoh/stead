@@ -14,7 +14,7 @@ use stead_cli::geometry::Pane;
 use stead_client::ClientEvent;
 use stead_protocol::layout::{SplitDirection, TabId, ThreadLayout};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
-use stead_protocol::stream::Stream;
+use stead_protocol::stream::{Stream, SubscriptionId};
 use stead_protocol::terminal::{
     TerminalId, TerminalOpen, TerminalOpenPlacement, TerminalRecord, TerminalSize,
 };
@@ -22,8 +22,44 @@ use stead_protocol::thread_log::ThreadId;
 
 type Driver = AppDriver<SteadTui>;
 
-fn is_detached(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Unsubscribed { .. })
+fn is_attached_to(event: &ClientEvent, id: SubscriptionId) -> bool {
+    matches!(
+        event,
+        ClientEvent::TerminalAttached {
+            subscription_id, ..
+        } if *subscription_id == id
+    )
+}
+
+fn is_detached_from(event: &ClientEvent, id: SubscriptionId) -> bool {
+    matches!(
+        event,
+        ClientEvent::Unsubscribed {
+            subscription_id, ..
+        } if *subscription_id == id
+    )
+}
+
+/// Waits for Steady to receive the Pane's attach at `view`, and returns its subscription id.
+fn wait_for_attach(steady: &FakeSteady, view: TerminalSize) -> SubscriptionId {
+    let request = steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::Subscribe {
+                stream: Stream::Terminal {
+                    terminal_id,
+                    size,
+                },
+                ..
+            } if terminal_id == &pane() && *size == view
+        )
+    });
+    match request.body {
+        RequestBody::Subscribe {
+            subscription_id, ..
+        } => subscription_id,
+        _ => unreachable!(),
+    }
 }
 
 fn open(steady: &FakeSteady) -> Driver {
@@ -198,18 +234,23 @@ fn terminal_panel_says_where_the_pane_goes() {
 #[test]
 fn over_the_conversation_prefix_t_goes_from_the_one_to_the_other() {
     let full = "[terminal]\npanel = \"full\"\n";
-    for (config, screen) in [(full, SIZES[0]), (full, SIZES[1]), ("", SIZES[2])] {
+    for (config, screen, view) in [
+        (full, SIZES[0], size(86, 36)),
+        (full, SIZES[1], size(46, 20)),
+        ("", SIZES[2], size(60, 16)),
+    ] {
         let steady = a_steady("$ here");
         storing(&steady, shown(1));
         let mut driver = open_on(&steady, ClientState::default(), config);
         driver.resize(screen);
         assert_hides(&driver, "$ here");
         prefix(&mut driver, 't');
-        driver.wait_for(is_attached);
+        let attached = wait_for_attach(&steady, view);
+        driver.wait_for(|event| is_attached_to(event, attached));
         assert_shows(&driver, "$ here");
         assert_hides(&driver, "connected");
         prefix(&mut driver, 't');
-        driver.wait_for(is_detached);
+        driver.wait_for(|event| is_detached_from(event, attached));
         assert_hides(&driver, "$ here");
         assert_shows(&driver, "connected");
         // For the other Devices it shows all along.
