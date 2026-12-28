@@ -1072,10 +1072,11 @@ enum Pacing {
 }
 
 impl Pacing {
+    /// Alternates frequent and delayed modes so `histories: 2` pairs one of each per order.
     const ALL: [Self; 4] = [
         Self::KeepsUp,
-        Self::Interleaved,
         Self::PollBeforeInterrupt,
+        Self::Interleaved,
         Self::PollAtEnd,
     ];
 }
@@ -1175,6 +1176,20 @@ fn find_history(
     Err(defect.unwrap())
 }
 
+/// Draws up to `TRIES` histories for `stopped`, falling back to `order` when every try fails.
+fn find_case_history<'a>(
+    order: &'a [Action],
+    stopped: &'a [Action],
+    pacing: Pacing,
+    numbers: &mut Numbers,
+    on_defect: &mut impl FnMut(&[Step], &BTreeSet<Defect>),
+) -> Result<(&'a [Action], Vec<Step>), Defect> {
+    find_history(stopped, pacing, numbers, on_defect)
+        .map(|history| (stopped, history))
+        .or_else(|_| {
+            find_history(order, pacing, numbers, on_defect).map(|history| (order, history))
+        })
+}
 /// Plays each order in `suite` across all [`Pacing`] modes.
 fn play_orders(suite: &Suite) {
     let mut played = 0;
@@ -1306,6 +1321,7 @@ fn orders_after_interrupt_and_resume() -> Suite {
 }
 
 fn post_interrupt_nested_orders() -> Suite {
+    // Fixed seed distinct from the other suites.
     let mut numbers = Numbers(859);
     let active = [Start(Child), Start(Nested)];
     let idle = [Start(Child), Start(Nested), Answer(Nested)];
@@ -1406,23 +1422,61 @@ const SUITES: &[fn() -> Suite] = &[
     orders_of_ten_actions,
 ];
 
-fn has_resumed_nested_answer(order: &[Action]) -> bool {
-    let mut stage = 0;
-    for &action in order {
-        if stage >= 1 && action.stops(Nested) {
-            stage = usize::from(action == Interrupt);
-            continue;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumePhase {
+    Idle,
+    Interrupted,
+    Prompted,
+    ChildWoken,
+    NestedResumed,
+    Answered,
+}
+
+impl ResumePhase {
+    fn advance(self, action: Action) -> Self {
+        if matches!(
+            self,
+            Self::Interrupted | Self::Prompted | Self::ChildWoken | Self::NestedResumed
+        ) && action.stops(Nested)
+        {
+            return if action == Interrupt {
+                Self::Interrupted
+            } else {
+                Self::Idle
+            };
         }
-        stage = match (stage, action) {
-            (0, Interrupt) => 1,
-            (1, Prompt) => 2,
-            (2, Message(Parent, Child)) => 3,
-            (3, Message(Child, Nested)) => 4,
-            (4, Answer(Nested)) => return true,
-            _ => stage,
-        };
+        match (self, action) {
+            (Self::Idle, Interrupt) => Self::Interrupted,
+            (Self::Interrupted, Prompt) => Self::Prompted,
+            (Self::Prompted, Message(Parent, Child)) => Self::ChildWoken,
+            (Self::ChildWoken, Message(Child, Nested)) => Self::NestedResumed,
+            (Self::NestedResumed, Answer(Nested)) => Self::Answered,
+            _ => self,
+        }
     }
-    false
+}
+
+fn resumed_nested_answer(order: &[Action]) -> (bool, bool) {
+    let mut phase = ResumePhase::Idle;
+    let mut from_idle = false;
+    let mut answered = false;
+    let mut answered_from_idle = false;
+    for (index, &action) in order.iter().enumerate() {
+        let next = phase.advance(action);
+        if next == ResumePhase::Interrupted && action == Interrupt {
+            let before = Truth::after(&order[..index]);
+            from_idle = before.started[Nested as usize]
+                && !before.running[Nested as usize]
+                && order[..index].contains(&Answer(Nested));
+        }
+        phase = next;
+        if phase == ResumePhase::Answered {
+            answered = true;
+            answered_from_idle |= from_idle;
+            phase = ResumePhase::Idle;
+        }
+    }
+    (answered, answered_from_idle)
 }
 
 fn has_single_poll_resumed_nested_answer(history: &[Step]) -> bool {
@@ -1430,34 +1484,27 @@ fn has_single_poll_resumed_nested_answer(history: &[Step]) -> bool {
     for step in FIRST_PROMPT {
         world.step(step);
     }
-    let mut stage = 0;
+    let mut phase = ResumePhase::Idle;
     let mut answer_end = None;
     for &step in history {
         world.step(step);
         match step {
             Do(action) => {
-                if (1..=4).contains(&stage) && action.stops(Nested) {
-                    stage = usize::from(action == Interrupt);
+                let next = phase.advance(action);
+                if next == ResumePhase::Answered && phase != ResumePhase::Answered {
+                    answer_end = Some(world.line_count);
+                } else if next == ResumePhase::Idle || next == ResumePhase::Interrupted {
                     answer_end = None;
-                } else {
-                    match (stage, action) {
-                        (0, Interrupt) => stage = 1,
-                        (1, Prompt) => stage = 2,
-                        (2, Message(Parent, Child)) => stage = 3,
-                        (3, Message(Child, Nested)) => stage = 4,
-                        (4, Answer(Nested)) => {
-                            stage = 5;
-                            answer_end = Some(world.line_count);
-                        }
-                        _ => {}
-                    }
                 }
+                phase = next;
             }
             Poll => {
-                if stage == 5 && answer_end.is_some_and(|end| world.read() >= end) {
+                if phase == ResumePhase::Answered
+                    && answer_end.is_some_and(|end| world.read() >= end)
+                {
                     return true;
                 }
-                stage = 0;
+                phase = ResumePhase::Idle;
                 answer_end = None;
             }
             Live | LeaveOut | Write => {}
@@ -1473,39 +1520,48 @@ fn suites_cover_post_interrupt_resumes_multiple_interrupts_and_delayed_polls() {
     let mut saw_post_interrupt_parent_message = false;
     let mut saw_two_interrupts = false;
     let mut saw_single_poll_resume = false;
-    for suite in SUITES {
+    let mut post_interrupt_two_interrupts = false;
+    let mut post_interrupt_parent_message = false;
+    for (suite, is_new_post_interrupt) in [
+        (orders_after_interrupt_and_resume as fn() -> Suite, true),
+        (post_interrupt_nested_orders as fn() -> Suite, true),
+        (orders_after_an_interrupt as fn() -> Suite, false),
+        (orders_of_ten_actions as fn() -> Suite, false),
+        (orders_of_six_actions as fn() -> Suite, false),
+    ] {
         for_each_case(&suite(), |order, stopped, pacing, numbers| {
             let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
-            let history = find_history(stopped, pacing, numbers, &mut ignore)
-                .or_else(|_| find_history(order, pacing, numbers, &mut ignore));
-            let Ok(history) = history else {
+            let Ok((played_order, history)) =
+                find_case_history(order, stopped, pacing, numbers, &mut ignore)
+            else {
                 return true;
             };
-            let played_order =
-                if history.iter().filter(|step| matches!(step, Do(_))).count() == stopped.len() {
-                    stopped
-                } else {
-                    order
-                };
-            let first_interrupt = played_order.iter().position(|&action| action == Interrupt);
-            let answered_before_interrupt =
-                first_interrupt.is_some_and(|at| played_order[..at].contains(&Answer(Nested)));
-            let resumed_answer = has_resumed_nested_answer(played_order);
-            saw_resumed_answer |= resumed_answer;
-            saw_resumed_answer_from_idle |= resumed_answer && answered_before_interrupt;
-            saw_post_interrupt_parent_message |= first_interrupt
+            let (resumed_answer, resumed_from_idle) = resumed_nested_answer(played_order);
+            let has_post_interrupt_parent_message = played_order
+                .iter()
+                .position(|&action| action == Interrupt)
                 .is_some_and(|at| played_order[at + 1..].contains(&Message(Parent, Nested)));
-            saw_two_interrupts |= played_order
+            let has_two_interrupts = played_order
                 .iter()
                 .filter(|&&action| action == Interrupt)
                 .count()
                 >= 2;
+            saw_resumed_answer |= resumed_answer;
+            saw_resumed_answer_from_idle |= resumed_from_idle;
+            saw_post_interrupt_parent_message |= has_post_interrupt_parent_message;
+            saw_two_interrupts |= has_two_interrupts;
             saw_single_poll_resume |= has_single_poll_resumed_nested_answer(&history);
+            if is_new_post_interrupt {
+                post_interrupt_two_interrupts |= has_two_interrupts;
+                post_interrupt_parent_message |= has_post_interrupt_parent_message;
+            }
             !(saw_resumed_answer
                 && saw_resumed_answer_from_idle
                 && saw_post_interrupt_parent_message
                 && saw_two_interrupts
-                && saw_single_poll_resume)
+                && saw_single_poll_resume
+                && post_interrupt_two_interrupts
+                && post_interrupt_parent_message)
         });
     }
     assert!(
@@ -1514,15 +1570,15 @@ fn suites_cover_post_interrupt_resumes_multiple_interrupts_and_delayed_polls() {
     );
     assert!(
         saw_resumed_answer_from_idle,
-        "no played order has an already-answered Nested resuming and answering after an interrupt"
+        "no played order has an already-answered idle Nested resuming and answering after an interrupt"
     );
     assert!(
-        saw_post_interrupt_parent_message,
-        "no played order has Message(Parent, Nested) after an Interrupt"
+        saw_post_interrupt_parent_message && post_interrupt_parent_message,
+        "post-interrupt suites did not play an order with Message(Parent, Nested) after an Interrupt"
     );
     assert!(
-        saw_two_interrupts,
-        "no played order contains at least two Interrupt actions"
+        saw_two_interrupts && post_interrupt_two_interrupts,
+        "post-interrupt suites did not play an order with at least two Interrupt actions"
     );
     assert!(
         saw_single_poll_resume,
@@ -1555,8 +1611,7 @@ fn every_defect_reproduces_a_failure() {
                     reproduced.insert(defect);
                 }
             };
-            let _ = find_history(stopped, pacing, numbers, &mut record)
-                .or_else(|_| find_history(order, pacing, numbers, &mut record));
+            let _ = find_case_history(order, stopped, pacing, numbers, &mut record);
             reproduced.len() < Defect::ALL.len()
         });
         if reproduced.len() == Defect::ALL.len() {
