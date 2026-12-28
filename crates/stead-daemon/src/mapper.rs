@@ -492,6 +492,22 @@ pub struct StateUpdates {
     pub owner_activity: bool,
 }
 
+impl MappedEntry {
+    /// How the Turn ended whose end this records, if it does.
+    pub fn turn_outcome(&self) -> Option<log::TurnOutcome> {
+        match &self.body {
+            EntryBody::Create {
+                item:
+                    Item {
+                        kind: ItemKind::TurnFinished { outcome },
+                        ..
+                    },
+            } => Some(*outcome),
+            _ => None,
+        }
+    }
+}
+
 impl StateUpdates {
     /// Whether no non-log update was produced.
     pub fn is_empty(&self) -> bool {
@@ -707,6 +723,25 @@ impl MappingState {
     /// interrupt and nothing is recorded.
     pub fn user_interrupted(&mut self) {
         self.interrupt_requested |= self.turn_id.is_some() || self.is_turn_due();
+    }
+
+    /// Whether losing the process now cuts off a Turn that the agent is to go on with by itself: not
+    /// one that waits on the user, that they interrupted or that ran into a usage limit.
+    pub fn can_go_on(&self) -> bool {
+        !self.has_blocking_request() && !self.interrupt_requested && !self.usage_limited
+    }
+
+    /// The messages that end with the process, though the agent may not have read them: the next process
+    /// gets only the commands in `kept`. The ones that the user wants back aren't among them.
+    pub fn given_up<'a>(
+        &'a self,
+        kept: &'a BTreeSet<CommandId>,
+    ) -> impl Iterator<Item = &'a ItemId> {
+        let dropped = self.accepted.iter().filter(|(id, _)| !kept.contains(*id));
+        dropped.filter_map(|(id, item_id)| {
+            let is_wanted_back = self.withdrawing().any(|withdrawing| withdrawing == id);
+            (!is_wanted_back).then_some(item_id)
+        })
     }
 
     /// Records that a Fresh session was requested, clearing any sticky `interrupted` or

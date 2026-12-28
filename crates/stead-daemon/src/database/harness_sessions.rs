@@ -254,6 +254,19 @@ pub fn current_optional(
         .optional()
 }
 
+/// The index of the last of a Thread's Harness sessions that started without a Handoff.
+pub fn last_without_handoff(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<u32> {
+    connection
+        .prepare_cached(
+            "SELECT ifnull(max(session_index), 0) FROM harness_sessions
+             WHERE thread_id = ?1 AND ifnull(start ->> '$.type', '') <> 'handoff'",
+        )?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+}
+
 /// A Thread's current Harness session. It fails when there is no such Thread.
 pub fn current(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<HarnessSession> {
     current_optional(connection, thread_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)

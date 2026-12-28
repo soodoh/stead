@@ -10,6 +10,9 @@
 // The engine has to know which Step code belongs to after each `await`, so it refuses to load a
 // Workflow with an await it can't see: `for await`, an async generator or `await using`. There is no
 // `Array.fromAsync` either. Await each value in a plain loop.
+//
+// A version of a Workflow is its file and every file that one imports, so an `import()` has to name
+// its file with a string literal.
 
 declare module "stead" {
 	/**

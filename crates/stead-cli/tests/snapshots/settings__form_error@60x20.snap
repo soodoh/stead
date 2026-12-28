@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"╭ harness.oom_score_adj ───────────────────────────────────╮"
+"│ Value to raise `oom_score_adj` to on Harness and         │"
+"│ Terminal child processes on Linux, from 0 to 1000 (`0`   │"
+"│ disables). Steady and holders keep their own score.      │"
+"│                                                          │"
+"│› 1001                                                    │"
+"│ must be at most 1000                                     │"
+"╰ Enter saves · Esc cancels ───────────────────────────────╯"
+"┃                                                           "
+"┃   ▾ harness                                            1  "
+"┃ ›     oom_score_adj                        500 · default  "
+"┃       Value to raise `oom_score_adj` to on Harness and    "
+"┃       Terminal child processes on Linux, from 0 to 1000   "
+"┃       (`0` disables). Steady and holders keep their own   "
+"┃       score.                                              "
+"┃       ○ Environment  not set                              "
+"┃       ● default      500                                  "
+"┃   Enter edit · Tab next tab                               "
+" stead  ● local                                     F1 keys "

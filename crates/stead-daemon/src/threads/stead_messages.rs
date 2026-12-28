@@ -7,7 +7,7 @@
 //! for it, also while its Harness refuses it.
 
 use stead_protocol::Timestamp;
-use stead_protocol::thread_log::{ItemId, MessageSender, ThreadId};
+use stead_protocol::thread_log::{ItemId, MessageSender, SteadReasonKind, ThreadId};
 
 use super::messages::Message;
 use super::{fresh_id, queue as user_queue};
@@ -36,6 +36,15 @@ pub fn queue(
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     user_queue::advance(tx, thread_id, &mapping, profiles, now)?;
     Ok(id)
+}
+
+/// Has a Thread's agent not go on with an interrupted Turn after all, because the user stopped or
+/// interrupted it, or started a Fresh session.
+pub(super) fn forget_interrupted_turn(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<()> {
+    db_stead_messages::forget(tx, thread_id, &SteadReasonKind::InterruptedTurn)
 }
 
 /// Takes everything that waits for a Thread out of the queue, as one message to send.

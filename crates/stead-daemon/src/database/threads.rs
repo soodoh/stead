@@ -309,6 +309,32 @@ pub fn set_archived_at(
     Ok(())
 }
 
+/// Whether a Thread is archived.
+pub fn is_archived(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached("SELECT archived_at IS NOT NULL FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+}
+
+/// How often in a row Steady has had a Thread's agent go on after an interruption, with no Turn
+/// completed since.
+pub fn recoveries(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<u32> {
+    connection
+        .prepare_cached("SELECT recoveries FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+}
+
+/// Records what [`recoveries`] returns from now on.
+pub fn set_recoveries(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    recoveries: u32,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET recoveries = ?2 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), recoveries])?;
+    Ok(())
+}
+
 /// Records that a pull request which a Thread owns merged or closed at `closed_at`, where
 /// `archive.on_pr_close` is on. The Thread is to be archived for it once it owns no open one, which
 /// [`links::pull_requests_closed_at`] says. This survives a restart, so that the archive can wait.

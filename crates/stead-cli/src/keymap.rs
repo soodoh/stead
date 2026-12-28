@@ -50,6 +50,8 @@ pub enum Context {
     Page,
     /// This page.
     OnPage(Page),
+    /// The Settings View.
+    Settings,
     /// A popup, or a page's search field.
     Popup,
     /// A Terminal, whose program gets every key that isn't bound.
@@ -74,8 +76,9 @@ pub enum ComposerMode {
 impl Context {
     /// Where a binding for this context is bound: here, and if this is every page, on each.
     fn bound_in(self) -> impl Iterator<Item = Self> {
-        let pages = Page::ALL.into_iter().filter(move |_| self == Self::Page);
-        std::iter::once(self).chain(pages.map(Self::OnPage))
+        let pages = Page::ALL.into_iter().map(Self::OnPage);
+        let pages = pages.chain([Self::Settings]);
+        std::iter::once(self).chain(pages.filter(move |_| self == Self::Page))
     }
 
     /// Whether plain keys are text for the composer.
@@ -111,6 +114,7 @@ impl fmt::Display for Context {
             Self::OnPage(Page::PullRequests) => "page.pull_requests",
             Self::OnPage(Page::Issues) => "page.issues",
             Self::OnPage(Page::Usage) => "page.usage",
+            Self::Settings => "page.settings",
             Self::Popup => "popup",
             Self::Terminal => "terminal",
             Self::EndedTerminal => "ended_terminal",

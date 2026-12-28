@@ -5,6 +5,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, ImportExpression};
+use oxc_ast_visit::Visit;
+use oxc_ast_visit::walk::walk_import_expression;
 use oxc_codegen::{Codegen, CodegenOptions, CodegenReturn};
 use oxc_parser::{ParseOptions, Source};
 use oxc_semantic::SemanticBuilder;
@@ -50,13 +53,14 @@ impl fmt::Display for StripError {
 
 impl std::error::Error for StripError {}
 
-/// JavaScript output, source map, and static import specifiers from stripping one TypeScript module.
+/// JavaScript output, source map, and import specifiers from stripping one TypeScript module.
 #[derive(Debug, Clone)]
 pub(crate) struct StrippedModule {
     pub(crate) code: String,
     pub(crate) source_map: SourceMap<'static>,
-    /// Static module specifiers from the original TypeScript AST (including `import type`).
-    pub(crate) static_imports: Vec<String>,
+    /// Module specifiers from the original TypeScript AST: static ones (including `import type`)
+    /// and those of `import()` calls.
+    pub(crate) imports: Vec<String>,
 }
 
 /// Remapped stack trace string together with structured frames.
@@ -188,6 +192,29 @@ where
     }
 }
 
+/// The `import()` calls of a module. Only a string literal says, before the code runs, which file
+/// has to be part of the version.
+#[derive(Default)]
+struct DynamicImports {
+    specifiers: Vec<String>,
+    /// Where each `import()` of anything else starts.
+    computed: Vec<u32>,
+}
+
+impl<'a> Visit<'a> for DynamicImports {
+    fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
+        let specifier = match &import.source {
+            Expression::StringLiteral(literal) => literal.value.as_str(),
+            _ => None,
+        };
+        match specifier {
+            Some(specifier) => self.specifiers.push(specifier.to_owned()),
+            None => self.computed.push(import.span.start),
+        }
+        walk_import_expression(self, import);
+    }
+}
+
 /// The 1-based line and column at a byte offset.
 fn line_and_column(source: &str, offset: u32) -> (usize, usize) {
     let before = &source[..offset as usize];
@@ -214,7 +241,7 @@ pub(crate) fn strip_typescript(
         });
     check_diagnostics(module_name, parser_ret.diagnostics)?;
 
-    let mut static_imports: Vec<String> = parser_ret
+    let mut imports: Vec<String> = parser_ret
         .module_record
         .as_ref()
         .map(|record| {
@@ -225,9 +252,23 @@ pub(crate) fn strip_typescript(
                 .collect()
         })
         .unwrap_or_default();
-    static_imports.sort();
 
     let mut program = parser_ret.program;
+    let mut dynamic = DynamicImports::default();
+    dynamic.visit_program(&program);
+    check_diagnostics(
+        module_name,
+        dynamic.computed.iter().map(|&offset| {
+            let (line, column) = line_and_column(source, offset);
+            format!(
+                "{module_name}:{line}:{column}: `import()` needs a string literal, so that the file is part of the workflow's version"
+            )
+        }),
+    )?;
+    imports.append(&mut dynamic.specifiers);
+    imports.sort();
+    imports.dedup();
+
     // Before the transformer, which could rewrite what has to be refused. Its scopes have to see the
     // wrapped code, too.
     let refused = wrap_awaits(&mut program, &allocator);
@@ -265,7 +306,7 @@ pub(crate) fn strip_typescript(
     Ok(StrippedModule {
         code,
         source_map,
-        static_imports,
+        imports,
     })
 }
 
@@ -300,7 +341,7 @@ export function compute(p: Payload): ResultKind {
         assert!(!stripped.code.contains("interface Payload"));
         assert!(!stripped.code.contains("import type"));
         assert!(stripped.code.contains("throw new Error(\"boom\")"));
-        assert_eq!(stripped.static_imports, vec!["./types.ts"]);
+        assert_eq!(stripped.imports, vec!["./types.ts"]);
 
         // Find the 1-based generated line containing the throw statement.
         let gen_line = stripped

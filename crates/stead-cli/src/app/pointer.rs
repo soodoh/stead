@@ -66,6 +66,10 @@ pub(crate) enum Hit {
     Choice(Choice),
     /// The option at this place in the filters popup.
     FilterOption(usize),
+    /// This cell of the open form.
+    FormCell(super::Cell),
+    /// A part of the settings over the conversation.
+    ConversationSetting(super::outline::Part),
     /// The open popup, but none of its rows.
     Popup,
     /// Anywhere else while a popup is open.
@@ -574,6 +578,8 @@ impl App {
             Hit::CloseSheet => self.page_state.sheet = None,
             Hit::Choice(choice) => return self.choose(choice),
             Hit::FilterOption(at) => return self.toggle_filter(at).into_iter().collect(),
+            Hit::FormCell(cell) => return self.click_form(cell),
+            Hit::ConversationSetting(part) => return self.click_over_conversation(part),
             Hit::Popup => {}
             Hit::OutsidePopup => self.close_popup(),
         }

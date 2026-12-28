@@ -42,6 +42,10 @@ pub struct HarnessProfileInfo {
     pub enabled: bool,
     /// The binary it runs.
     pub binary: HarnessBinary,
+    /// The text that Stead adds to the Harness's own prompt in the Threads that run under it, for
+    /// people to read. It is left out when Stead adds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 /// Whether a Harness's binary is on the Environment.

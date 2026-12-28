@@ -9,7 +9,9 @@
 //! - [`replacement`] decides when a process that runs with something old is replaced;
 //! - [`catch_up`] detects and imports Turns another program added to a Thread's session;
 //! - [`adapter`] is whichever adapter the process's Harness needs;
-//! - `ingest` is the transaction that commits what a batch of both changed.
+//! - `incompatible` stops a holder that Steady can't speak to;
+//! - `ingest` is the transaction that commits what a batch of both changed;
+//! - `recovery` has the agent go on after its holder was lost or stopped.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -30,10 +32,12 @@ use crate::worktrees::Worktrees;
 
 pub mod adapter;
 pub mod catch_up;
+mod incompatible;
 mod ingest;
 pub use ingest::settle_stopped;
 mod launch;
 pub use launch::{can_resume, sign_in};
+mod recovery;
 pub mod replacement;
 mod runner;
 

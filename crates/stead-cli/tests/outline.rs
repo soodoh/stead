@@ -258,3 +258,84 @@ fn an_empty_page_says_so_and_no_size_is_too_small() {
         }
     }
 }
+
+/// The seven tabs of Settings, with the one at `tab` open.
+fn seven_tabs(tab: usize) -> Outline {
+    let names = [
+        "Environment",
+        "Project",
+        "Harness profiles",
+        "Conversation",
+        "Appearance",
+        "Keys",
+        "This Device",
+    ];
+    Outline {
+        tabs: names.map(|name| self::tab(name, name)).into(),
+        tab,
+        ..settings()
+    }
+}
+
+#[test]
+fn tabs_that_do_not_fit_scroll_to_the_open_one() {
+    let line = |tab, width| {
+        let shown = screen(&seven_tabs(tab), None, Size::new(width, 10));
+        shown.lines().next().unwrap().to_owned()
+    };
+    // Whichever is open, all of it shows, and the marks say that there is more.
+    for (tab, name) in seven_tabs(0).tabs.iter().enumerate() {
+        let shown = line(tab, 40);
+        assert!(shown.contains(&name.name), "{shown}");
+        assert_eq!(
+            shown.contains('‹'),
+            !shown.contains("Environment"),
+            "{shown}"
+        );
+        assert_eq!(
+            shown.contains('›'),
+            !shown.contains("This Device"),
+            "{shown}"
+        );
+    }
+    assert!(!line(3, 100).contains(['‹', '›']), "all of them fit");
+}
+
+#[test]
+fn a_click_on_a_scrolled_tab_is_on_the_one_that_shows_there() {
+    for open in 0..7 {
+        let page = seven_tabs(open);
+        let size = Size::new(40, 10);
+        let shown = screen(&page, None, size);
+        let line = shown.lines().next().unwrap().trim_matches('"').to_owned();
+        for (tab, label) in page.tabs.iter().enumerate() {
+            let Some(at) = line.find(&label.name) else {
+                continue;
+            };
+            let column = line[..at].chars().count() as u16;
+            let part = outline::part_at(
+                &page,
+                None,
+                Rect::new(0, 0, 40, 10),
+                Position::new(column, 0),
+            );
+            assert_eq!(part, Some(Part::Tab(tab)), "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_long_right_side_leaves_the_title_in_sight() {
+    let long = row(
+        "model",
+        "default_model",
+        "claude, opus, with a lot more · Environment",
+        &[],
+    );
+    let mut page = settings();
+    page.groups = vec![group("Threads", false, vec![long])];
+    let shown = screen(&page, None, Size::new(44, 10));
+    let line = shown.lines().find(|line| line.contains("default_model"));
+    let line = line.unwrap_or_else(|| panic!("no title in:\n{shown}"));
+    assert!(line.contains("· Environment"), "{line}");
+}

@@ -736,6 +736,77 @@ fn a_value_can_take_the_place_of_a_table() {
     }
 }
 
+/// Three commands, each with a comment of its own.
+const COMMANDS: &str = "\
+# git
+[[keys.command]]
+key = 'prefix g'   # g for git
+command = 'lazygit'
+
+# The machine
+[[keys.command]]
+key = 'prefix y'
+command = 'htop'
+on_exit = 'keep'
+
+# Notes
+[[keys.command]]
+key = 'prefix u'
+command = 'notes'
+";
+
+/// `keys.command` with these commands, as `[key, command]` or with an `on_exit` too.
+fn commands(commands: &[&[&str]]) -> Edit {
+    let entries = commands.iter().map(|command| {
+        let names = ["key", "command", "on_exit"];
+        let entry = names.iter().zip(command.iter());
+        entry.map(|(name, it)| (*name, *it)).collect::<Value>()
+    });
+    Edit::set(["keys", "command"], Value::from_iter(entries))
+}
+
+const GIT: &[&str] = &["prefix g", "lazygit"];
+const TOP: &[&str] = &["prefix y", "htop", "keep"];
+const NOTES: &[&str] = &["prefix u", "notes"];
+
+#[test]
+fn an_entry_of_an_array_of_tables_changes_on_its_own() {
+    let btop: &[&str] = &["prefix y", "btop", "keep"];
+    assert_eq!(
+        edited(COMMANDS, &[commands(&[GIT, btop, NOTES])]),
+        COMMANDS.replace("'htop'", "\"btop\"")
+    );
+    let closing: &[&str] = &["prefix y", "htop"];
+    assert_eq!(
+        edited(COMMANDS, &[commands(&[GIT, closing, NOTES])]),
+        COMMANDS.replace("on_exit = 'keep'\n", "")
+    );
+    let kept: &[&str] = &["prefix g", "lazygit", "keep"];
+    assert_eq!(
+        edited(COMMANDS, &[commands(&[kept, TOP, NOTES])]),
+        COMMANDS.replace("'lazygit'\n", "'lazygit'\non_exit = \"keep\"\n")
+    );
+}
+
+#[test]
+fn entries_of_an_array_of_tables_come_and_go_without_the_others() {
+    assert_eq!(
+        edited(COMMANDS, &[commands(&[GIT, NOTES])]),
+        COMMANDS.replace(
+            "[[keys.command]]\nkey = 'prefix y'\ncommand = 'htop'\non_exit = 'keep'\n",
+            ""
+        )
+    );
+    let top: &[&str] = &["prefix m", "btop"];
+    assert_eq!(
+        edited(COMMANDS, &[commands(&[GIT, TOP, NOTES, top])]),
+        format!("{COMMANDS}\n[[keys.command]]\nkey = \"prefix m\"\ncommand = \"btop\"\n")
+    );
+    let none = Edit::set(["keys", "command"], Value::from_iter(Vec::<Value>::new()));
+    let comments = "# git\n\n# The machine\n\n# Notes\n";
+    assert_eq!(edited(COMMANDS, &[none]), comments);
+}
+
 #[test]
 fn an_edit_works_on_inline_and_dotted_tables() {
     assert_eq!(

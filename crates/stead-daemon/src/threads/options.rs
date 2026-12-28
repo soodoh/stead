@@ -327,6 +327,7 @@ fn switch_profile(
             .ok()
             .is_some_and(|old| profiles.continuation_key(&old) == key)
     };
+    let mut leaves_session = false;
     let switch = if let Some(next) = threads::next_session(tx, &before.id)? {
         let left_by_switch = SessionStart::Handoff {
             reason: HandoffReason::ProfileSwitch,
@@ -347,17 +348,21 @@ fn switch_profile(
     } else if can_keep {
         ProfileSwitch::Native
     } else {
-        let reason = HandoffReason::ProfileSwitch;
-        leave_session(tx, &before.id, SessionStart::Handoff { reason }, now)?;
+        leaves_session = true;
         ProfileSwitch::Handoff
     };
-    let session_index = next_message_session(tx, &before.id)?;
+    let session_index = next_message_session(tx, &before.id)? + u32::from(leaves_session);
     let item = ItemKind::ProfileChanged {
         from_profile: ProfileSlug::new(before.profile.as_str()),
         to_profile: ProfileSlug::new(profile.slug.as_str()),
         switch,
     };
     add_item(tx, &before.id, session_index, item, now)?;
+    if leaves_session {
+        // Without a process, the session starts now, and the log has the reason first.
+        let reason = HandoffReason::ProfileSwitch;
+        leave_session(tx, &before.id, SessionStart::Handoff { reason }, now)?;
+    }
     Ok(())
 }
 

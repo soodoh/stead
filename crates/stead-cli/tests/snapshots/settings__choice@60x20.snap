@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"╭ conversation.tools ──────────────────────────────────────╮"
+"│ Tool calls.                                              │"
+"│                                                          │"
+"│› (•) group  One line for a run of calls.                 │"
+"│  ( ) list  One line for each call.                       │"
+"│  ( ) failed  Only the calls that are running or have fai…│"
+"│  ( ) hide  Nothing.                                      │"
+"╰ Enter saves · Esc cancels ───────────────────────────────╯"
+"┃       ○ config.toml  not set                              "
+"┃       ● default      group                                "
+"┃       output                            inline · default  "
+"┃       output_lines                           5 · default  "
+"┃       subagents                           rows · default  "
+"┃       messages                            show · default  "
+"┃       finished                            fold · default  "
+"┃       motion                              full · default  "
+"┃                                                           "
+"┃   Enter edit · Tab next tab                               "
+" stead  ● local                                     F1 keys "

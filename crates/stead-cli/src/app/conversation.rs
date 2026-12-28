@@ -368,7 +368,10 @@ impl App {
         ));
         let next = next?;
         let setting = ["conversation", "output_lines"];
-        Some(Effect::Configure(Edit::set(setting, i64::from(next))))
+        Some(Effect::Configure {
+            base: None,
+            edits: vec![Edit::set(setting, i64::from(next))],
+        })
     }
 
     fn set_peek(&mut self, block: BlockId, peek: bool) {

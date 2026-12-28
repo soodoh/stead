@@ -283,7 +283,9 @@ impl App {
     }
 
     fn close_full_screen(&mut self) {
-        self.full_screen = None;
+        if let Some(full) = self.full_screen.take() {
+            self.full_screen_closed(&full.terminal);
+        }
         // The keys pressed so far were for it.
         self.pending = Default::default();
     }
