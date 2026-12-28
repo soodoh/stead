@@ -1,4 +1,4 @@
-//! Conversation Rewind: rolls a Thread's conversation back to an earlier item without deleting
+//! Conversation Rewind: takes a Thread's conversation back to an earlier item without deleting
 //! history from its log.
 //!
 //! Writes an [`ItemKind::Rewind`] marker and one [`Patch::MarkRewound`] for every kept item after
@@ -17,7 +17,6 @@ use stead_protocol::thread_log::{
 
 use super::fork::resolve_anchor;
 use super::stead_messages::forget_interrupted_turn;
-use super::stop::stop_delegated_below;
 use super::{add_item, fresh_command_id, fresh_id, index, leave_session, refuse, unknown_thread};
 use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
 use crate::database::thread_log::{self, NewEntry};
@@ -81,7 +80,6 @@ pub fn rewind(
     threads::set_resets_at(tx, thread_id, None)?;
     threads::touch_activity(tx, thread_id, now)?;
     forget_interrupted_turn(tx, thread_id)?;
-    stop_delegated_below(tx, thread_id, profiles, now)?;
 
     let current_session = harness_sessions::current(tx, thread_id)?;
     let next_session = threads::next_session(tx, thread_id)?;

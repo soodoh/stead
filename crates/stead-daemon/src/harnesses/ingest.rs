@@ -40,8 +40,6 @@ pub struct ForkAnchorTranslation {
     pub limit: u64,
     /// Mapping from parent `claude_uuid` anchor to forked `claude_uuid` anchor.
     pub map: BTreeMap<Anchor, Anchor>,
-    /// Whether to clear `harness_sessions.fork_anchor_limit` once committed.
-    pub clear_limit: bool,
 }
 
 /// How a batch changed a session's pending Claude Rewind cut.
@@ -77,6 +75,8 @@ pub struct Batch {
     pub adapter_state: StateBlob,
     /// Change to a Claude pending Rewind cut during this batch.
     pub pending_rewind: PendingRewindChange,
+    /// Translated Claude Fork anchors computed outside SQLite for this batch, if ready.
+    pub fork_translation: Option<ForkAnchorTranslation>,
     /// How the process ended, if it has.
     pub end: Option<ProcessEnd>,
     /// The adapter's request to end the process, which is carried out after the commit.
@@ -110,7 +110,6 @@ pub fn apply(
     thread_id: &ThreadId,
     holder_id: &HolderId,
     batch: &Batch,
-    fork_translation: Option<&ForkAnchorTranslation>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
@@ -124,7 +123,7 @@ pub fn apply(
     outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
-    if let Some(translation) = fork_translation {
+    if let Some(translation) = &batch.fork_translation {
         apply_fork_anchor_translation(tx, thread_id, translation, now)?;
     }
     record_events(
@@ -194,10 +193,7 @@ fn apply_fork_anchor_translation(
             }
         }
     }
-    if translation.clear_limit {
-        harness_sessions::set_fork_anchor_limit(tx, thread_id, None)?;
-    }
-    Ok(())
+    harness_sessions::set_fork_anchor_limit(tx, thread_id, None)
 }
 
 /// Appends what a batch's `events` map to, and records what they change on the current Harness

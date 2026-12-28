@@ -1,7 +1,7 @@
 //! Thread Fork: creates a new Thread at any kept, unscoped item in a parent Thread's log.
 //!
-//! The new Thread inherits its parent's workspace, profile, model, effort, model options, access
-//! level and plan mode. Its log starts with [`ItemKind::ForkOrigin`] followed by copies of the
+//! The new Thread inherits its parent's Project, working directory, profile, model, effort, model
+//! options, access level and plan mode. Its log starts with [`ItemKind::ForkOrigin`] followed by copies of the
 //! parent's kept items up to and including the fork point (with fresh item ids on session 0,
 //! preserving each copied item's Turn id on its create entry and closing any unclosed Turn so the
 //! Fork starts idle).
@@ -10,7 +10,7 @@
 //! that session keep their anchors and session 0 records [`SessionStart::Fork`]; otherwise all
 //! anchors are stripped and session 0 starts with a [`HandoffReason::Fork`] Handoff.
 
-use stead_harness::catalogue::Protocol;
+use stead_harness::catalogue::{Harness, Protocol};
 use stead_harness::{Anchor, AnchorKind, Capability, NativeSessionId};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, Outcome, ResponseBody};
@@ -25,7 +25,7 @@ use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, threads};
 use crate::handoff;
-use crate::harnesses::adapter;
+use crate::harnesses::adapter::{self, HarnessAdapter};
 use crate::profile::{ContinuationKey, Profiles};
 
 /// Answers a `thread_fork` request that passed [`super::check`].
@@ -246,6 +246,25 @@ struct NativeForkPlan {
     needs_anchor_translation: bool,
 }
 
+/// Whether a process launched with `key` can natively fork a Harness session under `harness`.
+pub(crate) fn can_fork(
+    session: &HarnessSession,
+    key: &ContinuationKey,
+    harness: &'static Harness,
+    profiles: &Profiles,
+) -> bool {
+    let (static_caps, _) = adapter::supported(harness);
+    static_caps.supports(Capability::Fork)
+        && session
+            .capabilities
+            .as_ref()
+            .is_none_or(|it| it.supports(Capability::Fork))
+        && match &session.continuation_key {
+            Some(own) => own == key,
+            None => profiles.first_continuation_key() == *key,
+        }
+}
+
 fn plan_native_fork(
     parent: &Thread,
     parent_session: Option<&HarnessSession>,
@@ -260,27 +279,13 @@ fn plan_native_fork(
     let parent_session_id = parent_session.native_id.clone()?;
     let profile = profiles.find(&parent.profile).ok()?;
     let key = profiles.continuation_key(&profile);
-    let key_matches = match &parent_session.continuation_key {
-        Some(own) => *own == key,
-        None => profiles.first_continuation_key() == key,
-    };
-    if !key_matches {
-        return None;
-    }
-    let (static_caps, _) = adapter::supported(profile.harness);
-    if !static_caps.supports(Capability::Fork) {
-        return None;
-    }
-    if parent_session
-        .capabilities
-        .as_ref()
-        .is_some_and(|live| !live.supports(Capability::Fork))
-    {
+    if !can_fork(parent_session, &key, profile.harness, profiles) {
         return None;
     }
 
     let session_index = items[fork_pos].session_index;
-    let at_tip = is_at_session_tip(items, fork_pos, session_index);
+    let at_tip = parent_session.pending_rewind.is_none()
+        && is_at_session_tip(items, fork_pos, session_index);
     let (at, needs_anchor_translation) = match (profile.harness.id, profile.harness.protocol) {
         ("agy", _) => {
             if !at_tip {
@@ -297,14 +302,20 @@ fn plan_native_fork(
             (Some(anchor), false)
         }
         (_, Protocol::Acp) => {
-            if let Some(anchor) =
-                resolve_anchor(items, fork_pos, session_index, AnchorKind::AcpMessageId)
-            {
-                (Some(anchor), false)
-            } else if at_tip {
+            if at_tip {
+                // ACP v1 rejects `at: Some(_)`, and ACP v2 agents typically announce cursors
+                // before user messages rather than after the tip message.
                 (None, false)
             } else {
-                return None;
+                let anchor =
+                    resolve_anchor(items, fork_pos, session_index, AnchorKind::AcpMessageId)?;
+                if let Some(process) = &parent_session.process
+                    && let Ok(adapter) = HarnessAdapter::restore(&process.adapter_state)
+                    && !adapter.can_fork_at(&anchor)
+                {
+                    return None;
+                }
+                (Some(anchor), false)
             }
         }
         _ => return None,
@@ -332,7 +343,7 @@ pub(super) fn resolve_anchor(
 ) -> Option<Anchor> {
     let target = &items[target_pos];
     if let Some(anchor) = target.anchor.as_ref().filter(|a| !a.as_str().is_empty()) {
-        return make_anchor(kind, anchor.as_str());
+        return Some(Anchor::new(kind, anchor.as_str()));
     }
     if requires_own_anchor(&target.kind) {
         return None;
@@ -345,23 +356,13 @@ pub(super) fn resolve_anchor(
             break;
         }
         if let Some(anchor) = item.anchor.as_ref().filter(|a| !a.as_str().is_empty()) {
-            return make_anchor(kind, anchor.as_str());
+            return Some(Anchor::new(kind, anchor.as_str()));
         }
         if requires_own_anchor(&item.kind) {
             return None;
         }
     }
     None
-}
-
-fn make_anchor(kind: AnchorKind, value: &str) -> Option<Anchor> {
-    match kind {
-        AnchorKind::ClaudeUuid => Some(Anchor::claude_uuid(value)),
-        AnchorKind::PiEntryId => Some(Anchor::pi_entry_id(value)),
-        AnchorKind::AcpMessageId => Some(Anchor::acp_message_id(value)),
-        AnchorKind::AgyStepIndex => Some(Anchor::agy_step_index(value)),
-        _ => None,
-    }
 }
 
 /// Whether cutting at an earlier anchor would drop this item if it lacks its own anchor.
@@ -378,11 +379,11 @@ fn requires_own_anchor(kind: &ItemKind) -> bool {
     )
 }
 
-/// Whether no kept unscoped conversation item exists in `session_index` after `pos`.
-fn is_at_session_tip(items: &[Item], pos: usize, session_index: u32) -> bool {
+/// Whether no unscoped conversation item exists in `session_index` after `pos` (including items
+/// marked rewound, because a Handoff Rewind leaves those Turns in the parent session on disk).
+pub(crate) fn is_at_session_tip(items: &[Item], pos: usize, session_index: u32) -> bool {
     !items[pos + 1..].iter().any(|item| {
-        item.rewound_by.is_none()
-            && item.scope.is_none()
+        item.scope.is_none()
             && item.session_index == session_index
             && matches!(
                 item.kind,

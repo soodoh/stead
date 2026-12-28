@@ -22,6 +22,7 @@ use stead_harness::{
 use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_protocol::request::{ErrorCode, RequestError};
+use stead_protocol::thread::ThreadParent;
 use stead_protocol::thread_log::{HandoffReason, ThreadId};
 
 use super::adapter::{self, HarnessAdapter};
@@ -287,8 +288,12 @@ fn prepare(
     let continuation_key = profiles.continuation_key(&profile);
     let must_recover = if session.resumable {
         !can_resume(&session, &continuation_key, &profiles)
-    } else if matches!(session.start, Some(SessionStart::Fork { .. })) {
-        !can_fork(&session, &continuation_key, profile.harness, &profiles)
+    } else if let Some(SessionStart::Fork { at, .. }) = &session.start {
+        !crate::threads::can_fork(&session, &continuation_key, profile.harness, &profiles)
+            || (at.is_none()
+                && !context
+                    .database
+                    .read(|connection| parent_still_at_fork_tip(connection, &thread))?)
     } else if session.continuation_key.is_some()
         && !can_resume(&session, &continuation_key, &profiles)
     {
@@ -360,28 +365,17 @@ fn prepare(
         // keeps the resumed process from re-scanning historical `send_message` steps, suppressed
         // pre-kill `SubagentFinished` steps, or trailing unanchored `SubagentFinished` steps.
         let reader = AgyReader::new(continuation_key.home_dir.join(agy::DATA_DIR));
-        let disk_last_step =
-            |conversation: &NativeSessionId| match reader.last_step_anchor(conversation) {
-                Ok(anchor) => anchor,
-                Err(
-                    ReaderError::SessionNotFound(_)
-                    | ReaderError::Flagged(FlagReason::MissingTranscript),
-                ) => None,
-                Err(error) => {
-                    tracing::debug!(
-                        %thread_id,
-                        %conversation,
-                        %error,
-                        "cannot read agy transcript last step on resume"
-                    );
-                    None
-                }
-            };
-        let parent_cursor =
-            max_agy_step_anchor([last_anchor, parent_from_log, disk_last_step(native_id)]);
+        let parent_cursor = max_agy_step_anchor([
+            last_anchor,
+            parent_from_log,
+            agy_disk_last_step(&reader, thread_id, native_id, "resume"),
+        ]);
         for child_id in &known_subagents {
             let log_cursor = children.remove(child_id);
-            if let Some(cursor) = max_agy_step_anchor([log_cursor, disk_last_step(child_id)]) {
+            if let Some(cursor) = max_agy_step_anchor([
+                log_cursor,
+                agy_disk_last_step(&reader, thread_id, child_id, "resume"),
+            ]) {
                 children.insert(child_id.clone(), cursor);
             }
         }
@@ -397,23 +391,10 @@ fn prepare(
             thread_log::agy_step_cursors(connection, thread_id, session_index, &BTreeMap::new())
         })?;
         let reader = AgyReader::new(continuation_key.home_dir.join(agy::DATA_DIR));
-        let parent_disk_step = match reader.last_step_anchor(parent_session_id) {
-            Ok(anchor) => anchor,
-            Err(
-                ReaderError::SessionNotFound(_)
-                | ReaderError::Flagged(FlagReason::MissingTranscript),
-            ) => None,
-            Err(error) => {
-                tracing::debug!(
-                    %thread_id,
-                    parent = %parent_session_id,
-                    %error,
-                    "cannot read agy parent transcript last step on fork"
-                );
-                None
-            }
-        };
-        let parent_cursor = max_agy_step_anchor([parent_from_log, parent_disk_step]);
+        let parent_cursor = max_agy_step_anchor([
+            parent_from_log,
+            agy_disk_last_step(&reader, thread_id, parent_session_id, "fork"),
+        ]);
         Some((parent_cursor, BTreeMap::new(), Vec::new(), Vec::new()))
     } else {
         None
@@ -543,24 +524,56 @@ fn max_agy_step_anchor(anchors: impl IntoIterator<Item = Option<Anchor>>) -> Opt
         .map(|(_, anchor)| anchor)
 }
 
-/// Whether a process launched with this Continuation key can natively fork the pending Fork
-/// session.
-fn can_fork(
-    session: &HarnessSession,
-    key: &ContinuationKey,
-    harness: &'static Harness,
-    profiles: &Profiles,
-) -> bool {
-    let (static_caps, _) = adapter::supported(harness);
-    static_caps.supports(Capability::Fork)
-        && session
-            .capabilities
-            .as_ref()
-            .is_none_or(|it| it.supports(Capability::Fork))
-        && match &session.continuation_key {
-            Some(own) => own == key,
-            None => profiles.first_continuation_key() == *key,
+fn agy_disk_last_step(
+    reader: &AgyReader,
+    thread_id: &ThreadId,
+    conversation: &NativeSessionId,
+    reason: &str,
+) -> Option<Anchor> {
+    match reader.last_step_anchor(conversation) {
+        Ok(anchor) => anchor,
+        Err(
+            ReaderError::SessionNotFound(_) | ReaderError::Flagged(FlagReason::MissingTranscript),
+        ) => None,
+        Err(error) => {
+            tracing::debug!(
+                %thread_id,
+                %conversation,
+                %error,
+                "cannot read agy transcript last step on {reason}"
+            );
+            None
         }
+    }
+}
+
+/// For a whole-session native Fork (`at: None`), verifies that the parent Thread's forked session
+/// has not grown since `thread_fork`; otherwise the Fork falls back to a Handoff so post-fork
+/// parent Turns never leak into it.
+fn parent_still_at_fork_tip(
+    connection: &rusqlite::Connection,
+    thread: &stead_protocol::thread::Thread,
+) -> rusqlite::Result<bool> {
+    let Some(ThreadParent::Fork {
+        thread_id: parent_id,
+        item_id,
+    }) = thread.parent.as_deref()
+    else {
+        return Ok(false);
+    };
+    let Some((_, items)) = thread_log::snapshot(connection, parent_id)? else {
+        return Ok(false);
+    };
+    let slice = items.as_slice();
+    let Some(pos) = slice.iter().position(|item| item.id == *item_id) else {
+        return Ok(false);
+    };
+    let session_index = slice[pos].session_index;
+    let Some(parent_session) = harness_sessions::get(connection, parent_id, session_index)? else {
+        return Ok(false);
+    };
+    Ok(parent_session.pending_rewind.is_none()
+        && crate::threads::is_at_session_tip(slice, pos, session_index))
 }
 
 /// Whether a process launched with this Continuation key can go on with the session. It can't

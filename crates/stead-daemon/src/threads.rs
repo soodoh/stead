@@ -52,6 +52,7 @@ mod stop;
 pub mod withdrawals;
 
 pub use fork::fork;
+pub(crate) use fork::{can_fork, is_at_session_tip};
 pub use messages::{Withdrawal, interrupt_and_send, send, withdraw};
 pub use options::{NewThreadDefaults, rename_profile, set as set_options};
 pub use rewind::rewind;

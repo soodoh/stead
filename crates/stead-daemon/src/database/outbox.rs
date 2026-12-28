@@ -82,6 +82,21 @@ pub fn accepted(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resu
         .collect()
 }
 
+/// Every command accepted for the Thread whose bytes have not yet been produced for the holder,
+/// including commands the adapter is currently holding for later.
+pub fn unsent(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<Vec<Command>> {
+    connection
+        .prepare_cached(
+            "SELECT command_id, body FROM outbox
+             WHERE thread_id = ?1 AND bytes IS NULL AND body IS NOT NULL ORDER BY position",
+        )?
+        .query_map([thread_id.as_str()], |row| {
+            let id = CommandId::new(row.get::<_, String>(0)?);
+            Ok(Command::new(id, json::get(row, 1)?))
+        })?
+        .collect()
+}
+
 /// Whether the Thread's messages want a process: there are some, and its Worktree doesn't hold them
 /// back until it is set up.
 pub fn wants_process(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {

@@ -297,6 +297,14 @@ impl HarnessAdapter {
         }
     }
 
+    /// Whether this live ACP process currently knows a fork cursor immediately after `anchor`.
+    pub fn can_fork_at(&self, anchor: &Anchor) -> bool {
+        match self {
+            Self::Acp(adapter) => adapter.can_fork_at(anchor),
+            _ => false,
+        }
+    }
+
     /// Advances an Antigravity adapter's parent transcript cursor after a native Fork opens.
     pub fn advance_agy_parent_cursor(&mut self, cursor: Anchor) {
         if let Self::Agy(adapter) = self {

@@ -900,7 +900,14 @@ impl PiAdapter {
                 self.interrupting &= self.may_be_running();
             }
             Request::Rewind => match self.exclusive.take() {
-                Some(Exclusive::Rewind { error: failed }) => error = error.or(failed),
+                Some(Exclusive::Rewind { error: failed }) => {
+                    error = error.or(failed);
+                    if error.is_some() {
+                        // Hold any deferred commands so Steady replaces the un-rewound process
+                        // with a Handoff instead of delivering prompts to the un-rewound session.
+                        self.exclusive = Some(Exclusive::Rewind { error: None });
+                    }
+                }
                 Some(Exclusive::CutFork { error: failed }) => {
                     if let Some(error) = error.take().or(failed) {
                         self.fail_fork(&error);

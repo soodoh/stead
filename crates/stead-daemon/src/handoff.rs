@@ -7,6 +7,8 @@
 
 pub mod digest;
 
+use std::collections::BTreeSet;
+
 use rusqlite::Connection;
 use stead_harness::{Command, CommandBody, ContentBlock};
 use stead_protocol::Timestamp;
@@ -28,15 +30,7 @@ pub fn start_session(
     let from = harness_sessions::mapping(tx, thread_id)?.session_index();
     harness_sessions::begin(tx, thread_id, SessionStart::Handoff { reason }, now)?;
     let to = harness_sessions::mapping(tx, thread_id)?.session_index();
-    let digest = digest_of(tx, thread_id)?;
-    let handoff = ItemKind::Handoff {
-        from_session_index: Some(from),
-        to_session_index: to,
-        reason,
-        digest_tokens: digest.map_or(0, |digest| digest.tokens),
-    };
-    add_item(tx, thread_id, to, handoff, now)?;
-    Ok(())
+    record_handoff(tx, thread_id, Some(from), to, reason, now)
 }
 
 /// Records the initial `handoff` item on session 0 of a Fork that falls back to a Handoff.
@@ -46,15 +40,7 @@ pub fn record_fork_handoff(
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let digest = digest_of(tx, thread_id)?;
-    let handoff = ItemKind::Handoff {
-        from_session_index: None,
-        to_session_index: 0,
-        reason: HandoffReason::Fork,
-        digest_tokens: digest.map_or(0, |digest| digest.tokens),
-    };
-    add_item(tx, thread_id, 0, handoff, now)?;
-    Ok(())
+    record_handoff(tx, thread_id, None, 0, HandoffReason::Fork, now)
 }
 
 /// Falls back from a failed native Fork (whose first process exited before saving a session) to a
@@ -74,14 +60,25 @@ pub fn start_fork_fallback(
         now,
     )?;
     let to = harness_sessions::mapping(tx, thread_id)?.session_index();
+    record_handoff(tx, thread_id, None, to, HandoffReason::Fork, now)
+}
+
+fn record_handoff(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    from_session_index: Option<u32>,
+    to_session_index: u32,
+    reason: HandoffReason,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
     let digest = digest_of(tx, thread_id)?;
     let handoff = ItemKind::Handoff {
-        from_session_index: None,
-        to_session_index: to,
-        reason: HandoffReason::Fork,
+        from_session_index,
+        to_session_index,
+        reason,
         digest_tokens: digest.map_or(0, |digest| digest.tokens),
     };
-    add_item(tx, thread_id, to, handoff, now)?;
+    add_item(tx, thread_id, to_session_index, handoff, now)?;
     Ok(())
 }
 
@@ -146,7 +143,7 @@ fn digest_of(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<
     let is_waiting = |item: &stead_protocol::thread_log::Item| {
         mapping.accepted_items().any(|waiting| *waiting == item.id)
     };
-    let max_kept_session = items
+    let kept_sessions: BTreeSet<u32> = items
         .as_slice()
         .iter()
         .filter(|item| {
@@ -160,12 +157,15 @@ fn digest_of(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<
                 )
         })
         .map(|item| item.session_index)
-        .max();
-    let Some(max_kept_session) = max_kept_session else {
+        .collect();
+    if kept_sessions.is_empty() {
         return Ok(None);
-    };
-    let since =
-        harness_sessions::last_without_handoff_at_most(connection, thread_id, max_kept_session)?;
+    }
+    let since = harness_sessions::without_handoff(connection, thread_id)?
+        .into_iter()
+        .filter(|index| *index == 0 || kept_sessions.contains(index))
+        .max()
+        .unwrap_or(0);
     let known = items
         .as_slice()
         .iter()

@@ -315,23 +315,19 @@ fn decode_session(row: &Row<'_>) -> rusqlite::Result<HarnessSession> {
     })
 }
 
-/// The index of the last of a Thread's Harness sessions up to `max_session_index` that started
-/// without a Handoff.
-pub fn last_without_handoff_at_most(
+/// The indices of a Thread's Harness sessions that started without a Handoff, oldest first.
+pub fn without_handoff(
     connection: &Connection,
     thread_id: &ThreadId,
-    max_session_index: u32,
-) -> rusqlite::Result<u32> {
+) -> rusqlite::Result<Vec<u32>> {
     connection
         .prepare_cached(
-            "SELECT ifnull(max(session_index), 0) FROM harness_sessions
-             WHERE thread_id = ?1
-               AND session_index <= ?2
-               AND ifnull(start ->> '$.type', '') <> 'handoff'",
+            "SELECT session_index FROM harness_sessions
+             WHERE thread_id = ?1 AND ifnull(start ->> '$.type', '') <> 'handoff'
+             ORDER BY session_index",
         )?
-        .query_row(params![thread_id.as_str(), max_session_index], |row| {
-            row.get(0)
-        })
+        .query_map([thread_id.as_str()], |row| row.get(0))?
+        .collect()
 }
 
 /// A Thread's current Harness session. It fails when there is no such Thread.

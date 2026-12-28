@@ -396,9 +396,9 @@ impl Runner {
         let profiles = self.context.profiles.current();
         let mut batch = process.digest(records, Vec::new(), now, None)?;
         batch.end.get_or_insert(end);
-        self.context.database.write(move |tx| {
-            ingest::apply(tx, &thread_id, &holder_id, &batch, None, &profiles, now)
-        })?;
+        self.context
+            .database
+            .write(move |tx| ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now))?;
         remove_files(&holder.paths)?;
         Ok(Attempt::Done)
     }
@@ -688,7 +688,7 @@ impl Runner {
                 handoff::add_digest(connection, &self.thread_id, &mut commands)
             })?;
         }
-        let batch = process.digest(records, commands, now, agy_reader)?;
+        let mut batch = process.digest(records, commands, now, agy_reader)?;
         if let Some(before) = state_before
             && batch.events.is_empty()
             && batch.inputs.is_empty()
@@ -699,7 +699,7 @@ impl Runner {
         {
             return Ok(IngestOutcome::Committed);
         }
-        let fork_translation = self.resolve_fork_anchor_translation(&batch)?;
+        batch.fork_translation = self.resolve_fork_anchor_translation(&batch)?;
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
         let (outcome, changes) = database.write_unpublished(move |tx| {
             apply_batch(
@@ -709,7 +709,6 @@ impl Runner {
                 &current_profiles,
                 &delivers,
                 batch,
-                fork_translation.as_ref(),
                 now,
             )
         })?;
@@ -811,11 +810,7 @@ impl Runner {
         };
         let reader = ClaudeReader::new(&key.home_dir);
         match reader.fork_anchor_map(&parent_session_id, &native_id) {
-            Ok(map) => Ok(Some(ForkAnchorTranslation {
-                limit,
-                map,
-                clear_limit: true,
-            })),
+            Ok(map) => Ok(Some(ForkAnchorTranslation { limit, map })),
             Err(ReaderError::SessionNotFound(_)) if !has_turn_finish => Ok(None),
             Err(error) => {
                 tracing::debug!(
@@ -828,7 +823,6 @@ impl Runner {
                 Ok(has_turn_finish.then(|| ForkAnchorTranslation {
                     limit,
                     map: std::collections::BTreeMap::new(),
-                    clear_limit: true,
                 }))
             }
         }
@@ -1046,10 +1040,6 @@ fn is_message(command: &Command) -> bool {
 
 /// Commits `batch` in `tx`, or aborts when it `delivers` a prompt and the current session process
 /// is no longer eligible to receive one, or when a message it delivers was taken back.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transaction helper receives the runner's batch context directly"
-)]
 fn apply_batch(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -1057,7 +1047,6 @@ fn apply_batch(
     profiles: &Profiles,
     delivers: &Delivers,
     mut batch: Batch,
-    fork_translation: Option<&ForkAnchorTranslation>,
     now: Timestamp,
 ) -> rusqlite::Result<IngestTx> {
     if !outbox::has_all(tx, &delivers.messages)? {
@@ -1093,15 +1082,7 @@ fn apply_batch(
         // before its process is gone.
         batch.inputs.clear();
     }
-    ingest::apply(
-        tx,
-        thread_id,
-        holder_id,
-        &batch,
-        fork_translation,
-        profiles,
-        now,
-    )?;
+    ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
     Ok(IngestTx::Committed(Box::new(batch)))
 }
 
@@ -1575,6 +1556,7 @@ impl Process {
             link_frames,
             adapter_state: self.adapter.save_state()?,
             pending_rewind,
+            fork_translation: None,
             end,
             exit_request,
         })
@@ -1767,11 +1749,7 @@ mod tests {
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
                 let delivers = Delivers::of(std::slice::from_ref(&prompt));
-                move |tx| {
-                    apply_batch(
-                        tx, &thread_id, &holder_id, &profiles, &delivers, batch, None, now,
-                    )
-                }
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
@@ -1799,11 +1777,7 @@ mod tests {
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
                 let delivers = Delivers::of(std::slice::from_ref(&prompt));
-                move |tx| {
-                    apply_batch(
-                        tx, &thread_id, &holder_id, &profiles, &delivers, batch, None, now,
-                    )
-                }
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(_)));
@@ -1825,11 +1799,7 @@ mod tests {
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
                 let delivers = Delivers::of(std::slice::from_ref(&prompt));
-                move |tx| {
-                    apply_batch(
-                        tx, &thread_id, &holder_id, &profiles, &delivers, batch, None, now,
-                    )
-                }
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
@@ -1849,11 +1819,7 @@ mod tests {
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
                 let delivers = Delivers::of(std::slice::from_ref(&prompt));
-                move |tx| {
-                    apply_batch(
-                        tx, &thread_id, &holder_id, &profiles, &delivers, batch, None, now,
-                    )
-                }
+                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Committed(_)));
@@ -2160,7 +2126,6 @@ mod tests {
                     &profiles,
                     &Delivers::default(),
                     batch1,
-                    None,
                     now,
                 )?;
                 Ok(())
@@ -2270,7 +2235,6 @@ mod tests {
                     &profiles,
                     &Delivers::default(),
                     exit_batch,
-                    None,
                     now,
                 )?;
                 Ok(())

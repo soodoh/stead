@@ -587,24 +587,21 @@ fn pi_native_rewind_and_refusal_fallback_to_handoff() {
     let items2 = thread2.wait_for_turns(2);
     let first_asst = find_assistant(&items2, "A1");
 
-    // Next process (the Handoff fallback) will answer "A3".
+    // Next process (the Handoff fallback) will answer "A3". Send the prompt immediately behind
+    // `rewind` (with a small rewind delay) to verify it waits for the Handoff session instead of
+    // running on the un-rewound pi process.
     let mut next_proc = pi_scenario(&["A3"]);
     next_proc.state_file = Some(home.claude().with_file_name("fake-pi-after-refuse.json"));
+    pi.script(&next_proc);
     thread2.rewind(first_asst.id.clone());
-    // Wait for Steady to see the refusal notice, replace the process, and record the Handoff.
-    let after_refusal = thread2.wait_until("rewind refusal handoff", |items| {
-        !handoffs(items).is_empty()
-    });
-    let recorded = handoffs(&after_refusal);
+    thread2.send("Third via handoff");
+    let after_handoff = thread2.wait_for_turns(3);
+    let recorded = handoffs(&after_handoff);
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].0, Some(0));
     assert_eq!(recorded[0].1, 1);
     assert_eq!(recorded[0].2, HandoffReason::Rewind);
     assert!(recorded[0].3 > 0);
-
-    pi.script(&next_proc);
-    thread2.send("Third via handoff");
-    let after_handoff = thread2.wait_for_turns(3);
     assert_eq!(outcomes(&after_handoff), [TurnOutcome::Completed; 3]);
     let prompt = pi.prompts().pop().unwrap();
     assert!(prompt.starts_with("[Stead] "), "{prompt}");
@@ -618,6 +615,7 @@ fn pi_native_rewind_and_refusal_fallback_to_handoff() {
 #[test]
 fn handoff_rewind_fallback_works_across_fresh_session() {
     let home = Home::new();
+    home.configure(WORK_PROFILE);
     let claude = FakeClaude::install(&home, &turns(&["Reply before"]));
     let _steady = home.start(options(&home));
 
@@ -677,6 +675,25 @@ fn handoff_rewind_fallback_works_across_fresh_session() {
     assert!(!prompt.contains("After fresh"), "{prompt}");
     assert!(!prompt.contains("Reply after"), "{prompt}");
     assert!(prompt.ends_with("Continue before fresh"), "{prompt}");
+
+    // A later Handoff (profile switch to session 3) must still include session 0 alongside
+    // session 2, rather than treating the rewound `FreshSession` in session 1 as a barrier.
+    claude.script(&turns(&["Work reply"]));
+    thread.set(on_profile("work"));
+    home.wait_for_no_process();
+    thread.send("On work profile");
+    thread.wait_for_turns(4);
+    let work_prompt = claude.received().pop().unwrap();
+    assert!(work_prompt.starts_with("[Stead] "), "{work_prompt}");
+    assert!(work_prompt.contains("Before fresh"), "{work_prompt}");
+    assert!(work_prompt.contains("Reply before"), "{work_prompt}");
+    assert!(
+        work_prompt.contains("Continue before fresh"),
+        "{work_prompt}"
+    );
+    assert!(work_prompt.contains("After handoff reply"), "{work_prompt}");
+    assert!(!work_prompt.contains("After fresh"), "{work_prompt}");
+    assert!(work_prompt.ends_with("On work profile"), "{work_prompt}");
 }
 
 #[test]

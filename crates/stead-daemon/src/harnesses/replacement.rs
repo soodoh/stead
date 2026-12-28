@@ -154,6 +154,7 @@ pub fn agenda(
     let wanted = profiles.find(&thread.profile).ok();
     let wanted = wanted.map(|profile| RunsWith::of(&thread, &profile));
     let mapping = harness_sessions::mapping(connection, thread_id)?;
+    let unsent = outbox::unsent(connection, thread_id)?;
     let mut commands = outbox::accepted(connection, thread_id)?;
     if !mapping.is_in_turn() {
         // The Turn that these were to steer has ended, so they start the next one.
@@ -170,7 +171,7 @@ pub fn agenda(
         is_leaving_session: threads::next_session(connection, thread_id)?.is_some(),
         is_stale,
         mapping: &mapping,
-        waiting: &commands,
+        waiting: &unsent,
     });
     match replacement {
         // Messages wait while the Harness hasn't answered about the speed that they would run at.
