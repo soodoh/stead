@@ -5,10 +5,10 @@
 
 const DAEMON_COMPANIONS = ["stead-daemon", "stead-fake-harness"];
 const ALL_COMPANIONS = ["stead-cli", ...DAEMON_COMPANIONS];
-// `-p=` must precede `-p` so the `=` is stripped instead of kept in the package name.
-const INLINE_PACKAGE_PREFIXES = ["--package=", "-p=", "-p"];
-
-const packageName = (spec: string): string => spec.split("@")[0] ?? spec;
+// Nextest's non-help boolean short flags are `-v` and `-r`, so `-vp`, `-rp`, `-vrp`, etc. also
+// take a package spec like `-p`.
+const SHORT_PACKAGE_FLAG = /^-[vr]*p(.*)$/;
+const PLAIN_PACKAGE_SPEC = /^([A-Za-z0-9_-]+)(?:[@:][A-Za-z0-9.+_-]+)?$/;
 
 export interface TestPlan {
 	dryRun: boolean;
@@ -21,6 +21,15 @@ export const planTest = (args: string[]): TestPlan => {
 	let workspace = false;
 	let dryRun = false;
 	let passthrough = false;
+	const recordPackage = (spec: string): void => {
+		const match = PLAIN_PACKAGE_SPEC.exec(spec);
+		if (match?.[1] === undefined) {
+			// Globs, URL/path pkgids, empty specs, and other forms fall back to all companions.
+			workspace = true;
+			return;
+		}
+		packages.push(match[1]);
+	};
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i] ?? "";
 		if (passthrough) {
@@ -37,22 +46,23 @@ export const planTest = (args: string[]): TestPlan => {
 			continue;
 		}
 		nextestArgs.push(arg);
+		const short = SHORT_PACKAGE_FLAG.exec(arg);
 		if (arg === "--workspace" || arg === "--all") {
 			workspace = true;
-		} else if (arg === "-p" || arg === "--package") {
+		} else if (arg === "--package" || short?.[1] === "") {
 			const pkg = args[i + 1];
 			if (pkg !== undefined && pkg !== "--") {
-				packages.push(packageName(pkg));
+				recordPackage(pkg);
 				nextestArgs.push(pkg);
 				i++;
+			} else {
+				workspace = true;
 			}
-		} else {
-			const prefix = INLINE_PACKAGE_PREFIXES.find(
-				(p) => arg.startsWith(p) && arg.length > p.length,
-			);
-			if (prefix !== undefined) {
-				packages.push(packageName(arg.slice(prefix.length)));
-			}
+		} else if (arg.startsWith("--package=")) {
+			recordPackage(arg.slice("--package=".length));
+		} else if (short !== null) {
+			const rest = short[1] ?? "";
+			recordPackage(rest.startsWith("=") ? rest.slice(1) : rest);
 		}
 	}
 	const companions =
