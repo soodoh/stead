@@ -331,7 +331,7 @@ pub enum ItemKind {
         /// How it ended.
         outcome: TurnOutcome,
     },
-    /// A message the user sent.
+    /// A message to the agent, from the user unless it has a `sender`.
     ///
     /// An [`Origin::Live`] message outside any Subagent gets its Turn once, from the entry that
     /// creates it or from exactly one [`Patch::SetTurn`], and keeps it. So its
@@ -358,6 +358,9 @@ pub enum ItemKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
         withdrawn: bool,
+        /// Who sent it, if not the user. Absent means the user, as in every older entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<MessageSender>,
     },
     /// A message from the agent, streamed by [`Patch::AppendText`].
     AssistantMessage {
@@ -597,6 +600,47 @@ pub enum InterruptReason {
     SteadyRestart,
     /// The holder process running the Harness was lost.
     HolderLost,
+}
+
+/// Who sent an [`ItemKind::UserMessage`] that the user didn't.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageSender {
+    /// Stead itself. Such a message is never something the user said or did.
+    Stead {
+        /// Why Stead sent it: one reason for each thing the message tells the agent, in the
+        /// message's order. Empty when Steady only recognized the message in a Harness session.
+        reasons: Vec<SteadReason>,
+    },
+}
+
+/// One reason for a message from [Stead](MessageSender::Stead).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SteadReason {
+    /// What happened.
+    #[serde(rename = "type")]
+    pub kind: SteadReasonKind,
+    /// The other Threads it is about, if there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<ThreadId>>"))]
+    pub threads: Vec<ThreadId>,
+}
+
+/// What a [`SteadReason`] is about. A name this build doesn't know decodes as
+/// [`SteadReasonKind::Unknown`], which keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SteadReasonKind {
+    /// A Turn was interrupted without the user asking for it, and the agent is to go on.
+    InterruptedTurn,
+    /// Background work was lost along with the Harness's process.
+    LostBackgroundWork,
+    /// A reason that only a newer build knows, by its name.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// A file sent with a user message.

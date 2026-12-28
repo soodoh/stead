@@ -20,12 +20,13 @@ use serde_json::Value as JsonValue;
 
 use crate::definition::{DefinitionError, TriggerSpec, WorkflowDefinition};
 use crate::modules::{ModuleError, STEAD_MODULE_NAME};
+use crate::schema::validate;
 use crate::strip::{MappedStack, StackFrame};
 
 const STEAD_INTERNAL_MODULE: &str = "stead:internal";
 const STEAD_INTERNAL_SOURCE: &str = include_str!("stead.js");
 const STEAD_BRIDGE_GLOBAL: &str = "__stead_init__";
-const STEAD_PUBLIC_SOURCE: &str = "const { workflow, every, daily } = globalThis.__stead_init__;\nexport { workflow, every, daily };\n";
+const STEAD_PUBLIC_SOURCE: &str = "const { workflow, every, daily, s } = globalThis.__stead_init__;\nexport { workflow, every, daily, s };\n";
 
 /// An uncaught JavaScript error with a source-mapped stack trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,7 +450,8 @@ async fn install_stead_module<'js, H: ModuleHost>(
     eval.catch(promise.into_future::<Value>().await)?;
 
     let create_runtime: Function<'js> = eval.catch(evaluated.get("createSteadRuntime"))?;
-    let runtime_obj: Object<'js> = eval.catch(create_runtime.call(()))?;
+    let checker = eval.catch(Function::new(eval.ctx.clone(), check_schema_value))?;
+    let runtime_obj: Object<'js> = eval.catch(create_runtime.call((checker,)))?;
     let exports: Object<'js> = eval.catch(runtime_obj.get("exports"))?;
     let is_workflow: Function<'js> = eval.catch(runtime_obj.get("isWorkflow"))?;
 
@@ -472,6 +474,17 @@ async fn install_stead_module<'js, H: ModuleHost>(
     public_res?;
 
     Ok(is_workflow)
+}
+
+/// The host side of an `s` schema's `check()`: JSON text in, the list of mismatches out.
+fn check_schema_value(ctx: Ctx<'_>, schema: String, value: String) -> rquickjs::Result<String> {
+    let checked = || -> Result<String, String> {
+        let schema = serde_json::from_str(&schema).map_err(|err| err.to_string())?;
+        let value = serde_json::from_str(&value).map_err(|err| err.to_string())?;
+        let found = validate(&schema, &value).map_err(|err| err.to_string())?;
+        serde_json::to_string(&found).map_err(|err| err.to_string())
+    };
+    checked().map_err(|reason| Exception::throw_type(&ctx, &format!("check() failed: {reason}")))
 }
 
 async fn map_job_error<H: ModuleHost>(

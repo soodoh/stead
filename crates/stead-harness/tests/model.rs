@@ -1091,6 +1091,22 @@ fn a_finished_steer_withdrawal_names_the_steer_and_says_whether_it_was_in_time()
 }
 
 #[test]
+fn a_refused_message_carries_the_command_that_sent_it() {
+    let command = Command::prompt_text(CommandId::new("cmd-0"), "Hi");
+    assert_json_roundtrip(
+        &Event::new(EventKind::MessageRefused { command }),
+        json!({
+            "type": "message_refused",
+            "command": {
+                "id": "cmd-0",
+                "type": "prompt",
+                "content": [{ "type": "text", "text": "Hi" }]
+            }
+        }),
+    );
+}
+
+#[test]
 fn session_mode_model_command_and_notice_events_roundtrip() {
     for (cause, expected) in [
         (SwitchCause::FreshSession, "fresh_session"),

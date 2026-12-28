@@ -42,6 +42,7 @@ pub mod open_items;
 pub mod open_requests;
 pub mod outbox;
 pub mod projects;
+pub mod stead_messages;
 pub mod terminals;
 pub mod thread_log;
 pub mod thread_queue;

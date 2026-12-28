@@ -23,7 +23,8 @@ rquickjs = { version = "0.15.0", default-features = false, features = [
     "std",
 ] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# Schemas keep the order their properties were declared in, which forms and mismatch lists follow.
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
 
 [dev-dependencies]

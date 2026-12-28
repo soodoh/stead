@@ -4,14 +4,16 @@ use rusqlite::Connection;
 use stead_harness::{Capability, Command, CommandBody, CommandId, ContentBlock};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, FollowUp, Outcome, ResponseBody, WithdrawalOutcome};
-use stead_protocol::thread_log::{EntryBody, ItemId, ItemKind, Origin, Patch, ThreadId};
+use stead_protocol::thread_log::{
+    EntryBody, ItemId, ItemKind, MessageSender, Origin, Patch, ThreadId,
+};
 
 use super::{
     add_item_as, fresh_command_id, fresh_id, index, next_message_session, queue, refuse,
     unknown_thread,
 };
 use crate::database::thread_log::{self, NewEntry};
-use crate::database::{WriteTx, harness_sessions, outbox, threads};
+use crate::database::{WriteTx, harness_sessions, outbox, stead_messages, threads};
 use crate::harnesses::replacement::{self, Replacement};
 use crate::mapper::{MappingState, Unread};
 use crate::profile::Profiles;
@@ -39,6 +41,19 @@ pub(super) enum Delivery {
 pub(super) struct Message {
     pub id: ItemId,
     pub text: String,
+    /// Who sent it, or `None` for the user.
+    pub sender: Option<MessageSender>,
+}
+
+impl Message {
+    /// A message from the user.
+    pub fn from_user(id: ItemId, text: String) -> Self {
+        Self {
+            id,
+            text,
+            sender: None,
+        }
+    }
 }
 
 /// Which way a message goes that is to steer or queue, as `follow_up` says. `mapping` is the
@@ -97,7 +112,8 @@ pub fn send(
         Path::Harness(delivery) => delivery,
     };
     let id = ItemId::new(fresh_id(now)?.to_string());
-    deliver(tx, thread_id, Message { id, text }, delivery, profiles, now)
+    let message = Message::from_user(id, text);
+    deliver(tx, thread_id, message, delivery, profiles, now)
 }
 
 /// Answers a `thread_interrupt_and_send` that passed [`check`](super::check).
@@ -122,7 +138,7 @@ pub fn interrupt_and_send(
         return Ok(question_pending());
     }
     let id = ItemId::new(fresh_id(now)?.to_string());
-    let message = Message { id, text };
+    let message = Message::from_user(id, text);
     deliver(tx, thread_id, message, Delivery::Prompt, profiles, now)
 }
 
@@ -160,7 +176,7 @@ pub(super) fn deliver(
 pub(super) fn write_and_send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    Message { id, text }: Message,
+    Message { id, text, sender }: Message,
     delivery: Delivery,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
@@ -176,16 +192,22 @@ pub(super) fn write_and_send(
             harness_sessions::current(tx, thread_id)?.index,
         ),
     };
+    let is_from_stead = matches!(sender, Some(MessageSender::Stead { .. }));
     let kind = ItemKind::UserMessage {
         text,
         attachments: Vec::new(),
         withdrawn: false,
+        sender,
     };
     add_item_as(tx, thread_id, id.clone(), session_index, kind, now)?;
     let command = Command::new(fresh_command_id(now)?, body);
     outbox::push(tx, thread_id, &command)?;
     let mut mapping = harness_sessions::mapping(tx, thread_id)?;
-    mapping.user_message_accepted(command.id, id);
+    if is_from_stead {
+        mapping.stead_message_accepted(command.id, id);
+    } else {
+        mapping.user_message_accepted(command.id, id);
+    }
     harness_sessions::set_mapping(tx, thread_id, &mapping)?;
     threads::set_state(tx, thread_id, mapping.thread_state())?;
     threads::set_resets_at(tx, thread_id, None)
@@ -305,7 +327,8 @@ fn end_unsent(
 }
 
 /// Ends the messages that the Harness never got, before its process is ended for good. The end of
-/// the process would otherwise give each a Turn, as if the agent had read it.
+/// the process would otherwise give each a Turn, as if the agent had read it. One from Stead waits
+/// again, since nobody can send it another time.
 pub(super) fn end_never_sent(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -322,6 +345,7 @@ pub(super) fn end_never_sent(
         let command_id = command_id.clone();
         if outbox::take_back(tx, &command_id)? || outbox::is_held(tx, &command_id)? {
             end_unsent(tx, thread_id, &mut mapping, &command_id, &item_id, now)?;
+            stead_messages::put_back(tx, thread_id, &item_id)?;
         }
     }
     harness_sessions::set_mapping(tx, thread_id, &mapping)

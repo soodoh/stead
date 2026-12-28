@@ -74,7 +74,9 @@ jobs:
             crates/stead-cli/tests/thread_e2e.rs
             crates/stead-cli/tests/tui_e2e.rs
             crates/stead-client/src/lib.rs
+            crates/stead-client/src/ssh.rs
             crates/stead-client/tests/keepalive.rs
+            crates/stead-client/tests/ssh_bridge.rs
             crates/stead-client/tests/unix_socket.rs
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database.rs
@@ -110,6 +112,7 @@ jobs:
             crates/stead-daemon/tests/client_api.rs
             crates/stead-daemon/tests/common/github.rs
             crates/stead-daemon/tests/common/mod.rs
+            crates/stead-daemon/tests/common/pi.rs
             crates/stead-daemon/tests/common/process.rs
             crates/stead-daemon/tests/durability.rs
             crates/stead-daemon/tests/environment_index.rs
@@ -129,6 +132,7 @@ jobs:
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
+            crates/stead-daemon/tests/stead_messages.rs
             crates/stead-daemon/tests/terminals.rs
             crates/stead-daemon/tests/threads.rs
             crates/stead-daemon/tests/upgrade.rs
@@ -159,6 +163,7 @@ jobs:
             scripts/probe-agy.ts
             scripts/probe-claude.test.ts
             scripts/probe-claude.ts
+            xtask/src/record/pty.rs
           )
           # A path that was moved or deleted would silently stop matching.
           for path in "${os_paths[@]}"; do

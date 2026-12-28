@@ -3833,6 +3833,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3841,6 +3842,7 @@ dependencies = [
  "ts-rs",
  "ureq",
  "uuid",
+ "vt100",
 ]
 
 [[package]]

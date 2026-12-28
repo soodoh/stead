@@ -1,4 +1,10 @@
 {
 	"extends": "../../tsconfig.base.json",
-	"include": ["src"]
+	"compilerOptions": {
+		// Workflows run in the `stead` engine, which has no Node or Bun globals.
+		"types": [],
+		// The declarations are hand-written, so they are checked too.
+		"skipLibCheck": false
+	},
+	"include": ["src", "examples", "type-tests"]
 }
