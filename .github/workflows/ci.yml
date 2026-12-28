@@ -81,12 +81,14 @@ jobs:
             crates/stead-client/tests/ssh_bridge.rs
             crates/stead-client/tests/unix_socket.rs
             crates/stead-client/tests/websocket.rs
+            crates/stead-daemon/src/connections
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database.rs
             crates/stead-daemon/src/database/identity.rs
             crates/stead-daemon/src/forge/github.rs
             crates/stead-daemon/src/git_status.rs
             crates/stead-daemon/src/harness_list.rs
+            crates/stead-daemon/src/harnesses/incompatible.rs
             crates/stead-daemon/src/harnesses/launch.rs
             crates/stead-daemon/src/harnesses/runner.rs
             crates/stead-daemon/src/hold.rs
@@ -108,6 +110,7 @@ jobs:
             crates/stead-daemon/src/terminals.rs
             crates/stead-daemon/src/upgrade
             crates/stead-daemon/src/upgrade.rs
+            crates/stead-daemon/src/web.rs
             crates/stead-daemon/src/worktrees
             crates/stead-daemon/src/worktrees.rs
             crates/stead-daemon/tests/approvals_and_subagents.rs
@@ -121,6 +124,7 @@ jobs:
             crates/stead-daemon/tests/environment_index.rs
             crates/stead-daemon/tests/forge.rs
             crates/stead-daemon/tests/git_status.rs
+            crates/stead-daemon/tests/handoff.rs
             crates/stead-daemon/tests/harness_list.rs
             crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
@@ -132,6 +136,7 @@ jobs:
             crates/stead-daemon/tests/project_roots.rs
             crates/stead-daemon/tests/projects.rs
             crates/stead-daemon/tests/pty_hold.rs
+            crates/stead-daemon/tests/recovery.rs
             crates/stead-daemon/tests/serve.rs
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs
@@ -140,6 +145,7 @@ jobs:
             crates/stead-daemon/tests/terminals.rs
             crates/stead-daemon/tests/threads.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-daemon/tests/web.rs
             crates/stead-daemon/tests/worktrees.rs
             crates/stead-engine/tests/load.rs
             crates/stead-fake-harness/src/bin/stead-size-echo.rs

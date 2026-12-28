@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"╭ Add a Harness profile ───────────────────────────────────╮"
+"│ slug                                                     │"
+"│  home                                                    │"
+"│                                                          │"
+"│ harness                                                  │"
+"│ The Harness it runs.                                     │"
+"│› ‹ gemini ›  Gemini CLI                                  │"
+"╰ Enter saves · Esc cancels ───────────────────────────────╯"
+"┃                                                           "
+"┃   ▸ odd · Stead knows no Harness nobody               20  "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃   z fold or unfold · s sign in · Tab next tab             "
+"┃   a add a profile                                         "
+" stead  ● local                                     F1 keys "

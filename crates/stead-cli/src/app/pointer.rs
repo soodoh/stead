@@ -58,14 +58,18 @@ pub(crate) enum Hit {
     Pane(Pane),
     /// A border between Panes that can be dragged, which is part of this one.
     Border(Border, Pane),
-    /// A part of the outline page.
-    Page(super::outline::Part),
+    /// A part of the outline page, and the screen's line that it is on there.
+    Page(super::outline::Part, u16),
     /// The line that closes a page's sheet.
     CloseSheet,
     /// A row of the open picker.
     Choice(Choice),
     /// The option at this place in the filters popup.
     FilterOption(usize),
+    /// This cell of the open form.
+    FormCell(super::Cell),
+    /// A part of the settings over the conversation, and the screen's line that it is on there.
+    ConversationSetting(super::outline::Part, u16),
     /// The open popup, but none of its rows.
     Popup,
     /// Anywhere else while a popup is open.
@@ -570,10 +574,14 @@ impl App {
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
             Hit::Pane(pane) | Hit::Border(_, pane) => self.focus_pane_here(pane),
-            Hit::Page(part) => return self.click_page(part),
+            Hit::Page(part, line) => return self.click_page(part, line),
             Hit::CloseSheet => self.page_state.sheet = None,
             Hit::Choice(choice) => return self.choose(choice),
             Hit::FilterOption(at) => return self.toggle_filter(at).into_iter().collect(),
+            Hit::FormCell(cell) => return self.click_form(cell),
+            Hit::ConversationSetting(part, line) => {
+                return self.click_over_conversation(part, line);
+            }
             Hit::Popup => {}
             Hit::OutsidePopup => self.close_popup(),
         }

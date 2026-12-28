@@ -418,6 +418,11 @@ impl AppDriver<SteadTui> {
         self.handle(input);
     }
 
+    /// Something else writes the `config.toml`, which the app hasn't noticed yet.
+    pub fn write_config_unnoticed(&mut self, text: &str) {
+        fs::write(self.app.config.borrow().path(), text).unwrap();
+    }
+
     /// What is in the `config.toml`.
     pub fn saved_config(&self) -> String {
         fs::read_to_string(self.app.config.borrow().path()).unwrap()

@@ -4,7 +4,7 @@
 //! back, or no process could be started for it. It then [waits again](put_back) under the id it had.
 
 use rusqlite::{Connection, params};
-use stead_protocol::thread_log::{ItemId, SteadReason, ThreadId};
+use stead_protocol::thread_log::{ItemId, SteadReason, SteadReasonKind, ThreadId};
 
 use super::{WriteTx, json};
 
@@ -86,6 +86,21 @@ pub fn put_back(
         "UPDATE stead_messages SET item_id = NULL WHERE thread_id = ?1 AND item_id = ?2",
     )?
     .execute([thread_id.as_str(), item_id.as_str()])?;
+    Ok(())
+}
+
+/// Drops the messages with a reason of this kind. One that was sent can't come back to wait any more.
+pub fn forget(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    kind: &SteadReasonKind,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "DELETE FROM stead_messages WHERE thread_id = ?1 AND EXISTS (
+             SELECT 1 FROM json_each(reasons) WHERE value ->> '$.type' = json_extract(?2, '$')
+         )",
+    )?
+    .execute([thread_id.as_str(), &json::encode(kind)?])?;
     Ok(())
 }
 

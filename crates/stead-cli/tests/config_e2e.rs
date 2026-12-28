@@ -7,10 +7,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
+use common::app_driver::{AppDriver, SteadTui};
 use common::e2e::E2e;
+use common::open_thread::click_on;
 use common::pty::Pty;
 use common::write_script;
+use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
+use stead_client::ClientEvent;
 
 #[track_caller]
 fn run(mut command: Command, code: i32) -> Output {
@@ -298,4 +302,84 @@ fn secret_cli_manages_steady_secret_store_end_to_end() {
         json!(["webhook"])
     );
     run(stead(&e2e, &["secret", "rm", "proxy"]), 2);
+}
+
+/// Feeds the driver what Steady answers until the screen has `text`.
+fn wait_until_shown(driver: &mut AppDriver<SteadTui>, text: &str) {
+    while !driver.screen().contains(text) {
+        driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+    }
+}
+
+/// Moves down to the line that has `text`.
+fn go_to(driver: &mut AppDriver<SteadTui>, text: &str) {
+    let is_there = |screen: String| {
+        let mut lines = screen.lines();
+        lines.any(|line| line.contains('›') && line.contains(text))
+    };
+    for _ in 0..200 {
+        if is_there(driver.screen()) {
+            return;
+        }
+        driver.key(KeyCode::Char('j'));
+    }
+    panic!("nothing selected has {text:?}:\n{}", driver.screen());
+}
+
+fn type_and_save(driver: &mut AppDriver<SteadTui>, text: &str) {
+    driver.key(KeyCode::Enter);
+    text.chars().for_each(|it| driver.key(KeyCode::Char(it)));
+    driver.key(KeyCode::Enter);
+}
+
+#[test]
+fn the_settings_view_edits_and_follows_the_file_of_a_real_steady() {
+    let e2e = E2e::new("cfg-view");
+    e2e.steady_settings("# Mine\n[archive]\nafter_days = 3 # soon\n");
+    let mut driver = AppDriver::new(SteadTui::new("/"), e2e.connect());
+    driver.tick();
+    // `stead` starts on a new Draft, which would open over the settings.
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
+    click_on(&mut driver, "⚙ Settings");
+    wait_until_shown(&mut driver, "listen");
+
+    go_to(&mut driver, "after_days");
+    type_and_save(&mut driver, "0");
+    wait_until_shown(&mut driver, "30 · Environment");
+    let file = || fs::read_to_string(steady_toml(&e2e)).unwrap();
+    assert_eq!(file(), "# Mine\n[archive]\nafter_days = 30 # soon\n");
+
+    // Something else writes the file while a form is open, and then the form saves over it.
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Char('0'));
+    fs::write(steady_toml(&e2e), "[archive]\nafter_days = 5\n").unwrap();
+    driver.key(KeyCode::Enter);
+    wait_until_shown(&mut driver, "It says 5 now.");
+    assert_eq!(file(), "[archive]\nafter_days = 5\n");
+    driver.key(KeyCode::Enter);
+    wait_until_shown(&mut driver, "300 · Environment");
+    assert_eq!(file(), "[archive]\nafter_days = 300\n");
+
+    // Without a form, the View follows the file by itself.
+    fs::write(steady_toml(&e2e), "[archive]\nafter_days = 8\n").unwrap();
+    driver.tick_at(5_000);
+    wait_until_shown(&mut driver, "8 · Environment");
+
+    // A credential goes to Steady's own store.
+    driver.key(KeyCode::Tab);
+    driver.key(KeyCode::Tab);
+    wait_until_shown(&mut driver, "agy ·");
+    go_to(&mut driver, "agy ·");
+    driver.key(KeyCode::Enter);
+    go_to(&mut driver, "api_key");
+    type_and_save(&mut driver, "hunter2");
+    wait_until_shown(&mut driver, "•••••• · Environment");
+    assert!(!file().contains("hunter2"), "{}", file());
+    assert!(
+        file().contains("{ secret = \"profiles.agy.api_key\" }"),
+        "{}",
+        file()
+    );
+    let names = stdout(&run(stead(&e2e, &["secret", "list"]), 0));
+    assert_eq!(names, "profiles.agy.api_key\n");
 }

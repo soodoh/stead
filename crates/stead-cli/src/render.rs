@@ -23,6 +23,7 @@ mod pane;
 mod popup;
 mod quick_select;
 mod rows;
+mod settings;
 mod sidebar;
 mod streaming;
 mod subagents;
@@ -494,7 +495,9 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
         Some(_) => {
             let (_, inner) = page_areas(body);
             let page = view.outline(is_narrow(size))?;
-            outline::part_at(&page, view.page_state.selection.as_ref(), inner, at).map(Hit::Page)
+            let selection = view.page_state.selection.as_ref();
+            let part = outline::part_at(&page, selection, inner, at);
+            part.map(|part| Hit::Page(part, at.y))
         }
     }
 }

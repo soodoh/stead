@@ -76,6 +76,7 @@ D                       Archive or delete the Thread
 [conversation]
 C-o                     Thread options
 C-w w                   Focus the next region
+Space a                 What the conversation shows
 i                       Write in the composer
 S-Tab                   Cycle supervised, accept edits and plan
 C-c                     Leave INSERT, stop, clear or quit

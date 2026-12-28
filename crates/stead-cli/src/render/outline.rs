@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::hyperlink::{self, Link};
 use super::{ACCENT, GUTTER, filter_bar, gutter, spread, width_of};
 use crate::app::outline::{Group, Hint, Outline, Part, Row, Sheet, Target};
-use crate::text::{one_line, wrap};
+use crate::text::{one_line, truncate, truncate_start, wrap};
 
 /// How far a row is set in from its group's line.
 const INDENT: u16 = 2;
@@ -36,8 +36,9 @@ fn draw_lines(frame: &mut Frame<'_>, lines: Vec<Shown>, area: Rect) {
 pub fn draw(frame: &mut Frame<'_>, outline: &Outline, selection: Option<&Target>, area: Rect) {
     let selected = outline.selected(selection);
     let hints = hints(outline, selected.as_ref(), area.width);
-    let areas = Areas::new(outline, &hints, area);
-    let tabs: Vec<Span<'static>> = tabs(outline).into_iter().map(|(span, _)| span).collect();
+    let areas = Areas::new(outline, selected.as_ref(), &hints, area);
+    let tabs = tabs(outline, areas.tabs.width).into_iter();
+    let tabs: Vec<Span<'static>> = tabs.map(|(span, _)| span).collect();
     frame.render_widget(Line::from(tabs), areas.tabs);
     filter_bar::draw(frame, &outline.filter_bar, areas.filter_bar);
     let lines = body(outline, selected.as_ref(), areas.body);
@@ -167,14 +168,16 @@ pub fn part_at(
 ) -> Option<Part> {
     let selected = outline.selected(selection);
     let hints = hints(outline, selected.as_ref(), area.width);
-    let areas = Areas::new(outline, &hints, area);
+    let areas = Areas::new(outline, selected.as_ref(), &hints, area);
     if areas.tabs.contains(at) {
         let mut x = areas.tabs.x;
-        return tabs(outline).into_iter().find_map(|(span, tab)| {
-            let start = x;
-            x = x.saturating_add(u16::try_from(span.width()).unwrap_or(u16::MAX));
-            (start..x).contains(&at.x).then_some(tab).flatten()
-        });
+        return tabs(outline, areas.tabs.width)
+            .into_iter()
+            .find_map(|(span, tab)| {
+                let start = x;
+                x = x.saturating_add(u16::try_from(span.width()).unwrap_or(u16::MAX));
+                (start..x).contains(&at.x).then_some(tab).flatten()
+            });
     }
     if areas.filter_bar.contains(at) {
         return Some(Part::FilterBar);
@@ -198,17 +201,23 @@ struct Areas {
 }
 
 impl Areas {
-    fn new(outline: &Outline, hints: &[Line<'_>], area: Rect) -> Self {
+    fn new(outline: &Outline, selected: Option<&Target>, hints: &[Line<'_>], area: Rect) -> Self {
         let has_tabs = outline.tabs.len() > 1;
         // However many filters there are, the rows stay in sight.
         let filter_bar = filter_bar::height(&outline.filter_bar, area.width).min(area.height / 3);
+        // What is held isn't covered by its own keys, where they take more lines than the ones
+        // that were there when it was clicked.
+        let under_held = held_line(outline, selected)
+            .map(|line| area.bottom().saturating_sub(line.saturating_add(1)))
+            .filter(|under| *under > 0);
+        let hints = hints_height(hints, area.height).min(under_held.unwrap_or(u16::MAX));
         let [tabs, _, filter_bar, _, body, hints] = Layout::vertical([
             Constraint::Length(u16::from(has_tabs)),
             Constraint::Length(u16::from(has_tabs)),
             Constraint::Length(filter_bar),
             Constraint::Length(u16::from(filter_bar > 0)),
             Constraint::Fill(1),
-            Constraint::Length(hints_height(hints, area.height)),
+            Constraint::Length(hints),
         ])
         .areas(area);
         Self {
@@ -220,30 +229,79 @@ impl Areas {
     }
 }
 
-/// The tab line, with the tab that each span is for.
-fn tabs(outline: &Outline) -> Vec<(Span<'static>, Option<Part>)> {
+/// The tab line in `width` columns, with the tab that each span is for. Where they don't all fit, it
+/// is scrolled so that all of the open one shows, and an arrow at an end says that there are more.
+fn tabs(outline: &Outline, width: u16) -> Vec<(Span<'static>, Option<Part>)> {
     if outline.tabs.len() < 2 {
         return Vec::new();
     }
-    let tabs = outline.tabs.iter().enumerate().flat_map(|(at, tab)| {
-        let name = if outline.is_narrow {
-            &tab.short
-        } else {
-            &tab.name
-        };
-        let label = Span::raw(format!(" {} ", one_line(name)));
+    let labels: Vec<String> = outline
+        .tabs
+        .iter()
+        .map(|tab| {
+            let name = if outline.is_narrow {
+                &tab.short
+            } else {
+                &tab.name
+            };
+            format!(" {} ", one_line(name))
+        })
+        .collect();
+    let width = usize::from(width);
+    // Each has a space behind it, except the last.
+    let span_of = |tabs: &[String]| tabs.iter().map(|it| it.width() + 1).sum::<usize>();
+    let is_cut = span_of(&labels) > width + 1;
+    // An arrow takes a column at each end.
+    let room = if is_cut {
+        width.saturating_sub(2)
+    } else {
+        width
+    };
+    let mut first = 0;
+    while is_cut && first < outline.tab && span_of(&labels[first..=outline.tab]) > room + 1 {
+        first += 1;
+    }
+
+    let mut line = Vec::new();
+    if is_cut {
+        let arrow = if first > 0 { "‹" } else { " " };
+        let previous = (first > 0).then(|| Part::Tab(first - 1));
+        line.push((arrow.fg(ACCENT), previous));
+    }
+    let mut left = room;
+    let mut next = labels.len();
+    for (at, label) in labels.into_iter().enumerate().skip(first) {
+        if left == 0 {
+            next = next.min(at);
+            break;
+        }
+        if label.width() > left {
+            next = at;
+        }
+        let label = Span::raw(truncate(&label, left));
+        left -= label.width();
         let label = if at == outline.tab {
             label.fg(ACCENT).reversed()
         } else {
             label.dim()
         };
-        [(label, Some(Part::Tab(at))), (Span::raw(" "), None)]
-    });
-    tabs.collect()
+        line.push((label, Some(Part::Tab(at))));
+        if left > 0 {
+            line.push((Span::raw(" "), None));
+            left -= 1;
+        }
+    }
+    if is_cut && next < outline.tabs.len() {
+        line.push((Span::raw(" ".repeat(left)), None));
+        line.push(("›".fg(ACCENT), Some(Part::Tab(next))));
+    }
+    line
 }
 
-/// The groups' lines that show in `area`, with what a click on each is on. They are the first
-/// ones, or enough further down for the selected row and its detail.
+/// The groups' lines that show in `area`, with what a click on each is on. They are the ones that
+/// put what is [held](Outline::held) on its line, under empty lines if there are too few over it.
+/// With nothing held, they are the first ones, or enough further down for the selected row and its
+/// detail.
 fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> {
     if outline.groups.is_empty() {
         return vec![Shown {
@@ -288,8 +346,28 @@ fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> 
         }
     }
     let height = usize::from(area.height);
-    let first = selection.1.saturating_sub(height).min(selection.0);
-    lines.into_iter().skip(first).take(height).collect()
+    // How far down `area` the selection is held, if it is held within it.
+    let down = held_line(outline, selected)
+        .filter(|line| (area.y..area.bottom()).contains(line))
+        .map(|line| usize::from(line - area.y));
+    let (above, first) = match down {
+        Some(down) => (
+            down.saturating_sub(selection.0),
+            selection.0.saturating_sub(down),
+        ),
+        None => (0, selection.1.saturating_sub(height).min(selection.0)),
+    };
+    let above = std::iter::repeat_with(Shown::default).take(above);
+    above
+        .chain(lines.into_iter().skip(first))
+        .take(height)
+        .collect()
+}
+
+/// The screen's line that the selection is held on, if it is what is [held](Outline::held).
+fn held_line(outline: &Outline, selected: Option<&Target>) -> Option<u16> {
+    let held = outline.held.as_ref()?;
+    (selected == Some(&held.target)).then_some(held.line)
 }
 
 fn mark(is_selected: bool) -> Span<'static> {
@@ -312,9 +390,13 @@ fn heading(group: &Group, is_selected: bool, width: u16) -> Line<'static> {
 fn title(row: &Row, is_selected: bool, width: u16) -> Shown {
     let (text, right) = (one_line(&row.title), one_line(&row.right));
     let start = usize::from(TITLE);
+    // The title keeps as much as it needs of the left half. The end of the right side says the
+    // most, such as where a setting comes from.
+    let kept = (start + text.width()).min(usize::from(width) / 2);
+    let right = truncate_start(&right, usize::from(width).saturating_sub(kept + 2));
     let right_links = hyperlink::in_line(&right);
     let right = format!(" {right} ").dim();
-    // The title gets what the right side leaves.
+    // It also gets what the right side leaves.
     let room = usize::from(width).saturating_sub(right.width());
     let mut links: Vec<Link> = hyperlink::in_line(&text)
         .into_iter()

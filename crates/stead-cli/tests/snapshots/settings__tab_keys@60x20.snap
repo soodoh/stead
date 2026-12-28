@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"────────────────────────────────────────────────────────────"
+"┃ ‹ Harness profiles   Conversation   Appearance   Keys  …› "
+"┃                                                           "
+"┃   ▾ keys                                              21  "
+"┃ ›     preset                               vim · default  "
+"┃       The bindings to start from.                         "
+"┃       ○ config.toml  not set                              "
+"┃       ● default      vim                                  "
+"┃       prefix                           not set · default  "
+"┃       global                              none · default  "
+"┃     ● sidebar                      1 entry · config.toml  "
+"┃     ● sidebar.n                 new_thread · config.toml  "
+"┃       conversation                        none · default  "
+"┃       composer.insert                     none · default  "
+"┃       composer.normal                     none · default  "
+"┃       composer.emacs                      none · default  "
+"┃       page                                none · default  "
+"┃   Enter edit · Tab next tab                               "
+" stead  ● local                                     F1 keys "

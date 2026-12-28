@@ -61,6 +61,12 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
             .collect()
     }
 
+    /// Whether it has been sent anything with `text` in it, which can be asked while it is
+    /// still noting that.
+    pub fn was_sent(&self, text: &str) -> bool {
+        fs::read_to_string(self.dir.join("stdin.jsonl")).is_ok_and(|log| log.contains(text))
+    }
+
     /// The text of each prompt it was sent, over all its processes, the refused ones too.
     pub fn prompts(&self) -> Vec<String> {
         let entries = read_stdin_log(&self.dir.join("stdin.jsonl")).unwrap();

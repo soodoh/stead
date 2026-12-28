@@ -78,6 +78,15 @@ impl Home {
         .unwrap()
     }
 
+    /// Makes `text` the `steady.toml`, in one step.
+    pub fn configure(&self, text: &str) {
+        let config = self.paths().config;
+        fs::create_dir_all(&config).unwrap();
+        let unfinished = config.join("unfinished");
+        fs::write(&unfinished, text).unwrap();
+        fs::rename(unfinished, config.join("steady.toml")).unwrap();
+    }
+
     pub fn advance_clock(&self, by: Duration) {
         let millis = i64::try_from(by.as_millis()).unwrap();
         self.now.fetch_add(millis, Ordering::SeqCst);
@@ -97,6 +106,13 @@ impl Home {
     /// The sockets of the holders on this home.
     pub fn holder_sockets(&self) -> Vec<PathBuf> {
         files_in(&self.root.join("h"))
+    }
+
+    /// Waits until no Harness runs on this home.
+    pub fn wait_for_no_process(&self) {
+        wait_for("the end of the process", || {
+            self.holder_sockets().is_empty().then_some(())
+        });
     }
 
     /// The spools of the holders on this home.

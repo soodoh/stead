@@ -11,7 +11,7 @@ use stead_protocol::terminal::TerminalId;
 use unicode_width::UnicodeWidthStr;
 
 use super::sidebar::status;
-use super::{ACCENT, gutter, spread};
+use super::{ACCENT, gutter, settings, spread};
 use crate::app::{Choice, Hit, Mode, PickerKind, Popup, ViewState};
 use crate::config::ProjectKey;
 use crate::copy_mode;
@@ -33,7 +33,7 @@ fn help_layout(view: &ViewState<'_>, of: Context, area: Rect) -> (Vec<Line<'stat
 }
 
 /// Where a popup with `lines` lines inside goes, over `area`.
-fn frame_of(area: Rect, lines: usize) -> Rect {
+pub(super) fn frame_of(area: Rect, lines: usize) -> Rect {
     let width = area.width.min(WIDTH);
     // A line above it stays in sight, unless there is none to spare.
     let top = u16::from(area.height > 4);
@@ -46,11 +46,11 @@ fn frame_of(area: Rect, lines: usize) -> Rect {
     }
 }
 
-fn inside(popup: Rect) -> Rect {
+pub(super) fn inside(popup: Rect) -> Rect {
     popup.inner(Margin::new(1, 1))
 }
 
-fn draw_frame(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) {
+pub(super) fn draw_frame(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) {
     frame.render_widget(Clear, area);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -119,6 +119,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             let lines: Vec<_> = lines.map(|(line, _)| line).collect();
             frame.render_widget(Paragraph::new(lines), inside(filters.outer));
         }
+        Popup::Form(form) => settings::draw_form(frame, view, form, area),
+        Popup::ConversationSettings => settings::draw_conversation(frame, view, area),
         Popup::ClosePane(terminal) => {
             let lines = close_question(view, terminal);
             draw_question(frame, view, area, "Close the Pane?", lines);
@@ -163,7 +165,7 @@ fn draw_question(
 }
 
 /// The keys that choose in a popup and that close it, each with what that does there.
-fn footer(view: &ViewState<'_>, open: &str, close: &str) -> String {
+pub(super) fn footer(view: &ViewState<'_>, open: &str, close: &str) -> String {
     let keys = [(Action::Open, open), (Action::Close, close)];
     let keys = keys.into_iter().filter_map(|(action, does)| {
         let key = view.loaded.keymap.key_for(Context::Popup, action)?;
@@ -238,6 +240,20 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
                 }
             }
             filters.outer
+        }
+        Popup::Form(form) => {
+            let (outer, cell) = settings::form_at(form, area, at);
+            if let Some(cell) = cell {
+                return Hit::FormCell(cell);
+            }
+            outer
+        }
+        Popup::ConversationSettings => {
+            let (outer, part) = settings::conversation_at(view, area, at);
+            if let Some(part) = part {
+                return Hit::ConversationSetting(part, at.y);
+            }
+            outer
         }
         Popup::ClosePane(terminal) => frame_of(area, close_question(view, terminal).len()),
         Popup::CloseTab(tab) => frame_of(area, close_tab_question(view, tab).len()),
@@ -395,7 +411,7 @@ impl FiltersPopup {
 }
 
 /// What a row that can be selected starts with.
-fn mark(is_selected: bool) -> Span<'static> {
+pub(super) fn mark(is_selected: bool) -> Span<'static> {
     if is_selected {
         gutter("›").fg(ACCENT).bold()
     } else {

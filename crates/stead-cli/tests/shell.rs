@@ -285,16 +285,20 @@ fn last(project: ProjectKey, view: Option<View>) -> ClientState {
     }
 }
 
-/// Every request but the subscriptions.
+/// Every request but the ones that only have a View show something: the subscriptions, and what the
+/// Settings View reads.
 fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
     let requests = steady.requests().into_iter().map(|request| request.body);
-    let is_subscription = |body: &RequestBody| {
+    let is_to_show = |body: &RequestBody| {
         matches!(
             body,
-            RequestBody::Subscribe { .. } | RequestBody::Unsubscribe { .. }
+            RequestBody::Subscribe { .. }
+                | RequestBody::Unsubscribe { .. }
+                | RequestBody::SettingsSchema
+                | RequestBody::SettingsText
         )
     };
-    requests.filter(|body| !is_subscription(body)).collect()
+    requests.filter(|body| !is_to_show(body)).collect()
 }
 
 /// Answers `thread_create` with the Thread `created`, which has an empty log.

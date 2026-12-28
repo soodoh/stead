@@ -181,7 +181,9 @@ fn the_mouse_picks_a_tab_a_group_and_a_row() {
     assert_eq!(part_on(&page, None, "override"), None);
 
     let mut selection = None;
-    let click = |selection: &mut Option<Target>, part: Part| page.click(selection, part);
+    let mut held = None;
+    let mut click =
+        |selection: &mut Option<Target>, part: Part| page.click(selection, &mut held, part, 0);
     let row = Part::Row("model".to_owned());
     // A first click selects, and a second opens.
     assert_eq!(click(&mut selection, row.clone()), None);
@@ -257,4 +259,203 @@ fn an_empty_page_says_so_and_no_size_is_too_small() {
             screen(&settings(), None, Size::new(width, height));
         }
     }
+}
+
+/// The seven tabs of Settings, with the one at `tab` open.
+fn seven_tabs(tab: usize) -> Outline {
+    let names = [
+        "Environment",
+        "Project",
+        "Harness profiles",
+        "Conversation",
+        "Appearance",
+        "Keys",
+        "This Device",
+    ];
+    Outline {
+        tabs: names.map(|name| self::tab(name, name)).into(),
+        tab,
+        ..settings()
+    }
+}
+
+#[test]
+fn tabs_that_do_not_fit_scroll_to_the_open_one() {
+    let line = |tab, width| {
+        let shown = screen(&seven_tabs(tab), None, Size::new(width, 10));
+        shown.lines().next().unwrap().to_owned()
+    };
+    // Whichever is open, all of it shows, and the marks say that there is more.
+    for (tab, name) in seven_tabs(0).tabs.iter().enumerate() {
+        let shown = line(tab, 40);
+        assert!(shown.contains(&name.name), "{shown}");
+        assert_eq!(
+            shown.contains('‹'),
+            !shown.contains("Environment"),
+            "{shown}"
+        );
+        assert_eq!(
+            shown.contains('›'),
+            !shown.contains("This Device"),
+            "{shown}"
+        );
+    }
+    assert!(!line(3, 100).contains(['‹', '›']), "all of them fit");
+}
+
+#[test]
+fn a_click_on_a_scrolled_tab_is_on_the_one_that_shows_there() {
+    for open in 0..7 {
+        let page = seven_tabs(open);
+        let size = Size::new(40, 10);
+        let shown = screen(&page, None, size);
+        let line = shown.lines().next().unwrap().trim_matches('"').to_owned();
+        for (tab, label) in page.tabs.iter().enumerate() {
+            let Some(at) = line.find(&label.name) else {
+                continue;
+            };
+            let column = line[..at].chars().count() as u16;
+            let part = outline::part_at(
+                &page,
+                None,
+                Rect::new(0, 0, 40, 10),
+                Position::new(column, 0),
+            );
+            assert_eq!(part, Some(Part::Tab(tab)), "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_long_right_side_leaves_the_title_in_sight() {
+    let long = row(
+        "model",
+        "default_model",
+        "claude, opus, with a lot more · Environment",
+        &[],
+    );
+    let mut page = settings();
+    page.groups = vec![group("Threads", false, vec![long])];
+    let shown = screen(&page, None, Size::new(44, 10));
+    let line = shown.lines().find(|line| line.contains("default_model"));
+    let line = line.unwrap_or_else(|| panic!("no title in:\n{shown}"));
+    assert!(line.contains("· Environment"), "{line}");
+}
+
+/// The line of `page` that `text` is on, on a screen of this size.
+#[track_caller]
+fn line_of(page: &Outline, selection: Option<&Target>, size: Size, text: &str) -> u16 {
+    let shown = screen(page, selection, size);
+    let line = shown.lines().position(|line| line.contains(text));
+    let line = line.unwrap_or_else(|| panic!("no {text:?} in:\n{shown}"));
+    line as u16
+}
+
+/// Clicks the screen's line `line`, and keeps the row that it holds on `page`, as a View does.
+fn click_line(
+    page: &mut Outline,
+    selection: &mut Option<Target>,
+    size: Size,
+    line: u16,
+) -> Option<Outcome> {
+    let area = Rect::new(0, 0, size.width, size.height);
+    let part = outline::part_at(page, selection.as_ref(), area, Position::new(10, line))?;
+    let mut held = page.held.take();
+    let outcome = page.click(selection, &mut held, part, line);
+    page.held = held;
+    outcome
+}
+
+/// A click on the line with `title` selects its row and leaves it there, so that a second click
+/// on that line opens it.
+#[track_caller]
+fn assert_opens_by_two_clicks(
+    page: &mut Outline,
+    selection: &mut Option<Target>,
+    size: Size,
+    (id, title): (&str, &str),
+) {
+    let line = line_of(page, selection.as_ref(), size, title);
+    assert_eq!(click_line(page, selection, size, line), None);
+    assert_eq!(*selection, row_target(id));
+    assert_eq!(line_of(page, selection.as_ref(), size, title), line);
+    assert_eq!(
+        click_line(page, selection, size, line),
+        Some(Outcome::Open(id.to_owned()))
+    );
+}
+
+/// A page with one group of rows `r0` to `r39`, each with two lines of detail.
+fn many_rows() -> Outline {
+    let rows = (0..40)
+        .map(|at| {
+            let detail: &[&str] = &["Its file.", "Its message."];
+            row(&format!("r{at}"), &format!("Row {at} |"), "", detail)
+        })
+        .collect();
+    Outline {
+        groups: vec![group("Many", false, rows)],
+        ..Outline::default()
+    }
+}
+
+#[test]
+fn a_clicked_row_stays_on_its_line_under_a_longer_detail_that_goes() {
+    let size = Size::new(60, 20);
+    let mut page = many_rows();
+    let mut selection = None;
+    // Down from the first row, on a page that isn't scrolled. Its detail leaves empty lines.
+    assert_opens_by_two_clicks(&mut page, &mut selection, size, ("r2", "Row 2 |"));
+    let shown = screen(&page, selection.as_ref(), size);
+    assert_eq!(shown.lines().next().unwrap().trim_matches(['"', ' ']), "");
+    assert_eq!(line_of(&page, selection.as_ref(), size, "▾ Many"), 2);
+}
+
+#[test]
+fn a_clicked_row_stays_on_its_line_above_the_selected_one_on_a_scrolled_page() {
+    let size = Size::new(60, 20);
+    let mut page = many_rows();
+    let mut selection = row_target("r30");
+    assert_opens_by_two_clicks(&mut page, &mut selection, size, ("r24", "Row 24 |"));
+}
+
+#[test]
+fn a_clicked_row_stays_on_its_line_when_that_cuts_off_its_detail() {
+    let size = Size::new(60, 20);
+    let mut page = many_rows();
+    let mut selection = None;
+    // The line over the last one that the rows have.
+    assert_eq!(line_of(&page, None, size, "Row 14 |"), 17);
+    assert_opens_by_two_clicks(&mut page, &mut selection, size, ("r14", "Row 14 |"));
+    let shown = screen(&page, selection.as_ref(), size);
+    assert!(shown.contains("Its file."), "{shown}");
+    assert!(!shown.contains("Its message."), "{shown}");
+}
+
+#[test]
+fn keys_that_take_another_line_do_not_cover_a_clicked_row() {
+    let size = Size::new(40, 20);
+    let mut page = many_rows();
+    page.groups[0].rows[15].hints = vec![
+        hint("Enter", "open its Thread"),
+        hint("e", "edit the file it names"),
+        hint("o", "open link"),
+    ];
+    let mut selection = None;
+    // The last line that the rows have, which the second line of these keys would take.
+    assert_eq!(line_of(&page, None, size, "Row 15 |"), 18);
+    assert_opens_by_two_clicks(&mut page, &mut selection, size, ("r15", "Row 15 |"));
+    let shown = screen(&page, selection.as_ref(), size);
+    assert!(shown.contains("Enter open its Thread"), "{shown}");
+}
+
+#[test]
+fn a_held_row_that_the_screen_no_longer_reaches_is_in_sight_all_the_same() {
+    let mut page = many_rows();
+    let mut selection = None;
+    let size = Size::new(60, 30);
+    assert_opens_by_two_clicks(&mut page, &mut selection, size, ("r20", "Row 20 |"));
+    let shown = screen(&page, selection.as_ref(), Size::new(60, 12));
+    assert!(shown.contains("Row 20 |"), "{shown}");
+    assert!(shown.contains("Its message."), "{shown}");
 }
