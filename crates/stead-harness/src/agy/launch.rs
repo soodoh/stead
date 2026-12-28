@@ -20,6 +20,10 @@ use crate::time::Timestamp;
 /// Subcommand flags every headless `agy acp` launch uses.
 const ACP_FLAGS: &[&str] = &["acp", "--process-per-session"];
 
+/// The flag that gives the TUI, `agy -p` and `agy usage` their home. They refuse the
+/// `--gemini-dir` of `agy acp`.
+const HOME_FLAG: &str = "--gemini_dir";
+
 /// Settings file path relative to the agy profile's home directory.
 const SETTINGS_PATH: &str = "antigravity-cli/settings.json";
 
@@ -71,13 +75,12 @@ pub(super) fn headless(
     Ok(spec)
 }
 
-/// The TUI, for signing in. It takes its home as `--gemini_dir`, and refuses the `--gemini-dir`
-/// of `agy acp`. It gets none of the profile's arguments: they are `agy acp`'s, and it refuses
-/// to start with a flag it doesn't have.
+/// The TUI, for signing in. It takes its home as [`HOME_FLAG`]. It gets none of the profile's
+/// arguments: they are `agy acp`'s, and it refuses to start with a flag it doesn't have.
 pub(super) fn sign_in(request: &SignInLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let profile = &request.profile;
     let mut spec = base_spec(profile, &request.cwd);
-    add_home_and_settings(&mut spec, profile, "--gemini_dir")?;
+    add_home_and_settings(&mut spec, profile, HOME_FLAG)?;
     Ok(spec)
 }
 
@@ -87,9 +90,7 @@ fn add_home_and_settings(
     profile: &LaunchProfile,
     flag: &str,
 ) -> Result<(), LaunchError> {
-    if let Some(home) = &profile.home_dir {
-        spec.args.extend([flag.to_owned(), utf8(home)?.to_owned()]);
-    }
+    add_home(spec, profile, flag)?;
     if let Some(settings) = settings_object(profile)? {
         if profile.home_dir.is_none() {
             return Err(LaunchError::InvalidRequest(
@@ -104,10 +105,20 @@ fn add_home_and_settings(
     Ok(())
 }
 
+/// Points `spec` at the profile's home with `flag`, when the profile has one.
+fn add_home(spec: &mut LaunchSpec, profile: &LaunchProfile, flag: &str) -> Result<(), LaunchError> {
+    if let Some(home) = &profile.home_dir {
+        spec.args.extend([flag.to_owned(), utf8(home)?.to_owned()]);
+    }
+    Ok(())
+}
+
+/// It takes the profile's settings inline, so it writes no file and needs no home for them. It
+/// gets none of the profile's arguments, for the reason that [`sign_in`] gets none.
 pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let profile = &request.profile;
     let mut spec = base_spec(profile, &request.cwd);
-    spec.args.extend(profile.extra_args.iter().cloned());
+    add_home(&mut spec, profile, HOME_FLAG)?;
     if let Some(mut settings) = settings_object(profile)? {
         strip_nulls(&mut settings);
         if !settings.is_empty() {
@@ -127,12 +138,17 @@ pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, Lau
     Ok(spec)
 }
 
-/// It gets none of the profile's arguments, for the reason that [`sign_in`] gets none.
+/// It gets none of the profile's arguments, for the reason that [`sign_in`] gets none. `agy
+/// usage` has no `--settings`, so it reads the profile's settings from its home. A profile with
+/// no home still gets its usage asked, without them.
 pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let mut spec = base_spec(&request.profile, &request.cwd);
     match request.probe {
         ProbeKind::Version => spec.args.push("--version".to_owned()),
         ProbeKind::Usage => {
+            if request.profile.home_dir.is_some() {
+                add_home_and_settings(&mut spec, &request.profile, HOME_FLAG)?;
+            }
             spec.args.extend([
                 "usage".to_owned(),
                 "--output-format".to_owned(),
