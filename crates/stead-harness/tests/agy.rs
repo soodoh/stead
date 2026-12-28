@@ -8549,6 +8549,136 @@ fn a_live_only_parent_message_keeps_a_nested_subagent_running_past_an_earlier_an
 }
 
 #[test]
+fn a_post_interrupt_answer_in_the_same_poll_does_not_drop_a_left_out_pre_interrupt_stop() {
+    let to_nested = json!({ "Recipient": "nested", "Message": "More" });
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, false);
+
+    // Pre-interrupt message is left out by live output so the interrupt's stop is queued in
+    // `parent_finished`, while the post-interrupt resume and answer arrive in the same poll.
+    feed_live_text(&mut adapter, "parent", 20);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &to_nested, "Sent."),
+    );
+    assert_eq!(
+        LiveStop::Interrupt.feed(&mut adapter, "stop"),
+        ["child stopped"]
+    );
+    send_prompt(&mut adapter, "next", "Go on");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    message_from_parent(&mut adapter, &temp, "child");
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("send_message", &to_nested, "Sent."),
+    );
+    append_steps(&temp, "child", &[message_step("nested", "New")]);
+
+    // Existing `deferred_finished` order emits the child's answer before `parent_finished`'s stop.
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested completed: New", "nested stopped"]
+    );
+    assert_eq!(
+        LiveStop::KillAll.feed(&mut adapter, "again"),
+        ["child stopped"]
+    );
+}
+
+#[test]
+fn a_second_in_poll_interrupt_does_not_drop_an_earlier_left_out_pre_interrupt_stop() {
+    let to_nested = json!({ "Recipient": "nested", "Message": "More" });
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, false);
+
+    feed_live_text(&mut adapter, "parent", 20);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &to_nested, "Sent."),
+    );
+    assert_eq!(
+        LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+        ["child stopped"]
+    );
+    let next_1 = send_prompt(&mut adapter, "next-1", "Go on");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "child-1",
+        "send_message",
+        &json!({ "Recipient": "child", "Message": "Resume 1" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps(
+            "send_message",
+            &json!({ "Recipient": "child", "Message": "Resume 1" }),
+            "Sent.",
+        ),
+    );
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("send_message", &to_nested, "Sent."),
+    );
+    append_steps(&temp, "child", &[message_step("nested", "First")]);
+
+    assert_eq!(
+        interrupt_prompts(&mut adapter, &[next_1]),
+        ["child stopped"]
+    );
+    send_prompt(&mut adapter, "next-2", "Again");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "child-2",
+        "send_message",
+        &json!({ "Recipient": "child", "Message": "Resume 2" }),
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps(
+            "send_message",
+            &json!({ "Recipient": "child", "Message": "Resume 2" }),
+            "Sent.",
+        ),
+    );
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("send_message", &to_nested, "Sent."),
+    );
+    append_steps(&temp, "child", &[message_step("nested", "Second")]);
+
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        [
+            "nested completed: First",
+            "nested completed: Second",
+            "nested stopped",
+        ]
+    );
+    assert_eq!(
+        LiveStop::KillAll.feed(&mut adapter, "again"),
+        ["child stopped"]
+    );
+}
+
+#[test]
 fn direct_message_followed_by_idle_report_does_not_complete_twice_across_polls() {
     let start = json!({ "Role": "W", "Prompt": "Go" });
     let temp = home::Home::empty();

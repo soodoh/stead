@@ -488,17 +488,41 @@ impl World {
             // The parent's transcript is read first, so the order of a message and an answer read
             // in the same poll can't be told apart.
             if !is_running {
-                let start = before
+                let last_stop = before
                     .iter()
                     .rposition(|act| {
                         act.action.stops(who)
                             && (act.was_running[who as usize] || act.live == LiveReport::Reported)
                     })
                     .map_or(0, |index| index + 1);
+                let last_alone_answer = before
+                    .iter()
+                    .rposition(|act| {
+                        act.action == Answer(who)
+                            && !has(before, Message(Parent, who), |sent| {
+                                if sent.index < act.index {
+                                    self.one_read(sent, act)
+                                } else {
+                                    self.one_read(act, sent)
+                                }
+                            })
+                    })
+                    .map_or(0, |index| index + 1);
+                let start = last_stop.max(last_alone_answer);
+                let starter = who.starter();
                 if before[start..].iter().any(|answer| {
                     answer.action == Answer(who)
                         && has(&before[start..answer.index], Message(Parent, who), |sent| {
-                            sent.was_running[who as usize] && self.one_read(sent, answer)
+                            self.one_read(sent, answer)
+                                && (sent.was_running[who as usize]
+                                    || has(
+                                        &before[sent.index + 1..answer.index],
+                                        Message(starter, who),
+                                        |joined| {
+                                            joined.was_running[who as usize]
+                                                && self.one_read(joined, answer)
+                                        },
+                                    ))
                         })
                 }) {
                     defects.insert(Defect::UntellableOrder);
@@ -1329,6 +1353,99 @@ fn a_subagent_started_by_a_resumed_child_after_an_interrupt_can_resume_its_own_c
         Do(Answer(Deep)),
         Write,
         Do(Message(Nested, Deep)),
+        Write,
+        Write,
+        Poll,
+        Do(KillAll(Parent)),
+        Live,
+        Write,
+        Write,
+        Poll,
+    ]);
+}
+
+#[test]
+fn an_in_poll_interrupt_between_parent_messages_does_not_keep_a_finished_nested_subagent_running() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write,
+        Write,
+        Do(Start(Nested)),
+        Write,
+        Write,
+        Do(Answer(Nested)),
+        Write,
+        Poll,
+        Do(Message(Parent, Nested)),
+        Live,
+        Write,
+        Write,
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Live,
+        Write,
+        Write,
+        Do(Message(Parent, Child)),
+        Live,
+        Write,
+        Write,
+        Do(Message(Child, Nested)),
+        Write,
+        Write,
+        Do(Answer(Nested)),
+        Write,
+        Do(Message(Parent, Nested)),
+        Live,
+        Write,
+        Write,
+        Do(Answer(Nested)),
+        Write,
+        Poll,
+        Do(KillAll(Parent)),
+        Live,
+        Write,
+        Write,
+        Poll,
+    ]);
+}
+
+#[test]
+fn an_in_poll_interrupt_between_parent_messages_keeps_an_unanswered_post_interrupt_message_running()
+{
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write,
+        Write,
+        Do(Start(Nested)),
+        Write,
+        Write,
+        Do(Answer(Nested)),
+        Write,
+        Poll,
+        Do(Message(Parent, Nested)),
+        Live,
+        Write,
+        Write,
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Live,
+        Write,
+        Write,
+        Do(Message(Parent, Child)),
+        Live,
+        Write,
+        Write,
+        Do(Message(Child, Nested)),
+        Write,
+        Write,
+        Do(Answer(Nested)),
+        Write,
+        Do(Message(Parent, Nested)),
+        Live,
         Write,
         Write,
         Poll,
