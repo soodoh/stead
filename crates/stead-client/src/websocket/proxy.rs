@@ -8,7 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tungstenite::http::Uri;
 
-use super::{Failure, in_network, read_head, without_brackets};
+use super::{Failure, host_and_port, in_network, read_head, without_brackets};
 
 /// The variables that name a proxy for `wss://`, the first one set first. The order of upper and
 /// lower case is curl's.
@@ -41,8 +41,13 @@ impl Proxy {
             }
         };
         let invalid = || "isn't the URL of an HTTP proxy".to_owned();
+        let address = address.strip_suffix('/').unwrap_or(address);
+        // One of these in a password that isn't escaped would end the host there.
+        if address.contains(['/', '?', '#']) {
+            return Err(invalid());
+        }
         let uri: Uri = format!("http://{address}").parse().map_err(|_| invalid())?;
-        let host = uri.host().filter(|host| !host.is_empty());
+        let (host, port) = host_and_port(&uri, 80).ok_or_else(invalid)?;
         let credentials = uri.authority().and_then(|authority| {
             let (credentials, _) = authority.as_str().rsplit_once('@')?;
             let (user, password) = credentials.split_once(':').unwrap_or((credentials, ""));
@@ -52,8 +57,8 @@ impl Proxy {
             Some(STANDARD.encode(both))
         });
         Ok(Self {
-            host: host.ok_or_else(invalid)?.to_owned(),
-            port: uri.port_u16().unwrap_or(80),
+            host,
+            port,
             credentials,
         })
     }
@@ -119,8 +124,8 @@ impl Proxy {
 }
 
 /// Whether one entry of `NO_PROXY` covers `host` and `port`. It is `*`, an address, a network such
-/// as `10.0.0.0/8`, or a domain, which also covers everything under it. All but the first and a
-/// network can end with a port.
+/// as `10.0.0.0/8`, or a domain, which also covers everything under it. All but the first
+/// can end with a port.
 fn covers(entry: &str, host: &str, port: u16) -> bool {
     if entry == "*" {
         return true;
@@ -219,9 +224,24 @@ mod tests {
             ("proxy.test:3128", "proxy.test:3128"),
             ("http://proxy.test/", "proxy.test:80"),
             ("HTTP://[::1]:3128", "[::1]:3128"),
+            ("http://8:8@8:8080", "8:8080"),
         ] {
             let vars = [("HTTPS_PROXY", url)];
             assert_eq!(proxy(&vars, "steady.test").as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_proxy_url_that_makes_no_sense_is_not_taken_for_another() {
+        for url in [
+            "proxy.test:3128x",
+            "proxy.test:99999",
+            "http://me:pa#ss@proxy.test:3128",
+            "http://me:1/2@proxy.test:3128",
+            "http://me:1?2@proxy.test:3128",
+            "http://:3128",
+        ] {
+            assert!(Proxy::parse(url).is_err(), "{url}");
         }
     }
 

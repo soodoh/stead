@@ -2,8 +2,8 @@
 //! server, with TLS where the Route says `wss://`, and runs an HTTP CONNECT proxy of its own.
 //!
 //! What a `wss://` Route does depends on the environment: the proxy variables, and `SSL_CERT_FILE`,
-//! which names the certificates to trust. So these tests run the client in a process of its own,
-//! which is this test binary again, running the same test.
+//! which names the certificates to trust. So the tests that depend on it run the client in a process
+//! of its own, which is this test binary again, running the same test.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -163,35 +163,41 @@ fn steady() -> (SocketAddr, Receiver<ServerEnd>) {
     listen(|tcp| ServerEnd::accept(tcp, None))
 }
 
-/// A Steady behind TLS, whose certificate is for `steady.test` and `localhost`.
+/// The TLS of a server called `steady.test` and `localhost`, and its certificate, which is its own
+/// authority.
+fn tls() -> (Arc<ServerConfig>, String) {
+    let names = ["steady.test", "localhost"].map(str::to_owned);
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
+    let key = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)
+        .unwrap();
+    (Arc::new(config), certified.cert.pem())
+}
+
+/// A Steady behind TLS.
 struct TlsSteady {
     address: SocketAddr,
     connections: Receiver<ServerEnd>,
-    /// The file with its certificate, which is its own authority.
+    /// The file with its certificate.
     certificate: PathBuf,
 }
 
 impl TlsSteady {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let names = ["steady.test", "localhost"].map(str::to_owned);
-        let certified = rcgen::generate_simple_self_signed(names).unwrap();
+        let (tls, pem) = tls();
         let file = format!(
             "stead-websocket-{}-{}.pem",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let certificate = std::env::temp_dir().join(file);
-        std::fs::write(&certificate, certified.cert.pem()).unwrap();
-        let key = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certified.cert.der().clone()], key)
-            .unwrap();
-        let tls = Arc::new(tls);
+        std::fs::write(&certificate, pem).unwrap();
         let (address, connections) =
             listen(move |tcp| ServerEnd::accept(tcp, Some(Arc::clone(&tls))));
         Self {
@@ -433,13 +439,16 @@ fn long_frames_cross_over_tls() {
 
 /// The certificate is the only thing wrong here: the same server is fine in the tests above.
 #[test]
-fn a_server_whose_certificate_the_system_does_not_trust_gets_nothing() {
-    let steady = TlsSteady::new();
-    let port = steady.address.port();
+fn a_server_whose_certificate_the_system_does_not_trust_is_not_talked_to() {
+    let (tls, _) = tls();
+    let (address, talked) =
+        listen(move |tcp| Some(ServerEnd::accept(tcp, Some(Arc::clone(&tls))).is_some()));
+    let port = address.port();
     let route = WebSocketRoute::new(format!("wss://localhost:{port}")).with_proxy("none");
     let client = connect(route);
-    let none = steady.connections.recv_timeout(Duration::from_secs(1));
-    assert!(none.is_err());
+    // The certificate can be replaced, so the client tries again.
+    assert!(!accept(&talked));
+    assert!(!accept(&talked));
     assert!(client.events().try_recv().is_err());
 }
 
@@ -551,7 +560,7 @@ fn a_ws_route_is_refused_when_its_proxy_is_beyond_loopback_and_the_tailnet() {
     assert!(reason.contains("203.0.113.7 isn't one"), "{reason}");
 }
 
-/// The proxy could be a Route to anywhere, so what it is asked for counts too.
+/// The proxy could lead anywhere, so what it is asked for counts too.
 #[test]
 fn a_ws_route_beyond_loopback_and_the_tailnet_is_refused_through_a_local_proxy_too() {
     let (address, _connections) = steady();
@@ -564,7 +573,13 @@ fn a_ws_route_beyond_loopback_and_the_tailnet_is_refused_through_a_local_proxy_t
 
 #[test]
 fn a_route_that_makes_no_sense_is_final() {
-    for url in ["https://steady.test", "steady.test", "wss://", "wss:///ws"] {
+    for url in [
+        "https://steady.test",
+        "steady.test",
+        "wss://",
+        "wss:///ws",
+        "wss://steady.test:99999",
+    ] {
         assert_eq!(
             why_unreachable(WebSocketRoute::new(url)),
             format!("`{url}` isn't a `wss://` or `ws://` URL")
@@ -712,25 +727,23 @@ fn a_message_in_fragments_is_one_frame() {
 /// The client says why it closes, as it does over the other transports.
 #[test]
 fn a_message_that_is_no_frame_ends_the_connection_with_the_reason() {
-    let too_long = "x".repeat(16 * 1024 * 1024 + 1);
+    // The header of a text message that is a byte too long, which is enough to refuse it.
+    let too_long = [&[0x81, 127][..], &(16 * 1024 * 1024 + 1_u64).to_be_bytes()].concat();
     for (message, expected) in [
-        ("hello", "invalid control frame: "),
+        (&b"\x81\x05hello"[..], "invalid control frame: "),
         (
             &too_long,
             "frame of 16777217 bytes is over the 16777216-byte (16 MiB) limit",
         ),
     ] {
         let (client, mut server, connections) = connected();
-        // The client can close before all of a long message is out.
-        let _ = server.socket.send(Message::text(message));
+        server.tcp.write_all(message).unwrap();
+        let frame = server.receive();
+        let ControlFrame::ProtocolError { reason } = frame else {
+            panic!("not a protocol error: {frame:?}");
+        };
+        assert!(reason.starts_with(expected), "{reason}");
         assert_eq!(next_event(&client), ClientEvent::Disconnected);
-        if message == "hello" {
-            let frame = server.receive();
-            let ControlFrame::ProtocolError { reason } = frame else {
-                panic!("not a protocol error: {frame:?}");
-            };
-            assert!(reason.starts_with(expected), "{reason}");
-        }
         accept(&connections).shake_hands();
         assert_connected(&client);
     }

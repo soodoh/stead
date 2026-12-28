@@ -42,8 +42,8 @@ const READ_LEN: usize = 64 * 1024;
 ///
 /// `ws://` isn't encrypted, and nothing ties a Device's authentication to one connection, so it is
 /// refused except to loopback and the tailnet's own addresses, `100.64.0.0/10` and
-/// `fd7a:115c:a1e0::/48`. A host name counts as the addresses it has. It takes no proxy from the
-/// environment, and one that the Route has must be at such an address too.
+/// `fd7a:115c:a1e0::/48`. Of a host name's addresses, it only tries those. It takes no proxy from
+/// the environment, and one that the Route has must be at such an address too.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WebSocketRoute {
     url: String,
@@ -82,8 +82,8 @@ impl WebSocketRoute {
     /// a connection that can't be opened drops.
     ///
     /// The client stops with [`ClientEvent::Unreachable`](crate::ClientEvent::Unreachable) when it
-    /// is the Route that must change: its URL or its proxy is wrong, `ws://` is refused, or the
-    /// proxy refuses the user name and password.
+    /// is the Route or the environment that must change: the URL or the proxy is wrong, `ws://` is
+    /// refused at the address in it, or the proxy refuses the user name and password.
     pub fn connect(&self) -> Connection {
         let link = Arc::new(Link::default());
         let reader = Reader {
@@ -120,16 +120,16 @@ impl WebSocketRoute {
         let mut tcp = match &proxy {
             None => link.connect(&target.addresses()?)?,
             Some(proxy) => {
-                let destination = if target.tls {
+                let destinations = if target.tls {
                     // The proxy looks the name up. This machine may not be able to.
-                    format!("{}:{}", target.host, target.port)
+                    vec![format!("{}:{}", target.host, target.port)]
                 } else {
-                    // The proxy could find another address than the one that was checked.
-                    target.addresses()?[0].to_string()
+                    // The proxy could find another address than the ones that were checked.
+                    let addresses = target.addresses()?;
+                    addresses.iter().map(ToString::to_string).collect()
                 };
-                let tcp = link.connect(&addresses(&proxy.host, proxy.port, target.tls)?)?;
-                proxy.tunnel(&tcp, &destination)?;
-                tcp
+                let proxy_addresses = addresses(&proxy.host, proxy.port, target.tls)?;
+                through(proxy, &proxy_addresses, &destinations, link)?
             }
         };
         let tls = if target.tls {
@@ -153,6 +153,24 @@ impl WebSocketRoute {
         tungstenite::client(target.uri, upgrade).map_err(|_| Failure::Passing)?;
         Ok((incoming, outgoing))
     }
+}
+
+/// A tunnel through `proxy` to the first of `destinations` that it reaches.
+fn through(
+    proxy: &Proxy,
+    proxy_addresses: &[SocketAddr],
+    destinations: &[String],
+    link: &Link,
+) -> Result<TcpStream, Failure> {
+    for destination in destinations {
+        let tcp = link.connect(proxy_addresses)?;
+        match proxy.tunnel(&tcp, destination) {
+            Ok(()) => return Ok(tcp),
+            Err(Failure::Passing) => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    Err(Failure::Passing)
 }
 
 /// Why a connection couldn't be opened.
@@ -192,11 +210,12 @@ impl Target {
             parts.path_and_query = Some(PathAndQuery::from_static(DEFAULT_PATH));
         }
         let uri = Uri::from_parts(parts).map_err(|_| invalid())?;
-        let host = uri.host().filter(|host| !host.is_empty());
+        let default_port = if tls { 443 } else { 80 };
+        let (host, port) = host_and_port(&uri, default_port).ok_or_else(invalid)?;
         Ok(Self {
             tls,
-            host: host.ok_or_else(invalid)?.to_owned(),
-            port: uri.port_u16().unwrap_or(if tls { 443 } else { 80 }),
+            host,
+            port,
             uri,
         })
     }
@@ -206,26 +225,37 @@ impl Target {
     }
 }
 
-/// The addresses of `host`. Without TLS it is only those that `ws://` may reach, and it is refused
-/// when there are none.
-fn addresses(host: &str, port: u16, tls: bool) -> Result<Vec<SocketAddr>, Failure> {
-    let mut addresses: Vec<_> = (without_brackets(host), port).to_socket_addrs()?.collect();
-    let first = addresses.first().ok_or(Failure::Passing)?.ip();
-    if !tls {
+/// The host and port of a URL, or `None` when one of them makes no sense.
+fn host_and_port(uri: &Uri, default_port: u16) -> Option<(String, u16)> {
+    let host = uri.host()?;
+    let authority = uri.authority()?.as_str();
+    let address = authority.rsplit_once('@').map_or(authority, |(_, it)| it);
+    let port = match address.strip_prefix(host)?.strip_prefix(':') {
+        Some(port) => port.parse().ok()?,
+        None => default_port,
+    };
+    (!host.is_empty()).then(|| (host.to_owned(), port))
+}
+
+/// The addresses of `host`: all of them if it may be `anywhere`, and otherwise only those that
+/// `ws://` may reach.
+fn addresses(host: &str, port: u16, anywhere: bool) -> Result<Vec<SocketAddr>, Failure> {
+    let bare_host = without_brackets(host);
+    let mut addresses: Vec<_> = (bare_host, port).to_socket_addrs()?.collect();
+    if !anywhere {
         addresses.retain(|address| may_go_unencrypted(address.ip()));
     }
-    if addresses.is_empty() {
-        let which = if without_brackets(host).parse::<IpAddr>().is_ok() {
-            String::new()
-        } else {
-            format!(" ({first})")
-        };
-        return Err(Failure::Final(format!(
-            "`ws://` isn't encrypted, so it only goes to loopback and tailnet addresses, and \
-             {host}{which} isn't one: use `wss://`"
-        )));
+    if !addresses.is_empty() {
+        return Ok(addresses);
     }
-    Ok(addresses)
+    // A name can lead elsewhere for a while, such as when Tailscale is off.
+    if bare_host.parse::<IpAddr>().is_err() {
+        return Err(Failure::Passing);
+    }
+    Err(Failure::Final(format!(
+        "`ws://` isn't encrypted, so it only goes to loopback and tailnet addresses, and {host} \
+         isn't one: use `wss://`"
+    )))
 }
 
 /// The host of a URL as the address or name that it is.
@@ -571,7 +601,36 @@ impl Decode for Decoder {
 
 #[cfg(test)]
 mod tests {
-    use super::may_go_unencrypted;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::proxy::Proxy;
+    use super::{Failure, Link, addresses, may_go_unencrypted, read_head, through};
+
+    /// Such as `localhost`, when Steady listens on `127.0.0.1` alone.
+    #[test]
+    fn a_proxy_is_asked_for_each_address_until_one_works() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = thread::spawn(move || {
+            ["502 Bad Gateway", "200 OK"].map(|answer| {
+                let (mut client, _) = listener.accept().unwrap();
+                let request = read_head(&client).unwrap();
+                write!(client, "HTTP/1.1 {answer}\r\n\r\n").unwrap();
+                let request = String::from_utf8(request).unwrap();
+                request.lines().next().unwrap().to_owned()
+            })
+        });
+        let proxy = Proxy::parse(&address.to_string()).ok().unwrap();
+        let destinations = ["[::1]:80", "127.0.0.1:80", "127.0.0.2:80"].map(str::to_owned);
+        let tunnel = through(&proxy, &[address], &destinations, &Link::default());
+        assert!(tunnel.is_ok());
+        assert_eq!(
+            asked.join().unwrap(),
+            ["CONNECT [::1]:80 HTTP/1.1", "CONNECT 127.0.0.1:80 HTTP/1.1"]
+        );
+    }
 
     #[test]
     fn only_loopback_and_tailnet_addresses_may_go_unencrypted() {
@@ -602,5 +661,14 @@ mod tests {
                 "{address}"
             );
         }
+    }
+    /// Such as a name in a tailnet that the local network knows too, while Tailscale is off.
+    #[test]
+    fn a_name_that_leads_elsewhere_is_not_reached_but_can_be_tried_again() {
+        // Every resolver knows this spelling of 203.0.113.7 by itself, without asking DNS.
+        let name = "0xcb.0.113.7";
+        let all = addresses(name, 80, true).ok().unwrap();
+        assert_eq!(all, ["203.0.113.7:80".parse().unwrap()]);
+        assert!(matches!(addresses(name, 80, false), Err(Failure::Passing)));
     }
 }
