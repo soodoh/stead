@@ -8,20 +8,23 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use stead_protocol::project::ProjectId;
-use stead_protocol::request::{ErrorCode, FollowUp, RequestBody, ResponseBody, WithdrawalOutcome};
+use stead_protocol::request::{
+    ErrorCode, FollowUp, RequestBody, ResponseBody, RewindMode, WithdrawalOutcome,
+};
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
     ModelOption, ModelOptionChoice, ModelOptionValue, QueuedMessage, RunId, Thread, ThreadOptions,
     ThreadParent, ThreadQueue, ThreadState, WorkspaceStrategy,
 };
 use stead_protocol::thread_log::{
-    ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, SubagentId,
-    ThreadId,
+    ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, RewindId,
+    SubagentId, ThreadId,
 };
 
 const THREAD_ID: &str = "01KCRT0000THREAD0000000001";
 const PROJECT_ID: &str = "01KCRT0000PROJECT000000001";
 const ITEM_ID: &str = "01KCRT00000000TEM000000001";
+const REWIND_ID: &str = "01KCRT0000RWND000000000001";
 const SUBAGENT_ID: &str = "01KCRT0000SVBAGENT00000001";
 
 /// Asserts that `value` is exactly `golden` on the wire, both ways.
@@ -399,6 +402,16 @@ fn only_thread_list_is_a_plain_request() {
         RequestBody::ThreadFreshSession {
             thread_id: thread_id.clone(),
         },
+        RequestBody::ThreadFork {
+            thread_id: thread_id.clone(),
+            item_id: ItemId::new(ITEM_ID),
+            title: None,
+        },
+        RequestBody::ThreadRewind {
+            thread_id: thread_id.clone(),
+            target_item_id: ItemId::new(ITEM_ID),
+            mode: RewindMode::ConversationOnly,
+        },
         RequestBody::ThreadMarkRead {
             thread_id: thread_id.clone(),
             seq: 1,
@@ -534,6 +547,8 @@ fn the_responses_carry_threads_and_the_message_that_was_accepted() {
 fn a_refused_thread_request_says_why() {
     for (code, name) in [
         (ErrorCode::UnknownThread, "unknown_thread"),
+        (ErrorCode::UnknownItem, "unknown_item"),
+        (ErrorCode::InvalidItem, "invalid_item"),
         (ErrorCode::InvalidCwd, "invalid_cwd"),
         (ErrorCode::InvalidTitle, "invalid_title"),
         (ErrorCode::InvalidMessage, "invalid_message"),
@@ -689,5 +704,104 @@ fn a_model_option_is_a_switch_or_a_choice_with_the_value_in_force_once_that_is_k
             "id": "style", "name": "Style", "description": "",
             "choices": [{ "value": "plain", "name": "Plain" }],
         }),
+    );
+}
+
+#[test]
+fn thread_fork_and_thread_rewind_match_the_wire() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    let item_id = ItemId::new(ITEM_ID);
+    let rewind_id = RewindId::new(REWIND_ID);
+
+    assert_golden(
+        RequestBody::ThreadFork {
+            thread_id: thread_id.clone(),
+            item_id: item_id.clone(),
+            title: None,
+        },
+        json!({
+            "type": "thread_fork",
+            "thread_id": THREAD_ID,
+            "item_id": ITEM_ID,
+        }),
+    );
+    assert_golden(
+        RequestBody::ThreadFork {
+            thread_id: thread_id.clone(),
+            item_id: item_id.clone(),
+            title: Some("Try another way".to_owned()),
+        },
+        json!({
+            "type": "thread_fork",
+            "thread_id": THREAD_ID,
+            "item_id": ITEM_ID,
+            "title": "Try another way",
+        }),
+    );
+    assert_golden(
+        RequestBody::ThreadRewind {
+            thread_id: thread_id.clone(),
+            target_item_id: item_id.clone(),
+            mode: RewindMode::ConversationOnly,
+        },
+        json!({
+            "type": "thread_rewind",
+            "thread_id": THREAD_ID,
+            "target_item_id": ITEM_ID,
+            "mode": "conversation_only",
+        }),
+    );
+    // Omitting `mode` defaults to `conversation_only`.
+    assert_eq!(
+        serde_json::from_value::<RequestBody>(json!({
+            "type": "thread_rewind",
+            "thread_id": THREAD_ID,
+            "target_item_id": ITEM_ID,
+        }))
+        .unwrap(),
+        RequestBody::ThreadRewind {
+            thread_id: thread_id.clone(),
+            target_item_id: item_id.clone(),
+            mode: RewindMode::ConversationOnly,
+        }
+    );
+    let forked = Thread {
+        id: ThreadId::new("01KCRT0000THREAD0000000002"),
+        project_id: None,
+        cwd: "/home/dev/stead".to_owned(),
+        title: Some("Try another way".to_owned()),
+        state: ThreadState::Idle,
+        profile: "claude".to_owned(),
+        model: Some("opus".to_owned()),
+        effort: Some("high".to_owned()),
+        model_options: BTreeMap::from([("fast".to_owned(), ModelOptionValue::Switch(true))]),
+        access_level: AccessLevel::Supervised,
+        plan_mode: true,
+        parent: Some(Box::new(ThreadParent::Fork { thread_id, item_id })),
+    };
+    assert_golden(
+        ResponseBody::ThreadForked {
+            thread: Box::new(forked),
+        },
+        json!({
+            "type": "thread_forked",
+            "thread": {
+                "id": "01KCRT0000THREAD0000000002",
+                "cwd": "/home/dev/stead",
+                "title": "Try another way",
+                "state": "idle",
+                "profile": "claude",
+                "model": "opus",
+                "effort": "high",
+                "model_options": { "fast": true },
+                "access_level": "supervised",
+                "plan_mode": true,
+                "parent": { "type": "fork", "thread_id": THREAD_ID, "item_id": ITEM_ID },
+            }
+        }),
+    );
+    assert_golden(
+        ResponseBody::ThreadRewound { rewind_id },
+        json!({ "type": "thread_rewound", "rewind_id": REWIND_ID }),
     );
 }

@@ -125,6 +125,7 @@ jobs:
             crates/stead-daemon/tests/durability.rs
             crates/stead-daemon/tests/environment_index.rs
             crates/stead-daemon/tests/forge.rs
+            crates/stead-daemon/tests/fork_rewind.rs
             crates/stead-daemon/tests/git_status.rs
             crates/stead-daemon/tests/handoff.rs
             crates/stead-daemon/tests/harness_list.rs

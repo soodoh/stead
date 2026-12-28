@@ -209,7 +209,7 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
 
 /// Kills a holder's child and acknowledges its exit, and returns once that has ended the
 /// holder.
-fn end_holder(socket: &Path) -> Option<()> {
+pub fn end_holder(socket: &Path) -> Option<()> {
     let mut holder = HolderClient::connect(socket).ok()?;
     holder.signal(Signal::Kill).ok()?;
     holder.read_from(0).ok()?;

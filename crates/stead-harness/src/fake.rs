@@ -112,6 +112,13 @@ impl FakeAdapter {
         Some(adapter)
     }
 
+    /// Marks this fake Harness process as a native Fork of `parent_session_id`.
+    #[must_use]
+    pub fn with_fork_origin(mut self, parent_session_id: NativeSessionId) -> Self {
+        self.claude = self.claude.with_fork_origin(parent_session_id);
+        self
+    }
+
     /// Queues what Claude's adapter has to say, and what this one can do.
     fn take_outputs(&mut self) {
         while let Some(mut output) = self.claude.poll_output() {

@@ -40,13 +40,7 @@ pub fn stop(
         end_all(tx, thread_id, profiles, now)?;
         has_stopped = true;
     }
-    for delegated in threads::delegated_below(tx, thread_id)? {
-        let mapping = harness_sessions::mapping(tx, &delegated)?;
-        if mapping.is_working() || mapping.has_background_work() || mapping.has_open_requests() {
-            end_all(tx, &delegated, profiles, now)?;
-            has_stopped = true;
-        }
-    }
+    has_stopped |= stop_delegated_below(tx, thread_id, profiles, now)?;
     Ok(if has_stopped {
         Outcome::Result(ResponseBody::ThreadStopRequested)
     } else {
@@ -55,6 +49,24 @@ pub fn stop(
             "neither the Thread nor any that it launched has anything to stop",
         )
     })
+}
+
+/// Stops every active Delegated thread below `thread_id`, returning whether any had work to stop.
+pub(super) fn stop_delegated_below(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let mut has_stopped = false;
+    for delegated in threads::delegated_below(tx, thread_id)? {
+        let mapping = harness_sessions::mapping(tx, &delegated)?;
+        if mapping.is_working() || mapping.has_background_work() || mapping.has_open_requests() {
+            end_all(tx, &delegated, profiles, now)?;
+            has_stopped = true;
+        }
+    }
+    Ok(has_stopped)
 }
 
 /// Ends everything that a Thread does, along with its Harness's process. The messages that the

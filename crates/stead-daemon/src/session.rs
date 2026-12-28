@@ -122,6 +122,16 @@ impl Requests for SteadyRequests {
             RequestBody::ThreadFreshSession { thread_id } => {
                 threads::start_fresh_session(tx, &thread_id, profiles, now)
             }
+            RequestBody::ThreadFork {
+                thread_id,
+                item_id,
+                title,
+            } => threads::fork(tx, &thread_id, &item_id, title, profiles, now),
+            RequestBody::ThreadRewind {
+                thread_id,
+                target_item_id,
+                mode,
+            } => threads::rewind(tx, &thread_id, &target_item_id, mode, profiles, now),
             RequestBody::ThreadSetupRetry { thread_id } => {
                 worktrees::retry_setup(tx, &thread_id, profiles, now)
             }
@@ -673,12 +683,14 @@ impl RequestHandler for SteadyCore {
             let outcome = self.upgrader.restart(&self.database, target, key, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
-        // Check for external writes before accepting a Turn so imported external Turns precede the
-        // new user message in the Thread log and any stale headless process is replaced first.
+        // Check for external writes before accepting a Turn, Fork, or Rewind so imported external
+        // Turns precede the operation in the Thread log and any stale headless process is replaced.
         if refusal.is_none()
             && let RequestBody::ThreadSend { thread_id, .. }
             | RequestBody::ThreadInterruptAndSend { thread_id, .. }
-            | RequestBody::ThreadQueueSendNow { thread_id, .. } = &body
+            | RequestBody::ThreadQueueSendNow { thread_id, .. }
+            | RequestBody::ThreadFork { thread_id, .. }
+            | RequestBody::ThreadRewind { thread_id, .. } = &body
             && self
                 .failure
                 .check(catch_up::check_thread(

@@ -9,7 +9,7 @@
 //! accepted, so nothing keeps a copy of it between transactions. The adapter's state changes
 //! only with its process's runner, which does keep it in memory.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use stead_harness::{Anchor, AnchorKind, Capabilities, Capability, NativeSessionId, StateBlob};
 use stead_holder::paths::HolderId;
@@ -62,12 +62,15 @@ pub struct HarnessSession {
     pub last_anchor: Option<Anchor>,
     /// A pending Claude Rewind cut that has not yet persisted a Turn to disk.
     pub pending_rewind: Option<Anchor>,
+    /// For a native Claude Fork, the seq of the last copied item whose anchor may still need
+    /// translation once Claude writes the forked transcript on its first Turn.
+    pub fork_anchor_limit: Option<u64>,
     /// The process that runs it, unless that has ended.
     pub process: Option<SessionProcess>,
 }
 
 /// How a Thread's Harness session started, other than its first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionStart {
     /// As a Fresh session, with nothing of what came before.
@@ -79,6 +82,14 @@ pub enum SessionStart {
     },
     /// The Harness moved to it by itself, such as for a command of its own.
     Harness,
+    /// As a native Fork of another Thread's Harness session.
+    Fork {
+        /// The parent Thread's Harness session id to fork from.
+        parent_session_id: NativeSessionId,
+        /// The last anchor in the parent session to keep, or `None` for the whole session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Anchor>,
+    },
 }
 
 /// The process that runs a Harness session.
@@ -97,6 +108,36 @@ pub struct SessionProcess {
 /// Adds a Thread's first Harness session.
 pub fn create_first(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     insert(tx, thread_id, None, &MappingState::new(0))
+}
+
+/// Adds a Forked Thread's first Harness session with its initial `start`, optional
+/// `continuation_key`, optional inherited `model_options` report, and optional
+/// `fork_anchor_limit`.
+pub fn create_first_fork(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    start: SessionStart,
+    continuation_key: Option<&ContinuationKey>,
+    model_options: Option<&Report>,
+    fork_anchor_limit: Option<u64>,
+) -> rusqlite::Result<()> {
+    let state = MappingState::new(0);
+    tx.prepare_cached(
+        "INSERT INTO harness_sessions
+         (thread_id, session_index, start, continuation_key, model_options, fork_anchor_limit,
+          mapping_state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        thread_id.as_str(),
+        state.session_index(),
+        json::encode(&start)?,
+        json::encode_optional(continuation_key)?,
+        json::encode_optional(model_options)?,
+        fork_anchor_limit.map(thread_log::to_sql),
+        json::encode(&state)?,
+    ])?;
+    Ok(())
 }
 
 /// Adds a Thread's next Harness session, which becomes its current one, and takes over the
@@ -209,6 +250,24 @@ pub fn follow(
     Ok(())
 }
 
+/// A Thread's Harness session at `session_index`, or `None` when there is no such session.
+pub fn get(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    session_index: u32,
+) -> rusqlite::Result<Option<HarnessSession>> {
+    connection
+        .prepare_cached(
+            "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
+                 commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
+                 runs_with, process_stale, model_options, fork_anchor_limit
+             FROM harness_sessions
+             WHERE thread_id = ?1 AND session_index = ?2",
+        )?
+        .query_row(params![thread_id.as_str(), session_index], decode_session)
+        .optional()
+}
+
 /// A Thread's current Harness session, or `None` when there is no such Thread or session.
 pub fn current_optional(
     connection: &Connection,
@@ -218,53 +277,61 @@ pub fn current_optional(
         .prepare_cached(current!(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
-                 runs_with, process_stale, model_options
+                 runs_with, process_stale, model_options, fork_anchor_limit
              FROM harness_sessions"
         ))?
-        .query_row([thread_id.as_str()], |row| {
-            let holder_id = row
-                .get::<_, Option<String>>(10)?
-                .map(|text| decode_id(text, 10))
-                .transpose()?;
-            let process = match holder_id {
-                Some(holder_id) => Some(SessionProcess {
-                    holder_id,
-                    adapter_state: json::get(row, 11)?,
-                    runs_with: json::get_optional(row, 12)?,
-                    stale: row.get(13)?,
-                }),
-                None => None,
-            };
-            Ok(HarnessSession {
-                index: row.get(0)?,
-                start: json::get_optional(row, 1)?,
-                native_id: row.get::<_, Option<String>>(2)?.map(NativeSessionId::new),
-                resumable: row.get(3)?,
-                continuation_key: json::get_optional(row, 4)?,
-                capabilities: json::get_optional(row, 5)?,
-                commands: json::get_optional::<Vec<HarnessCommand>>(row, 6)?.unwrap_or_default(),
-                model_options: json::get_optional(row, 14)?,
-                background_work: json::get_optional::<BackgroundWorkReport>(row, 7)?
-                    .unwrap_or_default(),
-                last_anchor: json::get_optional(row, 8)?,
-                pending_rewind: json::get_optional(row, 9)?,
-                process,
-            })
-        })
+        .query_row([thread_id.as_str()], decode_session)
         .optional()
 }
 
-/// The index of the last of a Thread's Harness sessions that started without a Handoff.
-pub fn last_without_handoff(
+fn decode_session(row: &Row<'_>) -> rusqlite::Result<HarnessSession> {
+    let holder_id = row
+        .get::<_, Option<String>>(10)?
+        .map(|text| decode_id(text, 10))
+        .transpose()?;
+    let process = match holder_id {
+        Some(holder_id) => Some(SessionProcess {
+            holder_id,
+            adapter_state: json::get(row, 11)?,
+            runs_with: json::get_optional(row, 12)?,
+            stale: row.get(13)?,
+        }),
+        None => None,
+    };
+    Ok(HarnessSession {
+        index: row.get(0)?,
+        start: json::get_optional(row, 1)?,
+        native_id: row.get::<_, Option<String>>(2)?.map(NativeSessionId::new),
+        resumable: row.get(3)?,
+        continuation_key: json::get_optional(row, 4)?,
+        capabilities: json::get_optional(row, 5)?,
+        commands: json::get_optional::<Vec<HarnessCommand>>(row, 6)?.unwrap_or_default(),
+        model_options: json::get_optional(row, 14)?,
+        background_work: json::get_optional::<BackgroundWorkReport>(row, 7)?.unwrap_or_default(),
+        last_anchor: json::get_optional(row, 8)?,
+        pending_rewind: json::get_optional(row, 9)?,
+        fork_anchor_limit: row.get::<_, Option<i64>>(15)?.map(thread_log::from_sql),
+        process,
+    })
+}
+
+/// The index of the last of a Thread's Harness sessions up to `max_session_index` that started
+/// without a Handoff.
+pub fn last_without_handoff_at_most(
     connection: &Connection,
     thread_id: &ThreadId,
+    max_session_index: u32,
 ) -> rusqlite::Result<u32> {
     connection
         .prepare_cached(
             "SELECT ifnull(max(session_index), 0) FROM harness_sessions
-             WHERE thread_id = ?1 AND ifnull(start ->> '$.type', '') <> 'handoff'",
+             WHERE thread_id = ?1
+               AND session_index <= ?2
+               AND ifnull(start ->> '$.type', '') <> 'handoff'",
         )?
-        .query_row([thread_id.as_str()], |row| row.get(0))
+        .query_row(params![thread_id.as_str(), max_session_index], |row| {
+            row.get(0)
+        })
 }
 
 /// A Thread's current Harness session. It fails when there is no such Thread.
@@ -461,6 +528,20 @@ pub fn set_pending_rewind(
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(current!("UPDATE harness_sessions SET pending_rewind = ?2"))?
         .execute(params![thread_id.as_str(), json::encode_optional(anchor)?])?;
+    Ok(())
+}
+
+/// Records or clears the seq limit of copied items awaiting Claude Fork anchor translation on a
+/// Thread's current Harness session.
+pub fn set_fork_anchor_limit(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    limit: Option<u64>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions SET fork_anchor_limit = ?2"
+    ))?
+    .execute(params![thread_id.as_str(), limit.map(thread_log::to_sql)])?;
     Ok(())
 }
 

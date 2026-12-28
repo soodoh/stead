@@ -961,6 +961,32 @@ impl AgyAdapter {
         self.inner.session_id()
     }
 
+    /// Advances the parent transcript polling cursor to at least `cursor` so a newly forked
+    /// session does not re-poll historical parent steps that `agy` copied into the fork.
+    pub fn advance_parent_cursor(&mut self, cursor: Anchor) {
+        if cursor.kind != AnchorKind::AgyStepIndex {
+            return;
+        }
+        let Some(step) = agy_step_number(&cursor) else {
+            return;
+        };
+        let current_step = self
+            .child_poll
+            .parent_cursor
+            .as_ref()
+            .and_then(agy_step_number);
+        if current_step.is_none_or(|cur| step > cur) {
+            self.child_poll.parent_cursor = Some(cursor);
+        }
+        if self
+            .child_poll
+            .highest_parent_step
+            .is_none_or(|highest| step > highest)
+        {
+            self.child_poll.highest_parent_step = Some(step);
+        }
+    }
+
     /// The last step anchor read for a child Subagent conversation.
     pub fn subagent_cursor(&self, subagent: &NativeSessionId) -> Option<&Anchor> {
         self.child_poll.subagent_cursors.get(subagent)

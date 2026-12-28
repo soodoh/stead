@@ -379,6 +379,17 @@ describe("ClientSession (sans-IO core)", () => {
 		for (const body of [
 			{ type: "thread_set_options", thread_id, options: { model: "opus" } },
 			{ type: "thread_fresh_session", thread_id },
+			{
+				type: "thread_fork",
+				thread_id,
+				item_id: "01KCRT0000ITEM000000000003",
+			},
+			{
+				type: "thread_rewind",
+				thread_id,
+				target_item_id: "01KCRT0000ITEM000000000003",
+				mode: "conversation_only",
+			},
 			{ type: "thread_setup_retry", thread_id },
 			{ type: "thread_setup_continue", thread_id },
 			{ type: "thread_mark_read", thread_id, seq: 7 },

@@ -203,6 +203,16 @@ pub fn clear(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()>
     Ok(())
 }
 
+/// Takes out any pending `rewind_to` commands for a Thread whose pending Rewind cut is already
+/// persisted on its Harness session, so a newly launched process isn't asked to exit again.
+pub fn remove_rewinds(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "DELETE FROM outbox WHERE thread_id = ?1 AND body ->> '$.type' = 'rewind_to'",
+    )?
+    .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
 /// Settles the Thread's outbox once its process has ended: takes out everything but what
 /// `keep` leaves for the next process, and returns the ids of that.
 ///

@@ -66,8 +66,13 @@ pub struct CliOptions {
     pub replay_user_messages: bool,
     /// Optional `--mode` flag passed for pi (currently `"rpc"`).
     pub mode: Option<String>,
-    /// Optional `--fork <parent>` parent session id passed for pi.
+    /// Optional `--fork <parent>` parent session id passed for pi, or `--resume <parent>`
+    /// paired with `--fork-session` for Claude.
     pub fork_from: Option<String>,
+    /// Whether Claude's `--fork-session` flag was passed alongside `--resume <parent>`.
+    pub fork_session: bool,
+    /// Optional `--resume-session-at <anchor>` cut passed for Claude native Fork or Rewind.
+    pub resume_session_at: Option<String>,
     /// Optional `--mcp-config <path-or-inline-json>` value.
     pub mcp_config: Option<String>,
     /// The model from `--model`, which decides only which model options are offered.
@@ -154,6 +159,15 @@ impl CliOptions {
                 opts.replay_user_messages = true;
             } else if arg == "--sign-in" {
                 opts.sign_in = true;
+            } else if arg == "--fork-session" {
+                opts.fork_session = true;
+            } else if let Some(val) = take_opt(&args, &mut i, "--resume-session-at")? {
+                if val.is_empty() {
+                    return Err(ConfigError::InvalidArgs(
+                        "--resume-session-at requires a non-empty value".to_owned(),
+                    ));
+                }
+                opts.resume_session_at = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--scenario")? {
                 opts.scenario_path = Some(PathBuf::from(val));
             } else if let Some(val) = take_opt(&args, &mut i, "--scenario-json")? {
@@ -232,20 +246,38 @@ impl CliOptions {
             i += 1;
         }
 
-        opts.session_flag = match (new_session_id, resume_session_id, &opts.fork_from) {
-            (Some(_), Some(_), _) => {
+        opts.session_flag = if opts.fork_session {
+            if opts.fork_from.is_some() {
                 return Err(ConfigError::InvalidArgs(
-                    "--session-id and --resume/--session cannot be combined".to_owned(),
+                    "--fork and --fork-session cannot be combined".to_owned(),
                 ));
             }
-            (_, Some(_), Some(_)) => {
+            let Some(parent) = resume_session_id else {
                 return Err(ConfigError::InvalidArgs(
-                    "--fork and --resume/--session cannot be combined".to_owned(),
+                    "--fork-session requires --resume <parent>".to_owned(),
                 ));
+            };
+            opts.fork_from = Some(parent);
+            match new_session_id {
+                Some(session_id) => SessionFlag::New { session_id },
+                None => SessionFlag::Unspecified,
             }
-            (Some(session_id), None, _) => SessionFlag::New { session_id },
-            (None, Some(session_id), _) => SessionFlag::Resume { session_id },
-            (None, None, _) => SessionFlag::Unspecified,
+        } else {
+            match (new_session_id, resume_session_id, &opts.fork_from) {
+                (Some(_), Some(_), _) => {
+                    return Err(ConfigError::InvalidArgs(
+                        "--session-id and --resume/--session cannot be combined".to_owned(),
+                    ));
+                }
+                (_, Some(_), Some(_)) => {
+                    return Err(ConfigError::InvalidArgs(
+                        "--fork and --resume/--session cannot be combined".to_owned(),
+                    ));
+                }
+                (Some(session_id), None, _) => SessionFlag::New { session_id },
+                (None, Some(session_id), _) => SessionFlag::Resume { session_id },
+                (None, None, _) => SessionFlag::Unspecified,
+            }
         };
 
         Ok(opts)
@@ -388,7 +420,6 @@ fn is_known_harness_value_flag(arg: &str) -> bool {
         "--permission-mode"
             | "--permission-prompt-tool"
             | "--permission-prompts"
-            | "--resume-session-at"
             | "--fallback-model"
             | "--effort"
             | "--thinking"
@@ -446,5 +477,43 @@ mod tests {
                 session_id: "00000000-0000-4000-8000-000000000001".to_owned(),
             }
         );
+        assert_eq!(
+            parsed.resume_session_at.as_deref(),
+            Some("00000000-0000-4000-8000-000000000002")
+        );
+    }
+
+    #[test]
+    fn accepts_claude_fork_session_flags_with_session_id_and_cut() {
+        let parsed = CliOptions::parse([
+            "--resume",
+            "00000000-0000-4000-8000-000000000001",
+            "--fork-session",
+            "--resume-session-at",
+            "00000000-0000-4000-8000-000000000002",
+            "--session-id",
+            "00000000-0000-4000-8000-000000000003",
+        ])
+        .expect("parse claude fork flags");
+        assert!(parsed.fork_session);
+        assert_eq!(
+            parsed.fork_from.as_deref(),
+            Some("00000000-0000-4000-8000-000000000001")
+        );
+        assert_eq!(
+            parsed.resume_session_at.as_deref(),
+            Some("00000000-0000-4000-8000-000000000002")
+        );
+        assert_eq!(
+            parsed.session_flag,
+            SessionFlag::New {
+                session_id: "00000000-0000-4000-8000-000000000003".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_fork_session_without_resume() {
+        assert!(CliOptions::parse(["--fork-session"]).is_err());
     }
 }

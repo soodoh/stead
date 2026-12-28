@@ -41,16 +41,20 @@ use crate::mapper::MappingState;
 use crate::profile::Profiles;
 use crate::{handoff, random};
 
+mod fork;
 pub mod index;
 mod messages;
 mod options;
 pub mod queue;
+mod rewind;
 pub mod stead_messages;
 mod stop;
 pub mod withdrawals;
 
+pub use fork::fork;
 pub use messages::{Withdrawal, interrupt_and_send, send, withdraw};
 pub use options::{NewThreadDefaults, rename_profile, set as set_options};
+pub use rewind::rewind;
 pub use stop::stop;
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
@@ -83,6 +87,9 @@ pub fn check(
                     options::check_for_new_thread(options, project_path, profiles).err()
                 })
         }
+        RequestBody::ThreadFork { title, .. } => title
+            .as_deref()
+            .and_then(|it| check_text(it, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle)),
         RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
         RequestBody::ThreadSend { text, .. }
         | RequestBody::ThreadInterruptAndSend { text, .. }

@@ -396,6 +396,13 @@ impl AcpAdapter {
         self.session_id.as_ref()
     }
 
+    /// Whether this live process currently knows a rewind cursor immediately after `anchor`.
+    pub fn can_rewind_to(&self, anchor: &Anchor) -> bool {
+        self.phase == Phase::Ready
+            && anchor.kind == AnchorKind::AcpMessageId
+            && self.cursors.rewind_after(&anchor.value).is_some()
+    }
+
     pub(crate) fn cwd(&self) -> &PathBuf {
         &self.cwd
     }

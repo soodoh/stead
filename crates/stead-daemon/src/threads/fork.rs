@@ -1,0 +1,452 @@
+//! Thread Fork: creates a new Thread at any kept, unscoped item in a parent Thread's log.
+//!
+//! The new Thread inherits its parent's workspace, profile, model, effort, model options, access
+//! level and plan mode. Its log starts with [`ItemKind::ForkOrigin`] followed by copies of the
+//! parent's kept items up to and including the fork point (with fresh item ids on session 0,
+//! preserving each copied item's Turn id on its create entry and closing any unclosed Turn so the
+//! Fork starts idle).
+//!
+//! When the parent's Harness session at the fork point can be forked natively, copied items from
+//! that session keep their anchors and session 0 records [`SessionStart::Fork`]; otherwise all
+//! anchors are stripped and session 0 starts with a [`HandoffReason::Fork`] Handoff.
+
+use stead_harness::catalogue::Protocol;
+use stead_harness::{Anchor, AnchorKind, Capability, NativeSessionId};
+use stead_protocol::Timestamp;
+use stead_protocol::request::{ErrorCode, Outcome, ResponseBody};
+use stead_protocol::thread::{Thread, ThreadParent, ThreadState};
+use stead_protocol::thread_log::{
+    ApprovalAnswer, ApprovalDecision, EntryBody, HandoffReason, InterruptReason, Item, ItemId,
+    ItemKind, ItemStatus, Origin, QuestionAnswer, Resolution, ThreadId, TurnId, TurnOutcome,
+};
+
+use super::{add_item, fresh_id, index, refuse, unknown_thread};
+use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
+use crate::database::thread_log::{self, NewEntry};
+use crate::database::{WriteTx, threads};
+use crate::handoff;
+use crate::harnesses::adapter;
+use crate::profile::{ContinuationKey, Profiles};
+
+/// Answers a `thread_fork` request that passed [`super::check`].
+pub fn fork(
+    tx: &mut WriteTx<'_>,
+    parent_id: &ThreadId,
+    item_id: &ItemId,
+    title: Option<String>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let Some(parent) = threads::get(tx, parent_id)? else {
+        return Ok(unknown_thread());
+    };
+    let Some((_, parent_items)) = thread_log::snapshot(tx, parent_id)? else {
+        return Ok(unknown_thread());
+    };
+    let slice = parent_items.as_slice();
+    let Some(fork_pos) = slice.iter().position(|item| item.id == *item_id) else {
+        return Ok(refuse(
+            ErrorCode::UnknownItem,
+            "there is no such item in the Thread log",
+        ));
+    };
+    let fork_item = &slice[fork_pos];
+    if fork_item.rewound_by.is_some() {
+        return Ok(refuse(
+            ErrorCode::InvalidItem,
+            "cannot fork at a rewound item",
+        ));
+    }
+    if fork_item.scope.is_some() {
+        return Ok(refuse(
+            ErrorCode::InvalidItem,
+            "cannot fork at a Subagent item",
+        ));
+    }
+    if is_waiting_user_message(fork_item) {
+        return Ok(refuse(
+            ErrorCode::ThreadWorking,
+            "cannot fork at a message that is still waiting for a Turn",
+        ));
+    }
+
+    let parent_session = harness_sessions::get(tx, parent_id, fork_item.session_index)?;
+    let native_plan = plan_native_fork(&parent, parent_session.as_ref(), slice, fork_pos, profiles);
+    let inherited_model_options = harness_sessions::current_optional(tx, parent_id)?
+        .and_then(|session| session.model_options)
+        .or_else(|| parent_session.and_then(|session| session.model_options));
+
+    let mut thread = Thread {
+        id: ThreadId::new(fresh_id(now)?.to_string()),
+        project_id: parent.project_id.clone(),
+        cwd: parent.cwd.clone(),
+        title,
+        state: ThreadState::Idle,
+        profile: parent.profile.clone(),
+        model: parent.model.clone(),
+        effort: parent.effort.clone(),
+        model_options: parent.model_options.clone(),
+        access_level: parent.access_level,
+        plan_mode: parent.plan_mode,
+        parent: Some(Box::new(ThreadParent::Fork {
+            thread_id: parent.id.clone(),
+            item_id: item_id.clone(),
+        })),
+    };
+    threads::create(tx, &thread, now)?;
+    threads::touch_activity(tx, &thread.id, now)?;
+    threads::set_state(tx, &thread.id, ThreadState::Idle)?;
+    thread.state = threads::state(tx, &thread.id)?.unwrap_or(thread.state);
+
+    let (start, continuation_key) = match &native_plan {
+        Some(plan) => (
+            SessionStart::Fork {
+                parent_session_id: plan.parent_session_id.clone(),
+                at: plan.at.clone(),
+            },
+            Some(&plan.continuation_key),
+        ),
+        None => (
+            SessionStart::Handoff {
+                reason: HandoffReason::Fork,
+            },
+            None,
+        ),
+    };
+    harness_sessions::create_first_fork(
+        tx,
+        &thread.id,
+        start,
+        continuation_key,
+        inherited_model_options.as_ref(),
+        None,
+    )?;
+
+    add_item(
+        tx,
+        &thread.id,
+        0,
+        ItemKind::ForkOrigin {
+            parent_thread_id: parent.id.clone(),
+            parent_item_id: item_id.clone(),
+        },
+        now,
+    )?;
+
+    let fork_session_index = fork_item.session_index;
+    let keep_anchors = native_plan.is_some();
+    let mut open_turn: Option<TurnId> = None;
+    let mut last_copied_seq = 0_u64;
+
+    for orig in &slice[..=fork_pos] {
+        if orig.rewound_by.is_some()
+            || is_waiting_user_message(orig)
+            || matches!(
+                orig.kind,
+                ItemKind::ForkOrigin { .. } | ItemKind::Rewind { .. } | ItemKind::Handoff { .. }
+            )
+        {
+            continue;
+        }
+        if orig.scope.is_none() {
+            match &orig.kind {
+                ItemKind::TurnStarted { .. } => open_turn = orig.turn_id.clone(),
+                ItemKind::TurnFinished { .. } => open_turn = None,
+                _ => {}
+            }
+        }
+        let anchor =
+            (keep_anchors && orig.scope.is_none() && orig.session_index == fork_session_index)
+                .then(|| orig.anchor.clone())
+                .flatten();
+        let (kind, resolution) = settle_copied_item(orig);
+        let copied = Item {
+            id: ItemId::new(fresh_id(now)?.to_string()),
+            // `fold` sets `Item.turn_id` from `Entry.turn_id` and ignores one inside `Create`.
+            turn_id: None,
+            scope: orig.scope.clone(),
+            session_index: 0,
+            anchor,
+            origin: orig.origin,
+            rewound_by: None,
+            resolution,
+            kind,
+        };
+        let entry = thread_log::append(
+            tx,
+            &thread.id,
+            NewEntry {
+                timestamp: now,
+                turn_id: orig.turn_id.clone(),
+                body: EntryBody::Create { item: copied },
+            },
+        )?;
+        last_copied_seq = entry.seq;
+    }
+
+    if let Some(turn_id) = open_turn {
+        let outcome = slice[fork_pos + 1..]
+            .iter()
+            .find_map(|item| {
+                if item.rewound_by.is_some()
+                    || item.scope.is_some()
+                    || item.turn_id.as_ref() != Some(&turn_id)
+                {
+                    return None;
+                }
+                match item.kind {
+                    ItemKind::TurnFinished { outcome } => Some(outcome),
+                    _ => None,
+                }
+            })
+            .unwrap_or(TurnOutcome::Interrupted {
+                reason: InterruptReason::User,
+            });
+        let finished = Item {
+            id: ItemId::new(fresh_id(now)?.to_string()),
+            turn_id: None,
+            scope: None,
+            session_index: 0,
+            anchor: None,
+            origin: Origin::Live,
+            rewound_by: None,
+            resolution: None,
+            kind: ItemKind::TurnFinished { outcome },
+        };
+        thread_log::append(
+            tx,
+            &thread.id,
+            NewEntry {
+                timestamp: now,
+                turn_id: Some(turn_id),
+                body: EntryBody::Create { item: finished },
+            },
+        )?;
+    }
+
+    if let Some(plan) = &native_plan {
+        if plan.needs_anchor_translation && last_copied_seq > 0 {
+            harness_sessions::set_fork_anchor_limit(tx, &thread.id, Some(last_copied_seq))?;
+        }
+    } else {
+        handoff::record_fork_handoff(tx, &thread.id, now)?;
+    }
+
+    index::publish(tx, &thread.id, profiles, now)?;
+    Ok(Outcome::Result(ResponseBody::ThreadForked {
+        thread: Box::new(thread),
+    }))
+}
+
+/// How to launch a native Fork, when the parent session and Harness support it.
+struct NativeForkPlan {
+    parent_session_id: NativeSessionId,
+    at: Option<Anchor>,
+    continuation_key: ContinuationKey,
+    needs_anchor_translation: bool,
+}
+
+fn plan_native_fork(
+    parent: &Thread,
+    parent_session: Option<&HarnessSession>,
+    items: &[Item],
+    fork_pos: usize,
+    profiles: &Profiles,
+) -> Option<NativeForkPlan> {
+    let parent_session = parent_session?;
+    if !parent_session.resumable {
+        return None;
+    }
+    let parent_session_id = parent_session.native_id.clone()?;
+    let profile = profiles.find(&parent.profile).ok()?;
+    let key = profiles.continuation_key(&profile);
+    let key_matches = match &parent_session.continuation_key {
+        Some(own) => *own == key,
+        None => profiles.first_continuation_key() == key,
+    };
+    if !key_matches {
+        return None;
+    }
+    let (static_caps, _) = adapter::supported(profile.harness);
+    if !static_caps.supports(Capability::Fork) {
+        return None;
+    }
+    if parent_session
+        .capabilities
+        .as_ref()
+        .is_some_and(|live| !live.supports(Capability::Fork))
+    {
+        return None;
+    }
+
+    let session_index = items[fork_pos].session_index;
+    let at_tip = is_at_session_tip(items, fork_pos, session_index);
+    let (at, needs_anchor_translation) = match (profile.harness.id, profile.harness.protocol) {
+        ("agy", _) => {
+            if !at_tip {
+                return None;
+            }
+            (None, false)
+        }
+        (_, Protocol::Claude) => {
+            let anchor = resolve_anchor(items, fork_pos, session_index, AnchorKind::ClaudeUuid)?;
+            (Some(anchor), true)
+        }
+        (_, Protocol::Pi) => {
+            let anchor = resolve_anchor(items, fork_pos, session_index, AnchorKind::PiEntryId)?;
+            (Some(anchor), false)
+        }
+        (_, Protocol::Acp) => {
+            if let Some(anchor) =
+                resolve_anchor(items, fork_pos, session_index, AnchorKind::AcpMessageId)
+            {
+                (Some(anchor), false)
+            } else if at_tip {
+                (None, false)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    Some(NativeForkPlan {
+        parent_session_id,
+        at,
+        continuation_key: key,
+        needs_anchor_translation,
+    })
+}
+
+/// Resolves the Harness-native anchor for `items[target_pos]` within `session_index`.
+///
+/// If the target item carries its own anchor, that anchor is used directly. If the target is a
+/// non-conversation boundary or metadata item (such as `turn_finished` or `context_usage`), this
+/// walks backward over kept unscoped items in the same session without crossing any unanchored
+/// conversation item or `fresh_session` boundary.
+pub(super) fn resolve_anchor(
+    items: &[Item],
+    target_pos: usize,
+    session_index: u32,
+    kind: AnchorKind,
+) -> Option<Anchor> {
+    let target = &items[target_pos];
+    if let Some(anchor) = target.anchor.as_ref().filter(|a| !a.as_str().is_empty()) {
+        return make_anchor(kind, anchor.as_str());
+    }
+    if requires_own_anchor(&target.kind) {
+        return None;
+    }
+    for item in items[..target_pos].iter().rev() {
+        if item.rewound_by.is_some() || item.scope.is_some() {
+            continue;
+        }
+        if item.session_index != session_index || matches!(item.kind, ItemKind::FreshSession) {
+            break;
+        }
+        if let Some(anchor) = item.anchor.as_ref().filter(|a| !a.as_str().is_empty()) {
+            return make_anchor(kind, anchor.as_str());
+        }
+        if requires_own_anchor(&item.kind) {
+            return None;
+        }
+    }
+    None
+}
+
+fn make_anchor(kind: AnchorKind, value: &str) -> Option<Anchor> {
+    match kind {
+        AnchorKind::ClaudeUuid => Some(Anchor::claude_uuid(value)),
+        AnchorKind::PiEntryId => Some(Anchor::pi_entry_id(value)),
+        AnchorKind::AcpMessageId => Some(Anchor::acp_message_id(value)),
+        AnchorKind::AgyStepIndex => Some(Anchor::agy_step_index(value)),
+        _ => None,
+    }
+}
+
+/// Whether cutting at an earlier anchor would drop this item if it lacks its own anchor.
+fn requires_own_anchor(kind: &ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::UserMessage {
+            withdrawn: false,
+            ..
+        } | ItemKind::AssistantMessage { .. }
+            | ItemKind::Reasoning { .. }
+            | ItemKind::ToolCall { .. }
+            | ItemKind::FreshSession
+    )
+}
+
+/// Whether no kept unscoped conversation item exists in `session_index` after `pos`.
+fn is_at_session_tip(items: &[Item], pos: usize, session_index: u32) -> bool {
+    !items[pos + 1..].iter().any(|item| {
+        item.rewound_by.is_none()
+            && item.scope.is_none()
+            && item.session_index == session_index
+            && matches!(
+                item.kind,
+                ItemKind::UserMessage {
+                    withdrawn: false,
+                    ..
+                } | ItemKind::AssistantMessage { .. }
+                    | ItemKind::Reasoning { .. }
+                    | ItemKind::ToolCall { .. }
+                    | ItemKind::TurnStarted { .. }
+                    | ItemKind::TurnFinished { .. }
+                    | ItemKind::Plan { .. }
+                    | ItemKind::TodoList { .. }
+                    | ItemKind::SubagentStarted { .. }
+            )
+    })
+}
+
+/// Whether `item` is a live unscoped user message still waiting for a Turn to take it.
+fn is_waiting_user_message(item: &Item) -> bool {
+    item.origin == Origin::Live
+        && item.scope.is_none()
+        && item.turn_id.is_none()
+        && matches!(
+            item.kind,
+            ItemKind::UserMessage {
+                withdrawn: false,
+                ..
+            }
+        )
+}
+
+/// Returns a settled copy of `orig`'s kind and resolution so a Fork never inherits in-progress
+/// tool calls/subagents or unresolved approval requests/questions.
+fn settle_copied_item(orig: &Item) -> (ItemKind, Option<Resolution>) {
+    let mut kind = orig.kind.clone();
+    let mut resolution = orig.resolution.clone();
+    match &mut kind {
+        ItemKind::ToolCall { status, .. } | ItemKind::SubagentStarted { status, .. } => {
+            if matches!(status, ItemStatus::Pending | ItemStatus::InProgress) {
+                *status = ItemStatus::Stopped;
+            }
+        }
+        ItemKind::ApprovalRequest { .. } if resolution.is_none() => {
+            let answer = ApprovalAnswer {
+                decision: ApprovalDecision::Cancelled,
+                option_id: None,
+                message: None,
+            };
+            resolution = Some(Resolution {
+                answer: serde_json::to_value(answer).expect("cancelled approval serializes"),
+                device_id: None,
+                thread_id: None,
+            });
+        }
+        ItemKind::Question { .. } if resolution.is_none() => {
+            let answer = QuestionAnswer::Cancelled;
+            resolution = Some(Resolution {
+                answer: serde_json::to_value(answer).expect("cancelled question serializes"),
+                device_id: None,
+                thread_id: None,
+            });
+        }
+        _ => {}
+    }
+    (kind, resolution)
+}

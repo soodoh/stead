@@ -25,7 +25,7 @@ use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
 use crate::thread::{BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
 use crate::thread_log::{
-    ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, SubagentId, ThreadId,
+    ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, RewindId, SubagentId, ThreadId,
 };
 use crate::{Timestamp, UuidV7};
 
@@ -338,6 +338,41 @@ pub enum RequestBody {
         /// The Thread.
         thread_id: ThreadId,
     },
+    /// Forks a Thread at an item of its Thread log into a new Thread, starting with its parent's
+    /// profile, model, effort, model options, access level and plan mode. Steady answers
+    /// [`ResponseBody::ThreadForked`].
+    ///
+    /// The new Thread's log starts with [`ForkOrigin`](crate::thread_log::ItemKind::ForkOrigin),
+    /// followed by copies of the parent's kept items up to and including `item_id`. Where the
+    /// Harness can fork natively at that item's anchor, the new Thread starts with a native Fork
+    /// of that Harness session; otherwise the copies keep no anchors and the new session starts
+    /// with a Handoff.
+    ThreadFork {
+        /// The Thread to fork from.
+        thread_id: ThreadId,
+        /// The last item of the parent's Thread log that the Fork keeps.
+        item_id: ItemId,
+        /// The new Thread's title, if it gets one now: not blank, and at most [`MAX_TITLE_LEN`]
+        /// long.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Rewinds a Thread's conversation back to `target_item_id` without deleting history. Steady
+    /// writes a [`Rewind`](crate::thread_log::ItemKind::Rewind) marker and
+    /// [`MarkRewound`](crate::thread_log::Patch::MarkRewound) patches for every kept item after
+    /// `target_item_id`, rewinds the Harness natively where supported or starts a new session
+    /// with a Handoff otherwise, and answers [`ResponseBody::ThreadRewound`].
+    ///
+    /// A Thread that is working or has open requests is refused with [`ErrorCode::ThreadWorking`].
+    ThreadRewind {
+        /// The Thread to rewind.
+        thread_id: ThreadId,
+        /// The last item the Thread keeps.
+        target_item_id: ItemId,
+        /// What the Rewind takes back. Defaults to [`RewindMode::ConversationOnly`].
+        #[serde(default)]
+        mode: RewindMode,
+    },
     /// Says that the user has read a Thread's log as far as `seq`. Steady moves the Thread's
     /// read watermark, which every Device shares, up to it: never back, and never past the end
     /// of the log. It answers [`ResponseBody::ThreadMarkedRead`].
@@ -642,6 +677,8 @@ impl RequestBody {
             | Self::ThreadQueueSendNow { .. }
             | Self::ThreadSetOptions { .. }
             | Self::ThreadFreshSession { .. }
+            | Self::ThreadFork { .. }
+            | Self::ThreadRewind { .. }
             | Self::ThreadSetupRetry { .. }
             | Self::ThreadSetupContinue { .. }
             | Self::ThreadMarkRead { .. }
@@ -673,6 +710,17 @@ impl RequestBody {
             Self::TestIncrement => true,
         }
     }
+}
+
+/// What a [`RequestBody::ThreadRewind`] takes back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RewindMode {
+    /// Only the conversation: the working tree is left alone.
+    #[default]
+    ConversationOnly,
 }
 
 /// What becomes of a message that is sent while a Thread works.
@@ -904,6 +952,17 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ThreadFreshSession`].
     ThreadFreshSessionStarted,
+    /// The answer to [`RequestBody::ThreadFork`].
+    ThreadForked {
+        /// The new forked Thread.
+        // Boxed, so that not every response is as large as a Thread.
+        thread: Box<Thread>,
+    },
+    /// The answer to [`RequestBody::ThreadRewind`].
+    ThreadRewound {
+        /// The id of the Rewind marker written to the Thread log.
+        rewind_id: RewindId,
+    },
     /// The answer to [`RequestBody::ThreadSetupRetry`].
     ThreadSetupRetried,
     /// The answer to [`RequestBody::ThreadSetupContinue`].
@@ -1059,13 +1118,18 @@ pub enum ErrorCode {
     /// `terminal_resize` one that isn't a Terminal's, or a `thread_log_page` one that isn't a
     /// Thread log's.
     UnknownSubscription,
-    /// A `thread_log_page` names an item that isn't in the Thread log, as far as the
-    /// subscription has been sent it.
+    /// A `thread_log_page`, `thread_fork` or `thread_rewind` names an item that isn't in the
+    /// Thread log (or, for `thread_log_page`, as far as the subscription has been sent it).
     UnknownItem,
+    /// A `thread_fork` or `thread_rewind` names an item that exists in the Thread log but cannot
+    /// be used as a fork point or rewind target, such as one that was already rewound or belongs
+    /// to a Subagent scope.
+    InvalidItem,
     /// A `thread_create` or `terminal_open` has a `cwd` that isn't an absolute path to a
     /// directory.
     InvalidCwd,
-    /// A `thread_create` has a title that is blank or longer than [`MAX_TITLE_LEN`].
+    /// A `thread_create` or `thread_fork` has a title that is blank or longer than
+    /// [`MAX_TITLE_LEN`].
     InvalidTitle,
     /// A message to a Thread has a text that is blank or longer than [`MAX_MESSAGE_LEN`].
     InvalidMessage,
@@ -1083,7 +1147,8 @@ pub enum ErrorCode {
     UnknownQueuedMessage,
     /// A `thread_message_withdraw` names an item that is no message to the Thread's agent.
     UnknownMessage,
-    /// A `thread_fresh_session` names a Thread that is working.
+    /// A `thread_fresh_session`, `thread_rewind` or `thread_fork` (at an unread waiting message)
+    /// names a Thread that is working.
     ThreadWorking,
     /// A `thread_create` or `thread_set_options` comes to a Harness profile that can't run a
     /// Thread: it is turned off, its Harness is none that Stead knows, or its binary isn't there.

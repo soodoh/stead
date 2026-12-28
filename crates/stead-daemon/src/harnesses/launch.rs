@@ -123,6 +123,8 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                     return Ok(Claim::Aborted);
                 }
                 if current.index != expected_session.index
+                    || current.start != expected_session.start
+                    || current.resumable != expected_session.resumable
                     || current.native_id != expected_session.native_id
                     || current.last_anchor != expected_session.last_anchor
                     || current.pending_rewind != expected_session.pending_rewind
@@ -232,6 +234,8 @@ fn give_up(
 /// transaction before claiming the process slot.
 struct ExpectedSession {
     index: u32,
+    start: Option<SessionStart>,
+    resumable: bool,
     native_id: Option<NativeSessionId>,
     last_anchor: Option<Anchor>,
     pending_rewind: Option<Anchor>,
@@ -283,6 +287,8 @@ fn prepare(
     let continuation_key = profiles.continuation_key(&profile);
     let must_recover = if session.resumable {
         !can_resume(&session, &continuation_key, &profiles)
+    } else if matches!(session.start, Some(SessionStart::Fork { .. })) {
+        !can_fork(&session, &continuation_key, profile.harness, &profiles)
     } else if session.continuation_key.is_some()
         && !can_resume(&session, &continuation_key, &profiles)
     {
@@ -294,15 +300,22 @@ fn prepare(
         false
     };
     if must_recover {
+        let is_fork = matches!(session.start, Some(SessionStart::Fork { .. }));
         let (thread_id, now) = (thread_id.clone(), (context.clock)());
         session = context.database.write(move |tx| {
-            handoff::start_session(tx, &thread_id, HandoffReason::Recovery, now)?;
+            if is_fork {
+                handoff::start_fork_fallback(tx, &thread_id, now)?;
+            } else {
+                handoff::start_session(tx, &thread_id, HandoffReason::Recovery, now)?;
+            }
             harness_sessions::current(tx, &thread_id)
         })?;
     }
     let protocol = profile.harness.protocol;
     let expected_session = ExpectedSession {
         index: session.index,
+        start: session.start.clone(),
+        resumable: session.resumable,
         native_id: session.native_id.clone(),
         last_anchor: session.last_anchor.clone(),
         pending_rewind: session.pending_rewind.clone(),
@@ -373,14 +386,53 @@ fn prepare(
             }
         }
         Some((parent_cursor, children, known_subagents, subagent_parents))
+    } else if profile.harness.id == "agy"
+        && !session.resumable
+        && let Some(SessionStart::Fork {
+            parent_session_id, ..
+        }) = &session.start
+    {
+        let session_index = session.index;
+        let (parent_from_log, _) = context.database.read(|connection| {
+            thread_log::agy_step_cursors(connection, thread_id, session_index, &BTreeMap::new())
+        })?;
+        let reader = AgyReader::new(continuation_key.home_dir.join(agy::DATA_DIR));
+        let parent_disk_step = match reader.last_step_anchor(parent_session_id) {
+            Ok(anchor) => anchor,
+            Err(
+                ReaderError::SessionNotFound(_)
+                | ReaderError::Flagged(FlagReason::MissingTranscript),
+            ) => None,
+            Err(error) => {
+                tracing::debug!(
+                    %thread_id,
+                    parent = %parent_session_id,
+                    %error,
+                    "cannot read agy parent transcript last step on fork"
+                );
+                None
+            }
+        };
+        let parent_cursor = max_agy_step_anchor([parent_from_log, parent_disk_step]);
+        Some((parent_cursor, BTreeMap::new(), Vec::new(), Vec::new()))
     } else {
         None
     };
     let known = ModelOptions::of(profile.harness, session.model_options.as_ref());
     let awaits_options = known.declares_speed();
     let options_at_launch = known.at_launch(&thread);
-    let session = match session.native_id {
-        Some(session_id) if session.resumable => HeadlessSession::Resume { session_id },
+    let session = match (&session.native_id, session.resumable, &session.start) {
+        (Some(session_id), true, _) => HeadlessSession::Resume {
+            session_id: session_id.clone(),
+        },
+        (
+            _,
+            false,
+            Some(SessionStart::Fork {
+                parent_session_id,
+                at,
+            }),
+        ) => adapter::fork_session(protocol, parent_session_id.clone(), at.clone())?,
         // The Harness may have kept the id of a session it never started a Turn in, and
         // would refuse to start another with it.
         _ => adapter::new_session(protocol)?,
@@ -489,6 +541,26 @@ fn max_agy_step_anchor(anchors: impl IntoIterator<Item = Option<Anchor>>) -> Opt
         .filter_map(|anchor| anchor.value.parse::<u64>().ok().map(|step| (step, anchor)))
         .max_by_key(|(step, _)| *step)
         .map(|(_, anchor)| anchor)
+}
+
+/// Whether a process launched with this Continuation key can natively fork the pending Fork
+/// session.
+fn can_fork(
+    session: &HarnessSession,
+    key: &ContinuationKey,
+    harness: &'static Harness,
+    profiles: &Profiles,
+) -> bool {
+    let (static_caps, _) = adapter::supported(harness);
+    static_caps.supports(Capability::Fork)
+        && session
+            .capabilities
+            .as_ref()
+            .is_none_or(|it| it.supports(Capability::Fork))
+        && match &session.continuation_key {
+            Some(own) => own == key,
+            None => profiles.first_continuation_key() == *key,
+        }
 }
 
 /// Whether a process launched with this Continuation key can go on with the session. It can't

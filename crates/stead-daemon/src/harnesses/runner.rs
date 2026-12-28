@@ -31,10 +31,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use stead_harness::agy::{self, AgyReader};
+use stead_harness::claude::ClaudeReader;
 use stead_harness::reader::ReaderError;
 use stead_harness::{
     AdapterOutput, ClockTick, Command, CommandBody, CommandId, Event, EventKind, ExitRequest,
-    StateBlob,
+    StateBlob, SwitchCause,
 };
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -45,9 +46,10 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::adapter::HarnessAdapter;
 use super::catch_up;
-use super::ingest::{self, Batch, PendingRewindChange, ProcessEnd};
+use super::ingest::{self, Batch, ForkAnchorTranslation, PendingRewindChange, ProcessEnd};
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, incompatible, launch};
+use crate::database::harness_sessions::SessionStart;
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
 use crate::database::{
@@ -394,9 +396,9 @@ impl Runner {
         let profiles = self.context.profiles.current();
         let mut batch = process.digest(records, Vec::new(), now, None)?;
         batch.end.get_or_insert(end);
-        self.context
-            .database
-            .write(move |tx| ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now))?;
+        self.context.database.write(move |tx| {
+            ingest::apply(tx, &thread_id, &holder_id, &batch, None, &profiles, now)
+        })?;
         remove_files(&holder.paths)?;
         Ok(Attempt::Done)
     }
@@ -697,6 +699,7 @@ impl Runner {
         {
             return Ok(IngestOutcome::Committed);
         }
+        let fork_translation = self.resolve_fork_anchor_translation(&batch)?;
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
         let (outcome, changes) = database.write_unpublished(move |tx| {
             apply_batch(
@@ -706,6 +709,7 @@ impl Runner {
                 &current_profiles,
                 &delivers,
                 batch,
+                fork_translation.as_ref(),
                 now,
             )
         })?;
@@ -747,6 +751,87 @@ impl Runner {
             process.end(writer, force, ProcessEnd::Exited);
         }
         Ok(IngestOutcome::Committed)
+    }
+
+    /// Reads Claude's forked transcript outside the write lock to compute any anchor translation
+    /// map for a native Claude Fork once its first Turn starts or finishes.
+    fn resolve_fork_anchor_translation(
+        &self,
+        batch: &Batch,
+    ) -> Result<Option<ForkAnchorTranslation>, Error> {
+        let has_turn_start = batch
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnStarted { .. }));
+        let has_turn_finish = batch
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnFinished { .. }));
+        if !batch.saves_session && !has_turn_start && !has_turn_finish {
+            return Ok(None);
+        }
+        let pending = self.context.database.read(|connection| {
+            let Some(session) = harness_sessions::current_optional(connection, &self.thread_id)?
+            else {
+                return Ok(None);
+            };
+            let Some(limit) = session.fork_anchor_limit else {
+                return Ok(None);
+            };
+            let Some(SessionStart::Fork {
+                parent_session_id, ..
+            }) = session.start
+            else {
+                return Ok(None);
+            };
+            let Some(key) = session.continuation_key.filter(|k| k.harness == "claude") else {
+                return Ok(None);
+            };
+            Ok(Some((limit, parent_session_id, session.native_id, key)))
+        })?;
+        let Some((limit, parent_session_id, stored_native_id, key)) = pending else {
+            return Ok(None);
+        };
+        let native_id = batch
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::SessionSwitched {
+                    to,
+                    cause: SwitchCause::Fork,
+                    ..
+                } => Some(to.clone()),
+                EventKind::SessionStarted { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            })
+            .or(stored_native_id);
+        let Some(native_id) = native_id else {
+            return Ok(None);
+        };
+        let reader = ClaudeReader::new(&key.home_dir);
+        match reader.fork_anchor_map(&parent_session_id, &native_id) {
+            Ok(map) => Ok(Some(ForkAnchorTranslation {
+                limit,
+                map,
+                clear_limit: true,
+            })),
+            Err(ReaderError::SessionNotFound(_)) if !has_turn_finish => Ok(None),
+            Err(error) => {
+                tracing::debug!(
+                    thread_id = %self.thread_id,
+                    parent = %parent_session_id,
+                    forked = %native_id,
+                    %error,
+                    "cannot read Claude fork anchor translation map"
+                );
+                Ok(has_turn_finish.then(|| ForkAnchorTranslation {
+                    limit,
+                    map: std::collections::BTreeMap::new(),
+                    clear_limit: true,
+                }))
+            }
+        }
     }
 
     fn encode_tools_cache(&self) -> Result<Option<Vec<u8>>, Error> {
@@ -961,6 +1046,10 @@ fn is_message(command: &Command) -> bool {
 
 /// Commits `batch` in `tx`, or aborts when it `delivers` a prompt and the current session process
 /// is no longer eligible to receive one, or when a message it delivers was taken back.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transaction helper receives the runner's batch context directly"
+)]
 fn apply_batch(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -968,6 +1057,7 @@ fn apply_batch(
     profiles: &Profiles,
     delivers: &Delivers,
     mut batch: Batch,
+    fork_translation: Option<&ForkAnchorTranslation>,
     now: Timestamp,
 ) -> rusqlite::Result<IngestTx> {
     if !outbox::has_all(tx, &delivers.messages)? {
@@ -1003,7 +1093,15 @@ fn apply_batch(
         // before its process is gone.
         batch.inputs.clear();
     }
-    ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
+    ingest::apply(
+        tx,
+        thread_id,
+        holder_id,
+        &batch,
+        fork_translation,
+        profiles,
+        now,
+    )?;
     Ok(IngestTx::Committed(Box::new(batch)))
 }
 
@@ -1433,6 +1531,23 @@ impl Process {
         }
 
         self.drain_outputs(now, &mut events, &mut inputs, &mut exit_request)?;
+        if let Some(reader) = agy_reader
+            && self.adapter.is_agy()
+        {
+            // When agy finishes opening a native Fork, advance the parent cursor past any
+            // copied parent steps before the first child-work poll reads the new transcript.
+            for event in &events {
+                if let EventKind::SessionSwitched {
+                    to,
+                    cause: SwitchCause::Fork,
+                    ..
+                } = &event.kind
+                    && let Ok(Some(anchor)) = reader.last_step_anchor(to)
+                {
+                    self.adapter.advance_agy_parent_cursor(anchor);
+                }
+            }
+        }
         if !polled_agy
             && let Some(reader) = agy_reader
             && self.adapter.is_agy()
@@ -1652,7 +1767,11 @@ mod tests {
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
                 let delivers = Delivers::of(std::slice::from_ref(&prompt));
-                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
+                move |tx| {
+                    apply_batch(
+                        tx, &thread_id, &holder_id, &profiles, &delivers, batch, None, now,
+                    )
+                }
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
@@ -1680,7 +1799,11 @@ mod tests {
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
                 let delivers = Delivers::of(std::slice::from_ref(&prompt));
-                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
+                move |tx| {
+                    apply_batch(
+                        tx, &thread_id, &holder_id, &profiles, &delivers, batch, None, now,
+                    )
+                }
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(_)));
@@ -1702,7 +1825,11 @@ mod tests {
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
                 let delivers = Delivers::of(std::slice::from_ref(&prompt));
-                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
+                move |tx| {
+                    apply_batch(
+                        tx, &thread_id, &holder_id, &profiles, &delivers, batch, None, now,
+                    )
+                }
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Aborted(ref s) if *s == saved_adapter));
@@ -1722,7 +1849,11 @@ mod tests {
                 let holder_id = holder_id.clone();
                 let profiles = profile_source.current();
                 let delivers = Delivers::of(std::slice::from_ref(&prompt));
-                move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
+                move |tx| {
+                    apply_batch(
+                        tx, &thread_id, &holder_id, &profiles, &delivers, batch, None, now,
+                    )
+                }
             })
             .unwrap();
         assert!(matches!(outcome, IngestTx::Committed(_)));
@@ -2029,6 +2160,7 @@ mod tests {
                     &profiles,
                     &Delivers::default(),
                     batch1,
+                    None,
                     now,
                 )?;
                 Ok(())
@@ -2138,6 +2270,7 @@ mod tests {
                     &profiles,
                     &Delivers::default(),
                     exit_batch,
+                    None,
                     now,
                 )?;
                 Ok(())

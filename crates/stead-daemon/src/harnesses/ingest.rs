@@ -3,19 +3,23 @@
 //! session state, the Thread's Environment index record, how far the spool has been read, and
 //! the outbox. So wherever Steady stops, the next one goes on from exactly there.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use stead_harness::catalogue;
 use stead_harness::{
-    Anchor, Capability, Command, CommandBody, CommandId, Event, EventKind, ExitRequest, StateBlob,
-    SwitchCause,
+    Anchor, Capability, Command, CommandBody, CommandId, Event, EventKind, ExitRequest,
+    NoticeLevel, StateBlob, SwitchCause,
 };
 use stead_holder::paths::HolderId;
 use stead_holder::spool::{LinkId, Seq};
-use stead_protocol::thread_log::{InterruptReason, ItemId, ThreadId, TurnOutcome};
+use stead_protocol::thread_log::{
+    EntryBody, HandoffReason, HarnessAnchor, InterruptReason, ItemId, Patch, ThreadId, TurnOutcome,
+};
 use stead_protocol::{Timestamp, Ulid};
 
 use super::{Context, adapter, recovery};
+use crate::database::harness_sessions::SessionStart;
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
@@ -29,6 +33,16 @@ use crate::model_options::{Report, SetBackBy, Settled, Situation};
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
 use crate::{handoff, model_options, random};
+
+/// A Claude Fork anchor translation map computed outside the SQLite write lock.
+pub struct ForkAnchorTranslation {
+    /// The seq of the last copied item in the forked Thread's log.
+    pub limit: u64,
+    /// Mapping from parent `claude_uuid` anchor to forked `claude_uuid` anchor.
+    pub map: BTreeMap<Anchor, Anchor>,
+    /// Whether to clear `harness_sessions.fork_anchor_limit` once committed.
+    pub clear_limit: bool,
+}
 
 /// How a batch changed a session's pending Claude Rewind cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +110,7 @@ pub fn apply(
     thread_id: &ThreadId,
     holder_id: &HolderId,
     batch: &Batch,
+    fork_translation: Option<&ForkAnchorTranslation>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
@@ -109,6 +124,9 @@ pub fn apply(
     outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
+    if let Some(translation) = fork_translation {
+        apply_fork_anchor_translation(tx, thread_id, translation, now)?;
+    }
     record_events(
         tx,
         thread_id,
@@ -128,6 +146,56 @@ pub fn apply(
     }
     if let Some(end) = batch.end {
         settle(tx, thread_id, Some(holder_id), end, None, profiles, now)?;
+    }
+    Ok(())
+}
+
+/// Emits `set_anchor` patches for copied items of a native Claude Fork whose anchors remapped in
+/// the forked session's transcript, and clears `fork_anchor_limit` when done.
+fn apply_fork_anchor_translation(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    translation: &ForkAnchorTranslation,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some(session) = harness_sessions::current_optional(tx, thread_id)? else {
+        return Ok(());
+    };
+    if session.index != 0 || session.fork_anchor_limit != Some(translation.limit) {
+        return Ok(());
+    }
+    if !translation.map.is_empty() {
+        let items = thread_log::items_at(tx, thread_id, translation.limit)?;
+        for item in items.as_slice() {
+            if item.session_index != 0 || item.scope.is_some() {
+                continue;
+            }
+            let Some(old_anchor) = &item.anchor else {
+                continue;
+            };
+            let lookup = Anchor::claude_uuid(old_anchor.as_str());
+            if let Some(new_anchor) = translation.map.get(&lookup)
+                && new_anchor.value != old_anchor.as_str()
+            {
+                thread_log::append(
+                    tx,
+                    thread_id,
+                    NewEntry {
+                        timestamp: now,
+                        turn_id: None,
+                        body: EntryBody::Patch {
+                            item_id: item.id.clone(),
+                            patch: Patch::SetAnchor {
+                                anchor: HarnessAnchor::new(new_anchor.value.clone()),
+                            },
+                        },
+                    },
+                )?;
+            }
+        }
+    }
+    if translation.clear_limit {
+        harness_sessions::set_fork_anchor_limit(tx, thread_id, None)?;
     }
     Ok(())
 }
@@ -181,6 +249,20 @@ pub fn record_events(
             && let Some(anchor) = &event.anchor
         {
             harness_sessions::advance_last_anchor(tx, thread_id, anchor)?;
+        }
+        if event.scope.is_none() && is_rewind_refusal_notice(&event.kind) {
+            threads::set_next_session(
+                tx,
+                thread_id,
+                Some(SessionStart::Handoff {
+                    reason: HandoffReason::Rewind,
+                }),
+            )?;
+            if harness_sessions::current(tx, thread_id)?.process.is_some() {
+                tx.wake_harness(thread_id);
+            } else {
+                handoff::start_next_session(tx, thread_id, now)?;
+            }
         }
     }
     ids.check()?;
@@ -497,7 +579,8 @@ fn settle(
         ProcessEnd::NeverStarted => (HolderState::Lost, Keep::Nothing, TurnOutcome::Failed),
     };
     let can_go_on = state.can_go_on();
-    let (keep, outcome) = if state.is_stopping() && end != ProcessEnd::NeverStarted {
+    let was_stopping = state.is_stopping();
+    let (keep, outcome) = if was_stopping && end != ProcessEnd::NeverStarted {
         // However it ended, the user wanted it to. What was in its outbox then is gone already.
         (Keep::Everything, interrupted(InterruptReason::User))
     } else {
@@ -510,6 +593,10 @@ fn settle(
     for command_id in state.withdrawing() {
         // Nobody is left to say that it was read, and the user wants it back.
         outbox::remove(tx, command_id)?;
+    }
+    let current_session = harness_sessions::current(tx, thread_id)?;
+    if current_session.pending_rewind.is_some() {
+        outbox::remove_rewinds(tx, thread_id)?;
     }
     let kept = outbox::settle(tx, thread_id, keep)?;
     let given_up: Vec<ItemId> = state.given_up(&kept).cloned().collect();
@@ -528,6 +615,14 @@ fn settle(
     append(tx, thread_id, mapped.entries, now)?;
     apply_updates(tx, thread_id, mapped.updates, now)?;
     save(tx, thread_id, &mapped.state)?;
+    if matches!(current_session.start, Some(SessionStart::Fork { .. }))
+        && !current_session.resumable
+        && end == ProcessEnd::Exited
+        && !was_stopping
+        && threads::next_session(tx, thread_id)?.is_none()
+    {
+        handoff::start_fork_fallback(tx, thread_id, now)?;
+    }
     handoff::start_next_session(tx, thread_id, now)?;
     if end == ProcessEnd::NeverStarted {
         // The queued messages would fail to start it too, one after another.
@@ -539,6 +634,25 @@ fn settle(
     }
     let state = harness_sessions::mapping(tx, thread_id)?;
     queue::advance(tx, thread_id, &state, profiles, now)
+}
+
+/// Whether an unscoped adapter notice reports that a live native Rewind failed or could not be
+/// applied, so Steady should fall back to a Rewind Handoff before the next Turn.
+fn is_rewind_refusal_notice(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::Notice {
+            level: NoticeLevel::Error,
+            text,
+        } => {
+            text.starts_with("pi couldn't rewind the session")
+                || text.contains("didn't rewind the session")
+        }
+        EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text,
+        } => text.contains("doesn't offer a way to rewind to that point"),
+        _ => false,
+    }
 }
 
 fn append(
