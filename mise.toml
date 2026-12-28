@@ -48,7 +48,7 @@ run = "bash scripts/check-skills-lock.sh"
 description = "Lint, format and typecheck checks (CI's Lint job)"
 depends = ["install"]
 # In `mise run check`, waits for `build:web` (which `check:test` depends on) so cargo never
-# compiles stead-daemon while packages/web/dist is deleted or half-written. Standalone
+# compiles stead-daemon while `build:web` is deleting or rewriting `packages/web/dist`. Standalone
 # `mise run check:lint`, including CI's Lint job, does not schedule `build:web`.
 wait_for = ["build:web"]
 run = [
