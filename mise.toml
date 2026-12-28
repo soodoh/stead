@@ -12,9 +12,15 @@ cargo-nextest = "0.9.154"
 cargo-deny = "0.22.3"
 
 # `mise run check` runs everything Linux PR CI runs. CI's jobs run these same tasks, so the
-# two can't drift apart.
+# two can't drift apart. It runs them with `--continue-on-error` so that one failure (such as a
+# flaky stress iteration) doesn't cancel the remaining checks, including `check:test-musl`, and
+# still exits non-zero if any check fails.
 [tasks.check]
 description = "Run every check Linux PR CI runs"
+run = "mise run --continue-on-error check:all"
+
+[tasks."check:all"]
+hide = true
 depends = ["check:skills", "check:lint", "check:test", "check:test-musl", "check:stress", "check:deny"]
 
 [tasks.install]
