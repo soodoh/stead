@@ -100,13 +100,6 @@ pub fn format_delegate_task_description_within(
     profiles: &[ProfileSummary],
     max_json_bytes: usize,
 ) -> String {
-    if profiles.is_empty() {
-        return format!("{DELEGATE_TASK_GUIDANCE}\n\nAvailable profiles: none.");
-    }
-
-    let header = format!("{DELEGATE_TASK_GUIDANCE}\n\nAvailable profiles:");
-    let lines: Vec<String> = profiles.iter().map(ProfileSummary::format_line).collect();
-
     let fits = |text: &str| {
         text.chars().count() <= MAX_DESCRIPTION_CHARS
             && serde_json::to_string(text)
@@ -114,6 +107,18 @@ pub fn format_delegate_task_description_within(
                 .len()
                 <= max_json_bytes
     };
+
+    if profiles.is_empty() {
+        let empty = format!("{DELEGATE_TASK_GUIDANCE}\n\nAvailable profiles: none.");
+        return if fits(&empty) {
+            empty
+        } else {
+            clamp_to_json_budget(&empty, max_json_bytes)
+        };
+    }
+
+    let header = format!("{DELEGATE_TASK_GUIDANCE}\n\nAvailable profiles:");
+    let lines: Vec<String> = profiles.iter().map(ProfileSummary::format_line).collect();
 
     let mut full = header.clone();
     for line in &lines {
@@ -138,7 +143,34 @@ pub fn format_delegate_task_description_within(
         truncated.push_str(line);
     }
     truncated.push_str(&footer);
-    truncated
+    if fits(&truncated) {
+        return truncated;
+    }
+
+    let compact = format!("More profiles: run `{PROFILES_CLI_COMMAND}`.");
+    if fits(&compact) {
+        return compact;
+    }
+    clamp_to_json_budget(&compact, max_json_bytes)
+}
+
+/// Keeps the longest valid UTF-8 prefix of `text` whose character count is at most
+/// [`MAX_DESCRIPTION_CHARS`] and whose JSON-encoded length (including enclosing quotes and
+/// escapes) is at most `max_json_bytes`.
+fn clamp_to_json_budget(text: &str, max_json_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars().take(MAX_DESCRIPTION_CHARS) {
+        out.push(ch);
+        if serde_json::to_string(&out)
+            .expect("string serializes")
+            .len()
+            > max_json_bytes
+        {
+            out.pop();
+            break;
+        }
+    }
+    out
 }
 
 /// Builds a [`ToolRegistry`] containing all ten v1 Stead MCP tools.
@@ -291,7 +323,7 @@ pub fn v1_registry() -> ToolRegistry {
             let is_follow_up = args
                 .get("taskId")
                 .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty());
+                .is_some_and(|id| !id.trim().is_empty());
             let creates_worktree =
                 args.get("isolation").and_then(Value::as_str) == Some("worktree");
             WriteIntent {

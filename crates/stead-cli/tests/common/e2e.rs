@@ -626,8 +626,8 @@ fn set_read_timeout(stream: &UnixStream, timeout: Duration) {
 fn connect_holder(socket: &Path) -> UnixStream {
     let mut stream = UnixStream::connect(socket).expect("connect to holder socket");
     set_read_timeout(&stream, PATIENCE);
-    // Hello: protocol_version = 0 (u32), role = Steady (0u8).
-    send_holder_frame(&mut stream, TAG_HELLO, &[0, 0, 0, 0, 0]);
+    // Hello: protocol_version = 1 (u32), role = Steady (0u8).
+    send_holder_frame(&mut stream, TAG_HELLO, &[0, 0, 0, 1, 0]);
     let mut len_buf = [0; 4];
     stream.read_exact(&mut len_buf).unwrap();
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -643,7 +643,7 @@ fn connect_holder(socket: &Path) -> UnixStream {
         frame[0]
     );
     let version = u32::from_be_bytes(frame[1..5].try_into().unwrap());
-    assert_eq!(version, 0, "expected holder protocol v0, got v{version}");
+    assert_eq!(version, 1, "expected holder protocol v1, got v{version}");
     stream
 }
 

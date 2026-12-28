@@ -626,8 +626,12 @@ done
     scratch.track(spawned.pid);
     client1.read_from(0).unwrap();
 
-    // Incompatible protocol version must be Rejected and must NOT kick client1.
+    // Incompatible protocol versions (both pre-v1 and future) must be Rejected and must NOT kick client1.
     for hello in [
+        ClientMessage::Hello {
+            protocol_version: 0,
+            role: Role::Steady,
+        },
         ClientMessage::Hello {
             protocol_version: 99,
             role: Role::Steady,

@@ -334,7 +334,8 @@ fn parse_tools_call(request: Value) -> Result<ParsedCall, Value> {
     })
 }
 
-fn tool_error_response(id: Value, reason: impl Into<String>) -> ServerMessage {
+/// Builds a JSON-RPC 2.0 MCP tool-error response for `id`, enforcing [`MAX_RESULT_BYTES`].
+pub fn tool_error_response(id: Value, reason: impl Into<String>) -> ServerMessage {
     let result = enforce_limit(ToolResult::error(reason), MAX_RESULT_BYTES);
     ServerMessage::ToolsCallResponse {
         response: json!({

@@ -326,7 +326,8 @@ pub fn cap_plan_mode(requested: Option<bool>, caller_plan_mode: bool) -> bool {
     caller_plan_mode || requested.unwrap_or(false)
 }
 
-fn access_rank(level: AccessLevel) -> u8 {
+/// How permissive an access level is, from most restricted (`0`) to unrestricted (`3`).
+pub fn access_rank(level: AccessLevel) -> u8 {
     match level {
         AccessLevel::Supervised => 0,
         AccessLevel::AutoAcceptEdits => 1,

@@ -1,8 +1,10 @@
-//! Holder protocol v0: the messages Steady and link shims exchange with a holder over its
+//! Holder protocol v1: the messages Steady and link shims exchange with a holder over its
 //! Unix socket, and their framing.
 //!
 //! The protocol is versioned apart from the [spool](crate::spool) format. Until the end of
-//! M2 a new version may break v0. From then on, v0 changes only additively.
+//! M2 a new version may break earlier versions (v1 adds [`ClientMessage::LinkBroadcast`], tag
+//! 10, so pre-v1 holders reject v1 in the handshake instead of receiving an unknown tag). From
+//! then on, the protocol changes only additively.
 //!
 //! # Framing
 //!
@@ -135,7 +137,7 @@ pub use stead_vt::{ColourScheme, Palette, Rgb};
 use crate::spool::{CommandId, LinkId, Record, Seq, SpooledRecord};
 
 /// The holder protocol version this build speaks.
-pub const PROTOCOL_VERSION: u32 = 0;
+pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The largest frame the protocol carries: 16 MiB, counting the tag and the body.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;

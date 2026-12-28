@@ -239,44 +239,54 @@ impl ToolRegistry {
     }
 
     /// Builds the MCP `Tool` entries visible to a Thread of `origin` for the given `profiles`,
-    /// budgeting dynamic descriptions so the serialized `tools/list` stays within
-    /// [`MAX_TOOLS_LIST_BYTES`].
+    /// budgeting dynamic descriptions of upfront (`always_load`) tools so the serialized upfront
+    /// subset stays within [`MAX_TOOLS_LIST_BYTES`]. Deferred tools (`always_load == false`) are
+    /// excluded from the upfront 8 KB budget and remain bounded only by [`MAX_DESCRIPTION_CHARS`].
     pub fn tools_for(&self, origin: ThreadOrigin, profiles: &[ProfileSummary]) -> Vec<Value> {
         let visible: Vec<&ToolDefinition> = self
             .tools
             .iter()
             .filter(|tool| tool.is_visible_to(origin))
             .collect();
-        let dynamic_count = visible
+        let upfront_dynamic_count = visible
             .iter()
-            .filter(|tool| matches!(tool.description, DescriptionSource::Dynamic(_)))
+            .filter(|tool| {
+                tool.always_load && matches!(tool.description, DescriptionSource::Dynamic(_))
+            })
             .count();
-        if dynamic_count == 0 {
+        if upfront_dynamic_count == 0 {
             return visible
                 .into_iter()
                 .map(|tool| tool.to_mcp_tool(profiles))
                 .collect();
         }
 
-        // Measure the exact serialized overhead with empty placeholders for dynamic descriptions.
-        let skeleton: Vec<Value> = visible
+        // Measure the exact serialized overhead of upfront tools with empty placeholders for
+        // their dynamic descriptions so deferred group tools never starve upfront tools.
+        let upfront_skeleton: Vec<Value> = visible
             .iter()
+            .filter(|tool| tool.always_load)
             .map(|tool| match &tool.description {
                 DescriptionSource::Static(text) => tool.to_mcp_tool_with_description(text.clone()),
                 DescriptionSource::Dynamic(_) => tool.to_mcp_tool_with_description(String::new()),
             })
             .collect();
-        let skeleton_bytes = serde_json::to_vec(&json!({ "tools": skeleton }))
+        let skeleton_bytes = serde_json::to_vec(&json!({ "tools": upfront_skeleton }))
             .expect("tools/list serializes")
             .len();
         // Each dynamic placeholder occupies `""` (2 bytes) in `skeleton_bytes`.
         let extra_budget = MAX_TOOLS_LIST_BYTES.saturating_sub(skeleton_bytes);
-        let per_dynamic_json_bytes = 2 + (extra_budget / dynamic_count);
+        let per_dynamic_json_bytes = 2 + (extra_budget / upfront_dynamic_count);
 
         visible
             .into_iter()
             .map(|tool| {
-                let description = tool.render_description_within(profiles, per_dynamic_json_bytes);
+                let max_json_bytes = if tool.always_load {
+                    per_dynamic_json_bytes
+                } else {
+                    usize::MAX
+                };
+                let description = tool.render_description_within(profiles, max_json_bytes);
                 tool.to_mcp_tool_with_description(description)
             })
             .collect()

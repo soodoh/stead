@@ -53,11 +53,10 @@ use crate::database::outbox::Input;
 use crate::database::{
     WriteTx, harness_sessions, holders, open_requests, outbox, projects, threads, worktrees,
 };
-use crate::mcp::link::{ServerMessage, ShimMessage, decode_shim_frame, encode_server_frame};
-use crate::mcp::policy::{CallerContext, ThreadOrigin};
-use crate::mcp::result::ToolResult;
+use crate::mcp::link::{ShimMessage, decode_shim_frame, encode_server_frame};
+use crate::mcp::policy::{self, CallerContext, ThreadOrigin};
 use crate::mcp::tools::ProfileSummary;
-use crate::mcp::{CallServices, IncomingCall};
+use crate::mcp::{CallServices, IncomingCall, tool_error_response};
 use crate::profile::Profiles;
 use crate::{handoff, random};
 
@@ -430,27 +429,9 @@ impl Runner {
     ) -> Result<Attempt, Error> {
         let database = &self.context.database;
         let mut mcp_workers = JoinOnDrop::new();
-        let thread_info = database.read(|connection| {
-            let Some(thread) = threads::get(connection, &self.thread_id)? else {
-                return Ok(None);
-            };
-            let project_path = thread
-                .project_id
-                .as_ref()
-                .map(|id| projects::get(connection, id))
-                .transpose()?
-                .flatten()
-                .map(|project| project.path);
-            Ok(Some((
-                ThreadOrigin::from_parent(thread.parent.as_deref()),
-                project_path,
-            )))
-        })?;
         let mut last_tools_cache = Vec::new();
         self.settings_dirty.swap(false, Ordering::AcqRel);
-        if let Some((origin, project_path)) = &thread_info
-            && let Some(encoded) = self.encode_tools_cache(*origin, project_path.as_deref())
-        {
+        if let Some(encoded) = self.encode_tools_cache()? {
             let _ = writer.broadcast_link(&encoded);
             last_tools_cache = encoded;
         }
@@ -479,11 +460,23 @@ impl Runner {
                 let end = ProcessEnd::HolderLost;
                 return self.give_up(process.holder_id, &process.socket, end, &reason);
             }
+            // If the holder connection already dropped in this batch without a process exit,
+            // stop committing before the first `LinkFrame` so spooled MCP calls remain
+            // unacknowledged and replay once Steady reconnects with a live `HolderWriter`.
+            if arrived.disconnected
+                && !arrived.exited
+                && let Some(first_link) = arrived
+                    .records
+                    .iter()
+                    .position(|record| matches!(record.record, Record::LinkFrame { .. }))
+            {
+                arrived.records.truncate(first_link);
+            }
             if self.settings_dirty.swap(false, Ordering::AcqRel)
                 && !arrived.exited
+                && !arrived.disconnected
                 && process.ending.is_none()
-                && let Some((origin, project_path)) = &thread_info
-                && let Some(next) = self.encode_tools_cache(*origin, project_path.as_deref())
+                && let Some(next) = self.encode_tools_cache()?
                 && next != last_tools_cache
             {
                 let _ = writer.broadcast_link(&next);
@@ -734,10 +727,14 @@ impl Runner {
         }
         // Link frames are dispatched only after the batch commits and its cursor is acknowledged so
         // non-idempotent tools (`delegate_task`, `send_to_user`, `request_secret`) run at most once
-        // per spooled record. If Steady crashes mid-handler, the shim's deadline timeout reports
-        // that the call won't run again unless Steady had already started it (ADR 0012).
-        for (link, bytes) in batch.link_frames {
-            self.dispatch_link_frame(link, bytes, writer, mcp_workers);
+        // per spooled record. Skip them when the Harness already exited in the same batch (the
+        // holder exit has been acknowledged and its link sockets are closing). If Steady crashes
+        // mid-handler, the shim's deadline timeout reports that the call won't run again unless
+        // Steady had already started it (ADR 0012).
+        if batch.end.is_none() {
+            for (link, bytes) in batch.link_frames {
+                self.dispatch_link_frame(&process.holder_id, link, bytes, writer, mcp_workers);
+            }
         }
         if let Some(ExitRequest { reason, force }) = batch.exit_request {
             tracing::info!(thread_id = %self.thread_id, reason, force, "ending a Harness");
@@ -746,25 +743,43 @@ impl Runner {
         Ok(IngestOutcome::Committed)
     }
 
-    fn encode_tools_cache(
-        &self,
-        origin: ThreadOrigin,
-        project_path: Option<&str>,
-    ) -> Option<Vec<u8>> {
-        let profiles =
-            ProfileSummary::from_profiles_for(&self.context.profiles.current(), project_path);
+    fn encode_tools_cache(&self) -> Result<Option<Vec<u8>>, Error> {
+        let Some((origin, project_path)) = self.context.database.read(|connection| {
+            let Some(thread) = threads::get(connection, &self.thread_id)? else {
+                return Ok(None);
+            };
+            let project_path = thread
+                .project_id
+                .as_ref()
+                .map(|id| projects::get(connection, id))
+                .transpose()?
+                .flatten()
+                .map(|project| project.path);
+            Ok(Some((
+                ThreadOrigin::from_parent(thread.parent.as_deref()),
+                project_path,
+            )))
+        })?
+        else {
+            return Ok(None);
+        };
+        let profiles = ProfileSummary::from_profiles_for(
+            &self.context.profiles.current(),
+            project_path.as_deref(),
+        );
         let cache = self.context.mcp.tools_cache(origin, &profiles);
         match encode_server_frame(&cache) {
-            Ok(bytes) => Some(bytes),
+            Ok(bytes) => Ok(Some(bytes)),
             Err(error) => {
                 tracing::error!(thread_id = %self.thread_id, %error, "cannot encode MCP tools_cache");
-                None
+                Ok(None)
             }
         }
     }
 
     fn dispatch_link_frame(
         &self,
+        holder_id: &HolderId,
         link: LinkId,
         bytes: Vec<u8>,
         writer: &HolderWriter,
@@ -790,6 +805,7 @@ impl Runner {
         };
         let context = Arc::clone(&self.context);
         let thread_id = self.thread_id.clone();
+        let holder_id = holder_id.clone();
         let reply_writer = writer.clone();
         let stopping = workers.stopping();
         let spawn_request = request.clone();
@@ -823,11 +839,27 @@ impl Runner {
                             let archived = threads::is_archived(connection, caller_id)?;
                             let delegation_depth =
                                 threads::delegation_depth(connection, caller_id)?;
+                            // While a mid-Turn option widening or profile switch waits for process
+                            // replacement, cap this holder to the stricter of what the Thread wants
+                            // and what the running process actually runs with.
+                            let runs_with =
+                                harness_sessions::current_optional(connection, caller_id)?
+                                    .and_then(|session| session.process)
+                                    .filter(|process| process.holder_id == holder_id)
+                                    .and_then(|process| process.runs_with);
+                            let access_level = policy::cap_access_level(
+                                runs_with.as_ref().map(|runs| runs.access_level),
+                                thread.access_level,
+                            );
+                            let plan_mode = policy::cap_plan_mode(
+                                runs_with.as_ref().map(|runs| runs.plan_mode),
+                                thread.plan_mode,
+                            );
                             Ok(Some(CallerContext {
                                 origin: ThreadOrigin::from_parent(thread.parent.as_deref()),
                                 archived,
-                                access_level: thread.access_level,
-                                plan_mode: thread.plan_mode,
+                                access_level,
+                                plan_mode,
                                 delegation_depth,
                             }))
                         })
@@ -1062,13 +1094,7 @@ fn send_tool_error_reply(
     let Some(id) = request.get("id").cloned() else {
         return;
     };
-    let reply = ServerMessage::ToolsCallResponse {
-        response: serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": ToolResult::error(reason).to_json(),
-        }),
-    };
+    let reply = tool_error_response(id, reason);
     if let Ok(encoded) = encode_server_frame(&reply) {
         let _ = writer.reply_link(link, &encoded);
     }

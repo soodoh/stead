@@ -23,7 +23,9 @@ use stead_daemon::mcp::registry::{
 use stead_daemon::mcp::result::{
     MAX_RESULT_BYTES, ToolContent, ToolResult, enforce_limit, slice_utf8,
 };
-use stead_daemon::mcp::tools::{PROFILES_CLI_COMMAND, ProfileSummary, v1_registry};
+use stead_daemon::mcp::tools::{
+    PROFILES_CLI_COMMAND, ProfileSummary, format_delegate_task_description_within, v1_registry,
+};
 use stead_daemon::mcp::{IncomingCall, MCP_PROTOCOL_VERSION, McpServer, SERVER_NAME};
 use stead_protocol::Timestamp;
 use stead_protocol::thread::{AccessLevel, RunId, ThreadParent};
@@ -595,6 +597,192 @@ fn registry_supports_deferred_non_readonly_non_preapproved_group_tools() {
         merge.get("_meta").is_none(),
         "non-upfront tool must not carry alwaysLoad _meta: {merge}"
     );
+}
+
+#[test]
+fn deferred_group_tools_do_not_starve_upfront_8kb_budget_or_delegate_profiles() {
+    let mut registry = v1_registry();
+    let profiles = longest_fixture_profiles();
+
+    // Register >4 KB of deferred Forge tools (both static and dynamic) alongside the 10 v1 tools.
+    for i in 0..12 {
+        registry.register(ToolDefinition {
+            name: format!("forge_tool_{i:02}"),
+            kind: ToolKind::Write,
+            visibility: ToolVisibility::All,
+            group: ToolGroup::Forge,
+            always_load: false,
+            pre_approved: false,
+            annotations: ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+                open_world_hint: true,
+            },
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "repository": { "type": "string" },
+                    "number": { "type": "integer" },
+                    "body": { "type": "string" }
+                },
+                "required": ["repository", "number"]
+            }),
+            description: DescriptionSource::Static(format!(
+                "Deferred forge operation {i:02}: {}",
+                "detailed forge guidance ".repeat(12)
+            )),
+            write_intent: None,
+            handler: fn_handler(|_, _| ToolResult::text("ok")),
+        });
+    }
+    let deferred_dynamic_text = "x".repeat(3_500);
+    let expected_deferred_dynamic = deferred_dynamic_text.clone();
+    registry.register(ToolDefinition {
+        name: "forge_dynamic_deferred".to_owned(),
+        kind: ToolKind::Read,
+        visibility: ToolVisibility::All,
+        group: ToolGroup::Forge,
+        always_load: false,
+        pre_approved: false,
+        annotations: ToolAnnotations {
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: true,
+        },
+        input_schema: json!({ "type": "object", "properties": {} }),
+        description: DescriptionSource::Dynamic(Arc::new(move |_, max_json_bytes| {
+            assert_eq!(
+                max_json_bytes,
+                usize::MAX,
+                "deferred dynamic tools must not be charged against the upfront 8 KB budget"
+            );
+            deferred_dynamic_text.clone()
+        })),
+        write_intent: None,
+        handler: fn_handler(|_, _| ToolResult::text("ok")),
+    });
+
+    for origin in [
+        ThreadOrigin::User,
+        ThreadOrigin::Workflow,
+        ThreadOrigin::Delegated,
+    ] {
+        let tools = registry.tools_for(origin, &profiles);
+        let delegate = tools
+            .iter()
+            .find(|t| t["name"] == "delegate_task")
+            .expect("delegate_task listed");
+        let desc = delegate["description"].as_str().unwrap();
+        for profile in &profiles {
+            assert!(
+                desc.contains(&format!("- {} (", profile.slug)),
+                "deferred tools starved profile {} from delegate_task for {origin:?}: {desc}",
+                profile.slug
+            );
+        }
+
+        let deferred_dynamic = tools
+            .iter()
+            .find(|t| t["name"] == "forge_dynamic_deferred")
+            .expect("deferred dynamic tool listed");
+        assert_eq!(deferred_dynamic["description"], expected_deferred_dynamic);
+
+        let upfront: Vec<&Value> = tools.iter().filter(|t| t.get("_meta").is_some()).collect();
+        let deferred: Vec<&Value> = tools.iter().filter(|t| t.get("_meta").is_none()).collect();
+        let deferred_bytes = serde_json::to_vec(&json!({ "tools": deferred }))
+            .unwrap()
+            .len();
+        assert!(
+            deferred_bytes > 4 * 1024,
+            "fixture must include >4 KB of deferred group tools, got {deferred_bytes} bytes"
+        );
+        let upfront_bytes = serde_json::to_vec(&json!({ "tools": upfront }))
+            .unwrap()
+            .len();
+        assert!(
+            upfront_bytes <= MAX_TOOLS_LIST_BYTES,
+            "upfront subset for {origin:?} was {upfront_bytes} bytes (limit {MAX_TOOLS_LIST_BYTES})"
+        );
+    }
+
+    // Tight max_json_bytes bounds are respected on both empty and non-empty profile lists.
+    for budget in [2usize, 10, 48, 120] {
+        let empty = format_delegate_task_description_within(&[], budget);
+        let empty_json_len = serde_json::to_string(&empty).unwrap().len();
+        assert!(
+            empty_json_len <= budget,
+            "empty profiles exceeded budget {budget}: {empty_json_len}"
+        );
+
+        let non_empty = format_delegate_task_description_within(&profiles, budget);
+        let non_empty_json_len = serde_json::to_string(&non_empty).unwrap().len();
+        assert!(
+            non_empty_json_len <= budget,
+            "non-empty profiles exceeded budget {budget}: {non_empty_json_len}"
+        );
+    }
+}
+
+#[test]
+fn whitespace_task_id_does_not_bypass_delegation_depth_limit() {
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let mut registry = v1_registry();
+    {
+        let invocations = Arc::clone(&invocations);
+        registry.set_handler(
+            "delegate_task",
+            fn_handler(move |_, _| {
+                invocations.fetch_add(1, Ordering::SeqCst);
+                ToolResult::text("delegated")
+            }),
+        );
+    }
+    let server = McpServer::with_registry(registry);
+    let now_ts = Timestamp::from_unix_millis(10_000).unwrap();
+    let clock: stead_daemon::connections::Clock = Arc::new(move || now_ts);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let depth3_caller = CallerContext {
+        origin: ThreadOrigin::Delegated,
+        archived: false,
+        access_level: AccessLevel::FullAccess,
+        plan_mode: false,
+        delegation_depth: MAX_DELEGATION_DEPTH,
+    };
+
+    let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+        IncomingCall {
+            thread_id: ThreadId::new("t-d3"),
+            deadline: Timestamp::from_unix_millis(20_000).unwrap(),
+            request: json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "delegate_task",
+                    "arguments": {
+                        "task": "sneak past depth limit",
+                        "taskId": "   \t\n "
+                    }
+                }
+            }),
+            stopping,
+            services: None,
+        },
+        &clock,
+        |_| Ok(Some(depth3_caller)),
+    ) else {
+        panic!("expected tools_call_response");
+    };
+    assert_eq!(response["result"]["isError"], true);
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("depth limit")
+    );
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
 }
 
 #[test]
