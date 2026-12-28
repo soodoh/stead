@@ -14,10 +14,10 @@ use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, ApprovalOption, ApprovalOptionId, ApprovalOptionKind,
     Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId, Entry, EntryBody, HandoffReason,
     HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
-    ItemStatus, Items, NoticeLevel, Origin, Patch, ProfileSlug, ProfileSwitch, PromptAnswer,
-    PromptDefault, PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution, RewindId,
-    SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnCause,
-    TurnId, TurnOutcome,
+    ItemStatus, Items, MessageSender, NoticeLevel, Origin, Patch, ProfileSlug, ProfileSwitch,
+    PromptAnswer, PromptDefault, PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt,
+    Resolution, RewindId, SteadReason, SteadReasonKind, SubagentId, ThreadId, ThreadRelation, Todo,
+    TodoStatus, ToolCallId, ToolKind, TurnCause, TurnId, TurnOutcome,
 };
 
 fn golden_text(name: &str) -> String {
@@ -215,12 +215,48 @@ fn user_message() {
                 },
             ],
             withdrawn: false,
+            sender: None,
         },
     );
     item.anchor = Some(HarnessAnchor::new("6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d"));
     golden(
         "create_user_message",
         create(2, "2026-12-18T09:30:00.120Z", item),
+    );
+}
+
+#[test]
+fn a_message_from_stead_names_its_reasons_and_keeps_one_it_does_not_know() {
+    let reason = |kind, threads: &[&str]| SteadReason {
+        kind,
+        threads: threads.iter().map(|id| ThreadId::new(*id)).collect(),
+    };
+    golden(
+        "create_user_message_from_stead",
+        create(
+            2,
+            "2026-12-18T09:30:00.120Z",
+            live_item(
+                "01KCRT0000ITEM000000000002",
+                ItemKind::UserMessage {
+                    text: "[Stead] This is an automatic message, not from the user.\n\n\
+                           Continue where you left off."
+                        .to_owned(),
+                    attachments: Vec::new(),
+                    withdrawn: false,
+                    sender: Some(MessageSender::Stead {
+                        reasons: vec![
+                            reason(SteadReasonKind::InterruptedTurn, &[]),
+                            reason(SteadReasonKind::LostBackgroundWork, &[]),
+                            reason(
+                                SteadReasonKind::Unknown("moon_phase".to_owned()),
+                                &["01KCRT0000THREAD0000000002"],
+                            ),
+                        ],
+                    }),
+                },
+            ),
+        ),
     );
 }
 

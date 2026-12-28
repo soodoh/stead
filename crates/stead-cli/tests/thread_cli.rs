@@ -572,6 +572,28 @@ fn a_turn() -> Vec<Entry> {
 }
 
 #[test]
+fn show_does_not_print_a_message_from_stead_as_the_users() {
+    let world = World::new("thread-show-stead");
+    world.append(vec![create(
+        1,
+        None,
+        "m1",
+        json!({
+            "type": "user_message",
+            "text": "[Stead] This is an automatic message, not from the user.\n\nGo on.",
+            "attachments": [],
+            "sender": { "type": "stead", "reasons": [{ "type": "interrupted_turn" }] },
+        }),
+    )]);
+    let output = world.stead(&["thread", "show", "--thread", THREAD]);
+    assert_exit(&output, 0);
+    assert_eq!(
+        stdout(&output),
+        "stead: [Stead] This is an automatic message, not from the user.\n\n  Go on.\n"
+    );
+}
+
+#[test]
 fn show_prints_the_folded_items_as_text_or_as_a_json_array() {
     let world = World::new("thread-show");
     world.append(a_turn());

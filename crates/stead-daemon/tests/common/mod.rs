@@ -2,6 +2,7 @@
 #![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 
 pub mod claude;
+pub mod pi;
 pub mod process;
 
 use std::fs;
@@ -353,6 +354,7 @@ fn message(seq: u64, text: String, now: Timestamp) -> NewEntry {
                     text,
                     attachments: Vec::new(),
                     withdrawn: false,
+                    sender: None,
                 },
             },
         },
