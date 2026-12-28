@@ -74,7 +74,9 @@ jobs:
             crates/stead-cli/tests/thread_e2e.rs
             crates/stead-cli/tests/tui_e2e.rs
             crates/stead-client/src/lib.rs
+            crates/stead-client/src/ssh.rs
             crates/stead-client/tests/keepalive.rs
+            crates/stead-client/tests/ssh_bridge.rs
             crates/stead-client/tests/unix_socket.rs
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database.rs
