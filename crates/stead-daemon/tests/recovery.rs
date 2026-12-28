@@ -18,6 +18,7 @@ use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, ApprovalSpec, HoldSpec, Scenario, TurnSpec};
 use stead_holder::client::HolderClient;
+use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{self, HolderMessage, PROTOCOL_VERSION};
 use stead_holder::spool::Record;
 use stead_protocol::project::{Project, ProjectId};
@@ -596,7 +597,10 @@ fn leave_incompatible(
 ) -> Incompatible {
     let thread_id = thread.stop_with(steady);
     let [socket] = home.holder_sockets().try_into().unwrap();
-    let [spool] = home.spools().try_into().unwrap();
+    // The holder can have another file beside its spool for a moment.
+    let id = HolderId::new(socket.file_stem().unwrap().to_str().unwrap()).unwrap();
+    let paths = HolderPaths::from_dirs(&home.paths().runtime, &home.paths().state, &id);
+    assert_eq!(paths.socket, socket);
     fs::write(without_steady(home), "").unwrap();
     wait_in_spool(&socket, text);
     let holder = home.claude().with_file_name("aside");
@@ -605,7 +609,7 @@ fn leave_incompatible(
     Incompatible {
         thread_id,
         holder,
-        files: [socket, spool],
+        files: [socket, paths.spool],
     }
 }
 
