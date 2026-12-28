@@ -1,6 +1,8 @@
 //! Runs of real TypeScript workflows on the in-memory host: replay, durable-call names, the
 //! journaled clock, the Step-only guards and console capture.
 
+mod common;
+
 use std::fs;
 use std::future::pending;
 use std::pin::pin;
@@ -10,138 +12,13 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use stead_engine::{
-    CallOutcome, CallRecord, ClockSource, ConsoleLevel, Engine, ExecOutput, ExecRequest, HostError,
-    JournalStore, LoadedFolder, MemoryHost, MemoryJournalError, NewRun, PoolPlace, Run, RunError,
-    RunId, RunState, STEP_CONSOLE_CAP, StoreEntry, Timer, TimerTarget, VersionSource, WorkflowHost,
-    load_folder,
+    CallOutcome, ClockSource, ConsoleLevel, ExecOutput, ExecRequest, HostError, JournalStore,
+    LoadedFolder, MemoryHost, MemoryJournalError, NewRun, PoolPlace, RunError, RunId, RunState,
+    STEP_CONSOLE_CAP, StoreEntry, Timer, TimerTarget, WorkflowHost, load_folder,
 };
 use tempfile::tempdir;
 
-/// A Steady that can be restarted: the host's journal stays, and the engine goes.
-struct Steady {
-    host: Rc<MemoryHost>,
-    engine: Engine<MemoryHost>,
-}
-
-impl Steady {
-    fn new() -> Self {
-        let host = Rc::new(MemoryHost::new());
-        host.script_exec(|request| async move { Ok(printed(&request.args.join(" "))) });
-        let engine = Engine::new(Rc::clone(&host));
-        Self { host, engine }
-    }
-
-    fn restart(&mut self) {
-        self.engine = Engine::new(Rc::clone(&self.host));
-    }
-
-    async fn start(&self, folder: &LoadedFolder, payload: Value) -> RunId {
-        self.engine
-            .start(
-                folder,
-                NewRun {
-                    id: RunId::new("run-1"),
-                    workflow: "example".to_owned(),
-                    key: Some("issue-7".to_owned()),
-                    payload,
-                },
-            )
-            .await
-            .unwrap()
-    }
-
-    /// Drives a Run until its code can only wait for a program, then drops its live context.
-    fn crash_while_waiting(&mut self, id: &RunId) {
-        {
-            let mut drive = pin!(self.engine.drive(id));
-            let polled = drive.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-            assert!(matches!(polled, Poll::Pending), "{polled:?}");
-        }
-        self.restart();
-    }
-
-    /// Moves a Run to the version of its workflow in `folder`.
-    async fn repin(&self, id: &RunId, folder: &LoadedFolder) {
-        let entry = folder.entry("example.ts").unwrap();
-        let source = VersionSource {
-            version: entry.version.clone(),
-            entry_path: entry.path.clone(),
-            sources: entry.sources.clone(),
-        };
-        let id = id.clone();
-        let moved = self.host.transact(move |tx| {
-            tx.put_version(&source)?;
-            let mut run = tx.run(&id)?.unwrap();
-            run.version = source.version;
-            tx.put_run(&run)
-        });
-        moved.await.unwrap();
-    }
-
-    async fn run(&self, id: &RunId) -> Run {
-        let id = id.clone();
-        let run = self.host.transact(move |tx| tx.run(&id)).await;
-        run.unwrap().unwrap()
-    }
-
-    async fn call(&self, id: &RunId, name: &str) -> CallRecord {
-        let id = id.clone();
-        let calls = self.host.transact(move |tx| tx.calls(&id)).await.unwrap();
-        calls.into_iter().find(|call| call.name == name).unwrap()
-    }
-
-    async fn error(&self, id: &RunId) -> String {
-        self.run(id)
-            .await
-            .error
-            .expect("the Run has an error")
-            .message
-    }
-
-    /// The arguments of every program that ran.
-    fn printed(&self) -> Vec<String> {
-        let execs = self.host.execs();
-        execs.into_iter().map(|exec| exec.args.join(" ")).collect()
-    }
-}
-
-fn printed(text: &str) -> ExecOutput {
-    ExecOutput {
-        code: Some(0),
-        stdout: text.to_owned(),
-        ..ExecOutput::default()
-    }
-}
-
-/// Stays pending for `count` polls, like a program that takes a while.
-async fn polls(mut count: u32) {
-    std::future::poll_fn(|cx| {
-        if count == 0 {
-            return Poll::Ready(());
-        }
-        count -= 1;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await;
-}
-
-/// Loads a workflow named "example" from the body of `workflow()`'s third argument.
-async fn load_body(body: &str) -> LoadedFolder {
-    load(&format!(
-        r#"import {{ workflow, step, exec, s }} from "stead";
-export default workflow("example", {{}}, async (payload: any, run: any) => {{
-{body}
-}});"#
-    ))
-    .await
-}
-
-async fn load(source: &str) -> LoadedFolder {
-    let dir = tempdir().unwrap();
-    fs::write(dir.path().join("example.ts"), source).unwrap();
-    load_folder(dir.path()).await.unwrap()
-}
+use common::{Steady, load, load_body, polls, printed};
 
 /// Runs a workflow body to its end, which has to be `completed`, and returns its result.
 async fn result_of(body: &str) -> Value {
@@ -208,15 +85,12 @@ async fn starting_a_key_again_returns_the_run_that_has_it() {
     let first = steady.start(&folder, json!(1)).await;
     let again = steady
         .engine
-        .start(
-            &folder,
-            NewRun {
-                id: RunId::new("run-2"),
-                workflow: "example".to_owned(),
-                key: Some("issue-7".to_owned()),
-                payload: json!(2),
-            },
-        )
+        .start(NewRun {
+            id: RunId::new("run-2"),
+            workflow: "example".to_owned(),
+            key: Some("issue-7".to_owned()),
+            payload: json!(2),
+        })
         .await;
     assert_eq!(again, Ok(first.clone()));
     assert_eq!(steady.run(&first).await.payload, json!(1));
@@ -1802,28 +1676,6 @@ async fn a_replay_keeps_the_order_that_a_resume_handed_results_back_in() {
     assert_eq!(steady.printed(), ["other", "other flaky", "other flaky"]);
 }
 
-#[tokio::test]
-async fn an_error_in_on_end_about_a_failure_in_the_body_retries_that() {
-    let folder = load(
-        r#"import { workflow, step, exec } from "stead";
-let failed: string | undefined;
-export default workflow("example", {
-    onEnd() { if (failed) throw new Error(failed); },
-}, async () => {
-    try {
-        await step("merge", {}, () => exec("print", ["merge"]));
-    } catch (error: any) {
-        failed = error.message;
-    }
-});"#,
-    )
-    .await;
-    assert_eq!(
-        drives(&folder, &[&["merge"], &["merge"], &[]]).await,
-        ["merge", "merge", "merge"]
-    );
-}
-
 /// Runs a Workflow whose body handles that "merge" failed and gives up. The clean-up program ends
 /// as `broken` says, and `on_end` has to throw. After two drives every program works, and the third
 /// has to complete the Run. Returns the result and every program that ran.
@@ -1839,12 +1691,10 @@ async fn clean_up_after_giving_up(on_end: &str, broken: Result<ExecOutput, HostE
     });
     let folder = load(&format!(
         r#"import {{ workflow, step, exec }} from "stead";
-let failed: any;
 export default workflow("example", {{ async onEnd() {{ {on_end} }} }}, async () => {{
     try {{
         await step("merge", {{}}, () => exec("print", ["merge"]));
-    }} catch (error) {{
-        failed = error;
+    }} catch {{
         await step("comment", {{}}, () => exec("print", ["comment"]));
         return "gave up";
     }}
@@ -1886,18 +1736,6 @@ async fn a_failed_host_call_in_on_end_keeps_the_failures_the_body_handled() {
     assert_eq!(
         clean_up_after_giving_up(check, Ok(not_clean)).await,
         "gave up: merge comment clean clean clean"
-    );
-}
-
-#[tokio::test]
-async fn an_error_in_on_end_that_has_a_failure_of_the_body_as_its_cause_retries_that() {
-    let on_end = r#"
-        await exec("print", ["clean"]);
-        if (failed) throw new Error("not merged", { cause: failed });
-    "#;
-    assert_eq!(
-        clean_up_after_giving_up(on_end, Ok(printed(""))).await,
-        "merged: merge comment clean merge clean merge clean"
     );
 }
 

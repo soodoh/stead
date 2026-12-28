@@ -20,18 +20,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::definition::{DefinitionError, TriggerSpec, WorkflowDefinition};
+use crate::duration::parse_duration;
 use crate::modules::{ModuleError, STEAD_MODULE_NAME};
 use crate::schema::validate;
 use crate::strip::{MappedStack, StackFrame};
 
 mod run;
 
-pub(crate) use run::{Event, HostCall, JsRun, Request, RunObserver, Thrown};
+pub(crate) use run::{Event, HostCall, JsRun, Request, RetryPolicy, RunObserver, Thrown};
 
 const STEAD_INTERNAL_MODULE: &str = "stead:internal";
 const STEAD_INTERNAL_SOURCE: &str = include_str!("stead.js");
 const STEAD_BRIDGE_GLOBAL: &str = "__stead_init__";
-const STEAD_PUBLIC_SOURCE: &str = "const { workflow, every, daily, s, step, exec } = globalThis.__stead_init__;\nexport { workflow, every, daily, s, step, exec };\n";
+const STEAD_PUBLIC_SOURCE: &str = "\
+const { workflow, every, daily, s, step, exec, stop, skip, start, cancel, store } = globalThis.__stead_init__;
+export { workflow, every, daily, s, step, exec, stop, skip, start, cancel, store };
+";
 
 /// An uncaught JavaScript error with a source-mapped stack trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +160,8 @@ struct UnhandledRejections {
     pending: Vec<UnhandledRejection>,
     /// The Step whose code is running, if a Run's is.
     step: Option<String>,
+    /// Whether that code is left over from an attempt that was given up, so nobody cares.
+    ignore: bool,
 }
 
 impl UnhandledRejections {
@@ -176,7 +182,7 @@ impl UnhandledRejections {
             }) {
                 self.pending.remove(pos);
             }
-        } else {
+        } else if !self.ignore {
             self.pending.push(UnhandledRejection {
                 promise: Persistent::save(ctx, promise),
                 reason: Persistent::save(ctx, reason),
@@ -503,7 +509,8 @@ async fn install_stead_module<'js, H: ModuleHost>(
 
     let create_runtime: Function<'js> = eval.catch(evaluated.get("createSteadRuntime"))?;
     let checker = eval.catch(Function::new(eval.ctx.clone(), check_schema_value))?;
-    let runtime_obj: Object<'js> = eval.catch(create_runtime.call((checker, bridge)))?;
+    let parser = eval.catch(Function::new(eval.ctx.clone(), duration_millis))?;
+    let runtime_obj: Object<'js> = eval.catch(create_runtime.call((checker, parser, bridge)))?;
     let exports: Object<'js> = eval.catch(runtime_obj.get("exports"))?;
 
     let globals = eval.ctx.globals();
@@ -525,6 +532,11 @@ async fn install_stead_module<'js, H: ModuleHost>(
     public_res?;
 
     Ok(runtime_obj)
+}
+
+/// How many milliseconds a length of time is, or nothing if `text` isn't one.
+fn duration_millis(text: String) -> Option<f64> {
+    parse_duration(&text).map(|length| length.as_millis() as f64)
 }
 
 /// The host side of an `s` schema's `check()`: JSON text in, the list of mismatches out.

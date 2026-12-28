@@ -67,6 +67,40 @@ impl RunState {
     }
 }
 
+/// How a Run's body ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    /// It returned.
+    Completed,
+    /// It called `stop`.
+    Stopped,
+    /// It called `skip`.
+    Skipped,
+    /// Someone cancelled the Run.
+    Cancelled,
+}
+
+impl From<RunOutcome> for RunState {
+    fn from(outcome: RunOutcome) -> Self {
+        match outcome {
+            RunOutcome::Completed => Self::Completed,
+            RunOutcome::Stopped => Self::Stopped,
+            RunOutcome::Skipped => Self::Skipped,
+            RunOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// The end of a Run's body, which `onEnd` is told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunEnd {
+    /// How it ended.
+    pub outcome: RunOutcome,
+    /// Why, unless it returned.
+    pub reason: Option<String>,
+}
+
 /// One execution of a Workflow, as the journal stores it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Run {
@@ -78,6 +112,8 @@ pub struct Run {
     pub key: Option<String>,
     /// The version of the Workflow's source it runs.
     pub version: VersionHash,
+    /// The version it moves to at its next durable call.
+    pub upgrade_to: Option<VersionHash>,
     /// What it was started with.
     pub payload: Value,
     /// The title it gave itself.
@@ -88,7 +124,12 @@ pub struct Run {
     pub subject: Option<String>,
     /// Its state.
     pub state: RunState,
-    /// What the body returned, once it is completed. `None` is JavaScript's `undefined`.
+    /// How its body ended. The body never runs again after that: `onEnd` runs, and then the state
+    /// follows.
+    pub end: Option<RunEnd>,
+    /// Whether its agents have to be stopped before `onEnd` runs, because it was cancelled.
+    pub stop_agents: bool,
+    /// What the body returned, once that has ended. `None` is JavaScript's `undefined`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -97,6 +138,8 @@ pub struct Run {
     pub result: Option<Value>,
     /// The uncaught error that paused it, until it runs again.
     pub error: Option<JsError>,
+    /// How many entries of `resumeAfter` it has used up since it last got any further.
+    pub resumes: u32,
     /// When it was created, in milliseconds since the Unix epoch.
     pub created_at: i64,
     /// When its code first ran.

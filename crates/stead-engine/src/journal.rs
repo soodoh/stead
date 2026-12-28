@@ -90,9 +90,14 @@ pub struct CallRecord {
     pub name: String,
     /// What kind of call it is.
     pub kind: CallKind,
+    /// Whether `onEnd` made it. Otherwise the body did.
+    pub on_end: bool,
     /// When it last started, in milliseconds since the Unix epoch.
     pub started_at: i64,
-    /// How it ended. `None` while it runs, and after a crash or restart cut it off.
+    /// Its failed attempts, if its `retry` had it try again.
+    pub retrying: Option<Retrying>,
+    /// How it ended. `None` while it runs or waits to try again, and after a crash or restart cut
+    /// it off.
     pub settled: Option<Settled>,
     /// What it wrote to `console`.
     pub console: ConsoleLog,
@@ -104,6 +109,20 @@ pub struct CallRecord {
 pub enum CallKind {
     /// `step(name, …)`
     Step,
+    /// `step.try(name, …)`, which hands the workflow its failure as a value. That is a result like
+    /// any other, so a pause never has it run again.
+    StepTry,
+}
+
+/// The failed attempts of a Step that tries again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retrying {
+    /// How many attempts have failed.
+    pub failed: u32,
+    /// The last one's error.
+    pub error: JsError,
+    /// When the next one starts, in milliseconds since the Unix epoch.
+    pub next_at: i64,
 }
 
 /// The end of a durable call.
@@ -165,6 +184,8 @@ pub enum ClockSource {
 pub struct ClockKey {
     /// What was read.
     pub source: ClockSource,
+    /// Whether `onEnd` read it. Otherwise the body did.
+    pub on_end: bool,
     /// The name of the durable call that ended before the read, if one had.
     pub after: Option<String>,
     /// How many reads of the same source came before it after that call.
@@ -228,7 +249,7 @@ pub enum TimerTarget {
         /// The call's name.
         call: String,
     },
-    /// The retry of a paused Run.
+    /// The retry of a paused Run, which [`Engine::drive`](crate::Engine::drive) starts.
     Resume {
         /// The Run.
         run: RunId,

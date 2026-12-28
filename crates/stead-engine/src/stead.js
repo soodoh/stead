@@ -10,7 +10,11 @@ const ALLOWED_WORKFLOW_OPTIONS = new Set([
 
 const ALLOWED_DAILY_OPTIONS = new Set(["weekdays"]);
 
-const ALLOWED_STEP_OPTIONS = new Set(["returns"]);
+const ALLOWED_STEP_OPTIONS = new Set(["returns", "retry"]);
+
+const ALLOWED_RETRY_OPTIONS = new Set(["times", "backoff"]);
+
+const ALLOWED_START_OPTIONS = new Set(["key"]);
 
 const ALLOWED_EXEC_OPTIONS = new Set(["cwd", "env", "input"]);
 
@@ -195,6 +199,19 @@ function createSchemaBuilder(findMismatches) {
 	});
 }
 
+// `parse` is the engine's, and returns milliseconds, or undefined for text that is no length of time.
+function createDurationReader(parse) {
+	return (value, label) => {
+		const millis = typeof value === "string" ? parse(value) : undefined;
+		if (millis === undefined) {
+			throw new TypeError(
+				`${label} must be a length of time, such as "3 seconds" or "5m"`,
+			);
+		}
+		return millis;
+	};
+}
+
 const LOADING = { kind: "loading" };
 const BODY = { kind: "body" };
 const ON_END = { kind: "onEnd" };
@@ -203,16 +220,18 @@ const ON_END = { kind: "onEnd" };
 // off come to rest before the next.
 //
 // While a folder loads there is no Run and no `bridge`, and `scope` stays at LOADING.
-function createRun(bridge) {
-	// What the running code belongs to: LOADING, BODY, ON_END, or an object for one Step with its
-	// `name` and whether it is still `open`. Code can stop at an await or register a callback, and
-	// run on after other code did, so both restore the scope they were made in.
+function createRun(bridge, readDuration, isWorkflow) {
+	// What the running code belongs to: LOADING, BODY, ON_END, or an object for one attempt of a Step
+	// with its `name`, whether it is still `open`, and whether it was `givenUp` for another attempt.
+	// Code can stop at an await or register a callback, and run on after other code did, so both
+	// restore the scope they were made in.
 	let scope = LOADING;
 
-	// Steady keeps the Step's name with every rejected promise that nothing handles.
+	// Steady keeps the Step's name with every rejected promise that nothing handles, except for those
+	// of an attempt that was given up.
 	function enter(next) {
 		scope = next;
-		bridge?.enter(next.name);
+		bridge?.enter(next.name, next.givenUp === true);
 	}
 
 	// The name of the durable call that ended last. Calls end in the same order in a replay.
@@ -287,6 +306,8 @@ function createRun(bridge) {
 		});
 	}
 
+	// `call.retry` and `call.tries` are for a Step: how it retries, and whether it hands back its
+	// failure.
 	function durable(kind, name, call) {
 		assertNonEmptyString(name, `${kind}() name`);
 		if (scope === LOADING) {
@@ -305,7 +326,7 @@ function createRun(bridge) {
 		usedNames.add(name);
 		return new Promise((resolve, reject) => {
 			calls.set(name, { ...call, scope, resolve, reject });
-			bridge.call(name);
+			bridge.call(name, call.tries === true, toJson(call.retry));
 		});
 	}
 
@@ -321,17 +342,113 @@ function createRun(bridge) {
 		});
 	}
 
-	function step(name, options, fn) {
-		assertOptions(options, ALLOWED_STEP_OPTIONS, "step()");
+	function readRetry(retry, label) {
+		assertOptions(retry, ALLOWED_RETRY_OPTIONS, label);
+		const { times, backoff } = retry;
+		if (!Number.isInteger(times) || times < 0 || times > 0xffffffff) {
+			throw new TypeError(`${label} 'times' must be a whole number`);
+		}
+		return { times, backoff: readDuration(backoff, `${label} 'backoff'`) };
+	}
+
+	function runStep(kind, name, options, fn) {
+		assertOptions(options, ALLOWED_STEP_OPTIONS, `${kind}()`);
 		const { returns } = options;
 		if (returns !== undefined && typeof returns?.check !== "function") {
-			throw new TypeError("step() option 'returns' must be an s schema");
+			throw new TypeError(`${kind}() option 'returns' must be an s schema`);
 		}
+		const retry =
+			options.retry === undefined
+				? undefined
+				: readRetry(options.retry, `${kind}() retry`);
 		if (typeof fn !== "function") {
-			throw new TypeError("step() needs a function to run");
+			throw new TypeError(`${kind}() needs a function to run`);
 		}
-		return durable("step", name, { fn, returns });
+		const tries = kind === "step.try";
+		return durable(kind, name, { fn, returns, retry, tries });
 	}
+
+	const step = (name, options, fn) => runStep("step", name, options, fn);
+	step.try = (name, options, fn) => runStep("step.try", name, options, fn);
+	Object.freeze(step);
+
+	// Steady ends the body once it hears of this, even if the workflow catches the error. The error
+	// only keeps the code after the call from running.
+	function endBody(call, outcome, reason) {
+		assertNonEmptyString(reason, `${call}() reason`);
+		if (scope !== BODY) {
+			throw new Error(`${call}() can only be called in a workflow's body`);
+		}
+		bridge.endBody(outcome, reason.toWellFormed());
+		throw new Error(`${call}(): ${reason}`);
+	}
+
+	const stop = (reason) => endBody("stop", "stopped", reason);
+	const skip = (reason) => endBody("skip", "skipped", reason);
+
+	async function start(definition, payload, options) {
+		if (!isWorkflow(definition)) {
+			throw new TypeError("start() needs a workflow definition");
+		}
+		assertOptions(options, ALLOWED_START_OPTIONS, "start()");
+		const { key } = options;
+		assertNonEmptyString(key, "start() option 'key'");
+		// Every Run has a payload, and JSON has no `undefined`.
+		const request = {
+			call: "start",
+			workflow: definition.name,
+			key,
+			payload: payload ?? null,
+		};
+		return { runId: await callHost("start()", request) };
+	}
+
+	async function cancel(runId, reason) {
+		assertNonEmptyString(runId, "cancel() Run id");
+		assertNonEmptyString(reason, "cancel() reason");
+		await callHost("cancel()", { call: "cancel", run: runId, reason });
+	}
+
+	function entry(key, schema) {
+		assertNonEmptyString(key, "store.entry() key");
+		if (typeof schema?.check !== "function") {
+			throw new TypeError("store.entry() needs an s schema");
+		}
+		function assertFits(value) {
+			const mismatches = schema.check(value);
+			if (mismatches.length > 0) {
+				throw new TypeError(
+					`the Store entry '${key}' doesn't fit its schema: ${listMismatches(mismatches)}`,
+				);
+			}
+		}
+		return Object.freeze({
+			async get() {
+				const request = { call: "read_entry", key };
+				const value = await callHost("store.entry().get()", request);
+				if (value !== undefined) {
+					assertFits(value);
+				}
+				return value;
+			},
+			async set(value) {
+				assertFits(value);
+				if (toJson(value) === undefined) {
+					throw new TypeError(
+						`the Store entry '${key}' can't be undefined; delete() removes it`,
+					);
+				}
+				const request = { call: "set_entry", key, value };
+				await callHost("store.entry().set()", request);
+			},
+			async delete() {
+				const request = { call: "remove_entry", key };
+				await callHost("store.entry().delete()", request);
+			},
+		});
+	}
+
+	const store = Object.freeze({ entry });
 
 	function exec(cmd, args = [], options = {}) {
 		assertNonEmptyString(cmd, "exec() command");
@@ -481,6 +598,9 @@ function createRun(bridge) {
 			.catch(endWithError);
 	}
 
+	const listMismatches = (mismatches) =>
+		mismatches.map((m) => `${m.path}: ${m.message}`).join("; ");
+
 	const parse = (json) => (json === undefined ? undefined : JSON.parse(json));
 
 	function endCall(name) {
@@ -506,8 +626,12 @@ function createRun(bridge) {
 			startCode(workflow.body, parse(payload), parse(run));
 		},
 
-		startOnEnd(payload, end) {
+		// It runs in a context of its own, so it has to be told the names that the body used.
+		startOnEnd(payload, end, namesOfBody) {
 			enter(ON_END);
+			for (const name of namesOfBody) {
+				usedNames.add(name);
+			}
 			startCode(workflow.options.onEnd, parse(payload), parse(end));
 		},
 
@@ -517,16 +641,15 @@ function createRun(bridge) {
 		startStep(name) {
 			const call = calls.get(name);
 			const { fn, returns } = call;
-			// It stays open until Steady ends the Step, which waits for its host calls.
+			// It stays open until Steady ends the attempt, which waits for its host calls.
 			call.step = { kind: "step", name, open: true };
 			enter(call.step);
 			invoke(fn)
 				.then((value) => {
 					const mismatches = returns?.check(value) ?? [];
 					if (mismatches.length > 0) {
-						const list = mismatches.map((m) => `${m.path}: ${m.message}`);
 						throw new TypeError(
-							`Step '${name}' returned a value its schema refuses: ${list.join("; ")}`,
+							`Step '${name}' returned a value its schema refuses: ${listMismatches(mismatches)}`,
 						);
 					}
 					bridge.stepReturned(name, toJson(value));
@@ -543,13 +666,31 @@ function createRun(bridge) {
 			);
 		},
 
-		// A result always comes from its journaled form, so a replay sees what the first run saw.
-		resolveCall(name, json) {
-			endCall(name).resolve(parse(json));
+		// The attempt failed, and the Step will try again. What is left of its code can't make calls
+		// or fail the Step any more.
+		giveUpAttempt(name) {
+			const call = calls.get(name);
+			call.step.open = false;
+			call.step.givenUp = true;
+			enter(call.scope);
 		},
 
-		rejectCall(name, error) {
-			endCall(name).reject(fromJournal(name, parse(error)));
+		// A result always comes from its journaled form, so a replay sees what the first run saw.
+		resolveCall(name, json) {
+			const call = endCall(name);
+			const value = parse(json);
+			call.resolve(call.tries ? { outcome: "done", value } : value);
+		},
+
+		rejectCall(name, json) {
+			const call = endCall(name);
+			const error = parse(json);
+			if (call.tries) {
+				const reason = error.message || error.name || "it failed";
+				call.resolve({ outcome: "failed", reason });
+			} else {
+				call.reject(fromJournal(name, error));
+			}
 		},
 
 		resolveHostCall(id, json) {
@@ -562,8 +703,7 @@ function createRun(bridge) {
 	};
 
 	return {
-		step,
-		exec,
+		calls: { step, exec, stop, skip, start, cancel, store },
 		control: {
 			bind(definition) {
 				workflow = definition;
@@ -573,10 +713,11 @@ function createRun(bridge) {
 	};
 }
 
-export function createSteadRuntime(findMismatches, bridge) {
+export function createSteadRuntime(findMismatches, parseDuration, bridge) {
 	const s = createSchemaBuilder(findMismatches);
-	const { step, exec, control } = createRun(bridge);
+	const readDuration = createDurationReader(parseDuration);
 	const workflows = new WeakSet();
+	const { calls, control } = createRun(bridge, readDuration, isWorkflow);
 	const triggers = new WeakSet();
 
 	function every(interval) {
@@ -667,7 +808,7 @@ export function createSteadRuntime(findMismatches, bridge) {
 				throw new TypeError("workflow option 'resumeAfter' must be an array");
 			}
 			for (const entry of options.resumeAfter) {
-				assertNonEmptyString(entry, "workflow option 'resumeAfter' entry");
+				readDuration(entry, "workflow option 'resumeAfter' entry");
 			}
 			normalizedOptions.resumeAfter = Object.freeze([...options.resumeAfter]);
 		}
@@ -720,7 +861,7 @@ export function createSteadRuntime(findMismatches, bridge) {
 	}
 
 	return {
-		exports: { workflow, every, daily, s, step, exec },
+		exports: { workflow, every, daily, s, ...calls },
 		isWorkflow,
 		control,
 	};

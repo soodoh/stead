@@ -16,7 +16,8 @@
 
 declare module "stead" {
 	/**
-	 * A length of time, such as `"3 seconds"`, `"5m"` or `"45 minutes"`.
+	 * A length of time, such as `"3 seconds"`, `"5m"` or `"45 minutes"`: a whole number of `ms`,
+	 * `s`, `m`, `h` or `d`, or of the unit's name in full.
 	 */
 	export type Duration = string;
 
@@ -175,7 +176,11 @@ declare module "stead" {
 		concurrency?: number;
 		/**
 		 * Runs after the body finishes, whatever the outcome. It is part of the Run: it may run
-		 * Steps, and an error in it pauses the Run.
+		 * Steps, whose names have to differ from the body's, and an error in it pauses the Run. The
+		 * body never runs again after that.
+		 *
+		 * It doesn't see what the body left in variables. A cancelled Run may have stopped anywhere,
+		 * even before its first Step or in the middle of one.
 		 */
 		onEnd?: (payload: NoInfer<Payload>, end: RunEnd) => void | Promise<void>;
 	}
@@ -215,7 +220,10 @@ declare module "stead" {
 	export interface StepOptions<T> {
 		/** What the Step returns. */
 		returns: Schema<T>;
-		/** Retries a failed Step up to `times` more times, doubling the wait from `backoff`. */
+		/**
+		 * Retries a failed Step up to `times` more times, doubling the wait from `backoff`. Only
+		 * then does it throw. A resumed Run gives it all its retries again.
+		 */
 		retry?: { times: number; backoff: Duration };
 	}
 
@@ -231,6 +239,9 @@ declare module "stead" {
 		 * that its code leaves unhandled fails it. If its code fails after the Step has ended, the
 		 * Run pauses and the Step runs again.
 		 *
+		 * What it changes in the Store, and the Runs it starts and cancels, commit together with its
+		 * result. If `fn` fails, none of that happens.
+		 *
 		 * Steps can't hold other durable calls.
 		 */
 		<const T extends Returnable>(
@@ -238,7 +249,10 @@ declare module "stead" {
 			options: StepOptions<T>,
 			fn: () => NoInfer<T> | Promise<NoInfer<T>>,
 		): Promise<T>;
-		/** As `step`, but hands back a failure instead of throwing it. */
+		/**
+		 * As `step`, but hands back a failure instead of throwing it, once the retries are used up.
+		 * The failure is recorded like any result, so resuming the Run doesn't try the Step again.
+		 */
 		try<const T extends Returnable>(
 			name: string,
 			options: StepOptions<T>,
@@ -281,9 +295,12 @@ declare module "stead" {
 	/** Sets what the Run is about. */
 	export function subject(target: Subject): Promise<void>;
 
-	/** Ends the Run as `stopped`: a give-up that the Workflow handled. */
+	/**
+	 * Ends the Run as `stopped`: a give-up that the Workflow handled. Catching what it throws
+	 * doesn't keep the Run going. It works only in the body, outside Steps.
+	 */
 	export function stop(reason: string): never;
-	/** Ends the Run as `skipped`: there was nothing to do. */
+	/** Ends the Run as `skipped`: there was nothing to do. It works as {@link stop} does. */
 	export function skip(reason: string): never;
 
 	// Other Runs, inside Steps and `onEnd`
@@ -339,7 +356,10 @@ declare module "stead" {
 	/** Run summaries, newest first. */
 	export function runs(filter?: RunsFilter): Promise<RunSummary[]>;
 
-	/** Cancels a Run, stopping its agents. Its `onEnd` still runs. */
+	/**
+	 * Cancels another Run, stopping its agents. Its `onEnd` still runs. A Run that is over, or whose
+	 * `onEnd` runs already, is left alone.
+	 */
 	export function cancel(runId: string, reason: string): Promise<void>;
 
 	// The Store, inside Steps and `onEnd`
