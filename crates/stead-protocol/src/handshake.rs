@@ -11,13 +11,142 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
 
+use aws_lc_rs::encoding::AsBigEndian;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use serde::{Deserialize, Serialize};
 
-use crate::{Nonce, Ulid};
+use crate::{Ed25519PublicKey, Ed25519Signature, Nonce, Ulid};
 
 /// The protocol major this build speaks. It stays 0 until the v1 release.
 pub const PROTOCOL_MAJOR: u32 = 0;
+
+/// The domain-separation protocol tag prefixed to every [`device_auth_challenge`].
+pub const DEVICE_AUTH_DOMAIN: &str = "stead-device-auth-v1";
+
+/// The fixed, domain-separated byte string a paired Device signs for [`Auth::Device`]:
+/// `stead-device-auth-v1\n<environment_id>\n<nonce>\n<device_id>`.
+///
+/// Every field is in its canonical fixed-length ASCII wire form (26-character ULIDs and a
+/// 64-character lowercase hex nonce), separated by `\n`, so the encoding is unambiguous and
+/// independent of any transport URL or scheme.
+pub fn device_auth_challenge(environment_id: Ulid, nonce: &Nonce, device_id: Ulid) -> Vec<u8> {
+    format!("{DEVICE_AUTH_DOMAIN}\n{environment_id}\n{nonce}\n{device_id}").into_bytes()
+}
+
+/// Something that holds a Device's Ed25519 private key and can sign handshake challenges.
+///
+/// Implementing this trait lets a client plug in either an in-memory [`Ed25519SigningKey`] loaded
+/// from disk or a platform keystore whose private key never leaves the OS.
+pub trait DeviceSigner: fmt::Debug + Send + Sync {
+    /// The Device's Ed25519 public key.
+    fn public_key(&self) -> Ed25519PublicKey;
+
+    /// Signs `message` with the Device's Ed25519 private key.
+    fn sign(&self, message: &[u8]) -> Ed25519Signature;
+}
+
+impl<T: DeviceSigner + ?Sized> DeviceSigner for Arc<T> {
+    fn public_key(&self) -> Ed25519PublicKey {
+        (**self).public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Ed25519Signature {
+        (**self).sign(message)
+    }
+}
+
+/// An Ed25519 signing key pair for a Device.
+///
+/// Its `Debug` output prints only the public key and never reveals the private seed.
+#[derive(Clone)]
+pub struct Ed25519SigningKey {
+    key_pair: Ed25519KeyPair,
+}
+
+impl Ed25519SigningKey {
+    /// A raw Ed25519 private key seed's length in bytes.
+    pub const SEED_LEN: usize = 32;
+
+    /// Generates a fresh Ed25519 key pair from the OS CSPRNG.
+    pub fn generate() -> Self {
+        let key_pair = Ed25519KeyPair::generate().expect("AWS-LC Ed25519 key generation succeeds");
+        Self { key_pair }
+    }
+
+    /// Reconstructs an Ed25519 key pair from its raw 32-byte private seed.
+    pub fn from_seed(seed: [u8; Self::SEED_LEN]) -> Self {
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed)
+            .expect("a 32-byte Ed25519 seed is always valid");
+        Self { key_pair }
+    }
+
+    /// Exports the raw 32-byte private seed for persisting in a private key store.
+    pub fn seed_bytes(&self) -> [u8; Self::SEED_LEN] {
+        let seed = self
+            .key_pair
+            .seed()
+            .expect("Ed25519 key pair exposes its seed");
+        let bytes = seed
+            .as_be_bytes()
+            .expect("Ed25519 seed serializes as big-endian bytes");
+        bytes
+            .as_ref()
+            .try_into()
+            .expect("an Ed25519 seed is 32 bytes")
+    }
+
+    /// The Ed25519 public key corresponding to this signing key.
+    pub fn public_key(&self) -> Ed25519PublicKey {
+        let bytes: [u8; Ed25519PublicKey::LEN] = self
+            .key_pair
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("an Ed25519 public key is 32 bytes");
+        Ed25519PublicKey::from_bytes(bytes)
+    }
+
+    /// Produces a deterministic Ed25519 signature over `message`.
+    pub fn sign(&self, message: &[u8]) -> Ed25519Signature {
+        let sig = self.key_pair.sign(message);
+        let bytes: [u8; Ed25519Signature::LEN] = sig
+            .as_ref()
+            .try_into()
+            .expect("an Ed25519 signature is 64 bytes");
+        Ed25519Signature::from_bytes(bytes)
+    }
+
+    /// Signs the [`device_auth_challenge`] for `environment_id`, `nonce` and `device_id`.
+    pub fn sign_device_auth(
+        &self,
+        environment_id: Ulid,
+        nonce: &Nonce,
+        device_id: Ulid,
+    ) -> Ed25519Signature {
+        self.sign(&device_auth_challenge(environment_id, nonce, device_id))
+    }
+}
+
+impl fmt::Debug for Ed25519SigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ed25519SigningKey")
+            .field("public_key", &self.public_key())
+            .finish()
+    }
+}
+
+impl DeviceSigner for Ed25519SigningKey {
+    fn public_key(&self) -> Ed25519PublicKey {
+        self.public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Ed25519Signature {
+        self.sign(message)
+    }
+}
 
 /// Capability flags, sorted so that equal sets encode to equal bytes.
 pub type Capabilities = BTreeSet<String>;
@@ -89,6 +218,14 @@ pub enum Auth {
     /// For the Unix socket and SSH: the listener has already checked the peer's uid, so
     /// the client proves nothing more. It isn't allowed over `/ws`.
     Local,
+    /// A paired Device proves its Ed25519 key by signing [`device_auth_challenge`] for this
+    /// Environment, connection nonce and Device id.
+    Device {
+        /// The Device's id, assigned when it paired with this Environment.
+        device_id: Ulid,
+        /// The Ed25519 signature over [`device_auth_challenge`].
+        signature: Ed25519Signature,
+    },
     /// An auth block of a kind this build doesn't know, such as one from a newer build.
     /// It never authenticates, but it still decodes, so a client of another build is told
     /// about the build mismatch rather than failing to parse.
@@ -112,6 +249,8 @@ pub enum RejectReason {
     },
     /// The auth block didn't prove who the client is.
     AuthFailed,
+    /// The Device was paired with this Environment and has since been revoked.
+    DeviceRevoked,
     /// The client sent [`Auth::Local`] over a connection that isn't local, such as `/ws`.
     LocalAuthNotAllowed,
 }

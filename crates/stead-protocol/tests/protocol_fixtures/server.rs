@@ -14,15 +14,16 @@ use stead_protocol::request::{
 };
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
-    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, EnvironmentIndexHead,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
     EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
-    RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig, ServerSession,
-    TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot,
-    ThreadLogSource,
+    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
+    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
+    ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
+use stead_protocol::{Nonce, Ulid};
 
 use crate::script::{
     Action, Hex, ListenerSetup, PolicyAnswer, Script, Step, TerminalSetup, ThreadLogSetup,
@@ -38,6 +39,7 @@ struct InMemorySteady {
 #[derive(Default)]
 struct Storage {
     count: u64,
+    devices: HashMap<Ulid, RegisteredDevice>,
     dedupe: HashMap<DedupeKey, RecordedResponse>,
     thread_logs: HashMap<ThreadId, ThreadLogSetup>,
     environment_index: Option<EnvironmentIndex>,
@@ -328,6 +330,12 @@ impl BuildMismatchPolicy for InMemorySteady {
     }
 }
 
+impl DeviceRegistry for InMemorySteady {
+    fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice> {
+        self.storage.borrow().devices.get(&device_id).copied()
+    }
+}
+
 impl DedupeStore for InMemorySteady {
     fn recorded_response(&mut self, key: &DedupeKey) -> Option<RecordedResponse> {
         self.storage.borrow().dedupe.get(key).cloned()
@@ -348,8 +356,8 @@ impl RequestHandler for InMemorySteady {
         ) {
             return Some(body);
         }
-        // Every script's client is local, and the handler doesn't look.
-        let outcome = self.handle_request(Principal::Local, body, key, now);
+        let principal = key.map_or(Principal::Local, |key| key.principal);
+        let outcome = self.handle_request(principal, body, key, now);
         self.storage.borrow_mut().begun.push_back((id, outcome));
         None
     }
@@ -487,6 +495,20 @@ pub fn run(script: &Script) -> Result<(), String> {
             .unwrap_or(DEFAULT_OUTBOUND_QUEUE_BYTES),
     };
     let storage = Rc::new(RefCell::new(Storage {
+        devices: script
+            .setup
+            .devices
+            .iter()
+            .map(|device| {
+                (
+                    device.device_id,
+                    RegisteredDevice {
+                        public_key: device.public_key,
+                        revoked: device.revoked,
+                    },
+                )
+            })
+            .collect(),
         thread_logs: script
             .setup
             .thread_logs
@@ -507,12 +529,16 @@ pub fn run(script: &Script) -> Result<(), String> {
             .collect(),
         ..Storage::default()
     }));
-    let connect = || {
+    let mut nonces: VecDeque<Nonce> = std::iter::once(setup.nonce)
+        .chain(setup.next_nonces.iter().copied())
+        .collect();
+    let mut connect = || {
+        let nonce = nonces.pop_front().unwrap_or(setup.nonce);
         let steady = InMemorySteady {
             answer: script.setup.build_mismatch_policy,
             storage: Rc::clone(&storage),
         };
-        ServerSession::new(config.clone(), setup.nonce, steady)
+        ServerSession::new(config.clone(), nonce, steady)
     };
     let mut session = connect();
     let mut now = script.setup.now;
