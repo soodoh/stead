@@ -215,7 +215,7 @@ impl<'a> Visit<'a> for InlineImports {
     }
 
     fn visit_ts_import_type(&mut self, import: &TSImportType<'a>) {
-        // Lossy only for a lone surrogate, which names no file, so the load fails.
+        // A lone surrogate is written as `\uXXXX` text, and the load fails to find that file.
         self.specifiers
             .push(import.source.value.display().to_string());
         walk_ts_import_type(self, import);
