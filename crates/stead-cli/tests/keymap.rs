@@ -19,7 +19,7 @@ const PAGES: [Context; 4] = [
     Context::OnPage(Page::Usage),
 ];
 
-const CONTEXTS: [Context; 15] = [
+const CONTEXTS: [Context; 16] = [
     Context::Global,
     Context::Sidebar,
     Context::Conversation,
@@ -31,6 +31,7 @@ const CONTEXTS: [Context; 15] = [
     PAGES[1],
     PAGES[2],
     PAGES[3],
+    Context::Settings,
     Context::Popup,
     Context::Terminal,
     Context::EndedTerminal,
@@ -791,4 +792,32 @@ fn resize_mode_has_its_own_keys_in_both_presets() {
             assert_eq!(resolved, Resolution::Action(action), "{key}");
         }
     }
+}
+
+#[test]
+fn the_settings_view_has_keys_of_its_own() {
+    let expected = [
+        ("o", Action::OverrideSetting),
+        ("x", Action::ClearSetting),
+        ("a", Action::AddProfile),
+        ("r", Action::RenameProfile),
+        ("s", Action::SignIn),
+        ("Enter", Action::Open),
+        ("Tab", Action::NextPageTab),
+    ];
+    for keymap in [vim(), emacs()] {
+        for (keys, action) in expected {
+            let resolved = resolve(&keymap, Context::Settings, keys);
+            assert_eq!(resolved, Resolution::Action(action), "{keys}");
+        }
+    }
+    let opens = Resolution::Action(Action::ConversationSettings);
+    assert_eq!(resolve(&vim(), Context::Conversation, "Space a"), opens);
+    assert_eq!(resolve(&emacs(), Context::Conversation, "C-c a"), opens);
+    assert_eq!(resolve(&emacs(), EMACS, "C-c a"), opens);
+
+    let keymap = keymap("[keys.page.settings]\n'x' = 'none'\n'd' = 'clear_setting'\n");
+    let clears = Resolution::Action(Action::ClearSetting);
+    assert_eq!(resolve(&keymap, Context::Settings, "d"), clears);
+    assert_eq!(resolve(&keymap, Context::Settings, "x"), passed("x"));
 }

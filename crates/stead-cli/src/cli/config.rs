@@ -12,6 +12,7 @@ use toml_edit::{Document, Item, Value as TomlValue};
 
 use super::link::{Failure, Link, unexpected_response, write_line};
 use super::{Cli, ExitStatus, thread};
+use crate::config::value::{self, deref_once, lookup_json};
 use crate::config::{self, ClientFiles, ConfigFile, Edit, EditError, Revision};
 use crate::editor::{
     CasTarget, EditOutcome, EditorError, EditorOptions, SubmitResult, edit_with_editor,
@@ -115,7 +116,7 @@ pub(super) fn run_device(
                 return Err(Failure::request(format!("unknown setting `{key}`")));
             };
             let json_value = parse_value(value)?;
-            let toml_value = json_to_toml_value(&json_value)?;
+            let toml_value = value::from_json(&json_value).map_err(Failure::request)?;
             let files = ClientFiles::from_env()
                 .map_err(|error| Failure::request(format!("can't locate config.toml: {error}")))?;
             let mut file = ConfigFile::open(files.config);
@@ -437,103 +438,11 @@ fn parse_value(raw: &str) -> Result<Json, Failure> {
         return Ok(value);
     }
     if let Ok(value) = raw.parse::<TomlValue>()
-        && let Some(json) = toml_value_to_json(&value)
+        && let Some(json) = value::to_json(&value)
     {
         return Ok(json);
     }
     Ok(Json::String(raw.to_owned()))
-}
-
-fn json_to_toml_value(value: &Json) -> Result<TomlValue, Failure> {
-    match value {
-        Json::Null => Err(Failure::request("TOML does not support null values")),
-        Json::Bool(b) => Ok(TomlValue::from(*b)),
-        Json::Number(number) => {
-            if let Some(i) = number.as_i64() {
-                Ok(TomlValue::from(i))
-            } else if number.is_f64() {
-                let f = number
-                    .as_f64()
-                    .ok_or_else(|| Failure::request("number is out of range for TOML"))?;
-                Ok(TomlValue::from(f))
-            } else {
-                Err(Failure::request("number is out of range for TOML"))
-            }
-        }
-        Json::String(text) => Ok(TomlValue::from(text.as_str())),
-        Json::Array(items) => {
-            let mut array = toml_edit::Array::new();
-            for item in items {
-                array.push(json_to_toml_value(item)?);
-            }
-            Ok(TomlValue::Array(array))
-        }
-        Json::Object(entries) => {
-            let mut table = toml_edit::InlineTable::new();
-            for (key, value) in entries {
-                table.insert(key, json_to_toml_value(value)?);
-            }
-            Ok(TomlValue::InlineTable(table))
-        }
-    }
-}
-
-fn toml_item_to_json(item: &Item) -> Option<Json> {
-    match item {
-        Item::None => None,
-        Item::Value(value) => toml_value_to_json(value),
-        Item::Table(table) => {
-            let mut map = Map::new();
-            for (key, item) in table {
-                if let Some(value) = toml_item_to_json(item) {
-                    map.insert(key.to_owned(), value);
-                }
-            }
-            Some(Json::Object(map))
-        }
-        Item::ArrayOfTables(tables) => {
-            let items: Option<Vec<Json>> = tables
-                .iter()
-                .map(|table| {
-                    let mut map = Map::new();
-                    for (key, item) in table {
-                        map.insert(key.to_owned(), toml_item_to_json(item)?);
-                    }
-                    Some(Json::Object(map))
-                })
-                .collect();
-            items.map(Json::Array)
-        }
-    }
-}
-
-fn toml_value_to_json(value: &TomlValue) -> Option<Json> {
-    match value {
-        TomlValue::String(s) => Some(Json::String(s.value().clone())),
-        TomlValue::Integer(i) => Some(Json::Number((*i.value()).into())),
-        TomlValue::Float(f) => serde_json::Number::from_f64(*f.value()).map(Json::Number),
-        TomlValue::Boolean(b) => Some(Json::Bool(*b.value())),
-        TomlValue::Datetime(d) => Some(Json::String(d.value().to_string())),
-        TomlValue::Array(array) => {
-            let items: Option<Vec<Json>> = array.iter().map(toml_value_to_json).collect();
-            items.map(Json::Array)
-        }
-        TomlValue::InlineTable(table) => {
-            let mut map = Map::new();
-            for (key, value) in table {
-                map.insert(key.to_owned(), toml_value_to_json(value)?);
-            }
-            Some(Json::Object(map))
-        }
-    }
-}
-
-fn lookup_json<'a>(root: &'a Json, segments: &[String]) -> Option<&'a Json> {
-    let mut current = root;
-    for segment in segments {
-        current = current.as_object()?.get(segment)?;
-    }
-    Some(current)
 }
 
 fn has_toml_path(root: &Item, segments: &[String]) -> bool {
@@ -552,7 +461,7 @@ fn lookup_toml_json(root: &Item, segments: &[String]) -> Option<Json> {
     for segment in segments {
         current = current.as_table_like()?.get(segment)?;
     }
-    toml_item_to_json(current)
+    value::item_to_json(current)
 }
 
 struct SchemaKeyInfo {
@@ -604,12 +513,6 @@ fn is_secret_reference(map: &Map<String, Json>) -> bool {
 
 fn is_sensitive_node(node: &Json) -> bool {
     node.get("x-sensitive").and_then(Json::as_bool) == Some(true)
-}
-
-fn deref_once<'a>(root: &'a Json, node: &'a Json) -> Option<&'a Json> {
-    let reference = node.get("$ref")?.as_str()?;
-    let pointer = reference.strip_prefix('#')?;
-    root.pointer(pointer)
 }
 
 fn schema_alternatives<'a>(root: &'a Json, node: &'a Json, depth: usize) -> Vec<&'a Json> {

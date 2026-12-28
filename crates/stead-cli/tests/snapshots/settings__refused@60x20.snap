@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"────────────────────────────────────────────────────────────"
+"┃   Environment   Project   Harness profiles   Conversati…› "
+"┃                                                           "
+"┃ › ▾ steady.toml is refused                             1  "
+"┃     ◆ line 1: invalid table header                        "
+"┃                                                           "
+"┃   ▾ general                                            3  "
+"┃       listen                           not set · default  "
+"┃       keep_awake                       not set · default  "
+"┃       text_generation                  not set · default  "
+"┃                                                           "
+"┃   ▾ environment                                        2  "
+"┃       name                             not set · default  "
+"┃       icon                             not set · default  "
+"┃                                                           "
+"┃   ▾ web                                                1  "
+"┃       allowed_origins                     none · default  "
+"┃   z fold or unfold · Tab next tab                         "
+" stead  ● local                                     F1 keys "
