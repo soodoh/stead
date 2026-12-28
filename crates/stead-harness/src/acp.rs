@@ -195,6 +195,11 @@ pub struct AcpAdapter {
     /// What the session was last reported to support.
     #[serde(default)]
     capabilities: Capabilities,
+    /// Whether a Rewind failed on this process (either because a `session/rewind` RPC was refused
+    /// or because no rewind cursor was known for the target anchor), so later prompts wait for
+    /// Steady to replace the un-rewound process with a Handoff.
+    #[serde(default)]
+    rewind_failed: bool,
     outputs: VecDeque<AdapterOutput>,
 }
 
@@ -386,6 +391,7 @@ impl AcpAdapter {
             commands: Vec::new(),
             title: None,
             capabilities: Capabilities::empty(),
+            rewind_failed: false,
             outputs: VecDeque::new(),
         };
         adapter.request(initial_protocol.initialize(), Request::Initialize);
@@ -394,6 +400,20 @@ impl AcpAdapter {
 
     pub(crate) fn session_id(&self) -> Option<&NativeSessionId> {
         self.session_id.as_ref()
+    }
+
+    /// Whether this live process currently knows a rewind cursor immediately after `anchor`.
+    pub fn can_rewind_to(&self, anchor: &Anchor) -> bool {
+        self.phase == Phase::Ready
+            && anchor.kind == AnchorKind::AcpMessageId
+            && self.cursors.rewind_after(&anchor.value).is_some()
+    }
+
+    /// Whether this live process currently knows a fork cursor immediately after `anchor`.
+    pub fn can_fork_at(&self, anchor: &Anchor) -> bool {
+        self.phase == Phase::Ready
+            && anchor.kind == AnchorKind::AcpMessageId
+            && self.cursors.fork_after(&anchor.value).is_some()
     }
 
     pub(crate) fn cwd(&self) -> &PathBuf {
@@ -947,6 +967,7 @@ impl AcpAdapter {
             },
             Request::Rewind => {
                 if let Err(error) = result {
+                    self.rewind_failed = true;
                     self.refused("rewind the session", &error);
                 }
             }
@@ -1258,24 +1279,34 @@ impl AcpAdapter {
     fn fail(&mut self, error: String) {
         let error = format!("{} {error}", self.name());
         self.notice(NoticeLevel::Error, error.clone());
+        let is_unopened_fork = self.fork.is_some() && self.phase != Phase::Ready;
         self.phase = Phase::Failed {
             error: error.clone(),
         };
-        for command in std::mem::take(&mut self.waiting) {
-            self.handle_command(command);
+        // A native Fork that couldn't open leaves waiting prompts held so Steady can retry them
+        // on a Handoff session rather than settling them as failed Turns.
+        if !is_unopened_fork {
+            for command in std::mem::take(&mut self.waiting) {
+                self.handle_command(command);
+            }
         }
         self.outputs
             .push_back(AdapterOutput::request_exit(error, false));
     }
 
-    /// Whether a message has to wait until a v1 agent has answered the prompt it has.
+    /// Whether a message has to wait until a v1 agent has answered the prompt it has, or until an
+    /// in-flight `session/rewind` settles.
     ///
     /// Some agents, such as Gemini CLI, drop that prompt when another comes. agy takes the other
     /// into the running Turn, but not once the user has interrupted that Turn: it could answer both
     /// as cancelled.
     fn holds_messages(&self) -> bool {
+        let rewinding = self.rewind_failed
+            || self
+                .connection
+                .is_waiting_for(|request| matches!(request, Request::Rewind));
         let can_add = self.flavor == Flavor::Agy && !self.interrupted;
-        self.protocol == Protocol::V1 && self.owes_answer() && !can_add
+        rewinding || (self.protocol == Protocol::V1 && self.owes_answer() && !can_add)
     }
 
     /// Whether the agent has a prompt that it hasn't answered. A Turn that agy started by itself
@@ -2249,7 +2280,10 @@ impl Adapter for AcpAdapter {
                 let cursor = self.cursors.rewind_after(&anchor.value).filter(|_| is_ours);
                 match cursor.map(|cursor| wire::rewind(&session_id, cursor)) {
                     Some(message) => self.request_for(command_id, message, Request::Rewind),
-                    None => self.unsupported("a way to rewind to that point"),
+                    None => {
+                        self.rewind_failed = true;
+                        self.unsupported("a way to rewind to that point");
+                    }
                 }
             }
             CommandBody::StopSubagent { subagent } => {
@@ -2286,6 +2320,10 @@ impl Adapter for AcpAdapter {
 
     fn has_saved_session(&self) -> bool {
         self.session_saved
+    }
+
+    fn exit_requested(&self) -> bool {
+        matches!(self.phase, Phase::Failed { .. })
     }
 
     fn tick(&mut self, _now: ClockTick) {}

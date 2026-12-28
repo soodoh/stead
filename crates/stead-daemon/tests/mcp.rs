@@ -19,7 +19,7 @@ use common::claude::{FakeClaude, Follower, says};
 use common::{Home, PATIENCE, wait_for};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use stead_daemon::database::{harness_sessions, holders, threads};
+use stead_daemon::database::{harness_sessions, holders, outbox, threads};
 use stead_daemon::mcp::link::{ServerMessage, ShimMessage, decode_server_frame, encode_shim_frame};
 use stead_daemon::mcp::registry::fn_handler;
 use stead_daemon::mcp::result::{MAX_RESULT_BYTES, ToolResult};
@@ -1095,17 +1095,31 @@ fn link_frame_with_same_batch_disconnect_replays_on_reconnect() {
     thread.send("Start");
     thread.wait_for_turns(1);
 
-    let (socket, base_cursor) = steady
-        .database()
+    // Wait for Record::InputWritten to be ingested before stopping Steady: the holder writes child
+    // stdin outside its lock, so child stdout and TurnFinished can commit first, and otherwise
+    // steady2 replays the unwritten Turn 1 prompt via WriteInput on reconnect.
+    wait_for("Turn 1 input to be recorded as written", || {
+        steady
+            .database()
+            .read(|c| Ok(outbox::unwritten(c, &thread.thread_id)?.is_empty()))
+            .ok()?
+            .then_some(())
+    });
+    // Read base_cursor only after stop_with joins every runner thread so trailing stdout frames
+    // (such as FakeClaude's command_lifecycle after result) cannot advance holders.cursor between
+    // reading it and Steady exiting. Drop db before steady2 opens SQLite so WAL closes cleanly.
+    let db = Arc::clone(steady.database());
+    let thread_id = thread.stop_with(steady);
+    let (socket, base_cursor) = db
         .read(|c| {
-            let holder = holders::of_thread(c, &thread.thread_id)?
+            let holder = holders::of_thread(c, &thread_id)?
                 .into_iter()
                 .next()
                 .expect("holder recorded");
             Ok((holder.paths.socket, holder.cursor))
         })
         .unwrap();
-    let _thread_id = thread.stop_with(steady);
+    drop(db);
 
     // Stop the real holder cleanly and wait until it closes the connection (after unlinking its
     // own socket) so it cannot unlink our scripted holder's socket afterwards.

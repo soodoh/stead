@@ -1603,6 +1603,7 @@ fn rewind_to_mid_turn_waits_for_the_turn_to_finish_and_holds_subsequent_commands
 
     // Mid-turn assistant activity on the old process does not clear the pending rewind.
     let mut restored = restart(&adapter);
+    assert!(!restored.exit_requested());
     assert_eq!(restored.pending_rewind(), Some(&cut));
     assert_eq!(
         restored.held_commands(),
@@ -1624,6 +1625,8 @@ fn rewind_to_mid_turn_waits_for_the_turn_to_finish_and_holds_subsequent_commands
         matches!(outputs.last(), Some(AdapterOutput::RequestExit(exit)) if !exit.force),
         "{outputs:?}"
     );
+    assert!(restored.exit_requested());
+    assert!(restart(&restored).exit_requested());
     assert_eq!(restored.pending_rewind(), Some(&cut));
 }
 

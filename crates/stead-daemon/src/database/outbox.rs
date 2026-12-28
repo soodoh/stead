@@ -82,6 +82,21 @@ pub fn accepted(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resu
         .collect()
 }
 
+/// Every command accepted for the Thread whose bytes have not yet been produced for the holder,
+/// including commands the adapter is currently holding for later.
+pub fn unsent(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<Vec<Command>> {
+    connection
+        .prepare_cached(
+            "SELECT command_id, body FROM outbox
+             WHERE thread_id = ?1 AND bytes IS NULL AND body IS NOT NULL ORDER BY position",
+        )?
+        .query_map([thread_id.as_str()], |row| {
+            let id = CommandId::new(row.get::<_, String>(0)?);
+            Ok(Command::new(id, json::get(row, 1)?))
+        })?
+        .collect()
+}
+
 /// Whether the Thread's messages want a process: there are some, and its Worktree doesn't hold them
 /// back until it is set up.
 pub fn wants_process(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
@@ -200,6 +215,17 @@ pub fn has_all(connection: &Connection, command_ids: &[CommandId]) -> rusqlite::
 pub fn clear(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM outbox WHERE thread_id = ?1")?
         .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
+/// Takes out any queued `rewind_to` commands for a Thread once they are superseded by another
+/// Rewind or external catch-up, carried as a persisted Claude `pending_rewind`, or left behind by
+/// a session transition.
+pub fn remove_rewinds(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "DELETE FROM outbox WHERE thread_id = ?1 AND body ->> '$.type' = 'rewind_to'",
+    )?
+    .execute([thread_id.as_str()])?;
     Ok(())
 }
 

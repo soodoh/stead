@@ -1,0 +1,885 @@
+//! Conversation Rewind: takes a Thread's conversation back to an earlier item without deleting
+//! history from its log.
+//!
+//! Writes an [`ItemKind::Rewind`] marker and one [`Patch::MarkRewound`] for every kept item after
+//! the target (never overwriting earlier `rewound_by` ids and never marking the marker itself).
+//! Then rewinds the Harness natively via `rewind_to(anchor)` (or Claude's `pending_rewind`) when
+//! supported, or falls back to a [`HandoffReason::Rewind`] Handoff of the kept log otherwise.
+
+use stead_harness::catalogue::Protocol;
+use stead_harness::{Anchor, AnchorKind, Capability, Command, CommandBody};
+use stead_protocol::Timestamp;
+use stead_protocol::request::{ErrorCode, Outcome, ResponseBody, RewindMode};
+use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread_log::{
+    EntryBody, HandoffReason, Item, ItemId, ItemKind, Patch, RewindId, ThreadId,
+};
+
+use super::fork::resolve_anchor;
+use super::stead_messages::forget_interrupted_turn;
+use super::{add_item, fresh_command_id, fresh_id, index, leave_session, refuse, unknown_thread};
+use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
+use crate::database::thread_log::{self, NewEntry};
+use crate::database::{WriteTx, outbox, threads};
+use crate::harnesses::adapter::{self, HarnessAdapter};
+use crate::harnesses::can_resume;
+use crate::mapper::MappingState;
+use crate::profile::Profiles;
+
+/// Answers a `thread_rewind` request.
+pub fn rewind(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    target_item_id: &ItemId,
+    mode: RewindMode,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    if mode != RewindMode::ConversationOnly {
+        return Ok(refuse(
+            ErrorCode::UnsupportedOption,
+            "this Steady only supports conversation_only rewind",
+        ));
+    }
+    let Some(thread) = threads::get(tx, thread_id)? else {
+        return Ok(unknown_thread());
+    };
+    let mapping = harness_sessions::mapping(tx, thread_id)?;
+    if mapping.is_working() || mapping.has_open_requests() {
+        return Ok(refuse(
+            ErrorCode::ThreadWorking,
+            "the Thread is working; interrupt it or wait for it first",
+        ));
+    }
+    let Some((_, items)) = thread_log::snapshot(tx, thread_id)? else {
+        return Ok(unknown_thread());
+    };
+    let slice = items.as_slice();
+    let Some(target_pos) = slice.iter().position(|item| item.id == *target_item_id) else {
+        return Ok(refuse(
+            ErrorCode::UnknownItem,
+            "there is no such item in the Thread log",
+        ));
+    };
+    let target = &slice[target_pos];
+    if target.rewound_by.is_some() {
+        return Ok(refuse(
+            ErrorCode::InvalidItem,
+            "cannot rewind to a rewound item",
+        ));
+    }
+    if target.scope.is_some() {
+        return Ok(refuse(
+            ErrorCode::InvalidItem,
+            "cannot rewind to a Subagent item",
+        ));
+    }
+
+    harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;
+    threads::set_state(tx, thread_id, ThreadState::Idle)?;
+    threads::set_resets_at(tx, thread_id, None)?;
+    threads::touch_activity(tx, thread_id, now)?;
+    forget_interrupted_turn(tx, thread_id)?;
+
+    let current_session = harness_sessions::current(tx, thread_id)?;
+    let next_session = threads::next_session(tx, thread_id)?;
+    let rewind_id = RewindId::new(fresh_id(now)?.to_string());
+    let marker_session = current_session.index.max(target.session_index);
+    let crosses_session = target.session_index < current_session.index;
+    let to_mark_items: Vec<&Item> = slice[target_pos + 1..]
+        .iter()
+        .filter(|item| item.rewound_by.is_none())
+        .collect();
+    let stays_in_pending_session = target.session_index > current_session.index
+        && match next_session {
+            Some(SessionStart::Fresh) => slice[..=target_pos].iter().any(|item| {
+                item.rewound_by.is_none()
+                    && item.scope.is_none()
+                    && item.session_index > current_session.index
+                    && matches!(item.kind, ItemKind::FreshSession)
+            }),
+            Some(SessionStart::Handoff { .. }) => to_mark_items
+                .iter()
+                .all(|item| item.session_index > current_session.index),
+            _ => false,
+        };
+    let to_mark: Vec<ItemId> = to_mark_items.iter().map(|item| item.id.clone()).collect();
+
+    add_item(
+        tx,
+        thread_id,
+        marker_session,
+        ItemKind::Rewind {
+            rewind_id: rewind_id.clone(),
+            target_item_id: target_item_id.clone(),
+        },
+        now,
+    )?;
+    for item_id in &to_mark {
+        thread_log::append(
+            tx,
+            thread_id,
+            NewEntry {
+                timestamp: now,
+                turn_id: None,
+                body: EntryBody::Patch {
+                    item_id: item_id.clone(),
+                    patch: Patch::MarkRewound {
+                        rewind_id: rewind_id.clone(),
+                    },
+                },
+            },
+        )?;
+    }
+
+    if (!to_mark.is_empty() && !stays_in_pending_session) || crosses_session {
+        // Supersede any queued Rewind command from an earlier `thread_rewind` before pushing a new
+        // native Rewind or falling back to a Handoff session.
+        outbox::remove_rewinds(tx, thread_id)?;
+        match plan_native_rewind(
+            &thread,
+            &current_session,
+            next_session.is_some(),
+            slice,
+            target_pos,
+            profiles,
+        ) {
+            Some(NativeRewind::Claude(anchor)) => {
+                // Keep `last_anchor` at the disk tip so external catch-up stays quiet until
+                // another program actually writes past it.
+                harness_sessions::set_pending_rewind(tx, thread_id, Some(&anchor))?;
+                if current_session.process.is_some() {
+                    let command =
+                        Command::new(fresh_command_id(now)?, CommandBody::RewindTo { anchor });
+                    outbox::push(tx, thread_id, &command)?;
+                }
+            }
+            Some(NativeRewind::Command(anchor)) => {
+                let command =
+                    Command::new(fresh_command_id(now)?, CommandBody::RewindTo { anchor });
+                outbox::push(tx, thread_id, &command)?;
+            }
+            None => {
+                harness_sessions::set_pending_rewind(tx, thread_id, None)?;
+                leave_session(
+                    tx,
+                    thread_id,
+                    SessionStart::Handoff {
+                        reason: HandoffReason::Rewind,
+                    },
+                    now,
+                )?;
+            }
+        }
+    }
+
+    index::publish(tx, thread_id, profiles, now)?;
+    Ok(Outcome::Result(ResponseBody::ThreadRewound { rewind_id }))
+}
+
+enum NativeRewind {
+    /// Persist `pending_rewind`, and tell the running Claude process (if any) via `RewindTo`.
+    Claude(Anchor),
+    /// Send `CommandBody::RewindTo { anchor }` through the outbox (pi or live ACP).
+    Command(Anchor),
+}
+
+fn plan_native_rewind(
+    thread: &Thread,
+    session: &HarnessSession,
+    is_leaving_session: bool,
+    items: &[Item],
+    target_pos: usize,
+    profiles: &Profiles,
+) -> Option<NativeRewind> {
+    if is_leaving_session
+        || !session.resumable
+        || session.native_id.is_none()
+        || items[target_pos].session_index != session.index
+    {
+        return None;
+    }
+    let profile = profiles.find(&thread.profile).ok()?;
+    let key = profiles.continuation_key(&profile);
+    if !can_resume(session, &key, profiles) {
+        return None;
+    }
+    let (static_caps, _) = adapter::supported(profile.harness);
+    if !static_caps.supports(Capability::Rewind) {
+        return None;
+    }
+    match (profile.harness.id, profile.harness.protocol) {
+        ("agy", _) => None,
+        (_, Protocol::Claude) => {
+            if session
+                .capabilities
+                .as_ref()
+                .is_some_and(|live| !live.supports(Capability::Rewind))
+            {
+                return None;
+            }
+            let anchor = resolve_anchor(items, target_pos, session.index, AnchorKind::ClaudeUuid)?;
+            Some(NativeRewind::Claude(anchor))
+        }
+        (_, Protocol::Pi) => {
+            if session
+                .capabilities
+                .as_ref()
+                .is_some_and(|live| !live.supports(Capability::Rewind))
+            {
+                return None;
+            }
+            let anchor = resolve_anchor(items, target_pos, session.index, AnchorKind::PiEntryId)?;
+            Some(NativeRewind::Command(anchor))
+        }
+        (_, Protocol::Acp) => {
+            let process = session.process.as_ref()?;
+            if process.stale || !session.supports(Capability::Rewind) {
+                return None;
+            }
+            let anchor =
+                resolve_anchor(items, target_pos, session.index, AnchorKind::AcpMessageId)?;
+            let adapter = HarnessAdapter::restore(&process.adapter_state).ok()?;
+            adapter
+                .can_rewind_to(&anchor)
+                .then_some(NativeRewind::Command(anchor))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use stead_harness::{ClaudeAdapter, NativeSessionId};
+    use stead_holder::paths::{HolderId, HolderPaths};
+    use stead_protocol::thread::ThreadOptions;
+    use stead_protocol::thread_log::{Origin, TurnCause, TurnId, TurnOutcome};
+
+    use super::*;
+    use crate::database::harness_sessions::SessionProcess;
+    use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
+    use crate::database::{Database, MIGRATIONS};
+    use crate::handoff;
+    use crate::harnesses::replacement::RunsWith;
+    use crate::profile::ProfileSource;
+    use crate::settings::files::SettingsFiles;
+    use crate::settings::registry;
+    use crate::settings::watch::Watcher;
+    use crate::threads::{self as requests, NewThread};
+
+    struct Fixture {
+        dir: PathBuf,
+        database: Database,
+        profiles: ProfileSource,
+        _watcher: Watcher,
+        thread_id: ThreadId,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn at(millis: i64) -> Timestamp {
+        Timestamp::from_unix_millis(millis).unwrap()
+    }
+
+    fn create_entry(
+        now: Timestamp,
+        turn_id: Option<&str>,
+        id: &str,
+        session_index: u32,
+        kind: ItemKind,
+    ) -> NewEntry {
+        NewEntry {
+            timestamp: now,
+            turn_id: turn_id.map(TurnId::new),
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new(id),
+                    turn_id: None,
+                    scope: None,
+                    session_index,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind,
+                },
+            },
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("stead-rewind-{}", crate::random::uuid().unwrap()));
+            fs::create_dir_all(&dir).unwrap();
+            let config_path = dir.join("steady.toml");
+            fs::write(
+                &config_path,
+                format!(
+                    "[profiles.prof_a]\nharness = \"claude\"\nhome = \"{}\"\n\n\
+                     [profiles.prof_b]\nharness = \"claude\"\nhome = \"{}\"\n\n\
+                     [profiles.prof_c]\nharness = \"claude\"\nhome = \"{}\"\n",
+                    dir.join("home-a").display(),
+                    dir.join("home-b").display(),
+                    dir.join("home-c").display(),
+                ),
+            )
+            .unwrap();
+            let database = Database::open(
+                &dir.join("steady.db"),
+                &dir.join("progress"),
+                MIGRATIONS,
+                at(0),
+                |_| (),
+            )
+            .unwrap();
+            let files = Arc::new(SettingsFiles::new(
+                config_path,
+                dir.join("secrets.json"),
+                registry(),
+            ));
+            let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+            let profiles = ProfileSource {
+                settings: watcher.settings().clone(),
+                files,
+                variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+            };
+            let current = profiles.current();
+            let created = database
+                .write(move |tx| {
+                    requests::create(
+                        tx,
+                        NewThread {
+                            cwd: "/".to_owned(),
+                            options: ThreadOptions {
+                                profile: Some("prof_a".to_owned()),
+                                ..ThreadOptions::default()
+                            },
+                            ..NewThread::default()
+                        },
+                        None,
+                        &current,
+                        at(1_000),
+                    )
+                })
+                .unwrap();
+            let Outcome::Result(ResponseBody::ThreadCreated { thread }) = created else {
+                panic!("the Thread wasn't created: {created:?}");
+            };
+            Self {
+                dir,
+                database,
+                profiles,
+                _watcher: watcher,
+                thread_id: thread.id,
+            }
+        }
+
+        fn seed_turn_one_with_process(&self) {
+            let thread_id = self.thread_id.clone();
+            let profiles = self.profiles.current();
+            let holder_id = HolderId::new("01JFQ0000000000000000000RW").unwrap();
+            let paths = HolderPaths::from_dirs(&self.dir, &self.dir, &holder_id);
+            self.database
+                .write(move |tx| {
+                    let thread = threads::get(tx, &thread_id)?.unwrap();
+                    let profile = profiles.find(&thread.profile).unwrap();
+                    let session_id = NativeSessionId::new("sess-0");
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: holder_id.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths,
+                            pid: None,
+                            protocol_version: None,
+                            state: HolderState::Running,
+                            cursor: 0,
+                        },
+                    )?;
+                    let adapter =
+                        HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(session_id.clone())));
+                    let process = SessionProcess {
+                        holder_id,
+                        adapter_state: adapter.save_state().unwrap(),
+                        runs_with: Some(RunsWith::of(&thread, &profile)),
+                        stale: false,
+                    };
+                    let key = profiles.continuation_key(&profile);
+                    harness_sessions::start_process(
+                        tx,
+                        &thread_id,
+                        Some(&session_id),
+                        &key,
+                        &process,
+                    )?;
+                    harness_sessions::set_resumable(tx, &thread_id)?;
+                    for entry in [
+                        create_entry(
+                            at(1_100),
+                            Some("t1"),
+                            "s0-u",
+                            0,
+                            ItemKind::UserMessage {
+                                text: "Remember alpha".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: None,
+                            },
+                        ),
+                        create_entry(
+                            at(1_200),
+                            Some("t1"),
+                            "s0-ts",
+                            0,
+                            ItemKind::TurnStarted {
+                                cause: TurnCause::Message,
+                            },
+                        ),
+                        create_entry(
+                            at(1_300),
+                            Some("t1"),
+                            "s0-a",
+                            0,
+                            ItemKind::AssistantMessage {
+                                text: "Alpha noted".to_owned(),
+                            },
+                        ),
+                        create_entry(
+                            at(1_400),
+                            Some("t1"),
+                            "s0-tf",
+                            0,
+                            ItemKind::TurnFinished {
+                                outcome: TurnOutcome::Completed,
+                            },
+                        ),
+                    ] {
+                        thread_log::append(tx, &thread_id, entry)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn rewind_past_empty_harness_session_starts_rewind_handoff() {
+        let fixture = Fixture::new();
+        fixture.seed_turn_one_with_process();
+
+        // Harness moves on its own to an empty Session 1 (`SessionStart::Harness`), writing no
+        // log items on Session 1 (e.g. Claude `/clear` or pi extension switch between Turns).
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                move |tx| {
+                    let next_mapping =
+                        harness_sessions::mapping(tx, &thread_id)?.into_next_session();
+                    harness_sessions::follow(
+                        tx,
+                        &thread_id,
+                        &NativeSessionId::new("sess-1"),
+                        false,
+                    )?;
+                    harness_sessions::set_mapping(tx, &thread_id, &next_mapping)
+                }
+            })
+            .unwrap();
+
+        let current = fixture
+            .database
+            .read(|c| harness_sessions::current(c, &fixture.thread_id))
+            .unwrap();
+        assert_eq!(current.index, 1);
+        assert_eq!(current.start, Some(SessionStart::Harness));
+
+        // Rewind to the last item of Session 0 (`s0-tf`): `to_mark` is empty, but the target
+        // crosses back from Session 1 to Session 0, so Steady must schedule a Rewind Handoff.
+        let outcome = fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| {
+                    rewind(
+                        tx,
+                        &thread_id,
+                        &ItemId::new("s0-tf"),
+                        RewindMode::ConversationOnly,
+                        &profiles,
+                        at(2_000),
+                    )
+                }
+            })
+            .unwrap();
+        let Outcome::Result(ResponseBody::ThreadRewound { rewind_id }) = outcome else {
+            panic!("expected ThreadRewound, got {outcome:?}");
+        };
+
+        assert_eq!(
+            fixture
+                .database
+                .read(|c| threads::next_session(c, &fixture.thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+
+        // Once the process exits and Session 2 begins, its Handoff digest must carry Session 0's
+        // conversation past the rewound empty `SessionStart::Harness` session.
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                move |tx| {
+                    harness_sessions::end_process(tx, &thread_id)?;
+                    handoff::start_next_session(tx, &thread_id, at(2_500))
+                }
+            })
+            .unwrap();
+        let session2 = fixture
+            .database
+            .read(|c| harness_sessions::current(c, &fixture.thread_id))
+            .unwrap();
+        assert_eq!(session2.index, 2);
+        assert_eq!(
+            session2.start,
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+        let (_, items) = fixture
+            .database
+            .read(|c| thread_log::snapshot(c, &fixture.thread_id))
+            .unwrap()
+            .unwrap();
+        let slice = items.as_slice();
+        let rewind_item = slice
+            .iter()
+            .find(|item| matches!(&item.kind, ItemKind::Rewind { rewind_id: id, .. } if *id == rewind_id))
+            .expect("rewind marker written");
+        assert_eq!(rewind_item.session_index, 1);
+        let handoff_item = slice
+            .iter()
+            .find_map(|item| match &item.kind {
+                ItemKind::Handoff {
+                    from_session_index,
+                    to_session_index,
+                    reason,
+                    digest_tokens,
+                } => Some((
+                    *from_session_index,
+                    *to_session_index,
+                    *reason,
+                    *digest_tokens,
+                )),
+                _ => None,
+            })
+            .expect("handoff item written");
+        assert_eq!(handoff_item.0, Some(1));
+        assert_eq!(handoff_item.1, 2);
+        assert_eq!(handoff_item.2, HandoffReason::Rewind);
+        assert!(
+            handoff_item.3 > 0,
+            "handoff digest must include Session 0 history"
+        );
+    }
+
+    #[test]
+    fn rewind_to_pending_fresh_session_preserves_fresh_and_session_index() {
+        let fixture = Fixture::new();
+        fixture.seed_turn_one_with_process();
+
+        // While idle P0 is still exiting on Session 0, start a Fresh session (appending `fs1` on
+        // Session 1) and switch profile (appending `pc1` on Session 1).
+        let fresh = fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| requests::start_fresh_session(tx, &thread_id, &profiles, at(2_000))
+            })
+            .unwrap();
+        assert!(matches!(fresh, Outcome::Result(_)));
+        let switched = fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| {
+                    requests::set_options(
+                        tx,
+                        &thread_id,
+                        ThreadOptions {
+                            profile: Some("prof_b".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        &profiles,
+                        at(2_100),
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(switched, Outcome::Result(_)));
+
+        let (_, items) = fixture
+            .database
+            .read(|c| thread_log::snapshot(c, &fixture.thread_id))
+            .unwrap()
+            .unwrap();
+        let fs_id = items
+            .as_slice()
+            .iter()
+            .find(|item| matches!(item.kind, ItemKind::FreshSession))
+            .expect("fresh_session item")
+            .id
+            .clone();
+        let pc_id = items
+            .as_slice()
+            .iter()
+            .find(|item| matches!(item.kind, ItemKind::ProfileChanged { .. }))
+            .expect("profile_changed item")
+            .id
+            .clone();
+
+        // Rewind to `fs1` before P0 exits: `pc1` is marked rewound, the `Rewind` marker lands on
+        // Session 1 (not Session 0), and `next_session` stays `SessionStart::Fresh`.
+        let outcome = fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = fixture.profiles.current();
+                let fs_id = fs_id.clone();
+                move |tx| {
+                    rewind(
+                        tx,
+                        &thread_id,
+                        &fs_id,
+                        RewindMode::ConversationOnly,
+                        &profiles,
+                        at(2_200),
+                    )
+                }
+            })
+            .unwrap();
+        let Outcome::Result(ResponseBody::ThreadRewound { rewind_id }) = outcome else {
+            panic!("expected ThreadRewound, got {outcome:?}");
+        };
+        assert_eq!(
+            fixture
+                .database
+                .read(|c| threads::next_session(c, &fixture.thread_id))
+                .unwrap(),
+            Some(SessionStart::Fresh)
+        );
+
+        // Once P0 exits, Session 1 starts as `Fresh` with no spurious `Handoff` item.
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                move |tx| {
+                    harness_sessions::end_process(tx, &thread_id)?;
+                    handoff::start_next_session(tx, &thread_id, at(2_500))
+                }
+            })
+            .unwrap();
+        let session1 = fixture
+            .database
+            .read(|c| harness_sessions::current(c, &fixture.thread_id))
+            .unwrap();
+        assert_eq!(session1.index, 1);
+        assert_eq!(session1.start, Some(SessionStart::Fresh));
+
+        let (_, items) = fixture
+            .database
+            .read(|c| thread_log::snapshot(c, &fixture.thread_id))
+            .unwrap()
+            .unwrap();
+        let slice = items.as_slice();
+        let pc_item = slice.iter().find(|item| item.id == pc_id).unwrap();
+        assert_eq!(pc_item.rewound_by.as_ref(), Some(&rewind_id));
+        let rewind_item = slice
+            .iter()
+            .find(|item| matches!(&item.kind, ItemKind::Rewind { rewind_id: id, .. } if *id == rewind_id))
+            .unwrap();
+        assert_eq!(rewind_item.session_index, 1);
+        assert!(
+            !slice
+                .iter()
+                .any(|item| matches!(item.kind, ItemKind::Handoff { .. })),
+            "must not emit a spurious Handoff item for a pending Fresh session: {slice:?}"
+        );
+    }
+
+    #[test]
+    fn rewind_before_pending_fresh_session_item_switches_to_rewind_handoff() {
+        let fixture = Fixture::new();
+        fixture.seed_turn_one_with_process();
+
+        // While P0 is exiting on Session 0: switch `prof_a -> prof_b` (appending `pc1` at Session
+        // 1), then request a Fresh session (appending `fs1` at Session 1).
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| {
+                    requests::set_options(
+                        tx,
+                        &thread_id,
+                        ThreadOptions {
+                            profile: Some("prof_b".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        &profiles,
+                        at(2_000),
+                    )
+                }
+            })
+            .unwrap();
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| requests::start_fresh_session(tx, &thread_id, &profiles, at(2_100))
+            })
+            .unwrap();
+
+        let (_, items) = fixture
+            .database
+            .read(|c| thread_log::snapshot(c, &fixture.thread_id))
+            .unwrap()
+            .unwrap();
+        let pc_id = items
+            .as_slice()
+            .iter()
+            .find(|item| matches!(item.kind, ItemKind::ProfileChanged { .. }))
+            .expect("profile_changed item")
+            .id
+            .clone();
+
+        // Rewinding to `pc1` marks `fs1` rewound even though `pc1` is already on Session 1;
+        // `next_session` must switch from `Fresh` to `Handoff { Rewind }` so Session 0 is kept.
+        let outcome = fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| {
+                    rewind(
+                        tx,
+                        &thread_id,
+                        &pc_id,
+                        RewindMode::ConversationOnly,
+                        &profiles,
+                        at(2_200),
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::Result(ResponseBody::ThreadRewound { .. })
+        ));
+        assert_eq!(
+            fixture
+                .database
+                .read(|c| threads::next_session(c, &fixture.thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+    }
+
+    #[test]
+    fn rewind_within_pending_profile_switch_preserves_profile_switch() {
+        let fixture = Fixture::new();
+        fixture.seed_turn_one_with_process();
+
+        // Switch `prof_a -> prof_b` (`pc1` on Session 1, `ProfileSwitch`) then `prof_b -> prof_c`
+        // (`pc2` on Session 1, still `ProfileSwitch`) before P0 exits.
+        for (profile, ts) in [("prof_b", 2_000), ("prof_c", 2_100)] {
+            let res = fixture
+                .database
+                .write({
+                    let thread_id = fixture.thread_id.clone();
+                    let profiles = fixture.profiles.current();
+                    move |tx| {
+                        requests::set_options(
+                            tx,
+                            &thread_id,
+                            ThreadOptions {
+                                profile: Some(profile.to_owned()),
+                                ..ThreadOptions::default()
+                            },
+                            &profiles,
+                            at(ts),
+                        )
+                    }
+                })
+                .unwrap();
+            assert!(matches!(res, Outcome::Result(_)));
+        }
+
+        let (_, items) = fixture
+            .database
+            .read(|c| thread_log::snapshot(c, &fixture.thread_id))
+            .unwrap()
+            .unwrap();
+        let pc1_id = items
+            .as_slice()
+            .iter()
+            .find(|item| matches!(item.kind, ItemKind::ProfileChanged { .. }))
+            .expect("first profile_changed item")
+            .id
+            .clone();
+
+        // Rewinding to `pc1` only marks `pc2` (also on pending Session 1), so Session 0 is
+        // untouched and `next_session` stays `ProfileSwitch`.
+        let outcome = fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| {
+                    rewind(
+                        tx,
+                        &thread_id,
+                        &pc1_id,
+                        RewindMode::ConversationOnly,
+                        &profiles,
+                        at(2_200),
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::Result(ResponseBody::ThreadRewound { .. })
+        ));
+        assert_eq!(
+            fixture
+                .database
+                .read(|c| threads::next_session(c, &fixture.thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::ProfileSwitch,
+            })
+        );
+    }
+}

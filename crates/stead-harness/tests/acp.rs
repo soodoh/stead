@@ -5310,3 +5310,115 @@ fn v1_output_after_prompt_response_attaches_to_last_turn_and_never_starts_one() 
         "{late:?}"
     );
 }
+
+#[test]
+fn rewind_cursor_miss_holds_following_prompt_until_replaced() {
+    let mut adapter = ready(&v2_agent());
+    let rewind = Command::new(
+        CommandId::new("rewind-miss"),
+        CommandBody::RewindTo {
+            anchor: Anchor::acp_message_id("missing-msg"),
+        },
+    );
+    let follow_up = Command::prompt_text(CommandId::new("prompt-after-miss"), "Next turn");
+
+    adapter.handle_command(rewind);
+    adapter.handle_command(follow_up);
+    let drained = drain(&mut adapter);
+
+    assert!(
+        drained.writes.is_empty(),
+        "prompt after a missed rewind cursor must not be written to the un-rewound session: {:?}",
+        drained.writes
+    );
+    assert_eq!(
+        adapter.held_commands(),
+        vec![CommandId::new("prompt-after-miss")]
+    );
+    assert!(
+        notices(&drained.events).iter().any(|(level, text)| {
+            *level == NoticeLevel::Warning && text.contains("doesn't offer a way to rewind")
+        }),
+        "expected rewind-unsupported warning notice, got {:?}",
+        drained.events
+    );
+}
+
+#[test]
+fn in_flight_rewind_ok_does_not_clear_newer_rewind_failure_or_release_held_prompt() {
+    let mut adapter = ready(&v2_agent());
+    let rewind = json!({"rewind": {}});
+    feed(
+        &mut adapter,
+        &[
+            whole_message("user_message", "user-1"),
+            whole_message("agent_message", "agent-1"),
+            whole_message("user_message", "user-2"),
+            cursor("cur-3", "before", "user_message", "user-2", &rewind),
+            whole_message("agent_message", "agent-2"),
+            cursor("cur-4", "after", "agent_message", "agent-2", &rewind),
+        ]
+        .map(|update_| update(&update_)),
+    );
+    let _ = drain(&mut adapter);
+
+    // 1. First rewind dispatches an in-flight `session/rewind` RPC (`agent-1` -> `cur-3`).
+    let first_sent = rewind_to(&mut adapter, "agent-1").writes;
+    assert_eq!(first_sent.len(), 1);
+    let first_request = &first_sent[0].1;
+    assert_eq!(first_request["method"], "session/rewind");
+
+    // 2. Before the agent answers #1, a second rewind misses its cursor (`user-1` has no cursor
+    //    after it) and sets `rewind_failed = true`, holding the subsequent prompt `P3`.
+    adapter.handle_command(Command::new(
+        CommandId::new("rewind-2-miss"),
+        CommandBody::RewindTo {
+            anchor: Anchor::acp_message_id("user-1"),
+        },
+    ));
+    adapter.handle_command(Command::prompt_text(CommandId::new("prompt-p3"), "P3"));
+    let after_miss = drain(&mut adapter);
+    assert!(after_miss.writes.is_empty());
+    assert_eq!(adapter.held_commands(), vec![CommandId::new("prompt-p3")]);
+
+    // 3. The agent's `Ok` reply to #1 arrives before Steady ends the process: it must NOT clear
+    //    `rewind_failed` or release held `P3` to the agent at the older rewind point.
+    feed(&mut adapter, &[result(first_request, &json!({}))]);
+    let after_ok = drain(&mut adapter);
+    assert!(
+        after_ok.writes.is_empty(),
+        "Ok response to earlier Rewind must not release prompt held after newer rewind failure: {:?}",
+        after_ok.writes
+    );
+    assert_eq!(adapter.held_commands(), vec![CommandId::new("prompt-p3")]);
+}
+
+#[test]
+fn failed_acp_fork_persists_exit_requested_across_restart() {
+    let mut adapter = AcpAdapter::new(
+        "/work",
+        HeadlessSession::Fork {
+            parent_session_id: NativeSessionId::new("parent-sess"),
+            at: None,
+            session_id: None,
+        },
+    )
+    .unwrap();
+    assert!(!adapter.exit_requested());
+    let init = drain(&mut adapter).writes.remove(0).1;
+    feed(
+        &mut adapter,
+        &[result(
+            &init,
+            &json!({
+                "protocolVersion": 2,
+                "info": {"name": "some-agent", "version": "1.0.0"},
+                "capabilities": {"session": {}},
+            }),
+        )],
+    );
+    let drained = drain(&mut adapter);
+    assert_eq!(drained.exits.len(), 1);
+    assert!(adapter.exit_requested());
+    assert!(round_trip(&adapter).exit_requested());
+}

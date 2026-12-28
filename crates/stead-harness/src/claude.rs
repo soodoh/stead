@@ -1822,6 +1822,10 @@ impl Adapter for ClaudeAdapter {
         self.session_saved
     }
 
+    fn exit_requested(&self) -> bool {
+        self.identity.exit_requested()
+    }
+
     fn tick(&mut self, _now: ClockTick) {}
 
     /// Settles everything still open once stdout ends: the process is gone, so nothing else

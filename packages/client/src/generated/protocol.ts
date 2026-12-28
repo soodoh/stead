@@ -308,7 +308,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link";
 
 /**
  * What becomes of a message that is sent while a Thread works.
@@ -1532,7 +1532,32 @@ options: ThreadOptions, } | { "type": "thread_fresh_session",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "thread_mark_read", 
+thread_id: ThreadId, } | { "type": "thread_fork", 
+/**
+ * The Thread to fork from.
+ */
+thread_id: ThreadId, 
+/**
+ * The last item of the parent's Thread log that the Fork keeps.
+ */
+item_id: ItemId, 
+/**
+ * The new Thread's title, if it gets one now: not blank, and at most [`MAX_TITLE_LEN`]
+ * long.
+ */
+title?: string | null, } | { "type": "thread_rewind", 
+/**
+ * The Thread to rewind.
+ */
+thread_id: ThreadId, 
+/**
+ * The last item the Thread keeps.
+ */
+target_item_id: ItemId, 
+/**
+ * What the Rewind takes back. Defaults to [`RewindMode::ConversationOnly`].
+ */
+mode: RewindMode, } | { "type": "thread_mark_read", 
 /**
  * The Thread.
  */
@@ -1844,7 +1869,15 @@ outcome: WithdrawalOutcome, } | { "type": "thread_queue_edited" } | { "type": "t
 /**
  * The Thread as it is now.
  */
-thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_marked_read" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_forked", 
+/**
+ * The new forked Thread.
+ */
+thread: Thread, } | { "type": "thread_rewound", 
+/**
+ * The id of the Rewind marker written to the Thread log.
+ */
+rewind_id: RewindId, } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_marked_read" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -1921,6 +1954,11 @@ export type ReviewDecision = "approved" | "changes_requested" | "review_required
  * The id of the Rewind that marked an item as rewound (a ULID).
  */
 export type RewindId = string;
+
+/**
+ * What a [`RequestBody::ThreadRewind`] takes back.
+ */
+export type RewindMode = "conversation_only";
 
 /**
  * The id of a Run: one execution of a Workflow.
