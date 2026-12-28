@@ -996,3 +996,19 @@ fn the_card_of_a_subagent_links_what_it_fetches_as_a_whole() {
     );
     assert!(driver.links().contains(&link), "{:?}", driver.links());
 }
+
+#[test]
+fn a_setting_clicked_over_the_conversation_stays_on_its_line_and_opens_on_a_second_click() {
+    let steady = FakeSteady::new();
+    let mut driver = open_log(&steady, []);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char(' '));
+    driver.key(KeyCode::Char('a'));
+    // The last of its settings that shows, under the first one's detail.
+    let at = find(&driver, "motion");
+
+    click_on(&mut driver, "motion");
+    assert_eq!(find(&driver, "motion"), at);
+    click_on(&mut driver, "motion");
+    assert_shows(&driver, "Enter saves");
+}
