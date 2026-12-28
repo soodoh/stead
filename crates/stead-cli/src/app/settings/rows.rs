@@ -18,6 +18,9 @@ use crate::text::{one_line, truncate};
 /// How wide a value gets beside its setting's name. The detail has all of it.
 const VALUE_WIDTH: usize = 22;
 
+/// What is said of a file that isn't TOML.
+pub(super) const NOT_TOML: &str = "It isn't valid TOML, so what it says can't show here.";
+
 /// What stands in for a credential.
 const MASK: &str = "••••••";
 
@@ -278,11 +281,14 @@ fn grouped(
 }
 
 /// Says that `file` is refused, over the settings.
-fn refused(tab: SettingsTab, file: &str, error: &str) -> Section {
+fn refused(tab: SettingsTab, file: &str, error: &str, is_toml: bool) -> Section {
     let detail = [
         "The settings from before stay in force until it is mended.",
-        // What is wrong can be mended here, so it has to show.
-        "What shows here is what the file says, as far as it can be read.",
+        match is_toml {
+            // What is wrong can be mended here, so it has to show.
+            true => "What shows here is what the file says, as far as it can be read.",
+            false => NOT_TOML,
+        },
     ];
     trouble(tab, "refused", format!("{file} is refused"), error, &detail)
 }
@@ -411,18 +417,23 @@ impl ViewState<'_> {
         let (Some(schema), Some(file)) = (&settings.schema, &settings.steadys) else {
             return Vec::new();
         };
-        let mut sections = match tab {
-            SettingsTab::Project => self.project_sections(&schema.project, file),
-            SettingsTab::Profiles => self.profile_sections(&schema.profile, file),
-            _ => self.environment_sections(&schema.environment, file),
+        let mut sections = match (tab, &file.own) {
+            (SettingsTab::Profiles, _) => self.profile_sections(&schema.profile, file),
+            // Every setting would look like nobody had set it.
+            (_, None) => Vec::new(),
+            (SettingsTab::Project, Some(own)) => self.project_sections(&schema.project, file, own),
+            (_, Some(own)) => self.environment_sections(&schema.environment, file, own),
         };
         if let Some(refusal) = &settings.refusal {
-            sections.insert(0, refused(tab, "steady.toml", refusal));
+            sections.insert(0, refused(tab, "steady.toml", refusal, file.is_toml));
         }
         if let Some(why) = settings.failure.as_ref().or(settings.unreadable.as_ref()) {
             let title = "steady.toml can't be read".to_owned();
-            let detail = ["What shows here is from before."];
-            sections.insert(0, trouble(tab, "unreadable", title, why, &detail));
+            let detail: &[&str] = match file.own {
+                Some(_) => &["What shows here is from before."],
+                None => &[],
+            };
+            sections.insert(0, trouble(tab, "unreadable", title, why, detail));
         }
         sections
     }
@@ -459,7 +470,7 @@ impl ViewState<'_> {
             section.rows.insert(0, self.preset_row());
         }
         if let Some(error) = self.config_error {
-            sections.insert(0, refused(tab, "config.toml", error));
+            sections.insert(0, refused(tab, "config.toml", error, device.is_toml));
         }
         sections
     }
@@ -480,12 +491,12 @@ impl ViewState<'_> {
         (row, What::Preset)
     }
 
-    fn environment_sections(&self, schema: &Json, file: &SteadysFile) -> Vec<Section> {
+    fn environment_sections(&self, schema: &Json, file: &SteadysFile, own: &Json) -> Vec<Section> {
         let path = self.project_path();
         let project = path.as_deref().and_then(|path| file.project(path));
-        let all = schema::settings(schema, Some(&file.own));
+        let all = schema::settings(schema, Some(own));
         grouped(SettingsTab::Environment, all, |id, title, setting| {
-            let own = in_table(&file.own, &setting);
+            let own = in_table(own, &setting);
             let default = setting.default.clone();
             let can_differ = path.is_some() && setting.is_overridable;
             let scopes = Scopes {
@@ -496,12 +507,17 @@ impl ViewState<'_> {
         })
     }
 
-    fn project_sections(&self, schema: &Json, file: &SteadysFile) -> Vec<Section> {
+    fn project_sections(
+        &self,
+        schema: &Json,
+        file: &SteadysFile,
+        environment: &Json,
+    ) -> Vec<Section> {
         let Some(path) = self.project_path() else {
             return Vec::new();
         };
-        let environment = self.settings.schema.as_ref().map(|it| &it.environment);
-        let defaults = environment.map(|it| schema::settings(it, None));
+        let schemas = self.settings.schema.as_ref();
+        let defaults = schemas.map(|it| schema::settings(&it.environment, None));
         let project = file.project(&path);
         let all = schema::settings(schema, project);
         grouped(SettingsTab::Project, all, |id, title, mut setting| {
@@ -512,7 +528,7 @@ impl ViewState<'_> {
             setting.default = default.clone();
             let mut all = vec![("Project", own)];
             if setting.is_overridable {
-                all.push(("Environment", in_table(&file.own, &setting)));
+                all.push(("Environment", in_table(environment, &setting)));
             }
             all.push(("default", default.as_ref()));
             let scope = Scope::Project(path.clone());
@@ -528,11 +544,12 @@ impl ViewState<'_> {
             profiles.map(move |profile| (profile.slug.as_str(), Some((harness, profile))))
         });
         // Those that no Harness has are in the file alone. It also knows first of a new one, and of
-        // one that is gone.
+        // one that is gone, unless it isn't TOML: then only Steady knows.
         let mut all: Vec<_> = listed
             .filter(|(slug, it)| {
                 let is_gone = |(_, info): &(_, &HarnessProfileInfo)| {
-                    info.configured && !file.profiles().any(|(name, _)| name == slug)
+                    let is_there = file.profiles().any(|(name, _)| name == slug);
+                    file.is_toml && info.configured && !is_there
                 };
                 !it.as_ref().is_some_and(is_gone)
             })
@@ -557,6 +574,9 @@ impl ViewState<'_> {
     ) -> Section {
         let own = file.profiles().find(|(name, _)| *name == slug);
         let own = own.map(|(_, it)| it);
+        let info_has = |has: fn(&HarnessProfileInfo) -> bool| info.map(|(_, it)| has(it));
+        // Steady has it from a version of the file that wasn't read here.
+        let is_only_listed = own.is_none() && info_has(|it| it.configured) == Some(true);
         let harness = own.and_then(|it| it["harness"].as_str()).unwrap_or(slug);
         // Steady hasn't listed a profile yet that was only just added.
         let mut harnesses = self.settings.harnesses.iter().flatten();
@@ -564,10 +584,13 @@ impl ViewState<'_> {
         let known = listed.or_else(|| harnesses.find(|it| it.id == harness));
         let profile = Profile {
             slug: slug.to_owned(),
-            is_configured: own.is_some(),
+            is_configured: own.is_some() || is_only_listed,
             signs_in: known.is_some_and(|it| it.signs_in),
         };
-        let is_enabled = own.and_then(|it| it.get("enabled")) != Some(&json!(false));
+        let is_enabled = match own {
+            Some(own) => own.get("enabled") != Some(&json!(false)),
+            None => info_has(|it| it.enabled) != Some(false),
+        };
         let is_listing = self.settings.asked.harnesses || self.settings.harnesses_due.is_some();
         let (binary, detail) = match (info, known) {
             (Some((harness, profile)), _) => {
@@ -597,6 +620,11 @@ impl ViewState<'_> {
             let comes = "Stead comes with this profile. A change puts it in steady.toml.";
             binary_row.detail.push(comes.to_owned());
         }
+        let is_known = file.own.is_some() && !is_only_listed;
+        if !is_known {
+            let detail = "Its settings show once steady.toml is mended.";
+            binary_row.detail.push(detail.to_owned());
+        }
         rows.push((binary_row, What::Note));
         if profile.signs_in {
             let row = Row {
@@ -608,7 +636,8 @@ impl ViewState<'_> {
             rows.push((row, What::SignIn(profile.clone())));
         }
         let instructions = info.and_then(|(_, it)| it.instructions.as_deref());
-        for setting in schema::settings(schema, own) {
+        let settings = is_known.then(|| schema::settings(schema, own));
+        for setting in settings.into_iter().flatten() {
             let name = setting.name();
             let value = own.and_then(|it| in_table(it, &setting));
             let default = setting.default.clone();

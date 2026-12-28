@@ -224,9 +224,9 @@ impl Settings {
         let steadys = self.steadys.as_ref();
         match scope {
             Scope::Device => Some(&self.device.own),
-            Scope::Environment => Some(&steadys?.own),
+            Scope::Environment => steadys?.own.as_ref(),
             Scope::Project(path) => steadys?.project(path),
-            Scope::Profile(slug) => steadys?.own.get("profiles")?.get(slug),
+            Scope::Profile(slug) => steadys?.own.as_ref()?.get("profiles")?.get(slug),
         }
     }
 
@@ -248,8 +248,8 @@ impl Settings {
     /// Whether the file refers to the secret with this name.
     fn names_secret(&self, name: &str) -> bool {
         let mut names = Vec::new();
-        if let Some(steadys) = &self.steadys {
-            secrets_in(&steadys.own, &mut names);
+        if let Some(own) = self.own(&Scope::Environment) {
+            secrets_in(own, &mut names);
         }
         names.iter().any(|it| it == name)
     }
@@ -269,8 +269,8 @@ impl Settings {
         let now = self.own(scope).and_then(|it| lookup_json(it, path));
         let now = now.and_then(|it| it["secret"].as_str());
         let mut names = Vec::new();
-        if let Some(steadys) = &self.steadys {
-            secrets_in(&steadys.own, &mut names);
+        if let Some(own) = self.own(&Scope::Environment) {
+            secrets_in(own, &mut names);
         }
         let uses = |name: &str| names.iter().filter(|it| *it == name).count();
         if let Some(name) = now.filter(|name| uses(name) == 1) {

@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/settings.rs
+---
+" ≡ stead / Settings                                         "
+"────────────────────────────────────────────────────────────"
+"┃   Environment   Project   Harness profiles   Conversati…› "
+"┃                                                           "
+"┃   ▾ steady.toml is refused                             1  "
+"┃     ◆ invalid table header                                "
+"┃                                                           "
+"┃   ▸ claude · Claude Code 2.1.354                       2  "
+"┃                                                           "
+"┃   ▾ work · Claude Code 2.1.354 · off                   2  "
+"┃ ›     Claude Code 2.1.354                                 "
+"┃       /usr/bin/claude                                     "
+"┃       Stead is tested with this version.                  "
+"┃       Its settings show once steady.toml is mended.       "
+"┃       Sign in…                                            "
+"┃                                                           "
+"┃   ▸ gemini · Gemini CLI, not found                     1  "
+"┃                                                           "
+"┃   Tab next tab · a add a profile                          "
+" stead  ● local                                     F1 keys "

@@ -30,7 +30,7 @@ use crate::config::value::{item_to_json, lookup_json};
 use crate::config::{self, ClientState, Config, ProjectKey, Revision, View};
 use crate::keymap::{Action, Context};
 pub(crate) use form::{Cell, Field, Form, Input};
-use rows::{Section, What};
+use rows::{NOT_TOML, Section, What};
 use write::Writing;
 pub(super) use write::{Base, Purpose};
 
@@ -156,8 +156,8 @@ struct DeviceFile {
 struct SteadysFile {
     revision: SettingsRevision,
     text: String,
-    /// What the last version that is TOML has.
-    own: Json,
+    /// What the last version that is TOML has. Until one was read, it isn't known what is set.
+    own: Option<Json>,
     /// Whether this version is, so that `own` is what it has.
     is_toml: bool,
     /// Whether `revision` is from an edit whose text hasn't come yet.
@@ -319,11 +319,11 @@ impl SteadysFile {
             own
         });
         let is_toml = own.is_some();
-        let own = own.or_else(|| Some(before?.own.clone()));
+        let own = own.or_else(|| before?.own.clone());
         Self {
             revision,
             text,
-            own: own.unwrap_or_else(|| json!({})),
+            own,
             is_toml,
             is_behind: false,
         }
@@ -331,12 +331,12 @@ impl SteadysFile {
 
     /// What the file has for this Project.
     fn project(&self, path: &str) -> Option<&Json> {
-        self.own.get("projects")?.get(path)
+        self.own.as_ref()?.get("projects")?.get(path)
     }
 
     fn profiles(&self) -> impl Iterator<Item = (&String, &Json)> {
-        let profiles = self.own.get("profiles").and_then(Json::as_object);
-        profiles.into_iter().flatten()
+        let profiles = self.own.as_ref().and_then(|own| own.get("profiles"));
+        profiles.and_then(Json::as_object).into_iter().flatten()
     }
 }
 
@@ -438,6 +438,10 @@ impl ViewState<'_> {
             }
             tab if tab.is_steadys() && !self.reaches_steady() => {
                 "Steady can't be reached.".to_owned()
+            }
+            // The settings-status record, which says what is wrong, may still be on its way.
+            tab if tab.is_steadys() && settings.steadys.as_ref().is_some_and(|it| !it.is_toml) => {
+                format!("steady.toml is refused. {NOT_TOML}")
             }
             _ => "Reading steady.toml…".to_owned(),
         }
@@ -603,7 +607,7 @@ impl App {
                 let is_new = !before.is_some_and(is_same);
                 if is_new {
                     let steadys = SteadysFile::new(revision, text, before);
-                    let profiles = |it: &SteadysFile| it.own.get("profiles").cloned();
+                    let profiles = |it: &SteadysFile| it.own.as_ref()?.get("profiles").cloned();
                     // Which Harnesses there are, and in which version, only Steady can say.
                     if before.is_some_and(|before| profiles(before) != profiles(&steadys)) {
                         settings.harnesses_due = later(self.now, SETTLE);

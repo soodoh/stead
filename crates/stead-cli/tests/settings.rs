@@ -1645,7 +1645,8 @@ fn a_boolean_whose_value_is_not_known_is_chosen() {
 
 #[test]
 fn an_old_name_beside_something_that_is_no_table_still_shows() {
-    // Steady refuses each of these, and the View is where they can be mended.
+    // Steady refuses each of these. They have to be mended in an editor, since no row has a value
+    // that is where a table belongs, but the View has to say what is wrong.
     let environment = "archive = false\n[settle]\nafter_days = 3\n";
     let project = "[projects.'/work/stead']\narchive = false\nsettle.after_days = 3\n";
     for text in [environment, project] {
@@ -1701,4 +1702,80 @@ fn a_conflict_with_a_file_that_is_not_toml_names_no_value() {
     assert_shows(&driver, "Mend it, then save again.");
     assert_hides(&driver, "It says");
     assert_shows(&driver, "› 80");
+}
+
+#[test]
+fn a_file_that_is_not_toml_from_the_start_shows_no_defaults() {
+    let broken = format!("{FULL}[worktree\n");
+    let refuse = |steady: &Steady| {
+        steady.write(&broken);
+        let status = json!({ "file": "steady.toml", "message": "invalid table header" });
+        let fake = &steady.fake;
+        fake.upsert_index_record("settings_status", "steady.toml", status);
+    };
+    let mend = |steady: &Steady, driver: &mut Driver| {
+        steady.write(FULL);
+        let fake = &steady.fake;
+        fake.delete_index_record("settings_status", "steady.toml");
+        driver.wait_for(is_change);
+        driver.wait_for(is_answer);
+        assert_hides(driver, "is refused");
+    };
+    for (tab, name, value) in [
+        ("environment", "after_days", "3 · Environment"),
+        ("project", "setup_command", "bun install · Project"),
+    ] {
+        let steady = Steady::new("");
+        refuse(&steady);
+        let mut driver = start(&steady, tab);
+        assert_shows(&driver, "▾ steady.toml is refused");
+        assert_shows(&driver, "◆ invalid table header");
+        assert_hides(&driver, "· default");
+        assert_hides(&driver, name);
+        driver.key(KeyCode::Char('j'));
+        assert_shows(&driver, "It isn't valid TOML");
+        mend(&steady, &mut driver);
+        go_to(&mut driver, name);
+        assert!(line(&driver, name).contains(value));
+    }
+
+    // Without the record, which may come after the text, it says so too.
+    let driver = start(&Steady::new(&broken), "environment");
+    assert_shows(&driver, "steady.toml is refused. It isn't valid TOML");
+
+    // Steady still says which profiles there are, and signs in to them.
+    let steady = Steady::new("");
+    refuse(&steady);
+    steady.harnesses.lock().unwrap()[0]["profiles"][1]["enabled"] = json!(false);
+    let mut driver = start(&steady, "profiles");
+    assert_shows(&driver, "◆ invalid table header");
+    assert_shows(&driver, "gemini · Gemini CLI, not found");
+    go_to(&mut driver, "work · Claude Code 2.1.354 · off");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Char('j'));
+    assert_shows(&driver, "Its settings show once steady.toml is mended.");
+    assert_hides(&driver, "Stead comes with this profile");
+    assert_shows(&driver, "Sign in…");
+    assert_hides(&driver, "· default");
+    assert_app_snapshots!(driver, "not_toml_from_the_start");
+    mend(&steady, &mut driver);
+    go_to(&mut driver, "name ");
+    assert!(line(&driver, "name ").contains("Work · Environment"));
+}
+
+#[test]
+fn a_profile_that_only_steady_knows_of_stays_while_the_file_is_not_toml() {
+    let steady = Steady::new("[profiles.odd]\nharness = 'nobody'\nname = 'Odd'\n");
+    let mut driver = start(&steady, "profiles");
+    assert_hides(&driver, "work ·");
+    // Steady took over `work` before the file broke, and the View has seen neither.
+    steady.write("[profiles.work]\nharness = 'claude'\n[worktree\n");
+    driver.tick_at(2_500);
+    driver.wait_for(is_answer);
+    assert_shows(&driver, "odd ·");
+    go_to(&mut driver, "work ·");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Char('j'));
+    assert_shows(&driver, "Its settings show once steady.toml is mended.");
+    assert_hides(&driver, "· default");
 }
