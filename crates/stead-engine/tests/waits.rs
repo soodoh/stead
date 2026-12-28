@@ -3674,3 +3674,391 @@ async fn nested_and_post_higher_order_retried_pools_preserve_replay_order_on_res
     assert!(pool_places(&steady, "outer").await.is_empty());
     assert!(pool_places(&steady, "inner").await.is_empty());
 }
+
+#[tokio::test]
+async fn unawaited_held_inner_pool_after_settled_outer_preserves_place_and_fifo_on_restart() {
+    // 1) Normal crash-restart (body): unawaited held `within("inner")` started inside a settled
+    // `within("outer")` keeps its held place, preserved entered_order, and FIFO position ahead of
+    // r3 without reacquiring already-finished "outer" (held by r2).
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "r1:slow" {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&arg))
+    });
+    let folder = load_with(
+        "",
+        r#"
+        if (payload === "r2") {
+            return await within("outer", { limit: 1 }, async () => {
+                await sleep("hold-outer", "5 minutes");
+                return "r2-done";
+            });
+        }
+        if (payload === "r3") {
+            return await within("inner", { limit: 1 }, async () =>
+                await step("r3-work", { returns: s.string() }, async () =>
+                    (await exec("print", ["r3:work"])).stdout,
+                ),
+            );
+        }
+        let innerP: Promise<string> | undefined;
+        let seen = "";
+        await within("outer", { limit: 1 }, async () => {
+            innerP = within("inner", { limit: 1 }, async () => {
+                const t = Date.now();
+                await title(`${t}:${seen}`);
+                return await step("slow", { returns: s.string() }, async () =>
+                    (await exec("print", ["r1:slow"])).stdout,
+                );
+            });
+            seen = await step("a", { returns: s.string() }, async () =>
+                (await exec("print", ["r1:a"])).stdout,
+            );
+        });
+        return `${seen}:${await innerP}`;
+        "#,
+    )
+    .await;
+
+    let r1 = start_run(&steady, &folder, "r1", json!("r1")).await;
+    let r2 = start_run(&steady, &folder, "r2", json!("r2")).await;
+    let r3 = start_run(&steady, &folder, "r3", json!("r3")).await;
+    let t0 = steady.host.now();
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        let mut d2 = pin!(steady.engine.drive(&r2));
+        let mut d3 = pin!(steady.engine.drive(&r3));
+        assert_waits(d2.as_mut());
+        assert_waits(d3.as_mut());
+    }
+    steady.restart();
+    assert_eq!(steady.call(&r1, "outer").await.entered_order, Some(0));
+    assert_eq!(steady.call(&r1, "inner").await.entered_order, Some(1));
+    assert_eq!(steady.call(&r1, "a").await.settled.unwrap().order, 2);
+    assert_eq!(steady.call(&r1, "outer").await.settled.unwrap().order, 3);
+    assert!(steady.call(&r1, "inner").await.settled.is_none());
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t0}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 1);
+    assert_eq!(
+        pool_places(&steady, "outer").await,
+        vec![PoolPlace {
+            pool: "outer".to_owned(),
+            run: r2.clone(),
+            call: "outer".to_owned(),
+            held: true,
+        }]
+    );
+    assert_eq!(
+        pool_places(&steady, "inner").await,
+        vec![
+            PoolPlace {
+                pool: "inner".to_owned(),
+                run: r1.clone(),
+                call: "inner".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "inner".to_owned(),
+                run: r3.clone(),
+                call: "inner".to_owned(),
+                held: false,
+            },
+        ]
+    );
+
+    // Advance clock (less than r2's 5m sleep so r2 still holds "outer") and restart all three Runs
+    // while r1's step("slow") waits behind a gate. r1 must NOT queue on "outer", must NOT drop
+    // "inner" or let r3 jump FIFO, and must replay "inner" before "a" keeping t0 and 1 title update.
+    steady.host.advance(Duration::from_mins(2));
+    let slow_gate = ExecGate::default();
+    let wait_slow = slow_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_slow = wait_slow.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "r1:slow" {
+                wait_slow.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let mut d2 = pin!(steady.engine.drive(&r2));
+    let mut d3 = pin!(steady.engine.drive(&r3));
+    let mut d1 = pin!(steady.engine.drive(&r1));
+    assert_waits(d2.as_mut());
+    assert_waits(d1.as_mut());
+    assert_waits(d3.as_mut());
+    assert_eq!(steady.run(&r1).await.state, RunState::Running);
+    assert_eq!(steady.call(&r1, "outer").await.settled.unwrap().order, 3);
+    assert_eq!(steady.call(&r1, "inner").await.entered_order, Some(1));
+    assert_eq!(
+        pool_places(&steady, "outer").await,
+        vec![PoolPlace {
+            pool: "outer".to_owned(),
+            run: r2.clone(),
+            call: "outer".to_owned(),
+            held: true,
+        }]
+    );
+    assert_eq!(
+        pool_places(&steady, "inner").await,
+        vec![
+            PoolPlace {
+                pool: "inner".to_owned(),
+                run: r1.clone(),
+                call: "inner".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "inner".to_owned(),
+                run: r3.clone(),
+                call: "inner".to_owned(),
+                held: false,
+            },
+        ]
+    );
+
+    // Unblock r1:slow -> r1 finishes and releases "inner" while r2 STILL holds "outer", then r3
+    // acquires "inner" and completes, and finally r2 completes when its sleep elapses.
+    slow_gate.open();
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&r1).await.result, Some(json!("r1:a:r1:slow")));
+    assert_eq!(
+        steady.run(&r1).await.title.as_deref(),
+        Some(format!("{t0}:").as_str())
+    );
+    assert_eq!(metadata_updates(&steady, &r1).await.len(), 1);
+    assert_eq!(d3.await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&r3).await.result, Some(json!("r3:work")));
+    assert_eq!(steady.printed(), ["r1:a", "r1:slow", "r1:slow", "r3:work"]);
+    assert!(pool_places(&steady, "inner").await.is_empty());
+
+    steady.host.advance(Duration::from_mins(3));
+    assert_eq!(d2.await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&r2).await.result, Some(json!("r2-done")));
+    assert!(pool_places(&steady, "outer").await.is_empty());
+
+    // 2) Same pattern in `onEnd` with a direct `exec()` inside settled `within("outer")` and an
+    // AB-BA waiter (r2 holds "outer" and waits on "inner", r3 waits behind r2 on "inner"):
+    // r1 waits for the direct host call to finish closing "outer" before starting `step("slow")`
+    // so it never spuriously reacquires "outer" or deadlocks with r2.
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "r1:slow" {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&arg))
+    });
+    let on_end = load(
+        r#"import { workflow, step, within, exec, s } from "stead";
+export default workflow("example", {
+    async onEnd(payload: any) {
+        if (payload === "r2") {
+            await within("outer", { limit: 1 }, async () => {
+                await within("inner", { limit: 1 }, async () => {
+                    await step("r2-work", { returns: s.string() }, async () =>
+                        (await exec("print", ["r2:work"])).stdout,
+                    );
+                });
+            });
+            return;
+        }
+        if (payload === "r3") {
+            await within("inner", { limit: 1 }, async () => {
+                await step("r3-work", { returns: s.string() }, async () =>
+                    (await exec("print", ["r3:work"])).stdout,
+                );
+            });
+            return;
+        }
+        let innerP: Promise<string> | undefined;
+        await within("outer", { limit: 1 }, async () => {
+            innerP = within("inner", { limit: 1 }, async () =>
+                await step("slow", { returns: s.string() }, async () =>
+                    (await exec("print", ["r1:slow"])).stdout,
+                ),
+            );
+            await exec("print", ["outer:direct"]);
+        });
+        await innerP;
+    },
+}, async (payload: any) => payload);
+"#,
+    )
+    .await;
+
+    let r1 = start_run(&steady, &on_end, "r1", json!("r1")).await;
+    let r2 = start_run(&steady, &on_end, "r2", json!("r2")).await;
+    let r3 = start_run(&steady, &on_end, "r3", json!("r3")).await;
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        let mut d2 = pin!(steady.engine.drive(&r2));
+        let mut d3 = pin!(steady.engine.drive(&r3));
+        assert_waits(d2.as_mut());
+        assert_waits(d3.as_mut());
+    }
+    steady.restart();
+    assert!(steady.call(&r1, "outer").await.settled.is_some());
+    assert_eq!(
+        pool_places(&steady, "outer").await,
+        vec![PoolPlace {
+            pool: "outer".to_owned(),
+            run: r2.clone(),
+            call: "outer".to_owned(),
+            held: true,
+        }]
+    );
+    assert_eq!(
+        pool_places(&steady, "inner").await,
+        vec![
+            PoolPlace {
+                pool: "inner".to_owned(),
+                run: r1.clone(),
+                call: "inner".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "inner".to_owned(),
+                run: r2.clone(),
+                call: "inner".to_owned(),
+                held: false,
+            },
+            PoolPlace {
+                pool: "inner".to_owned(),
+                run: r3.clone(),
+                call: "inner".to_owned(),
+                held: false,
+            },
+        ]
+    );
+
+    let direct_gate = ExecGate::default();
+    let wait_direct = direct_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_direct = wait_direct.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "outer:direct" {
+                wait_direct.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let mut d2 = pin!(steady.engine.drive(&r2));
+    let mut d3 = pin!(steady.engine.drive(&r3));
+    let mut d1 = pin!(steady.engine.drive(&r1));
+    assert_waits(d2.as_mut());
+    assert_waits(d3.as_mut());
+    assert_waits(d1.as_mut());
+    // While outer:direct is still open, r1 must NOT touch "outer" or release "inner".
+    assert_eq!(pool_places(&steady, "outer").await.len(), 1);
+    assert_eq!(pool_places(&steady, "inner").await[0].run, r1);
+    assert!(pool_places(&steady, "inner").await[0].held);
+
+    // Once outer:direct finishes, "outer" closes cleanly, r1 finishes step("slow") without touching
+    // "outer", releases "inner", unblocking r2 first and then r3 in FIFO order.
+    direct_gate.open();
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert_eq!(d2.await, Ok(RunState::Completed));
+    assert_eq!(d3.await, Ok(RunState::Completed));
+    assert_eq!(
+        steady.printed(),
+        [
+            "outer:direct",
+            "r1:slow",
+            "outer:direct",
+            "r1:slow",
+            "r2:work",
+            "r3:work"
+        ]
+    );
+    assert!(pool_places(&steady, "outer").await.is_empty());
+    assert!(pool_places(&steady, "inner").await.is_empty());
+
+    // 3) If an upgrade actually keeps settled "outer" open around held "inner", a live step inside
+    // "inner" still triggers `reacquire_replaying_pool("outer")` and waits behind r2.
+    let mut steady = Steady::new();
+    steady.host.script_exec(|request| async move {
+        let arg = request.args.join(" ");
+        if arg == "r1:slow" {
+            std::future::pending::<()>().await;
+        }
+        Ok(common::printed(&arg))
+    });
+    let r1 = start_run(&steady, &folder, "r1", json!("r1")).await;
+    let r2 = start_run(&steady, &folder, "r2", json!("r2")).await;
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        let mut d2 = pin!(steady.engine.drive(&r2));
+        assert_waits(d2.as_mut());
+    }
+    steady.restart();
+
+    let v2 = load_with(
+        "",
+        r#"
+        let seen = "";
+        const slow = await within("outer", { limit: 1 }, async () => {
+            const innerP = within("inner", { limit: 1 }, async () =>
+                await step("slow", { returns: s.string() }, async () =>
+                    (await exec("print", ["r1:slow"])).stdout,
+                ),
+            );
+            seen = await step("a", { returns: s.string() }, async () =>
+                (await exec("print", ["r1:a"])).stdout,
+            );
+            return await innerP;
+        });
+        return `${seen}:${slow}`;
+        "#,
+    )
+    .await;
+    steady.repin(&r1, &v2).await;
+    steady
+        .host
+        .script_exec(|request| async move { Ok(common::printed(&request.args.join(" "))) });
+
+    let mut d2 = pin!(steady.engine.drive(&r2));
+    let mut d1 = pin!(steady.engine.drive(&r1));
+    assert_waits(d2.as_mut());
+    assert_waits(d1.as_mut());
+    // r1 re-entered "inner", replayed "a", and since v2 awaits innerP inside "outer", r1 must wait
+    // behind r2 to reacquire "outer" before running step("slow").
+    assert_eq!(steady.run(&r1).await.state, RunState::Waiting);
+    assert_eq!(steady.printed(), ["r1:a", "r1:slow"]);
+    assert_eq!(
+        pool_places(&steady, "outer").await,
+        vec![
+            PoolPlace {
+                pool: "outer".to_owned(),
+                run: r2.clone(),
+                call: "outer".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "outer".to_owned(),
+                run: r1.clone(),
+                call: "outer".to_owned(),
+                held: false,
+            },
+        ]
+    );
+
+    steady.host.advance(Duration::from_mins(5));
+    assert_eq!(d2.await, Ok(RunState::Completed));
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert_eq!(steady.run(&r1).await.result, Some(json!("r1:a:r1:slow")));
+    assert_eq!(steady.printed(), ["r1:a", "r1:slow", "r1:slow"]);
+    assert!(pool_places(&steady, "outer").await.is_empty());
+    assert!(pool_places(&steady, "inner").await.is_empty());
+}
