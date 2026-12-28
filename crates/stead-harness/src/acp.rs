@@ -964,12 +964,13 @@ impl AcpAdapter {
                 Ok(Err(_)) => self.unrecognized(None, raw),
                 Err(error) => self.refused("rename the session", &error),
             },
-            Request::Rewind => {
-                if let Err(error) = result {
+            Request::Rewind => match result {
+                Ok(_) => self.rewind_failed = false,
+                Err(error) => {
                     self.rewind_failed = true;
                     self.refused("rewind the session", &error);
                 }
-            }
+            },
         }
     }
 
@@ -2279,7 +2280,10 @@ impl Adapter for AcpAdapter {
                 let cursor = self.cursors.rewind_after(&anchor.value).filter(|_| is_ours);
                 match cursor.map(|cursor| wire::rewind(&session_id, cursor)) {
                     Some(message) => self.request_for(command_id, message, Request::Rewind),
-                    None => self.unsupported("a way to rewind to that point"),
+                    None => {
+                        self.rewind_failed = true;
+                        self.unsupported("a way to rewind to that point");
+                    }
                 }
             }
             CommandBody::StopSubagent { subagent } => {

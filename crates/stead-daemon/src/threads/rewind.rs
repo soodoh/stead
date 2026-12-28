@@ -118,6 +118,9 @@ pub fn rewind(
     }
 
     if !to_mark.is_empty() {
+        // Supersede any queued Rewind command from an earlier `thread_rewind` before pushing a new
+        // native Rewind or falling back to a Handoff session.
+        outbox::remove_rewinds(tx, thread_id)?;
         match plan_native_rewind(
             &thread,
             &current_session,

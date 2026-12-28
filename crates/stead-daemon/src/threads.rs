@@ -667,6 +667,7 @@ fn leave_session(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     threads::set_next_session(tx, thread_id, Some(start))?;
+    outbox::remove_rewinds(tx, thread_id)?;
     if harness_sessions::current(tx, thread_id)?.process.is_some() {
         tx.wake_harness(thread_id);
         return Ok(());

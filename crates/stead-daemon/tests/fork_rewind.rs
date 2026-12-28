@@ -870,3 +870,40 @@ fn fork_inherits_all_parent_options_including_model_options() {
         "Fork should send inherited choice option to its Harness: {received:#?}"
     );
 }
+
+#[test]
+fn rewind_followed_by_fresh_session_does_not_leak_rewind_command() {
+    let home = Home::new();
+    let pi = FakePi::install(&home, &pi_scenario(&["R1", "R2"]));
+    let _steady = home.start(options(&home));
+
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+    thread.send("P1");
+    thread.wait_for_turns(1);
+    thread.send("P2");
+    let items = thread.wait_for_turns(2);
+    let turn1_asst = find_assistant(&items, "R1");
+
+    // Rewind and immediately start a Fresh session before sending the next prompt; the queued
+    // `RewindTo` command from session 0 must not leak into session 1 or trigger a spurious
+    // `HandoffReason::Rewind` fallback.
+    let mut fresh_proc = pi_scenario(&["R3"]);
+    fresh_proc.state_file = Some(home.claude().with_file_name("fake-pi-fresh-state.json"));
+    pi.script(&fresh_proc);
+    thread.rewind(turn1_asst.id.clone());
+    assert!(matches!(thread.try_fresh_session(), Outcome::Result(_)));
+    home.wait_for_no_process();
+
+    thread.send("P3 after fresh");
+    let after = thread.wait_for_turns(3);
+    assert_eq!(outcomes(&after), [TurnOutcome::Completed; 3]);
+    assert!(
+        handoffs(&after).is_empty(),
+        "FreshSession after Rewind must not be clobbered by a Rewind Handoff: {:?}",
+        handoffs(&after)
+    );
+    assert_eq!(
+        pi.prompts().last().map(String::as_str),
+        Some("P3 after fresh")
+    );
+}

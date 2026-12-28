@@ -5310,3 +5310,36 @@ fn v1_output_after_prompt_response_attaches_to_last_turn_and_never_starts_one() 
         "{late:?}"
     );
 }
+
+#[test]
+fn rewind_cursor_miss_holds_following_prompt_until_replaced() {
+    let mut adapter = ready(&v2_agent());
+    let rewind = Command::new(
+        CommandId::new("rewind-miss"),
+        CommandBody::RewindTo {
+            anchor: Anchor::acp_message_id("missing-msg"),
+        },
+    );
+    let follow_up = Command::prompt_text(CommandId::new("prompt-after-miss"), "Next turn");
+
+    adapter.handle_command(rewind);
+    adapter.handle_command(follow_up);
+    let drained = drain(&mut adapter);
+
+    assert!(
+        drained.writes.is_empty(),
+        "prompt after a missed rewind cursor must not be written to the un-rewound session: {:?}",
+        drained.writes
+    );
+    assert_eq!(
+        adapter.held_commands(),
+        vec![CommandId::new("prompt-after-miss")]
+    );
+    assert!(
+        notices(&drained.events).iter().any(|(level, text)| {
+            *level == NoticeLevel::Warning && text.contains("doesn't offer a way to rewind")
+        }),
+        "expected rewind-unsupported warning notice, got {:?}",
+        drained.events
+    );
+}

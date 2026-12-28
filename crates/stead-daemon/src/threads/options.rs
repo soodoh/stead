@@ -394,6 +394,7 @@ fn session_has_activity(
             reason: HandoffReason::Fork
         })
     ) && session.process.is_none()
+        && session.continuation_key.is_none()
     {
         return Ok(false);
     }

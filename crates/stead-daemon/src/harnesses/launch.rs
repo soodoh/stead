@@ -95,7 +95,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             let id = CommandId::new(random::ulid(now)?.to_string());
             opening.push(Command::new(id, body));
         }
-        let opening = process.digest(Vec::new(), opening, now, None)?;
+        let opening = process.digest(Vec::new(), opening, now, None, false)?;
         let holder = Holder {
             id: holder_id.clone(),
             kind: HolderKind::Pipe,
@@ -288,12 +288,16 @@ fn prepare(
     let continuation_key = profiles.continuation_key(&profile);
     let must_recover = if session.resumable {
         !can_resume(&session, &continuation_key, &profiles)
-    } else if let Some(SessionStart::Fork { at, .. }) = &session.start {
+    } else if let Some(SessionStart::Fork {
+        parent_session_id,
+        at,
+    }) = &session.start
+    {
         !crate::threads::can_fork(&session, &continuation_key, profile.harness, &profiles)
             || (at.is_none()
-                && !context
-                    .database
-                    .read(|connection| parent_still_at_fork_tip(connection, &thread))?)
+                && !context.database.read(|connection| {
+                    parent_still_at_fork_tip(connection, &thread, parent_session_id)
+                })?)
     } else if session.continuation_key.is_some()
         && !can_resume(&session, &continuation_key, &profiles)
     {
@@ -548,11 +552,13 @@ fn agy_disk_last_step(
 }
 
 /// For a whole-session native Fork (`at: None`), verifies that the parent Thread's forked session
-/// has not grown since `thread_fork`; otherwise the Fork falls back to a Handoff so post-fork
-/// parent Turns never leak into it.
+/// is still resumable on the same native session and has neither grown nor been rewound past the
+/// fork point since `thread_fork`; otherwise the Fork falls back to a Handoff so post-fork parent
+/// Turns never leak in and rewound Turns are not silently dropped.
 fn parent_still_at_fork_tip(
     connection: &rusqlite::Connection,
     thread: &stead_protocol::thread::Thread,
+    parent_session_id: &NativeSessionId,
 ) -> rusqlite::Result<bool> {
     let Some(ThreadParent::Fork {
         thread_id: parent_id,
@@ -572,7 +578,10 @@ fn parent_still_at_fork_tip(
     let Some(parent_session) = harness_sessions::get(connection, parent_id, session_index)? else {
         return Ok(false);
     };
-    Ok(parent_session.pending_rewind.is_none()
+    Ok(parent_session.resumable
+        && parent_session.native_id.as_ref() == Some(parent_session_id)
+        && slice[pos].rewound_by.is_none()
+        && parent_session.pending_rewind.is_none()
         && crate::threads::is_at_session_tip(slice, pos, session_index))
 }
 
@@ -1937,6 +1946,199 @@ mod tests {
                     )
             }),
             "new post-resume child steps must still be polled: {resumed_poll:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_still_at_fork_tip_rejects_in_place_rewind_and_unresumable_parent() {
+        use std::collections::BTreeMap;
+
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadParent, ThreadState};
+        use stead_protocol::thread_log::{
+            EntryBody, Item, ItemId, ItemKind, Origin, Patch, RewindId, ThreadId, TurnCause,
+            TurnId, TurnOutcome,
+        };
+
+        use crate::database::thread_log::NewEntry;
+        use crate::database::{Database, MIGRATIONS, harness_sessions, thread_log, threads};
+        use crate::mapper::SessionUpdate;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-launch-fork-tip-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let parent_id = ThreadId::new("parent-1");
+        let fork_id = ThreadId::new("fork-1");
+        let parent_native = NativeSessionId::new("acp-parent-1");
+        let turn2_asst_id = ItemId::new("t2-asst");
+
+        let make_thread = |id: ThreadId, parent: Option<Box<ThreadParent>>| Thread {
+            id,
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent,
+        };
+        let parent_thread = make_thread(parent_id.clone(), None);
+        let fork_thread = make_thread(
+            fork_id.clone(),
+            Some(Box::new(ThreadParent::Fork {
+                thread_id: parent_id.clone(),
+                item_id: turn2_asst_id.clone(),
+            })),
+        );
+
+        db.write({
+            let parent_id = parent_id.clone();
+            let parent_native = parent_native.clone();
+            let turn2_asst_id = turn2_asst_id.clone();
+            let fork_thread = fork_thread.clone();
+            move |tx| {
+                threads::create(tx, &parent_thread, now)?;
+                harness_sessions::create_first(tx, &parent_id)?;
+                harness_sessions::report(
+                    tx,
+                    &parent_id,
+                    &SessionUpdate {
+                        native_session_id: parent_native,
+                        harness_version: None,
+                        capabilities: stead_harness::Capabilities::default(),
+                    },
+                )?;
+                let mut append_turn =
+                    |prefix: &str, turn: &str, asst_id: ItemId| -> rusqlite::Result<()> {
+                        let tid = Some(TurnId::new(turn));
+                        for (id, kind) in [
+                            (
+                                ItemId::new(format!("{prefix}-u")),
+                                ItemKind::UserMessage {
+                                    text: prefix.to_owned(),
+                                    attachments: Vec::new(),
+                                    withdrawn: false,
+                                    sender: None,
+                                },
+                            ),
+                            (
+                                ItemId::new(format!("{prefix}-ts")),
+                                ItemKind::TurnStarted {
+                                    cause: TurnCause::Message,
+                                },
+                            ),
+                            (
+                                asst_id,
+                                ItemKind::AssistantMessage {
+                                    text: format!("reply {prefix}"),
+                                },
+                            ),
+                            (
+                                ItemId::new(format!("{prefix}-tf")),
+                                ItemKind::TurnFinished {
+                                    outcome: TurnOutcome::Completed,
+                                },
+                            ),
+                        ] {
+                            thread_log::append(
+                                tx,
+                                &parent_id,
+                                NewEntry {
+                                    timestamp: now,
+                                    turn_id: tid.clone(),
+                                    body: EntryBody::Create {
+                                        item: Item {
+                                            id,
+                                            turn_id: None,
+                                            scope: None,
+                                            session_index: 0,
+                                            anchor: None,
+                                            origin: Origin::Live,
+                                            rewound_by: None,
+                                            resolution: None,
+                                            kind,
+                                        },
+                                    },
+                                },
+                            )?;
+                        }
+                        Ok(())
+                    };
+                append_turn("t1", "turn-1", ItemId::new("t1-asst"))?;
+                append_turn("t2", "turn-2", turn2_asst_id)?;
+                threads::create(tx, &fork_thread, now)?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        // Unresumable parent session must return false.
+        let before_resumable = db
+            .read(|conn| parent_still_at_fork_tip(conn, &fork_thread, &parent_native))
+            .unwrap();
+        assert!(!before_resumable);
+
+        // Once resumable and untouched at Turn 2's AssistantMessage, tip check succeeds.
+        db.write({
+            let parent_id = parent_id.clone();
+            move |tx| harness_sessions::set_resumable(tx, &parent_id)
+        })
+        .unwrap();
+        assert!(
+            db.read(|conn| parent_still_at_fork_tip(conn, &fork_thread, &parent_native))
+                .unwrap()
+        );
+        assert!(
+            !db.read(|conn| {
+                parent_still_at_fork_tip(conn, &fork_thread, &NativeSessionId::new("other"))
+            })
+            .unwrap()
+        );
+
+        // Simulating an in-place ACP v2 rewind leaves `pending_rewind == None` but marks Turn 2
+        // rewound; `parent_still_at_fork_tip` must reject native fork so Fork falls back to Handoff.
+        db.write({
+            let parent_id = parent_id.clone();
+            let turn2_asst_id = turn2_asst_id.clone();
+            move |tx| {
+                thread_log::append(
+                    tx,
+                    &parent_id,
+                    NewEntry {
+                        timestamp: now,
+                        turn_id: None,
+                        body: EntryBody::Patch {
+                            item_id: turn2_asst_id,
+                            patch: Patch::MarkRewound {
+                                rewind_id: RewindId::new("rw-in-place"),
+                            },
+                        },
+                    },
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert!(
+            !db.read(|conn| parent_still_at_fork_tip(conn, &fork_thread, &parent_native))
+                .unwrap()
         );
 
         let _ = fs::remove_dir_all(&dir);

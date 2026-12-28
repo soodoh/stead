@@ -119,7 +119,6 @@ pub fn fork(
         start,
         continuation_key,
         inherited_model_options.as_ref(),
-        None,
     )?;
 
     add_item(
@@ -379,26 +378,64 @@ fn requires_own_anchor(kind: &ItemKind) -> bool {
     )
 }
 
-/// Whether no unscoped conversation item exists in `session_index` after `pos` (including items
-/// marked rewound, because a Handoff Rewind leaves those Turns in the parent session on disk).
+/// Whether `items[pos]` is at the completed tip of `session_index`:
+/// - No Turn in `session_index` at or before `pos` (including `items[pos]`'s own Turn, if any) is
+///   still open without a closing `TurnFinished` in `session_index` (so a whole-session native
+///   Fork never races an active Turn).
+/// - No unscoped conversation item exists in `session_index` after `pos` (including items marked
+///   rewound, because a Handoff Rewind leaves those Turns in the parent session on disk), except
+///   a trailing `TurnFinished` that closes `items[pos]`'s own Turn.
 pub(crate) fn is_at_session_tip(items: &[Item], pos: usize, session_index: u32) -> bool {
-    !items[pos + 1..].iter().any(|item| {
+    if is_waiting_user_message(&items[pos]) {
+        return false;
+    }
+    let has_turn_finished = |turn_id: &TurnId| {
+        items.iter().any(|item| {
+            item.scope.is_none()
+                && item.session_index == session_index
+                && item.turn_id.as_ref() == Some(turn_id)
+                && matches!(item.kind, ItemKind::TurnFinished { .. })
+        })
+    };
+    let target_turn = items[pos].turn_id.as_ref();
+    if let Some(turn_id) = target_turn
+        && !has_turn_finished(turn_id)
+    {
+        return false;
+    }
+    let has_open_turn = items[..=pos].iter().any(|item| {
         item.scope.is_none()
             && item.session_index == session_index
-            && matches!(
-                item.kind,
-                ItemKind::UserMessage {
-                    withdrawn: false,
-                    ..
-                } | ItemKind::AssistantMessage { .. }
-                    | ItemKind::Reasoning { .. }
-                    | ItemKind::ToolCall { .. }
-                    | ItemKind::TurnStarted { .. }
-                    | ItemKind::TurnFinished { .. }
-                    | ItemKind::Plan { .. }
-                    | ItemKind::TodoList { .. }
-                    | ItemKind::SubagentStarted { .. }
-            )
+            && matches!(item.kind, ItemKind::TurnStarted { .. })
+            && item
+                .turn_id
+                .as_ref()
+                .is_none_or(|turn_id| !has_turn_finished(turn_id))
+    });
+    if has_open_turn {
+        return false;
+    }
+    !items[pos + 1..].iter().any(|item| {
+        if item.scope.is_some() || item.session_index != session_index {
+            return false;
+        }
+        match &item.kind {
+            ItemKind::TurnFinished { .. } => {
+                // Allow only the closing `TurnFinished` of `items[pos]`'s own Turn.
+                target_turn.is_none() || item.turn_id.as_ref() != target_turn
+            }
+            ItemKind::UserMessage {
+                withdrawn: false, ..
+            }
+            | ItemKind::AssistantMessage { .. }
+            | ItemKind::Reasoning { .. }
+            | ItemKind::ToolCall { .. }
+            | ItemKind::TurnStarted { .. }
+            | ItemKind::Plan { .. }
+            | ItemKind::TodoList { .. }
+            | ItemKind::SubagentStarted { .. } => true,
+            _ => false,
+        }
     })
 }
 
@@ -450,4 +487,119 @@ fn settle_copied_item(orig: &Item) -> (ItemKind, Option<Resolution>) {
         _ => {}
     }
     (kind, resolution)
+}
+
+#[cfg(test)]
+mod tests {
+    use stead_protocol::thread_log::{NoticeLevel, RewindId, TurnCause};
+
+    use super::*;
+
+    fn item(id: &str, session_index: u32, turn_id: Option<&str>, kind: ItemKind) -> Item {
+        Item {
+            id: ItemId::new(id),
+            session_index,
+            turn_id: turn_id.map(TurnId::new),
+            scope: None,
+            origin: Origin::Live,
+            anchor: None,
+            rewound_by: None,
+            resolution: None,
+            kind,
+        }
+    }
+
+    fn completed_turn(prefix: &str, session_index: u32, turn_id: &str) -> Vec<Item> {
+        vec![
+            item(
+                &format!("{prefix}-u"),
+                session_index,
+                Some(turn_id),
+                ItemKind::UserMessage {
+                    text: "hi".to_owned(),
+                    attachments: Vec::new(),
+                    withdrawn: false,
+                    sender: None,
+                },
+            ),
+            item(
+                &format!("{prefix}-ts"),
+                session_index,
+                Some(turn_id),
+                ItemKind::TurnStarted {
+                    cause: TurnCause::Message,
+                },
+            ),
+            item(
+                &format!("{prefix}-a"),
+                session_index,
+                Some(turn_id),
+                ItemKind::AssistantMessage {
+                    text: "hello".to_owned(),
+                },
+            ),
+            item(
+                &format!("{prefix}-tf"),
+                session_index,
+                Some(turn_id),
+                ItemKind::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn is_at_session_tip_handles_completed_and_open_turns() {
+        let completed = completed_turn("t1", 0, "turn-1");
+        assert!(
+            is_at_session_tip(&completed, 2, 0),
+            "last AssistantMessage of a completed Turn is at session tip"
+        );
+        assert!(
+            is_at_session_tip(&completed, 3, 0),
+            "TurnFinished of a completed Turn is at session tip"
+        );
+        assert!(
+            !is_at_session_tip(&completed, 0, 0),
+            "UserMessage followed by AssistantMessage is not at session tip"
+        );
+
+        // Mid-Turn (no TurnFinished yet): neither AssistantMessage nor trailing Notice is at tip.
+        let mut open = completed[..3].to_vec();
+        assert!(
+            !is_at_session_tip(&open, 2, 0),
+            "streaming AssistantMessage in an open Turn must not count as session tip"
+        );
+        open.push(item(
+            "t1-notice",
+            0,
+            None,
+            ItemKind::Notice {
+                level: NoticeLevel::Info,
+                text: "working".to_owned(),
+            },
+        ));
+        assert!(
+            !is_at_session_tip(&open, 3, 0),
+            "unscoped Notice during an open Turn must not count as session tip"
+        );
+
+        // Completed Turn 1 followed by a rewound Turn 2 on the same session is NOT at tip.
+        let mut with_rewound_turn2 = completed.clone();
+        let mut turn2 = completed_turn("t2", 0, "turn-2");
+        for entry in &mut turn2 {
+            entry.rewound_by = Some(RewindId::new("rw-1"));
+        }
+        with_rewound_turn2.extend(turn2);
+        assert!(
+            !is_at_session_tip(&with_rewound_turn2, 2, 0),
+            "rewound Turn 2 on session 0 means session 0 is past Turn 1 on disk"
+        );
+
+        // Completed Turn 1 on session 0 followed by Turn 2 on session 1 leaves session 0 at tip.
+        let mut across_sessions = completed;
+        across_sessions.extend(completed_turn("t2", 1, "turn-2"));
+        assert!(is_at_session_tip(&across_sessions, 2, 0));
+    }
 }

@@ -394,7 +394,7 @@ impl Runner {
         };
         let now = (self.context.clock)();
         let profiles = self.context.profiles.current();
-        let mut batch = process.digest(records, Vec::new(), now, None)?;
+        let mut batch = process.digest(records, Vec::new(), now, None, false)?;
         batch.end.get_or_insert(end);
         self.context
             .database
@@ -497,16 +497,21 @@ impl Runner {
             // be aborted, which would lose them.
             if !arrived.records.is_empty()
                 && agenda.replacement != Replacement::Stopped
-                && let Some(first_message) = agenda.commands.iter().position(is_message)
+                && let Some(first_abortable) = agenda.commands.iter().position(is_abortable)
             {
-                let before_message = agenda.commands.drain(..first_message).collect();
+                let before_message = agenda.commands.drain(..first_abortable).collect();
                 let records = std::mem::take(&mut arrived.records);
+                let agy = agy_reader.as_ref().map(|reader| AgyAccess {
+                    reader,
+                    poll: false,
+                    only_if_changed: false,
+                });
                 self.ingest(
                     &mut process,
                     records,
                     before_message,
                     writer,
-                    None,
+                    agy,
                     &mut mcp_workers,
                 )?;
                 progress.retry = FIRST_RETRY;
@@ -560,15 +565,17 @@ impl Runner {
             if !arrived.records.is_empty() || !commands.is_empty() || is_due || poll_agy {
                 let only_if_changed =
                     arrived.records.is_empty() && commands.is_empty() && !is_due && poll_agy;
+                let agy = agy_reader.as_ref().map(|reader| AgyAccess {
+                    reader,
+                    poll: poll_agy,
+                    only_if_changed,
+                });
                 match self.ingest(
                     &mut process,
                     arrived.records,
                     commands,
                     writer,
-                    agy_reader
-                        .as_ref()
-                        .filter(|_| poll_agy)
-                        .map(|reader| (reader, only_if_changed)),
+                    agy,
                     &mut mcp_workers,
                 )? {
                     IngestOutcome::Committed => progress.retry = FIRST_RETRY,
@@ -667,12 +674,12 @@ impl Runner {
         records: Vec<SpooledRecord>,
         mut commands: Vec<Command>,
         writer: &HolderWriter,
-        agy_poll: Option<(&AgyReader, bool)>,
+        agy: Option<AgyAccess<'_>>,
         mcp_workers: &mut JoinOnDrop,
     ) -> Result<IngestOutcome, Error> {
-        let (agy_reader, only_if_changed) = match agy_poll {
-            Some((reader, only_if_changed)) => (Some(reader), only_if_changed),
-            None => (None, false),
+        let (agy_reader, poll_agy, only_if_changed) = match agy {
+            Some(agy) => (Some(agy.reader), agy.poll, agy.only_if_changed),
+            None => (None, false, false),
         };
         let database = &self.context.database;
         let now = (self.context.clock)();
@@ -688,7 +695,7 @@ impl Runner {
                 handoff::add_digest(connection, &self.thread_id, &mut commands)
             })?;
         }
-        let mut batch = process.digest(records, commands, now, agy_reader)?;
+        let mut batch = process.digest(records, commands, now, agy_reader, poll_agy)?;
         if let Some(before) = state_before
             && batch.events.is_empty()
             && batch.inputs.is_empty()
@@ -1010,7 +1017,19 @@ enum IngestTx {
     ProcessGone,
 }
 
-/// The messages to the agent among the commands of a batch.
+/// How [`Runner::ingest`] and [`Process::digest`] should use the `agy` transcript reader.
+#[derive(Clone, Copy)]
+struct AgyAccess<'a> {
+    reader: &'a AgyReader,
+    /// Whether to poll `agy` child-work transcripts on this batch (vs. only advancing the parent
+    /// cursor when a native Fork opens).
+    poll: bool,
+    /// When `true`, skip the database write if the poll produced no events, inputs, or state
+    /// change.
+    only_if_changed: bool,
+}
+
+/// The abortable commands of a batch (`Prompt`, `Steer`, or `RewindTo`).
 #[derive(Default)]
 struct Delivers {
     messages: Vec<CommandId>,
@@ -1020,7 +1039,7 @@ struct Delivers {
 
 impl Delivers {
     fn of(commands: &[Command]) -> Self {
-        let messages = commands.iter().filter(|command| is_message(command));
+        let messages = commands.iter().filter(|command| is_abortable(command));
         Self {
             messages: messages.map(|command| command.id.clone()).collect(),
             a_prompt: commands
@@ -1030,11 +1049,12 @@ impl Delivers {
     }
 }
 
-/// Whether the command sends a message to the agent.
-fn is_message(command: &Command) -> bool {
+/// Whether the command can be taken back or superseded before delivery, so it never shares a
+/// batch with spooled records and aborts cleanly if removed before `apply_batch` commits.
+fn is_abortable(command: &Command) -> bool {
     matches!(
         command.body,
-        CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+        CommandBody::Prompt { .. } | CommandBody::Steer { .. } | CommandBody::RewindTo { .. }
     )
 }
 
@@ -1459,6 +1479,7 @@ impl Process {
         commands: Vec<Command>,
         now: Timestamp,
         agy_reader: Option<&AgyReader>,
+        poll_agy: bool,
     ) -> Result<Batch, Error> {
         let rewind_before = self.adapter.pending_rewind().cloned();
         let mut written = Vec::new();
@@ -1481,10 +1502,12 @@ impl Process {
                         Some(ending) => ending.end,
                         None => ProcessEnd::Exited,
                     });
-                    if let Some(reader) = agy_reader
+                    if poll_agy
+                        && let Some(reader) = agy_reader
                         && self.adapter.is_agy()
                     {
                         self.drain_outputs(now, &mut events, &mut inputs, &mut exit_request)?;
+                        self.advance_agy_fork_cursors(reader, &events);
                         let polled = self.adapter.finish_child_work(reader);
                         self.add_agy_child_work(polled, &mut events);
                         polled_agy = true;
@@ -1515,21 +1538,10 @@ impl Process {
         if let Some(reader) = agy_reader
             && self.adapter.is_agy()
         {
-            // When agy finishes opening a native Fork, advance the parent cursor past any
-            // copied parent steps before the first child-work poll reads the new transcript.
-            for event in &events {
-                if let EventKind::SessionSwitched {
-                    to,
-                    cause: SwitchCause::Fork,
-                    ..
-                } = &event.kind
-                    && let Ok(Some(anchor)) = reader.last_step_anchor(to)
-                {
-                    self.adapter.advance_agy_parent_cursor(anchor);
-                }
-            }
+            self.advance_agy_fork_cursors(reader, &events);
         }
-        if !polled_agy
+        if poll_agy
+            && !polled_agy
             && let Some(reader) = agy_reader
             && self.adapter.is_agy()
         {
@@ -1537,13 +1549,9 @@ impl Process {
             self.add_agy_child_work(polled, &mut events);
         }
         let rewind_after = self.adapter.pending_rewind().cloned();
-        let pending_rewind = if rewind_after == rewind_before {
-            PendingRewindChange::Unchanged
-        } else {
-            match rewind_after {
-                Some(cut) => PendingRewindChange::Set(cut),
-                None => PendingRewindChange::Cleared,
-            }
+        let pending_rewind = match (rewind_before, rewind_after) {
+            (Some(previous), None) => PendingRewindChange::Cleared(previous),
+            _ => PendingRewindChange::Unchanged,
         };
         Ok(Batch {
             cursor: self.cursor,
@@ -1560,6 +1568,22 @@ impl Process {
             end,
             exit_request,
         })
+    }
+
+    /// When `agy` finishes opening a native Fork, advances the parent cursor past any copied
+    /// parent steps before the first child-work poll reads the new transcript.
+    fn advance_agy_fork_cursors(&mut self, reader: &AgyReader, events: &[Event]) {
+        for event in events {
+            if let EventKind::SessionSwitched {
+                to,
+                cause: SwitchCause::Fork,
+                ..
+            } = &event.kind
+                && let Ok(Some(anchor)) = reader.last_step_anchor(to)
+            {
+                self.adapter.advance_agy_parent_cursor(anchor);
+            }
+        }
     }
 
     fn drain_outputs(
@@ -1731,7 +1755,7 @@ mod tests {
                 0,
             );
             process
-                .digest(Vec::new(), vec![prompt.clone()], now, None)
+                .digest(Vec::new(), vec![prompt.clone()], now, None, false)
                 .unwrap()
         };
 
@@ -1890,7 +1914,7 @@ mod tests {
         ));
         let mut process = Process::new(holder_id.clone(), PathBuf::new(), adapter, 0);
         let first = process
-            .digest(Vec::new(), Vec::new(), now, Some(&reader))
+            .digest(Vec::new(), Vec::new(), now, Some(&reader), true)
             .unwrap();
         assert!(!first.events.is_empty());
         assert!(
@@ -1904,7 +1928,7 @@ mod tests {
         assert!(restored.has_agy_child_work());
         let mut process2 = Process::new(holder_id, PathBuf::new(), restored, 0);
         let second = process2
-            .digest(Vec::new(), Vec::new(), now, Some(&reader))
+            .digest(Vec::new(), Vec::new(), now, Some(&reader), true)
             .unwrap();
         assert!(second.events.is_empty());
 
@@ -2112,6 +2136,7 @@ mod tests {
                 Vec::new(),
                 now,
                 None,
+                false,
             )
             .unwrap();
         db.write({
@@ -2221,6 +2246,7 @@ mod tests {
                 Vec::new(),
                 now,
                 Some(&reader),
+                true,
             )
             .unwrap();
         db.write({
@@ -2661,5 +2687,431 @@ mod tests {
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_pending_rewind_stale_batch_does_not_overwrite_newer_rewind() {
+        use std::sync::Arc;
+
+        use stead_harness::Anchor;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::harness_sessions::{SessionProcess, SessionStart};
+        use crate::database::holders::{Holder, HolderKind, HolderOwner};
+        use crate::database::{Database, MIGRATIONS};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-runner-rewind-race-{}",
+            random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = profile_source.current();
+        let thread_id = ThreadId::new("t-rewind-race");
+        let holder_id = HolderId::new("01JFQ0000000000000000000RW").unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let adapter = HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(NativeSessionId::new(
+            "session-claude-1",
+        ))));
+        let saved_adapter = adapter.save_state().unwrap();
+        let claude_profile = profiles.find("claude").unwrap();
+        let thread = Thread {
+            id: thread_id.clone(),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: None,
+        };
+        let runs_with = replacement::RunsWith::of(&thread, &claude_profile);
+        let continuation_key = profiles.continuation_key(&claude_profile);
+        let a1 = Anchor::claude_uuid("uuid-a1");
+        let a2 = Anchor::claude_uuid("uuid-a2");
+        let cmd_a2 = Command::new(
+            CommandId::new("cmd-rw-a2"),
+            CommandBody::RewindTo { anchor: a2.clone() },
+        );
+        let cmd_a1 = Command::new(
+            CommandId::new("cmd-rw-a1"),
+            CommandBody::RewindTo { anchor: a1.clone() },
+        );
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let saved_adapter = saved_adapter.clone();
+            let cmd_a2 = cmd_a2.clone();
+            let a2 = a2.clone();
+            let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
+            move |tx| {
+                threads::create(tx, &thread, Timestamp::from_unix_millis(0).unwrap())?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(thread_id.clone()),
+                        paths,
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    },
+                )?;
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("session-claude-1")),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id,
+                        adapter_state: saved_adapter,
+                        runs_with: Some(runs_with),
+                        stale: false,
+                    },
+                )?;
+                harness_sessions::set_pending_rewind(tx, &thread_id, Some(&a2))?;
+                outbox::push(tx, &thread_id, &cmd_a2)?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        // 1. Runner digests RewindTo(a2) outside SQLite.
+        let mut process = Process::new(
+            holder_id.clone(),
+            PathBuf::new(),
+            HarnessAdapter::restore(&saved_adapter).unwrap(),
+            0,
+        );
+        let stale_batch = process
+            .digest(Vec::new(), vec![cmd_a2.clone()], now, None, false)
+            .unwrap();
+        assert_eq!(stale_batch.pending_rewind, PendingRewindChange::Unchanged);
+        assert!(stale_batch.exit_request.is_some());
+
+        // 2. Before `apply_batch` acquires the write lock, a second `thread_rewind(a1)` runs:
+        //    removes older RewindTo(a2), persists `pending_rewind = Some(a1)`, pushes RewindTo(a1).
+        db.write({
+            let thread_id = thread_id.clone();
+            let a1 = a1.clone();
+            let cmd_a1 = cmd_a1.clone();
+            move |tx| {
+                outbox::remove_rewinds(tx, &thread_id)?;
+                harness_sessions::set_pending_rewind(tx, &thread_id, Some(&a1))?;
+                outbox::push(tx, &thread_id, &cmd_a1)?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        // 3. `apply_batch` aborts because `cmd_a2` was superseded, preserving `pending_rewind = a1`.
+        let (outcome, _) = db
+            .write_unpublished({
+                let thread_id = thread_id.clone();
+                let holder_id = holder_id.clone();
+                let profiles = profile_source.current();
+                let delivers = Delivers::of(&[cmd_a2]);
+                move |tx| {
+                    apply_batch(
+                        tx,
+                        &thread_id,
+                        &holder_id,
+                        &profiles,
+                        &delivers,
+                        stale_batch,
+                        now,
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(outcome, IngestTx::Aborted(_)));
+        let stored = db
+            .read(|conn| harness_sessions::current(conn, &thread_id))
+            .unwrap();
+        assert_eq!(stored.pending_rewind, Some(a1.clone()));
+
+        // 4. `PendingRewindChange::Cleared(a2)` does not clear a newer `a1`, whereas `Cleared(a1)`
+        //    clears it cleanly.
+        let make_clear_batch = |anchor: Anchor| Batch {
+            cursor: 0,
+            written: Vec::new(),
+            given: Vec::new(),
+            held: Vec::new(),
+            saves_session: false,
+            events: Vec::new(),
+            inputs: Vec::new(),
+            link_frames: Vec::new(),
+            adapter_state: saved_adapter.clone(),
+            pending_rewind: PendingRewindChange::Cleared(anchor),
+            fork_translation: None,
+            end: None,
+            exit_request: None,
+        };
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let profiles = profile_source.current();
+            let batch = make_clear_batch(a2);
+            move |tx| ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now)
+        })
+        .unwrap();
+        assert_eq!(
+            db.read(|conn| harness_sessions::current(conn, &thread_id))
+                .unwrap()
+                .pending_rewind,
+            Some(a1.clone())
+        );
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let profiles = profile_source.current();
+            let batch = make_clear_batch(a1.clone());
+            move |tx| ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now)
+        })
+        .unwrap();
+        assert_eq!(
+            db.read(|conn| harness_sessions::current(conn, &thread_id))
+                .unwrap()
+                .pending_rewind,
+            None
+        );
+
+        // 5. Session transitions (`begin`, `follow`, and `settle` with `next_session`) all purge
+        //    queued `RewindTo` commands so none ever crosses a session boundary.
+        db.write({
+            let thread_id = thread_id.clone();
+            let cmd = cmd_a1.clone();
+            move |tx| {
+                outbox::clear(tx, &thread_id)?;
+                outbox::push(tx, &thread_id, &cmd)?;
+                harness_sessions::follow(tx, &thread_id, &NativeSessionId::new("sess-2"), false)?;
+                let next_mapping = harness_sessions::mapping(tx, &thread_id)?.into_next_session();
+                harness_sessions::set_mapping(tx, &thread_id, &next_mapping)?;
+                assert!(outbox::accepted(tx, &thread_id)?.is_empty());
+
+                outbox::push(tx, &thread_id, &cmd)?;
+                threads::set_next_session(tx, &thread_id, Some(SessionStart::Fresh))?;
+                let settle_batch = Batch {
+                    cursor: 0,
+                    written: Vec::new(),
+                    given: Vec::new(),
+                    held: Vec::new(),
+                    saves_session: false,
+                    events: Vec::new(),
+                    inputs: Vec::new(),
+                    link_frames: Vec::new(),
+                    adapter_state: saved_adapter.clone(),
+                    pending_rewind: PendingRewindChange::Unchanged,
+                    fork_translation: None,
+                    end: Some(ProcessEnd::Replaced),
+                    exit_request: None,
+                };
+                ingest::apply(tx, &thread_id, &holder_id, &settle_batch, &profiles, now)?;
+                assert!(outbox::accepted(tx, &thread_id)?.is_empty());
+
+                outbox::push(tx, &thread_id, &cmd)?;
+                harness_sessions::begin(tx, &thread_id, SessionStart::Fresh, now)?;
+                assert!(outbox::accepted(tx, &thread_id)?.is_empty());
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_fork_open_advances_parent_cursor_even_when_poll_agy_is_false() {
+        use stead_harness::agy::AgyAdapter;
+        use stead_harness::launch::HeadlessSession;
+
+        let home =
+            std::env::temp_dir().join(format!("stead-agy-fork-cursor-{}", random::uuid().unwrap()));
+        let data_dir = home.join("agy-data");
+        let parent_id = "00000000-0000-0000-0000-000000000021";
+        let fork_id = "00000000-0000-0000-0000-000000000022";
+        let old_child_id = "00000000-0000-0000-0000-000000000023";
+
+        // Newly forked transcript contains copied parent steps (0..=5) referencing an old Subagent.
+        let fork_transcript = data_dir
+            .join("brain")
+            .join(fork_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(fork_transcript.parent().unwrap()).unwrap();
+        let fork_lines = [
+            serde_json::json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:00Z",
+                "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": "Old", "TypeName": "research", "Prompt": "Prior work" } }]
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:01Z",
+                "content": format!("Started {{\"conversationId\":\"{old_child_id}\"}} successfully.")
+            }),
+            serde_json::json!({
+                "step_index": 5,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:05:05Z",
+                "content": format!("<SYSTEM_MESSAGE>[Message] sender={old_child_id} content=Old done</SYSTEM_MESSAGE>")
+            }),
+        ];
+        fs::write(
+            &fork_transcript,
+            fork_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let child_transcript = data_dir
+            .join("brain")
+            .join(old_child_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(child_transcript.parent().unwrap()).unwrap();
+        fs::write(
+            &child_transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-20T18:05:04Z",
+                    "content": "Historical child output"
+                })
+            ),
+        )
+        .unwrap();
+
+        let reader = AgyReader::new(&data_dir);
+        let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let adapter = HarnessAdapter::Agy(Box::new(
+            AgyAdapter::new(
+                Path::new("/work"),
+                HeadlessSession::Fork {
+                    parent_session_id: NativeSessionId::new(parent_id),
+                    at: None,
+                    session_id: None,
+                },
+            )
+            .unwrap(),
+        ));
+        let mut process = Process::new(holder_id.clone(), PathBuf::new(), adapter, 0);
+        // Drain opening initialize request (id=0).
+        let _ = process
+            .digest(Vec::new(), Vec::new(), now, None, false)
+            .unwrap();
+
+        // Feed initialize response -> sends session/fork (id=1), then session/fork response.
+        let init_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": { "sessionCapabilities": { "fork": {} } },
+                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                "authMethods": []
+            }
+        });
+        let fork_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "sessionId": fork_id }
+        });
+        let _ = process
+            .digest(
+                vec![SpooledRecord {
+                    seq: 1,
+                    record: Record::Output {
+                        stream: OutputStream::Stdout,
+                        bytes: format!("{init_reply}\n").into_bytes(),
+                    },
+                }],
+                Vec::new(),
+                now,
+                Some(&reader),
+                false,
+            )
+            .unwrap();
+        // Fork opens with `poll_agy = false` (matching `before_message` and initial serve batches).
+        let open_batch = process
+            .digest(
+                vec![SpooledRecord {
+                    seq: 2,
+                    record: Record::Output {
+                        stream: OutputStream::Stdout,
+                        bytes: format!("{fork_reply}\n").into_bytes(),
+                    },
+                }],
+                Vec::new(),
+                now,
+                Some(&reader),
+                false,
+            )
+            .unwrap();
+        assert!(
+            open_batch.events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::SessionSwitched {
+                    to,
+                    cause: SwitchCause::Fork,
+                    ..
+                } if to.as_str() == fork_id
+            )),
+            "expected Fork SessionSwitched, got {:?}",
+            open_batch.events
+        );
+
+        // First subsequent child-work poll must start after copied step 5 and replay nothing.
+        let restored = HarnessAdapter::restore(&open_batch.adapter_state).unwrap();
+        let mut process2 = Process::new(holder_id, PathBuf::new(), restored, 2);
+        let poll_batch = process2
+            .digest(Vec::new(), Vec::new(), now, Some(&reader), true)
+            .unwrap();
+        assert!(
+            poll_batch.events.is_empty(),
+            "copied parent steps must not replay historical Subagent events: {:?}",
+            poll_batch.events
+        );
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

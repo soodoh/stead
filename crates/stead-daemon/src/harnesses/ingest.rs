@@ -45,12 +45,10 @@ pub struct ForkAnchorTranslation {
 /// How a batch changed a session's pending Claude Rewind cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingRewindChange {
-    /// The adapter's pending Rewind cut did not change during this batch.
+    /// The adapter did not settle a pending Rewind cut during this batch.
     Unchanged,
-    /// The adapter staged or updated a pending Rewind cut.
-    Set(Anchor),
-    /// The adapter settled or cancelled its pending Rewind cut.
-    Cleared,
+    /// The adapter settled or cancelled this pending Rewind cut.
+    Cleared(Anchor),
 }
 
 /// What spool records and commands led to, to be committed together.
@@ -134,14 +132,13 @@ pub fn apply(
         profiles,
         now,
     )?;
-    match &batch.pending_rewind {
-        PendingRewindChange::Unchanged => {}
-        PendingRewindChange::Set(cut) => {
-            harness_sessions::set_pending_rewind(tx, thread_id, Some(cut))?;
-        }
-        PendingRewindChange::Cleared => {
-            harness_sessions::set_pending_rewind(tx, thread_id, None)?;
-        }
+    if let PendingRewindChange::Cleared(previous) = &batch.pending_rewind
+        && harness_sessions::current_optional(tx, thread_id)?
+            .and_then(|session| session.pending_rewind)
+            .as_ref()
+            == Some(previous)
+    {
+        harness_sessions::set_pending_rewind(tx, thread_id, None)?;
     }
     if let Some(end) = batch.end {
         settle(tx, thread_id, Some(holder_id), end, None, profiles, now)?;
@@ -246,7 +243,11 @@ pub fn record_events(
         {
             harness_sessions::advance_last_anchor(tx, thread_id, anchor)?;
         }
-        if event.scope.is_none() && is_rewind_refusal_notice(&event.kind) {
+        if event.scope.is_none()
+            && is_rewind_refusal_notice(&event.kind)
+            && threads::next_session(tx, thread_id)?.is_none()
+        {
+            outbox::remove_rewinds(tx, thread_id)?;
             threads::set_next_session(
                 tx,
                 thread_id,
@@ -591,7 +592,7 @@ fn settle(
         outbox::remove(tx, command_id)?;
     }
     let current_session = harness_sessions::current(tx, thread_id)?;
-    if current_session.pending_rewind.is_some() {
+    if current_session.pending_rewind.is_some() || threads::next_session(tx, thread_id)?.is_some() {
         outbox::remove_rewinds(tx, thread_id)?;
     }
     let kept = outbox::settle(tx, thread_id, keep)?;

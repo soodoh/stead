@@ -148,12 +148,19 @@ fn digest_of(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<
         .iter()
         .filter(|item| {
             item.rewound_by.is_none()
+                && item.scope.is_none()
                 && !is_waiting(item)
-                && !matches!(
+                && matches!(
                     item.kind,
-                    ItemKind::Rewind { .. }
-                        | ItemKind::Handoff { .. }
-                        | ItemKind::ForkOrigin { .. }
+                    ItemKind::FreshSession
+                        | ItemKind::UserMessage {
+                            withdrawn: false,
+                            ..
+                        }
+                        | ItemKind::AssistantMessage { .. }
+                        | ItemKind::Plan { .. }
+                        | ItemKind::TodoList { .. }
+                        | ItemKind::ToolCall { .. }
                 )
         })
         .map(|item| item.session_index)
@@ -171,4 +178,230 @@ fn digest_of(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<
         .iter()
         .filter(|item| item.session_index >= since && !is_waiting(item));
     Ok(digest::build(known, digest::BUDGET))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+    use stead_protocol::thread_log::{
+        EntryBody, Item, ItemId, ItemKind, NoticeLevel, Origin, Patch, RewindId, SubagentId, TurnId,
+    };
+
+    use super::*;
+    use crate::database::thread_log::NewEntry;
+    use crate::database::{Database, MIGRATIONS};
+
+    fn create_entry(
+        now: Timestamp,
+        turn_id: Option<&str>,
+        id: &str,
+        session_index: u32,
+        scope: Option<&str>,
+        kind: ItemKind,
+    ) -> NewEntry {
+        NewEntry {
+            timestamp: now,
+            turn_id: turn_id.map(TurnId::new),
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new(id),
+                    turn_id: None,
+                    scope: scope.map(SubagentId::new),
+                    session_index,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn digest_of_keeps_pre_fresh_session_history_when_rewound_session_has_notice_or_scoped_item() {
+        let dir = std::env::temp_dir().join(format!(
+            "stead-handoff-digest-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let thread_id = ThreadId::new("t-handoff-digest");
+        let thread = Thread {
+            id: thread_id.clone(),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: None,
+        };
+
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                threads::create(tx, &thread, now)?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                // Session 0: Turn 1 (kept).
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        Some("t1"),
+                        "s0-u",
+                        0,
+                        None,
+                        ItemKind::UserMessage {
+                            text: "Remember alpha".to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    ),
+                )?;
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        Some("t1"),
+                        "s0-a",
+                        0,
+                        None,
+                        ItemKind::AssistantMessage {
+                            text: "Noted alpha".to_owned(),
+                        },
+                    ),
+                )?;
+
+                // Session 1: FreshSession + Turn 2.
+                harness_sessions::begin(tx, &thread_id, SessionStart::Fresh, now)?;
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(now, None, "s1-fresh", 1, None, ItemKind::FreshSession),
+                )?;
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        Some("t2"),
+                        "s1-u",
+                        1,
+                        None,
+                        ItemKind::UserMessage {
+                            text: "After fresh".to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    ),
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        // Before rewind, `FreshSession` on session 1 bounds the digest to session 1.
+        let before_rewind = db
+            .read(|conn| digest_of(conn, &thread_id))
+            .unwrap()
+            .unwrap();
+        assert!(before_rewind.text.contains("After fresh"));
+        assert!(!before_rewind.text.contains("Remember alpha"));
+
+        // Rewind back to session 0: mark session 1's FreshSession and Turn 2 rewound, while a
+        // trailing un-rewound Notice and scoped Subagent item arrive on session 1 during shutdown.
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                for id in ["s1-fresh", "s1-u"] {
+                    thread_log::append(
+                        tx,
+                        &thread_id,
+                        NewEntry {
+                            timestamp: now,
+                            turn_id: None,
+                            body: EntryBody::Patch {
+                                item_id: ItemId::new(id),
+                                patch: Patch::MarkRewound {
+                                    rewind_id: RewindId::new("rw-1"),
+                                },
+                            },
+                        },
+                    )?;
+                }
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        None,
+                        "s1-notice",
+                        1,
+                        None,
+                        ItemKind::Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Process exited".to_owned(),
+                        },
+                    ),
+                )?;
+                thread_log::append(
+                    tx,
+                    &thread_id,
+                    create_entry(
+                        now,
+                        Some("t2"),
+                        "s1-subagent",
+                        1,
+                        Some("sub-1"),
+                        ItemKind::AssistantMessage {
+                            text: "Subagent tail".to_owned(),
+                        },
+                    ),
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let after_rewind = db.read(|conn| digest_of(conn, &thread_id)).unwrap().expect(
+            "session 0 history must survive trailing notice/scoped item on rewound session 1",
+        );
+        assert!(
+            after_rewind.text.contains("Remember alpha"),
+            "{}",
+            after_rewind.text
+        );
+        assert!(
+            after_rewind.text.contains("Noted alpha"),
+            "{}",
+            after_rewind.text
+        );
+        assert!(
+            !after_rewind.text.contains("After fresh"),
+            "{}",
+            after_rewind.text
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
