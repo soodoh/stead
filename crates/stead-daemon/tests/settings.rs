@@ -445,7 +445,8 @@ fn an_option_that_the_default_models_harness_cannot_have_is_warned_of() {
              model option `turbo`; the valid ones are {valid}"
         ),
         "`projects.\"/code/stead\".threads.default_model.options.fast` is ignored, because Claude \
-         Code offers no model options, so not `fast`"
+         Code doesn't offer the model option `fast`; the valid ones are `ultracode` \
+         (true or false)"
             .to_owned(),
     ];
     assert_eq!(warnings(&settings), expected);

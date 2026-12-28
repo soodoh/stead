@@ -180,11 +180,18 @@ fn claude() -> String {
             (Capability::Approvals, vec![approval]),
             (Capability::Questions, vec![question]),
         ],
-        frozen: &[Frozen {
-            file: "v1.json",
-            open_requests: &["r-approval", "r-question"],
-            held_commands: &["c-held-prompt", "c-held-model"],
-        }],
+        frozen: &[
+            Frozen {
+                file: "v1.json",
+                open_requests: &["r-approval", "r-question"],
+                held_commands: &["c-held-prompt", "c-held-model"],
+            },
+            Frozen {
+                file: "v1-ultracode.json",
+                open_requests: &[],
+                held_commands: &["c-deferred-opt", "c-deferred-prompt"],
+            },
+        ],
         migrate: |_| {},
     })
 }

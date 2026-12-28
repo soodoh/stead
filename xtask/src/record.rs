@@ -20,6 +20,7 @@
 mod gemini;
 mod pty;
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as Process, Stdio};
@@ -35,6 +36,7 @@ use stead_harness::event::{
     BackgroundWork, BackgroundWorkReport, EventKind, NativeSessionId, SubagentScope, TurnOutcome,
 };
 use stead_harness::launch::HeadlessLaunchRequest;
+use stead_harness::model_option::ModelOptionValue;
 use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
 use uuid::Uuid;
 
@@ -104,6 +106,8 @@ enum Background {
 }
 
 enum Control {
+    /// Only applies the turn's settings, without sending a prompt or command.
+    None,
     Compact(&'static str),
     /// Takes no Turn.
     Rename(&'static str),
@@ -136,6 +140,7 @@ enum Setting {
     PlanMode(bool),
     Model(&'static str),
     Effort(&'static str),
+    ModelOption(&'static str, bool),
 }
 
 enum Answer {
@@ -415,6 +420,21 @@ const SCENARIOS: &[Scenario] = &[
                 ..turn("Reply with the single word: ok")
             },
         ]],
+        ..BASIC
+    },
+    // Setting ultracode without a prompt, keeping it across an effort change, switching to
+    // Haiku 4.5 (which lacks it), and switching back.
+    Scenario {
+        name: "ultracode",
+        processes: &[&[Turn {
+            settings: &[
+                Setting::ModelOption("ultracode", true),
+                Setting::Effort("low"),
+                Setting::Model("claude-haiku-4-5"),
+                Setting::Model("haiku"),
+            ],
+            ..command(Control::None)
+        }]],
         ..BASIC
     },
     // An image and a PDF inside the prompt.
@@ -954,6 +974,8 @@ struct Recording<'a> {
     working: Option<SubagentScope>,
     /// What runs in the background.
     background: Vec<BackgroundWork>,
+    /// Commands whose bytes have been written to Claude's stdin.
+    written: BTreeSet<CommandId>,
 }
 
 impl<'a> Recording<'a> {
@@ -1028,6 +1050,7 @@ impl<'a> Recording<'a> {
             running: 0,
             working: None,
             background: Vec::new(),
+            written: BTreeSet::new(),
         };
         recording.drain()?;
         Ok(recording)
@@ -1051,15 +1074,29 @@ impl<'a> Recording<'a> {
             Setting::Effort(effort) => CommandBody::SetEffort {
                 effort: effort.to_owned(),
             },
+            Setting::ModelOption(option, on) => CommandBody::SetModelOption {
+                option: option.to_owned(),
+                value: ModelOptionValue::Switch(on),
+            },
         };
-        let mut events = self.send(Command::new(id, body))?;
+        let is_model_option = matches!(setting, Setting::ModelOption(..));
+        let mut events = self.send(Command::new(id.clone(), body))?;
+        let mut was_written = false;
         let is_report = |event: &EventKind| {
-            matches!(
-                event,
-                EventKind::ModeChanged { .. } | EventKind::ModelChanged { .. }
-            )
+            if is_model_option {
+                matches!(event, EventKind::ModelOptionsChanged { .. })
+            } else {
+                matches!(
+                    event,
+                    EventKind::ModeChanged { .. } | EventKind::ModelChanged { .. }
+                )
+            }
         };
-        while !events.iter().any(is_report) {
+        loop {
+            if was_written && events.iter().any(is_report) {
+                return Ok(());
+            }
+            was_written = self.written.contains(&id);
             if let Some(notice) = events
                 .iter()
                 .find(|event| matches!(event, EventKind::Notice { .. }))
@@ -1070,7 +1107,6 @@ impl<'a> Recording<'a> {
                 .read()?
                 .ok_or("claude's output ended while a setting changed")?;
         }
-        Ok(())
     }
 
     /// Writes what the adapter wants written, and returns its events.
@@ -1094,6 +1130,9 @@ impl<'a> Recording<'a> {
                     events.push(event.kind);
                 }
                 AdapterOutput::WriteBytes(write) => {
+                    if let Some(command_id) = write.command_id {
+                        self.written.insert(command_id);
+                    }
                     let stdin = self.stdin.as_mut().expect("open until the process ends");
                     stdin
                         .write_all(&write.bytes)
@@ -1192,6 +1231,7 @@ impl<'a> Recording<'a> {
                     return Ok(());
                 }
             }
+            Some(Control::None) => return Ok(()),
             Some(Control::Compact(instructions)) => {
                 let instructions = Some(instructions.to_owned());
                 let body = CommandBody::Compact { instructions };

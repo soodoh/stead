@@ -1316,15 +1316,20 @@ fn model_and_effort_go_through_the_flag_settings_and_report_what_applies() {
                 model: "haiku".to_owned(),
             },
             json!({"model": "haiku"}),
+            vec![
+                model_changed("claude-haiku-5-5", Some("high")),
+                no_options(),
+            ],
         ),
         (
             CommandBody::SetEffort {
                 effort: "high".to_owned(),
             },
             json!({"effortLevel": "high"}),
+            vec![model_changed("claude-haiku-5-5", Some("high"))],
         ),
     ];
-    for (body, settings) in changes {
+    for (body, settings, expected) in changes {
         let mut adapter = ready();
         adapter.handle_command(command("cmd-1", body));
         let (command_id, request) = written(&mut adapter);
@@ -1346,10 +1351,7 @@ fn model_and_effort_go_through_the_flag_settings_and_report_what_applies() {
         let answer = json!({"effective": {"env": {"KEY": "secret"}}, "sources": [],
             "applied": {"model": "claude-haiku-5-5", "effort": "high", "advisor": null}});
         feed(&mut adapter, &[accepted(&request, answer)]);
-        assert_eq!(
-            events(&mut adapter),
-            [model_changed("claude-haiku-5-5", Some("high"))]
-        );
+        assert_eq!(events(&mut adapter), expected);
     }
 }
 
@@ -1363,7 +1365,10 @@ fn a_model_without_effort_levels_reports_none() {
     let request = own_request(&mut adapter, "get_settings");
     let answer = json!({"applied": {"model": "small", "effort": null}});
     feed(&mut adapter, &[accepted(&request, answer)]);
-    assert_eq!(events(&mut adapter), [model_changed("small", None)]);
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("small", None), no_options()]
+    );
 }
 
 #[test]
@@ -1376,8 +1381,23 @@ fn a_refused_model_is_reported() {
         &mut adapter,
         &[refused(&request, "Your organization blocks opus")],
     );
-    let text = notice(&mut adapter);
-    assert!(text.contains("Your organization blocks opus"), "{text}");
+    let (requests, reported) = requested(&mut adapter);
+    assert!(matches!(
+        &reported[0].kind,
+        EventKind::Notice { level: NoticeLevel::Error, text }
+            if text.contains("Your organization blocks opus")
+    ));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["request"], json!({"subtype": "get_settings"}));
+    let answer = json!({"applied": {"model": "claude-haiku-5-5", "effort": "high"}});
+    feed(&mut adapter, &[accepted(&requests[0], answer)]);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-haiku-5-5", Some("high")),
+            no_options()
+        ]
+    );
 }
 
 #[test]
@@ -1390,8 +1410,18 @@ fn settings_that_can_not_be_read_stay_out_of_the_log() {
     let request = own_request(&mut adapter, "get_settings");
     let answer = json!({"effective": {"env": {"KEY": "hunter2"}}});
     feed(&mut adapter, &[accepted(&request, answer)]);
-    let text = notice(&mut adapter);
+    let reported = events(&mut adapter);
+    let EventKind::Notice { text, .. } = &reported[0].kind else {
+        panic!("expected warning notice, got {reported:?}");
+    };
     assert!(!text.contains("hunter2"), "{text}");
+    assert_eq!(
+        reported[1..],
+        [
+            model_changed("claude-haiku-5-5", Some("high")),
+            no_options()
+        ]
+    );
 }
 
 #[test]
@@ -1630,8 +1660,13 @@ fn controlled_session() -> Vec<Step> {
     started["response"]["response"]["commands"] = advertised();
     vec![
         Step::Line(started),
+        Step::Line(common::settings_response(
+            &json!("stead-4"),
+            json!({"model": "m", "effort": "high", "ultracode": false,
+                "ultracodeRequested": false, "ultracodeAvailable": true}),
+        )),
         Step::Command(set_level(AccessLevel::Supervised)),
-        Step::Line(accepted(&request_of(4), json!({"mode": "default"}))),
+        Step::Line(accepted(&request_of(5), json!({"mode": "default"}))),
         Step::Line(status("default")),
         Step::Line(init),
         Step::Line(with_id(touch_request(), "r-1")),
@@ -1647,13 +1682,14 @@ fn controlled_session() -> Vec<Step> {
                 effort: "low".to_owned(),
             },
         )),
-        Step::Line(accepted(&request_of(5), json!({}))),
+        Step::Line(accepted(&request_of(6), json!({}))),
         Step::Line(accepted(
-            &request_of(6),
-            json!({"applied": {"model": "m", "effort": "low"}}),
+            &request_of(7),
+            json!({"applied": {"model": "m", "effort": "low", "ultracode": false,
+                "ultracodeRequested": false, "ultracodeAvailable": true}}),
         )),
         Step::Command(set_plan(true)),
-        Step::Line(accepted(&request_of(7), json!({"mode": "plan"}))),
+        Step::Line(accepted(&request_of(8), json!({"mode": "plan"}))),
         Step::Line(status("plan")),
         Step::Command(set_level(AccessLevel::FullAccess)),
         Step::Line(plan_call),
@@ -1663,7 +1699,7 @@ fn controlled_session() -> Vec<Step> {
         Step::Line(echo("r-3")),
         Step::Line(status("default")),
         Step::Line(accepted(
-            &request_of(8),
+            &request_of(9),
             json!({"mode": "bypassPermissions"}),
         )),
         Step::Line(status("bypassPermissions")),
@@ -1731,5 +1767,520 @@ fn a_state_saved_before_these_controls_existed_still_loads() {
     assert_eq!(
         events(&mut restored),
         [mode_changed(Some(AccessLevel::FullAccess), false)]
+    );
+}
+
+// --- Ultracode and startup settings -----------------------------------------------------------
+
+const ULTRACODE_DESCRIPTION: &str =
+    "Claude may run larger workflows on its own. Uses more tokens and time per task.";
+
+fn ultracode_reported(value: bool) -> Event {
+    use stead_harness::model_option::{ModelOption, ModelOptionValue, ReportedModelOption};
+    Event::new(EventKind::ModelOptionsChanged {
+        options: vec![ReportedModelOption {
+            option: ModelOption {
+                id: "ultracode".to_owned(),
+                name: "Ultracode".to_owned(),
+                description: ULTRACODE_DESCRIPTION.to_owned(),
+                category: None,
+                choices: Vec::new(),
+            },
+            value: ModelOptionValue::Switch(value),
+            held_back: None,
+        }],
+    })
+}
+
+fn no_options() -> Event {
+    Event::new(EventKind::ModelOptionsChanged {
+        options: Vec::new(),
+    })
+}
+
+#[test]
+fn ultracode_is_declared_with_its_description_and_capability() {
+    use stead_harness::model_option::{DeclaredModelOptions, ModelOption};
+    let adapter = adapter();
+    assert!(
+        adapter
+            .static_capabilities()
+            .supports(Capability::SetModelOption)
+    );
+    assert_eq!(
+        adapter.model_options(),
+        DeclaredModelOptions::Known(vec![ModelOption {
+            id: "ultracode".to_owned(),
+            name: "Ultracode".to_owned(),
+            description: ULTRACODE_DESCRIPTION.to_owned(),
+            category: None,
+            choices: Vec::new(),
+        }])
+    );
+}
+
+#[test]
+fn launch_holds_option_and_prompt_until_initialize_and_get_settings_answer_across_restart() {
+    use stead_harness::model_option::ModelOptionValue;
+    let mut adapter = adapter();
+    let outputs = adapter.drain_outputs();
+    let startup: Vec<Value> = outputs
+        .into_iter()
+        .map(|output| match output {
+            AdapterOutput::WriteBytes(write) => {
+                assert_eq!(write.command_id, None);
+                serde_json::from_slice(&write.bytes).unwrap()
+            }
+            other => panic!("expected only writes, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(startup.len(), 4, "{startup:?}");
+    let init_req = &startup[0];
+    let settings_req = &startup[3];
+    assert_eq!(init_req["request"]["subtype"], "initialize");
+    assert_eq!(settings_req["request"], json!({"subtype": "get_settings"}));
+
+    // Option command and first prompt arrive before initialize or get_settings is answered.
+    let set_ultra = command(
+        "cmd-opt",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    );
+    let prompt = Command::prompt_text(CommandId::new("cmd-prompt"), "hello");
+    adapter.handle_command(set_ultra);
+    adapter.handle_command(prompt);
+    assert_eq!(adapter.drain_outputs(), []);
+    assert_eq!(
+        adapter.held_commands(),
+        [CommandId::new("cmd-opt"), CommandId::new("cmd-prompt")]
+    );
+
+    // Held commands survive a Steady restart before either response arrives.
+    let mut adapter = restart(&adapter);
+    assert_eq!(
+        adapter.held_commands(),
+        [CommandId::new("cmd-opt"), CommandId::new("cmd-prompt")]
+    );
+
+    // After initialize alone, commands stay held waiting for get_settings.
+    feed(
+        &mut adapter,
+        &[common::initialize_response(&init_req["request_id"])],
+    );
+    let init_events = events(&mut adapter);
+    assert!(
+        init_events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::SessionStarted { .. }))
+    );
+    assert_eq!(
+        adapter.held_commands(),
+        [CommandId::new("cmd-opt"), CommandId::new("cmd-prompt")]
+    );
+
+    // `effective.ultracode` says true, but `applied.ultracode` says false; read `applied` only.
+    let answer = json!({
+        "effective": {"ultracode": true, "env": {"SECRET": "hunter2"}},
+        "applied": {
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "ultracode": false,
+            "ultracodeRequested": false,
+            "ultracodeAvailable": true
+        }
+    });
+    feed(&mut adapter, &[accepted(settings_req, answer)]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [ultracode_reported(false)]);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"ultracode": true}})
+    );
+    // The prompt still waits for the option command's round trip.
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-prompt")]);
+
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let opt_settings = own_request(&mut adapter, "get_settings");
+    let opt_answer = json!({
+        "effective": {"ultracode": false},
+        "applied": {
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "ultracode": true,
+            "ultracodeRequested": true,
+            "ultracodeAvailable": true
+        }
+    });
+    feed(&mut adapter, &[accepted(&opt_settings, opt_answer)]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [ultracode_reported(true)]);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["type"], "user");
+    assert_eq!(adapter.held_commands(), Vec::<CommandId>::new());
+}
+
+fn ready_with(applied: Value) -> ClaudeAdapter {
+    let mut adapter = adapter();
+    let [initialize, _, _, settings] = common::startup(&mut adapter);
+    feed(
+        &mut adapter,
+        &[
+            common::initialize_response(&initialize["request_id"]),
+            common::settings_response(&settings["request_id"], applied),
+        ],
+    );
+    adapter.drain_outputs();
+    adapter
+}
+
+#[test]
+fn effort_change_resends_ultracode_when_on_including_from_user_settings() {
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+
+    adapter.handle_command(command(
+        "cmd-1",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    let (_, req) = written(&mut adapter);
+    assert_eq!(
+        req["request"],
+        json!({
+            "subtype": "apply_flag_settings",
+            "settings": {"effortLevel": "low", "ultracode": true},
+        })
+    );
+    feed(&mut adapter, &[accepted(&req, json!({}))]);
+    let settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": true,
+                "ultracodeRequested": true,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    // Unchanged options after effort must not emit a duplicate ModelOptionsChanged.
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("claude-opus-5-5", Some("low"))]
+    );
+
+    // If ultracode changed anyway, emit ModelOptionsChanged after ModelChanged.
+    adapter.handle_command(command(
+        "cmd-2",
+        CommandBody::SetEffort {
+            effort: "high".to_owned(),
+        },
+    ));
+    let (_, req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&req, json!({}))]);
+    let settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-opus-5-5", Some("high")),
+            ultracode_reported(false),
+        ]
+    );
+}
+
+#[test]
+fn model_without_ultracode_clears_requested_flag_before_switching_back_and_does_not_loop() {
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+
+    adapter.handle_command(command(
+        "cmd-haiku",
+        CommandBody::SetModel {
+            model: "claude-haiku-4-5".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-opus",
+        CommandBody::SetModel {
+            model: "opus".to_owned(),
+        },
+    ));
+    let (_, haiku_req) = written(&mut adapter);
+    assert_eq!(
+        haiku_req["request"]["settings"],
+        json!({"model": "claude-haiku-4-5"})
+    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-opus")]);
+
+    feed(&mut adapter, &[accepted(&haiku_req, json!({}))]);
+    let haiku_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &haiku_settings,
+            json!({"applied": {
+                "model": "claude-haiku-4-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": true,
+                "ultracodeAvailable": false,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [model_changed("claude-haiku-4-5", None), no_options()]
+    );
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"ultracode": false}})
+    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-opus")]);
+
+    // Even if Claude still reports ultracodeRequested: true, Clear does not loop infinitely.
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let clear_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &clear_settings,
+            json!({"applied": {
+                "model": "claude-haiku-4-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": true,
+                "ultracodeAvailable": false,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, []);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["request"]["settings"], json!({"model": "opus"}));
+    assert_eq!(adapter.held_commands(), Vec::<CommandId>::new());
+}
+
+#[test]
+fn startup_settings_before_initialize_waits_for_initialize_and_clears_unavailable_ultracode() {
+    let mut adapter = adapter();
+    let [initialize, _, _, settings] = common::startup(&mut adapter);
+    let prompt = Command::prompt_text(CommandId::new("cmd-p"), "hi");
+    adapter.handle_command(prompt);
+
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings["request_id"],
+            json!({
+                "model": "claude-haiku-4-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": true,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    assert_eq!(adapter.drain_outputs(), []);
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p")]);
+
+    feed(
+        &mut adapter,
+        &[common::initialize_response(&initialize["request_id"])],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(
+        matches!(emitted[0].kind, EventKind::SessionStarted { .. }),
+        "{emitted:?}"
+    );
+    assert_eq!(emitted.last(), Some(&no_options()));
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"ultracode": false}})
+    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p")]);
+}
+
+#[test]
+fn refused_or_invalid_option_and_unreadable_settings_emit_exact_contract() {
+    use stead_harness::model_option::ModelOptionValue;
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+
+    // Unknown option warns and repeats the last report unchanged.
+    adapter.handle_command(command(
+        "cmd-unknown",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let reported = events(&mut adapter);
+    assert!(matches!(reported[0].kind, EventKind::Notice { .. }));
+    assert_eq!(reported[1..], [ultracode_reported(true)]);
+
+    // Refused option still re-reads settings and emits exactly one ModelOptionsChanged.
+    adapter.handle_command(command(
+        "cmd-opt",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    let (_, req) = written(&mut adapter);
+    feed(&mut adapter, &[refused(&req, "locked")]);
+    let (requests, reported) = requested(&mut adapter);
+    assert!(matches!(reported[0].kind, EventKind::Notice { .. }));
+    assert_eq!(requests[0]["request"], json!({"subtype": "get_settings"}));
+    feed(&mut adapter, &[refused(&requests[0], "unavailable")]);
+    let reported = events(&mut adapter);
+    assert!(matches!(reported[0].kind, EventKind::Notice { .. }));
+    assert_eq!(reported[1..], [ultracode_reported(true)]);
+
+    // Unreadable effort settings still emits ModelChanged and no ModelOptionsChanged.
+    adapter.handle_command(command(
+        "cmd-eff",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    let (_, req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&req, json!({}))]);
+    let eff_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &eff_settings,
+            json!({"effective": {"KEY": "s3cr3t"}}),
+        )],
+    );
+    let reported = events(&mut adapter);
+    let EventKind::Notice { text, .. } = &reported[0].kind else {
+        panic!("expected warning notice, got {reported:?}");
+    };
+    assert!(!text.contains("s3cr3t"), "{text}");
+    assert_eq!(
+        reported[1..],
+        [model_changed("claude-opus-5-5", Some("high"))]
+    );
+}
+
+#[test]
+fn withdrawing_a_held_prompt_removes_it_before_startup_finishes() {
+    use stead_harness::event::WithdrawalOutcome;
+    let mut adapter = adapter();
+    let [initialize, _, _, settings] = common::startup(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p"), "hi"));
+    adapter.handle_command(command(
+        "cmd-w",
+        CommandBody::WithdrawSteer {
+            steer: CommandId::new("cmd-p"),
+        },
+    ));
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::SteerWithdrawalFinished {
+            steer: CommandId::new("cmd-p"),
+            outcome: WithdrawalOutcome::Withdrawn,
+        })]
+    );
+    assert_eq!(adapter.held_commands(), Vec::<CommandId>::new());
+    feed(
+        &mut adapter,
+        &[
+            common::initialize_response(&initialize["request_id"]),
+            common::settings_response(
+                &settings["request_id"],
+                json!({"model": "claude-haiku-5-5", "effort": "high"}),
+            ),
+        ],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes, Vec::<Value>::new());
+}
+
+#[test]
+fn setting_ultracode_then_effort_holds_effort_until_ultracode_reads_back() {
+    use stead_harness::model_option::ModelOptionValue;
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "ultracode": false,
+        "ultracodeRequested": false,
+        "ultracodeAvailable": true,
+    }));
+    adapter.handle_command(command(
+        "cmd-opt",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-eff",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    let (_, opt_req) = written(&mut adapter);
+    assert_eq!(opt_req["request"]["settings"], json!({"ultracode": true}));
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-eff")]);
+
+    feed(&mut adapter, &[accepted(&opt_req, json!({}))]);
+    let opt_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &opt_settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "medium",
+                "ultracode": true,
+                "ultracodeRequested": true,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [ultracode_reported(true)]);
+    assert_eq!(
+        writes[0]["request"]["settings"],
+        json!({"effortLevel": "low", "ultracode": true})
     );
 }

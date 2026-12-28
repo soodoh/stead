@@ -63,6 +63,7 @@ scenarios!(
     subagent_controls,
     todo_write,
     todos,
+    ultracode,
     withdraw_prompt,
     withdraw_steer,
     withdraw_too_late,
@@ -604,6 +605,50 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                         (Some(AccessLevel::Supervised), false),
                     ],
                     "{name}"
+                );
+            }
+            "ultracode" => {
+                use stead_harness::model_option::ModelOptionValue;
+                let models: Vec<(&str, Option<&str>)> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ModelChanged { model, effort } => {
+                            Some((model.as_str(), effort.as_deref()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let [effort_low, haiku_45, back] = models.as_slice() else {
+                    panic!("{name}: expected three model changes, got {models:?}");
+                };
+                assert_eq!(effort_low.1, Some("low"), "{name}: {effort_low:?}");
+                assert_eq!(*haiku_45, ("claude-haiku-4-5", None), "{name}");
+                assert_eq!(back.0, effort_low.0, "{name}: {models:?}");
+                assert_eq!(back.1, Some("low"), "{name}: {back:?}");
+                let ultracode: Vec<Option<bool>> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ModelOptionsChanged { options } => {
+                            Some(options.iter().find(|opt| opt.option.id == "ultracode").map(
+                                |opt| match opt.value {
+                                    ModelOptionValue::Switch(on) => on,
+                                    _ => panic!("{name}: expected switch, got {:?}", opt.value),
+                                },
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    ultracode,
+                    [Some(false), Some(true), None, Some(false)],
+                    "{name}"
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::TurnStarted { .. })),
+                    "{name}: expected no prompt or Turn"
                 );
             }
             "attachments" => {

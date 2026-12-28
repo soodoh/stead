@@ -1,0 +1,115 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "claude",
+	"state_version": 1,
+	"payload": {
+		"session_id": "92f49b02-96ed-4b03-bedf-f4a0a01f89ec",
+		"session_started": false,
+		"turn_active": false,
+		"lines": {
+			"text": "",
+			"rest": []
+		},
+		"requests_sent": 5,
+		"pending_requests": {
+			"stead-1": "initialize",
+			"stead-2": "apply_fixed_settings",
+			"stead-3": "get_usage",
+			"stead-4": "get_settings",
+			"stead-5": "clear_ultracode"
+		},
+		"pending_prompts": {},
+		"streams": [],
+		"open_calls": [],
+		"outputs": [],
+		"open_requests": [],
+		"unechoed_answers": [],
+		"modes": {
+			"reported": null,
+			"plan_mode": false,
+			"level": null,
+			"asked": null,
+			"deferred": null
+		},
+		"marks_unanswered": false,
+		"unsorted_commands": null,
+		"skills": [],
+		"subagents": {},
+		"tasks": {
+			"items": [],
+			"complete": false,
+			"first_id": null
+		},
+		"usage": {
+			"model": null,
+			"selected": null,
+			"requested": null,
+			"total_cost": null,
+			"windows": {},
+			"context": null
+		},
+		"identity": {
+			"title": null,
+			"fresh_prompts": [],
+			"switching": null,
+			"fork_origin": null,
+			"pending_rewind": null,
+			"restart_for_held": false,
+			"exit_requested": false
+		},
+		"version_notice": {
+			"checked": false
+		},
+		"sent_messages": {},
+		"background": {
+			"entries": [],
+			"monitors": [],
+			"ended": [],
+			"wake_ups": [],
+			"next_cause": null,
+			"interrupted": []
+		},
+		"held_commands": [],
+		"held_messages": [],
+		"session_saved": false,
+		"settings": {
+			"gating_startup": true,
+			"init_answered": false,
+			"startup_settings_answered": false,
+			"startup_done": false,
+			"startup_clear_needed": false,
+			"reasons": {
+				"stead-4": "startup"
+			},
+			"last_model": ["claude-opus-5-5", "high"],
+			"ultracode": true,
+			"ultracode_available": true,
+			"reported_options": [
+				{
+					"id": "ultracode",
+					"name": "Ultracode",
+					"description": "Claude may run larger workflows on its own. Uses more tokens and time per task.",
+					"value": true
+				}
+			]
+		},
+		"deferred_commands": [
+			{
+				"id": "c-deferred-opt",
+				"type": "set_model_option",
+				"option": "ultracode",
+				"value": true
+			},
+			{
+				"id": "c-deferred-prompt",
+				"type": "prompt",
+				"content": [
+					{
+						"type": "text",
+						"text": "hello"
+					}
+				]
+			}
+		]
+	}
+}
