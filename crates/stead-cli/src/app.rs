@@ -1078,16 +1078,18 @@ impl App {
         Effect::Unsubscribe(id)
     }
 
-    /// Consumes `event` when `subscription_id` has an earlier ending still queued. Returns
-    /// `Some(Some(owner))` when a retired owner's queued `SubscribeFailed` arrives, `Some(None)`
-    /// when `event` is dropped, or `None` when `subscription_id` has no pending endings.
+    /// Consumes `event` when `subscription_id` has an earlier ending still queued.
     fn take_stale_event(
         &mut self,
         subscription_id: SubscriptionId,
         event: &ClientEvent,
-    ) -> Option<Option<RetiredSubscription>> {
-        let endings = self.pending_endings.get_mut(&subscription_id)?;
-        let front = endings.front()?;
+    ) -> StaleEvent {
+        let Some(endings) = self.pending_endings.get_mut(&subscription_id) else {
+            return StaleEvent::NotStale;
+        };
+        let Some(front) = endings.front() else {
+            return StaleEvent::NotStale;
+        };
         let matches = matches!(
             (front, event),
             (
@@ -1098,29 +1100,31 @@ impl App {
                 ClientEvent::SubscribeFailed { .. }
             )
         );
-        let retired = if matches {
-            let ended = endings.pop_front();
-            if endings.is_empty() {
-                self.pending_endings.remove(&subscription_id);
-            }
-            match ended {
-                Some(PendingEnd::SubscribeFailed(owner)) => Some(owner),
-                Some(PendingEnd::Unsubscribe) | None => None,
-            }
-        } else {
-            None
-        };
-        Some(retired)
+        if !matches {
+            return StaleEvent::Dropped;
+        }
+        let ended = endings.pop_front();
+        if endings.is_empty() {
+            self.pending_endings.remove(&subscription_id);
+        }
+        match ended {
+            Some(PendingEnd::SubscribeFailed(owner)) => StaleEvent::RetiredRefusal(owner),
+            Some(PendingEnd::Unsubscribe) | None => StaleEvent::Dropped,
+        }
     }
 
     fn client_event(&mut self, event: ClientEvent) -> Vec<Effect> {
-        if let Some(subscription_id) = subscription_of(&event)
-            && let Some(ended) = self.take_stale_event(subscription_id, &event)
-        {
-            if let (Some(owner), ClientEvent::SubscribeFailed { error, .. }) = (ended, &event) {
-                return self.handle_retired_refusal(owner, error);
+        if let Some(subscription_id) = subscription_of(&event) {
+            match self.take_stale_event(subscription_id, &event) {
+                StaleEvent::NotStale => {}
+                StaleEvent::Dropped => return Vec::new(),
+                StaleEvent::RetiredRefusal(owner) => {
+                    if let ClientEvent::SubscribeFailed { error, .. } = &event {
+                        return self.handle_retired_refusal(owner, error);
+                    }
+                    return Vec::new();
+                }
             }
-            return Vec::new();
         }
         match event {
             ClientEvent::Connected { environment_id } => {
@@ -1303,22 +1307,30 @@ impl App {
                     return Vec::new();
                 }
                 if self.index_subscription == Some(subscription_id) {
-                    self.index_subscription = None;
-                    self.index_refused = true;
-                    return vec![Effect::Request(RequestBody::ThreadList)];
+                    return self.refuse_index();
                 }
                 if self.subscriber(subscription_id).is_some() {
-                    if let Some(thread) = &mut self.thread {
-                        thread.subscription = None;
-                    }
-                    let effects = self.go_to(View::NeedsYou);
-                    self.fail(error.message);
-                    return effects;
+                    return self.refuse_thread(&error);
                 }
             }
             _ => {}
         }
         Vec::new()
+    }
+
+    fn refuse_index(&mut self) -> Vec<Effect> {
+        self.index_subscription = None;
+        self.index_refused = true;
+        vec![Effect::Request(RequestBody::ThreadList)]
+    }
+
+    fn refuse_thread(&mut self, error: &RequestError) -> Vec<Effect> {
+        if let Some(thread) = &mut self.thread {
+            thread.subscription = None;
+        }
+        let effects = self.go_to(View::NeedsYou);
+        self.fail(error.message.clone());
+        effects
     }
 
     /// Applies a queued `SubscribeFailed` to the retired owner that lost its subscription id
@@ -1331,8 +1343,7 @@ impl App {
         match owner {
             RetiredSubscription::Index => {
                 if self.index_subscription.is_none() && !self.index_refused {
-                    self.index_refused = true;
-                    return vec![Effect::Request(RequestBody::ThreadList)];
+                    return self.refuse_index();
                 }
             }
             RetiredSubscription::Thread(thread_id) => {
@@ -1341,9 +1352,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|thread| thread.id == thread_id && thread.subscription.is_none())
                 {
-                    let effects = self.go_to(View::NeedsYou);
-                    self.fail(error.message.clone());
-                    return effects;
+                    return self.refuse_thread(error);
                 }
             }
             RetiredSubscription::Terminal(terminal_id) => {
@@ -2350,6 +2359,13 @@ impl App {
         let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
     }
+}
+
+/// Outcome of checking an incoming event against a subscription id's pending stale endings.
+enum StaleEvent {
+    NotStale,
+    Dropped,
+    RetiredRefusal(RetiredSubscription),
 }
 
 /// An ended subscription whose trailing events have not all been drained from `Client::events()`.

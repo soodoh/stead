@@ -87,7 +87,7 @@ enum Attachment {
     /// It is about to be asked for.
     Due,
     /// Its subscription id was reused after a queued `SubscribeFailed` that has not arrived yet.
-    Refusing,
+    AwaitingRefusal,
     Subscribed(SubscriptionId, TerminalSize),
     /// Steady refused, and said why.
     Refused(String),
@@ -132,7 +132,7 @@ impl Terminals {
 
     /// Has the Terminal attached again, if Steady refused that: its record has changed.
     fn try_again(&mut self, id: &TerminalId) {
-        self.views.retain(|it, view| it != id || !view.is_refused());
+        self.views.retain(|it, view| it != id || !view.can_retry());
     }
 
     fn by_subscription(&mut self, id: SubscriptionId) -> Option<(&TerminalId, &mut AttachedView)> {
@@ -146,14 +146,14 @@ impl AttachedView {
     fn subscription(&self) -> Option<SubscriptionId> {
         match self.attachment {
             Attachment::Subscribed(id, _) => Some(id),
-            Attachment::Due | Attachment::Refusing | Attachment::Refused(_) => None,
+            Attachment::Due | Attachment::AwaitingRefusal | Attachment::Refused(_) => None,
         }
     }
 
-    fn is_refused(&self) -> bool {
+    fn can_retry(&self) -> bool {
         matches!(
             self.attachment,
-            Attachment::Refused(_) | Attachment::Refusing
+            Attachment::Refused(_) | Attachment::AwaitingRefusal
         )
     }
 }
@@ -453,7 +453,7 @@ impl App {
     ) -> Option<TerminalId> {
         let (terminal, view) = self.terminals.by_subscription(id)?;
         let terminal = terminal.clone();
-        view.attachment = Attachment::Refusing;
+        view.attachment = Attachment::AwaitingRefusal;
         view.mirror = None;
         Some(terminal)
     }
@@ -471,12 +471,12 @@ impl App {
     /// Applies a queued `SubscribeFailed` to a View retired when its subscription id was reused,
     /// if that View has not already been replaced or removed.
     pub(super) fn retire_refused(&mut self, terminal: &TerminalId, error: &RequestError) {
-        let is_refusing = self
+        let awaiting = self
             .terminals
             .views
             .get(terminal)
-            .is_some_and(|view| matches!(view.attachment, Attachment::Refusing));
-        if is_refusing {
+            .is_some_and(|view| matches!(view.attachment, Attachment::AwaitingRefusal));
+        if awaiting {
             self.mark_refused(terminal, error);
         }
     }
@@ -500,7 +500,7 @@ impl App {
 
     /// Has what was refused tried again: another Steady may answer now.
     pub(super) fn forget_refusals(&mut self) {
-        self.terminals.views.retain(|_, view| !view.is_refused());
+        self.terminals.views.retain(|_, view| !view.can_retry());
     }
 
     /// The Terminal that keys go to: the one over the whole screen, or else the popup's, or else
