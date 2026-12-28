@@ -8678,170 +8678,161 @@ fn a_second_in_poll_interrupt_does_not_drop_an_earlier_left_out_pre_interrupt_st
     );
 }
 
+fn stop_notice_step() -> Value {
+    json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE })
+}
+
+fn send_live_message(
+    adapter: &mut AgyAdapter,
+    temp: &home::Home,
+    call_id: &str,
+    recipient: &str,
+    message: &str,
+) {
+    let args = json!({ "Recipient": recipient, "Message": message });
+    feed_live_tool(adapter, "parent", call_id, "send_message", &args, "Sent.");
+    let _ = drain_events(adapter);
+    append_steps(temp, "parent", &tool_steps("send_message", &args, "Sent."));
+}
+
+fn send_child_message(temp: &home::Home, sender: &str, recipient: &str, message: &str) {
+    let args = json!({ "Recipient": recipient, "Message": message });
+    append_steps(temp, sender, &tool_steps("send_message", &args, "Sent."));
+}
+
+fn feed_trailing_stop(adapter: &mut AgyAdapter, stop: LiveStop, open_prompt: Value) -> Vec<String> {
+    if stop == LiveStop::Interrupt {
+        interrupt_prompts(adapter, &[open_prompt])
+    } else {
+        stop.feed(adapter, "trailing")
+    }
+}
+
+/// Sends a post-interrupt prompt and stop notice on `parent`, resumes `child` live and in the
+/// parent transcript, has `child` resume `nested`, and optionally writes `nested`'s answer.
+fn resume_nested_after_interrupt(
+    adapter: &mut AgyAdapter,
+    temp: &home::Home,
+    tag: &str,
+    prompt: &str,
+    answer: Option<&str>,
+) -> Value {
+    let next = send_prompt(adapter, &format!("next-{tag}"), prompt);
+    let _ = drain_events(adapter);
+    append_steps(temp, "parent", &[prompt_step(prompt), stop_notice_step()]);
+    send_live_message(
+        adapter,
+        temp,
+        &format!("c-{tag}"),
+        "child",
+        &format!("C-{tag}"),
+    );
+    send_child_message(temp, "child", "nested", &format!("R-{tag}"));
+    if let Some(answer) = answer {
+        append_steps(temp, "child", &[message_step("nested", answer)]);
+    }
+    next
+}
+
+fn assert_pre_interrupt_answer_keeps_post_interrupt_parent_message(
+    temp: &home::Home,
+    adapter: &mut AgyAdapter,
+    reader: &AgyReader,
+    first_answer: &str,
+    stop: LiveStop,
+    m2_answered: bool,
+    case: &str,
+) {
+    append_steps(temp, "child", &[message_step("nested", first_answer)]);
+    assert_eq!(
+        LiveStop::Interrupt.feed(adapter, "stop-1"),
+        ["nested stopped", "child stopped"],
+        "{case}"
+    );
+    let next = resume_nested_after_interrupt(adapter, temp, "1", "Go on", Some("After"));
+    message_from_parent(adapter, temp, "nested");
+    let mut expected_poll = vec![
+        format!("nested completed: {first_answer}"),
+        "nested completed: After".to_owned(),
+    ];
+    if m2_answered {
+        append_steps(temp, "child", &[message_step("nested", "Final")]);
+        expected_poll.push("nested completed: Final".to_owned());
+    }
+
+    assert_eq!(poll_and_restore(adapter, reader), expected_poll, "{case}");
+    let expected_stopped: &[&str] = if m2_answered {
+        &["child stopped"]
+    } else {
+        &["nested stopped", "child stopped"]
+    };
+    assert_eq!(
+        feed_trailing_stop(adapter, stop, next),
+        expected_stopped,
+        "{case}"
+    );
+}
+
 #[test]
 fn a_pre_interrupt_running_nested_answer_does_not_drop_a_post_interrupt_parent_message() {
-    let to_nested = json!({ "Recipient": "nested", "Message": "Resume" });
     for stop in LiveStop::ALL {
         for m2_answered in [false, true] {
             let case = format!("{stop:?}, m2_answered={m2_answered}");
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_nested(&temp, true);
-
-            append_steps(&temp, "child", &[message_step("nested", "Done")]);
-            assert_eq!(
-                LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
-                ["nested stopped", "child stopped"],
-                "{case}"
-            );
-            let next = send_prompt(&mut adapter, "next", "Go on");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
-            message_from_parent(&mut adapter, &temp, "child");
-            append_steps(
+            assert_pre_interrupt_answer_keeps_post_interrupt_parent_message(
                 &temp,
-                "child",
-                &tool_steps("send_message", &to_nested, "Sent."),
+                &mut adapter,
+                &reader,
+                "Done",
+                stop,
+                m2_answered,
+                &case,
             );
-            append_steps(&temp, "child", &[message_step("nested", "After")]);
-            message_from_parent(&mut adapter, &temp, "nested");
-            let mut expected_poll = vec!["nested completed: Done", "nested completed: After"];
-            if m2_answered {
-                append_steps(&temp, "child", &[message_step("nested", "Final")]);
-                expected_poll.push("nested completed: Final");
-            }
-
-            assert_eq!(
-                poll_and_restore(&mut adapter, &reader),
-                expected_poll,
-                "{case}"
-            );
-            let stopped = if stop == LiveStop::Interrupt {
-                interrupt_prompts(&mut adapter, &[next])
-            } else {
-                stop.feed(&mut adapter, "trailing")
-            };
-            let expected_stopped: &[&str] = if m2_answered {
-                &["child stopped"]
-            } else {
-                &["nested stopped", "child stopped"]
-            };
-            assert_eq!(stopped, expected_stopped, "{case}");
         }
     }
 }
 
 #[test]
 fn a_pre_interrupt_messaged_nested_answer_does_not_drop_a_post_interrupt_parent_message() {
-    let first_msg = json!({ "Recipient": "nested", "Message": "First" });
-    let to_nested = json!({ "Recipient": "nested", "Message": "Resume" });
     for stop in LiveStop::ALL {
         for m2_answered in [false, true] {
             let case = format!("{stop:?}, m2_answered={m2_answered}");
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_nested(&temp, false);
-
-            feed_live_tool(
-                &mut adapter,
-                "parent",
-                "send-1",
-                "send_message",
-                &first_msg,
-                "Sent.",
-            );
-            let _ = drain_events(&mut adapter);
-            append_steps(
-                &temp,
-                "parent",
-                &tool_steps("send_message", &first_msg, "Sent."),
-            );
+            send_live_message(&mut adapter, &temp, "send-1", "nested", "First");
             assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
-
-            append_steps(&temp, "child", &[message_step("nested", "First answer")]);
-            assert_eq!(
-                LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
-                ["nested stopped", "child stopped"],
-                "{case}"
-            );
-            let next = send_prompt(&mut adapter, "next", "Go on");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
-            message_from_parent(&mut adapter, &temp, "child");
-            append_steps(
+            assert_pre_interrupt_answer_keeps_post_interrupt_parent_message(
                 &temp,
-                "child",
-                &tool_steps("send_message", &to_nested, "Sent."),
+                &mut adapter,
+                &reader,
+                "First answer",
+                stop,
+                m2_answered,
+                &case,
             );
-            append_steps(&temp, "child", &[message_step("nested", "After")]);
-            message_from_parent(&mut adapter, &temp, "nested");
-            let mut expected_poll =
-                vec!["nested completed: First answer", "nested completed: After"];
-            if m2_answered {
-                append_steps(&temp, "child", &[message_step("nested", "Final")]);
-                expected_poll.push("nested completed: Final");
-            }
-
-            assert_eq!(
-                poll_and_restore(&mut adapter, &reader),
-                expected_poll,
-                "{case}"
-            );
-            let stopped = if stop == LiveStop::Interrupt {
-                interrupt_prompts(&mut adapter, &[next])
-            } else {
-                stop.feed(&mut adapter, "trailing")
-            };
-            let expected_stopped: &[&str] = if m2_answered {
-                &["child stopped"]
-            } else {
-                &["nested stopped", "child stopped"]
-            };
-            assert_eq!(stopped, expected_stopped, "{case}");
         }
     }
 }
 
 #[test]
 fn multiple_in_poll_interrupts_keep_an_unanswered_post_second_interrupt_parent_message_running() {
-    let m1 = json!({ "Recipient": "nested", "Message": "M1" });
-    let c1 = json!({ "Recipient": "child", "Message": "C1" });
-    let r1 = json!({ "Recipient": "nested", "Message": "R1" });
-    let m2 = json!({ "Recipient": "nested", "Message": "M2" });
-    let c2 = json!({ "Recipient": "child", "Message": "C2" });
-    let r2 = json!({ "Recipient": "nested", "Message": "R2" });
-    let m3 = json!({ "Recipient": "nested", "Message": "M3" });
-    let stop_notice =
-        json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE });
-
     for stop in LiveStop::ALL {
         for m3_answered in [false, true] {
             let case = format!("{stop:?}, m3_answered={m3_answered}");
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_nested(&temp, false);
 
-            feed_live_tool(&mut adapter, "parent", "m1", "send_message", &m1, "Sent.");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+            send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
             assert_eq!(
                 LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
                 ["nested stopped", "child stopped"],
                 "{case}"
             );
 
-            let next_1 = send_prompt(&mut adapter, "next-1", "Go on");
-            let _ = drain_events(&mut adapter);
-            append_steps(
-                &temp,
-                "parent",
-                &[prompt_step("Go on"), stop_notice.clone()],
-            );
-            feed_live_tool(&mut adapter, "parent", "c1", "send_message", &c1, "Sent.");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &tool_steps("send_message", &c1, "Sent."));
-            append_steps(&temp, "child", &tool_steps("send_message", &r1, "Sent."));
-            append_steps(&temp, "child", &[message_step("nested", "A1")]);
-            feed_live_tool(&mut adapter, "parent", "m2", "send_message", &m2, "Sent.");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &tool_steps("send_message", &m2, "Sent."));
+            let next_1 =
+                resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", Some("A1"));
+            send_live_message(&mut adapter, &temp, "m2", "nested", "M2");
             append_steps(&temp, "child", &[message_step("nested", "A2")]);
             assert_eq!(
                 interrupt_prompts(&mut adapter, &[next_1]),
@@ -8849,21 +8840,9 @@ fn multiple_in_poll_interrupts_keep_an_unanswered_post_second_interrupt_parent_m
                 "{case}"
             );
 
-            let next_2 = send_prompt(&mut adapter, "next-2", "Again");
-            let _ = drain_events(&mut adapter);
-            append_steps(
-                &temp,
-                "parent",
-                &[prompt_step("Again"), stop_notice.clone()],
-            );
-            feed_live_tool(&mut adapter, "parent", "c2", "send_message", &c2, "Sent.");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &tool_steps("send_message", &c2, "Sent."));
-            append_steps(&temp, "child", &tool_steps("send_message", &r2, "Sent."));
-            append_steps(&temp, "child", &[message_step("nested", "A3")]);
-            feed_live_tool(&mut adapter, "parent", "m3", "send_message", &m3, "Sent.");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &tool_steps("send_message", &m3, "Sent."));
+            let next_2 =
+                resume_nested_after_interrupt(&mut adapter, &temp, "2", "Again", Some("A3"));
+            send_live_message(&mut adapter, &temp, "m3", "nested", "M3");
             let mut expected_poll = vec![
                 "nested completed: A1",
                 "nested completed: A2",
@@ -8879,17 +8858,16 @@ fn multiple_in_poll_interrupts_keep_an_unanswered_post_second_interrupt_parent_m
                 expected_poll,
                 "{case}"
             );
-            let stopped = if stop == LiveStop::Interrupt {
-                interrupt_prompts(&mut adapter, &[next_2])
-            } else {
-                stop.feed(&mut adapter, "trailing")
-            };
             let expected_stopped: &[&str] = if m3_answered {
                 &["child stopped"]
             } else {
                 &["nested stopped", "child stopped"]
             };
-            assert_eq!(stopped, expected_stopped, "{case}");
+            assert_eq!(
+                feed_trailing_stop(&mut adapter, stop, next_2),
+                expected_stopped,
+                "{case}"
+            );
         }
     }
 }
@@ -8897,13 +8875,7 @@ fn multiple_in_poll_interrupts_keep_an_unanswered_post_second_interrupt_parent_m
 #[test]
 fn multiple_in_poll_interrupts_drop_spurious_stops_when_all_pre_interrupt_runs_answered() {
     let m1 = json!({ "Recipient": "nested", "Message": "M1" });
-    let c1 = json!({ "Recipient": "child", "Message": "C1" });
-    let r1 = json!({ "Recipient": "nested", "Message": "R1" });
     let m2 = json!({ "Recipient": "nested", "Message": "M2" });
-    let c2 = json!({ "Recipient": "child", "Message": "C2" });
-    let r2 = json!({ "Recipient": "nested", "Message": "R2" });
-    let stop_notice =
-        json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE });
 
     for stop in LiveStop::ALL {
         for m1_live_unanswered in [false, true] {
@@ -8915,9 +8887,7 @@ fn multiple_in_poll_interrupts_drop_spurious_stops_when_all_pre_interrupt_runs_a
             if m1_live_unanswered {
                 // M1 is reported live and unanswered when I1 stops it live, while M2 is left out
                 // and answered before I2; I2's spurious deferred stop must still be dropped.
-                feed_live_tool(&mut adapter, "parent", "m1", "send_message", &m1, "Sent.");
-                let _ = drain_events(&mut adapter);
-                append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+                send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
                 assert_eq!(
                     LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
                     ["nested stopped", "child stopped"],
@@ -8936,24 +8906,14 @@ fn multiple_in_poll_interrupts_drop_spurious_stops_when_all_pre_interrupt_runs_a
                 );
             }
 
-            let next_1 = send_prompt(&mut adapter, "next-1", "Go on");
-            let _ = drain_events(&mut adapter);
-            append_steps(
-                &temp,
-                "parent",
-                &[prompt_step("Go on"), stop_notice.clone()],
-            );
-            feed_live_tool(&mut adapter, "parent", "c1", "send_message", &c1, "Sent.");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &tool_steps("send_message", &c1, "Sent."));
-            append_steps(&temp, "child", &tool_steps("send_message", &r1, "Sent."));
-            append_steps(&temp, "child", &[message_step("nested", "A2")]);
-            expected_poll.push("nested completed: A2");
+            let next_1 =
+                resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", Some("A2"));
 
             // M2 is left out by live output and answered before I2.
             append_steps(&temp, "parent", &tool_steps("send_message", &m2, "Sent."));
             feed_live_text(&mut adapter, "parent", 10);
             append_steps(&temp, "child", &[message_step("nested", "A3")]);
+            expected_poll.push("nested completed: A2");
             expected_poll.push("nested completed: A3");
             assert_eq!(
                 interrupt_prompts(&mut adapter, &[next_1]),
@@ -8961,18 +8921,8 @@ fn multiple_in_poll_interrupts_drop_spurious_stops_when_all_pre_interrupt_runs_a
                 "{case}"
             );
 
-            let next_2 = send_prompt(&mut adapter, "next-2", "Again");
-            let _ = drain_events(&mut adapter);
-            append_steps(
-                &temp,
-                "parent",
-                &[prompt_step("Again"), stop_notice.clone()],
-            );
-            feed_live_tool(&mut adapter, "parent", "c2", "send_message", &c2, "Sent.");
-            let _ = drain_events(&mut adapter);
-            append_steps(&temp, "parent", &tool_steps("send_message", &c2, "Sent."));
-            append_steps(&temp, "child", &tool_steps("send_message", &r2, "Sent."));
-            append_steps(&temp, "child", &[message_step("nested", "A4")]);
+            let next_2 =
+                resume_nested_after_interrupt(&mut adapter, &temp, "2", "Again", Some("A4"));
             expected_poll.push("nested completed: A4");
 
             assert_eq!(
@@ -8980,12 +8930,499 @@ fn multiple_in_poll_interrupts_drop_spurious_stops_when_all_pre_interrupt_runs_a
                 expected_poll,
                 "{case}"
             );
-            let stopped = if stop == LiveStop::Interrupt {
-                interrupt_prompts(&mut adapter, &[next_2])
+            assert_eq!(
+                feed_trailing_stop(&mut adapter, stop, next_2),
+                ["child stopped"],
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pre_interrupt_child_message_does_not_consume_a_later_interrupt_and_drop_a_post_interrupt_message()
+ {
+    // Family 1a: live messages with both already-started and started-with-message nested runs.
+    for started_with_message in [false, true] {
+        for stop in LiveStop::ALL {
+            for m2_answered in [false, true] {
+                let case = format!(
+                    "started_with_message={started_with_message}, {stop:?}, m2_answered={m2_answered}"
+                );
+                let temp = home::Home::empty();
+                let (mut adapter, reader) = if started_with_message {
+                    session_with_unread_start(&temp, &["Init"])
+                } else {
+                    session_with_nested(&temp, false)
+                };
+
+                send_child_message(&temp, "child", "nested", "R0");
+                append_steps(&temp, "child", &[message_step("nested", "A0")]);
+                send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+                append_steps(&temp, "child", &[message_step("nested", "A_m1")]);
+                let live_i1: &[&str] = if started_with_message {
+                    &[]
+                } else {
+                    &["nested stopped", "child stopped"]
+                };
+                assert_eq!(
+                    LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+                    live_i1,
+                    "{case}"
+                );
+
+                let next =
+                    resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", Some("A1"));
+                send_live_message(&mut adapter, &temp, "m2", "nested", "M2");
+
+                let mut expected_poll = Vec::new();
+                if started_with_message {
+                    expected_poll.extend([
+                        "child started",
+                        "nested started",
+                        "nested completed: Init",
+                    ]);
+                }
+                expected_poll.extend([
+                    "nested completed: A0",
+                    "nested completed: A_m1",
+                    "nested completed: A1",
+                ]);
+                if m2_answered {
+                    append_steps(&temp, "child", &[message_step("nested", "A2")]);
+                    expected_poll.push("nested completed: A2");
+                }
+                if started_with_message {
+                    expected_poll.push("child stopped");
+                }
+
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    expected_poll,
+                    "{case}"
+                );
+                let expected_stopped: &[&str] = if m2_answered {
+                    &["child stopped"]
+                } else {
+                    &["nested stopped", "child stopped"]
+                };
+                assert_eq!(
+                    feed_trailing_stop(&mut adapter, stop, next),
+                    expected_stopped,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    // Family 1a left-out variant: M1 is left out and answered by A_m1 with no M2; R0 must not
+    // cause a spurious `nested stopped`.
+    let m1 = json!({ "Recipient": "nested", "Message": "M1" });
+    for stop in LiveStop::ALL {
+        let case = format!("left-out M1, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+
+        send_child_message(&temp, "child", "nested", "R0");
+        append_steps(&temp, "child", &[message_step("nested", "A0")]);
+        append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+        feed_live_text(&mut adapter, "parent", 4);
+        append_steps(&temp, "child", &[message_step("nested", "A_m1")]);
+        assert_eq!(
+            LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+            ["child stopped"],
+            "{case}"
+        );
+
+        let next = resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", Some("A1"));
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            [
+                "nested completed: A0",
+                "nested completed: A_m1",
+                "nested completed: A1",
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            feed_trailing_stop(&mut adapter, stop, next),
+            ["child stopped"],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn multiple_child_messages_between_interrupts_do_not_consume_the_second_interrupt_early() {
+    // Family 1b live variant: two child messages between I1 and I2 must not pop I2 early and drop
+    // an unanswered M3 after I2.
+    for stop in LiveStop::ALL {
+        for m3_answered in [false, true] {
+            let case = format!("{stop:?}, m3_answered={m3_answered}");
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = session_with_nested(&temp, false);
+
+            send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+            assert_eq!(
+                LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+                ["nested stopped", "child stopped"],
+                "{case}"
+            );
+
+            let next_1 =
+                resume_nested_after_interrupt(&mut adapter, &temp, "1a", "Go on", Some("A1a"));
+            send_child_message(&temp, "child", "nested", "R1b");
+            append_steps(&temp, "child", &[message_step("nested", "A1b")]);
+            send_live_message(&mut adapter, &temp, "m2", "nested", "M2");
+            append_steps(&temp, "child", &[message_step("nested", "A2")]);
+            assert_eq!(
+                interrupt_prompts(&mut adapter, &[next_1]),
+                ["nested stopped", "child stopped"],
+                "{case}"
+            );
+
+            let next_2 =
+                resume_nested_after_interrupt(&mut adapter, &temp, "2", "Again", Some("A3"));
+            send_live_message(&mut adapter, &temp, "m3", "nested", "M3");
+            let mut expected_poll = vec![
+                "nested completed: A1a",
+                "nested completed: A1b",
+                "nested completed: A2",
+                "nested completed: A3",
+            ];
+            if m3_answered {
+                append_steps(&temp, "child", &[message_step("nested", "A4")]);
+                expected_poll.push("nested completed: A4");
+            }
+
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll,
+                "{case}"
+            );
+            let expected_stopped: &[&str] = if m3_answered {
+                &["child stopped"]
             } else {
-                stop.feed(&mut adapter, "trailing")
+                &["nested stopped", "child stopped"]
             };
-            assert_eq!(stopped, ["child stopped"], "{case}");
+            assert_eq!(
+                feed_trailing_stop(&mut adapter, stop, next_2),
+                expected_stopped,
+                "{case}"
+            );
+        }
+    }
+
+    // Family 1b left-out variant: M2 is left out and answered by A2 with no M3; I2's spurious
+    // `nested stopped` must be dropped.
+    let m2 = json!({ "Recipient": "nested", "Message": "M2" });
+    for stop in LiveStop::ALL {
+        let case = format!("left-out M2, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+
+        send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+        assert_eq!(
+            LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+
+        let next_1 = resume_nested_after_interrupt(&mut adapter, &temp, "1a", "Go on", Some("A1a"));
+        send_child_message(&temp, "child", "nested", "R1b");
+        append_steps(&temp, "child", &[message_step("nested", "A1b")]);
+        append_steps(&temp, "parent", &tool_steps("send_message", &m2, "Sent."));
+        feed_live_text(&mut adapter, "parent", 20);
+        append_steps(&temp, "child", &[message_step("nested", "A2")]);
+        assert_eq!(
+            interrupt_prompts(&mut adapter, &[next_1]),
+            ["child stopped"],
+            "{case}"
+        );
+
+        let next_2 = resume_nested_after_interrupt(&mut adapter, &temp, "2", "Again", Some("A3"));
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            [
+                "nested completed: A1a",
+                "nested completed: A1b",
+                "nested completed: A2",
+                "nested completed: A3",
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            feed_trailing_stop(&mut adapter, stop, next_2),
+            ["child stopped"],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn an_end_of_poll_stop_does_not_block_an_earlier_post_stop_resume() {
+    let m2 = json!({ "Recipient": "nested", "Message": "M2" });
+
+    // Family 2a: an unprompted live I2 at poll end must not block R1 from pairing with I1.
+    {
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+
+        send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+        assert_eq!(
+            LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+            ["nested stopped", "child stopped"]
+        );
+        let next_1 = resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", Some("A1"));
+        append_steps(&temp, "parent", &tool_steps("send_message", &m2, "Sent."));
+        feed_live_text(&mut adapter, "parent", 20);
+        append_steps(&temp, "child", &[message_step("nested", "A2")]);
+        assert_eq!(
+            interrupt_prompts(&mut adapter, &[next_1]),
+            ["child stopped"]
+        );
+
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: A1", "nested completed: A2"]
+        );
+        append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    }
+
+    // Family 2b: a live-only KillAll at poll end (still in `unread_live`) must still clear
+    // `transcript_running` for the answered post-I1 M2 so the next poll emits no `nested stopped`.
+    {
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+
+        send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+        assert_eq!(
+            LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+            ["nested stopped", "child stopped"]
+        );
+        let _next_1 = resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", Some("A1"));
+        append_steps(&temp, "parent", &tool_steps("send_message", &m2, "Sent."));
+        feed_live_text(&mut adapter, "parent", 20);
+        append_steps(&temp, "child", &[message_step("nested", "A2")]);
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "kill-end"),
+            ["child stopped"]
+        );
+
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: A1", "nested completed: A2"]
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    }
+}
+
+#[test]
+fn a_parent_transcript_stop_drops_killed_descendant_when_answered_before_stop() {
+    // Family 3a: parent transcript `SubagentFinished(Stopped)` routes `nested` to
+    // `killed_descendants`, which must be dropped when `nested` answered before the stop.
+    let c1 = json!({ "Recipient": "child", "Message": "C1" });
+    let m2 = json!({ "Recipient": "nested", "Message": "M2" });
+
+    for stop in LiveStop::ALL {
+        for m2_answered in [false, true] {
+            let case = format!("{stop:?}, m2_answered={m2_answered}");
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = session_with_nested(&temp, true);
+
+            append_steps(&temp, "child", &[message_step("nested", "Done")]);
+            append_steps(&temp, "parent", &[prompt_step("Go on"), stop_notice_step()]);
+            append_steps(&temp, "parent", &tool_steps("send_message", &c1, "Sent."));
+            send_child_message(&temp, "child", "nested", "R1");
+            append_steps(&temp, "child", &[message_step("nested", "A1")]);
+            append_steps(&temp, "parent", &tool_steps("send_message", &m2, "Sent."));
+            let mut expected_poll = vec!["nested completed: Done", "nested completed: A1"];
+            if m2_answered {
+                append_steps(&temp, "child", &[message_step("nested", "A2")]);
+                expected_poll.push("nested completed: A2");
+            }
+            expected_poll.push("child stopped");
+            feed_live_text(&mut adapter, "parent", 40);
+
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll,
+                "{case}"
+            );
+            let expected_stopped: &[&str] = if m2_answered {
+                &["child stopped"]
+            } else {
+                &["nested stopped", "child stopped"]
+            };
+            assert_eq!(
+                stop.feed(&mut adapter, "trailing"),
+                expected_stopped,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_parent_transcript_killed_descendant_does_not_keep_a_later_spurious_stop() {
+    // Family 3b: Stop 1 legitimately stops an unanswered `nested` into `killed_descendants`, while
+    // Stop 2 arrives after epoch 1's M2 already answered; only Stop 1's `nested stopped` is kept.
+    let c1 = json!({ "Recipient": "child", "Message": "C1" });
+    let m2 = json!({ "Recipient": "nested", "Message": "M2" });
+    let c2 = json!({ "Recipient": "child", "Message": "C2" });
+
+    for stop in LiveStop::ALL {
+        let case = format!("{stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+
+        append_steps(&temp, "parent", &[prompt_step("Go on"), stop_notice_step()]);
+        append_steps(&temp, "parent", &tool_steps("send_message", &c1, "Sent."));
+        send_child_message(&temp, "child", "nested", "R1");
+        append_steps(&temp, "child", &[message_step("nested", "A1")]);
+        append_steps(&temp, "parent", &tool_steps("send_message", &m2, "Sent."));
+        append_steps(&temp, "child", &[message_step("nested", "A2")]);
+
+        append_steps(&temp, "parent", &[prompt_step("Again"), stop_notice_step()]);
+        append_steps(&temp, "parent", &tool_steps("send_message", &c2, "Sent."));
+        send_child_message(&temp, "child", "nested", "R2");
+        append_steps(&temp, "child", &[message_step("nested", "A3")]);
+        feed_live_text(&mut adapter, "parent", 40);
+
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            [
+                "nested stopped",
+                "nested completed: A1",
+                "nested completed: A2",
+                "nested completed: A3",
+                "child stopped",
+                "child stopped",
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            stop.feed(&mut adapter, "trailing"),
+            ["child stopped"],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_spurious_pre_interrupt_stop_is_dropped_even_when_a_post_interrupt_run_is_still_active() {
+    // Family 4: even when the final post-interrupt run is still active (`is_over == false`), a
+    // spurious deferred stop from an earlier answered epoch must still be dropped.
+    let m1 = json!({ "Recipient": "nested", "Message": "M1" });
+
+    for stop in LiveStop::ALL {
+        for parent_m2 in [false, true] {
+            let case = format!("{stop:?}, parent_m2={parent_m2}");
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = session_with_nested(&temp, false);
+
+            append_steps(&temp, "parent", &tool_steps("send_message", &m1, "Sent."));
+            feed_live_text(&mut adapter, "parent", 4);
+            append_steps(&temp, "child", &[message_step("nested", "A1")]);
+            assert_eq!(
+                LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+                ["child stopped"],
+                "{case}"
+            );
+
+            let (next, expected_poll): (Value, Vec<&str>) = if parent_m2 {
+                let next =
+                    resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", Some("A2"));
+                send_live_message(&mut adapter, &temp, "m2", "nested", "M2");
+                (next, vec!["nested completed: A1", "nested completed: A2"])
+            } else {
+                let next = resume_nested_after_interrupt(&mut adapter, &temp, "1", "Go on", None);
+                (next, vec!["nested completed: A1"])
+            };
+
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll,
+                "{case}"
+            );
+            assert_eq!(
+                feed_trailing_stop(&mut adapter, stop, next),
+                ["nested stopped", "child stopped"],
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_nested_subagent_started_after_an_in_poll_interrupt_tracks_parent_messages_correctly() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    for stop in LiveStop::ALL {
+        for m1_answered in [false, true] {
+            let case = format!("{stop:?}, m1_answered={m1_answered}");
+            let temp = home::Home::empty();
+            let reader = temp.reader();
+            let (mut adapter, _) = open_session("1.6.4", None, "parent");
+            feed_live_tool(
+                &mut adapter,
+                "parent",
+                "call",
+                "invoke_subagent",
+                &start,
+                "",
+            );
+            let _ = drain_events(&mut adapter);
+            append_steps(
+                &temp,
+                "parent",
+                &tool_steps("invoke_subagent", &start, &started_output("child")),
+            );
+            append_steps(&temp, "child", &[message_step("parent", "Go")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["child started"],
+                "{case}"
+            );
+
+            assert_eq!(
+                LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+                ["child stopped"],
+                "{case}"
+            );
+            let next = send_prompt(&mut adapter, "next-1", "Go on");
+            let _ = drain_events(&mut adapter);
+            append_steps(&temp, "parent", &[prompt_step("Go on"), stop_notice_step()]);
+            send_live_message(&mut adapter, &temp, "c1", "child", "C1");
+            append_steps(
+                &temp,
+                "child",
+                &tool_steps("invoke_subagent", &start, &started_output("nested")),
+            );
+            append_steps(&temp, "child", &[message_step("nested", "A1")]);
+            send_live_message(&mut adapter, &temp, "m1", "nested", "M1");
+            let mut expected_poll = vec!["nested started", "nested completed: A1"];
+            if m1_answered {
+                append_steps(&temp, "child", &[message_step("nested", "A2")]);
+                expected_poll.push("nested completed: A2");
+            }
+
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                expected_poll,
+                "{case}"
+            );
+            let expected_stopped: &[&str] = if m1_answered {
+                &["child stopped"]
+            } else {
+                &["nested stopped", "child stopped"]
+            };
+            assert_eq!(
+                feed_trailing_stop(&mut adapter, stop, next),
+                expected_stopped,
+                "{case}"
+            );
         }
     }
 }
