@@ -160,6 +160,12 @@ struct ChildPollState {
     /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, recipient)`.
     #[serde(default)]
     child_transcript_send_calls: BTreeMap<ToolCallId, (NativeSessionId, NativeSessionId)>,
+    /// Subagents that the parent messaged and whose start the same poll reads from another
+    /// Subagent's transcript, with how many answers can still come before their last run's: one
+    /// for each run that a message began, as the start began the first. No order is known between
+    /// the two transcripts, so only an answer beyond those ends the last run. Empty between polls.
+    #[serde(skip)]
+    messaged_before_start: BTreeMap<NativeSessionId, usize>,
 }
 
 /// The tools with which agy starts, messages and stops Subagents.
@@ -510,7 +516,78 @@ impl ChildPollState {
             }
             self.running_subagents.insert(id.clone());
         }
+        if let Some(runs) = self.messaged_before_start.get_mut(&id) {
+            *runs += 1;
+        }
         self.transcript_running.insert(id);
+    }
+
+    /// Looks for the start of every Subagent that the parent messaged, according to live output or
+    /// `parent_read`, and whose start no poll has read. Another Subagent started it, so its start
+    /// is in a transcript that is read only after the parent's, while the message begins a run
+    /// only of a Subagent that is known to have started.
+    ///
+    /// Returns what it read of each transcript, for the poll to use, so that the poll emits every
+    /// start found here.
+    fn find_messaged_starts(
+        &mut self,
+        reader: &AgyReader,
+        parent: &NativeSessionId,
+        parent_read: &[SessionEvent],
+    ) -> BTreeMap<NativeSessionId, Vec<SessionEvent>> {
+        let mut own = BTreeSet::new();
+        let resumed = self.unread_live.iter().filter_map(LiveStep::resumed);
+        let mut messaged: BTreeSet<NativeSessionId> = resumed.map(NativeSessionId::new).collect();
+        for SessionEvent { event, .. } in parent_read {
+            match &event.kind {
+                EventKind::SubagentStarted { subagent, .. } => {
+                    own.insert(NativeSessionId::new(subagent.as_str()));
+                }
+                EventKind::ToolCallStarted {
+                    tool_name, input, ..
+                } => {
+                    let call = SubagentCall::new(tool_name, input);
+                    let recipient = call.as_ref().and_then(SubagentCall::recipient);
+                    messaged.extend(recipient.map(NativeSessionId::new));
+                }
+                _ => {}
+            }
+        }
+        messaged.retain(|id| !own.contains(id) && !self.started_subagents.contains(id));
+        let mut reads = BTreeMap::new();
+        if messaged.is_empty() {
+            return reads;
+        }
+        // The poll can skip one that the parent started until it has read that start.
+        let is_readable = |id: &&NativeSessionId| {
+            self.subagent_parents.get(*id) != Some(parent) || self.started_subagents.contains(*id)
+        };
+        let known = self.active_subagents.iter().filter(is_readable);
+        let mut queue: VecDeque<NativeSessionId> = known.chain(&own).cloned().collect();
+        while let Some(conversation) = queue.pop_front() {
+            if conversation == *parent || reads.contains_key(&conversation) {
+                continue;
+            }
+            // The poll reads it again and handles the error.
+            let after = self.subagent_cursors.get(&conversation);
+            let Ok(read) = reader.read(&conversation, after) else {
+                continue;
+            };
+            for SessionEvent { event, .. } in &read {
+                if let EventKind::SubagentStarted { subagent, .. } = &event.kind {
+                    let id = NativeSessionId::new(subagent.as_str());
+                    self.subagent_parents
+                        .insert(id.clone(), conversation.clone());
+                    if messaged.contains(&id) {
+                        self.started_subagents.insert(id.clone());
+                        self.messaged_before_start.insert(id.clone(), 0);
+                    }
+                    queue.push_back(id);
+                }
+            }
+            reads.insert(conversation, read);
+        }
+        reads
     }
 
     /// Whether Steady was told that `id` stopped, at a step that the transcript hasn't reached.
@@ -826,6 +903,7 @@ impl AgyAdapter {
         let mut killed_descendants: Vec<NativeSessionId> = Vec::new();
         let mut first_error: Option<ReaderError> = None;
         let mut is_start_pending = false;
+        let mut early_reads = BTreeMap::new();
         loop {
             if queue.is_empty() {
                 let remaining: BTreeSet<NativeSessionId> = next
@@ -894,6 +972,7 @@ impl AgyAdapter {
                 let mut open_calls = BTreeMap::new();
                 match reader.read(&parent, next.parent_cursor.as_ref()) {
                     Ok(read) => {
+                        early_reads = next.find_messaged_starts(reader, &parent, &read);
                         for step in read.chunk_by(|a, b| a.event.anchor == b.event.anchor) {
                             if !live_ended && !next.live_reported(step, &open_calls) {
                                 return Ok(Vec::new());
@@ -993,7 +1072,7 @@ impl AgyAdapter {
                                                 && next.running_subagents.remove(&id)
                                             {
                                                 let parents = &next.subagent_parents;
-                                                let nested: Vec<NativeSessionId> = next
+                                                let mut nested: Vec<NativeSessionId> = next
                                                     .running_nested
                                                     .extract_if(.., |nested| {
                                                         has_ancestor(nested, parents, |ancestor| {
@@ -1001,8 +1080,12 @@ impl AgyAdapter {
                                                         })
                                                     })
                                                     .collect();
+                                                sort_deepest_first(&mut nested, parents);
                                                 next.drop_stopped_nested(&nested);
-                                                killed_descendants.extend(nested);
+                                                // Emitted after what the children's transcripts
+                                                // say, which can hold an answer from before.
+                                                parent_finished
+                                                    .extend(nested.iter().map(stopped_event));
                                                 next.transcript_running.remove(&id);
                                                 parent_finished.push(stopped_event(&id));
                                             }
@@ -1085,7 +1168,10 @@ impl AgyAdapter {
             }
             next.active_subagents.insert(conversation.clone());
             let after = next.subagent_cursors.get(&conversation);
-            let read = match reader.read(&conversation, after) {
+            let read = early_reads
+                .remove(&conversation)
+                .map_or_else(|| reader.read(&conversation, after), Ok);
+            let read = match read {
                 Ok(read) => read,
                 Err(
                     ReaderError::Flagged(FlagReason::MissingTranscript)
@@ -1130,6 +1216,9 @@ impl AgyAdapter {
                             next.stopped_subagents.remove(&recipient);
                             stopped_in_poll.remove(&recipient);
                             stopped_by_parent.remove(&recipient);
+                            if let Some(runs) = next.messaged_before_start.get_mut(&recipient) {
+                                *runs += 1;
+                            }
                             next.running_nested.insert(recipient);
                         }
                     }
@@ -1147,7 +1236,15 @@ impl AgyAdapter {
                         let id = NativeSessionId::new(subagent.as_str());
                         next.register_child(id.clone(), &conversation, &mut visited, &mut queue);
                         next.running_nested.remove(&id);
-                        next.transcript_running.remove(&id);
+                        match next.messaged_before_start.get_mut(&id) {
+                            Some(runs) if *runs > 0 => *runs -= 1,
+                            messaged => {
+                                if messaged.is_some() {
+                                    next.running_subagents.remove(&id);
+                                }
+                                next.transcript_running.remove(&id);
+                            }
+                        }
                         if next.suppress_nested_completed.contains(&id) {
                             continue;
                         }
@@ -1202,6 +1299,7 @@ impl AgyAdapter {
         {
             return Err(err);
         }
+        next.messaged_before_start.clear();
         self.child_poll = next;
         Ok(events)
     }
