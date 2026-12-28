@@ -73,10 +73,12 @@ jobs:
             crates/stead-cli/tests/thread_cli.rs
             crates/stead-cli/tests/thread_e2e.rs
             crates/stead-cli/tests/tui_e2e.rs
+            crates/stead-client/src/device_key.rs
             crates/stead-client/src/lib.rs
             crates/stead-client/src/ssh.rs
             crates/stead-client/src/websocket
             crates/stead-client/src/websocket.rs
+            crates/stead-client/tests/device_key.rs
             crates/stead-client/tests/keepalive.rs
             crates/stead-client/tests/ssh_bridge.rs
             crates/stead-client/tests/unix_socket.rs

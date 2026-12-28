@@ -10,7 +10,11 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
  * Nothing here may be a server-only (`skip_client_run`) script or an M1 script,
  * and every entry must name an existing fixture file.
  */
-const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {};
+const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
+	"auth/device_bad_signature.jsonl": "Device auth is #340",
+	"auth/device_revoked.jsonl": "Device auth is #340",
+	"auth/device_valid_signature.jsonl": "Device auth is #340",
+};
 
 function scriptsUnder(dir: string): string[] {
 	const found: string[] = [];

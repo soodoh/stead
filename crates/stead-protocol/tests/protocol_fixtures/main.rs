@@ -61,6 +61,16 @@ fn every_fixture_passes_against_the_server_session() {
 fn the_required_fixtures_exist() {
     let required: &[(&str, &[&str])] = &[
         (
+            "auth",
+            &[
+                "local_auth_not_allowed",
+                "device_valid_signature",
+                "device_bad_signature",
+                "device_revoked",
+                "device_nonce_reuse",
+            ],
+        ),
+        (
             "version",
             &[
                 "match",

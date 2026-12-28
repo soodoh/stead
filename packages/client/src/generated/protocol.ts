@@ -71,7 +71,15 @@ content_ref: ContentRef, };
 /**
  * The auth block of a [`Hello`].
  */
-export type Auth = { "type": "local" } | { "type": "unsupported" };
+export type Auth = { "type": "local" } | { "type": "device", 
+/**
+ * The Device's id, assigned when it paired with this Environment.
+ */
+device_id: Ulid, 
+/**
+ * The Ed25519 signature over [`device_auth_challenge`].
+ */
+signature: Ed25519Signature, } | { "type": "unsupported" };
 
 /**
  * One thing a Harness keeps running after the Turn that started it moved on or ended.
@@ -198,6 +206,13 @@ seq: number, };
  * A paired Device's id.
  */
 export type DeviceId = string;
+
+/**
+ * A 64-byte Ed25519 signature over a handshake challenge.
+ *
+ * On the wire it is 128 lowercase hex digits.
+ */
+export type Ed25519Signature = string;
 
 /**
  * One record in a Thread log.
@@ -1311,7 +1326,7 @@ server_build: Build,
 /**
  * Which side to upgrade so the builds match.
  */
-upgrade: Upgrade, } | { "type": "auth_failed" } | { "type": "local_auth_not_allowed" };
+upgrade: Upgrade, } | { "type": "auth_failed" } | { "type": "device_revoked" } | { "type": "local_auth_not_allowed" };
 
 /**
  * A request from the client.

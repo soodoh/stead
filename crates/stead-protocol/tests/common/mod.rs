@@ -12,15 +12,15 @@ use stead_protocol::handshake::{Auth, Build, Capabilities, ClientKind, Hello, PR
 use stead_protocol::request::{Outcome, Request, RequestBody, RequestError};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
-    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    DedupeStore, DeviceRegistry, EnvironmentIndexHead, EnvironmentIndexSnapshot,
+    EnvironmentIndexSource, Listener, Output, Principal, RecordedIndexChange, RecordedResponse,
+    RegisteredDevice, RequestHandler, ServerConfig, ServerSession, TerminalSnapshot,
+    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch, Stream};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
-use stead_protocol::{ControlFrame, Nonce, Timestamp};
+use stead_protocol::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
 
 /// Steady core with Thread logs and one blank Terminal, which records what it is asked for.
 #[derive(Clone, Default)]
@@ -38,6 +38,12 @@ pub struct Steady {
     pub resync: Rc<RefCell<Option<TerminalSnapshot>>>,
     /// The ids of the requests it has begun, which the test answers.
     pub begun: Rc<RefCell<Vec<u64>>>,
+    /// Paired Devices registered with this Steady.
+    pub devices: Rc<RefCell<HashMap<Ulid, RegisteredDevice>>>,
+    /// Devices that authenticated, in order, with the timestamps of their handshakes.
+    pub authenticated: Rc<RefCell<Vec<(Ulid, Timestamp)>>>,
+    /// Dedupe lookups observed by this Steady, recording `(principal, client_request_id)`.
+    pub dedupe_lookups: Rc<RefCell<Vec<(Principal, UuidV7)>>>,
 }
 
 impl TerminalSource for Steady {
@@ -76,8 +82,21 @@ impl BuildMismatchPolicy for Steady {
     }
 }
 
+impl DeviceRegistry for Steady {
+    fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice> {
+        self.devices.borrow().get(&device_id).copied()
+    }
+
+    fn device_authenticated(&mut self, device_id: Ulid, now: Timestamp) {
+        self.authenticated.borrow_mut().push((device_id, now));
+    }
+}
+
 impl DedupeStore for Steady {
-    fn recorded_response(&mut self, _: &DedupeKey) -> Option<RecordedResponse> {
+    fn recorded_response(&mut self, key: &DedupeKey) -> Option<RecordedResponse> {
+        self.dedupe_lookups
+            .borrow_mut()
+            .push((key.principal, key.client_request_id));
         None
     }
 }

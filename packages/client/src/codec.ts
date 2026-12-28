@@ -118,6 +118,7 @@ function isRejectReason(value: unknown): boolean {
 	switch (record.type) {
 		case "major_mismatch":
 		case "auth_failed":
+		case "device_revoked":
 		case "local_auth_not_allowed":
 			return true;
 		case "build_mismatch":

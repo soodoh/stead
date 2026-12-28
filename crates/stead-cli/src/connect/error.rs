@@ -222,9 +222,9 @@ pub const fn rejection_exit_status(reason: &RejectReason) -> ExitStatus {
         RejectReason::BuildMismatch { .. } | RejectReason::MajorMismatch => {
             ExitStatus::VersionMismatch
         }
-        RejectReason::AuthFailed | RejectReason::LocalAuthNotAllowed => {
-            ExitStatus::UsageOrRequestError
-        }
+        RejectReason::AuthFailed
+        | RejectReason::DeviceRevoked
+        | RejectReason::LocalAuthNotAllowed => ExitStatus::UsageOrRequestError,
     }
 }
 
@@ -261,6 +261,9 @@ pub fn format_rejection(
                 .to_owned()
         }
         RejectReason::AuthFailed => "authentication failed when connecting to Steady".to_owned(),
+        RejectReason::DeviceRevoked => {
+            "this Device has been revoked by Steady; pair it again to reconnect".to_owned()
+        }
         RejectReason::LocalAuthNotAllowed => {
             "local authentication is not allowed on this Route".to_owned()
         }
@@ -331,6 +334,16 @@ mod tests {
             rejection_exit_status(&RejectReason::AuthFailed),
             ExitStatus::UsageOrRequestError
         );
+        assert_eq!(
+            rejection_exit_status(&RejectReason::DeviceRevoked),
+            ExitStatus::UsageOrRequestError
+        );
+        let revoked_msg = format_rejection(
+            &RejectReason::DeviceRevoked,
+            &client,
+            &EnvironmentName::Named("vps".to_owned()),
+        );
+        assert!(revoked_msg.contains("revoked"), "{revoked_msg}");
         assert_eq!(
             rejection_exit_status(&RejectReason::LocalAuthNotAllowed),
             ExitStatus::UsageOrRequestError

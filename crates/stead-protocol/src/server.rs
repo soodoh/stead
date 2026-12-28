@@ -78,6 +78,7 @@ use crate::codec::{Frame, MAX_STREAM_BYTES, ProtocolError, json_len};
 use crate::environment_index::{INDEX_RETENTION, IndexChange, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
+    device_auth_challenge,
 };
 use crate::request::{
     DEDUPE_WINDOW, ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
@@ -90,7 +91,7 @@ use crate::stream::{
 use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::limit::{MAX_SENT_LEN, cut_entry, cut_item};
 use crate::thread_log::{Entry, Item, ItemId, Items, ThreadId};
-use crate::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
+use crate::{ControlFrame, Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
 
 mod queue;
 
@@ -166,6 +167,25 @@ pub enum Principal {
     Local,
     /// A paired Device, by its id.
     Device(Ulid),
+}
+
+/// What the [`DeviceRegistry`] knows about a paired Device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisteredDevice {
+    /// The Device's Ed25519 public key.
+    pub public_key: Ed25519PublicKey,
+    /// Whether the Device has been revoked.
+    pub revoked: bool,
+}
+
+/// Steady core's registry of paired Devices, which the server session checks `device`
+/// authentication against.
+pub trait DeviceRegistry {
+    /// Looks up the Device with `device_id`, if Steady knows it.
+    fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice>;
+
+    /// Notes that the Device with `device_id` authenticated a connection at `now`.
+    fn device_authenticated(&mut self, _device_id: Ulid, _now: Timestamp) {}
 }
 
 /// What a mutating request is deduped by: who sent it and the client's id for it.
@@ -482,6 +502,8 @@ struct ResumableSubscription {
 #[derive(Debug)]
 pub struct ServerSession<S> {
     config: ServerConfig,
+    /// The single-use nonce sent in `server_hello`, consumed when the client's `hello` arrives.
+    nonce: Option<Nonce>,
     steady: S,
     state: State,
     queue: OutboundQueue,
@@ -499,6 +521,7 @@ pub struct ServerSession<S> {
 impl<S> ServerSession<S>
 where
     S: BuildMismatchPolicy
+        + DeviceRegistry
         + DedupeStore
         + RequestHandler
         + ThreadLogSource
@@ -520,6 +543,7 @@ where
         let mut session = Self {
             queue: OutboundQueue::new(config.outbound_queue_bytes),
             config,
+            nonce: Some(nonce),
             steady,
             state: State::AwaitingHello,
             subscriptions: BTreeMap::new(),
@@ -537,7 +561,7 @@ where
         match (self.state, frame) {
             (State::Closed, _) => {}
             (State::AwaitingHello, Frame::Control(ControlFrame::Hello(hello))) => {
-                self.handle_hello(hello);
+                self.handle_hello(hello, now);
             }
             (State::AwaitingHello, _) => {
                 self.close_with_protocol_error("the client's first frame must be a hello");
@@ -659,7 +683,16 @@ where
         matches!(self.state, State::Open(_))
     }
 
-    fn handle_hello(&mut self, hello: Hello) {
+    /// The authenticated principal if the connection is open, or `None` otherwise.
+    pub fn principal(&self) -> Option<Principal> {
+        match self.state {
+            State::Open(principal) => Some(principal),
+            State::AwaitingHello | State::Closed => None,
+        }
+    }
+
+    fn handle_hello(&mut self, hello: Hello, now: Timestamp) {
+        let nonce = self.nonce.take();
         if hello.protocol_major != PROTOCOL_MAJOR {
             return self.reject(RejectReason::MajorMismatch);
         }
@@ -681,6 +714,31 @@ where
                 self.send(ControlFrame::Welcome {});
             }
             (Auth::Local, Listener::WebSocket) => self.reject(RejectReason::LocalAuthNotAllowed),
+            (
+                Auth::Device {
+                    device_id,
+                    signature,
+                },
+                _,
+            ) => {
+                let Some(nonce) = nonce else {
+                    return self.reject(RejectReason::AuthFailed);
+                };
+                let Some(device) = self.steady.device(device_id) else {
+                    return self.reject(RejectReason::AuthFailed);
+                };
+                let challenge =
+                    device_auth_challenge(self.config.environment_id, &nonce, device_id);
+                if !device.public_key.verify(&challenge, &signature) {
+                    return self.reject(RejectReason::AuthFailed);
+                }
+                if device.revoked {
+                    return self.reject(RejectReason::DeviceRevoked);
+                }
+                self.steady.device_authenticated(device_id, now);
+                self.state = State::Open(Principal::Device(device_id));
+                self.send(ControlFrame::Welcome {});
+            }
             (Auth::Unsupported, _) => self.reject(RejectReason::AuthFailed),
         }
     }
