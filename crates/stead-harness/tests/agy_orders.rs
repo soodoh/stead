@@ -237,9 +237,6 @@ impl Truth {
 /// A known defect that makes some histories fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Defect {
-    /// <https://github.com/soodoh/stead/issues/811>: a live stop drops an answer of `child` from
-    /// before it that Stead hasn't read.
-    StopBeforeAnswer,
     /// <https://github.com/soodoh/stead/issues/812>: a message to a nested Subagent begins no run if
     /// the same poll first reads its start.
     MessageWithStart,
@@ -249,7 +246,8 @@ enum Defect {
     MessagedNestedAnswer,
     /// <https://github.com/soodoh/stead/issues/814>: a stop that only a transcript tells of does
     /// nothing if its target isn't running as far as that transcript says. That one can be idle, or
-    /// have work from a message or answer that is in another transcript.
+    /// have work from a message or answer that is in another transcript. The stop can also be a
+    /// `kill_all` of the session's own agent that live output left out.
     StopOfIdle,
     /// Found for <https://github.com/soodoh/stead/issues/822> and reported by its PR, #828: the
     /// adapter doesn't see that a Subagent works again when one that it started answers it.
@@ -263,16 +261,6 @@ enum Defect {
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
     RunAfterStop,
-}
-
-impl Defect {
-    fn of_lost_answer(who: Actor) -> Self {
-        if who == Child {
-            Self::StopBeforeAnswer
-        } else {
-            Self::NestedAnswerAfterStop
-        }
-    }
 }
 
 /// How live output deals with an action.
@@ -462,11 +450,11 @@ impl World {
             }
             let is_read = |action| has(before, action, |act| act.end <= read);
             let is_unread = |action| has(before, action, |act| act.end > read);
-            if is_read(Start(who)) && is_unread(Answer(who)) && (is_live || who != Child) {
-                return Some(Defect::of_lost_answer(who));
-            }
             if who == Child {
                 continue;
+            }
+            if is_read(Start(who)) && is_unread(Answer(who)) {
+                return Some(Defect::NestedAnswerAfterStop);
             }
             let starter = who.starter();
             let stops_starter = stop.action.stops(starter) && stop.was_running[starter as usize];
@@ -571,8 +559,8 @@ impl World {
             let is_started = has(before, Start(who), |act| act.end <= read);
             let is_unread = |action| has(before, action, |act| act.end > read);
             let is_interrupt = stop.action == Interrupt;
-            if is_started && is_unread(Answer(who)) && (is_interrupt || who != Child) {
-                return Some(Defect::of_lost_answer(who));
+            if is_started && is_unread(Answer(who)) && who != Child {
+                return Some(Defect::NestedAnswerAfterStop);
             }
             // The adapter is done with an interrupt when it finds no unread call before it.
             let is_run_left_out = before.iter().any(|act| {
@@ -955,12 +943,27 @@ fn try_play(history: &[Step]) -> Result<(), Failure> {
         player.step(step).unwrap();
     }
     for (index, step) in history.iter().enumerate() {
+        let _guard = PrintOnPanic(&history[..=index]);
         player.step(*step).map_err(|reason| Failure {
             steps: index + 1,
             reason,
         })?;
     }
     Ok(())
+}
+
+/// Prints a history if the adapter panics or returns an error at its last step.
+struct PrintOnPanic<'a>(&'a [Step]);
+
+impl Drop for PrintOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!(
+                "panicked at the last step of this history:\n\nplay(&{:?});\n",
+                self.0
+            );
+        }
+    }
 }
 
 /// What comes before every history.
@@ -1054,6 +1057,8 @@ fn play_orders(orders: &[Vec<Action>], histories: usize) {
     const TRIES: usize = 20;
     let mut played = 0;
     let mut left_out: BTreeMap<Defect, usize> = BTreeMap::new();
+    // Played, but only without the stop at the end.
+    let mut without_stop: BTreeMap<Defect, usize> = BTreeMap::new();
     let mut failures = Vec::new();
     for (index, order) in orders.iter().enumerate() {
         // A stop at the end shows what the adapter believes to be running.
@@ -1064,17 +1069,27 @@ fn play_orders(orders: &[Vec<Action>], histories: usize) {
         for number in 0..histories {
             // Its own numbers keep a history the same when a rule for another one is removed.
             let mut numbers = Numbers((index * histories + number) as u64);
-            let mut defect = None;
-            let history = [&stopped, order]
-                .into_iter()
-                .flat_map(|order| [order; TRIES])
-                .find_map(|order| {
+            let mut find = |order: &[Action]| {
+                let mut defect = None;
+                let history = (0..TRIES).find_map(|_| {
                     let history = some_history(order, (index + number) % 2 == 0, &mut numbers);
                     history.map_err(|it| defect = Some(it)).ok()
                 });
-            let Some(history) = history else {
-                *left_out.entry(defect.unwrap()).or_default() += 1;
-                continue;
+                history.ok_or_else(|| defect.unwrap())
+            };
+            let history = find(&stopped).or_else(|defect| {
+                let history = find(order)?;
+                if stopped.len() > order.len() {
+                    *without_stop.entry(defect).or_default() += 1;
+                }
+                Ok(history)
+            });
+            let history = match history {
+                Ok(history) => history,
+                Err(defect) => {
+                    *left_out.entry(defect).or_default() += 1;
+                    continue;
+                }
             };
             played += 1;
             if let Err(Failure { steps, .. }) = try_play(&history) {
@@ -1083,6 +1098,7 @@ fn play_orders(orders: &[Vec<Action>], histories: usize) {
         }
     }
     println!("played {played} histories, left out {left_out:?}");
+    println!("played only without the stop at the end: {without_stop:?}");
     if let Some(shortest) = failures.iter().min_by_key(|history| history.len()) {
         println!("{} fail, and this is the shortest:", failures.len());
         play(shortest);
