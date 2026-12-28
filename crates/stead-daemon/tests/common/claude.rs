@@ -7,10 +7,10 @@ use std::time::Instant;
 use stead_client::Client;
 use stead_daemon::serve::RunningSteady;
 use stead_fake_harness::{Action, Scenario, TurnSpec, read_stdin_log};
-use stead_protocol::request::{FollowUp, Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{FollowUp, Outcome, RequestBody, ResponseBody, RewindMode};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::{Thread, ThreadOptions, ThreadState};
-use stead_protocol::thread_log::{Item, ItemId, ItemKind, ThreadId, TurnOutcome};
+use stead_protocol::thread_log::{Item, ItemId, ItemKind, RewindId, ThreadId, TurnOutcome};
 
 use super::{Home, PATIENCE, outcome, write_script};
 
@@ -41,6 +41,7 @@ impl FakeClaude {
             &format!(
                 r#"env > "{dir}/env"
 echo "$PPID $*" >> "{dir}/launches"
+if [ -x "{dir}/on-launch" ]; then "{dir}/on-launch" "$@"; fi
 exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
                 dir = dir.display(),
                 binary = binary.display(),
@@ -49,6 +50,11 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
         let claude = Self { dir };
         claude.script(scenario);
         claude
+    }
+
+    /// Installs a shell hook executed with the launch arguments right before `stead-fake-harness`.
+    pub fn on_launch(&self, script: &str) {
+        write_script(&self.dir.join("on-launch"), script);
     }
 
     /// Changes the scenario for every process launched from here on.
@@ -233,6 +239,38 @@ impl Follower {
         outcome(&self.client, request)
     }
 
+    pub fn try_fork(&self, item_id: ItemId, title: Option<&str>) -> Outcome {
+        let request = self.client.request(RequestBody::ThreadFork {
+            thread_id: self.thread_id.clone(),
+            item_id,
+            title: title.map(str::to_owned),
+        });
+        outcome(&self.client, request)
+    }
+
+    pub fn fork(&self, item_id: ItemId, title: Option<&str>) -> Thread {
+        match self.try_fork(item_id, title) {
+            Outcome::Result(ResponseBody::ThreadForked { thread }) => *thread,
+            other => panic!("the Thread wasn't forked: {other:?}"),
+        }
+    }
+
+    pub fn try_rewind(&self, target_item_id: ItemId) -> Outcome {
+        let request = self.client.request(RequestBody::ThreadRewind {
+            thread_id: self.thread_id.clone(),
+            target_item_id,
+            mode: RewindMode::ConversationOnly,
+        });
+        outcome(&self.client, request)
+    }
+
+    pub fn rewind(&self, target_item_id: ItemId) -> RewindId {
+        match self.try_rewind(target_item_id) {
+            Outcome::Result(ResponseBody::ThreadRewound { rewind_id }) => rewind_id,
+            other => panic!("the Thread wasn't rewound: {other:?}"),
+        }
+    }
+
     pub fn interrupt(&self) {
         let request = self.client.request(RequestBody::ThreadInterrupt {
             thread_id: self.thread_id.clone(),
@@ -371,6 +409,14 @@ pub fn shape(items: &[Item]) -> Vec<String> {
                 reason,
                 ..
             } => format!("handoff: {reason:?} {from_session_index:?} to {to_session_index}"),
+            ItemKind::ForkOrigin {
+                parent_thread_id,
+                parent_item_id,
+            } => format!("fork_origin: {parent_thread_id}@{parent_item_id}"),
+            ItemKind::Rewind {
+                rewind_id,
+                target_item_id,
+            } => format!("rewind({rewind_id}): {target_item_id}"),
             kind => format!("{kind:?}"),
         })
         .collect()

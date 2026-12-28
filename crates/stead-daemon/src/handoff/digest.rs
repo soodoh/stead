@@ -55,6 +55,12 @@ where
     let mut has_text = false;
     let mut is_cut = false;
     for item in items.into_iter().rev() {
+        if item.rewound_by.is_none()
+            && item.scope.is_none()
+            && matches!(item.kind, ItemKind::FreshSession)
+        {
+            break;
+        }
         let Some(mut section) = section(item) else {
             continue;
         };

@@ -3,19 +3,23 @@
 //! session state, the Thread's Environment index record, how far the spool has been read, and
 //! the outbox. So wherever Steady stops, the next one goes on from exactly there.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use stead_harness::catalogue;
 use stead_harness::{
-    Anchor, Capability, Command, CommandBody, CommandId, Event, EventKind, ExitRequest, StateBlob,
-    SwitchCause,
+    Anchor, Capability, Command, CommandBody, CommandId, Event, EventKind, ExitRequest,
+    NoticeLevel, StateBlob, SwitchCause,
 };
 use stead_holder::paths::HolderId;
 use stead_holder::spool::{LinkId, Seq};
-use stead_protocol::thread_log::{InterruptReason, ItemId, ThreadId, TurnOutcome};
+use stead_protocol::thread_log::{
+    EntryBody, HandoffReason, HarnessAnchor, InterruptReason, ItemId, Patch, ThreadId, TurnOutcome,
+};
 use stead_protocol::{Timestamp, Ulid};
 
 use super::{Context, adapter, recovery};
+use crate::database::harness_sessions::SessionStart;
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
@@ -30,15 +34,21 @@ use crate::profile::Profiles;
 use crate::threads::{index, queue};
 use crate::{handoff, model_options, random};
 
+/// A Claude Fork anchor translation map computed outside the SQLite write lock.
+pub struct ForkAnchorTranslation {
+    /// The seq of the last copied item in the forked Thread's log.
+    pub limit: u64,
+    /// Mapping from parent `claude_uuid` anchor to forked `claude_uuid` anchor.
+    pub map: BTreeMap<Anchor, Anchor>,
+}
+
 /// How a batch changed a session's pending Claude Rewind cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingRewindChange {
-    /// The adapter's pending Rewind cut did not change during this batch.
+    /// The adapter did not settle a pending Rewind cut during this batch.
     Unchanged,
-    /// The adapter staged or updated a pending Rewind cut.
-    Set(Anchor),
-    /// The adapter settled or cancelled its pending Rewind cut.
-    Cleared,
+    /// The adapter settled or cancelled this pending Rewind cut.
+    Cleared(Anchor),
 }
 
 /// What spool records and commands led to, to be committed together.
@@ -63,6 +73,8 @@ pub struct Batch {
     pub adapter_state: StateBlob,
     /// Change to a Claude pending Rewind cut during this batch.
     pub pending_rewind: PendingRewindChange,
+    /// Translated Claude Fork anchors computed outside SQLite for this batch, if ready.
+    pub fork_translation: Option<ForkAnchorTranslation>,
     /// How the process ended, if it has.
     pub end: Option<ProcessEnd>,
     /// The adapter's request to end the process, which is carried out after the commit.
@@ -109,6 +121,9 @@ pub fn apply(
     outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
+    if let Some(translation) = &batch.fork_translation {
+        apply_fork_anchor_translation(tx, thread_id, translation, now)?;
+    }
     record_events(
         tx,
         thread_id,
@@ -117,19 +132,65 @@ pub fn apply(
         profiles,
         now,
     )?;
-    match &batch.pending_rewind {
-        PendingRewindChange::Unchanged => {}
-        PendingRewindChange::Set(cut) => {
-            harness_sessions::set_pending_rewind(tx, thread_id, Some(cut))?;
-        }
-        PendingRewindChange::Cleared => {
-            harness_sessions::set_pending_rewind(tx, thread_id, None)?;
-        }
+    if let PendingRewindChange::Cleared(previous) = &batch.pending_rewind
+        && harness_sessions::current_optional(tx, thread_id)?
+            .and_then(|session| session.pending_rewind)
+            .as_ref()
+            == Some(previous)
+    {
+        harness_sessions::set_pending_rewind(tx, thread_id, None)?;
     }
     if let Some(end) = batch.end {
         settle(tx, thread_id, Some(holder_id), end, None, profiles, now)?;
     }
     Ok(())
+}
+
+/// Emits `set_anchor` patches for copied items of a native Claude Fork whose anchors remapped in
+/// the forked session's transcript, and clears `fork_anchor_limit` when done.
+fn apply_fork_anchor_translation(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    translation: &ForkAnchorTranslation,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some(session) = harness_sessions::current_optional(tx, thread_id)? else {
+        return Ok(());
+    };
+    if session.index != 0 || session.fork_anchor_limit != Some(translation.limit) {
+        return Ok(());
+    }
+    if !translation.map.is_empty() {
+        let items = thread_log::items_at(tx, thread_id, translation.limit)?;
+        for item in items.as_slice() {
+            if item.session_index != 0 || item.scope.is_some() {
+                continue;
+            }
+            let Some(old_anchor) = &item.anchor else {
+                continue;
+            };
+            let lookup = Anchor::claude_uuid(old_anchor.as_str());
+            if let Some(new_anchor) = translation.map.get(&lookup)
+                && new_anchor.value != old_anchor.as_str()
+            {
+                thread_log::append(
+                    tx,
+                    thread_id,
+                    NewEntry {
+                        timestamp: now,
+                        turn_id: None,
+                        body: EntryBody::Patch {
+                            item_id: item.id.clone(),
+                            patch: Patch::SetAnchor {
+                                anchor: HarnessAnchor::new(new_anchor.value.clone()),
+                            },
+                        },
+                    },
+                )?;
+            }
+        }
+    }
+    harness_sessions::set_fork_anchor_limit(tx, thread_id, None)
 }
 
 /// Appends what a batch's `events` map to, and records what they change on the current Harness
@@ -181,6 +242,24 @@ pub fn record_events(
             && let Some(anchor) = &event.anchor
         {
             harness_sessions::advance_last_anchor(tx, thread_id, anchor)?;
+        }
+        if event.scope.is_none()
+            && is_rewind_refusal_notice(&event.kind)
+            && matches!(
+                threads::next_session(tx, thread_id)?,
+                None | Some(SessionStart::Handoff {
+                    reason: HandoffReason::ProfileSwitch
+                })
+            )
+        {
+            crate::threads::leave_session(
+                tx,
+                thread_id,
+                SessionStart::Handoff {
+                    reason: HandoffReason::Rewind,
+                },
+                now,
+            )?;
         }
     }
     ids.check()?;
@@ -497,7 +576,8 @@ fn settle(
         ProcessEnd::NeverStarted => (HolderState::Lost, Keep::Nothing, TurnOutcome::Failed),
     };
     let can_go_on = state.can_go_on();
-    let (keep, outcome) = if state.is_stopping() && end != ProcessEnd::NeverStarted {
+    let was_stopping = state.is_stopping();
+    let (keep, outcome) = if was_stopping && end != ProcessEnd::NeverStarted {
         // However it ended, the user wanted it to. What was in its outbox then is gone already.
         (Keep::Everything, interrupted(InterruptReason::User))
     } else {
@@ -510,6 +590,10 @@ fn settle(
     for command_id in state.withdrawing() {
         // Nobody is left to say that it was read, and the user wants it back.
         outbox::remove(tx, command_id)?;
+    }
+    let current_session = harness_sessions::current(tx, thread_id)?;
+    if current_session.pending_rewind.is_some() || threads::next_session(tx, thread_id)?.is_some() {
+        outbox::remove_rewinds(tx, thread_id)?;
     }
     let kept = outbox::settle(tx, thread_id, keep)?;
     let given_up: Vec<ItemId> = state.given_up(&kept).cloned().collect();
@@ -528,6 +612,14 @@ fn settle(
     append(tx, thread_id, mapped.entries, now)?;
     apply_updates(tx, thread_id, mapped.updates, now)?;
     save(tx, thread_id, &mapped.state)?;
+    if matches!(current_session.start, Some(SessionStart::Fork { .. }))
+        && !current_session.resumable
+        && end == ProcessEnd::Exited
+        && !was_stopping
+        && threads::next_session(tx, thread_id)?.is_none()
+    {
+        handoff::start_fork_fallback(tx, thread_id, now)?;
+    }
     handoff::start_next_session(tx, thread_id, now)?;
     if end == ProcessEnd::NeverStarted {
         // The queued messages would fail to start it too, one after another.
@@ -539,6 +631,25 @@ fn settle(
     }
     let state = harness_sessions::mapping(tx, thread_id)?;
     queue::advance(tx, thread_id, &state, profiles, now)
+}
+
+/// Whether an unscoped adapter notice reports that a live native Rewind failed or could not be
+/// applied, so Steady should fall back to a Rewind Handoff before the next Turn.
+fn is_rewind_refusal_notice(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::Notice {
+            level: NoticeLevel::Error,
+            text,
+        } => {
+            text.starts_with("pi couldn't rewind the session")
+                || text.contains("didn't rewind the session")
+        }
+        EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text,
+        } => text.contains("doesn't offer a way to rewind to that point"),
+        _ => false,
+    }
 }
 
 fn append(
@@ -1010,5 +1121,223 @@ mod tests {
             .read(|c| harness_sessions::current(c, &fixture.thread_id))
             .unwrap();
         assert_eq!(session.last_anchor, Some(Anchor::agy_step_index("10")));
+    }
+
+    #[test]
+    fn rewind_refusal_upgrades_reversible_profile_switch_and_preserves_fresh() {
+        use stead_protocol::thread::ThreadOptions;
+
+        use crate::harnesses::replacement::{self, Replacement, RunsWith};
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-ingest-rewind-refusal-{}",
+            random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("steady.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[profiles.pi_a]\nharness = \"pi\"\nhome = \"{}\"\n\n\
+                 [profiles.pi_b]\nharness = \"pi\"\nhome = \"{}\"\n",
+                dir.join("home-a").display(),
+                dir.join("home-b").display(),
+            ),
+        )
+        .unwrap();
+
+        let (path, note) = (dir.join("steady.db"), dir.join("progress"));
+        let database = Database::open(&path, &note, MIGRATIONS, at(0), |_| ()).unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            config_path,
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profiles = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let created = database
+            .write({
+                let current = profiles.current();
+                move |tx| {
+                    let new = requests::NewThread {
+                        cwd: "/".to_owned(),
+                        options: ThreadOptions {
+                            profile: Some("pi_a".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        ..requests::NewThread::default()
+                    };
+                    requests::create(tx, new, None, &current, at(1_000))
+                }
+            })
+            .unwrap();
+        let Outcome::Result(ResponseBody::ThreadCreated { thread }) = created else {
+            panic!("the Thread wasn't created: {created:?}");
+        };
+        let thread_id = thread.id.clone();
+
+        // Start a resumable running process P0 on `pi_a`.
+        let holder_id = HolderId::new("01JFQ0000000000000000000RR").unwrap();
+        let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
+        database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                let thread = (*thread).clone();
+                move |tx| {
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: holder_id.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths,
+                            pid: None,
+                            protocol_version: None,
+                            state: HolderState::Running,
+                            cursor: 0,
+                        },
+                    )?;
+                    let profile = current.find("pi_a").unwrap();
+                    let session_id = NativeSessionId::new("pi-sess-0");
+                    let adapter =
+                        HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(session_id.clone())));
+                    let process = SessionProcess {
+                        holder_id,
+                        adapter_state: adapter.save_state().unwrap(),
+                        runs_with: Some(RunsWith::of(&thread, &profile)),
+                        stale: false,
+                    };
+                    let key = current.continuation_key(&profile);
+                    harness_sessions::start_process(
+                        tx,
+                        &thread_id,
+                        Some(&session_id),
+                        &key,
+                        &process,
+                    )?;
+                    harness_sessions::set_resumable(tx, &thread_id)
+                }
+            })
+            .unwrap();
+
+        // 1. Switch profile away to `pi_b` (different Continuation key) while P0 is still running.
+        let switched = database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| {
+                    requests::set_options(
+                        tx,
+                        &thread_id,
+                        ThreadOptions {
+                            profile: Some("pi_b".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        &current,
+                        at(1_500),
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(switched, Outcome::Result(_)));
+        assert_eq!(
+            database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::ProfileSwitch,
+            })
+        );
+
+        // 2. P0 reports a rewind refusal notice before exiting -> must upgrade reversible
+        //    `ProfileSwitch` to irreversible `Handoff { Rewind }`.
+        let refusal = vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Error,
+            text: "pi couldn't rewind the session: unknown entry".to_owned(),
+        })];
+        database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| record_events(tx, &thread_id, &refusal, false, &current, at(2_000))
+            })
+            .unwrap();
+        assert_eq!(
+            database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+
+        // 3. Switch profile back to `pi_a` before P0 exits -> `stay()` must NOT clear
+        //    `next_session`, and P0 must still be scheduled for replacement.
+        let switched_back = database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| {
+                    requests::set_options(
+                        tx,
+                        &thread_id,
+                        ThreadOptions {
+                            profile: Some("pi_a".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        &current,
+                        at(2_500),
+                    )
+                }
+            })
+            .unwrap();
+        assert!(matches!(switched_back, Outcome::Result(_)));
+        assert_eq!(
+            database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+        let current = profiles.current();
+        let agenda = database
+            .read(|c| replacement::agenda(c, &thread_id, &current))
+            .unwrap();
+        assert_eq!(agenda.replacement, Replacement::Now);
+
+        // 4. A pending `SessionStart::Fresh` must NOT be overwritten by a rewind refusal.
+        let fresh = database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| requests::start_fresh_session(tx, &thread_id, &current, at(3_000))
+            })
+            .unwrap();
+        assert!(matches!(fresh, Outcome::Result(_)));
+        let acp_refusal = vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: "the agent doesn't offer a way to rewind to that point".to_owned(),
+        })];
+        database
+            .write({
+                let thread_id = thread_id.clone();
+                let current = profiles.current();
+                move |tx| record_events(tx, &thread_id, &acp_refusal, false, &current, at(3_500))
+            })
+            .unwrap();
+        assert_eq!(
+            database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Fresh)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

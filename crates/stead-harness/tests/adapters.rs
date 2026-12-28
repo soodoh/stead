@@ -260,6 +260,11 @@ fn pi() -> String {
                 open_requests: &[],
                 held_commands: &["c-after"],
             },
+            Frozen {
+                file: "v1-failed-fork.json",
+                open_requests: &[],
+                held_commands: &["c-after"],
+            },
         ],
         migrate: |_| {},
     })

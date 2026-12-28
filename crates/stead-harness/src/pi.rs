@@ -177,6 +177,9 @@ pub struct PiAdapter {
     /// Why pi refuses messages at the moment, if it does.
     #[serde(default)]
     refusal: Option<Refusal>,
+    /// Whether [`AdapterOutput::RequestExit`] has already been emitted for this process.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exit_requested: bool,
 }
 
 /// Something pi does that makes it refuse messages.
@@ -504,6 +507,7 @@ impl PiAdapter {
             answer_deadline: None,
             session_saved: false,
             refusal: None,
+            exit_requested: false,
         };
         adapter.request_own(Request::State, |id| json!({"id": id, "type": "get_state"}));
         adapter
@@ -900,7 +904,14 @@ impl PiAdapter {
                 self.interrupting &= self.may_be_running();
             }
             Request::Rewind => match self.exclusive.take() {
-                Some(Exclusive::Rewind { error: failed }) => error = error.or(failed),
+                Some(Exclusive::Rewind { error: failed }) => {
+                    error = error.or(failed);
+                    if error.is_some() {
+                        // Hold any deferred commands so Steady replaces the un-rewound process
+                        // with a Handoff instead of delivering prompts to the un-rewound session.
+                        self.exclusive = Some(Exclusive::Rewind { error: None });
+                    }
+                }
                 Some(Exclusive::CutFork { error: failed }) => {
                     if let Some(error) = error.take().or(failed) {
                         self.fail_fork(&error);
@@ -919,6 +930,7 @@ impl PiAdapter {
     /// no command may get to it.
     fn fail_fork(&mut self, error: &str) {
         self.exclusive = Some(Exclusive::CutFork { error: None });
+        self.exit_requested = true;
         let reason = format!("pi couldn't fork the session at an item: {error}");
         self.notice(NoticeLevel::Error, reason.clone());
         self.outputs
@@ -1940,6 +1952,10 @@ impl Adapter for PiAdapter {
 
     fn has_saved_session(&self) -> bool {
         self.session_saved
+    }
+
+    fn exit_requested(&self) -> bool {
+        self.exit_requested
     }
 
     /// Withdraws the dialogs that pi has stopped waiting for, stops waiting for messages that pi

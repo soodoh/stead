@@ -4,9 +4,9 @@
 //! the Thread's current Harness session grew past its last anchor. When it did, Steady imports
 //! the new records into the Thread log as [`Origin::External`](stead_protocol::thread_log::Origin::External)
 //! preceded by an [`ItemKind::ExternalCatchUp`](stead_protocol::thread_log::ItemKind::ExternalCatchUp)
-//! item, advances the session's last anchor, clears any pending Claude Rewind cut so the next
-//! Turn doesn't cut the imported Turns away, and marks any running headless process stale so its
-//! runner replaces it at once without waiting for Background work.
+//! item, advances the session's last anchor, clears any queued Rewind commands or pending Claude
+//! Rewind cut so the next Turn doesn't cut the imported Turns away, and marks any running headless
+//! process stale so its runner replaces it at once without waiting for Background work.
 //!
 //! Sessions that another program moved to (such as Claude `/clear` or `/branch`, or pi `/new` or
 //! `/fork`) are never followed: Steady checks only the current session id. Turns that Steady's
@@ -147,6 +147,7 @@ pub fn check_thread(
         }
         harness_sessions::set_last_anchor(tx, &thread_id, new_anchor)?;
         if has_entries {
+            outbox::remove_rewinds(tx, &thread_id)?;
             if session.pending_rewind.is_some() {
                 harness_sessions::set_pending_rewind(tx, &thread_id, None)?;
             }
@@ -416,5 +417,374 @@ mod tests {
                 title: "Renamed".to_owned(),
             }
         )]));
+    }
+
+    #[test]
+    fn external_catch_up_purges_queued_rewind_commands_and_marks_process_stale() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::sync::Arc;
+
+        use serde_json::json;
+        use stead_harness::{
+            Adapter, ClaudeAdapter, Command, CommandBody, CommandId, HeadlessSession, PiAdapter,
+        };
+        use stead_holder::paths::{HolderId, HolderPaths};
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::MIGRATIONS;
+        use crate::database::harness_sessions::SessionProcess;
+        use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
+        use crate::mapper::SessionUpdate;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-catch-up-rewind-{}",
+            crate::random::uuid().unwrap()
+        ));
+        let pi_home = dir.join("pi-home");
+        let claude_home = dir.join("claude-home");
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("steady.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[profiles.pi]\nharness = \"pi\"\nhome = \"{}\"\n\n[profiles.claude]\nharness = \"claude\"\nhome = \"{}\"\n",
+                pi_home.display(),
+                claude_home.display()
+            ),
+        )
+        .unwrap();
+
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            config_path,
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let now = Timestamp::from_unix_millis(10).unwrap();
+        let clock: Clock = Arc::new(move || now);
+        let profiles = profile_source.current();
+
+        // 1. pi: queued `RewindTo(e1)` is superseded when external catch-up imports Turn 3 (`e3`).
+        let pi_thread_id = ThreadId::new("t-catch-up-pi");
+        let pi_session_id = NativeSessionId::new("pi-sess-1");
+        let pi_session_file = pi_home
+            .join("sessions/--work--")
+            .join(format!("2026-12-24T00-00-00-000Z_{}.jsonl", pi_session_id));
+        fs::create_dir_all(pi_session_file.parent().unwrap()).unwrap();
+        let pi_lines = [
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": pi_session_id.as_str(),
+                "timestamp": "2026-12-24T10:00:00.000Z",
+                "cwd": "/",
+            }),
+            json!({
+                "type": "message",
+                "id": "e1",
+                "parentId": null,
+                "timestamp": "2026-12-24T10:00:01.000Z",
+                "message": { "role": "user", "content": "One", "timestamp": 1 },
+            }),
+            json!({
+                "type": "message",
+                "id": "e2",
+                "parentId": "e1",
+                "timestamp": "2026-12-24T10:00:02.000Z",
+                "message": { "role": "user", "content": "Two", "timestamp": 2 },
+            }),
+            json!({
+                "type": "message",
+                "id": "e3",
+                "parentId": "e2",
+                "timestamp": "2026-12-24T10:00:03.000Z",
+                "message": { "role": "user", "content": "External three", "timestamp": 3 },
+            }),
+        ];
+        fs::write(
+            &pi_session_file,
+            pi_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let pi_profile = profiles.find("pi").unwrap();
+        let pi_key = profiles.continuation_key(&pi_profile);
+        let pi_holder_id = HolderId::new("01JFQ0000000000000000000P1").unwrap();
+        let pi_state = PiAdapter::new(HeadlessSession::Resume {
+            session_id: pi_session_id.clone(),
+        })
+        .save_state()
+        .unwrap();
+        db.write({
+            let thread_id = pi_thread_id.clone();
+            let holder_id = pi_holder_id.clone();
+            let native_id = pi_session_id.clone();
+            let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "pi".to_owned(),
+                        model: None,
+                        effort: None,
+                        model_options: BTreeMap::new(),
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(thread_id.clone()),
+                        paths,
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    },
+                )?;
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&native_id),
+                    &pi_key,
+                    &SessionProcess {
+                        holder_id,
+                        adapter_state: pi_state,
+                        runs_with: None,
+                        stale: false,
+                    },
+                )?;
+                harness_sessions::report(
+                    tx,
+                    &thread_id,
+                    &SessionUpdate {
+                        native_session_id: native_id,
+                        harness_version: None,
+                        capabilities: stead_harness::Capabilities::default(),
+                    },
+                )?;
+                harness_sessions::set_resumable(tx, &thread_id)?;
+                harness_sessions::set_last_anchor(tx, &thread_id, &Anchor::pi_entry_id("e2"))?;
+                outbox::push(
+                    tx,
+                    &thread_id,
+                    &Command::new(
+                        CommandId::new("cmd-pi-rewind"),
+                        CommandBody::RewindTo {
+                            anchor: Anchor::pi_entry_id("e1"),
+                        },
+                    ),
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let pi_outcome = check_thread(&db, &profile_source, &clock, &pi_thread_id).unwrap();
+        assert_eq!(pi_outcome, CatchUpOutcome::CaughtUp);
+        let pi_session = db
+            .read(|conn| harness_sessions::current(conn, &pi_thread_id))
+            .unwrap();
+        assert!(pi_session.process.as_ref().unwrap().stale);
+        assert_eq!(pi_session.last_anchor, Some(Anchor::pi_entry_id("e3")));
+        assert!(
+            db.read(|conn| outbox::unsent(conn, &pi_thread_id))
+                .unwrap()
+                .is_empty(),
+            "external catch-up must purge queued pi RewindTo commands"
+        );
+
+        // 2. claude: external catch-up clears `pending_rewind`, purges queued `RewindTo(a1)`, and
+        //    marks the running process stale.
+        let claude_thread_id = ThreadId::new("t-catch-up-claude");
+        let claude_session_id = NativeSessionId::new("claude-sess-1");
+        let claude_file = claude_home
+            .join("projects/-work")
+            .join(format!("{}.jsonl", claude_session_id));
+        fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        let claude_lines = [
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "timestamp": "2026-12-24T10:00:01.000Z",
+                "sessionId": claude_session_id.as_str(),
+                "cwd": "/",
+                "isSidechain": false,
+                "version": "2.1.348",
+                "message": { "role": "user", "content": "One" },
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "timestamp": "2026-12-24T10:00:02.000Z",
+                "sessionId": claude_session_id.as_str(),
+                "cwd": "/",
+                "isSidechain": false,
+                "version": "2.1.348",
+                "message": {
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{ "type": "text", "text": "Reply 1" }],
+                    "stop_reason": "end_turn",
+                },
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u3",
+                "parentUuid": "a1",
+                "timestamp": "2026-12-24T10:00:03.000Z",
+                "sessionId": claude_session_id.as_str(),
+                "cwd": "/",
+                "isSidechain": false,
+                "version": "2.1.348",
+                "message": { "role": "user", "content": "External prompt" },
+            }),
+        ];
+        fs::write(
+            &claude_file,
+            claude_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let claude_profile = profiles.find("claude").unwrap();
+        let claude_key = profiles.continuation_key(&claude_profile);
+        let claude_holder_id = HolderId::new("01JFQ0000000000000000000C1").unwrap();
+        let claude_state = ClaudeAdapter::new(claude_session_id.clone())
+            .save_state()
+            .unwrap();
+        db.write({
+            let thread_id = claude_thread_id.clone();
+            let holder_id = claude_holder_id.clone();
+            let native_id = claude_session_id.clone();
+            let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "claude".to_owned(),
+                        model: None,
+                        effort: None,
+                        model_options: BTreeMap::new(),
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(thread_id.clone()),
+                        paths,
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    },
+                )?;
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&native_id),
+                    &claude_key,
+                    &SessionProcess {
+                        holder_id,
+                        adapter_state: claude_state,
+                        runs_with: None,
+                        stale: false,
+                    },
+                )?;
+                harness_sessions::report(
+                    tx,
+                    &thread_id,
+                    &SessionUpdate {
+                        native_session_id: native_id,
+                        harness_version: None,
+                        capabilities: stead_harness::Capabilities::default(),
+                    },
+                )?;
+                harness_sessions::set_resumable(tx, &thread_id)?;
+                harness_sessions::set_last_anchor(tx, &thread_id, &Anchor::claude_uuid("a1"))?;
+                harness_sessions::set_pending_rewind(
+                    tx,
+                    &thread_id,
+                    Some(&Anchor::claude_uuid("a1")),
+                )?;
+                outbox::push(
+                    tx,
+                    &thread_id,
+                    &Command::new(
+                        CommandId::new("cmd-claude-rewind"),
+                        CommandBody::RewindTo {
+                            anchor: Anchor::claude_uuid("a1"),
+                        },
+                    ),
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let claude_outcome = check_thread(&db, &profile_source, &clock, &claude_thread_id).unwrap();
+        assert_eq!(claude_outcome, CatchUpOutcome::CaughtUp);
+        let claude_session = db
+            .read(|conn| harness_sessions::current(conn, &claude_thread_id))
+            .unwrap();
+        assert!(claude_session.process.as_ref().unwrap().stale);
+        assert_eq!(claude_session.pending_rewind, None);
+        assert!(
+            db.read(|conn| outbox::unsent(conn, &claude_thread_id))
+                .unwrap()
+                .is_empty(),
+            "external catch-up must purge queued Claude RewindTo commands"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -588,6 +588,11 @@ pub const MIGRATIONS: &[&str] = &[
     -- last completed Turn.
     ALTER TABLE threads ADD COLUMN recoveries INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- For a native Claude Fork, the seq of the last copied item whose `claude_uuid` anchor may
+    -- still need translation once Claude writes the forked transcript on its first Turn.
+    ALTER TABLE harness_sessions ADD COLUMN fork_anchor_limit INTEGER;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

@@ -315,7 +315,7 @@ fn switch_profile(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let starting_with = |start: Option<SessionStart>| match start {
+    let starting_with = |start: Option<&SessionStart>| match start {
         Some(SessionStart::Handoff { .. }) => ProfileSwitch::Handoff,
         _ => ProfileSwitch::Native,
     };
@@ -339,13 +339,13 @@ fn switch_profile(
             ProfileSwitch::Native
         } else {
             // The session it is about to leave for can be the new profile's as well.
-            starting_with(Some(next))
+            starting_with(Some(&next))
         }
     } else if !session_has_activity(tx, before, session)? {
         // Nothing has happened in the current session yet (no Turn or settled message in the
         // Thread log, and no running process working in it), so it has no context to bring
         // along, though it may still have to start with a Handoff.
-        starting_with(session.start)
+        starting_with(session.start.as_ref())
     } else if can_keep {
         ProfileSwitch::Native
     } else {
@@ -384,6 +384,19 @@ fn session_has_activity(
         || (busy && session.process.is_some())
     {
         return Ok(true);
+    }
+    // A Fork that starts with a Handoff already holds copied items on session 0, but has not yet
+    // launched or run a Turn; switching profile before its first message keeps session 0 as a
+    // Handoff rather than adding a duplicate Handoff session.
+    if matches!(
+        session.start,
+        Some(SessionStart::Handoff {
+            reason: HandoffReason::Fork
+        })
+    ) && session.process.is_none()
+        && session.continuation_key.is_none()
+    {
+        return Ok(false);
     }
     thread_log::has_session_activity(tx, &before.id, session.index, !busy)
 }

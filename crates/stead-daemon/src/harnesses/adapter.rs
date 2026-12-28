@@ -85,6 +85,24 @@ pub fn new_session(protocol: Protocol) -> io::Result<HeadlessSession> {
     Ok(HeadlessSession::New { session_id })
 }
 
+/// A forked Harness session, with a fresh id where the Harness takes one.
+pub fn fork_session(
+    protocol: Protocol,
+    parent_session_id: NativeSessionId,
+    at: Option<Anchor>,
+) -> io::Result<HeadlessSession> {
+    let session_id = match protocol {
+        Protocol::Claude | Protocol::Pi => Some(NativeSessionId::new(random::uuid()?.to_string())),
+        // An ACP agent chooses it.
+        _ => None,
+    };
+    Ok(HeadlessSession::Fork {
+        parent_session_id,
+        at,
+        session_id,
+    })
+}
+
 /// What an adapter for this Harness supports, whatever the session, and what it can set when it
 /// launches.
 pub fn supported(harness: &Harness) -> (Capabilities, LaunchSettings) {
@@ -143,7 +161,13 @@ impl HarnessAdapter {
         {
             let id = session.session_id().cloned();
             let id = id.unwrap_or_else(|| NativeSessionId::new(""));
-            if let Some(adapter) = FakeAdapter::new(harness.id, id) {
+            if let Some(mut adapter) = FakeAdapter::new(harness.id, id) {
+                if let HeadlessSession::Fork {
+                    parent_session_id, ..
+                } = session
+                {
+                    adapter = adapter.with_fork_origin(parent_session_id.clone());
+                }
                 return Ok(Self::Fake(Box::new(adapter)));
             }
         }
@@ -152,7 +176,14 @@ impl HarnessAdapter {
             (_, Protocol::Claude) => {
                 let id = session.session_id().cloned();
                 let id = id.unwrap_or_else(|| NativeSessionId::new(""));
-                Self::Claude(Box::new(ClaudeAdapter::new(id)))
+                let mut adapter = ClaudeAdapter::new(id);
+                if let HeadlessSession::Fork {
+                    parent_session_id, ..
+                } = session
+                {
+                    adapter = adapter.with_fork_origin(parent_session_id.clone());
+                }
+                Self::Claude(Box::new(adapter))
             }
             (_, Protocol::Pi) => Self::Pi(Box::new(PiAdapter::new(session.clone()))),
             (_, Protocol::Acp) => Self::Acp(Box::new(AcpAdapter::new(cwd, session.clone())?)),
@@ -258,6 +289,29 @@ impl HarnessAdapter {
         }
     }
 
+    /// Whether this live ACP process currently knows a rewind cursor immediately after `anchor`.
+    pub fn can_rewind_to(&self, anchor: &Anchor) -> bool {
+        match self {
+            Self::Acp(adapter) => adapter.can_rewind_to(anchor),
+            _ => false,
+        }
+    }
+
+    /// Whether this live ACP process currently knows a fork cursor immediately after `anchor`.
+    pub fn can_fork_at(&self, anchor: &Anchor) -> bool {
+        match self {
+            Self::Acp(adapter) => adapter.can_fork_at(anchor),
+            _ => false,
+        }
+    }
+
+    /// Advances an Antigravity adapter's parent transcript cursor after a native Fork opens.
+    pub fn advance_agy_parent_cursor(&mut self, cursor: Anchor) {
+        if let Self::Agy(adapter) = self {
+            adapter.advance_parent_cursor(cursor);
+        }
+    }
+
     /// The adapter that a saved state is of.
     pub fn restore(state: &StateBlob) -> Result<Self, StateError> {
         Ok(match state.adapter_id.as_str() {
@@ -338,6 +392,11 @@ impl HarnessAdapter {
     /// [`Adapter::has_saved_session`].
     pub fn has_saved_session(&self) -> bool {
         with!(self, adapter => adapter.has_saved_session())
+    }
+
+    /// [`Adapter::exit_requested`].
+    pub fn exit_requested(&self) -> bool {
+        with!(self, adapter => adapter.exit_requested())
     }
 
     /// [`Adapter::tick`].
