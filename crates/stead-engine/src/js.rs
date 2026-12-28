@@ -24,6 +24,7 @@ use crate::duration::parse_duration;
 use crate::modules::{ModuleError, STEAD_MODULE_NAME};
 use crate::schema::validate;
 use crate::strip::{MappedStack, StackFrame};
+use crate::triggers::ParsedTrigger;
 
 mod run;
 
@@ -691,12 +692,21 @@ fn extract_triggers<'js, H: ModuleHost>(
     if val.is_undefined() {
         return Ok(Vec::new());
     }
-    eval.to_json(
+    let specs: Vec<TriggerSpec> = eval.to_json(
         val,
         entry_path,
         || "workflow option 'triggers' could not be serialized".to_owned(),
         |err| format!("invalid trigger specification: {err}"),
-    )
+    )?;
+    for spec in &specs {
+        ParsedTrigger::parse(spec).map_err(|err| {
+            EngineError::Definition(DefinitionError::InvalidDefinition {
+                entry: entry_path.to_owned(),
+                reason: err.to_string(),
+            })
+        })?;
+    }
+    Ok(specs)
 }
 
 fn extract_resume_after<'js, H: ModuleHost>(
