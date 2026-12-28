@@ -506,6 +506,7 @@ mod tests {
                         text: "Hi".to_owned(),
                         attachments: Vec::new(),
                         withdrawn: false,
+                        sender: None,
                     },
                 ),
             )?;
@@ -581,6 +582,7 @@ mod tests {
                         text: "Moved".to_owned(),
                         attachments: Vec::new(),
                         withdrawn: false,
+                        sender: None,
                     },
                 ),
             )?;

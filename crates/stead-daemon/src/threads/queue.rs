@@ -1,6 +1,7 @@
-//! A Thread's queue: the messages that wait until no Turn runs.
+//! A Thread's queue: the user's messages that wait until no Turn runs.
 //!
-//! [`advance`] is the one place that sends the next one by itself. Everything that can leave a
+//! [`advance`] is the one place that sends the next one by itself, or what waits
+//! [from Stead](stead_messages) once none of the user's is left. Everything that can leave a
 //! Thread with nothing to do calls it in the same transaction, so a Steady that stops anywhere
 //! neither loses a message nor sends one twice.
 
@@ -9,10 +10,11 @@ use std::cmp::Reverse;
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, FollowUp, Outcome, ResponseBody};
 use stead_protocol::thread::{QueuedMessage, ThreadQueue};
-use stead_protocol::thread_log::{ItemId, ItemKind, ThreadId};
+use stead_protocol::thread_log::{ItemId, ItemKind, MessageSender, ThreadId};
 
 use super::messages::{self, Delivery, Message, Path};
-use super::{fresh_id, index, refuse, unknown_thread};
+use super::{fresh_id, index, refuse, stead_messages, unknown_thread};
+use crate::database::stead_messages as db_stead_messages;
 use crate::database::{WriteTx, harness_sessions, thread_log, thread_queue, threads};
 use crate::mapper::MappingState;
 use crate::profile::Profiles;
@@ -137,11 +139,12 @@ pub fn send_now(
             Delivery::Prompt
         }
     };
-    messages::deliver(tx, thread_id, Message { id, text }, delivery, profiles, now)
+    let message = Message::from_user(id, text);
+    messages::deliver(tx, thread_id, message, delivery, profiles, now)
 }
 
-/// Sends the first message in a Thread's queue, if nothing runs that it has to wait for.
-/// `mapping` is the mapper's state as it is saved.
+/// Sends the first message in a Thread's queue, if nothing runs that it has to wait for. If there is
+/// none, it sends everything that waits from Stead. `mapping` is the mapper's state as it is saved.
 ///
 /// After a usage limit, the queue is held: every message would run into the limit, one Turn after
 /// another.
@@ -152,10 +155,11 @@ pub fn advance(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    if mapping.is_working()
-        || mapping.has_blocking_request()
-        || !thread_queue::has_messages(tx, thread_id)?
-    {
+    if mapping.is_working() || mapping.has_blocking_request() {
+        return Ok(());
+    }
+    let is_from_user = thread_queue::has_messages(tx, thread_id)?;
+    if !is_from_user && !db_stead_messages::any_waiting(tx, thread_id)? {
         return Ok(());
     }
     if mapping.is_usage_limited() {
@@ -165,16 +169,20 @@ pub fn advance(
     if queue.held {
         return Ok(());
     }
-    let QueuedMessage { id, text } = queue.messages.remove(0);
-    save(tx, thread_id, &queue, now)?;
-    let message = Message { id, text };
+    let message = if is_from_user {
+        let QueuedMessage { id, text } = queue.messages.remove(0);
+        save(tx, thread_id, &queue, now)?;
+        Message::from_user(id, text)
+    } else {
+        stead_messages::take(tx, thread_id, now)?
+    };
     messages::write_and_send(tx, thread_id, message, Delivery::Prompt, now)?;
     index::publish(tx, thread_id, profiles, now)
 }
 
 /// Keeps what is in a Thread's queue there until the user sends something, which releases or adds to
-/// it. An empty queue is held too: the messages that a Stop asks the Harness for come back later,
-/// and the user may have sent something by then.
+/// it. What waits from Stead is kept along with it. An empty queue is held too: the messages that a
+/// Stop asks the Harness for come back later, and the user may have sent something by then.
 pub fn hold(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusqlite::Result<()> {
     let mut queue = thread_queue::get(tx, thread_id)?;
     if queue.held {
@@ -185,11 +193,12 @@ pub fn hold(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusql
 }
 
 /// Puts messages that the agent never read back into a Thread's queue, ahead of all others and in the
-/// order they were sent. The log has an end for each of these `items`, and they get new ones once
-/// they are sent.
+/// order they were sent. One from Stead goes back to where it waited. The log has an end for each of
+/// these `items`, and they get new ones once they are sent.
 ///
-/// Only a Stop takes messages back like this, and it [holds](hold) the queue first. So the queue
-/// stays held unless the user has sent something since.
+/// A Stop takes messages back like this, and it [holds](hold) the queue first. So the queue stays held
+/// unless the user has sent something since. One from Stead also comes back when no process could be
+/// started for it, which holds the queue too, or when it is refused after a Stop.
 pub fn put_back(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -202,9 +211,16 @@ pub fn put_back(
     let mut queue = thread_queue::get(tx, thread_id)?;
     for item_id in last_sent_first(tx, thread_id, items)? {
         let item = thread_log::item(tx, thread_id, &item_id)?;
-        if let Some(ItemKind::UserMessage { text, .. }) = item.map(|item| item.kind) {
-            let id = ItemId::new(fresh_id(now)?.to_string());
-            queue.messages.insert(0, QueuedMessage { id, text });
+        match item.map(|item| item.kind) {
+            Some(ItemKind::UserMessage {
+                sender: Some(MessageSender::Stead { .. }),
+                ..
+            }) => db_stead_messages::put_back(tx, thread_id, &item_id)?,
+            Some(ItemKind::UserMessage { text, .. }) => {
+                let id = ItemId::new(fresh_id(now)?.to_string());
+                queue.messages.insert(0, QueuedMessage { id, text });
+            }
+            _ => {}
         }
     }
     save(tx, thread_id, &queue, now)

@@ -562,6 +562,20 @@ pub const MIGRATIONS: &[&str] = &[
     -- Whether they wait until the user sends something, even with no Turn running.
     ALTER TABLE threads ADD COLUMN queue_held INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- The messages from Stead to each Thread's agent, in the order of their ids.
+    CREATE TABLE stead_messages (
+        -- Never comes again, so that taking back one that is gone can't hit another.
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        -- Why Stead sends it (a list of `SteadReason`), as JSON.
+        reasons TEXT NOT NULL,
+        text TEXT NOT NULL,
+        -- The `user_message` item in the Thread log that it went out in, or NULL while it waits.
+        item_id TEXT
+    ) STRICT;
+    CREATE INDEX stead_messages_by_thread ON stead_messages (thread_id, id);
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

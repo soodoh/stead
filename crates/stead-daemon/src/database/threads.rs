@@ -500,6 +500,7 @@ pub fn delete(
         "open_requests",
         "outbox",
         "thread_queue",
+        "stead_messages",
         "harness_sessions",
         "thread_log",
     ] {

@@ -1,0 +1,81 @@
+//! `stead-fake-harness` as pi.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use stead_fake_harness::{Scenario, read_stdin_log};
+
+use super::claude::says;
+use super::{Home, write_script};
+
+/// `stead-fake-harness` as the `pi` that Steady runs, noting each launch.
+pub struct FakePi {
+    dir: PathBuf,
+}
+
+impl FakePi {
+    /// Installs it on `home`, with `scenario` for every process launched from here on.
+    pub fn install(home: &Home, scenario: &Scenario) -> Self {
+        let steady = Path::new(env!("CARGO_BIN_EXE_steady"));
+        let binary = steady.with_file_name("stead-fake-harness");
+        assert!(
+            binary.is_file(),
+            "`stead-fake-harness` is not built; run with `mise run test -- -p stead-daemon`"
+        );
+        let dir = home.claude().with_file_name("fake-pi");
+        fs::create_dir_all(&dir).unwrap();
+        write_script(
+            &home.claude().with_file_name("pi"),
+            &format!(
+                r#"echo "$PPID $*" >> "{dir}/launches"
+exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
+                dir = dir.display(),
+                binary = binary.display(),
+            ),
+        );
+        let pi = Self { dir };
+        pi.script(scenario);
+        pi
+    }
+
+    /// Changes the scenario for every process launched from here on.
+    pub fn script(&self, scenario: &Scenario) {
+        let mut scenario = scenario.clone();
+        if scenario.state_file.is_none() {
+            scenario.state_file = Some(self.dir.join("state.json"));
+        }
+        scenario
+            .write_to_file(&self.dir.join("scenario.json"))
+            .unwrap();
+    }
+
+    /// The pid of the holder and the arguments of each launch.
+    pub fn launches(&self) -> Vec<(i32, String)> {
+        let launches = fs::read_to_string(self.dir.join("launches")).unwrap_or_default();
+        launches
+            .lines()
+            .map(|line| {
+                let (pid, args) = line.split_once(' ').unwrap();
+                (pid.parse().unwrap(), args.to_owned())
+            })
+            .collect()
+    }
+
+    /// The text of each prompt it was sent, over all its processes, the refused ones too.
+    pub fn prompts(&self) -> Vec<String> {
+        let entries = read_stdin_log(&self.dir.join("stdin.jsonl")).unwrap();
+        entries
+            .into_iter()
+            .filter_map(|entry| entry.prompt_text)
+            .collect()
+    }
+}
+
+/// A pi that says one of these in each Turn.
+pub fn pi_scenario(turns: &[&str]) -> Scenario {
+    let mut scenario = Scenario::pi();
+    for text in turns {
+        scenario = scenario.with_turn(says(text));
+    }
+    scenario
+}

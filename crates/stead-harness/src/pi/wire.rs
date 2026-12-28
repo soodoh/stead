@@ -64,6 +64,9 @@ pub(super) enum WireEvent {
     SessionInfoChanged {
         name: Option<String>,
     },
+    CompactionStart {
+        reason: String,
+    },
     CompactionEnd {
         reason: String,
         result: Option<Value>,
@@ -91,7 +94,6 @@ pub(super) enum WireEvent {
     // Known, with no Harness event.
     AutoRetryEnd,
     BashExecutionUpdate,
-    CompactionStart,
     EntryAppended,
     SummarizationRetryAttemptStart,
     SummarizationRetryFinished,
@@ -364,6 +366,16 @@ pub(super) fn prompt_text(content: &[ContentBlock]) -> String {
 /// Whether a native attachment is an image, the only kind pi takes.
 pub(super) fn is_image(block: &Value) -> bool {
     block["type"] == "image"
+}
+
+/// The reason of a compaction that wasn't pi's own idea. pi refuses prompts during one of these, but
+/// queues them during its own.
+pub(super) const REQUESTED_COMPACTION: &str = "manual";
+
+/// Whether pi refused a prompt only because of what it does right now: it compacts the context, or
+/// summarizes a branch, for which it gives the same reason.
+pub(super) fn refuses_for_now(error: &str) -> bool {
+    error.contains("compaction is in progress")
 }
 
 pub(super) fn clear_queue(id: &str) -> Value {

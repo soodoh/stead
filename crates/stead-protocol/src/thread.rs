@@ -96,6 +96,9 @@ pub enum ThreadState {
 /// - **sent, but unread:** it is a [`UserMessage`](crate::thread_log::ItemKind::UserMessage) item
 ///   without a Turn;
 /// - **read:** that item has its Turn.
+///
+/// What waits [from Stead](crate::thread_log::MessageSender::Stead) isn't in here. It goes out after
+/// all of these.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ThreadQueue {

@@ -724,7 +724,7 @@ fn apply_batch(
     holder_id: &HolderId,
     profiles: &Profiles,
     delivers: &Delivers,
-    batch: Batch,
+    mut batch: Batch,
     now: Timestamp,
 ) -> rusqlite::Result<IngestTx> {
     if !outbox::has_all(tx, &delivers.messages)? {
@@ -754,6 +754,11 @@ fn apply_batch(
         {
             return Ok(IngestTx::Aborted(current_process.adapter_state));
         }
+    }
+    if !batch.inputs.is_empty() && harness_sessions::mapping(tx, thread_id)?.is_stopping() {
+        // The adapter can still hold a message that the Stop ended, and the Harness mustn't get it
+        // before its process is gone.
+        batch.inputs.clear();
     }
     ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
     Ok(IngestTx::Committed(batch))
