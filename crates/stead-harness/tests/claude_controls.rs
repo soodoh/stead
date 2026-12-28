@@ -1878,7 +1878,7 @@ fn launch_holds_option_and_prompt_until_initialize_and_get_settings_answer_acros
             "ultracodeAvailable": true
         }
     });
-    feed(&mut adapter, &[accepted(settings_req, answer)]);
+    feed(&mut adapter, &[accepted(&settings_req, answer)]);
     let (writes, emitted) = requested(&mut adapter);
     assert_eq!(emitted, [ultracode_reported(false)]);
     assert_eq!(writes.len(), 1, "{writes:?}");
