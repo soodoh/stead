@@ -7,6 +7,7 @@
 //! - [`start`]: `steady start`, which detaches a `steady serve`;
 //! - [`hold`]: `steady hold`, which detaches a holder for one child;
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
+//! - [`web`]: the network listener, with `/ws` and `/pair`;
 //! - [`connections`]: the open connections, each running the protocol's server session;
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`settings`]: `steady.toml`, its schema, its hot reload and its edits, and the secret store;
@@ -64,4 +65,5 @@ pub mod terminals;
 pub mod threads;
 pub mod upgrade;
 pub mod view_activity;
+pub mod web;
 pub mod worktrees;

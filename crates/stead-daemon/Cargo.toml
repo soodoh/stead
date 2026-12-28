@@ -47,6 +47,8 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
     "json",
     "std",
 ] }
+# Only the WebSocket protocol and its opening handshake, which also parses the HTTP requests.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 # Calls the forge's API over HTTPS.
 ureq = "3.6.0"
 uuid = { version = "1.29.3", default-features = false, features = ["std"] }

@@ -3148,6 +3148,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "tungstenite",
  "ureq",
  "uuid",
  "vt100",
