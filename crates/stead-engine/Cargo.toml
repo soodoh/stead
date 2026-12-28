@@ -23,6 +23,8 @@ oxc_sourcemap = "11.0.0"
 oxc_span = "0.164.0"
 oxc_syntax = "0.164.0"
 oxc_transformer = "0.164.0"
+# Local time zones, DST rules and bundled IANA data for daily Triggers.
+jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
 # Embedded QuickJS-NG with async futures and custom ES module loading (ADR 0010).
 rquickjs = { version = "0.15.0", default-features = false, features = [
     "futures",
