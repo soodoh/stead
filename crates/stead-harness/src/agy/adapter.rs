@@ -134,8 +134,9 @@ struct ChildPollState {
     #[serde(default)]
     live_step: Option<u64>,
     /// Subagents that the parent started or messaged and that are stopped as far as the parent
-    /// transcript has been read. Their reports are stale until `send_message` resumes them, from
-    /// the parent or from the Subagent that started them.
+    /// transcript has been read. Until `send_message` resumes them, from the parent or from the
+    /// Subagent that started them, their reports are stale, except those of
+    /// [`interrupted_subagents`](Self::interrupted_subagents).
     #[serde(default)]
     stopped_subagents: BTreeSet<NativeSessionId>,
     /// Subagents that the parent started or messaged and that are in a run, as far as the
@@ -150,9 +151,9 @@ struct ChildPollState {
     /// ends a later run, it must be told again.
     #[serde(default)]
     answered_since_told: BTreeSet<NativeSessionId>,
-    /// Those of [`stopped_subagents`](Self::stopped_subagents) that an interrupt stopped whose
-    /// place in the parent transcript hasn't been read yet. No step stands for an interrupt, so
-    /// what they answer before the next Turn's first step still came before it.
+    /// Subagents that an interrupt stopped, until the parent transcript reaches a prompt or call
+    /// that live output reported after it. No step says when the interrupt stopped them, and a
+    /// stopped Subagent sends nothing, so an answer read until then is from before the stop.
     #[serde(default)]
     interrupted_subagents: BTreeSet<NativeSessionId>,
     /// Open `send_message` tool calls seen in child transcripts whose result step has not been
@@ -512,8 +513,14 @@ impl ChildPollState {
         self.transcript_running.insert(id);
     }
 
+    /// Whether Steady was told that `id` stopped, at a step that the transcript hasn't reached.
+    fn is_told_later(&self, id: &NativeSessionId) -> bool {
+        self.unread_live.iter().any(|later| later.is_told(id))
+    }
+
     /// Does what `step`, just taken from [`unread_live`](Self::unread_live), did to the runs that
-    /// the transcript has reached. Adds the stops that Steady doesn't know of to `finished`.
+    /// the transcript has reached. Adds the stops that Steady doesn't know of, or no longer shows,
+    /// to `finished`.
     fn reach_live_step(
         &mut self,
         mut step: LiveStep,
@@ -527,8 +534,7 @@ impl ChildPollState {
         sort_deepest_first(&mut ended, parents);
         for id in ended {
             // Steady may know of this stop, or of one that live output reported for a later run.
-            let is_told =
-                step.is_told(&id) || self.unread_live.iter().any(|later| later.is_told(&id));
+            let is_told = step.is_told(&id) || self.is_told_later(&id);
             // An answer emitted since then replaced what Steady was told.
             if self.answered_since_told.remove(&id) || !is_told {
                 step.stopped.insert(id.clone());
@@ -539,8 +545,6 @@ impl ChildPollState {
         if step.is_interrupt() {
             self.interrupted_subagents
                 .extend(step.stopped.iter().cloned());
-        } else {
-            self.interrupted_subagents.clear();
         }
         if let Some(id) = step.resumed().map(NativeSessionId::new)
             && self.started_subagents.contains(&id)
@@ -573,7 +577,9 @@ impl ChildPollState {
             .unread_live
             .iter()
             .position(|live| live.reports(call, status))?;
-        self.reach_through(position, finished)
+        let live = self.reach_through(position, finished);
+        self.interrupted_subagents.clear();
+        live
     }
 
     /// Moves past the live step of a prompt that the parent transcript holds, which reaches the
@@ -589,6 +595,7 @@ impl ChildPollState {
             .position(|step| step.prompt.as_deref() == Some(text));
         if let Some(position) = position {
             self.reach_through(position, finished);
+            self.interrupted_subagents.clear();
         }
     }
 
@@ -596,8 +603,6 @@ impl ChildPollState {
     /// transcript. No step in it is their counterpart. The prompts before them then have nothing
     /// left to tell.
     fn reach_interrupts(&mut self, finished: &mut Vec<Event>) {
-        // The transcript itself hasn't reached those prompts, so they end no wait for an answer.
-        let mut interrupted = std::mem::take(&mut self.interrupted_subagents);
         while let Some(position) = self
             .unread_live
             .iter()
@@ -605,9 +610,7 @@ impl ChildPollState {
             && self.unread_live[position].is_interrupt()
         {
             self.reach_through(position, finished);
-            interrupted.append(&mut self.interrupted_subagents);
         }
-        self.interrupted_subagents = interrupted;
     }
 
     /// Records that a transcript shows a new stop of `id`, which also ends the runs that a message
@@ -1012,7 +1015,7 @@ impl AgyAdapter {
                                         {
                                             continue;
                                         }
-                                        if next.unread_live.iter().any(|live| live.is_told(&id)) {
+                                        if next.is_told_later(&id) {
                                             next.answered_since_told.insert(id.clone());
                                         }
                                         next.transcript_running.remove(&id);

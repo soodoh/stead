@@ -5823,7 +5823,7 @@ fn a_resumed_run_keeps_every_answer_that_the_transcript_has_before_its_stop() {
     }
 }
 
-/// Stead knows that `child` runs when it is stopped live, but no poll has read yet what `child`
+/// Steady knows that `child` runs when it is stopped live, but no poll has read yet what `child`
 /// answered before that. The stop is shown at once, and each answer replaces it once a poll reads
 /// that it came first. How the polls split the transcript changes neither the answers nor the last
 /// status.
@@ -6572,7 +6572,7 @@ fn a_waiting_stop_outlasts_a_message_from_the_subagents_own_parent() {
 /// A poll reads the first answer, but neither the message that resumed `child` nor the stop of that
 /// run. Another message and stop come before the next poll, which then has nothing new to tell.
 #[test]
-fn a_stop_after_a_corrected_one_is_reported_once() {
+fn a_stop_after_an_answer_replaced_the_last_one_is_reported_once() {
     let start = json!({ "Role": "W", "Prompt": "Go" });
     let more = json!({ "Recipient": "child", "Message": "More" });
     for stop in [LiveStop::Kill, LiveStop::KillAll] {
