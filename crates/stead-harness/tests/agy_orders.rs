@@ -7,8 +7,8 @@
 //! enumerated or drawn from a fixed seed, so each run plays the same histories.
 //!
 //! A failure prints its history as a call of [`play`], to paste into a test here. A history that
-//! runs into a known defect isn't played: the rules that return a [`Defect`] find it. To fix one,
-//! remove what returns it and make the tests pass.
+//! runs into a known defect isn't played: the rules that record a [`Defect`] find it. To fix one,
+//! remove what records it and make the tests pass.
 //!
 //! The model does what agy 1.6.4 was seen to do with nested Subagents (#822):
 //!
@@ -234,9 +234,21 @@ impl Truth {
     }
 }
 
-/// A known defect or untellable order that makes some histories fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Defect {
+macro_rules! defects {
+    ($( $(#[$meta:meta])* $variant:ident ),+ $(,)?) => {
+        /// A known defect or untellable order that makes some histories fail.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Defect {
+            $( $(#[$meta])* $variant, )+
+        }
+
+        impl Defect {
+            const ALL: &[Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+defects! {
     /// <https://github.com/soodoh/stead/issues/813>: a nested Subagent that the session's own agent
     /// messaged still counts as running after it answered. If one poll reads the message and an
     /// earlier answer, the new run counts as finished instead.
@@ -327,8 +339,8 @@ struct World {
     prompts: usize,
     prompts_sent: usize,
     is_polled: bool,
-    /// The first known defect that this history runs into.
-    defect: Option<Defect>,
+    /// The known defects that this history runs into.
+    defects: BTreeSet<Defect>,
 }
 
 impl World {
@@ -370,13 +382,13 @@ impl World {
         assert!(self.allows(step), "{step:?} can't come here");
         self.is_polled = step == Poll;
         let (mut item, mut line) = (None, None);
-        let mut defect = None;
+        let mut defects = BTreeSet::new();
         match step {
             Do(action) => {
                 if let Message(Parent, to) = action
                     && self.truth.cut_off[to as usize]
                 {
-                    defect = Some(Defect::MessageToStopped);
+                    defects.insert(Defect::MessageToStopped);
                 }
                 self.act(action);
             }
@@ -390,7 +402,7 @@ impl World {
                     act.live = LiveReport::Reported;
                     act.read_before = read;
                     let act = *act;
-                    defect = self.defect_of_stop(&act, read, true);
+                    self.defects_of_stop(&act, read, true, &mut defects);
                 } else {
                     act.live = LiveReport::LeftOut;
                 }
@@ -402,11 +414,11 @@ impl World {
             Poll if self.can_read() => {
                 let before = self.read();
                 self.reads.push(self.written);
-                defect = self.defect_of_poll(before);
+                self.defects_of_poll(before, &mut defects);
             }
             Poll => {}
         }
-        self.defect = self.defect.or(defect);
+        self.defects.extend(defects);
         (item, line)
     }
 
@@ -430,8 +442,15 @@ impl World {
         before.rfind(|it| it.action.begins() == Some(who) && !it.was_running[who as usize])
     }
 
-    /// The defect that `stop` runs into when Stead learns of it, having read `read` lines before.
-    fn defect_of_stop(&self, stop: &Act, read: usize, is_live: bool) -> Option<Defect> {
+    /// Collects the defects that `stop` runs into when Stead learns of it, having read `read` lines
+    /// before.
+    fn defects_of_stop(
+        &self,
+        stop: &Act,
+        read: usize,
+        is_live: bool,
+        defects: &mut BTreeSet<Defect>,
+    ) {
         let before = &self.acts[..stop.index];
         let by = stop.action.caller().unwrap_or(Parent);
         let stopped = SUBAGENTS.into_iter().filter(|who| stop.action.stops(*who));
@@ -439,9 +458,11 @@ impl World {
             let is_running = stop.was_running[who as usize];
             let run = self.last_run(who, stop).filter(|_| is_running);
             match run.map(|run| run.action) {
-                Some(Answer(_)) => return Some(Defect::WokenByAnswer),
+                Some(Answer(_)) => {
+                    defects.insert(Defect::WokenByAnswer);
+                }
                 Some(Message(Parent, _)) if by != Parent && who.starter() == by => {
-                    return Some(Defect::StopOfIdle);
+                    defects.insert(Defect::StopOfIdle);
                 }
                 _ => {}
             }
@@ -455,7 +476,7 @@ impl World {
                 continue;
             }
             if is_read(Start(who)) && is_unread(Answer(who)) {
-                return Some(Defect::NestedAnswerAfterStop);
+                defects.insert(Defect::NestedAnswerAfterStop);
             }
             let starter = who.starter();
             let stops_starter = stop.action.stops(starter) && stop.was_running[starter as usize];
@@ -466,7 +487,7 @@ impl World {
             if has(before, Message(starter, who), |sent| {
                 sent.end > read && !(is_starter_known && sent.was_running[who as usize])
             }) {
-                return Some(Defect::RunAfterStop);
+                defects.insert(Defect::RunAfterStop);
             }
             // The parent's transcript is read first, so the answer seems to end the later run.
             let answers = || before.iter().filter(|act| act.action == Answer(who));
@@ -475,7 +496,7 @@ impl World {
                     answers().any(|answer| answer.index < sent.index && self.one_read(answer, sent))
                 })
             {
-                return Some(Defect::MessagedNestedAnswer);
+                defects.insert(Defect::MessagedNestedAnswer);
             }
             if !is_running {
                 if let Some(answer) = answers().next_back() {
@@ -484,22 +505,24 @@ impl World {
                     let last_stop = earlier.iter().rposition(|act| act.action.stops(who));
                     let since = &earlier[last_stop.unwrap_or_default()..];
                     if is_live && has(since, Message(Parent, who), |_| true) {
-                        return Some(Defect::MessagedNestedAnswer);
+                        defects.insert(Defect::MessagedNestedAnswer);
                     }
                     if has(since, Message(Parent, who), |sent| {
                         sent.was_running[who as usize]
                             && has(before, Start(who), |start| self.one_read(start, answer))
                     }) {
-                        return Some(Defect::UntellableOrder);
+                        defects.insert(Defect::UntellableOrder);
                     }
                 }
-            } else if !stops_starter && !is_live {
-                return Some(Defect::StopOfIdle);
-            } else if !stops_starter && is_unread(Start(who)) {
-                return Some(Defect::RunAfterStop);
+            } else {
+                if !stops_starter && !is_live {
+                    defects.insert(Defect::StopOfIdle);
+                }
+                if !stops_starter && is_unread(Start(who)) {
+                    defects.insert(Defect::RunAfterStop);
+                }
             }
         }
-        None
     }
 
     /// Whether the same poll read both, the first of which came earlier.
@@ -508,29 +531,27 @@ impl World {
         !reads.any(|read| (first.end..second.end).contains(read))
     }
 
-    /// The defect that a poll runs into that read on from line `before`.
-    fn defect_of_poll(&self, before: usize) -> Option<Defect> {
+    /// Collects the defects that a poll runs into that read on from line `before`.
+    fn defects_of_poll(&self, before: usize, defects: &mut BTreeSet<Defect>) {
         let read = self.read();
         let is_new = |act: &Act| act.end > before && act.end <= read;
         for act in &self.acts {
-            let defect = match (act.action, act.live) {
-                (_, LiveReport::Reported) if act.start >= read => self.defect_of_overtaking(act),
-                (_, LiveReport::None | LiveReport::LeftOut) if is_new(act) => {
-                    self.defect_of_stop(act, before, false)
+            match (act.action, act.live) {
+                (_, LiveReport::Reported) if act.start >= read => {
+                    self.defects_of_overtaking(act, defects);
                 }
-                _ => None,
-            };
-            if defect.is_some() {
-                return defect;
+                (_, LiveReport::None | LiveReport::LeftOut) if is_new(act) => {
+                    self.defects_of_stop(act, before, false, defects);
+                }
+                _ => {}
             }
             if act.live == LiveReport::Reported
                 && act.end > before
                 && SUBAGENTS.into_iter().any(|who| self.is_undone(act, who))
             {
-                return Some(Defect::RunAfterStop);
+                defects.insert(Defect::RunAfterStop);
             }
         }
-        None
     }
 
     /// Whether Stead hadn't read all that made `who` work when live output reported `stop`, and now
@@ -548,9 +569,9 @@ impl World {
                 .any(|act| matches!(act.action, Message(Parent, to) if to <= who) && is_known(act))
     }
 
-    /// The defect that a poll runs into that has yet to read lines from before `stop`, which live
-    /// output reported.
-    fn defect_of_overtaking(&self, stop: &Act) -> Option<Defect> {
+    /// Collects the defects that a poll runs into that has yet to read lines from before `stop`,
+    /// which live output reported.
+    fn defects_of_overtaking(&self, stop: &Act, defects: &mut BTreeSet<Defect>) {
         let before = &self.acts[..stop.index];
         let read = self.read();
         for who in SUBAGENTS.into_iter().filter(|who| stop.action.stops(*who)) {
@@ -558,7 +579,7 @@ impl World {
             let is_unread = |action| has(before, action, |act| act.end > read);
             let is_interrupt = stop.action == Interrupt;
             if is_started && is_unread(Answer(who)) && who != Child {
-                return Some(Defect::NestedAnswerAfterStop);
+                defects.insert(Defect::NestedAnswerAfterStop);
             }
             // The adapter is done with an interrupt when it finds no unread call before it.
             let is_run_left_out = before.iter().any(|act| {
@@ -569,10 +590,9 @@ impl World {
             // The message seems to begin another run, which the stop then ends too.
             let is_message_unread = who != Child && is_unread(Message(Parent, who));
             if is_interrupt && is_run_left_out || is_started && is_message_unread {
-                return Some(Defect::RunAfterStop);
+                defects.insert(Defect::RunAfterStop);
             }
         }
-        None
     }
 
     fn act(&mut self, action: Action) {
@@ -1017,14 +1037,14 @@ fn some_order(len: usize, numbers: &mut Numbers) -> Vec<Action> {
     order
 }
 
-/// A history in which `order` happens, or the known defect that it runs into.
+/// A history in which `order` happens, and every known defect that it runs into.
 ///
 /// If `keeps_up`, Stead knows of everything before the next action.
 fn some_history(
     order: &[Action],
     keeps_up: bool,
     numbers: &mut Numbers,
-) -> Result<Vec<Step>, Defect> {
+) -> (Vec<Step>, BTreeSet<Defect>) {
     let mut world = World::default();
     for step in FIRST_PROMPT {
         world.step(step);
@@ -1046,55 +1066,86 @@ fn some_history(
         world.step(step);
         history.push(step);
     }
-    world.defect.map_or(Ok(history), Err)
+    (history, world.defects)
 }
 
-/// Plays each of `orders` in some histories, half of which keep up.
-fn play_orders(orders: &[Vec<Action>], histories: usize) {
-    /// How often to look for another history of an order when one runs into a known defect.
-    const TRIES: usize = 20;
-    let mut played = 0;
-    let mut left_out: BTreeMap<Defect, usize> = BTreeMap::new();
-    // Played, but only without the stop at the end.
-    let mut without_stop: BTreeMap<Defect, usize> = BTreeMap::new();
-    let mut failures = Vec::new();
-    for (index, order) in orders.iter().enumerate() {
+/// How often to look for another history of an order when one runs into a known defect.
+const TRIES: usize = 20;
+
+struct Suite {
+    orders: Vec<Vec<Action>>,
+    histories: usize,
+}
+
+fn for_each_case(
+    suite: &Suite,
+    mut visit: impl FnMut(&[Action], &[Action], bool, &mut Numbers) -> bool,
+) {
+    for (index, order) in suite.orders.iter().enumerate() {
         // A stop at the end shows what the adapter believes to be running.
         let mut stopped = order.clone();
         if Truth::after(order).allows(KillAll(Parent)) {
             stopped.push(KillAll(Parent));
         }
-        for number in 0..histories {
+        for number in 0..suite.histories {
+            let keeps_up = (index + number) % 2 == 0;
             // Its own numbers keep a history the same when a rule for another one is removed.
-            let mut numbers = Numbers((index * histories + number) as u64);
-            let mut find = |order: &[Action]| {
-                let mut defect = None;
-                let history = (0..TRIES).find_map(|_| {
-                    let history = some_history(order, (index + number) % 2 == 0, &mut numbers);
-                    history.map_err(|it| defect = Some(it)).ok()
-                });
-                history.ok_or_else(|| defect.unwrap())
-            };
-            let history = find(&stopped).or_else(|defect| {
-                let history = find(order)?;
-                if stopped.len() > order.len() {
-                    *without_stop.entry(defect).or_default() += 1;
-                }
-                Ok(history)
-            });
-            let history = match history {
-                Ok(history) => history,
-                Err(defect) => {
-                    *left_out.entry(defect).or_default() += 1;
-                    continue;
-                }
-            };
-            played += 1;
-            if let Err(Failure { steps, .. }) = try_play(&history) {
-                failures.push(history[..steps].to_vec());
+            let mut numbers = Numbers((index * suite.histories + number) as u64);
+            if !visit(order, &stopped, keeps_up, &mut numbers) {
+                return;
             }
         }
     }
+}
+
+/// Draws up to `TRIES` histories of `order`, calling `on_defect` for each defective one.
+fn find_history(
+    order: &[Action],
+    keeps_up: bool,
+    numbers: &mut Numbers,
+    on_defect: &mut impl FnMut(&[Step], &BTreeSet<Defect>),
+) -> Result<Vec<Step>, Defect> {
+    let mut defect = None;
+    for _ in 0..TRIES {
+        let (history, defects) = some_history(order, keeps_up, numbers);
+        let Some(first) = defects.first().copied() else {
+            return Ok(history);
+        };
+        on_defect(&history, &defects);
+        defect = Some(first);
+    }
+    Err(defect.unwrap())
+}
+
+/// Plays each order in `suite` in some histories, half of which keep up.
+fn play_orders(suite: &Suite) {
+    let mut played = 0;
+    let mut left_out: BTreeMap<Defect, usize> = BTreeMap::new();
+    // Played, but only without the stop at the end.
+    let mut without_stop: BTreeMap<Defect, usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    for_each_case(suite, |order, stopped, keeps_up, numbers| {
+        let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
+        let history = find_history(stopped, keeps_up, numbers, &mut ignore).or_else(|defect| {
+            let history = find_history(order, keeps_up, numbers, &mut ignore)?;
+            if stopped.len() > order.len() {
+                *without_stop.entry(defect).or_default() += 1;
+            }
+            Ok(history)
+        });
+        let history = match history {
+            Ok(history) => history,
+            Err(defect) => {
+                *left_out.entry(defect).or_default() += 1;
+                return true;
+            }
+        };
+        played += 1;
+        if let Err(Failure { steps, .. }) = try_play(&history) {
+            failures.push(history[..steps].to_vec());
+        }
+        true
+    });
     println!("played {played} histories, left out {left_out:?}");
     println!("played only without the stop at the end: {without_stop:?}");
     if let Some(shortest) = failures.iter().min_by_key(|history| history.len()) {
@@ -1105,56 +1156,161 @@ fn play_orders(orders: &[Vec<Action>], histories: usize) {
     assert!(played > left_out, "the known defects leave out too much");
 }
 
-#[test]
-fn every_order_of_three_actions_after_a_start() {
-    play_orders(&every_order(&[Start(Child)], 3), 4);
+fn orders_after_a_start() -> Suite {
+    Suite {
+        orders: every_order(&[Start(Child)], 3),
+        histories: 4,
+    }
 }
 
-#[test]
-fn every_order_of_two_actions_after_two_starts() {
-    play_orders(&every_order(&[Start(Child), Start(Nested)], 2), 8);
+fn orders_after_two_starts() -> Suite {
+    Suite {
+        orders: every_order(&[Start(Child), Start(Nested)], 2),
+        histories: 8,
+    }
 }
 
-#[test]
-fn every_order_of_two_actions_after_three_starts() {
-    play_orders(
-        &every_order(&[Start(Child), Start(Nested), Start(Deep)], 2),
-        4,
-    );
+fn orders_after_three_starts() -> Suite {
+    Suite {
+        orders: every_order(&[Start(Child), Start(Nested), Start(Deep)], 2),
+        histories: 4,
+    }
 }
 
-/// The session's own agent has messaged `nested`, which the adapter then counts as one of its own
-/// Subagents too.
-#[test]
-fn every_order_of_three_actions_after_a_message_to_a_nested_subagent() {
+fn orders_after_a_message_to_a_nested_subagent() -> Suite {
     let first = [Start(Child), Start(Nested), Message(Parent, Nested)];
-    play_orders(&every_order(&first, 3), 1);
+    Suite {
+        orders: every_order(&first, 3),
+        histories: 1,
+    }
 }
 
-/// The interrupt ends the run that such a message was for.
-#[test]
-fn every_order_of_three_actions_after_an_interrupt() {
+fn orders_after_an_interrupt() -> Suite {
     let first = [
         Start(Child),
         Start(Nested),
         Message(Parent, Nested),
         Interrupt,
     ];
-    play_orders(&every_order(&first, 3), 16);
+    Suite {
+        orders: every_order(&first, 3),
+        histories: 16,
+    }
+}
+
+fn orders_of_six_actions() -> Suite {
+    let mut numbers = Numbers(6);
+    let orders = (0..400).map(|_| some_order(6, &mut numbers)).collect();
+    Suite {
+        orders,
+        histories: 2,
+    }
+}
+
+fn orders_of_ten_actions() -> Suite {
+    let mut numbers = Numbers(10);
+    let orders = (0..300).map(|_| some_order(10, &mut numbers)).collect();
+    Suite {
+        orders,
+        histories: 2,
+    }
+}
+
+#[test]
+fn every_order_of_three_actions_after_a_start() {
+    play_orders(&orders_after_a_start());
+}
+
+#[test]
+fn every_order_of_two_actions_after_two_starts() {
+    play_orders(&orders_after_two_starts());
+}
+
+#[test]
+fn every_order_of_two_actions_after_three_starts() {
+    play_orders(&orders_after_three_starts());
+}
+
+/// The session's own agent has messaged `nested`, which the adapter then counts as one of its own
+/// Subagents too.
+#[test]
+fn every_order_of_three_actions_after_a_message_to_a_nested_subagent() {
+    play_orders(&orders_after_a_message_to_a_nested_subagent());
+}
+
+/// The interrupt ends the run that such a message was for.
+#[test]
+fn every_order_of_three_actions_after_an_interrupt() {
+    play_orders(&orders_after_an_interrupt());
 }
 
 #[test]
 fn some_orders_of_six_actions() {
-    let mut numbers = Numbers(6);
-    let orders: Vec<_> = (0..400).map(|_| some_order(6, &mut numbers)).collect();
-    play_orders(&orders, 2);
+    play_orders(&orders_of_six_actions());
 }
 
 #[test]
 fn some_orders_of_ten_actions() {
-    let mut numbers = Numbers(10);
-    let orders: Vec<_> = (0..300).map(|_| some_order(10, &mut numbers)).collect();
-    play_orders(&orders, 2);
+    play_orders(&orders_of_ten_actions());
+}
+
+#[test]
+fn every_defect_reproduces_a_failure() {
+    /// How many sole-defect histories to run through `try_play` per variant before calling it stale.
+    const MAX_SAMPLES: usize = 200;
+    let suites = [
+        orders_after_a_start,
+        orders_after_two_starts,
+        orders_after_three_starts,
+        orders_after_a_message_to_a_nested_subagent,
+        orders_after_an_interrupt,
+        orders_of_six_actions,
+        orders_of_ten_actions,
+    ];
+    let mut reproduced = BTreeSet::new();
+    let mut attempts: BTreeMap<Defect, usize> = BTreeMap::new();
+    for suite in suites {
+        for_each_case(&suite(), |order, stopped, keeps_up, numbers| {
+            let mut record = |history: &[Step], defects: &BTreeSet<Defect>| {
+                if reproduced.len() == Defect::ALL.len() || defects.len() != 1 {
+                    return;
+                }
+                let defect = *defects.first().unwrap();
+                if reproduced.contains(&defect) {
+                    return;
+                }
+                let tried = attempts.entry(defect).or_default();
+                if *tried >= MAX_SAMPLES {
+                    return;
+                }
+                *tried += 1;
+                if try_play(history).is_err() {
+                    reproduced.insert(defect);
+                }
+            };
+            let _ = find_history(stopped, keeps_up, numbers, &mut record)
+                .or_else(|_| find_history(order, keeps_up, numbers, &mut record));
+            reproduced.len() < Defect::ALL.len()
+        });
+        if reproduced.len() == Defect::ALL.len() {
+            break;
+        }
+    }
+    println!("reproduced {reproduced:?}, attempts {attempts:?}");
+    let stale: Vec<_> = Defect::ALL
+        .iter()
+        .copied()
+        .filter(|defect| !reproduced.contains(defect))
+        .map(|defect| {
+            let tried = attempts.get(&defect).copied().unwrap_or(0);
+            format!("{defect:?} (tried {tried} sole-defect histories)")
+        })
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "Defect rules that no longer reproduce a failing history: {}",
+        stale.join(", ")
+    );
 }
 
 #[test]
