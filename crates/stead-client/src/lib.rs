@@ -23,19 +23,23 @@
 //! [`Client::environment_index`] the Environment index's records.
 //!
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
-//! [`local_socket_path`], [`Client::connect_ssh`] a remote one over SSH, and
-//! [`Client::connect_websocket`] one over the network.
-//! [`Client::with_dialer`] takes any other transport, such as the in-memory one the conformance
-//! fixtures use.
+//! [`local_socket_path`], [`Client::connect_ssh`] a remote one over SSH,
+//! [`Client::connect_websocket`] one over the network, and [`Client::connect_environment`] a
+//! remote [`Environment`] from `environments.toml` by trying its [`Route`]s in order with
+//! failover and Environment id pinning.
+//! [`Client::with_dialer`] and [`Client::with_routes`] take any other transport, such as the
+//! in-memory one the conformance fixtures use.
 #![deny(missing_docs)]
 
 mod device_key;
+mod environments;
 mod socket;
 mod ssh;
 mod uuid;
 mod websocket;
 
-use std::io::{self, Read, Write};
+use std::ffi::OsString;
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -54,6 +58,9 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Items, ThreadId};
 
 pub use device_key::{DeviceKeyStore, FileDeviceKeyStore, InMemoryDeviceKeyStore, device_key_path};
+pub use environments::{
+    Environment, EnvironmentConnectError, Environments, EnvironmentsError, Route, environments_path,
+};
 pub use socket::local_socket_path;
 pub use ssh::SshRoute;
 pub use stead_protocol::client::{ClientAuth, ClientConfig, ClientEvent, RequestId};
@@ -220,9 +227,46 @@ impl Retry {
     }
 }
 
+/// How long one Route attempt has to complete the handshake when [`Client::connect_environment`]
+/// has more than one Route to try before failing over to the next Route.
+///
+/// This is longer than one WebSocket address's 10 s TCP connect timeout (so dual-stack address
+/// fallback still gets a turn) and much shorter than [`keepalive::DEAD_AFTER`] (45 s).
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How long a dropped client may take to send what it has queued, before it closes the connection
 /// all the same.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// One Route that [`Client::with_routes`] can dial.
+pub struct RouteDialer {
+    label: String,
+    auth: Option<ClientAuth>,
+    dial: Box<dyn FnMut() -> io::Result<Connection> + Send>,
+}
+
+impl RouteDialer {
+    /// A Route named `label` (shown in failure reasons when multiple Routes fail) opened by
+    /// `dial`. Uses the [`ClientConfig`]'s own [`ClientAuth`] unless
+    /// [`with_auth`](Self::with_auth) overrides it.
+    pub fn new(
+        label: impl Into<String>,
+        dial: impl FnMut() -> io::Result<Connection> + Send + 'static,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            auth: None,
+            dial: Box::new(dial),
+        }
+    }
+
+    /// Overrides the [`ClientAuth`] sent in `hello` over this Route.
+    #[must_use]
+    pub fn with_auth(mut self, auth: ClientAuth) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+}
 
 /// A client that keeps one Steady connection up, and gives the app one stream of
 /// [`ClientEvent`]s. Dropping it closes the connection, after what is queued for it has gone out
@@ -285,6 +329,102 @@ impl Client {
         Self::with_dialer(config, Backoff::default(), move || Ok(route.connect()))
     }
 
+    /// A client of a remote [`Environment`], trying its [`Route`]s in order with failover and
+    /// pinning [`Environment::environment_id`].
+    ///
+    /// SSH Routes authenticate with [`ClientAuth::Local`], and WebSocket Routes authenticate with
+    /// [`ClientAuth::Device`] using [`Environment::device_id`] and `signer` (falling back to any
+    /// signer carried by `config.auth`). A signer is required only when `environment` has a
+    /// WebSocket Route.
+    ///
+    /// When `environment` has more than one Route, each handshake attempt is bounded by
+    /// [`DEFAULT_HANDSHAKE_TIMEOUT`] so a hung Route fails over promptly.
+    pub fn connect_environment(
+        config: ClientConfig,
+        environment: &Environment,
+        signer: Option<Arc<dyn DeviceSigner>>,
+    ) -> Result<Self, EnvironmentConnectError> {
+        let handshake_timeout = (environment.routes.len() > 1).then_some(DEFAULT_HANDSHAKE_TIMEOUT);
+        Self::connect_environment_with(
+            config,
+            environment,
+            signer,
+            Backoff::default(),
+            handshake_timeout,
+        )
+    }
+
+    /// Like [`connect_environment`](Self::connect_environment), with custom reconnect `backoff`
+    /// and per-attempt `handshake_timeout`.
+    pub fn connect_environment_with(
+        config: ClientConfig,
+        environment: &Environment,
+        signer: Option<Arc<dyn DeviceSigner>>,
+        backoff: Backoff,
+        handshake_timeout: Option<Duration>,
+    ) -> Result<Self, EnvironmentConnectError> {
+        if environment.routes.is_empty() {
+            return Err(EnvironmentConnectError::NoRoutes);
+        }
+        for route in &environment.routes {
+            route
+                .validate_config()
+                .map_err(EnvironmentConnectError::InvalidRoute)?;
+        }
+        let has_websocket = environment
+            .routes
+            .iter()
+            .any(|route| matches!(route, Route::WebSocket(_)));
+        let device_auth = if has_websocket {
+            let device_id = environment
+                .device_id
+                .ok_or(EnvironmentConnectError::MissingDeviceId)?;
+            let signer = signer
+                .or_else(|| match &config.auth {
+                    ClientAuth::Device { signer, .. } => Some(Arc::clone(signer)),
+                    ClientAuth::Local => None,
+                })
+                .ok_or(EnvironmentConnectError::MissingDeviceSigner)?;
+            Some((device_id, signer))
+        } else {
+            None
+        };
+
+        let build = config.build.clone();
+        let mut dialers = Vec::with_capacity(environment.routes.len());
+        for route in &environment.routes {
+            let label = route.label();
+            let dialer = match route {
+                Route::Ssh(ssh) => {
+                    let ssh = ssh.clone();
+                    let build = build.clone();
+                    RouteDialer::new(label, move || ssh.connect(&build))
+                        .with_auth(ClientAuth::Local)
+                }
+                Route::WebSocket(ws) => {
+                    let ws = ws.clone();
+                    let (device_id, signer) = device_auth
+                        .as_ref()
+                        .expect("validated above for WebSocket Routes");
+                    RouteDialer::new(label, move || Ok(ws.connect())).with_auth(
+                        ClientAuth::Device {
+                            device_id: *device_id,
+                            signer: Arc::clone(signer),
+                        },
+                    )
+                }
+            };
+            dialers.push(dialer);
+        }
+        let config = config.with_pinned_environment_id(environment.environment_id);
+        Ok(Self::with_routes(
+            config,
+            backoff,
+            handshake_timeout,
+            dialers,
+        ))
+    }
+
     /// A client that opens each connection with `dial`, and waits between attempts as
     /// `backoff` says. It starts connecting at once.
     pub fn with_dialer(
@@ -292,6 +432,28 @@ impl Client {
         backoff: Backoff,
         dial: impl FnMut() -> io::Result<Connection> + Send + 'static,
     ) -> Self {
+        Self::with_routes(config, backoff, None, vec![RouteDialer::new("", dial)])
+    }
+
+    /// A client that tries `routes` in order with failover, waiting between full passes as
+    /// `backoff` says.
+    ///
+    /// When `handshake_timeout` is `Some`, a Route attempt that has not completed the handshake
+    /// within that duration is closed and treated as a transient failure so failover moves on.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `routes` is empty.
+    pub fn with_routes(
+        config: ClientConfig,
+        backoff: Backoff,
+        handshake_timeout: Option<Duration>,
+        routes: Vec<RouteDialer>,
+    ) -> Self {
+        assert!(
+            !routes.is_empty(),
+            "Client::with_routes requires at least one Route"
+        );
         let (inputs, inbox) = mpsc::channel();
         let (events_tx, events) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -304,9 +466,13 @@ impl Client {
             shared: Arc::clone(&shared),
             inbox,
             events: events_tx,
-            dial: Box::new(dial),
+            routes: routes.into_iter().map(RouteState::new).collect(),
+            current_route: 0,
+            next_route: 0,
             retry: Retry::new(backoff),
             next_dial: Instant::now(),
+            handshake_timeout,
+            handshake_deadline: None,
             generation: 0,
             live: None,
         };
@@ -466,6 +632,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Resolves an XDG-placed file (`$STEAD_HOME/<subdir>/<file>`, `$<xdg_var>/stead/<file>`, or
+/// `$HOME/<home_rel>/stead/<file>`). A variable that is set but empty counts as unset.
+pub(crate) fn xdg_file_path(
+    var: impl Fn(&str) -> Option<OsString>,
+    stead_home_subdir: &str,
+    xdg_var: &str,
+    home_rel: &str,
+    file_name: &str,
+) -> io::Result<PathBuf> {
+    let var = |name: &str| {
+        var(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(stead_home) = var("STEAD_HOME") {
+        return Ok(stead_home.join(stead_home_subdir).join(file_name));
+    }
+    if let Some(xdg_dir) = var(xdg_var) {
+        return Ok(xdg_dir.join("stead").join(file_name));
+    }
+    if let Some(home) = var("HOME") {
+        return Ok(home.join(home_rel).join("stead").join(file_name));
+    }
+    Err(io::Error::new(
+        ErrorKind::NotFound,
+        format!("neither {xdg_var} nor HOME is set"),
+    ))
+}
+
 /// The connection the background thread has open.
 struct Live {
     writer: Box<dyn Write + Send>,
@@ -516,14 +711,35 @@ impl Live {
     }
 }
 
+/// One Route owned by [`Worker`] and whether a permanent failure has eliminated it.
+struct RouteState {
+    dialer: RouteDialer,
+    final_failure: Option<String>,
+}
+
+impl RouteState {
+    fn new(dialer: RouteDialer) -> Self {
+        Self {
+            dialer,
+            final_failure: None,
+        }
+    }
+}
+
 /// The background thread: it owns the transport, and feeds the session.
 struct Worker {
     shared: Arc<Shared>,
     inbox: Receiver<Input>,
     events: Sender<ClientEvent>,
-    dial: Box<dyn FnMut() -> io::Result<Connection> + Send>,
+    routes: Vec<RouteState>,
+    /// Index of the Route currently being attempted or open.
+    current_route: usize,
+    /// Index where the next attempt in the current failover pass starts.
+    next_route: usize,
     retry: Retry,
     next_dial: Instant,
+    handshake_timeout: Option<Duration>,
+    handshake_deadline: Option<Instant>,
     /// The current connection's generation, so that input from an old one is ignored.
     generation: u64,
     live: Option<Live>,
@@ -532,6 +748,13 @@ struct Worker {
 impl Worker {
     fn run(mut self) {
         loop {
+            // Drain session outputs from the previous input before checking timers or dialing, so
+            // a frame that arrived right at `handshake_deadline` (such as `Welcome` or a
+            // mismatched `ServerHello`) is always applied to the Route that received it.
+            self.do_outputs();
+            if self.next_handshake_timeout() == Some(Duration::ZERO) {
+                self.lose_connection();
+            }
             if self.wants_connection() {
                 self.try_dial();
             }
@@ -544,7 +767,11 @@ impl Worker {
                 self.wants_connection()
                     .then(|| self.next_dial.saturating_duration_since(Instant::now()))
             };
-            let input = match self.next_ping().or_else(next_dial) {
+            let wait = self
+                .next_ping()
+                .or_else(|| self.next_handshake_timeout())
+                .or_else(next_dial);
+            let input = match wait {
                 Some(wait) => match self.inbox.recv_timeout(wait) {
                     Ok(input) => input,
                     Err(RecvTimeoutError::Timeout) => continue,
@@ -577,8 +804,7 @@ impl Worker {
                     self.lose_connection();
                 }
                 Input::Unreachable(generation, reason) if generation == self.generation => {
-                    self.close_connection();
-                    lock(&self.shared.session).unreachable(reason);
+                    self.fail_current_route_permanently(reason);
                 }
                 Input::Frame(..)
                 | Input::Reply(..)
@@ -594,9 +820,20 @@ impl Worker {
     }
 
     /// Whether the client has no connection and should get one: it does unless the server
-    /// refused it or can't be reached.
+    /// refused it or no viable Route remains.
     fn wants_connection(&self) -> bool {
-        self.live.is_none() && !lock(&self.shared.session).is_stopped()
+        self.live.is_none()
+            && !lock(&self.shared.session).is_stopped()
+            && self.first_viable_from(0).is_some()
+    }
+
+    /// The first Route at or after `start` that has not failed permanently.
+    fn first_viable_from(&self, start: usize) -> Option<usize> {
+        self.routes
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find_map(|(index, route)| route.final_failure.is_none().then_some(index))
     }
 
     /// How long until a ping is due, or `None` while the connection isn't open.
@@ -607,12 +844,29 @@ impl Worker {
             .then(|| live.ping_after.saturating_sub(live.last_sent.elapsed()))
     }
 
+    /// How long until the current handshake attempt times out, or `None` when not handshaking or
+    /// when no handshake timeout is configured.
+    fn next_handshake_timeout(&self) -> Option<Duration> {
+        let deadline = self.handshake_deadline?;
+        let open = lock(&self.shared.session).is_open();
+        (self.live.is_some() && !open).then(|| deadline.saturating_duration_since(Instant::now()))
+    }
+
     fn try_dial(&mut self) {
         let now = Instant::now();
         if now < self.next_dial {
             return;
         }
-        match (self.dial)() {
+        let Some(route_index) = self
+            .first_viable_from(self.next_route)
+            .or_else(|| self.first_viable_from(0))
+        else {
+            return;
+        };
+        self.current_route = route_index;
+        self.next_route = route_index + 1;
+        let dial_result = (self.routes[route_index].dialer.dial)();
+        match dial_result {
             Ok(connection) => {
                 let generation = self.generation;
                 let inputs = self.shared.inputs.clone();
@@ -648,15 +902,36 @@ impl Worker {
                     last_sent: Instant::now(),
                     _watched: watched,
                 });
-                lock(&self.shared.session).connected();
+                self.handshake_deadline = self
+                    .handshake_timeout
+                    .map(|timeout| Instant::now() + timeout);
+                let auth = self.routes[route_index].dialer.auth.clone();
+                let mut session = lock(&self.shared.session);
+                match auth {
+                    Some(auth) => session.connected_with_auth(auth),
+                    None => session.connected(),
+                }
             }
-            Err(_) => self.next_dial = now + self.retry.next_wait(),
+            Err(_) => self.advance_after_transient_failure(now),
+        }
+    }
+
+    /// Advances failover after a transient failure before `welcome`: immediately tries the next
+    /// viable Route in this pass, or waits backoff before starting a new pass from the first.
+    fn advance_after_transient_failure(&mut self, now: Instant) {
+        if let Some(next) = self.first_viable_from(self.next_route) {
+            self.next_route = next;
+            self.next_dial = now;
+        } else if let Some(first) = self.first_viable_from(0) {
+            self.next_route = first;
+            self.next_dial = now + self.retry.next_wait();
         }
     }
 
     /// Closes the connection, if one is open. Input its reader sends from here on, such as
     /// the end of file the close causes, belongs to an old generation and is ignored.
     fn close_connection(&mut self) {
+        self.handshake_deadline = None;
         if let Some(live) = self.live.take() {
             live.close();
         }
@@ -665,11 +940,69 @@ impl Worker {
         self.generation += 1;
     }
 
-    /// The connection is gone: tell the session, and dial again after the backoff.
+    /// The connection is gone: tell the session, and either fail over immediately (if it dropped
+    /// before `welcome`) or start a fresh pass from the first viable Route after backoff.
     fn lose_connection(&mut self) {
+        let was_open = lock(&self.shared.session).is_open();
         self.close_connection();
         lock(&self.shared.session).disconnected();
-        self.next_dial = Instant::now() + self.retry.next_wait();
+        let now = Instant::now();
+        if was_open {
+            self.next_route = self.first_viable_from(0).unwrap_or(0);
+            self.next_dial = now + self.retry.next_wait();
+        } else {
+            self.advance_after_transient_failure(now);
+        }
+    }
+
+    /// Eliminates the current Route permanently and moves on to the next viable Route, stopping
+    /// the session with [`ClientEvent::Unreachable`] only once no viable Route remains.
+    fn fail_current_route_permanently(&mut self, reason: String) {
+        let was_open = lock(&self.shared.session).is_open();
+        self.close_connection();
+        lock(&self.shared.session).disconnected();
+        self.routes[self.current_route].final_failure = Some(reason);
+        if self.first_viable_from(0).is_none() {
+            let combined = self.combined_failure_reason();
+            lock(&self.shared.session).unreachable(combined);
+            return;
+        }
+        let now = Instant::now();
+        if was_open {
+            self.next_route = self.first_viable_from(0).unwrap_or(0);
+            self.next_dial = now;
+        } else {
+            self.advance_after_transient_failure(now);
+        }
+    }
+
+    fn combined_failure_reason(&self) -> String {
+        if let [only] = self.routes.as_slice() {
+            return only
+                .final_failure
+                .clone()
+                .unwrap_or_else(|| "no Route could reach the Environment".to_owned());
+        }
+        let mut out = String::from("no Route could reach the Environment:");
+        for route in &self.routes {
+            let Some(reason) = &route.final_failure else {
+                continue;
+            };
+            out.push_str("\n- ");
+            if !route.dialer.label.is_empty() {
+                out.push_str(&route.dialer.label);
+                out.push_str(": ");
+            }
+            let mut lines = reason.lines();
+            if let Some(first) = lines.next() {
+                out.push_str(first);
+            }
+            for line in lines {
+                out.push_str("\n  ");
+                out.push_str(line);
+            }
+        }
+        out
     }
 
     /// Does everything the session asks, in order: sends frames, closes, and passes events
@@ -690,11 +1023,26 @@ impl Worker {
                         self.lose_connection();
                     }
                 }
-                // The session closes only when the server refused it, so it won't reconnect.
+                // The session closes when the server refused it, or when a pinned Environment id
+                // didn't match.
                 Output::Close => self.close_connection(),
+                Output::EnvironmentMismatch { expected, actual } => {
+                    let reason = if self.routes.len() == 1
+                        && !self.routes[self.current_route].dialer.label.is_empty()
+                    {
+                        format!(
+                            "{}: reached Environment {actual}, expected {expected}",
+                            self.routes[self.current_route].dialer.label
+                        )
+                    } else {
+                        format!("reached Environment {actual}, expected {expected}")
+                    };
+                    self.fail_current_route_permanently(reason);
+                }
                 Output::Event(event) => {
                     if matches!(event, ClientEvent::Connected { .. }) {
                         self.retry.reset();
+                        self.handshake_deadline = None;
                     }
                     // The app may have stopped listening; the client carries on regardless.
                     let _ = self.events.send(event);

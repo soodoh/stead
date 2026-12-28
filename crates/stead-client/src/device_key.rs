@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use stead_protocol::handshake::{DeviceSigner, Ed25519SigningKey};
 use zeroize::Zeroizing;
 
-use crate::lock;
+use crate::{lock, xdg_file_path};
 
 /// The Device key's file name inside the data directory.
 const DEVICE_KEY_NAME: &str = "device.key";
@@ -35,27 +35,13 @@ pub fn device_key_path() -> io::Result<PathBuf> {
 }
 
 fn device_key_path_from(var: impl Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
-    let var = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(stead_home) = var("STEAD_HOME") {
-        return Ok(stead_home.join("data").join(DEVICE_KEY_NAME));
-    }
-    if let Some(data_home) = var("XDG_DATA_HOME") {
-        return Ok(data_home.join("stead").join(DEVICE_KEY_NAME));
-    }
-    if let Some(home) = var("HOME") {
-        return Ok(home
-            .join(".local/share")
-            .join("stead")
-            .join(DEVICE_KEY_NAME));
-    }
-    Err(io::Error::new(
-        ErrorKind::NotFound,
-        "neither XDG_DATA_HOME nor HOME is set",
-    ))
+    xdg_file_path(
+        var,
+        "data",
+        "XDG_DATA_HOME",
+        ".local/share",
+        DEVICE_KEY_NAME,
+    )
 }
 
 /// Persistent storage for this install's single Ed25519 Device key.
