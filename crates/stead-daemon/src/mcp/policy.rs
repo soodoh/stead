@@ -35,6 +35,17 @@ pub enum ToolVisibility {
     UserOnly,
 }
 
+impl ToolVisibility {
+    /// Whether a Thread of `origin` is listed and permitted to call a tool with this visibility.
+    pub fn allows(self, origin: ThreadOrigin) -> bool {
+        match self {
+            Self::All => true,
+            Self::WorkflowOnly => origin == ThreadOrigin::Workflow,
+            Self::UserOnly => origin == ThreadOrigin::User,
+        }
+    }
+}
+
 /// Who started the calling Thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -236,30 +247,24 @@ pub fn evaluate(request: &PolicyRequest) -> PolicyDecision {
         };
     }
 
-    match (request.visibility, request.caller.origin) {
-        (ToolVisibility::All, _)
-        | (ToolVisibility::WorkflowOnly, ThreadOrigin::Workflow)
-        | (ToolVisibility::UserOnly, ThreadOrigin::User) => {}
-        (ToolVisibility::WorkflowOnly, _) => {
-            return PolicyDecision::Refuse {
-                code: RefusalCode::ToolNotAvailableForThread,
-                reason: format!(
-                    "`{}` is only available to Threads started by a workflow",
-                    request.tool_name
-                ),
-            };
-        }
-        (ToolVisibility::UserOnly, _) => {
-            return PolicyDecision::Refuse {
-                code: RefusalCode::ToolNotAvailableForThread,
-                reason: format!(
-                    "`{}` is only available to Threads started by the user; Delegated threads \
-                     and workflow steps return their final reply or submitted output to their \
-                     parent",
-                    request.tool_name
-                ),
-            };
-        }
+    if !request.visibility.allows(request.caller.origin) {
+        let reason = match request.visibility {
+            ToolVisibility::All => unreachable!("ToolVisibility::All allows every ThreadOrigin"),
+            ToolVisibility::WorkflowOnly => format!(
+                "`{}` is only available to Threads started by a workflow",
+                request.tool_name
+            ),
+            ToolVisibility::UserOnly => format!(
+                "`{}` is only available to Threads started by the user; Delegated threads \
+                 and workflow steps return their final reply or submitted output to their \
+                 parent",
+                request.tool_name
+            ),
+        };
+        return PolicyDecision::Refuse {
+            code: RefusalCode::ToolNotAvailableForThread,
+            reason,
+        };
     }
 
     match request.kind {

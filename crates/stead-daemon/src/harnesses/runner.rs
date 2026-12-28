@@ -25,7 +25,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -51,10 +51,11 @@ use super::{Context, incompatible, launch};
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
 use crate::database::{
-    WriteTx, harness_sessions, holders, open_requests, outbox, threads, worktrees,
+    WriteTx, harness_sessions, holders, open_requests, outbox, projects, threads, worktrees,
 };
-use crate::mcp::link::{ShimMessage, decode_shim_frame, encode_server_frame};
+use crate::mcp::link::{ServerMessage, ShimMessage, decode_shim_frame, encode_server_frame};
 use crate::mcp::policy::{CallerContext, ThreadOrigin};
+use crate::mcp::result::ToolResult;
 use crate::mcp::tools::ProfileSummary;
 use crate::mcp::{CallServices, IncomingCall};
 use crate::profile::Profiles;
@@ -86,6 +87,9 @@ const AGY_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How often an open Antigravity session with no tracked Subagents yet checks
 /// `conversation_summaries.db` for newly attached children.
 const AGY_DISCOVER_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Maximum number of concurrent MCP tool call worker threads per Thread runner.
+const MAX_INFLIGHT_MCP_CALLS: usize = 32;
 
 /// Held by each runner that recovers a holder when Steady starts, until it has caught up with
 /// what the holder had spooled, or has recorded that the holder is lost.
@@ -425,14 +429,27 @@ impl Runner {
         progress: &mut Progress,
     ) -> Result<Attempt, Error> {
         let database = &self.context.database;
-        let mut mcp_workers = JoinOnDrop::default();
-        let thread_origin = database
-            .read(|connection| threads::get(connection, &self.thread_id))?
-            .map(|thread| ThreadOrigin::from_parent(thread.parent.as_deref()));
+        let mut mcp_workers = JoinOnDrop::new();
+        let thread_info = database.read(|connection| {
+            let Some(thread) = threads::get(connection, &self.thread_id)? else {
+                return Ok(None);
+            };
+            let project_path = thread
+                .project_id
+                .as_ref()
+                .map(|id| projects::get(connection, id))
+                .transpose()?
+                .flatten()
+                .map(|project| project.path);
+            Ok(Some((
+                ThreadOrigin::from_parent(thread.parent.as_deref()),
+                project_path,
+            )))
+        })?;
         let mut last_tools_cache = Vec::new();
         self.settings_dirty.swap(false, Ordering::AcqRel);
-        if let Some(origin) = thread_origin
-            && let Some(encoded) = self.encode_tools_cache(origin)
+        if let Some((origin, project_path)) = &thread_info
+            && let Some(encoded) = self.encode_tools_cache(*origin, project_path.as_deref())
         {
             let _ = writer.broadcast_link(&encoded);
             last_tools_cache = encoded;
@@ -465,8 +482,8 @@ impl Runner {
             if self.settings_dirty.swap(false, Ordering::AcqRel)
                 && !arrived.exited
                 && process.ending.is_none()
-                && let Some(origin) = thread_origin
-                && let Some(next) = self.encode_tools_cache(origin)
+                && let Some((origin, project_path)) = &thread_info
+                && let Some(next) = self.encode_tools_cache(*origin, project_path.as_deref())
                 && next != last_tools_cache
             {
                 let _ = writer.broadcast_link(&next);
@@ -715,6 +732,10 @@ impl Runner {
         for input in &batch.inputs {
             send(writer, input);
         }
+        // Link frames are dispatched only after the batch commits and its cursor is acknowledged so
+        // non-idempotent tools (`delegate_task`, `send_to_user`, `request_secret`) run at most once
+        // per spooled record. If Steady crashes mid-handler, the shim's deadline timeout reports
+        // that the call won't run again unless Steady had already started it (ADR 0012).
         for (link, bytes) in batch.link_frames {
             self.dispatch_link_frame(link, bytes, writer, mcp_workers);
         }
@@ -725,8 +746,13 @@ impl Runner {
         Ok(IngestOutcome::Committed)
     }
 
-    fn encode_tools_cache(&self, origin: ThreadOrigin) -> Option<Vec<u8>> {
-        let profiles = ProfileSummary::from_profiles(&self.context.profiles.current());
+    fn encode_tools_cache(
+        &self,
+        origin: ThreadOrigin,
+        project_path: Option<&str>,
+    ) -> Option<Vec<u8>> {
+        let profiles =
+            ProfileSummary::from_profiles_for(&self.context.profiles.current(), project_path);
         let cache = self.context.mcp.tools_cache(origin, &profiles);
         match encode_server_frame(&cache) {
             Ok(bytes) => Some(bytes),
@@ -753,13 +779,24 @@ impl Runner {
             }
         };
         let ShimMessage::ToolsCall { deadline, request } = message;
+        let Some(slot) = workers.try_acquire_slot() else {
+            send_tool_error_reply(
+                writer,
+                link,
+                &request,
+                "Too many concurrent MCP calls in flight; try again.",
+            );
+            return;
+        };
         let context = Arc::clone(&self.context);
         let thread_id = self.thread_id.clone();
-        let writer = writer.clone();
-        let stopping = Arc::clone(&self.stopping);
+        let reply_writer = writer.clone();
+        let stopping = workers.stopping();
+        let spawn_request = request.clone();
         let handle = thread::Builder::new()
             .name("steady-mcp-call".to_owned())
             .spawn(move || {
+                let _slot = slot;
                 let services = CallServices {
                     database: Arc::clone(&context.database),
                     clock: Arc::clone(&context.clock),
@@ -799,7 +836,7 @@ impl Runner {
                 );
                 match encode_server_frame(&reply) {
                     Ok(encoded) => {
-                        if let Err(error) = writer.reply_link(link, &encoded) {
+                        if let Err(error) = reply_writer.reply_link(link, &encoded) {
                             tracing::debug!(%thread_id, link, %error, "cannot send MCP reply to holder");
                         }
                     }
@@ -812,6 +849,12 @@ impl Runner {
             Ok(handle) => workers.push(handle),
             Err(error) => {
                 tracing::error!(thread_id = %self.thread_id, link, %error, "cannot spawn MCP call worker");
+                send_tool_error_reply(
+                    writer,
+                    link,
+                    &spawn_request,
+                    "Steady could not start a worker for this MCP call.",
+                );
             }
         }
     }
@@ -1008,23 +1051,81 @@ impl AgyPollSchedule {
     }
 }
 
-/// Tracks spawned MCP call worker threads for one runner connection and joins them on drop.
-#[derive(Default)]
-struct JoinOnDrop(Vec<JoinHandle<()>>);
+/// Sends an immediate MCP tool error reply for `request`'s JSON-RPC `id` when Steady cannot
+/// dispatch a worker thread for it.
+fn send_tool_error_reply(
+    writer: &HolderWriter,
+    link: LinkId,
+    request: &serde_json::Value,
+    reason: &str,
+) {
+    let Some(id) = request.get("id").cloned() else {
+        return;
+    };
+    let reply = ServerMessage::ToolsCallResponse {
+        response: serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": ToolResult::error(reason).to_json(),
+        }),
+    };
+    if let Ok(encoded) = encode_server_frame(&reply) {
+        let _ = writer.reply_link(link, &encoded);
+    }
+}
+
+/// Releases one in-flight MCP worker slot when the worker finishes or fails to spawn.
+struct InflightSlot(Arc<AtomicUsize>);
+
+impl Drop for InflightSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Tracks spawned MCP call worker threads for one runner connection, signals cancellation to
+/// in-flight workers on disconnect or shutdown, and joins them on drop.
+struct JoinOnDrop {
+    handles: Vec<JoinHandle<()>>,
+    inflight: Arc<AtomicUsize>,
+    attempt_stopping: Arc<AtomicBool>,
+}
 
 impl JoinOnDrop {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+            inflight: Arc::new(AtomicUsize::new(0)),
+            attempt_stopping: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn stopping(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.attempt_stopping)
+    }
+
+    fn try_acquire_slot(&self) -> Option<InflightSlot> {
+        self.inflight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_INFLIGHT_MCP_CALLS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| InflightSlot(Arc::clone(&self.inflight)))
+    }
+
     fn prune(&mut self) {
-        self.0.retain(|handle| !handle.is_finished());
+        self.handles.retain(|handle| !handle.is_finished());
     }
 
     fn push(&mut self, handle: JoinHandle<()>) {
-        self.0.push(handle);
+        self.handles.push(handle);
     }
 }
 
 impl Drop for JoinOnDrop {
     fn drop(&mut self) {
-        for handle in std::mem::take(&mut self.0) {
+        self.attempt_stopping.store(true, Ordering::SeqCst);
+        for handle in std::mem::take(&mut self.handles) {
             let _ = handle.join();
         }
     }

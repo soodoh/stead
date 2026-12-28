@@ -93,11 +93,7 @@ struct OutgoingEnvelope<'a, T> {
 
 /// Encodes a [`ShimMessage`] into versioned link-frame bytes.
 pub fn encode_shim_frame(message: &ShimMessage) -> Result<Vec<u8>, LinkFrameError> {
-    serde_json::to_vec(&OutgoingEnvelope {
-        version: LINK_FRAME_VERSION,
-        body: message,
-    })
-    .map_err(|err| LinkFrameError::InvalidFrame(err.to_string()))
+    encode_versioned(message)
 }
 
 /// Decodes versioned link-frame bytes into a [`ShimMessage`].
@@ -107,16 +103,20 @@ pub fn decode_shim_frame(bytes: &[u8]) -> Result<ShimMessage, LinkFrameError> {
 
 /// Encodes a [`ServerMessage`] into versioned link-frame bytes.
 pub fn encode_server_frame(message: &ServerMessage) -> Result<Vec<u8>, LinkFrameError> {
-    serde_json::to_vec(&OutgoingEnvelope {
-        version: LINK_FRAME_VERSION,
-        body: message,
-    })
-    .map_err(|err| LinkFrameError::InvalidFrame(err.to_string()))
+    encode_versioned(message)
 }
 
 /// Decodes versioned link-frame bytes into a [`ServerMessage`].
 pub fn decode_server_frame(bytes: &[u8]) -> Result<ServerMessage, LinkFrameError> {
     decode_versioned(bytes)
+}
+
+fn encode_versioned<T: Serialize>(message: &T) -> Result<Vec<u8>, LinkFrameError> {
+    serde_json::to_vec(&OutgoingEnvelope {
+        version: LINK_FRAME_VERSION,
+        body: message,
+    })
+    .map_err(|err| LinkFrameError::InvalidFrame(err.to_string()))
 }
 
 fn decode_versioned<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, LinkFrameError> {

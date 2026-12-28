@@ -461,11 +461,13 @@ fn tool_descriptions_stay_under_4096_chars_and_oversized_descriptions_fail_valid
     let profiles = longest_fixture_profiles();
     assert_eq!(registry.validate_descriptions(&profiles), Ok(()));
 
-    // Even with 200 profiles, delegate_task keeps its guidance first, stays <= 4,096 chars, and
-    // names the CLI command that lists the rest.
+    // Even with 200 profiles (including non-ASCII and JSON-escaped characters), delegate_task
+    // keeps its guidance first, stays <= 4,096 chars, names the CLI command that lists the rest,
+    // and the whole serialized `tools/list` still stays within the 8 KB budget for every Thread
+    // kind.
     let many_profiles: Vec<ProfileSummary> = (0..200)
         .map(|i| ProfileSummary {
-            slug: format!("custom-profile-slug-{i:03}"),
+            slug: format!("custom-profile-\"slug\"-🦀-{i:03}"),
             harness: "claude".to_owned(),
             default_model: Some("claude-opus-4-6-enterprise".to_owned()),
             default_effort: Some("high".to_owned()),
@@ -483,12 +485,35 @@ fn tool_descriptions_stay_under_4096_chars_and_oversized_descriptions_fail_valid
     );
     assert!(delegate_desc.ends_with(&format!("More profiles: run `{PROFILES_CLI_COMMAND}`.")));
     let first_profile_pos = delegate_desc
-        .find("custom-profile-slug-000")
+        .find("custom-profile-")
         .expect("at least one profile listed");
     assert!(
         first_profile_pos > 40,
         "guidance must come before the profile list"
     );
+    for origin in [
+        ThreadOrigin::User,
+        ThreadOrigin::Workflow,
+        ThreadOrigin::Delegated,
+    ] {
+        let list = registry.tools_list_result(origin, &many_profiles);
+        let bytes = serde_json::to_vec(&list).unwrap();
+        assert!(
+            bytes.len() <= MAX_TOOLS_LIST_BYTES,
+            "oversized-profile tools/list for {origin:?} was {} bytes (limit {MAX_TOOLS_LIST_BYTES})",
+            bytes.len()
+        );
+        let listed_desc = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "delegate_task")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(listed_desc.chars().count() <= MAX_DESCRIPTION_CHARS);
+        assert!(listed_desc.ends_with(&format!("More profiles: run `{PROFILES_CLI_COMMAND}`.")));
+    }
 
     // Registering a tool whose description passes 4,096 characters fails validation.
     let too_long = "a".repeat(MAX_DESCRIPTION_CHARS + 1);

@@ -47,8 +47,9 @@ pub struct ToolAnnotations {
     pub open_world_hint: bool,
 }
 
-/// Computes a tool's description from the currently available Harness profiles.
-pub type DescriptionBuilder = Arc<dyn Fn(&[ProfileSummary]) -> String + Send + Sync>;
+/// Computes a tool's description from the currently available Harness profiles within a JSON
+/// string byte budget (counting the enclosing quotes and JSON escapes).
+pub type DescriptionBuilder = Arc<dyn Fn(&[ProfileSummary], usize) -> String + Send + Sync>;
 
 /// Static or profile-dependent description for a tool.
 #[derive(Clone)]
@@ -127,31 +128,39 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
-    /// Renders this tool's description for the given available `profiles`.
+    /// Renders this tool's description for the given available `profiles` without a narrower
+    /// list-wide JSON byte budget.
     pub fn render_description(&self, profiles: &[ProfileSummary]) -> String {
+        self.render_description_within(profiles, usize::MAX)
+    }
+
+    /// Renders this tool's description for `profiles`, keeping its JSON-encoded representation
+    /// within `max_json_bytes` when the description is dynamic.
+    pub fn render_description_within(
+        &self,
+        profiles: &[ProfileSummary],
+        max_json_bytes: usize,
+    ) -> String {
         match &self.description {
             DescriptionSource::Static(text) => text.clone(),
-            DescriptionSource::Dynamic(build) => build(profiles),
+            DescriptionSource::Dynamic(build) => build(profiles, max_json_bytes),
         }
     }
 
     /// Whether a Thread of `origin` should see this tool in `tools/list`.
     pub fn is_visible_to(&self, origin: ThreadOrigin) -> bool {
-        match self.visibility {
-            ToolVisibility::All => true,
-            ToolVisibility::WorkflowOnly => origin == ThreadOrigin::Workflow,
-            ToolVisibility::UserOnly => origin == ThreadOrigin::User,
-        }
+        self.visibility.allows(origin)
     }
 
     /// Serializes this definition into an MCP `Tool` JSON object.
     pub fn to_mcp_tool(&self, profiles: &[ProfileSummary]) -> Value {
+        self.to_mcp_tool_with_description(self.render_description(profiles))
+    }
+
+    fn to_mcp_tool_with_description(&self, description: String) -> Value {
         let mut tool = Map::new();
         tool.insert("name".to_owned(), Value::String(self.name.clone()));
-        tool.insert(
-            "description".to_owned(),
-            Value::String(self.render_description(profiles)),
-        );
+        tool.insert("description".to_owned(), Value::String(description));
         tool.insert("inputSchema".to_owned(), self.input_schema.clone());
         tool.insert(
             "annotations".to_owned(),
@@ -229,12 +238,47 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// Builds the MCP `Tool` entries visible to a Thread of `origin` for the given `profiles`.
+    /// Builds the MCP `Tool` entries visible to a Thread of `origin` for the given `profiles`,
+    /// budgeting dynamic descriptions so the serialized `tools/list` stays within
+    /// [`MAX_TOOLS_LIST_BYTES`].
     pub fn tools_for(&self, origin: ThreadOrigin, profiles: &[ProfileSummary]) -> Vec<Value> {
-        self.tools
+        let visible: Vec<&ToolDefinition> = self
+            .tools
             .iter()
             .filter(|tool| tool.is_visible_to(origin))
-            .map(|tool| tool.to_mcp_tool(profiles))
+            .collect();
+        let dynamic_count = visible
+            .iter()
+            .filter(|tool| matches!(tool.description, DescriptionSource::Dynamic(_)))
+            .count();
+        if dynamic_count == 0 {
+            return visible
+                .into_iter()
+                .map(|tool| tool.to_mcp_tool(profiles))
+                .collect();
+        }
+
+        // Measure the exact serialized overhead with empty placeholders for dynamic descriptions.
+        let skeleton: Vec<Value> = visible
+            .iter()
+            .map(|tool| match &tool.description {
+                DescriptionSource::Static(text) => tool.to_mcp_tool_with_description(text.clone()),
+                DescriptionSource::Dynamic(_) => tool.to_mcp_tool_with_description(String::new()),
+            })
+            .collect();
+        let skeleton_bytes = serde_json::to_vec(&json!({ "tools": skeleton }))
+            .expect("tools/list serializes")
+            .len();
+        // Each dynamic placeholder occupies `""` (2 bytes) in `skeleton_bytes`.
+        let extra_budget = MAX_TOOLS_LIST_BYTES.saturating_sub(skeleton_bytes);
+        let per_dynamic_json_bytes = 2 + (extra_budget / dynamic_count);
+
+        visible
+            .into_iter()
+            .map(|tool| {
+                let description = tool.render_description_within(profiles, per_dynamic_json_bytes);
+                tool.to_mcp_tool_with_description(description)
+            })
             .collect()
     }
 

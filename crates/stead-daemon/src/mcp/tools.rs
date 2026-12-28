@@ -46,9 +46,15 @@ pub struct ProfileSummary {
 
 impl ProfileSummary {
     /// Collects the currently available Harness profiles from `profiles` (those that are enabled
-    /// and runnable).
+    /// and runnable), applying global `threads.default_model`.
     pub fn from_profiles(profiles: &Profiles) -> Vec<Self> {
-        let default_model = profiles.threads().default_model.as_ref();
+        Self::from_profiles_for(profiles, None)
+    }
+
+    /// Collects the currently available Harness profiles from `profiles`, applying any
+    /// `threads.default_model` override for `project_path`.
+    pub fn from_profiles_for(profiles: &Profiles, project_path: Option<&str>) -> Vec<Self> {
+        let default_model = profiles.threads_for(project_path).default_model.as_ref();
         profiles
             .all_offered()
             .into_iter()
@@ -85,6 +91,15 @@ impl ProfileSummary {
 /// after it, capping the result to [`MAX_DESCRIPTION_CHARS`] characters and ending with
 /// [`PROFILES_CLI_COMMAND`] when the full profile list does not fit.
 pub fn format_delegate_task_description(profiles: &[ProfileSummary]) -> String {
+    format_delegate_task_description_within(profiles, usize::MAX)
+}
+
+/// Renders `delegate_task`'s description within both [`MAX_DESCRIPTION_CHARS`] characters and
+/// `max_json_bytes` of JSON-encoded string length (including enclosing quotes and escapes).
+pub fn format_delegate_task_description_within(
+    profiles: &[ProfileSummary],
+    max_json_bytes: usize,
+) -> String {
     if profiles.is_empty() {
         return format!("{DELEGATE_TASK_GUIDANCE}\n\nAvailable profiles: none.");
     }
@@ -92,29 +107,35 @@ pub fn format_delegate_task_description(profiles: &[ProfileSummary]) -> String {
     let header = format!("{DELEGATE_TASK_GUIDANCE}\n\nAvailable profiles:");
     let lines: Vec<String> = profiles.iter().map(ProfileSummary::format_line).collect();
 
+    let fits = |text: &str| {
+        text.chars().count() <= MAX_DESCRIPTION_CHARS
+            && serde_json::to_string(text)
+                .expect("string serializes")
+                .len()
+                <= max_json_bytes
+    };
+
     let mut full = header.clone();
     for line in &lines {
         full.push('\n');
         full.push_str(line);
     }
-    if full.chars().count() <= MAX_DESCRIPTION_CHARS {
+    if fits(&full) {
         return full;
     }
 
     let footer = format!("\nMore profiles: run `{PROFILES_CLI_COMMAND}`.");
-    let footer_chars = footer.chars().count();
-    let max_body_chars = MAX_DESCRIPTION_CHARS.saturating_sub(footer_chars);
-
     let mut truncated = header;
-    let mut current_chars = truncated.chars().count();
     for line in &lines {
-        let added_chars = 1 + line.chars().count();
-        if current_chars + added_chars > max_body_chars {
+        let mut candidate = truncated.clone();
+        candidate.push('\n');
+        candidate.push_str(line);
+        candidate.push_str(&footer);
+        if !fits(&candidate) {
             break;
         }
         truncated.push('\n');
         truncated.push_str(line);
-        current_chars += added_chars;
     }
     truncated.push_str(&footer);
     truncated
@@ -252,7 +273,7 @@ pub fn v1_registry() -> ToolRegistry {
     registry.register(v1_tool(
         "delegate_task",
         false,
-        DescriptionSource::Dynamic(Arc::new(format_delegate_task_description)),
+        DescriptionSource::Dynamic(Arc::new(format_delegate_task_description_within)),
         json!({
             "type": "object",
             "properties": {
