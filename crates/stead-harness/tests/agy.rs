@@ -7073,6 +7073,196 @@ fn a_subagent_started_after_an_interrupt_in_the_same_poll_can_resume_its_childre
     assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
 }
 
+/// A Subagent started by a Subagent that was resumed after an interrupt in the same poll can
+/// resume its own children without being mistaken for a pre-interrupt sender, whether the parent
+/// resumed `child` (in the transcript or still unread in live output), `child` resumed `nested`,
+/// or the parent directly resumed `nested`.
+#[test]
+fn a_subagent_started_by_a_resumed_subagent_after_an_interrupt_can_resume_its_children() {
+    #[derive(Debug, Clone, Copy)]
+    enum ResumePath {
+        ParentResumesChild { in_transcript: bool },
+        ChildResumesNested { in_transcript: bool },
+        ParentResumesNested,
+    }
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    for path in [
+        ResumePath::ParentResumesChild {
+            in_transcript: true,
+        },
+        ResumePath::ParentResumesChild {
+            in_transcript: false,
+        },
+        ResumePath::ChildResumesNested {
+            in_transcript: true,
+        },
+        ResumePath::ChildResumesNested {
+            in_transcript: false,
+        },
+        ResumePath::ParentResumesNested,
+    ] {
+        let case = format!("{path:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader, stopped_on_interrupt, resumed_root, chain) = match path {
+            ResumePath::ParentResumesChild { .. } => {
+                let reader = temp.reader();
+                let (mut adapter, _) = open_session("1.6.4", None, "parent");
+                feed_live_tool(
+                    &mut adapter,
+                    "parent",
+                    "call",
+                    "invoke_subagent",
+                    &start,
+                    "",
+                );
+                let _ = drain_events(&mut adapter);
+                append_steps(
+                    &temp,
+                    "parent",
+                    &tool_steps("invoke_subagent", &start, &started_output("child")),
+                );
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["child started"],
+                    "{case}"
+                );
+                (
+                    adapter,
+                    reader,
+                    vec!["child stopped"],
+                    "child",
+                    ("nested", "deep"),
+                )
+            }
+            ResumePath::ChildResumesNested { .. } | ResumePath::ParentResumesNested => {
+                let (adapter, reader) = session_with_nested(&temp, true);
+                (
+                    adapter,
+                    reader,
+                    vec!["nested stopped", "child stopped"],
+                    "nested",
+                    ("deep", "deeper"),
+                )
+            }
+        };
+
+        assert_eq!(
+            LiveStop::Interrupt.feed(&mut adapter, "stop"),
+            stopped_on_interrupt,
+            "{case}"
+        );
+        send_prompt(&mut adapter, "next", "Go on");
+        let _ = drain_events(&mut adapter);
+
+        let more_child = json!({ "Recipient": "child", "Message": "More" });
+        let in_transcript = match path {
+            ResumePath::ParentResumesChild { in_transcript }
+            | ResumePath::ChildResumesNested { in_transcript } => in_transcript,
+            ResumePath::ParentResumesNested => true,
+        };
+        if in_transcript {
+            append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+        }
+
+        match path {
+            ResumePath::ParentResumesChild { in_transcript } => {
+                if in_transcript {
+                    message_from_parent(&mut adapter, &temp, "child");
+                } else {
+                    feed_live_tool(
+                        &mut adapter,
+                        "parent",
+                        "send-child",
+                        "send_message",
+                        &more_child,
+                        "Sent.",
+                    );
+                    let _ = drain_events(&mut adapter);
+                }
+            }
+            ResumePath::ChildResumesNested { in_transcript } => {
+                if in_transcript {
+                    message_from_parent(&mut adapter, &temp, "child");
+                } else {
+                    feed_live_tool(
+                        &mut adapter,
+                        "parent",
+                        "send-child",
+                        "send_message",
+                        &more_child,
+                        "Sent.",
+                    );
+                    let _ = drain_events(&mut adapter);
+                }
+                let more_nested = json!({ "Recipient": "nested", "Message": "More" });
+                append_steps(
+                    &temp,
+                    "child",
+                    &tool_steps("send_message", &more_nested, "Sent."),
+                );
+            }
+            ResumePath::ParentResumesNested => {
+                message_from_parent(&mut adapter, &temp, "nested");
+            }
+        }
+
+        let (mid, leaf) = chain;
+        append_steps(
+            &temp,
+            resumed_root,
+            &tool_steps("invoke_subagent", &start, &started_output(mid)),
+        );
+        append_steps(
+            &temp,
+            mid,
+            &tool_steps("invoke_subagent", &start, &started_output(leaf)),
+        );
+        append_steps(&temp, mid, &[message_step(leaf, "Done")]);
+        let more_leaf = json!({ "Recipient": leaf, "Message": "More" });
+        append_steps(&temp, mid, &tool_steps("send_message", &more_leaf, "Sent."));
+
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            [
+                format!("{mid} started"),
+                format!("{leaf} started"),
+                format!("{leaf} completed: Done"),
+            ],
+            "{case}"
+        );
+
+        let expected_stopped: Vec<&str> = match path {
+            ResumePath::ParentResumesChild { .. } => {
+                vec!["deep stopped", "nested stopped", "child stopped"]
+            }
+            ResumePath::ChildResumesNested { .. } => vec![
+                "deeper stopped",
+                "deep stopped",
+                "nested stopped",
+                "child stopped",
+            ],
+            ResumePath::ParentResumesNested => {
+                vec!["deeper stopped", "deep stopped", "nested stopped"]
+            }
+        };
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "again"),
+            expected_stopped,
+            "{case}"
+        );
+        if !in_transcript {
+            append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+            append_steps(
+                &temp,
+                "parent",
+                &tool_steps("send_message", &more_child, "Sent."),
+            );
+        }
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+    }
+}
+
 /// Only `child`'s transcript says that `nested` is killed. The same poll reads that the parent
 /// messaged `deep`, which `nested` started, and an answer of `deep` from before.
 #[test]

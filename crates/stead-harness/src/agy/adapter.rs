@@ -176,20 +176,14 @@ struct PollScratch {
     /// as the current poll has read. Agy lets no message resume those, so a message to one, or to
     /// one that it started, is from before the kill.
     killed_by_name: BTreeSet<NativeSessionId>,
-    /// Whether the parent stopped every Subagent (`kill_all` or an interrupted Turn) in this poll.
-    stopped_all: bool,
-    /// Subagents started or resumed after the latest whole-session stop in this poll.
-    resumed_after_stop_all: BTreeSet<NativeSessionId>,
-    /// Subagents newly started after the latest whole-session stop in this poll, whose own
-    /// descendants also come after it.
-    started_after_stop_all: BTreeSet<NativeSessionId>,
+    /// Subagents started or resumed after the latest whole-session stop (`kill_all` or an
+    /// interrupted Turn) in this poll, when such a stop occurred.
+    resumed_after_stop_all: Option<BTreeSet<NativeSessionId>>,
 }
 
 impl PollScratch {
     fn note_stop_all(&mut self) {
-        self.stopped_all = true;
-        self.resumed_after_stop_all.clear();
-        self.started_after_stop_all.clear();
+        self.resumed_after_stop_all = Some(BTreeSet::new());
     }
 
     /// Records the Subagents that a successful `call` of the parent stops.
@@ -206,22 +200,16 @@ impl PollScratch {
 
     fn note_resumed(&mut self, id: &NativeSessionId) {
         self.killed_by_name.remove(id);
-        if self.stopped_all {
-            self.resumed_after_stop_all.insert(id.clone());
-        }
-    }
-
-    fn note_started_by_parent(&mut self, id: &NativeSessionId) {
-        if self.stopped_all {
-            self.resumed_after_stop_all.insert(id.clone());
-            self.started_after_stop_all.insert(id.clone());
+        if let Some(resumed) = &mut self.resumed_after_stop_all {
+            resumed.insert(id.clone());
         }
     }
 
     fn note_started_by_child(&mut self, parent: &NativeSessionId, child: &NativeSessionId) {
-        if self.stopped_all && self.started_after_stop_all.contains(parent) {
-            self.resumed_after_stop_all.insert(child.clone());
-            self.started_after_stop_all.insert(child.clone());
+        if let Some(resumed) = &mut self.resumed_after_stop_all
+            && resumed.contains(parent)
+        {
+            resumed.insert(child.clone());
         }
     }
 
@@ -229,7 +217,7 @@ impl PollScratch {
         if let Some(live) = step.call.as_ref().filter(|live| live.succeeded) {
             self.note_parent_stop(&live.call);
             if let Some(id) = &live.started {
-                self.note_started_by_parent(id);
+                self.note_resumed(id);
             }
             if let Some(id) = live.call.recipient() {
                 self.note_resumed(&NativeSessionId::new(id));
@@ -240,7 +228,9 @@ impl PollScratch {
     }
 
     fn is_unresumed_after_stop_all(&self, id: &NativeSessionId) -> bool {
-        self.stopped_all && !self.resumed_after_stop_all.contains(id)
+        self.resumed_after_stop_all
+            .as_ref()
+            .is_some_and(|resumed| !resumed.contains(id))
     }
 }
 
@@ -756,6 +746,9 @@ impl ChildPollState {
         step.apply_to(&mut self.stopped_subagents);
         if let Some(live) = step.call.as_ref().filter(|live| live.succeeded) {
             self.scratch.note_parent_stop(&live.call);
+            if let Some(id) = &live.started {
+                self.scratch.note_resumed(id);
+            }
         }
         if step.is_interrupt() {
             self.scratch.note_stop_all();
@@ -1172,7 +1165,6 @@ impl AgyAdapter {
                                         };
                                         if is_known {
                                             if live.is_some() {
-                                                next.scratch.note_started_by_parent(&id);
                                                 next.begin_run(id);
                                             }
                                             continue;
@@ -1186,7 +1178,6 @@ impl AgyAdapter {
                                         next.claim_parent_anchor(&mut event);
                                         events.push(event);
                                         next.started_subagents.insert(id.clone());
-                                        next.scratch.note_started_by_parent(&id);
                                         next.begin_run(id);
                                     }
                                     EventKind::SubagentFinished {
@@ -1360,10 +1351,11 @@ impl AgyAdapter {
                         {
                             let is_sender_stopped =
                                 next.is_stopped_or_under(&sender, &stopped_in_poll);
-                            let is_past = is_sender_stopped
+                            let is_pre_stop = is_sender_stopped
                                 || next.is_killed_or_under(&recipient)
                                 || next.scratch.is_unresumed_after_stop_all(&sender);
-                            let is_after_stop = !is_past && stopped_by_parent.contains(&recipient);
+                            let is_after_stop =
+                                !is_pre_stop && stopped_by_parent.contains(&recipient);
                             if let Some(count) =
                                 next.scratch.messaged_with_start.get_mut(&recipient)
                             {
@@ -1373,15 +1365,17 @@ impl AgyAdapter {
                                     count.begin_in_order();
                                 }
                             }
-                            if !is_sender_stopped
-                                && next.suppress_nested_completed.remove(&recipient)
-                                && is_past
-                            {
-                                // The poll can still read pre-stop answers from this transcript,
-                                // then restore suppression so later polls still see the stop.
-                                restore_suppressed.push(recipient.clone());
+                            if !is_sender_stopped {
+                                let was_suppressed =
+                                    next.suppress_nested_completed.remove(&recipient);
+                                if was_suppressed && is_pre_stop {
+                                    // The poll can still read pre-stop answers from this
+                                    // transcript, then restore suppression so later polls still
+                                    // see the stop.
+                                    restore_suppressed.push(recipient.clone());
+                                }
                             }
-                            if !is_past {
+                            if !is_pre_stop {
                                 // A stop still in `unread_live` applies again once it is reached.
                                 next.stopped_subagents.remove(&recipient);
                                 stopped_in_poll.remove(&recipient);

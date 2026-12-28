@@ -1156,3 +1156,41 @@ fn some_orders_of_ten_actions() {
     let orders: Vec<_> = (0..300).map(|_| some_order(10, &mut numbers)).collect();
     play_orders(&orders, 2);
 }
+
+#[test]
+fn a_subagent_started_by_a_resumed_child_after_an_interrupt_can_resume_its_own_child() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write,
+        Write,
+        Poll,
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Live,
+        Write,
+        Write,
+        Do(Message(Parent, Child)),
+        Live,
+        Write,
+        Write,
+        Do(Start(Nested)),
+        Write,
+        Write,
+        Do(Start(Deep)),
+        Write,
+        Write,
+        Do(Answer(Deep)),
+        Write,
+        Do(Message(Nested, Deep)),
+        Write,
+        Write,
+        Poll,
+        Do(KillAll(Parent)),
+        Live,
+        Write,
+        Write,
+        Poll,
+    ]);
+}
