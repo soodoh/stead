@@ -25,9 +25,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use stead_harness::agy::{self, AgyReader};
@@ -39,7 +39,7 @@ use stead_harness::{
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{HolderMessage, Signal};
-use stead_holder::spool::{self, OutputStream, Record, Seq, SpooledRecord};
+use stead_holder::spool::{self, LinkId, OutputStream, Record, Seq, SpooledRecord};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::ThreadId;
 
@@ -51,8 +51,13 @@ use super::{Context, incompatible, launch};
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
 use crate::database::{
-    WriteTx, harness_sessions, holders, open_requests, outbox, threads, worktrees,
+    Database, WriteTx, harness_sessions, holders, open_requests, outbox, projects, threads,
+    worktrees,
 };
+use crate::mcp::link::{ShimMessage, decode_shim_frame, encode_server_frame};
+use crate::mcp::policy::{self, CallerContext, ThreadOrigin};
+use crate::mcp::tools::ProfileSummary;
+use crate::mcp::{CallServices, IncomingCall, tool_error_response};
 use crate::profile::Profiles;
 use crate::{handoff, random};
 
@@ -83,6 +88,9 @@ const AGY_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// `conversation_summaries.db` for newly attached children.
 const AGY_DISCOVER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Maximum number of concurrent MCP tool call worker threads per Thread runner.
+const MAX_INFLIGHT_MCP_CALLS: usize = 32;
+
 /// Held by each runner that recovers a holder when Steady starts, until it has caught up with
 /// what the holder had spooled, or has recorded that the holder is lost.
 pub type Recovering = Sender<Infallible>;
@@ -103,6 +111,7 @@ enum Wake {
 pub struct Control {
     wakes: SyncSender<Wake>,
     stopping: Arc<AtomicBool>,
+    settings_dirty: Arc<AtomicBool>,
 }
 
 impl Control {
@@ -110,6 +119,13 @@ impl Control {
     /// again anyway once it gets to what is queued.
     pub fn nudge(&self) {
         let _ = self.wakes.try_send(Wake::Nudge);
+    }
+
+    /// Marks settings as changed so the runner refreshes its MCP `tools_cache` if the list
+    /// changed, and wakes the runner.
+    pub fn settings_changed(&self) {
+        self.settings_dirty.store(true, Ordering::Release);
+        self.nudge();
     }
 
     /// Has the runner end soon, leaving its holder running.
@@ -142,15 +158,18 @@ pub struct Runner {
     wakes: SyncSender<Wake>,
     inbox: Receiver<Wake>,
     stopping: Arc<AtomicBool>,
+    settings_dirty: Arc<AtomicBool>,
 }
 
 impl Runner {
     pub fn new(context: Arc<Context>, thread_id: ThreadId) -> (Self, Control) {
         let (wakes, inbox) = mpsc::sync_channel(QUEUED_MESSAGES);
         let stopping = Arc::<AtomicBool>::default();
+        let settings_dirty = Arc::<AtomicBool>::default();
         let control = Control {
             wakes: wakes.clone(),
             stopping: Arc::clone(&stopping),
+            settings_dirty: Arc::clone(&settings_dirty),
         };
         let runner = Self {
             context,
@@ -158,6 +177,7 @@ impl Runner {
             wakes,
             inbox,
             stopping,
+            settings_dirty,
         };
         (runner, control)
     }
@@ -409,6 +429,13 @@ impl Runner {
         progress: &mut Progress,
     ) -> Result<Attempt, Error> {
         let database = &self.context.database;
+        let mut mcp_workers = JoinOnDrop::new();
+        let mut last_tools_cache = Vec::new();
+        self.settings_dirty.swap(false, Ordering::AcqRel);
+        if let Some(encoded) = self.encode_tools_cache()? {
+            let _ = writer.broadcast_link(&encoded);
+            last_tools_cache = encoded;
+        }
         let _ = writer.read_from(process.cursor);
         for input in database.read(|connection| outbox::unwritten(connection, &self.thread_id))? {
             send(writer, &input);
@@ -434,6 +461,28 @@ impl Runner {
                 let end = ProcessEnd::HolderLost;
                 return self.give_up(process.holder_id, &process.socket, end, &reason);
             }
+            // If the holder connection already dropped in this batch without a process exit,
+            // stop committing before the first `LinkFrame` so spooled MCP calls remain
+            // unacknowledged and replay once Steady reconnects with a live `HolderWriter`.
+            if arrived.disconnected
+                && !arrived.exited
+                && let Some(first_link) = arrived
+                    .records
+                    .iter()
+                    .position(|record| matches!(record.record, Record::LinkFrame { .. }))
+            {
+                arrived.records.truncate(first_link);
+            }
+            if self.settings_dirty.swap(false, Ordering::AcqRel)
+                && !arrived.exited
+                && !arrived.disconnected
+                && process.ending.is_none()
+                && let Some(next) = self.encode_tools_cache()?
+                && next != last_tools_cache
+            {
+                let _ = writer.broadcast_link(&next);
+                last_tools_cache = next;
+            }
             let mut agenda = if arrived.exited || process.ending.is_some() {
                 // What there is to do is for the next process.
                 Agenda::default()
@@ -450,7 +499,14 @@ impl Runner {
             {
                 let before_message = agenda.commands.drain(..first_message).collect();
                 let records = std::mem::take(&mut arrived.records);
-                self.ingest(&mut process, records, before_message, writer, None, false)?;
+                self.ingest(
+                    &mut process,
+                    records,
+                    before_message,
+                    writer,
+                    None,
+                    &mut mcp_workers,
+                )?;
                 progress.retry = FIRST_RETRY;
                 if arrived.disconnected {
                     return Ok(Attempt::Disconnected);
@@ -507,8 +563,11 @@ impl Runner {
                     arrived.records,
                     commands,
                     writer,
-                    agy_reader.as_ref().filter(|_| poll_agy),
-                    only_if_changed,
+                    agy_reader
+                        .as_ref()
+                        .filter(|_| poll_agy)
+                        .map(|reader| (reader, only_if_changed)),
+                    &mut mcp_workers,
                 )? {
                     IngestOutcome::Committed => progress.retry = FIRST_RETRY,
                     IngestOutcome::Aborted => {
@@ -606,9 +665,13 @@ impl Runner {
         records: Vec<SpooledRecord>,
         mut commands: Vec<Command>,
         writer: &HolderWriter,
-        agy_reader: Option<&AgyReader>,
-        only_if_changed: bool,
+        agy_poll: Option<(&AgyReader, bool)>,
+        mcp_workers: &mut JoinOnDrop,
     ) -> Result<IngestOutcome, Error> {
+        let (agy_reader, only_if_changed) = match agy_poll {
+            Some((reader, only_if_changed)) => (Some(reader), only_if_changed),
+            None => (None, false),
+        };
         let database = &self.context.database;
         let now = (self.context.clock)();
         let read = !records.is_empty();
@@ -627,6 +690,7 @@ impl Runner {
         if let Some(before) = state_before
             && batch.events.is_empty()
             && batch.inputs.is_empty()
+            && batch.link_frames.is_empty()
             && batch.end.is_none()
             && batch.exit_request.is_none()
             && batch.adapter_state == before
@@ -646,7 +710,7 @@ impl Runner {
             )
         })?;
         let batch = match outcome {
-            IngestTx::Committed(batch) => batch,
+            IngestTx::Committed(batch) => *batch,
             IngestTx::Aborted(saved_adapter) => {
                 process.adapter = HarnessAdapter::restore(&saved_adapter)?;
                 process.cursor = cursor_before;
@@ -654,19 +718,150 @@ impl Runner {
             }
             IngestTx::ProcessGone => return Ok(IngestOutcome::ProcessGone),
         };
-        if read && writer.acknowledge(batch.cursor).is_err() && batch.end.is_some() {
+        let ack_ok = !read || writer.acknowledge(batch.cursor).is_ok();
+        if !ack_ok && batch.end.is_some() {
             // Any other batch is acknowledged with the next one, but this is the last.
             let _ = acknowledge_exit(&process.socket, batch.cursor);
+        }
+        if batch.end.is_some() || !ack_ok || self.is_stopping() {
+            mcp_workers.signal_stop();
         }
         database.publish(&changes);
         for input in &batch.inputs {
             send(writer, input);
+        }
+        // Link frames are dispatched only after the batch commits and its cursor is acknowledged so
+        // non-idempotent tools (`delegate_task`, `send_to_user`, `request_secret`) run at most once
+        // per spooled record. Skip them when the Harness already exited in the same batch (the
+        // holder exit has been acknowledged and its link sockets are closing) or when acknowledging
+        // failed on a dead holder socket (`!ack_ok`, so replies could not be delivered). If Steady
+        // crashes mid-handler, the shim's deadline timeout reports that the call won't run again
+        // unless Steady had already started it (ADR 0012).
+        if batch.end.is_none() && ack_ok {
+            for (link, bytes) in batch.link_frames {
+                self.dispatch_link_frame(&process.holder_id, link, bytes, writer, mcp_workers);
+            }
         }
         if let Some(ExitRequest { reason, force }) = batch.exit_request {
             tracing::info!(thread_id = %self.thread_id, reason, force, "ending a Harness");
             process.end(writer, force, ProcessEnd::Exited);
         }
         Ok(IngestOutcome::Committed)
+    }
+
+    fn encode_tools_cache(&self) -> Result<Option<Vec<u8>>, Error> {
+        let Some((origin, project_path)) = self.context.database.read(|connection| {
+            let Some(thread) = threads::get(connection, &self.thread_id)? else {
+                return Ok(None);
+            };
+            let project_path = thread
+                .project_id
+                .as_ref()
+                .map(|id| projects::get(connection, id))
+                .transpose()?
+                .flatten()
+                .map(|project| project.path);
+            Ok(Some((
+                ThreadOrigin::from_parent(thread.parent.as_deref()),
+                project_path,
+            )))
+        })?
+        else {
+            return Ok(None);
+        };
+        let profiles = ProfileSummary::from_profiles_for(
+            &self.context.profiles.current(),
+            project_path.as_deref(),
+        );
+        let cache = self.context.mcp.tools_cache(origin, &profiles);
+        match encode_server_frame(&cache) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) => {
+                tracing::error!(thread_id = %self.thread_id, %error, "cannot encode MCP tools_cache");
+                Ok(None)
+            }
+        }
+    }
+
+    fn dispatch_link_frame(
+        &self,
+        holder_id: &HolderId,
+        link: LinkId,
+        bytes: Vec<u8>,
+        writer: &HolderWriter,
+        workers: &mut JoinOnDrop,
+    ) {
+        workers.prune();
+        let message = match decode_shim_frame(&bytes) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(thread_id = %self.thread_id, link, %error, "ignored malformed MCP link frame");
+                return;
+            }
+        };
+        let ShimMessage::ToolsCall { deadline, request } = message;
+        let Some(slot) = workers.try_acquire_slot() else {
+            send_tool_error_reply(
+                writer,
+                link,
+                &request,
+                "Too many concurrent MCP calls in flight; try again.",
+            );
+            return;
+        };
+        let context = Arc::clone(&self.context);
+        let thread_id = self.thread_id.clone();
+        let holder_id = holder_id.clone();
+        let reply_writer = writer.clone();
+        let stopping = workers.stopping();
+        let spawn_request = request.clone();
+        let handle = thread::Builder::new()
+            .name("steady-mcp-call".to_owned())
+            .spawn(move || {
+                let _slot = slot;
+                let services = CallServices {
+                    database: Arc::clone(&context.database),
+                    clock: Arc::clone(&context.clock),
+                    paths: context.paths.clone(),
+                    profiles: context.profiles.clone(),
+                    upgrader: Arc::clone(&context.upgrader),
+                    worktrees: Arc::clone(&context.worktrees),
+                };
+                let db = Arc::clone(&context.database);
+                let reply = context.mcp.handle_call(
+                    IncomingCall {
+                        thread_id: thread_id.clone(),
+                        deadline,
+                        request,
+                        stopping,
+                        services: Some(services),
+                    },
+                    &context.clock,
+                    move |caller_id| load_caller_for_holder(&db, caller_id, &holder_id),
+                );
+                match encode_server_frame(&reply) {
+                    Ok(encoded) => {
+                        if let Err(error) = reply_writer.reply_link(link, &encoded) {
+                            tracing::debug!(%thread_id, link, %error, "cannot send MCP reply to holder");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(%thread_id, link, %error, "cannot encode MCP tools_call_response");
+                    }
+                }
+            });
+        match handle {
+            Ok(handle) => workers.push(handle),
+            Err(error) => {
+                tracing::error!(thread_id = %self.thread_id, link, %error, "cannot spawn MCP call worker");
+                send_tool_error_reply(
+                    writer,
+                    link,
+                    &spawn_request,
+                    "Steady could not start a worker for this MCP call.",
+                );
+            }
+        }
     }
 
     /// Waits for something to arrive, for as long as `wait` if there is a limit, and takes what
@@ -731,7 +926,7 @@ enum IngestOutcome {
 
 /// Internal result of [`apply_batch`] inside `database.write_unpublished`.
 enum IngestTx {
-    Committed(Batch),
+    Committed(Box<Batch>),
     Aborted(StateBlob),
     ProcessGone,
 }
@@ -809,7 +1004,7 @@ fn apply_batch(
         batch.inputs.clear();
     }
     ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
-    Ok(IngestTx::Committed(batch))
+    Ok(IngestTx::Committed(Box::new(batch)))
 }
 
 /// Polling interval for `AgyReader` child work: 250ms while Subagents are tracked or a started one
@@ -858,6 +1053,134 @@ impl AgyPollSchedule {
             self.next_poll = max_next;
         }
         Some(self.next_poll.saturating_duration_since(now))
+    }
+}
+
+/// Loads the MCP [`CallerContext`] for `thread_id` bound to `holder_id`.
+///
+/// Fails closed when `thread_id`'s current Harness session has no live process owned by
+/// `holder_id` (for example after the process exited or was replaced by another holder), so a
+/// racing MCP worker can never fall back to widened Thread options without the ended holder's
+/// `runs_with` cap. Falls back to Thread options only when the matching live process has
+/// `runs_with == None` (legacy pre-migration rows).
+fn load_caller_for_holder(
+    database: &Database,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+) -> Result<Option<CallerContext>, String> {
+    database
+        .read(|connection| {
+            let Some(thread) = threads::get(connection, thread_id)? else {
+                return Ok(Ok(None));
+            };
+            let Some(process) = harness_sessions::current_optional(connection, thread_id)?
+                .and_then(|session| session.process)
+                .filter(|process| process.holder_id == *holder_id)
+            else {
+                return Ok(Err(
+                    "calling Harness process is no longer running".to_owned()
+                ));
+            };
+            let archived = threads::is_archived(connection, thread_id)?;
+            let delegation_depth = threads::delegation_depth(connection, thread_id)?;
+            // While a mid-Turn option widening or profile switch waits for process replacement,
+            // cap this holder to the stricter of what the Thread wants and what the running
+            // process actually runs with.
+            let runs_with = process.runs_with;
+            let access_level = policy::cap_access_level(
+                runs_with.as_ref().map(|runs| runs.access_level),
+                thread.access_level,
+            );
+            let plan_mode = policy::cap_plan_mode(
+                runs_with.as_ref().map(|runs| runs.plan_mode),
+                thread.plan_mode,
+            );
+            Ok(Ok(Some(CallerContext {
+                origin: ThreadOrigin::from_parent(thread.parent.as_deref()),
+                archived,
+                access_level,
+                plan_mode,
+                delegation_depth,
+            })))
+        })
+        .map_err(|err| err.to_string())?
+}
+
+/// Sends an immediate MCP tool error reply for `request`'s JSON-RPC `id` when Steady cannot
+/// dispatch a worker thread for it.
+fn send_tool_error_reply(
+    writer: &HolderWriter,
+    link: LinkId,
+    request: &serde_json::Value,
+    reason: &str,
+) {
+    let Some(id) = request.get("id").cloned() else {
+        return;
+    };
+    let reply = tool_error_response(id, reason);
+    if let Ok(encoded) = encode_server_frame(&reply) {
+        let _ = writer.reply_link(link, &encoded);
+    }
+}
+
+/// Releases one in-flight MCP worker slot when the worker finishes or fails to spawn.
+struct InflightSlot(Arc<AtomicUsize>);
+
+impl Drop for InflightSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Tracks spawned MCP call worker threads for one runner connection, signals cancellation to
+/// in-flight workers on disconnect or shutdown, and joins them on drop.
+struct JoinOnDrop {
+    handles: Vec<JoinHandle<()>>,
+    inflight: Arc<AtomicUsize>,
+    attempt_stopping: Arc<AtomicBool>,
+}
+
+impl JoinOnDrop {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+            inflight: Arc::new(AtomicUsize::new(0)),
+            attempt_stopping: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn stopping(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.attempt_stopping)
+    }
+
+    fn signal_stop(&self) {
+        self.attempt_stopping.store(true, Ordering::SeqCst);
+    }
+
+    fn try_acquire_slot(&self) -> Option<InflightSlot> {
+        self.inflight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_INFLIGHT_MCP_CALLS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| InflightSlot(Arc::clone(&self.inflight)))
+    }
+
+    fn prune(&mut self) {
+        self.handles.retain(|handle| !handle.is_finished());
+    }
+
+    fn push(&mut self, handle: JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+}
+
+impl Drop for JoinOnDrop {
+    fn drop(&mut self) {
+        self.signal_stop();
+        for handle in std::mem::take(&mut self.handles) {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1063,6 +1386,7 @@ impl Process {
         let mut end = None;
         let mut events = Vec::new();
         let mut inputs = Vec::new();
+        let mut link_frames = Vec::new();
         let mut exit_request = None;
         let mut polled_agy = false;
         for SpooledRecord { seq, record } in records {
@@ -1091,9 +1415,8 @@ impl Process {
                     self.adapter
                         .finish_output(stead_harness::OutputStream::Stderr);
                 }
-                // No launch gives a Harness a link shim yet.
-                Record::LinkFrame { link, .. } => {
-                    tracing::warn!(holder_id = %self.holder_id, link, "left out a link frame");
+                Record::LinkFrame { link, bytes } => {
+                    link_frames.push((link, bytes));
                 }
                 Record::Unknown { kind, .. } => {
                     tracing::warn!(kind, "a spool record of an unknown kind");
@@ -1134,6 +1457,7 @@ impl Process {
             saves_session: self.adapter.has_saved_session(),
             events,
             inputs,
+            link_frames,
             adapter_state: self.adapter.save_state()?,
             pending_rewind,
             end,
@@ -1925,5 +2249,320 @@ mod tests {
         // `None` (no reader, ending, or unopened) suppresses periodic polling.
         assert!(!schedule.take_due(None, t1 + Duration::from_secs(10)));
         assert_eq!(schedule.wait_duration(None, t1), None);
+    }
+
+    #[test]
+    fn load_caller_fails_closed_for_ended_or_replaced_holder_and_respects_stopping_after_widening()
+    {
+        use std::sync::Arc;
+
+        use serde_json::json;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::harness_sessions::SessionProcess;
+        use crate::database::holders::{Holder, HolderKind, HolderOwner};
+        use crate::database::{Database, MIGRATIONS};
+        use crate::mcp::McpServer;
+        use crate::mcp::link::ServerMessage;
+        use crate::mcp::registry::fn_handler;
+        use crate::mcp::result::ToolResult;
+        use crate::mcp::tools::v1_registry;
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir =
+            std::env::temp_dir().join(format!("stead-runner-mcp-{}", random::uuid().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = profile_source.current();
+        let claude_profile = profiles.find("claude").unwrap();
+        let continuation_key = profiles.continuation_key(&claude_profile);
+
+        let thread_id = ThreadId::new("t-mcp-race");
+        let h1 = HolderId::new("01JFQ0000000000000000000B1").unwrap();
+        let h2 = HolderId::new("01JFQ0000000000000000000B2").unwrap();
+        let now = Timestamp::from_unix_millis(10_000).unwrap();
+        let future = Timestamp::from_unix_millis(60_000).unwrap();
+        let clock: crate::connections::Clock = Arc::new(move || now);
+        let saved_adapter = HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(
+            NativeSessionId::new("session-1"),
+        )))
+        .save_state()
+        .unwrap();
+
+        let narrow_thread = Thread {
+            id: thread_id.clone(),
+            project_id: None,
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            access_level: AccessLevel::Supervised,
+            plan_mode: true,
+            parent: None,
+        };
+        let h1_runs_with = replacement::RunsWith::of(&narrow_thread, &claude_profile);
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let h1 = h1.clone();
+            let h2 = h2.clone();
+            let saved_adapter = saved_adapter.clone();
+            let continuation_key = continuation_key.clone();
+            let p1 = HolderPaths::from_dirs(&dir, &dir, &h1);
+            let p2 = HolderPaths::from_dirs(&dir, &dir, &h2);
+            move |tx| {
+                threads::create(tx, &narrow_thread, now)?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                for (id, paths) in [(&h1, p1), (&h2, p2)] {
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: id.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths,
+                            pid: None,
+                            protocol_version: None,
+                            state: HolderState::Running,
+                            cursor: 0,
+                        },
+                    )?;
+                }
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("session-1")),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id: h1,
+                        adapter_state: saved_adapter,
+                        runs_with: Some(h1_runs_with),
+                        stale: false,
+                    },
+                )?;
+                // Mid-Turn widening on the Thread row while H1 still runs under Supervised + plan.
+                let mut widened = narrow_thread.clone();
+                widened.access_level = AccessLevel::FullAccess;
+                widened.plan_mode = false;
+                threads::set_options(tx, &widened)
+            }
+        })
+        .unwrap();
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut reg = v1_registry();
+        {
+            let invocations = Arc::clone(&invocations);
+            reg.set_handler(
+                "delegate_task",
+                fn_handler(move |ctx, _| {
+                    invocations.fetch_add(1, Ordering::SeqCst);
+                    ToolResult::text(json!({ "cap": ctx.write_cap }).to_string())
+                }),
+            );
+        }
+        let server = McpServer::with_registry(reg);
+        let worktree_call = || {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "delegate_task",
+                    "arguments": { "task": "edit", "isolation": "worktree" }
+                }
+            })
+        };
+
+        // 1. While H1 is live (including after harness_sessions::follow), H1 stays capped at
+        //    Supervised + plan_mode: true even though `threads` was widened.
+        let ctx = load_caller_for_holder(&db, &thread_id, &h1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx.access_level, AccessLevel::Supervised);
+        assert!(ctx.plan_mode);
+
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                harness_sessions::follow(tx, &thread_id, &NativeSessionId::new("session-2"), true)
+            }
+        })
+        .unwrap();
+        let ctx_after_follow = load_caller_for_holder(&db, &thread_id, &h1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx_after_follow.access_level, AccessLevel::Supervised);
+        assert!(ctx_after_follow.plan_mode);
+
+        // 2. H1 exits (`end_process` clears holder_id and runs_with): load_caller fails closed and
+        //    refuses the worktree write instead of collapsing runs_with to None and failing open.
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| harness_sessions::end_process(tx, &thread_id)
+        })
+        .unwrap();
+        let ended_err = load_caller_for_holder(&db, &thread_id, &h1).unwrap_err();
+        assert!(ended_err.contains("no longer running"), "{ended_err}");
+        let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+            IncomingCall {
+                thread_id: thread_id.clone(),
+                deadline: future,
+                request: worktree_call(),
+                stopping: Arc::new(AtomicBool::new(false)),
+                services: None,
+            },
+            &clock,
+            |caller_id| load_caller_for_holder(&db, caller_id, &h1),
+        ) else {
+            panic!("expected tools_call_response");
+        };
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no longer running")
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        // 3. H2 replaces H1 with widened runs_with: H1 still fails closed; H2 is permitted.
+        let wide_thread = db.read(|c| threads::get(c, &thread_id)).unwrap().unwrap();
+        let h2_runs_with = replacement::RunsWith::of(&wide_thread, &claude_profile);
+        db.write({
+            let thread_id = thread_id.clone();
+            let h2 = h2.clone();
+            let saved_adapter = saved_adapter.clone();
+            let continuation_key = continuation_key.clone();
+            move |tx| {
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("session-2")),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id: h2,
+                        adapter_state: saved_adapter,
+                        runs_with: Some(h2_runs_with),
+                        stale: false,
+                    },
+                )
+            }
+        })
+        .unwrap();
+        assert!(load_caller_for_holder(&db, &thread_id, &h1).is_err());
+
+        let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+            IncomingCall {
+                thread_id: thread_id.clone(),
+                deadline: future,
+                request: worktree_call(),
+                stopping: Arc::new(AtomicBool::new(false)),
+                services: None,
+            },
+            &clock,
+            |caller_id| load_caller_for_holder(&db, caller_id, &h2),
+        ) else {
+            panic!("expected tools_call_response");
+        };
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // 4. Legacy pre-migration row: matching live holder with runs_with == None falls back to
+        //    the Thread's options.
+        db.write({
+            let thread_id = thread_id.clone();
+            let h2 = h2.clone();
+            move |tx| {
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    Some(&NativeSessionId::new("session-2")),
+                    &continuation_key,
+                    &SessionProcess {
+                        holder_id: h2,
+                        adapter_state: saved_adapter,
+                        runs_with: None,
+                        stale: false,
+                    },
+                )
+            }
+        })
+        .unwrap();
+        let legacy_ctx = load_caller_for_holder(&db, &thread_id, &h2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_ctx.access_level, AccessLevel::FullAccess);
+        assert!(!legacy_ctx.plan_mode);
+
+        // 5. stopping == true refuses both before load_caller and right before tool.handler.call.
+        let loader_called = Arc::new(AtomicBool::new(false));
+        let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+            IncomingCall {
+                thread_id: thread_id.clone(),
+                deadline: future,
+                request: worktree_call(),
+                stopping: Arc::new(AtomicBool::new(true)),
+                services: None,
+            },
+            &clock,
+            |caller_id| {
+                loader_called.store(true, Ordering::SeqCst);
+                load_caller_for_holder(&db, caller_id, &h2)
+            },
+        ) else {
+            panic!("expected tools_call_response");
+        };
+        assert_eq!(response["result"]["isError"], true);
+        assert!(!loader_called.load(Ordering::SeqCst));
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&stopping);
+        let ServerMessage::ToolsCallResponse { response } = server.handle_call(
+            IncomingCall {
+                thread_id,
+                deadline: future,
+                request: worktree_call(),
+                stopping,
+                services: None,
+            },
+            &clock,
+            |caller_id| {
+                let loaded = load_caller_for_holder(&db, caller_id, &h2);
+                flip.store(true, Ordering::SeqCst);
+                loaded
+            },
+        ) else {
+            panic!("expected tools_call_response");
+        };
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
