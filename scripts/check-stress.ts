@@ -27,7 +27,7 @@ export type PureTest = BinaryName & { test: string };
 // differently: no threads, async tasks, processes, sockets, mutating files, HashMap iteration
 // order, randomness, or wall clock. Each still runs once in check:test, once in check:test-musl
 // and once in the nightly macOS run.
-// The one exception is stead-harness::opencode, noted beside it below.
+// The exceptions are stead-harness::{agy,agy_orders,opencode}, noted beside them below.
 const PURE_BINARIES: BinaryName[] = [
 	// stead-protocol: frame serde, codec, golden files (read-only unless UPDATE_SCHEMA is set),
 	// truncation, wire conventions, and the in-memory ClientSession state machine.
@@ -53,15 +53,23 @@ const PURE_BINARIES: BinaryName[] = [
 	// (sorted; read-only unless UPDATE_HARNESS_EVENTS is set), model serde, and version notices.
 	// Left stressed: driver (tokio::test + tokio::spawn), adapters (scans src/ on disk), and the
 	// reader/session_check suites (filesystem, temp dirs, clocks, processes, threads), except
-	// opencode. That one writes SQLite files and reads the wall clock, but each test builds its own
-	// database in its own temp directory and reads it on one thread with no concurrent writer, and
-	// its times are far from the reader's freshness thresholds, so there is no race to find.
+	// agy, agy_orders and opencode. agy and agy_orders write only to per-test temp directories on
+	// one thread; agy also opens per-test conversation_summaries.db SQLite files (dropped before
+	// polling, no concurrent writer) and has one Home::pinned() test aged 1 hour in the past whose
+	// finish_child_work() call does not check freshness. opencode writes SQLite files and reads
+	// the wall clock, but each test builds its own database in its own temp directory and reads it
+	// on one thread with no concurrent writer, and its times are far from the reader's freshness
+	// thresholds, so there is no race to find.
 	...[
 		"acp",
 		"acp_catalogue",
 		"acp_replay",
 		"adapter",
+		"agy",
+		"agy_orders",
+		"agy_replay",
 		"claude",
+		"claude_background",
 		"claude_controls",
 		"claude_replay",
 		"claude_session",
