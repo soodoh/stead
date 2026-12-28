@@ -16,6 +16,7 @@ use rquickjs::{
     JobError, Module, Object, Persistent, Value,
 };
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::definition::{DefinitionError, TriggerSpec, WorkflowDefinition};
@@ -23,13 +24,17 @@ use crate::modules::{ModuleError, STEAD_MODULE_NAME};
 use crate::schema::validate;
 use crate::strip::{MappedStack, StackFrame};
 
+mod run;
+
+pub(crate) use run::{Event, HostCall, JsRun, Request, RunObserver, Thrown};
+
 const STEAD_INTERNAL_MODULE: &str = "stead:internal";
 const STEAD_INTERNAL_SOURCE: &str = include_str!("stead.js");
 const STEAD_BRIDGE_GLOBAL: &str = "__stead_init__";
-const STEAD_PUBLIC_SOURCE: &str = "const { workflow, every, daily, s } = globalThis.__stead_init__;\nexport { workflow, every, daily, s };\n";
+const STEAD_PUBLIC_SOURCE: &str = "const { workflow, every, daily, s, step, exec } = globalThis.__stead_init__;\nexport { workflow, every, daily, s, step, exec };\n";
 
 /// An uncaught JavaScript error with a source-mapped stack trace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsError {
     /// Error class name when thrown as an `Error` instance (e.g. `"Error"`, `"TypeError"`).
     pub name: Option<String>,
@@ -57,6 +62,18 @@ impl fmt::Display for JsError {
 
 impl std::error::Error for JsError {}
 
+impl JsError {
+    /// An error that no JavaScript threw, so it has no stack.
+    pub(crate) fn without_stack(message: impl Into<String>) -> Self {
+        Self {
+            name: None,
+            message: message.into(),
+            stack: String::new(),
+            frames: Vec::new(),
+        }
+    }
+}
+
 /// Engine-neutral module resolution, loading, and stack remapping callbacks supplied by `load.rs`.
 pub(crate) trait ModuleHost {
     fn resolve(&mut self, importer: &str, specifier: &str) -> Result<String, ModuleError>;
@@ -73,7 +90,18 @@ pub(crate) enum EngineError {
     Runtime(String),
 }
 
-/// Internal swappable JS engine interface.
+impl From<EngineError> for JsError {
+    fn from(err: EngineError) -> Self {
+        match err {
+            EngineError::Module(err) => Self::without_stack(err.to_string()),
+            EngineError::Definition(err) => Self::without_stack(err.to_string()),
+            EngineError::Script(err) => err,
+            EngineError::Runtime(message) => Self::without_stack(message),
+        }
+    }
+}
+
+/// Internal swappable JS engine interface for loading a folder. [`JsRun`] runs a loaded Workflow.
 pub(crate) trait JsEngine {
     async fn load_entry<H: ModuleHost + 'static>(
         &self,
@@ -114,10 +142,20 @@ impl RecordedModuleError {
     }
 }
 
-/// Tracks promises that rejected without a handler during module evaluation.
+/// A promise that rejected without a handler.
+struct UnhandledRejection {
+    promise: Persistent<Value<'static>>,
+    reason: Persistent<Value<'static>>,
+    /// The Step whose code was running.
+    step: Option<String>,
+}
+
+/// Tracks promises that rejected without a handler.
 #[derive(Default)]
 struct UnhandledRejections {
-    pending: Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)>,
+    pending: Vec<UnhandledRejection>,
+    /// The Step whose code is running, if a Run's is.
+    step: Option<String>,
 }
 
 impl UnhandledRejections {
@@ -129,8 +167,9 @@ impl UnhandledRejections {
         handled: bool,
     ) {
         if handled {
-            if let Some(pos) = self.pending.iter().position(|(saved_promise, _)| {
-                saved_promise
+            if let Some(pos) = self.pending.iter().position(|rejection| {
+                rejection
+                    .promise
                     .clone()
                     .restore(ctx)
                     .is_ok_and(|p| p == promise)
@@ -138,18 +177,26 @@ impl UnhandledRejections {
                 self.pending.remove(pos);
             }
         } else {
-            self.pending.push((
-                Persistent::save(ctx, promise),
-                Persistent::save(ctx, reason),
-            ));
+            self.pending.push(UnhandledRejection {
+                promise: Persistent::save(ctx, promise),
+                reason: Persistent::save(ctx, reason),
+                step: self.step.clone(),
+            });
         }
     }
 
-    fn take_first(&mut self) -> Option<Persistent<Value<'static>>> {
-        self.pending.drain(..).next().map(|(_, reason)| reason)
+    fn take_first(&mut self) -> Option<UnhandledRejection> {
+        self.pending.drain(..).next()
     }
 
-    fn take_all(&mut self) -> Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)> {
+    /// Takes the rejections of one Step's code, in order.
+    fn take_step(&mut self, step: &str) -> Vec<UnhandledRejection> {
+        self.pending
+            .extract_if(.., |rejection| rejection.step.as_deref() == Some(step))
+            .collect()
+    }
+
+    fn take_all(&mut self) -> Vec<UnhandledRejection> {
         std::mem::take(&mut self.pending)
     }
 }
@@ -259,12 +306,7 @@ impl<'a, 'js, H: ModuleHost> EvalCtx<'a, 'js, H> {
         if let Some(module_err) = self.recorded.borrow_mut().take_if_matches(&message) {
             return EngineError::Module(module_err);
         }
-        EngineError::Script(JsError {
-            name: None,
-            message,
-            stack: String::new(),
-            frames: Vec::new(),
-        })
+        EngineError::Script(JsError::without_stack(message))
     }
 
     fn classify_exception(&self, exc: &Exception<'_>) -> EngineError {
@@ -315,19 +357,20 @@ impl<'a, 'js, H: ModuleHost> EvalCtx<'a, 'js, H> {
     }
 }
 
-impl JsEngine for QuickJsEngine {
-    async fn load_entry<H: ModuleHost + 'static>(
-        &self,
-        entry_path: &str,
-        host: Rc<RefCell<H>>,
-    ) -> Result<Vec<WorkflowDefinition>, EngineError> {
-        let entry_source = host
-            .borrow_mut()
-            .load(entry_path)
-            .map_err(EngineError::Module)?;
+/// One QuickJS runtime and context, with a host that provides its modules.
+///
+/// The fields are in drop order: every [`Persistent`] handle has to go before the runtime.
+struct Realm<H> {
+    unhandled: UnhandledRejectionsGuard,
+    ctx: AsyncContext,
+    rt: AsyncRuntime,
+    host: Rc<RefCell<H>>,
+    recorded: Rc<RefCell<RecordedModuleError>>,
+}
 
+impl<H: ModuleHost + 'static> Realm<H> {
+    async fn open(host: Rc<RefCell<H>>) -> Result<Self, EngineError> {
         let recorded = Rc::new(RefCell::new(RecordedModuleError::default()));
-
         let rt = AsyncRuntime::new().map_err(|err| EngineError::Runtime(err.to_string()))?;
         rt.set_loader(
             HostResolver {
@@ -346,68 +389,63 @@ impl JsEngine for QuickJsEngine {
             .map_err(|err| EngineError::Runtime(err.to_string()))?;
 
         let unhandled = Rc::new(RefCell::new(UnhandledRejections::default()));
-        let unhandled_guard = UnhandledRejectionsGuard(Rc::clone(&unhandled));
-        {
-            let unhandled_tracker = Rc::clone(&unhandled);
-            rt.set_host_promise_rejection_tracker(Some(Box::new(
-                move |ctx, promise, reason, handled| {
-                    unhandled_tracker
-                        .borrow_mut()
-                        .track(&ctx, promise, reason, handled);
-                },
-            )))
-            .await;
-        }
-
-        let result = run_entry(
-            &rt,
-            &ctx,
-            entry_path,
-            entry_source,
-            &host,
-            &recorded,
-            &unhandled,
-        )
+        let tracker = Rc::clone(&unhandled);
+        rt.set_host_promise_rejection_tracker(Some(Box::new(
+            move |ctx, promise, reason, handled| {
+                tracker.borrow_mut().track(&ctx, promise, reason, handled);
+            },
+        )))
         .await;
 
-        // Release all Persistent JS handles and tracker closures before dropping the context/runtime.
-        drop(unhandled_guard);
-        rt.set_host_promise_rejection_tracker(None).await;
-        drop(unhandled);
-        drop(ctx);
-        drop(rt);
-        result
+        Ok(Self {
+            unhandled: UnhandledRejectionsGuard(unhandled),
+            ctx,
+            rt,
+            host,
+            recorded,
+        })
+    }
+}
+
+impl JsEngine for QuickJsEngine {
+    async fn load_entry<H: ModuleHost + 'static>(
+        &self,
+        entry_path: &str,
+        host: Rc<RefCell<H>>,
+    ) -> Result<Vec<WorkflowDefinition>, EngineError> {
+        let entry_source = host
+            .borrow_mut()
+            .load(entry_path)
+            .map_err(EngineError::Module)?;
+        let realm = Realm::open(host).await?;
+        run_entry(&realm, entry_path, entry_source).await
     }
 }
 
 async fn run_entry<H: ModuleHost + 'static>(
-    rt: &AsyncRuntime,
-    ctx: &AsyncContext,
+    realm: &Realm<H>,
     entry_path: &str,
     entry_source: String,
-    host: &Rc<RefCell<H>>,
-    recorded: &Rc<RefCell<RecordedModuleError>>,
-    unhandled: &Rc<RefCell<UnhandledRejections>>,
 ) -> Result<Vec<WorkflowDefinition>, EngineError> {
-    let entry_owned = entry_path.to_owned();
-    let host_for_eval = Rc::clone(host);
-    let recorded_for_eval = Rc::clone(recorded);
+    let Realm {
+        ctx,
+        rt,
+        host,
+        recorded,
+        unhandled,
+    } = realm;
 
     let eval_result = ctx
         .async_with(
             async |ctx| -> Result<Vec<WorkflowDefinition>, EngineError> {
-                let eval = EvalCtx::new(&ctx, &host_for_eval, &recorded_for_eval);
-                let is_workflow = install_stead_module(&eval).await?;
-
-                let declared = eval.catch(Module::declare(
-                    ctx.clone(),
-                    entry_owned.as_str(),
-                    entry_source,
-                ))?;
-                let (evaluated, promise) = eval.catch(declared.eval())?;
-                eval.catch(promise.into_future::<Value>().await)?;
-
-                extract_definitions(&eval, &entry_owned, &evaluated, &is_workflow)
+                let eval = EvalCtx::new(&ctx, host, recorded);
+                let runtime = install_stead_module(&eval, None).await?;
+                let is_workflow: Function<'_> = eval.catch(runtime.get("isWorkflow"))?;
+                let evaluated = evaluate_entry(&eval, entry_path, entry_source).await?;
+                default_workflows(&eval, entry_path, &evaluated, &is_workflow)?
+                    .into_iter()
+                    .map(|item| decode_workflow_definition(&eval, entry_path, item))
+                    .collect()
             },
         )
         .await;
@@ -421,12 +459,12 @@ async fn run_entry<H: ModuleHost + 'static>(
         return Err(map_job_error(ctx, job_err, host, recorded).await);
     }
 
-    let first_unhandled = unhandled.borrow_mut().take_first();
-    if let Some(reason) = first_unhandled {
+    let first_unhandled = unhandled.0.borrow_mut().take_first();
+    if let Some(first) = first_unhandled {
         let err = ctx
             .with(|ctx| {
                 let eval = EvalCtx::new(&ctx, host, recorded);
-                match reason.restore(&ctx) {
+                match first.reason.restore(&ctx) {
                     Ok(val) => eval.map_thrown_value(val),
                     Err(err) => EngineError::Runtime(err.to_string()),
                 }
@@ -438,9 +476,23 @@ async fn run_entry<H: ModuleHost + 'static>(
     Ok(defs)
 }
 
+async fn evaluate_entry<'js, H: ModuleHost>(
+    eval: &EvalCtx<'_, 'js, H>,
+    entry_path: &str,
+    entry_source: String,
+) -> Result<Module<'js, Evaluated>, EngineError> {
+    let declared = eval.catch(Module::declare(eval.ctx.clone(), entry_path, entry_source))?;
+    let (evaluated, promise) = eval.catch(declared.eval())?;
+    eval.catch(promise.into_future::<Value>().await)?;
+    Ok(evaluated)
+}
+
+/// Evaluates the `stead` module so that workflows can import it, and returns what
+/// `createSteadRuntime` in `stead.js` returned. A Run passes the `bridge` its code calls.
 async fn install_stead_module<'js, H: ModuleHost>(
     eval: &EvalCtx<'_, 'js, H>,
-) -> Result<Function<'js>, EngineError> {
+    bridge: Option<Object<'js>>,
+) -> Result<Object<'js>, EngineError> {
     let internal = eval.catch(Module::declare(
         eval.ctx.clone(),
         STEAD_INTERNAL_MODULE,
@@ -451,9 +503,8 @@ async fn install_stead_module<'js, H: ModuleHost>(
 
     let create_runtime: Function<'js> = eval.catch(evaluated.get("createSteadRuntime"))?;
     let checker = eval.catch(Function::new(eval.ctx.clone(), check_schema_value))?;
-    let runtime_obj: Object<'js> = eval.catch(create_runtime.call((checker,)))?;
+    let runtime_obj: Object<'js> = eval.catch(create_runtime.call((checker, bridge)))?;
     let exports: Object<'js> = eval.catch(runtime_obj.get("exports"))?;
-    let is_workflow: Function<'js> = eval.catch(runtime_obj.get("isWorkflow"))?;
 
     let globals = eval.ctx.globals();
     eval.catch(globals.set(STEAD_BRIDGE_GLOBAL, exports))?;
@@ -473,7 +524,7 @@ async fn install_stead_module<'js, H: ModuleHost>(
     let _ = globals.remove(STEAD_BRIDGE_GLOBAL);
     public_res?;
 
-    Ok(is_workflow)
+    Ok(runtime_obj)
 }
 
 /// The host side of an `s` schema's `check()`: JSON text in, the list of mismatches out.
@@ -503,12 +554,13 @@ async fn map_job_error<H: ModuleHost>(
     .await
 }
 
-fn extract_definitions<'js, H: ModuleHost>(
+/// The Workflow definitions that a module exports by default, as `workflow()` returned them.
+fn default_workflows<'js, H: ModuleHost>(
     eval: &EvalCtx<'_, 'js, H>,
     entry_path: &str,
     module: &Module<'js, Evaluated>,
     is_workflow: &Function<'js>,
-) -> Result<Vec<WorkflowDefinition>, EngineError> {
+) -> Result<Vec<Object<'js>>, EngineError> {
     let ns = eval.catch(module.namespace())?;
     if !eval.catch(ns.contains_key("default"))? {
         return Err(EngineError::Definition(
@@ -540,38 +592,29 @@ fn extract_definitions<'js, H: ModuleHost>(
         vec![default_val]
     };
 
-    let mut definitions = Vec::with_capacity(items.len());
+    let mut workflows = Vec::with_capacity(items.len());
     for item in items {
-        definitions.push(decode_workflow_definition(
-            eval,
-            entry_path,
-            item,
-            is_workflow,
-        )?);
+        if !eval.catch(is_workflow.call::<_, bool>((item.clone(),)))? {
+            return Err(EngineError::Definition(
+                DefinitionError::InvalidDefaultExport {
+                    entry: entry_path.to_owned(),
+                    reason: "export default entries must be created with workflow()".to_owned(),
+                },
+            ));
+        }
+        workflows.push(
+            item.into_object()
+                .expect("isWorkflow only returns true for plain objects"),
+        );
     }
-
-    Ok(definitions)
+    Ok(workflows)
 }
 
 fn decode_workflow_definition<'js, H: ModuleHost>(
     eval: &EvalCtx<'_, 'js, H>,
     entry_path: &str,
-    value: Value<'js>,
-    is_workflow: &Function<'js>,
+    obj: Object<'js>,
 ) -> Result<WorkflowDefinition, EngineError> {
-    let valid: bool = eval.catch(is_workflow.call((value.clone(),)))?;
-    if !valid {
-        return Err(EngineError::Definition(
-            DefinitionError::InvalidDefaultExport {
-                entry: entry_path.to_owned(),
-                reason: "export default entries must be created with workflow()".to_owned(),
-            },
-        ));
-    }
-
-    let obj = value
-        .into_object()
-        .expect("isWorkflow only returns true for plain objects");
     let name: String = eval.catch(obj.get("name"))?;
     let options: Object<'js> = eval.catch(obj.get("options"))?;
 

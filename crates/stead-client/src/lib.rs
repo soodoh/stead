@@ -23,7 +23,8 @@
 //! [`Client::environment_index`] the Environment index's records.
 //!
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
-//! [`local_socket_path`], and [`Client::connect_ssh`] a remote one over SSH.
+//! [`local_socket_path`], [`Client::connect_ssh`] a remote one over SSH, and
+//! [`Client::connect_websocket`] one over the network.
 //! [`Client::with_dialer`] takes any other transport, such as the in-memory one the conformance
 //! fixtures use.
 #![deny(missing_docs)]
@@ -31,6 +32,7 @@
 mod socket;
 mod ssh;
 mod uuid;
+mod websocket;
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -53,20 +55,24 @@ use stead_protocol::thread_log::{Items, ThreadId};
 pub use socket::local_socket_path;
 pub use ssh::SshRoute;
 pub use stead_protocol::client::{ClientConfig, ClientEvent, RequestId};
+pub use websocket::WebSocketRoute;
 
-/// One open transport to Steady: a byte stream that carries length-prefixed frames.
+/// One open transport to Steady: a byte stream that carries frames, length-prefixed or in a
+/// WebSocket's messages.
 pub struct Connection {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
+    encode: Encode,
+    decoder: Box<dyn Decode>,
     shutdown: Box<dyn FnMut() + Send>,
     why_final: WhyFinal,
     keepalive: Keepalive,
 }
 
 impl Connection {
-    /// A transport from its two halves. `shutdown` must make a blocked read of `reader` and a
-    /// blocked write to `writer` return, with end of file or an error; the client calls it when
-    /// it closes the connection, or finds it dead.
+    /// A transport of length-prefixed frames, from its two halves. `shutdown` must make a blocked
+    /// read of `reader` and a blocked write to `writer` return, with end of file or an error; the
+    /// client calls it when it closes the connection, or finds it dead.
     pub fn new(
         reader: impl Read + Send + 'static,
         writer: impl Write + Send + 'static,
@@ -75,6 +81,8 @@ impl Connection {
         Self {
             reader: Box::new(reader),
             writer: Box::new(writer),
+            encode: Box::new(length_prefixed::encode),
+            decoder: Box::new(length_prefixed::Decoder::new()),
             shutdown: Box::new(shutdown),
             why_final: Box::new(|_| None),
             keepalive: Keepalive::default(),
@@ -95,6 +103,41 @@ impl Connection {
             // It fails only when the socket is already shut down or gone.
             let _ = closer.shutdown(std::net::Shutdown::Both);
         }))
+    }
+}
+
+/// Turns a frame into the bytes that carry it.
+type Encode = Box<dyn FnMut(&Frame) -> Result<Vec<u8>, ProtocolError> + Send>;
+
+/// Gets frames out of the bytes that arrive, however the reads split or join them.
+trait Decode: Send {
+    /// Takes the bytes of one read.
+    fn push(&mut self, bytes: &[u8]);
+
+    /// The next whole frame, or `None` when that takes more bytes.
+    fn next_frame(&mut self) -> Result<Option<Frame>, End>;
+
+    /// Bytes that the framing itself has to send because of what has arrived.
+    fn take_reply(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+/// Why no more frames come out of a connection that still brings bytes.
+enum End {
+    /// The server broke the protocol.
+    Broken(ProtocolError),
+    /// The server closed the connection, or broke the framing in a way that has no answer.
+    Closed,
+}
+
+impl Decode for length_prefixed::Decoder {
+    fn push(&mut self, bytes: &[u8]) {
+        self.push(bytes);
+    }
+
+    fn next_frame(&mut self) -> Result<Option<Frame>, End> {
+        self.next_frame().map_err(End::Broken)
     }
 }
 
@@ -194,6 +237,8 @@ enum Input {
     Wake,
     /// A frame arrived on the connection of this generation.
     Frame(u64, Frame),
+    /// The framing has these bytes to send on the connection of this generation.
+    Reply(u64, Vec<u8>),
     /// The server broke the protocol on the connection of this generation.
     Broken(u64, ProtocolError),
     /// The connection of this generation dropped.
@@ -221,6 +266,11 @@ impl Client {
     pub fn connect_ssh(config: ClientConfig, route: SshRoute) -> Self {
         let build = config.build.clone();
         Self::with_dialer(config, Backoff::default(), move || route.connect(&build))
+    }
+
+    /// A client of the Steady that `route` leads to over a WebSocket.
+    pub fn connect_websocket(config: ClientConfig, route: WebSocketRoute) -> Self {
+        Self::with_dialer(config, Backoff::default(), move || Ok(route.connect()))
     }
 
     /// A client that opens each connection with `dial`, and waits between attempts as
@@ -393,6 +443,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The connection the background thread has open.
 struct Live {
     writer: Box<dyn Write + Send>,
+    encode: Encode,
     shutdown: Shutdown,
     last_alive: LastAlive,
     ping_after: Duration,
@@ -424,6 +475,13 @@ impl Live {
         self.writer.flush()?;
         self.last_sent = Instant::now();
         Ok(())
+    }
+
+    /// Writes bytes that the framing has to send. They don't put off a ping, because Steady never
+    /// hears of them.
+    fn reply(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writer.write_all(bytes)?;
+        self.writer.flush()
     }
 
     fn close(mut self) {
@@ -473,10 +531,17 @@ impl Worker {
                 Input::Frame(generation, frame) if generation == self.generation => {
                     lock(&self.shared.session).handle_frame(frame);
                 }
+                Input::Reply(generation, bytes) if generation == self.generation => {
+                    if let Some(live) = &mut self.live
+                        && live.reply(&bytes).is_err()
+                    {
+                        self.lose_connection();
+                    }
+                }
                 Input::Broken(generation, error) if generation == self.generation => {
                     if let Some(live) = &mut self.live {
                         let frame = Frame::Control(error.closing_frame());
-                        if let Ok(bytes) = length_prefixed::encode(&frame) {
+                        if let Ok(bytes) = (live.encode)(&frame) {
                             let _ = live.writer.write_all(&bytes);
                         }
                     }
@@ -489,7 +554,11 @@ impl Worker {
                     self.close_connection();
                     lock(&self.shared.session).unreachable(reason);
                 }
-                Input::Frame(..) | Input::Broken(..) | Input::Lost(_) | Input::Unreachable(..) => {}
+                Input::Frame(..)
+                | Input::Reply(..)
+                | Input::Broken(..)
+                | Input::Lost(_)
+                | Input::Unreachable(..) => {}
                 Input::Stop => {
                     self.close_connection();
                     return;
@@ -521,12 +590,15 @@ impl Worker {
             Ok(connection) => {
                 let generation = self.generation;
                 let inputs = self.shared.inputs.clone();
-                let (reader, why_final) = (connection.reader, connection.why_final);
+                let (reader, decoder) = (connection.reader, connection.decoder);
+                let why_final = connection.why_final;
                 let last_alive: LastAlive = Arc::new(Mutex::new(Instant::now()));
                 let heard = Arc::clone(&last_alive);
                 thread::Builder::new()
                     .name("stead-client-reader".to_owned())
-                    .spawn(move || read_frames(reader, why_final, generation, &inputs, &heard))
+                    .spawn(move || {
+                        read_frames(reader, decoder, why_final, generation, &inputs, &heard);
+                    })
                     .expect("the OS can start a thread");
                 let Keepalive {
                     ping_after,
@@ -542,6 +614,7 @@ impl Worker {
                     .expect("the OS can start a thread");
                 self.live = Some(Live {
                     writer: connection.writer,
+                    encode: connection.encode,
                     shutdown,
                     last_alive,
                     ping_after,
@@ -581,7 +654,7 @@ impl Worker {
                 Output::Send(frame) => {
                     let Some(live) = &mut self.live else { continue };
                     // A frame over the 16 MiB limit can't be sent; Steady would refuse it.
-                    let Ok(bytes) = length_prefixed::encode(&frame) else {
+                    let Ok(bytes) = (live.encode)(&frame) else {
                         continue;
                     };
                     if live.write(&bytes).is_err() {
@@ -626,16 +699,16 @@ fn close_when_dead(
 /// thread. It notes each time that anything arrives.
 fn read_frames(
     mut reader: Box<dyn Read + Send>,
+    mut decoder: Box<dyn Decode>,
     why_final: WhyFinal,
     generation: u64,
     inputs: &Sender<Input>,
     last_alive: &LastAlive,
 ) {
-    let mut decoder = length_prefixed::Decoder::new();
     let mut buf = vec![0; 64 * 1024];
     // What has arrived, until that makes a frame.
     let mut before_first_frame = Some(Vec::new());
-    let end = 'connection: loop {
+    let end = loop {
         let read = match reader.read(&mut buf) {
             Ok(0) | Err(_) => break Input::Lost(generation),
             Ok(read) => read,
@@ -645,7 +718,7 @@ fn read_frames(
         if let Some(bytes) = &mut before_first_frame {
             bytes.extend_from_slice(&buf[..read]);
         }
-        loop {
+        let end = loop {
             match decoder.next_frame() {
                 Ok(Some(frame)) => {
                     before_first_frame = None;
@@ -653,9 +726,17 @@ fn read_frames(
                         return;
                     }
                 }
-                Ok(None) => break,
-                Err(error) => break 'connection Input::Broken(generation, error),
+                Ok(None) => break None,
+                Err(End::Broken(error)) => break Some(Input::Broken(generation, error)),
+                Err(End::Closed) => break Some(Input::Lost(generation)),
             }
+        };
+        let reply = decoder.take_reply();
+        if !reply.is_empty() && inputs.send(Input::Reply(generation, reply)).is_err() {
+            return;
+        }
+        if let Some(end) = end {
+            break end;
         }
     };
     // A server that has spoken the protocol and then breaks it is there, so it can be tried again.
