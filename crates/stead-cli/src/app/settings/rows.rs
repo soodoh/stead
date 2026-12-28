@@ -279,17 +279,23 @@ fn grouped(
 
 /// Says that `file` is refused, over the settings.
 fn refused(tab: SettingsTab, file: &str, error: &str) -> Section {
-    let mut detail = vec!["The settings from before stay in force until it is mended.".to_owned()];
-    if tab.is_steadys() {
+    let detail = [
+        "The settings from before stay in force until it is mended.",
         // What is wrong can be mended here, so it has to show.
-        detail.push("What shows here is what the file says, as far as it can be read.".to_owned());
-    }
+        "What shows here is what the file says, as far as it can be read.",
+    ];
+    trouble(tab, "refused", format!("{file} is refused"), error, &detail)
+}
+
+/// Says over the settings what is wrong.
+fn trouble(tab: SettingsTab, id: &str, title: String, error: &str, detail: &[&str]) -> Section {
+    let detail = detail.iter().map(|&line| line.to_owned()).collect();
     Section {
-        name: format!("settings.{}.refused", tab.name()),
-        title: format!("{file} is refused"),
+        name: format!("settings.{}.{id}", tab.name()),
+        title,
         comes_folded: false,
         profile: None,
-        rows: vec![note("refused", one_line(error), detail)],
+        rows: vec![note(id, one_line(error), detail)],
     }
 }
 
@@ -302,20 +308,6 @@ impl Settings {
 
     pub(super) fn section(&self, name: &str) -> Option<&Section> {
         self.sections.iter().find(|section| section.name == name)
-    }
-
-    /// What the scope itself has for a setting now, if it has it.
-    pub(super) fn own_value(&self, scope: &Scope, path: &[String]) -> Option<String> {
-        let mut rows = self.sections.iter().flat_map(|section| &section.rows);
-        rows.find_map(|(_, what)| match what {
-            What::Setting {
-                scope: it,
-                setting,
-                value,
-                is_own: true,
-            } if it == scope && setting.path == path => Some(shown(setting, value.as_ref())),
-            _ => None,
-        })
     }
 }
 
@@ -385,7 +377,9 @@ impl ViewState<'_> {
                 is_own,
             }) => {
                 hints.push(match setting.kind {
-                    Kind::Value if setting.is_boolean() => open("turn on or off"),
+                    Kind::Value if setting.is_boolean() && value.is_some() => {
+                        open("turn on or off")
+                    }
                     Kind::Value | Kind::Secret | Kind::Item(_) => open("edit"),
                     Kind::Table | Kind::List => open("add an entry"),
                     Kind::Entry => open("set it up").filter(|_| value.is_none()),
@@ -425,13 +419,18 @@ impl ViewState<'_> {
         if let Some(refusal) = &settings.refusal {
             sections.insert(0, refused(tab, "steady.toml", refusal));
         }
+        if let Some(why) = settings.failure.as_ref().or(settings.unreadable.as_ref()) {
+            let title = "steady.toml can't be read".to_owned();
+            let detail = ["What shows here is from before."];
+            sections.insert(0, trouble(tab, "unreadable", title, why, &detail));
+        }
         sections
     }
 
     fn device_sections(&self, tab: SettingsTab) -> Vec<Section> {
         let settings = self.settings;
         let device = &settings.device;
-        let mut all = schema::settings(&settings.device_schema, Some(&device.effective));
+        let mut all = schema::settings(&settings.device_schema, Some(&device.all));
         all.retain(|setting| tab.has(&setting.path[0]));
         let mut sections = grouped(tab, all, |id, title, setting| {
             let own = lookup_json(&device.own, &setting.path);
@@ -444,7 +443,7 @@ impl ViewState<'_> {
                 ),
                 // Its entries go over the ones that `stead` comes with.
                 Kind::Table | Kind::Entry if own.is_some() => {
-                    (lookup_json(&device.effective, &setting.path), default)
+                    (lookup_json(&device.all, &setting.path), default)
                 }
                 _ => (own, default),
             };
@@ -466,7 +465,7 @@ impl ViewState<'_> {
     }
 
     fn preset_row(&self) -> (Row, What) {
-        let preset = preset_of(&self.settings.device.effective);
+        let preset = preset_of(&self.settings.device.all);
         let names: Vec<&str> = PRESETS.iter().map(|(name, ..)| *name).collect();
         let row = Row {
             id: "preset".to_owned(),
@@ -569,14 +568,20 @@ impl ViewState<'_> {
             signs_in: known.is_some_and(|it| it.signs_in),
         };
         let is_enabled = own.and_then(|it| it.get("enabled")) != Some(&json!(false));
-        let is_listing = self.settings.asked.harnesses;
+        let is_listing = self.settings.asked.harnesses || self.settings.harnesses_due.is_some();
         let (binary, detail) = match (info, known) {
             (Some((harness, profile)), _) => {
                 let (version, detail) = version(harness, &profile.binary);
                 (format!("{}{version}", harness.name), detail)
             }
-            (None, Some(harness)) => (format!("{}, checking…", harness.name), Vec::new()),
-            (None, None) if is_listing => (format!("{harness}, checking…"), Vec::new()),
+            (None, Some(harness)) if is_listing => {
+                (format!("{}, checking…", harness.name), Vec::new())
+            }
+            (None, Some(harness)) => (format!("{}, version unknown", harness.name), Vec::new()),
+            // Once Steady has listed the Harnesses, one that isn't among them is none.
+            (None, None) if self.settings.harnesses.is_none() => {
+                (format!("{harness}, checking…"), Vec::new())
+            }
             (None, None) => (format!("Stead knows no Harness {harness}"), Vec::new()),
         };
         let off = if is_enabled { "" } else { " · off" };

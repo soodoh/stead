@@ -19,7 +19,7 @@ mod write;
 use serde_json::{Value as Json, json};
 use stead_protocol::Timestamp;
 use stead_protocol::harness::HarnessInfo;
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 use stead_protocol::settings::{SettingsRevision, SettingsStatus};
 use stead_protocol::terminal::TerminalId;
 use toml_edit::Document;
@@ -27,7 +27,7 @@ use toml_edit::Document;
 use super::outline::{Outline, TabLabel, Target};
 use super::{App, ConnectionState, Effect, Memory, Popup, ViewState};
 use crate::config::value::{item_to_json, lookup_json};
-use crate::config::{self, ClientState, Config, LoadedConfig, ProjectKey, Revision, View};
+use crate::config::{self, ClientState, Config, ProjectKey, Revision, View};
 use crate::keymap::{Action, Context};
 pub(crate) use form::{Cell, Field, Form, Input};
 use rows::{Section, What};
@@ -141,10 +141,12 @@ impl SettingsTab {
 #[derive(Clone, Debug)]
 struct DeviceFile {
     revision: Revision,
-    /// What the last version that could be read has itself.
+    /// What the file has itself, also when it is refused: an edit is made to that. Of a version that
+    /// isn't TOML, which can't be edited, it is what the one before had.
     own: Json,
-    /// Every setting in force.
-    effective: Json,
+    /// Every setting as it shows: what is in force, or while the file is refused, what it has over
+    /// the defaults.
+    all: Json,
 }
 
 /// The Environment's `steady.toml`.
@@ -154,6 +156,8 @@ struct SteadysFile {
     text: String,
     /// What the last version that is TOML has.
     own: Json,
+    /// Whether `revision` is from an edit whose text hasn't come yet.
+    is_behind: bool,
 }
 
 /// Its schema, in the parts that the tabs show.
@@ -182,12 +186,14 @@ pub(crate) struct Settings {
     steadys: Option<SteadysFile>,
     /// What is wrong with the `steady.toml` on disk.
     refusal: Option<String>,
-    /// Why Steady's settings can't be shown.
+    /// Why Steady can't give its settings, which it isn't asked for again then.
     failure: Option<String>,
+    /// Why the text couldn't be read the last time, which may pass.
+    unreadable: Option<String>,
     /// The Harnesses, as of the last answer.
     harnesses: Option<Vec<HarnessInfo>>,
     asked: Asked,
-    /// When the text was last given.
+    /// When the text was last answered.
     text_at: Option<Timestamp>,
     is_text_due: bool,
     /// When to ask for the Harnesses again.
@@ -216,12 +222,13 @@ impl Default for Settings {
             device: DeviceFile {
                 revision: Revision::MISSING,
                 own: json!({}),
-                effective: as_json(&Config::default()),
+                all: as_json(&Config::default()),
             },
             schema: None,
             steadys: None,
             refusal: None,
             failure: None,
+            unreadable: None,
             harnesses: None,
             asked: Asked::default(),
             text_at: None,
@@ -240,6 +247,19 @@ impl Default for Settings {
 
 fn as_json(config: &Config) -> Json {
     serde_json::to_value(config).expect("the settings are maps with texts for keys")
+}
+
+/// `value` with what `file` has in its place, table by table.
+fn over(value: &Json, file: &Json) -> Json {
+    let (Some(old), Some(new)) = (value.as_object(), file.as_object()) else {
+        return file.clone();
+    };
+    let mut table = old.clone();
+    for (name, new) in new {
+        let old = old.get(name).unwrap_or(&Json::Null);
+        table.insert(name.clone(), over(old, new));
+    }
+    Json::Object(table)
 }
 
 /// What a TOML file has, or nothing if it isn't one.
@@ -298,6 +318,7 @@ impl SteadysFile {
             revision,
             text,
             own: own.unwrap_or_else(|| json!({})),
+            is_behind: false,
         }
     }
 
@@ -393,7 +414,7 @@ impl ViewState<'_> {
     fn no_settings(&self, tab: SettingsTab) -> String {
         let settings = self.settings;
         if tab.is_steadys()
-            && let Some(failure) = &settings.failure
+            && let Some(failure) = settings.failure.as_ref().or(settings.unreadable.as_ref())
         {
             return format!("Steady's settings can't be shown: {failure}");
         }
@@ -422,11 +443,14 @@ impl App {
     pub(super) fn device_settings_changed(&mut self, text: &str, revision: Revision) {
         let settings = &mut self.settings;
         settings.device.revision = revision;
-        settings.device.effective = as_json(&self.loaded.config);
-        // A refused version isn't in force.
-        if text.parse::<LoadedConfig>().is_ok()
+        if revision != Revision::UNREADABLE
             && let Some(own) = parse(text)
         {
+            settings.device.all = if self.config_error.is_none() {
+                as_json(&self.loaded.config)
+            } else {
+                over(&settings.device_default, &own)
+            };
             settings.device.own = own;
         }
         settings.built_for = None;
@@ -456,12 +480,17 @@ impl App {
         let settings = &mut self.settings;
         settings.refusal = refusal;
         settings.is_text_due = true;
+        // Steady had its profiles from before while the file was refused.
+        if settings.refusal.is_none() {
+            settings.harnesses_due = later(self.now, SETTLE);
+        }
         settings.built_for = None;
     }
 
     /// Has Steady asked again for what it couldn't say, now that another one may answer.
     pub(super) fn forget_settings_failure(&mut self) {
         self.settings.failure = None;
+        self.settings.unreadable = None;
         self.settings.asked = Asked::default();
         self.settings.is_text_due = true;
         self.settings.built_for = None;
@@ -550,11 +579,22 @@ impl App {
             ) => {
                 settings.asked.text = false;
                 settings.text_at = self.now;
+                if settings.unreadable.take().is_some() {
+                    settings.built_for = None;
+                }
                 let before = settings.steadys.as_ref();
                 // Most of the time nothing has changed, and then nothing is drawn again.
-                let is_new = before.is_none_or(|it| it.revision != revision || it.text != text);
+                let is_same =
+                    |it: &SteadysFile| !it.is_behind && it.revision == revision && it.text == text;
+                let is_new = !before.is_some_and(is_same);
                 if is_new {
-                    settings.steadys = Some(SteadysFile::new(revision, text, before));
+                    let steadys = SteadysFile::new(revision, text, before);
+                    let profiles = |it: &SteadysFile| it.own.get("profiles").cloned();
+                    // Which Harnesses there are, and in which version, only Steady can say.
+                    if before.is_some_and(|before| profiles(before) != profiles(&steadys)) {
+                        settings.harnesses_due = later(self.now, SETTLE);
+                    }
+                    settings.steadys = Some(steadys);
                     settings.built_for = None;
                 }
                 self.renew_base();
@@ -566,6 +606,14 @@ impl App {
             ) => {
                 settings.asked.harnesses = false;
                 settings.harnesses = Some(harnesses);
+            }
+            (RequestBody::SettingsText, Outcome::Error(error))
+                if error.code != ErrorCode::UnknownRequest =>
+            {
+                settings.asked.text = false;
+                settings.text_at = self.now;
+                self.text_unreadable(error.message);
+                return Vec::new();
             }
             (RequestBody::SettingsSchema | RequestBody::SettingsText, Outcome::Error(error)) => {
                 settings.asked.schema = false;
@@ -594,6 +642,22 @@ impl App {
         }
         self.settings.built_for = None;
         Vec::new()
+    }
+
+    /// Says why Steady couldn't read its file, which it is asked for again later.
+    fn text_unreadable(&mut self, why: String) {
+        self.tell_conflicted_form(&why);
+        let settings = &mut self.settings;
+        if settings.unreadable.as_ref() == Some(&why) {
+            return;
+        }
+        // The row that says so may not be on the screen.
+        let has_rows = settings.steadys.is_some();
+        settings.unreadable = Some(why.clone());
+        settings.built_for = None;
+        if has_rows && self.view == Some(View::Settings) {
+            self.fail(why);
+        }
     }
 
     /// Has the Harnesses asked for again once a sign-in is over.
@@ -646,5 +710,23 @@ impl App {
                 .clone()
                 .map(What::Profile),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RENAMED;
+
+    #[test]
+    fn the_renamed_keys_are_the_ones_that_steady_reads() {
+        let registry = include_str!("../../../stead-daemon/src/settings.rs");
+        let calls = registry.split(".renamed(").skip(1);
+        let theirs = calls.map(|call| {
+            let mut names = call.split('"').skip(1).step_by(2);
+            [names.next().unwrap(), names.next().unwrap()]
+        });
+        let theirs: Vec<_> = theirs.collect();
+        let ours = RENAMED.map(|(old, new)| [old.join("."), new.join(".")]);
+        assert_eq!(theirs, ours);
     }
 }

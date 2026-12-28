@@ -7,7 +7,7 @@ use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 use stead_protocol::settings::{SecretText, SettingsEdit, SettingsRevision, SettingsScope};
 
 use super::form::{Answer, Cell, Field, Form, fields_of};
-use super::rows::{Profile, What, profile_group};
+use super::rows::{Profile, What, profile_group, shown};
 use super::schema::{self, Kind, Setting};
 use super::{SETTLE, Settings, SettingsTab, later};
 use crate::app::outline::{Move, Part, Target};
@@ -58,9 +58,12 @@ pub(super) const PRESETS: [(&str, &str, [&str; 6]); 4] = [
 /// What the user is told who changes something before the last change has been answered.
 const UNANSWERED: &str = "Steady hasn't answered the last change yet";
 
-/// The preset that the settings in force come to, if they do.
-pub(super) fn preset_of(effective: &Json) -> Option<&'static str> {
-    let conversation = &effective["conversation"];
+/// What the user is told who saves something before the text of the last change has come.
+const BEHIND: &str = "Reading steady.toml after the last change. Try again";
+
+/// The preset that `settings` come to, if they do.
+pub(super) fn preset_of(settings: &Json) -> Option<&'static str> {
+    let conversation = &settings["conversation"];
     let is_it = |values: &[&str; 6]| {
         let mut settings = COVERED.iter().zip(values);
         settings.all(|(name, value)| conversation[*name] == *value)
@@ -227,6 +230,12 @@ impl Settings {
         }
     }
 
+    /// Whether what the file has for `scope` is still being asked for after an edit. Until then, a
+    /// list or a table can't be built again from it without losing that edit.
+    fn is_behind(&self, scope: &Scope) -> bool {
+        *scope != Scope::Device && self.steadys.as_ref().is_some_and(|it| it.is_behind)
+    }
+
     /// Whether the file refers to the secret with this name.
     fn names_secret(&self, name: &str) -> bool {
         let mut names = Vec::new();
@@ -313,8 +322,9 @@ impl App {
                 value,
                 ..
             }) => {
-                if setting.is_boolean() {
-                    let is_on = value.as_ref().and_then(Json::as_bool).unwrap_or(false);
+                // One whose default depends on the machine has no other state to go to.
+                let is_on = value.as_ref().and_then(Json::as_bool);
+                if let Some(is_on) = is_on.filter(|_| setting.is_boolean()) {
                     let plan = Plan::set(setting.path.clone(), (!is_on).into());
                     return self.write_now(&scope, plan);
                 }
@@ -422,7 +432,7 @@ impl App {
             .iter()
             .map(|(name, what, _)| json!({ "const": name, "description": what }))
             .collect();
-        let preset = preset_of(&self.settings.device.effective);
+        let preset = preset_of(&self.settings.device.all);
         let preset = preset.map(Json::from);
         let field = Field::new("", &json!({ "oneOf": choices }), preset.as_ref(), false);
         let title = "Preset".to_owned();
@@ -476,6 +486,10 @@ impl App {
             }
             _ => return Vec::new(),
         };
+        if self.settings.is_behind(&scope) {
+            self.inform(BEHIND.to_owned());
+            return Vec::new();
+        }
         let name = setting.name();
         let own = self.settings.own(&scope);
         let own = own.and_then(|it| lookup_json(it, &setting.path)).cloned();
@@ -637,6 +651,10 @@ impl App {
         let Some(base) = form.base.clone() else {
             return Vec::new();
         };
+        if matches!(base, Base::Steady(_)) && self.settings.is_behind(&Scope::Environment) {
+            self.tell_form(BEHIND.to_owned());
+            return Vec::new();
+        }
         let Some(answers) = form.answers() else {
             return Vec::new();
         };
@@ -880,6 +898,7 @@ impl App {
         settings.is_text_due = true;
         if let Some(steadys) = &mut settings.steadys {
             steadys.revision = revision;
+            steadys.is_behind = true;
         }
         let of_a_profile = |edit: &SettingsEdit| match edit {
             SettingsEdit::Set { scope, .. } | SettingsEdit::Clear { scope, .. } => {
@@ -972,6 +991,18 @@ impl App {
         }
     }
 
+    /// Says in a form that waits for the file after a conflict why that can't be read.
+    pub(super) fn tell_conflicted_form(&mut self, why: &str) {
+        if let Some(Popup::Form(form)) = &mut self.popup
+            && form.base.is_none()
+        {
+            form.message = Some(one_line(&format!(
+                "steady.toml has changed, and it can't be read: {why}. Trying again…"
+            )));
+            self.changed = true;
+        }
+    }
+
     /// Gives a form that had a conflict the version of the file that shows now, so that saving it
     /// again writes over that.
     pub(super) fn renew_base(&mut self) {
@@ -981,19 +1012,24 @@ impl App {
         if form.base.is_some() {
             return;
         }
-        let (scope, path) = match &form.purpose {
-            Purpose::Set(scope, setting) => (scope.clone(), Some(setting.path.clone())),
+        let (scope, setting) = match &form.purpose {
+            Purpose::Set(scope, setting) => (scope.clone(), Some(setting)),
             Purpose::AddEntry(scope, _) | Purpose::PutItem(scope, ..) => (scope.clone(), None),
             Purpose::Preset => (Scope::Device, None),
             _ => (Scope::Environment, None),
         };
-        // The rows are of the version before.
-        let tab = self.view().shown_tab();
-        self.settings.sections = self.view().build_sections(tab);
-        let now = path.map(|path| match self.settings.own_value(&scope, &path) {
-            Some(value) => format!(" It says {} now.", one_line(&value)),
-            None => " It doesn't set this now.".to_owned(),
-        });
+        // From the file rather than the rows, which on this tab may be of another scope.
+        let own = self.settings.own(&scope);
+        let now =
+            setting.map(
+                |setting| match own.and_then(|own| lookup_json(own, &setting.path)) {
+                    None => " It doesn't set this now.".to_owned(),
+                    Some(_) if setting.kind == Kind::Entry => " It is there now.".to_owned(),
+                    Some(value) => {
+                        format!(" It says {} now.", one_line(&shown(setting, Some(value))))
+                    }
+                },
+            );
         let base = self.settings.base(&scope);
         if let Some(Popup::Form(form)) = &mut self.popup {
             form.base = base;

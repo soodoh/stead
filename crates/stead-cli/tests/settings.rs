@@ -34,6 +34,8 @@ struct File {
     text: String,
     revision: u32,
     next: Vec<String>,
+    /// Why it can't be read, while it can't.
+    unreadable: Option<String>,
 }
 
 impl File {
@@ -128,6 +130,12 @@ impl Steady {
             let mut file = held.lock().unwrap();
             Some(Outcome::Result(match body {
                 RequestBody::SettingsSchema => ResponseBody::SettingsSchema { schema: schema() },
+                RequestBody::SettingsText if file.unreadable.is_some() => {
+                    return Some(Outcome::Error(RequestError {
+                        code: ErrorCode::SettingsFileFailed,
+                        message: file.unreadable.clone().unwrap(),
+                    }));
+                }
                 RequestBody::SettingsText => ResponseBody::SettingsText {
                     revision: file.revision(),
                     text: file.text.clone(),
@@ -1203,10 +1211,14 @@ fn the_view_follows_this_devices_file() {
     driver.save_config("[conversation]\ntools = 'list'\n");
     assert!(line(&driver, "tools ").contains("list · config.toml"));
     assert!(line(&driver, "thinking ").contains("collapse · default"));
-    // A refused version changes nothing but what the View says about it.
+    // What a refused version says shows too, since an edit is made to that.
     driver.save_config("[conversation]\ntools = 'none'\n");
     assert_shows(&driver, "config.toml is refused");
-    assert!(line(&driver, "tools ").contains("list · config.toml"));
+    assert!(line(&driver, "tools ").contains("none · config.toml"));
+    assert!(line(&driver, "thinking ").contains("collapse · default"));
+    // Of one that isn't TOML, there is nothing to show.
+    driver.save_config("[conversation\n");
+    assert!(line(&driver, "tools ").contains("none · config.toml"));
 }
 
 #[test]
@@ -1374,4 +1386,259 @@ fn the_conversations_settings_open_over_it() {
     driver.key(KeyCode::Esc);
     assert_hides(&driver, "preset");
     assert_shows(&driver, "Looking at the tags.");
+}
+
+/// Lets a second and a half pass, which is as long as Steady gets to take over a change, and feeds
+/// the driver the Harnesses.
+fn take_harnesses(steady: &Steady, driver: &mut Driver, millis: i64) {
+    let lists = |body: &RequestBody| matches!(body, RequestBody::HarnessList);
+    let before = steady.count(lists);
+    driver.tick_at(millis);
+    let asked = common::wait_for(|| (steady.count(lists) > before).then_some(()));
+    asked.expect("the Harnesses are asked for");
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::HarnessList { .. }),
+                ..
+            }
+        )
+    });
+}
+
+#[test]
+fn the_profiles_follow_a_file_that_something_else_writes() {
+    let steady = Steady::new("");
+    let mut driver = start(&steady, "profiles");
+    let lists = |body: &RequestBody| matches!(body, RequestBody::HarnessList);
+
+    // A profile is added, and Steady lists it with its binary.
+    steady.write("[profiles.home]\nharness = 'gemini'\n");
+    driver.tick_at(2_500);
+    driver.wait_for(is_answer);
+    assert_shows(&driver, "home · Gemini CLI, checking…");
+    assert_eq!(steady.count(lists), 1, "Steady gets a moment");
+    let home = json!({
+        "slug": "home",
+        "configured": true,
+        "enabled": true,
+        "binary": { "type": "found", "path": "/opt/gemini", "version": "0.9", "tested": false },
+    });
+    let push = |to: &Value| {
+        let mut all = steady.harnesses.lock().unwrap();
+        all[1]["profiles"].as_array_mut().unwrap().push(to.clone());
+    };
+    push(&home);
+    take_harnesses(&steady, &mut driver, 4_000);
+    assert_shows(&driver, "home · Gemini CLI 0.9");
+
+    // One takes the place of the profile that Stead comes with, and leaves it again.
+    steady.harnesses.lock().unwrap()[1]["profiles"][0]["configured"] = json!(true);
+    steady.write("[profiles.gemini]\nname = 'Mine'\n");
+    driver.tick_at(6_500);
+    driver.wait_for(is_answer);
+    take_harnesses(&steady, &mut driver, 8_000);
+    assert_shows(&driver, "gemini ·");
+    steady.harnesses.lock().unwrap()[1]["profiles"][0]["configured"] = json!(false);
+    steady.write("");
+    driver.tick_at(10_500);
+    driver.wait_for(is_answer);
+    take_harnesses(&steady, &mut driver, 12_000);
+    assert_shows(&driver, "gemini ·");
+
+    // Nothing else has the Harnesses asked for.
+    let before = steady.count(lists);
+    steady.write("[archive]\nafter_days = 3\n");
+    driver.tick_at(14_500);
+    driver.wait_for(is_answer);
+    driver.tick_at(16_000);
+    assert_eq!(steady.count(lists), before);
+}
+
+#[test]
+fn a_conflict_on_an_override_says_what_the_project_has_now() {
+    let steady = Steady::new("[archive]\nafter_days = 3\n");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "after_days");
+    driver.key(KeyCode::Char('o'));
+    typed(&mut driver, "0");
+    steady.write("[archive]\nafter_days = 3\n[projects.'/work/stead'.archive]\nafter_days = 5\n");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    assert_shows(&driver, "has changed since you opened this. It says 5 now.");
+    // And when it goes again meanwhile.
+    steady.write("[archive]\nafter_days = 3\n");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    assert_shows(&driver, "It doesn't set this now.");
+}
+
+#[test]
+fn a_conflict_on_a_credential_does_not_show_it() {
+    let steady = Steady::new("[profiles.agy]\nname = 'Mine'\n");
+    let mut driver = start(&steady, "profiles");
+    go_to(&mut driver, "agy ·");
+    driver.key(KeyCode::Enter);
+    go_to(&mut driver, "api_key");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "hunter2");
+    steady.write("[profiles.agy]\nname = 'Mine'\napi_key = 'sk-123'\n");
+    driver.key(KeyCode::Enter);
+    // The secret under a name that is new, the edit, and the text.
+    take_answers(&mut driver, 3);
+    assert_shows(&driver, "It says •••••• now.");
+    assert_hides(&driver, "sk-123");
+}
+
+#[test]
+fn a_conflict_on_a_webhook_says_that_there_is_one_now() {
+    let steady = Steady::new("");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "webhook");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "https://ntfy.sh/me");
+    steady.write("[notifications.webhook]\nurl = 'https://example.com'\n");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    assert_shows(
+        &driver,
+        "has changed since you opened this. It is there now.",
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_read_for_a_moment_is_followed_again() {
+    let steady = Steady::new("[archive]\nafter_days = 3\n");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "after_days");
+    let texts = |body: &RequestBody| matches!(body, RequestBody::SettingsText);
+
+    let why = "steady.toml can't be read: invalid utf-8";
+    steady.file.lock().unwrap().unreadable = Some(why.to_owned());
+    let status = json!({ "file": "steady.toml", "message": "it isn't text" });
+    let fake = &steady.fake;
+    fake.upsert_index_record("settings_status", "steady.toml", status);
+    driver.wait_for(is_change);
+    driver.wait_for(is_answer);
+    assert_shows(&driver, why);
+    assert!(line(&driver, "after_days").contains("3 · Environment"));
+    for _ in 0..40 {
+        driver.key(KeyCode::Char('k'));
+    }
+    assert_shows(&driver, "▾ steady.toml can't be read");
+    assert_app_snapshots!(driver, "unreadable");
+
+    // It is asked for again by itself, but no more often than otherwise.
+    let before = steady.count(texts);
+    driver.tick_at(1_000);
+    assert_eq!(steady.count(texts), before);
+    driver.tick_at(2_500);
+    driver.wait_for(is_answer);
+    assert_eq!(steady.count(texts), before + 1);
+
+    // Mended, it shows at once.
+    steady.file.lock().unwrap().unreadable = None;
+    steady.write("[archive]\nafter_days = 9\n");
+    fake.delete_index_record("settings_status", "steady.toml");
+    driver.wait_for(is_change);
+    driver.wait_for(is_answer);
+    assert_hides(&driver, "can't be read");
+    go_to(&mut driver, "after_days");
+    assert!(line(&driver, "after_days").contains("9 · Environment"));
+}
+
+#[test]
+fn a_form_with_a_conflict_waits_for_a_file_that_cannot_be_read() {
+    let steady = Steady::new("[archive]\nafter_days = 3\n");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "after_days");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "0");
+    steady.write("[archive]\nafter_days = 5\n");
+    steady.file.lock().unwrap().unreadable = Some("no permission".to_owned());
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    assert_shows(&driver, "it can't be read: no permission");
+    assert_shows(&driver, "› 30");
+    steady.file.lock().unwrap().unreadable = None;
+    driver.tick_at(2_500);
+    driver.wait_for(is_answer);
+    assert_shows(&driver, "It says 5 now.");
+    steady.expect("[archive]\nafter_days = 30\n");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    assert!(line(&driver, "after_days").contains("30 · Environment"));
+}
+
+#[test]
+fn a_list_in_a_refused_file_keeps_what_was_just_added() {
+    let steady = Steady::new("");
+    let good = "[[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'\n";
+    let mut driver = start_with(&steady, "keys", good);
+    // The second one isn't finished, so the file is refused.
+    let broken = format!("{good}\n# Mine\n[[keys.command]]\nkey = 'prefix y'\ncommand = ''\n");
+    driver.save_config(&broken);
+    go_to(&mut driver, "command[1]");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Tab);
+    typed(&mut driver, " -p .");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "its command is empty");
+    assert_eq!(driver.saved_config(), broken);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('x'));
+    assert_shows(&driver, "its command is empty");
+    assert_eq!(driver.saved_config(), broken);
+
+    // It has a row of its own, where it can be mended.
+    go_to(&mut driver, "command[2]");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Tab);
+    typed(&mut driver, "htop");
+    driver.key(KeyCode::Enter);
+    assert_eq!(driver.saved_config(), broken.replace("''", "\"htop\""));
+    assert_hides(&driver, "is refused");
+}
+
+#[test]
+fn a_list_is_not_built_again_from_before_the_last_edit() {
+    let steady = Steady::new("");
+    let mut driver = start(&steady, "environment");
+    go_to(&mut driver, "roots");
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "/work");
+    let one = "[[projects.roots]]\npath = '/work'\n";
+    steady.expect(one);
+    driver.key(KeyCode::Enter);
+    // Written, but the text hasn't come yet.
+    take_answers(&mut driver, 1);
+    driver.key(KeyCode::Enter);
+    typed(&mut driver, "/play");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "› /play");
+    assert_eq!(steady.edits().len(), 1);
+    take_answers(&mut driver, 1);
+    steady.expect("");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    let roots = json!([{ "path": "/work" }, { "path": "/play" }]);
+    let expected = set(SettingsScope::Environment, &["projects", "roots"], roots);
+    assert_eq!(steady.edits()[1], [expected]);
+}
+
+#[test]
+fn a_boolean_whose_value_is_not_known_is_chosen() {
+    let steady = Steady::new("");
+    let mut driver = start(&steady, "environment");
+    // Whether it is on by default depends on the machine that Steady is on.
+    go_to(&mut driver, "keep_awake");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "( ) on");
+    driver.key(KeyCode::Down);
+    steady.expect("keep_awake = false\n");
+    driver.key(KeyCode::Enter);
+    take_answers(&mut driver, 2);
+    let expected = set(SettingsScope::Environment, &["keep_awake"], json!(false));
+    assert_eq!(steady.edits(), [[expected]]);
 }
