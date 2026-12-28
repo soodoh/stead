@@ -6,18 +6,17 @@
 //! lines and polls come at any point after the action, each in its own order. Everything is
 //! enumerated or drawn from a fixed seed, so each run plays the same histories.
 //!
-//! A failure prints its history as a call of [`play`], to paste into a test here. Orders that fail
-//! because of a known defect are left out by the rules that return a [`Defect`]. To fix one, remove
-//! what returns it and make the tests pass.
+//! A failure prints its history as a call of [`play`], to paste into a test here. A history that
+//! runs into a known defect isn't played: the rules that return a [`Defect`] find it. To fix one,
+//! remove what returns it and make the tests pass.
 //!
 //! The model does what agy 1.6.4 was seen to do with nested Subagents (#822):
 //!
 //! - A stop of a Subagent also stops the ones below it.
-//! - The session's own agent can't kill a nested Subagent, and nobody can message a killed one.
+//! - The session's own agent can't kill a nested Subagent.
 //! - A Subagent works again when one that it started answers it.
-//! - After an interrupt, a message from the session's own agent starts no nested Subagent until the
-//!   one that started it has messaged it. The adapter takes such a message for a start, which was
-//!   reported along with #822. No order has one.
+//! - Once a nested Subagent is stopped, a message from the session's own agent doesn't start it. After
+//!   an interrupt, one from the Subagent that started it does. After a kill, nothing does.
 //!
 //! Every call has arguments of its own. With equal ones, nothing could tell which of two calls live
 //! output left out.
@@ -26,7 +25,7 @@
 #[path = "agy_reader/home.rs"]
 mod home;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
@@ -139,13 +138,13 @@ impl Action {
 /// One step of a history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    /// The action happens. Stead can't know yet.
+    /// The action happens. What tells Stead, or agy if it is the user's, comes in later steps.
     Do(Action),
-    /// Live output reports the next thing it hasn't yet, or Stead sends the prompt.
+    /// Live output reports the next call that it hasn't yet, or Stead sends the prompt or interrupt.
     Live,
     /// Live output leaves out the next call, and shows text from after it.
     LeaveOut,
-    /// Agy writes the next transcript line.
+    /// Agy writes the next [`Line`].
     Write,
     /// Stead polls, and carries the adapter over to a new one through its saved state.
     Poll,
@@ -165,7 +164,7 @@ struct Truth {
     started: [bool; 4],
     running: [bool; 4],
     killed: [bool; 4],
-    /// A message from the session's own agent doesn't start these.
+    /// The nested ones that a message from the session's own agent doesn't start.
     cut_off: [bool; 4],
     /// Nothing works until the next prompt.
     is_interrupted: bool,
@@ -191,7 +190,7 @@ impl Truth {
         is_working
             && match action {
                 Start(who) => !self.started[who as usize],
-                Message(Parent, to) => is_there(to) && !self.cut_off[to as usize],
+                Message(Parent, to @ (Nested | Deep)) => self.started[to as usize],
                 Message(_, to) | Kill(_, to) => is_there(to),
                 Answer(who) => self.running[who as usize],
                 KillAll(by) => SUBAGENTS.into_iter().any(|who| who > by && is_there(who)),
@@ -207,9 +206,10 @@ impl Truth {
                 self.running[who as usize] = true;
                 self.reports[who as usize].push(Report::Started);
             }
-            Message(by, to) => {
+            Message(Parent, to) if self.cut_off[to as usize] => {}
+            Message(_, to) => {
                 self.running[to as usize] = true;
-                self.cut_off[to as usize] &= by == Parent;
+                self.cut_off[to as usize] = false;
             }
             Answer(who) => {
                 self.answers += 1;
@@ -220,16 +220,14 @@ impl Truth {
             }
             Kill(..) | KillAll(_) | Interrupt => {
                 for who in SUBAGENTS.into_iter().filter(|who| action.stops(*who)) {
-                    self.killed[who as usize] |= self.started[who as usize] && action != Interrupt;
+                    let is_started = self.started[who as usize];
+                    self.killed[who as usize] |= is_started && action != Interrupt;
+                    self.cut_off[who as usize] |= is_started && who != Child;
                     if std::mem::take(&mut self.running[who as usize]) {
                         self.reports[who as usize].push(Report::Stopped);
                     }
                 }
-                if action == Interrupt {
-                    self.is_interrupted = true;
-                    self.cut_off = [Parent, Child, Nested, Deep]
-                        .map(|who| who > Child && self.started[who as usize]);
-                }
+                self.is_interrupted |= action == Interrupt;
             }
             Prompt => self.is_interrupted = false,
         }
@@ -249,18 +247,32 @@ enum Defect {
     /// messaged still counts as running after it answered. If one poll reads the message and an
     /// earlier answer, the new run counts as finished instead.
     MessagedNestedAnswer,
-    /// <https://github.com/soodoh/stead/issues/814>: a kill by a Subagent does nothing if its target
-    /// isn't running as far as the killer's transcript says.
-    KillOfIdle,
-    /// Found for <https://github.com/soodoh/stead/issues/822>: the adapter doesn't see that a
-    /// Subagent works again when one that it started answers it.
+    /// <https://github.com/soodoh/stead/issues/814>: a stop that only a transcript tells of does
+    /// nothing if its target isn't running as far as that transcript says. That one can be idle, or
+    /// have work from a message or answer that is in another transcript.
+    StopOfIdle,
+    /// Found for <https://github.com/soodoh/stead/issues/822> and reported by its PR, #828: the
+    /// adapter doesn't see that a Subagent works again when one that it started answers it.
     WokenByAnswer,
+    /// Found and reported there too: the adapter takes a message from the session's own agent to a
+    /// stopped nested Subagent for the start of a run.
+    MessageToStopped,
     /// Found with this test, and reported as "agy: a stop drops the answer of a nested Subagent that
     /// Stead reads only after the stop".
     NestedAnswerAfterStop,
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
     RunAfterStop,
+}
+
+impl Defect {
+    fn of_lost_answer(who: Actor) -> Self {
+        if who == Child {
+            Self::StopBeforeAnswer
+        } else {
+            Self::NestedAnswerAfterStop
+        }
+    }
 }
 
 /// How live output deals with an action.
@@ -301,7 +313,7 @@ enum LiveItem {
     Prompt(String),
 }
 
-/// What agy writes at once.
+/// What agy writes at once: a line of one transcript, and with it one of another in some cases.
 #[derive(Debug, Clone)]
 struct Line {
     records: Vec<(Actor, Value)>,
@@ -316,12 +328,12 @@ struct World {
     acts: Vec<Act>,
     live: VecDeque<LiveItem>,
     lines: VecDeque<Line>,
-    /// How many lines there are, with those in `lines`.
-    queued: usize,
-    /// How many of them are the parent's.
+    /// How many lines there have been, with those still in `lines`.
+    line_count: usize,
+    /// How many records those have for the parent's transcript.
     parent_len: usize,
     written: usize,
-    /// How many lines had been read after each poll that read some.
+    /// How many lines had been read after each poll that waited for nothing.
     reads: Vec<usize>,
     prompts: usize,
     prompts_sent: usize,
@@ -344,8 +356,9 @@ impl World {
         }
     }
 
-    /// How many stops of `who` came after the answer that is its report number `report`.
-    fn stops_after_answer(&self, who: Actor, report: usize) -> usize {
+    /// How many runs of `who` a stop came after, of those since the answer that is its report number
+    /// `report`, with the run which that answer ended.
+    fn runs_stopped_since(&self, who: Actor, report: usize) -> usize {
         let reports = &self.truth.reports[who as usize][..report];
         let is_answer = |report: &&Report| matches!(report, Report::Completed(_));
         let earlier = reports.iter().filter(is_answer).count();
@@ -353,7 +366,9 @@ impl World {
         acts.by_ref()
             .filter(|act| act.action == Answer(who))
             .nth(earlier);
-        acts.filter(|act| act.action.stops(who)).count()
+        let stops = acts.filter(|act| act.action.stops(who));
+        let runs = stops.filter_map(|stop| self.last_run(who, stop));
+        runs.map(|run| run.index).collect::<BTreeSet<_>>().len()
     }
 
     /// Whether nothing is on its way to Stead.
@@ -368,7 +383,14 @@ impl World {
         let (mut item, mut line) = (None, None);
         let mut defect = None;
         match step {
-            Do(action) => self.act(action),
+            Do(action) => {
+                if let Message(Parent, to) = action
+                    && self.truth.cut_off[to as usize]
+                {
+                    defect = Some(Defect::MessageToStopped);
+                }
+                self.act(action);
+            }
             Live | LeaveOut => {
                 item = self.live.pop_front();
                 self.prompts_sent += usize::from(matches!(item, Some(LiveItem::Prompt(_))));
@@ -430,23 +452,18 @@ impl World {
             match run.map(|run| run.action) {
                 Some(Answer(_)) => return Some(Defect::WokenByAnswer),
                 Some(Message(Parent, _)) if by != Parent && who.starter() == by => {
-                    return Some(Defect::KillOfIdle);
+                    return Some(Defect::StopOfIdle);
                 }
                 _ => {}
             }
-            // One transcript has its lines in order.
+            // This transcript also has the starts, messages and answers of `who`, in order.
             if by != Parent && who.starter() == by {
                 continue;
             }
             let is_read = |action| has(before, action, |act| act.end <= read);
             let is_unread = |action| has(before, action, |act| act.end > read);
-            if is_read(Start(who)) && is_unread(Answer(who)) {
-                if who != Child {
-                    return Some(Defect::NestedAnswerAfterStop);
-                }
-                if is_live {
-                    return Some(Defect::StopBeforeAnswer);
-                }
+            if is_read(Start(who)) && is_unread(Answer(who)) && (is_live || who != Child) {
+                return Some(Defect::of_lost_answer(who));
             }
             if who == Child {
                 continue;
@@ -472,23 +489,20 @@ impl World {
                 return Some(Defect::MessagedNestedAnswer);
             }
             if !is_running {
-                // The last answer ended a run that the session's own agent had a part in.
+                // The session's own agent messaged it in the run that its last answer ended.
                 let is_messaged = answers().next_back().is_some_and(|answer| {
                     let earlier = &before[..answer.index];
-                    let stop = earlier.iter().rposition(|act| act.action.stops(who));
-                    let since = &earlier[stop.unwrap_or_default()..];
+                    let last_stop = earlier.iter().rposition(|act| act.action.stops(who));
+                    let since = &earlier[last_stop.unwrap_or_default()..];
                     has(since, Message(Parent, who), |_| true)
                 });
                 if is_live && is_messaged {
                     return Some(Defect::MessagedNestedAnswer);
                 }
-            } else if !stops_starter && (!is_live || is_unread(Start(who))) {
-                // Only a stop of its starter would tell the adapter that this one ends too.
-                return Some(if by == Parent {
-                    Defect::RunAfterStop
-                } else {
-                    Defect::KillOfIdle
-                });
+            } else if !stops_starter && !is_live {
+                return Some(Defect::StopOfIdle);
+            } else if !stops_starter && is_unread(Start(who)) {
+                return Some(Defect::RunAfterStop);
             }
         }
         None
@@ -558,11 +572,7 @@ impl World {
             let is_unread = |action| has(before, action, |act| act.end > read);
             let is_interrupt = stop.action == Interrupt;
             if is_started && is_unread(Answer(who)) && (is_interrupt || who != Child) {
-                return Some(if who == Child {
-                    Defect::StopBeforeAnswer
-                } else {
-                    Defect::NestedAnswerAfterStop
-                });
+                return Some(Defect::of_lost_answer(who));
             }
             // The adapter is done with an interrupt when it finds no unread call before it.
             let is_run_left_out = before.iter().any(|act| {
@@ -582,7 +592,7 @@ impl World {
     fn act(&mut self, action: Action) {
         let is_first_after_stop = self.truth.is_interrupted;
         let was_running = self.truth.running;
-        let start = self.queued;
+        let start = self.line_count;
         self.truth.apply(action);
         match action {
             Start(who) => {
@@ -594,7 +604,8 @@ impl World {
             Message(by, to) => {
                 let args = json!({ "Recipient": to.id(), "Message": "More" });
                 let received = (to, message(by.id(), "More"));
-                self.call(by, "send_message", args, "Sent.", Some(received));
+                let received = self.truth.running[to as usize].then_some(received);
+                self.call(by, "send_message", args, "Sent.", received);
             }
             Answer(who) => {
                 let text = format!("Answer {}", self.truth.answers);
@@ -627,7 +638,7 @@ impl World {
             index: self.acts.len(),
             action,
             start,
-            end: self.queued,
+            end: self.line_count,
             was_running,
             live: if is_live {
                 LiveReport::Waiting
@@ -640,7 +651,7 @@ impl World {
     }
 
     fn line(&mut self, records: Vec<(Actor, Value)>) {
-        self.queued += 1;
+        self.line_count += 1;
         self.parent_len += records.iter().filter(|(of, _)| *of == Parent).count();
         self.lines.push_back(Line {
             records,
@@ -657,7 +668,7 @@ impl World {
         output: &str,
         with_result: Option<(Actor, Value)>,
     ) {
-        args["toolSummary"] = json!(format!("Call {}", self.queued));
+        args["toolSummary"] = json!(format!("Call {}", self.line_count));
         if by == Parent {
             let result = self.parent_len + 1;
             let args = args.clone();
@@ -739,7 +750,7 @@ struct Player {
     reader: AgyReader,
     adapter: AgyAdapter,
     world: World,
-    /// How many lines each transcript has.
+    /// How many records each transcript has.
     written: [usize; 4],
     open_prompts: Vec<Value>,
     /// How many of the reports in [`Truth::reports`] Steady was told of.
@@ -883,7 +894,7 @@ impl Player {
             // Steady shows a stop at once, and an answer from before it then replaces it.
             if report == Report::Stopped
                 && matches!(next, Some(Report::Completed(_)))
-                && *early_stops < self.world.stops_after_answer(who, *told)
+                && *early_stops < self.world.runs_stopped_since(who, *told)
             {
                 *early_stops += 1;
                 continue;
@@ -986,7 +997,7 @@ fn every_order(first: &[Action], more: usize) -> Vec<Vec<Action>> {
     orders
 }
 
-/// An order of `len` actions, most of which keep the Subagents at work.
+/// An order of `len` actions with fewer stops and prompts than others.
 fn some_order(len: usize, numbers: &mut Numbers) -> Vec<Action> {
     let mut order = Vec::new();
     for _ in 0..len {
@@ -1037,25 +1048,30 @@ fn some_history(
     world.defect.map_or(Ok(history), Err)
 }
 
-/// Plays each of `orders` in some histories, half of which keep up. A stop at the end of each shows
-/// what the adapter believes to be running.
+/// Plays each of `orders` in some histories, half of which keep up.
 fn play_orders(orders: &[Vec<Action>], histories: usize) {
     /// How often to look for another history of an order when one runs into a known defect.
     const TRIES: usize = 20;
-    let mut numbers = Numbers(821);
     let mut played = 0;
     let mut left_out: BTreeMap<Defect, usize> = BTreeMap::new();
     let mut failures = Vec::new();
-    for order in orders {
-        let mut order = order.clone();
-        if Truth::after(&order).allows(KillAll(Parent)) {
-            order.push(KillAll(Parent));
+    for (index, order) in orders.iter().enumerate() {
+        // A stop at the end shows what the adapter believes to be running.
+        let mut stopped = order.clone();
+        if Truth::after(order).allows(KillAll(Parent)) {
+            stopped.push(KillAll(Parent));
         }
         for number in 0..histories {
-            let keeps_up = number % 2 == 0;
-            let mut tries = (0..TRIES).map(|_| some_history(&order, keeps_up, &mut numbers));
+            // Its own numbers keep a history the same when a rule for another one is removed.
+            let mut numbers = Numbers((index * histories + number) as u64);
             let mut defect = None;
-            let history = tries.find_map(|history| history.map_err(|it| defect = Some(it)).ok());
+            let history = [&stopped, order]
+                .into_iter()
+                .flat_map(|order| [order; TRIES])
+                .find_map(|order| {
+                    let history = some_history(order, (index + number) % 2 == 0, &mut numbers);
+                    history.map_err(|it| defect = Some(it)).ok()
+                });
             let Some(history) = history else {
                 *left_out.entry(defect.unwrap()).or_default() += 1;
                 continue;
@@ -1093,7 +1109,15 @@ fn every_order_of_two_actions_after_three_starts() {
     );
 }
 
-/// The interrupt also ends a run of `nested` that a message from the session's own agent began.
+/// The session's own agent has messaged `nested`, which the adapter then counts as one of its own
+/// Subagents too.
+#[test]
+fn every_order_of_three_actions_after_a_message_to_a_nested_subagent() {
+    let first = [Start(Child), Start(Nested), Message(Parent, Nested)];
+    play_orders(&every_order(&first, 3), 1);
+}
+
+/// The interrupt ends the run that such a message was for.
 #[test]
 fn every_order_of_three_actions_after_an_interrupt() {
     let first = [
@@ -1101,9 +1125,8 @@ fn every_order_of_three_actions_after_an_interrupt() {
         Start(Nested),
         Message(Parent, Nested),
         Interrupt,
-        Prompt,
     ];
-    play_orders(&every_order(&first, 3), 8);
+    play_orders(&every_order(&first, 3), 16);
 }
 
 #[test]
