@@ -133,8 +133,9 @@ struct ChildPollState {
     /// finished every call before it.
     #[serde(default)]
     live_step: Option<u64>,
-    /// Direct Subagents that are stopped as far as the parent transcript has been read, whose
-    /// reports are stale until `send_message` resumes them.
+    /// Subagents that the parent started or messaged and that are stopped as far as the parent
+    /// transcript has been read. Their reports are stale until `send_message` resumes them, from
+    /// the parent or from the Subagent that started them.
     #[serde(default)]
     stopped_subagents: BTreeSet<NativeSessionId>,
     /// Subagents that the parent started or messaged and that are in a run, as far as the
@@ -587,6 +588,18 @@ impl ChildPollState {
         }
     }
 
+    /// Records that a transcript shows a new stop of `id`, which also ends the runs that a message
+    /// from the session's own agent began below it.
+    fn end_resumed_under(&mut self, id: &NativeSessionId) {
+        let parents = &self.subagent_parents;
+        let ended = self
+            .resumed_nested
+            .extract_if(.., |nested| has_ancestor(nested, parents, |by| by == id));
+        // One that had finished before that message is not in `running_nested` yet.
+        self.running_nested
+            .extend(ended.filter(|nested| self.transcript_running.contains(nested)));
+    }
+
     /// Records nested Subagents that a transcript shows to be stopped. One that the parent
     /// messaged counts as its own too, so no later stop is for it either.
     fn drop_stopped_nested(&mut self, nested: &[NativeSessionId]) {
@@ -945,10 +958,7 @@ impl AgyAdapter {
                                             next.unread_live.iter().any(|live| live.resumes(&id));
                                         if *outcome == SubagentOutcome::Stopped {
                                             next.stopped_subagents.insert(id.clone());
-                                            let parents = &next.subagent_parents;
-                                            next.resumed_nested.retain(|nested| {
-                                                !has_ancestor(nested, parents, |by| by == &id)
-                                            });
+                                            next.end_resumed_under(&id);
                                             // Live output emitted the stop of anything it knew to
                                             // be running, so this is left only for a stop it
                                             // didn't report, such as when the process ended.
@@ -1085,6 +1095,8 @@ impl AgyAdapter {
                             && !next.is_stopped_or_under(&sender, &stopped_in_poll)
                         {
                             next.suppress_nested_completed.remove(&recipient);
+                            // A stop still in `unread_live` applies again once it is reached.
+                            next.stopped_subagents.remove(&recipient);
                             stopped_in_poll.remove(&recipient);
                             stopped_by_parent.remove(&recipient);
                             next.running_nested.insert(recipient);
@@ -1109,6 +1121,7 @@ impl AgyAdapter {
                             continue;
                         }
                         if *outcome == SubagentOutcome::Stopped {
+                            next.end_resumed_under(&id);
                             next.drop_stopped_nested(std::slice::from_ref(&id));
                             stopped_in_poll.insert(id.clone());
                             if stopped_by_parent.contains(&id) {
