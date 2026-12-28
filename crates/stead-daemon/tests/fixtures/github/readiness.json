@@ -1,0 +1,85 @@
+{
+	"data": {
+		"repository": {
+			"pullRequest": {
+				"mergeable": "MERGEABLE",
+				"reviewDecision": null,
+				"commits": {
+					"nodes": [
+						{
+							"commit": {
+								"statusCheckRollup": {
+									"contexts": {
+										"pageInfo": { "hasNextPage": false, "endCursor": "MTI" },
+										"nodes": [
+											{
+												"__typename": "CheckRun",
+												"name": "Test scope",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "PR title",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Vendored Skills",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Lint",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Test (x86_64 musl)",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Supply chain",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Test (ubuntu-latest)",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Test (macos-latest)",
+												"conclusion": null
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Stress (1/4)",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Stress (2/4)",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Stress (3/4)",
+												"conclusion": "SUCCESS"
+											},
+											{
+												"__typename": "CheckRun",
+												"name": "Stress (4/4)",
+												"conclusion": "SUCCESS"
+											}
+										]
+									}
+								}
+							}
+						}
+					]
+				}
+			}
+		}
+	}
+}

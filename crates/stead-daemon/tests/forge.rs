@@ -1,6 +1,7 @@
 //! Tests of the forge through `stead-client`, against a real Steady and a fake GitHub HTTP server:
 //! finding pull requests by branch, linking by hand, ownership, ETags, how often Steady asks, and
-//! the hook that has a Thread archived.
+//! the hook that has a Thread archived. The forge interface is also asked directly, against what
+//! GitHub was recorded to answer.
 
 mod common;
 #[path = "common/github.rs"]
@@ -10,18 +11,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use common::{Home, outcome, wait_for, write_script};
-use github::{FakeGitHub, TOKEN};
+use github::{FakeGitHub, TOKEN, recording};
 use serde_json::json;
 use stead_client::Client;
 use stead_daemon::database::WriteTx;
 use stead_daemon::database::links::{self, LinkedBy};
 use stead_daemon::database::{environment_index, threads as db_threads};
-use stead_daemon::forge::Reference;
-use stead_daemon::serve::{Options, RunningSteady};
+use stead_daemon::forge::github::GitHub;
+use stead_daemon::forge::{
+    Forge, ForgeError, Issue, PullRequest, Readiness, Reference, Repository,
+};
+use stead_daemon::serve::{self, Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
+use stead_daemon::upgrade::Upgrader;
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::forge::{
@@ -906,4 +912,125 @@ fn nothing_is_asked_while_the_rate_limit_lasts() {
     assert_eq!(asked(), refused);
     world.home.advance_clock(10 * MINUTE);
     steady.card_in(&thread, 7, PullRequestState::Open);
+}
+
+/// The forge interface alone, on a fake GitHub, with its login from `GH_TOKEN`.
+fn forge_on(github: &FakeGitHub, home: &Home) -> GitHub {
+    let lock = serve::acquire(&home.paths()).unwrap();
+    GitHub::new(
+        &github.url,
+        home.options().clock,
+        Arc::new(|name| (name == "GH_TOKEN").then(|| TOKEN.into())),
+        Arc::new(Upgrader::new(lock)),
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+fn stead() -> Repository {
+    Repository::from_remote("github.com/soodoh/stead").unwrap()
+}
+
+#[test]
+fn recorded_answers_are_read_through_the_forge_interface_and_reused_by_etag() {
+    let (github, home) = (FakeGitHub::start(), Home::new());
+    let pull_request = "/repos/soodoh/stead/pulls/782";
+    let issue = "/repos/soodoh/stead/issues/198";
+    github.answer("GET", pull_request, recording("pull_request"));
+    github.answer("GET", issue, recording("issue"));
+    github.answer_graphql(
+        "reviewDecision",
+        json!({ "number": 782 }),
+        recording("readiness"),
+    );
+    let forge = forge_on(&github, &home);
+
+    let recorded_pull_request = PullRequest {
+        number: 782,
+        url: "https://github.com/soodoh/stead/pull/782".to_owned(),
+        title: "fix(daemon): hold off upgrades while projects and worktrees spawn git".to_owned(),
+        state: PullRequestState::Open,
+        closed_at: None,
+        readiness: Some(Readiness {
+            failing_checks: Vec::new(),
+            review_decision: None,
+            mergeability: Mergeability::Mergeable,
+        }),
+    };
+    let recorded_issue = Issue {
+        number: 198,
+        url: "https://github.com/soodoh/stead/issues/198".to_owned(),
+        title: "GitHub forge interface, ETag polling, branch and manual links, PR card and \
+                auto-archive hook"
+            .to_owned(),
+        state: IssueState::Closed,
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            forge.pull_request(&stead(), 782).as_ref(),
+            Ok(&recorded_pull_request)
+        );
+        assert_eq!(forge.issue(&stead(), 198).as_ref(), Ok(&recorded_issue));
+    }
+    // Neither had changed the second time.
+    assert_eq!(github.answers_to(pull_request), [200, 304]);
+    assert_eq!(github.answers_to(issue), [200, 304]);
+
+    // One that has changed is sent again.
+    let mut renamed = recording("issue");
+    renamed["title"] = json!("renamed");
+    github.answer("GET", issue, renamed);
+    assert_eq!(forge.issue(&stead(), 198).unwrap().title, "renamed");
+    assert_eq!(github.answers_to(issue), [200, 304, 200]);
+
+    // GraphQL is asked with a `POST`, and that writes nothing.
+    assert_eq!(github.writes(), []);
+}
+
+#[test]
+fn a_rate_limit_refusal_is_the_forge_interfaces_rate_limit_error() {
+    let (github, home) = (FakeGitHub::start(), Home::new());
+    github.limit(Some("Retry-After: 600"));
+    let forge = forge_on(&github, &home);
+    let until = at("2023-11-14T22:23:20.000Z");
+    assert_eq!(
+        forge.issue(&stead(), 198),
+        Err(ForgeError::RateLimited { until })
+    );
+}
+
+#[test]
+fn the_writes_that_github_receives_are_recorded() {
+    let github = FakeGitHub::start();
+    let comments = "/repos/soodoh/stead/issues/198/comments";
+    let mutation = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) \
+                    { clientMutationId } }";
+    let comment = json!({ "body": "Looks good." });
+    let ready = json!({ "query": mutation, "variables": { "id": "PR_782" } });
+    let marked = json!({ "data": { "markPullRequestReadyForReview": {} } });
+    github.answer("POST", comments, json!({ "id": 1 }));
+    github.answer_graphql("markPullRequestReadyForReview", json!({}), marked.clone());
+
+    let send = |path: &str, body: &serde_json::Value| {
+        let mut response = ureq::post(format!("{}{path}", github.url))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .send(body.to_string())
+            .unwrap();
+        let text = response.body_mut().read_to_string().unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    assert_eq!(send(comments, &comment), json!({ "id": 1 }));
+    assert_eq!(send("/graphql", &ready), marked);
+
+    assert_eq!(
+        github.writes(),
+        [
+            ("POST".to_owned(), comments.to_owned(), comment),
+            ("POST".to_owned(), "graphql".to_owned(), ready),
+        ]
+    );
+}
+
+#[test]
+fn only_a_test_has_steady_ask_another_github() {
+    assert_eq!(Options::default().github_api, "https://api.github.com");
 }
