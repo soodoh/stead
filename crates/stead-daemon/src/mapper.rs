@@ -48,6 +48,14 @@ pub use self::options::{AskedOption, ModelOptionsUpdate, OptionsState};
 use crate::harnesses::adapter::wire_access_level;
 use crate::threads::stead_messages::OPENING;
 
+/// A change of the model or effort that Steady asked the Harness for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AskedModel {
+    Model(String),
+    Effort(String),
+}
+
 /// What the mapper remembers about one Thread between events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -127,17 +135,10 @@ pub struct MappingState {
     /// An access-level change Steady queued for this process that `mode_changed` hasn't confirmed yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_access_level: Option<AccessLevel>,
-    /// A model change Steady queued for this process that `model_changed` hasn't confirmed yet.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pending_model: Option<String>,
-    /// The models that Steady asked for before that one, and that `model_changed` hasn't confirmed
-    /// yet either, in order. There are only some for a process that has reported model options, since
-    /// no other is sure to answer each change.
+    /// The changes of the model and effort that Steady queued for this process and `model_changed`
+    /// hasn't answered yet, in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    superseded_models: Vec<String>,
-    /// An effort change Steady queued for this process that `model_changed` hasn't confirmed yet.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pending_effort: Option<String>,
+    asked_models: Vec<AskedModel>,
     /// The access level and plan mode this process last reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     reported_mode: Option<(Option<AccessLevel>, bool)>,
@@ -776,16 +777,12 @@ impl MappingState {
             }
             CommandBody::SetPlanMode { enabled } => self.pending_plan_mode = Some(*enabled),
             CommandBody::SetModel { model } => {
-                let is_unanswered = self.awaits_model() && self.options.has_report();
-                let last = self.pending_model.replace(model.clone());
-                self.superseded_models
-                    .extend(last.filter(|_| is_unanswered));
-                // A Harness doesn't answer a change to the model that it has already.
-                if self.awaits_model() {
-                    self.options.model_asked();
-                }
+                self.asked_models.push(AskedModel::Model(model.clone()));
+                self.options.model_asked();
             }
-            CommandBody::SetEffort { effort } => self.pending_effort = Some(effort.clone()),
+            CommandBody::SetEffort { effort } => {
+                self.asked_models.push(AskedModel::Effort(effort.clone()));
+            }
             CommandBody::SetModelOption { option, value } => self.options.ask(AskedOption {
                 option: option.clone(),
                 value: value.clone(),
@@ -795,38 +792,16 @@ impl MappingState {
         }
     }
 
-    /// Whether the Harness hasn't answered a change to another model yet.
+    /// Whether the Harness hasn't answered a change of model yet.
     fn awaits_model(&self) -> bool {
-        let reported = self.reported_model.as_ref().map(|(model, _)| model);
-        let is_last_answered =
-            self.pending_model.is_none() || self.pending_model.as_ref() == reported;
-        !is_last_answered || !self.superseded_models.is_empty()
+        let mut asked = self.asked_models.iter();
+        asked.any(|asked| matches!(asked, AskedModel::Model(_)))
     }
 
-    /// Records that the Harness has said that it runs `model`, and returns whether that answers a
-    /// change that Steady asked for.
-    fn answer_model(&mut self, model: &str) -> bool {
-        let is_answer = self.take_asked_model(model);
-        if is_answer {
-            self.options.model_answered();
-        }
-        is_answer
-    }
-
-    /// Takes out the change of model that `model` answers, and returns whether there is one.
-    fn take_asked_model(&mut self, model: &str) -> bool {
-        let mut superseded = self.superseded_models.iter();
-        if let Some(index) = superseded.position(|asked| asked == model) {
-            self.superseded_models.drain(..=index);
-            return true;
-        }
-        if !self.superseded_models.is_empty() && self.pending_model.as_deref() != Some(model) {
-            // It goes by another name there, or was refused.
-            self.superseded_models.remove(0);
-            return true;
-        }
-        self.superseded_models.clear();
-        self.pending_model.take().is_some()
+    /// Whether the Harness hasn't answered a change of effort yet.
+    fn awaits_effort(&self) -> bool {
+        let mut asked = self.asked_models.iter();
+        asked.any(|asked| matches!(asked, AskedModel::Effort(_)))
     }
 
     /// The Harness's name for the model that the process runs, as it last said.
@@ -1474,8 +1449,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 }
             }
             EventKind::ModelOptionsChanged { options } => {
-                // Until the Harness has answered a change of model, they are the last model's. The
-                // answer brings the new one's.
+                // Until the Harness has answered a change of model, nobody knows which model they are
+                // of. The report after the answer is the new one's.
                 if self.event.scope.is_none() {
                     let is_current = !self.state.awaits_model();
                     let update = self.state.options.take_report(options, is_current);
@@ -1618,34 +1593,64 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     ///
     /// A Harness reports the full name of the model it runs, and the Thread may name it by an
     /// alias, or leave it to the Harness. So the first report of a process only says what that
-    /// came to, and so does the one that answers a change Steady asked for. Any other change is
-    /// the Harness's own. A process that has reported its model options has started, so its first
-    /// report after that is an answer too.
+    /// came to. While a change that Steady asked for has no answer, what the Harness says of it may
+    /// be how it was before. Any other change is the Harness's own.
     fn change_model(&mut self, model: &str, effort: Option<&String>) {
+        let was_model_asked = self.state.awaits_model();
+        let was_effort_asked = self.state.awaits_effort();
         let reported = (model.to_owned(), effort.cloned());
         let before = self.state.reported_model.replace(reported);
-        let Some((old_model, old_effort)) = before else {
-            let is_expected = self.state.pending_model.as_deref() == Some(model);
-            if (is_expected || self.state.options.has_report()) && self.state.answer_model(model) {
-                self.state.options.model_changed();
-            }
-            self.state
-                .pending_effort
-                .take_if(|expected| Some(&*expected) == effort);
-            return;
-        };
-        if old_model != model {
+        let is_first = before.is_none();
+        if before.as_ref().is_some_and(|(old, _)| old != model) {
             self.state.options.model_changed();
         }
-        let was_asked = self.state.answer_model(model);
-        let new_model = (!was_asked && old_model != model).then(|| model.to_owned());
-        let was_asked = self.state.pending_effort.take().is_some();
-        let new_effort = (!was_asked && old_effort.as_ref() != effort).then(|| effort.cloned());
+        self.answer_model(model, effort, is_first);
+        let Some((old_model, old_effort)) = before else {
+            return;
+        };
+        let new_model = (!was_model_asked && old_model != model).then(|| model.to_owned());
+        let new_effort =
+            (!was_effort_asked && old_effort.as_ref() != effort).then(|| effort.cloned());
         if new_model.is_some() || new_effort.is_some() {
             self.updates.model = Some(ModelUpdate {
                 model: new_model,
                 effort: new_effort,
             });
+        }
+    }
+
+    /// Takes out the changes that a `model_changed` answers, the `is_first` of its process or not.
+    fn answer_model(&mut self, model: &str, effort: Option<&String>, is_first: bool) {
+        let MappingState {
+            asked_models: asked,
+            options,
+            ..
+        } = &mut self.state;
+        if options.has_report() {
+            // Such a Harness answers each change once and in order. The name can't tell which one
+            // it is: a refused model leaves the last one, and an alias has another name.
+            if !asked.is_empty() && matches!(asked.remove(0), AskedModel::Model(_)) {
+                options.model_answered();
+                if is_first {
+                    options.model_changed();
+                }
+            }
+        } else if is_first {
+            // It can be how the process started, unless it says what was asked for last.
+            let (mut is_model, mut is_effort) = (false, false);
+            for asked in asked.iter() {
+                match asked {
+                    AskedModel::Model(asked) => is_model = asked == model,
+                    AskedModel::Effort(asked) => is_effort = Some(asked) == effort,
+                }
+            }
+            asked.retain(|asked| match asked {
+                AskedModel::Model(_) => !is_model,
+                AskedModel::Effort(_) => !is_effort,
+            });
+        } else {
+            // No other is sure to answer each change.
+            asked.clear();
         }
     }
 
@@ -1949,10 +1954,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.stopping = false;
         self.state.pending_plan_mode = None;
         self.state.pending_access_level = None;
-        self.state.pending_model = None;
-        self.state.superseded_models.clear();
+        self.state.asked_models.clear();
         self.state.options = OptionsState::default();
-        self.state.pending_effort = None;
         self.state.reported_mode = None;
         self.state.reported_model = None;
         self.state.live = LiveItems::default();

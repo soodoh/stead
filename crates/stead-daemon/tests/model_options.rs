@@ -1428,6 +1428,44 @@ fn what_nobody_chose_is_only_shown_when_it_answers_a_change() {
 }
 
 #[test]
+fn quick_changes_of_the_model_and_effort_keep_the_options_and_let_the_message_go() {
+    let home = Home::new();
+    let offered = || vec![fast().after_ms(500), tier()];
+    let mut scenario = Scenario::claude()
+        .with_model_options("", vec![fast().after_ms(500)])
+        .with_model_options("small", offered())
+        .with_model_options("tiny", offered())
+        .with_turn(says("One"))
+        .with_turn(says("Two"));
+    scenario.initialize.models = vec![json!({"value": "small", "supportsEffort": true})];
+    let harness = install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("fake", []));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+
+    // The Harness is busy with the first one, so it reads the others before it answers any.
+    thread.set(set([("fast", on())]));
+    thread.set(ThreadOptions {
+        effort: Some("high".to_owned()),
+        ..on_model("small")
+    });
+    thread.set(ThreadOptions {
+        model: Some("tiny".to_owned()),
+        ..set([("tier", text("quick"))])
+    });
+    thread.send("More");
+    thread.wait_for_turns(2);
+    let changed = thread.thread();
+    assert_eq!(chosen(&changed), json!({"fast": true, "tier": "quick"}));
+    assert_eq!(changed.model.as_deref(), Some("tiny"));
+    assert_eq!(changed.effort.as_deref(), Some("high"));
+    check_notices(&thread, &[]);
+    Record::of(&home, &thread).wait_for(&["fast=true", r#"tier="quick""#]);
+    assert_eq!(harness.launches().len(), 1);
+}
+
+#[test]
 fn a_change_is_settled_when_steady_restarts_before_its_report() {
     let home = Home::new();
     let late = 700;

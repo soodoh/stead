@@ -373,8 +373,11 @@ fn the_options_of_the_last_model_are_left_out_while_the_model_changes() {
     let (state, _) = step(state, model("claude-small"));
     let (mut state, updates) = step(state, report(true));
     assert_eq!(reported(updates), Some(options(true)));
-    // The Harness doesn't answer a change to the model that it has already.
+    // The Harness answers a change to the model that it has already, too.
     state.expect_change(&set_model("claude-small"));
+    let (state, updates) = step(state, report(true));
+    assert_eq!(updates, StateUpdates::default());
+    let (state, _) = step(state, model("claude-small"));
     let (state, updates) = step(state, report(false));
     assert_eq!(reported(updates), Some(options(false)));
 
@@ -621,6 +624,114 @@ fn the_report_after_a_change_of_model_answers_no_change_of_an_option() {
             assert!(!state.options().holds_prompts());
         }
     }
+}
+
+fn runs_model_at(model: &str, effort: &str) -> EventKind {
+    EventKind::ModelChanged {
+        model: model.to_owned(),
+        effort: Some(effort.to_owned()),
+    }
+}
+
+fn set_effort(effort: &str) -> CommandBody {
+    CommandBody::SetEffort {
+        effort: effort.to_owned(),
+    }
+}
+
+#[test]
+fn the_answer_to_a_change_of_effort_is_not_that_to_a_change_of_model() {
+    let large = |fast: bool| switches(&[("fast", fast)]);
+    let small = |tier: bool| switches(&[("fast", false), ("tier", tier)]);
+    // The Harness carries the change of effort out, or refuses it.
+    for effort in ["high", "low"] {
+        let (state, _) = step(MappingState::new(0), runs_model_at("large", "low"));
+        let (mut state, _) = step(state, large(true));
+        for change in [
+            set_effort("high"),
+            set_switch("fast", false),
+            set_model("small"),
+            set_switch("tier", true),
+        ] {
+            state.expect_change(&change);
+        }
+        let (state, updates) = step(state, runs_model_at("large", effort));
+        assert_eq!(updates, StateUpdates::default());
+        assert!(state.options().holds_prompts());
+        // Only the next model has `tier`, so nothing may come of this one but its answer.
+        let (state, updates) = step(state, large(false));
+        assert_eq!(updates, StateUpdates::default());
+        assert!(state.options().holds_prompts());
+        let (state, updates) = step(state, runs_model_at("small", effort));
+        assert_eq!(updates, StateUpdates::default());
+        assert!(state.options().holds_prompts());
+        let tier = || vec!["tier".to_owned()];
+        let (state, updates) = step(state, small(false));
+        assert_eq!(settled_by(updates), (vec![], tier()));
+        assert!(!state.options().holds_prompts());
+        let (state, updates) = step(state, small(true));
+        assert_eq!(settled_by(updates), (tier(), vec![]));
+        assert!(!state.options().holds_prompts());
+    }
+}
+
+#[test]
+fn a_refused_model_is_not_the_answer_to_the_change_back() {
+    let report = |fast: bool| switches(&[("fast", fast)]);
+    // The effort can change in between, before the change back is answered.
+    for effort in [None, Some("high")] {
+        let (state, _) = step(MappingState::new(0), runs_model_at("large", "low"));
+        let (mut state, _) = step(state, report(true));
+        state.expect_change(&set_model("small"));
+        if let Some(effort) = effort {
+            state.expect_change(&set_effort(effort));
+        }
+        state.expect_change(&set_model("large"));
+        state.expect_change(&set_switch("fast", false));
+
+        let (state, updates) = step(state, runs_model_at("large", "low"));
+        assert_eq!(updates, StateUpdates::default());
+        let (mut state, updates) = step(state, report(true));
+        assert_eq!(updates, StateUpdates::default());
+        assert!(state.options().holds_prompts());
+        if let Some(effort) = effort {
+            let (next, updates) = step(state, runs_model_at("large", effort));
+            assert_eq!(updates, StateUpdates::default());
+            assert!(next.options().holds_prompts());
+            state = next;
+        }
+
+        let (state, updates) = step(state, runs_model_at("large", effort.unwrap_or("low")));
+        assert_eq!(updates, StateUpdates::default());
+        assert!(state.options().holds_prompts());
+        let fast = || vec!["fast".to_owned()];
+        let (state, updates) = step(state, report(true));
+        assert_eq!(settled_by(updates), (vec![], fast()));
+        assert!(state.options().holds_prompts());
+        let (state, updates) = step(state, report(false));
+        assert_eq!(settled_by(updates), (fast(), vec![]));
+        assert!(!state.options().holds_prompts());
+    }
+}
+
+#[test]
+fn an_effort_that_comes_with_another_model_is_not_the_threads_while_one_is_asked_for() {
+    let (state, _) = step(MappingState::new(0), runs_model_at("large", "low"));
+    let (mut state, _) = step(state, switches(&[]));
+    state.expect_change(&set_model("small"));
+    state.expect_change(&set_effort("high"));
+    for effort in ["medium", "high"] {
+        let (next, updates) = step(state, runs_model_at("small", effort));
+        assert_eq!(updates, StateUpdates::default());
+        state = next;
+    }
+    // Any other is the Harness's own again.
+    let (_, updates) = step(state, runs_model_at("tiny", "max"));
+    let changed = ModelUpdate {
+        model: Some("tiny".to_owned()),
+        effort: Some(Some("max".to_owned())),
+    };
+    assert_eq!(updates.model, Some(changed));
 }
 
 #[test]

@@ -104,10 +104,10 @@ impl OptionsState {
         self.pending.push(asked);
     }
 
-    /// Records that Steady asked for another model. A Harness that has reported options reports
-    /// those of that model too.
+    /// Records that Steady asked for a model. A Harness that has reported options reports those of
+    /// that model too, also when it had it already.
     pub fn model_asked(&mut self) {
-        self.awaits_report |= self.has_report();
+        self.awaits_report |= self.has_report;
     }
 
     /// Records that the Harness has answered a change of model.
@@ -122,7 +122,7 @@ impl OptionsState {
     }
 
     /// Whether the process has reported its options, for any model. Only such a Harness is sure to
-    /// answer each change of model.
+    /// answer each change of the model and effort.
     pub fn has_report(&self) -> bool {
         self.has_report
     }
@@ -157,8 +157,8 @@ impl OptionsState {
         self.not_made().any(|(asked, _)| asked.instead_of.is_some())
     }
 
-    /// Takes in a report. It `is_current` unless a change of model has no answer yet, and is then
-    /// about the last model, so nothing comes of it but that it can answer a change.
+    /// Takes in a report. It `is_current` unless a change of model has no answer yet. Then it can be
+    /// about either model, so nothing comes of it but that it can answer a change of an option.
     pub(super) fn take_report(
         &mut self,
         options: &[ReportedModelOption],
@@ -213,8 +213,8 @@ impl OptionsState {
     /// A Harness reports its options after every change that it was asked for, in order. So a
     /// report answers the first one, or a later one that it shows to be carried out. A refusal
     /// changes nothing else, so a report that does, while the first one's option is as it was, is
-    /// about what the Harness did by itself. Unless it `is_current`, though, it can be about the next
-    /// model already, where the others differ anyway.
+    /// about what the Harness did by itself. Unless it `is_current`, though, it can be about another
+    /// model than the one `before`, where the others differ anyway.
     fn answers(
         &self,
         before: &[ReportedModelOption],
