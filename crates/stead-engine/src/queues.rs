@@ -38,18 +38,10 @@ pub(crate) struct AcquireOutcome {
 ///
 /// Strict FIFO: an unheld entry may acquire only when no other unheld entry sits ahead of it and
 /// fewer than `limit` entries are currently held.
-fn can_acquire_fifo<T>(
-    places: &[T],
-    pos: usize,
-    limit: u32,
-    is_held: impl Fn(&T) -> bool,
-) -> (bool, usize) {
+fn can_acquire_fifo<T>(places: &[T], pos: usize, limit: u32, is_held: impl Fn(&T) -> bool) -> bool {
     let held_count = places.iter().filter(|place| is_held(place)).count();
     let waiters_ahead = places[..pos].iter().filter(|place| !is_held(place)).count();
-    (
-        waiters_ahead == 0 && held_count < limit as usize,
-        held_count,
-    )
+    waiters_ahead == 0 && held_count < limit as usize
 }
 
 fn next_waiter<T>(
@@ -100,8 +92,7 @@ pub(crate) fn try_acquire_pool<S: JournalStore>(
             wake: Vec::new(),
         });
     }
-    let (can_acquire, _) = can_acquire_fifo(&places, pos, limit, |p| p.held);
-    if can_acquire {
+    if can_acquire_fifo(&places, pos, limit, |p| p.held) {
         places[pos].held = true;
         tx.put_pool_place(&places[pos])?;
         let wake = next_waiter(&places, run, |p| p.held, |p| &p.run)
@@ -197,8 +188,7 @@ pub(crate) fn try_acquire_concurrency<S: JournalStore>(
             wake: Vec::new(),
         });
     }
-    let (can_acquire, _) = can_acquire_fifo(&places, pos, limit, |p| p.held);
-    if can_acquire {
+    if can_acquire_fifo(&places, pos, limit, |p| p.held) {
         places[pos].held = true;
         tx.put_concurrency_place(&places[pos])?;
         let wake = next_waiter(&places, run, |p| p.held, |p| &p.run)
