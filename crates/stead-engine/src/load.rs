@@ -217,20 +217,21 @@ impl EntryHost {
         }
     }
 
-    /// Walks all static imports (including type-only imports erased before JS execution) starting
-    /// from the loaded modules so the returned closure covers the full TypeScript import graph.
+    /// Walks all imports (including type-only imports erased before JS execution, and `import()`
+    /// calls that didn't run) starting from the loaded modules so the returned closure covers the
+    /// full TypeScript import graph.
     fn finalize_closure(&mut self) -> Result<BTreeMap<String, String>, ModuleError> {
         let mut queue: VecDeque<String> = self.closure.keys().cloned().collect();
         let mut folder = self.folder.borrow_mut();
 
         while let Some(module_name) = queue.pop_front() {
-            let static_imports = folder
+            let imports = folder
                 .load_ts_module(&module_name)?
                 .stripped
-                .static_imports
+                .imports
                 .clone();
 
-            for specifier in static_imports {
+            for specifier in imports {
                 let resolved = folder.resolve(&module_name, &specifier)?;
                 if resolved == STEAD_MODULE_NAME {
                     continue;

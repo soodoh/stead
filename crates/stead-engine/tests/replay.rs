@@ -327,6 +327,40 @@ export default [
 }
 
 #[tokio::test]
+async fn a_pinned_run_has_the_files_its_body_imports() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("_lib")).unwrap();
+    fs::write(
+        dir.path().join("_lib/door.ts"),
+        r#"export const open = async () => (await import("./room")).word;"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("_lib/room.ts"),
+        r#"export const word: string = "pinned";"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("example.ts"),
+        r#"import { workflow, step } from "stead";
+export default workflow("example", {}, async () => {
+    const { open } = await import("./_lib/door");
+    return [await open(), await step("again", {}, async () => await open())];
+});"#,
+    )
+    .unwrap();
+    let folder = load_folder(dir.path()).await.unwrap();
+    drop(dir);
+
+    let steady = Steady::new();
+    let id = steady.start(&folder, json!(null)).await;
+    let state = steady.engine.drive(&id).await.unwrap();
+    let run = steady.run(&id).await;
+    assert_eq!(state, RunState::Completed, "{:?}", run.error);
+    assert_eq!(run.result, Some(json!(["pinned", "pinned"])));
+}
+
+#[tokio::test]
 async fn a_name_can_be_used_once_in_a_run() {
     let message = error_of(
         r#"
