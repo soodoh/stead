@@ -100,7 +100,7 @@ fn wait_for_connection(listener: &UnixListener) -> io::Result<()> {
 
 /// Errors from `accept` that concern one connection, or a passing shortage, rather than
 /// the listener.
-fn is_transient(error: &io::Error) -> bool {
+pub(crate) fn is_transient(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::WouldBlock

@@ -5,9 +5,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ImportExpression};
+use oxc_ast::ast::{Expression, ImportExpression, TSExternalModuleReference, TSImportType};
 use oxc_ast_visit::Visit;
-use oxc_ast_visit::walk::walk_import_expression;
+use oxc_ast_visit::walk::{walk_import_expression, walk_ts_import_type};
 use oxc_codegen::{Codegen, CodegenOptions, CodegenReturn};
 use oxc_parser::{ParseOptions, Source};
 use oxc_semantic::SemanticBuilder;
@@ -58,8 +58,8 @@ impl std::error::Error for StripError {}
 pub(crate) struct StrippedModule {
     pub(crate) code: String,
     pub(crate) source_map: SourceMap<'static>,
-    /// Module specifiers from the original TypeScript AST: static ones (including `import type`)
-    /// and those of `import()` calls.
+    /// Module specifiers from the original TypeScript AST: static ones (including `import type`),
+    /// those of `import()` calls, of `import("…")` types and of `import X = require("…")`.
     pub(crate) imports: Vec<String>,
 }
 
@@ -192,16 +192,17 @@ where
     }
 }
 
-/// The `import()` calls of a module. Only a string literal says, before the code runs, which file
-/// has to be part of the version.
+/// The imports of a module that its module record leaves out: `import()` calls, `import("…")` types
+/// and `import X = require("…")`. Only a string literal says, before the code runs, which file has to
+/// be part of the version.
 #[derive(Default)]
-struct DynamicImports {
+struct InlineImports {
     specifiers: Vec<String>,
     /// Where each `import()` of anything else starts.
     computed: Vec<u32>,
 }
 
-impl<'a> Visit<'a> for DynamicImports {
+impl<'a> Visit<'a> for InlineImports {
     fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
         let specifier = match &import.source {
             Expression::StringLiteral(literal) => literal.value.as_str(),
@@ -212,6 +213,18 @@ impl<'a> Visit<'a> for DynamicImports {
             None => self.computed.push(import.span.start),
         }
         walk_import_expression(self, import);
+    }
+
+    fn visit_ts_import_type(&mut self, import: &TSImportType<'a>) {
+        // A lone surrogate is written as `\uXXXX` text, and the load fails to find that file.
+        self.specifiers
+            .push(import.source.value.display().to_string());
+        walk_ts_import_type(self, import);
+    }
+
+    fn visit_ts_external_module_reference(&mut self, reference: &TSExternalModuleReference<'a>) {
+        self.specifiers
+            .push(reference.expression.value.display().to_string());
     }
 }
 
@@ -254,18 +267,18 @@ pub(crate) fn strip_typescript(
         .unwrap_or_default();
 
     let mut program = parser_ret.program;
-    let mut dynamic = DynamicImports::default();
-    dynamic.visit_program(&program);
+    let mut inline = InlineImports::default();
+    inline.visit_program(&program);
     check_diagnostics(
         module_name,
-        dynamic.computed.iter().map(|&offset| {
+        inline.computed.iter().map(|&offset| {
             let (line, column) = line_and_column(source, offset);
             format!(
                 "{module_name}:{line}:{column}: `import()` needs a string literal, so that the file is part of the workflow's version"
             )
         }),
     )?;
-    imports.append(&mut dynamic.specifiers);
+    imports.append(&mut inline.specifiers);
     imports.sort();
     imports.dedup();
 

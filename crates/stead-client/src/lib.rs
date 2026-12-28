@@ -217,18 +217,27 @@ impl Retry {
     }
 }
 
+/// How long a dropped client may take to send what it has queued, before it closes the connection
+/// all the same.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
 /// A client that keeps one Steady connection up, and gives the app one stream of
-/// [`ClientEvent`]s. Dropping it closes the connection.
+/// [`ClientEvent`]s. Dropping it closes the connection, after what is queued for it has gone out
+/// or a short grace period has passed.
 pub struct Client {
     shared: Arc<Shared>,
     events: Receiver<ClientEvent>,
     worker: Option<JoinHandle<()>>,
+    /// Disconnects when the background thread ends.
+    ended: Receiver<()>,
 }
 
 /// What the app's calls and the background thread share.
 struct Shared {
     session: Mutex<ClientSession>,
     inputs: Sender<Input>,
+    /// Closes the open connection, for a drop that the background thread is too blocked to hear of.
+    shutdown: Mutex<Option<Shutdown>>,
 }
 
 /// What wakes the background thread.
@@ -285,7 +294,9 @@ impl Client {
         let shared = Arc::new(Shared {
             session: Mutex::new(ClientSession::new(config)),
             inputs,
+            shutdown: Mutex::new(None),
         });
+        let (running, ended) = mpsc::channel();
         let worker = Worker {
             shared: Arc::clone(&shared),
             inbox,
@@ -298,12 +309,17 @@ impl Client {
         };
         let worker = thread::Builder::new()
             .name("stead-client".to_owned())
-            .spawn(move || worker.run())
+            .spawn(move || {
+                // Dropped when the thread ends, which `ended` tells of.
+                let _running: Sender<()> = running;
+                worker.run();
+            })
             .expect("the OS can start a thread");
         Self {
             shared,
             events,
             worker: Some(worker),
+            ended,
         }
     }
 
@@ -427,6 +443,13 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.shared.inputs.send(Input::Stop);
+        // A server that takes no more data can block the thread in a write, where it hears nothing.
+        if self.ended.recv_timeout(CLOSE_GRACE) == Err(RecvTimeoutError::Timeout) {
+            let shutdown = lock(&self.shared.shutdown).clone();
+            if let Some(shutdown) = shutdown {
+                (lock(&shutdown))();
+            }
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -612,6 +635,7 @@ impl Worker {
                     .name("stead-client-keepalive".to_owned())
                     .spawn(move || close_when_dead(&alive, dead_after, &ended, &to_shut_down))
                     .expect("the OS can start a thread");
+                *lock(&self.shared.shutdown) = Some(Arc::clone(&shutdown));
                 self.live = Some(Live {
                     writer: connection.writer,
                     encode: connection.encode,
@@ -633,6 +657,8 @@ impl Worker {
         if let Some(live) = self.live.take() {
             live.close();
         }
+        // Only now, because a drop may have to end a flush that blocks in `close`.
+        *lock(&self.shared.shutdown) = None;
         self.generation += 1;
     }
 

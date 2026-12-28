@@ -90,6 +90,11 @@ fn agy() -> String {
                 open_requests: &[],
                 held_commands: &["c-wait"],
             },
+            Frozen {
+                file: "v1-interrupted.json",
+                open_requests: &[],
+                held_commands: &[],
+            },
         ],
         migrate: |_| {},
     })

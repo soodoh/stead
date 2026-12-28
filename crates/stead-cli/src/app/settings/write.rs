@@ -10,7 +10,7 @@ use super::form::{Answer, Cell, Field, Form, fields_of};
 use super::rows::{Profile, What, profile_group, shown};
 use super::schema::{self, Kind, Setting};
 use super::{SETTLE, Settings, SettingsTab, later};
-use crate::app::outline::{Move, Part, Target};
+use crate::app::outline::{Move, Outcome as PageOutcome, Part, Target};
 use crate::app::{App, Effect, Memory, Popup};
 use crate::config::value::{self, dotted, lookup_json};
 use crate::config::{Edit, EditError, Revision, View};
@@ -1081,6 +1081,7 @@ impl App {
     /// Moves the selection in the settings over the conversation.
     pub(in crate::app) fn move_over_conversation(&mut self, to: Move) {
         let page = self.view().conversation_settings();
+        self.settings.held_over_conversation = None;
         page.go(&mut self.settings.over_conversation, to);
     }
 
@@ -1095,16 +1096,16 @@ impl App {
     }
 
     /// Takes a click on the settings over the conversation. Nothing folds there.
-    pub(in crate::app) fn click_over_conversation(&mut self, part: Part) -> Vec<Effect> {
-        let Part::Row(id) = part else {
+    pub(in crate::app) fn click_over_conversation(&mut self, part: Part, line: u16) -> Vec<Effect> {
+        if !matches!(part, Part::Row(_)) {
             return Vec::new();
-        };
-        let page = self.view().conversation_settings();
-        let target = Some(Target::Row(id.clone()));
-        if page.selected(self.settings.over_conversation.as_ref()) == target {
-            return self.open_setting(&id);
         }
-        self.settings.over_conversation = target;
-        Vec::new()
+        let page = self.view().conversation_settings();
+        let selection = &mut self.settings.over_conversation;
+        let held = &mut self.settings.held_over_conversation;
+        match page.click(selection, held, part, line) {
+            Some(PageOutcome::Open(id)) => self.open_setting(&id),
+            _ => Vec::new(),
+        }
     }
 }

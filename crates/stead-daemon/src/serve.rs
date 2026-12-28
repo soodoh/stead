@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -41,6 +42,7 @@ use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
 use crate::view_activity::ViewActivityTracker;
+use crate::web::{BoundAddress, WebListener};
 use crate::worktrees::{self, Worktrees};
 
 /// `steady serve`'s exit code when another Steady holds the single-instance lock.
@@ -96,6 +98,8 @@ pub struct Options {
     /// How long a client may be [quiet](stead_protocol::keepalive) before Steady closes its
     /// connection.
     pub dead_after: Duration,
+    /// How often it refreshes the [git status](crate::git_status) of Projects and Threads.
+    pub status_intervals: git_status::StatusIntervals,
     /// The base URL of GitHub's API.
     pub github_api: String,
 }
@@ -111,6 +115,7 @@ impl Default for Options {
             steady_binary: std::env::current_exe().unwrap_or_else(|_| "steady".into()),
             variables: profile::process_variables(),
             dead_after: keepalive::DEAD_AFTER,
+            status_intervals: git_status::StatusIntervals::default(),
             github_api: github::API.to_owned(),
         }
     }
@@ -198,6 +203,7 @@ pub fn start_in_process(
             terminals: handles.terminals,
             worktrees: handles.worktrees,
             view_activity: handles.view_activity,
+            web_address: handles.web_address,
             thread: Some(thread),
         });
     }
@@ -219,6 +225,7 @@ pub struct RunningSteady {
     terminals: Arc<Terminals>,
     worktrees: Arc<Worktrees>,
     view_activity: Arc<ViewActivityTracker>,
+    web_address: BoundAddress,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -242,6 +249,12 @@ impl RunningSteady {
     pub fn view_activity(&self) -> &Arc<ViewActivityTracker> {
         &self.view_activity
     }
+
+    /// Where this Steady listens on the network now, for tests and in-process callers. That is
+    /// `None` when the settings have no address, and while it can't be bound.
+    pub fn web_address(&self) -> Option<SocketAddr> {
+        self.web_address.get()
+    }
 }
 
 impl Drop for RunningSteady {
@@ -262,6 +275,7 @@ struct StartedHandles {
     terminals: Arc<Terminals>,
     worktrees: Arc<Worktrees>,
     view_activity: Arc<ViewActivityTracker>,
+    web_address: BoundAddress,
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
@@ -455,6 +469,7 @@ impl Recovery for Steady {
             self.profiles(),
             Arc::clone(&self.view_activity),
             Arc::clone(&self.upgrader),
+            self.options.status_intervals,
             &self.git_status_notifier,
             git_status_notifications,
         )?);
@@ -573,23 +588,25 @@ impl Recovery for Steady {
             clones: Arc::clone(&self.clones),
             upgrader: Arc::clone(&self.upgrader),
         };
+        // Dropped after both listeners below, so neither starts a session once these are closed.
+        let sessions = Arc::new(Sessions::new(connections::Context {
+            build: self.options.build.clone(),
+            clock: Arc::clone(&self.options.clock),
+            requests: Arc::clone(&self.options.requests),
+            database: Arc::clone(database),
+            settings: Arc::clone(&self.settings_files),
+            projects,
+            terminals: Arc::clone(&terminals),
+            worktrees: Arc::clone(&worktrees),
+            view_activity: Arc::clone(&self.view_activity),
+            profiles: self.profiles(),
+            connections: self.connections.clone(),
+            withdrawals: Arc::clone(&self.withdrawals),
+            upgrader: Arc::clone(&self.upgrader),
+            dead_after: self.options.dead_after,
+        }));
         let mut handler = Handler {
-            sessions: Sessions::new(connections::Context {
-                build: self.options.build.clone(),
-                clock: Arc::clone(&self.options.clock),
-                requests: Arc::clone(&self.options.requests),
-                database: Arc::clone(database),
-                settings: Arc::clone(&self.settings_files),
-                projects,
-                terminals: Arc::clone(&terminals),
-                worktrees: Arc::clone(&worktrees),
-                view_activity: Arc::clone(&self.view_activity),
-                profiles: self.profiles(),
-                connections: self.connections.clone(),
-                withdrawals: Arc::clone(&self.withdrawals),
-                upgrader: Arc::clone(&self.upgrader),
-                dead_after: self.options.dead_after,
-            }),
+            sessions: Arc::clone(&sessions),
             stopping: Arc::clone(&self.stopping),
         };
         let socket = self.paths.socket();
@@ -604,12 +621,18 @@ impl Recovery for Steady {
         };
         let listener = self.upgrader.listen(listener);
         tracing::info!(socket = %socket.display(), inherited = is_inherited, "listening");
+        let web = WebListener::start(
+            settings.settings(),
+            Arc::clone(&sessions),
+            Arc::clone(&self.upgrader),
+        )?;
         if let Some(listening) = self.listening.take() {
             let _ = listening.send(StartedHandles {
                 database: Arc::clone(database),
                 terminals,
                 worktrees,
                 view_activity: Arc::clone(&self.view_activity),
+                web_address: web.address(),
             });
         }
         listener::serve(listener, &self.upgrader, effective_uid(), &mut handler)
@@ -618,7 +641,7 @@ impl Recovery for Steady {
 
 /// Runs a session on each admitted connection, until Steady is stopping.
 struct Handler {
-    sessions: Sessions,
+    sessions: Arc<Sessions>,
     stopping: Arc<AtomicBool>,
 }
 
