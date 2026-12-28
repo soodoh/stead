@@ -101,6 +101,12 @@ pub struct ModelOptionSpec {
     /// Why it is held back, if it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_back: Option<String>,
+    /// Whether it stays as it is, whatever it is set to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_fixed: bool,
+    /// How long the Harness takes to set it.
+    #[serde(default)]
+    pub delay_ms: u64,
 }
 
 impl ModelOptionSpec {
@@ -114,6 +120,8 @@ impl ModelOptionSpec {
             choices: Vec::new(),
             value: Value::Bool(false),
             held_back: None,
+            is_fixed: false,
+            delay_ms: 0,
             id,
         }
     }
@@ -132,6 +140,28 @@ impl ModelOptionSpec {
     #[must_use]
     pub fn in_category(mut self, category: impl Into<String>) -> Self {
         self.category = Some(category.into());
+        self
+    }
+
+    /// Sets the value that is in force until another is set.
+    #[must_use]
+    pub fn at(mut self, value: impl Into<Value>) -> Self {
+        self.value = value.into();
+        self
+    }
+
+    /// Has it stay as it is, whatever it is set to, for this `reason` if there is one.
+    #[must_use]
+    pub fn fixed(mut self, reason: Option<&str>) -> Self {
+        self.is_fixed = true;
+        self.held_back = reason.map(str::to_owned);
+        self
+    }
+
+    /// Has the Harness take this long to set it.
+    #[must_use]
+    pub fn after_ms(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
         self
     }
 

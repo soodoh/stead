@@ -26,7 +26,7 @@ use super::{
 };
 use crate::database::harness_sessions::{HarnessSession, SessionStart};
 use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads, untested_notices};
-use crate::harnesses::adapter::{self, HarnessAdapter};
+use crate::harnesses::adapter;
 use crate::harnesses::can_resume;
 use crate::harnesses::replacement::RunsWith;
 use crate::model_options::{self, Chosen, Defaults, EFFORT, LeftOut, ModelOptions};
@@ -418,15 +418,11 @@ fn tell_process(
         return Ok(());
     };
     let runs_as_profile = runs_as(session, profile);
-    let capabilities = session.capabilities.clone().or_else(|| {
-        let adapter = HarnessAdapter::restore(&process.adapter_state).ok()?;
-        Some(adapter.static_capabilities())
-    });
     let commands = own_changes(
         &mut runs_with,
         thread,
         runs_as_profile,
-        &capabilities.unwrap_or_default(),
+        &adapter::capabilities(session),
         &ModelOptions::of(profile.harness, session.model_options.as_ref()),
     );
     harness_sessions::update_mapping(tx, &thread.id, |mapping| {
