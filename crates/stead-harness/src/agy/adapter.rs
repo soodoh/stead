@@ -228,6 +228,17 @@ struct LiveStep {
     prompt: Option<String>,
     /// The Subagents that this step stopped, which Steady has been told.
     stopped: BTreeSet<NativeSessionId>,
+    /// Those that Steady was told of too, but only as nested ones. They are kept apart because
+    /// their own parent can resume them, which no step here says.
+    #[serde(default)]
+    stopped_nested: BTreeSet<NativeSessionId>,
+}
+
+/// The Subagents that a live stop ended, as in [`LiveStep`].
+#[derive(Debug, Default)]
+struct LiveStopped {
+    direct: BTreeSet<NativeSessionId>,
+    nested: BTreeSet<NativeSessionId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +281,11 @@ impl LiveStep {
         }
     }
 
+    /// Whether Steady was told at this step that `id` stopped.
+    fn is_told(&self, id: &NativeSessionId) -> bool {
+        self.stopped.contains(id) || self.stopped_nested.contains(id)
+    }
+
     /// Whether this step ends a run of `id`: it stops it or one that it descends from, or Steady
     /// was told at this step that it stopped.
     fn ends(
@@ -277,7 +293,7 @@ impl LiveStep {
         id: &NativeSessionId,
         parents: &BTreeMap<NativeSessionId, NativeSessionId>,
     ) -> bool {
-        self.stopped.contains(id)
+        self.is_told(id)
             || self.stops(id)
             || has_ancestor(id, parents, |ancestor| self.stops(ancestor))
     }
@@ -337,13 +353,12 @@ impl ChildPollState {
             })
     }
 
-    /// Stops the running Subagents that `target` names, and every one they started. Returns the
-    /// direct ones.
+    /// Stops the running Subagents that `target` names, and every one they started.
     fn stop_live_subagents(
         &mut self,
         target: &StopTarget<'_>,
         out: &mut Vec<AdapterOutput>,
-    ) -> BTreeSet<NativeSessionId> {
+    ) -> LiveStopped {
         let parents = &self.subagent_parents;
         let is_target = |id: &NativeSessionId| {
             target.names(id) || has_ancestor(id, parents, |ancestor| target.names(ancestor))
@@ -352,19 +367,18 @@ impl ChildPollState {
             .running_subagents
             .extract_if(.., |id| is_target(id))
             .collect();
-        let nested: Vec<NativeSessionId> = self
+        let mut nested: BTreeSet<NativeSessionId> = self
             .running_nested
             .extract_if(.., |id| is_target(id))
             .collect();
         self.suppress_nested_completed
             .extend(nested.iter().cloned());
-        let mut killed: Vec<NativeSessionId> = nested;
-        killed.extend(direct.iter().cloned());
-        sort_deepest_first(&mut killed, &self.subagent_parents);
         // A message from the parent puts a nested one in both sets.
-        killed.dedup();
+        nested.retain(|id| !direct.contains(id));
+        let mut killed: Vec<NativeSessionId> = direct.union(&nested).cloned().collect();
+        sort_deepest_first(&mut killed, &self.subagent_parents);
         out.extend(killed.iter().map(stopped));
-        direct
+        LiveStopped { direct, nested }
     }
 
     /// Records that live output interrupted the Turn, which stops every Subagent.
@@ -375,13 +389,14 @@ impl ChildPollState {
         self.unread_live.push_back(LiveStep {
             call: None,
             prompt: None,
-            stopped,
+            stopped: stopped.direct,
+            stopped_nested: stopped.nested,
         });
     }
 
     /// Records a call that live output finished.
     fn finish_live_call(&mut self, live: LiveCall, out: &mut Vec<AdapterOutput>) {
-        let mut stopped = BTreeSet::new();
+        let mut stopped = LiveStopped::default();
         if live.succeeded {
             if let Some(target) = live.call.stops() {
                 stopped = self.stop_live_subagents(&target, out);
@@ -395,7 +410,8 @@ impl ChildPollState {
         self.unread_live.push_back(LiveStep {
             call: Some(live),
             prompt: None,
-            stopped,
+            stopped: stopped.direct,
+            stopped_nested: stopped.nested,
         });
     }
 
@@ -478,11 +494,10 @@ impl ChildPollState {
         sort_deepest_first(&mut ended, parents);
         for id in ended {
             // Steady may know of this stop, or of one that live output reported for a later run.
-            let is_told = self
-                .unread_live
-                .iter()
-                .any(|later| later.stopped.contains(&id));
-            if !is_told && step.stopped.insert(id.clone()) {
+            let is_told =
+                step.is_told(&id) || self.unread_live.iter().any(|later| later.is_told(&id));
+            if !is_told {
+                step.stopped.insert(id.clone());
                 finished.push(stopped_event(&id));
             }
         }
@@ -523,7 +538,9 @@ impl ChildPollState {
 
     /// Moves past the live step of a prompt that the parent transcript holds, which reaches the
     /// interrupts of the Turns before the prompt's. A prompt that matches no step before the next
-    /// unread call reaches none.
+    /// unread call reaches none. If agy records a steer only after a later call, passing that call
+    /// has already removed the steer's step, so a steer with the same text as the next Turn's
+    /// prompt matches that prompt's step and reaches the interrupt too early.
     fn pass_prompt(&mut self, text: &str, finished: &mut Vec<Event>) {
         let position = self
             .unread_live
@@ -739,6 +756,9 @@ impl AgyAdapter {
         // emit `SubagentFinished(Stopped)` and whose pre-kill `send_message` steps must not
         // resurrect killed descendants.
         let mut stopped_in_poll: BTreeSet<NativeSessionId> = next.suppress_nested_completed.clone();
+        // Those whose stop the parent transcript told of in this poll. What their own parents'
+        // transcripts say about the same run must not report it again.
+        let mut stopped_by_parent: BTreeSet<NativeSessionId> = BTreeSet::new();
         let mut killed_descendants: Vec<NativeSessionId> = Vec::new();
         let mut first_error: Option<ReaderError> = None;
         let mut is_start_pending = false;
@@ -970,6 +990,16 @@ impl AgyAdapter {
                 next.reach_interrupts(&mut parent_finished);
                 // Their unpolled descendants were stopped with them.
                 stopped_in_poll.extend(next.stopped_live());
+                stopped_by_parent.extend(parent_finished.iter().filter_map(
+                    |event| match &event.kind {
+                        EventKind::SubagentFinished {
+                            subagent,
+                            outcome: SubagentOutcome::Stopped,
+                            ..
+                        } => Some(NativeSessionId::new(subagent.as_str())),
+                        _ => None,
+                    },
+                ));
                 if !parent_finished.is_empty() {
                     deferred_finished.push(parent_finished);
                 }
@@ -1024,6 +1054,7 @@ impl AgyAdapter {
                         {
                             next.suppress_nested_completed.remove(&recipient);
                             stopped_in_poll.remove(&recipient);
+                            stopped_by_parent.remove(&recipient);
                             next.running_nested.insert(recipient);
                         }
                     }
@@ -1047,7 +1078,10 @@ impl AgyAdapter {
                         }
                         if *outcome == SubagentOutcome::Stopped {
                             next.drop_stopped_nested(std::slice::from_ref(&id));
-                            stopped_in_poll.insert(id);
+                            stopped_in_poll.insert(id.clone());
+                            if stopped_by_parent.contains(&id) {
+                                continue;
+                            }
                         }
                     }
                     _ => {}
@@ -1066,6 +1100,11 @@ impl AgyAdapter {
         if !live_ended && parent_end() != end_before {
             return Ok(Vec::new());
         }
+        let told: Vec<NativeSessionId> = next
+            .running_nested
+            .extract_if(.., |id| stopped_by_parent.contains(id))
+            .collect();
+        next.suppress_nested_completed.extend(told);
         if !stopped_in_poll.is_empty() {
             let parents = &next.subagent_parents;
             let more_descendants: Vec<NativeSessionId> = next
@@ -1103,6 +1142,7 @@ impl AgyAdapter {
                 call: None,
                 prompt: Some(text),
                 stopped: BTreeSet::new(),
+                stopped_nested: BTreeSet::new(),
             });
         }
         if let AdapterOutput::Event { ref mut event } = output
