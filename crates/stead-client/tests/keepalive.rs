@@ -162,6 +162,16 @@ fn ping(id: u64) -> ControlFrame {
     })
 }
 
+/// A request with a `cwd` of `len` bytes, to make it as long as a test needs.
+fn thread_create(len: usize) -> RequestBody {
+    RequestBody::ThreadCreate {
+        cwd: "/".repeat(len),
+        title: None,
+        options: None,
+        workspace: None,
+    }
+}
+
 #[test]
 fn an_idle_client_pings_again_and_again_and_the_app_hears_nothing_of_it() {
     let (client, connections) = client(Duration::from_millis(20), NEVER);
@@ -212,12 +222,7 @@ fn a_connection_that_takes_a_long_request_slowly_is_kept() {
     let mut server = accept(&connections);
     server.shake_hands();
     const LEN: usize = 8 * 1024 * 1024;
-    let request = client.request(RequestBody::ThreadCreate {
-        cwd: "/".repeat(LEN),
-        title: None,
-        options: None,
-        workspace: None,
-    });
+    let request = client.request(thread_create(LEN));
     let mut buf = vec![0; 64 * 1024];
     let mut taken = 0;
     let started = Instant::now();
@@ -255,12 +260,7 @@ fn a_dead_connection_is_dropped_even_while_a_write_to_it_blocks() {
     let mut silent = accept(&connections);
     silent.shake_hands();
     // More than a socket buffers.
-    client.request(RequestBody::ThreadCreate {
-        cwd: "/".repeat(8 * 1024 * 1024),
-        title: None,
-        options: None,
-        workspace: None,
-    });
+    client.request(thread_create(8 * 1024 * 1024));
     assert_connected(&client);
     assert_eq!(next_event(&client), ClientEvent::Disconnected);
 }
@@ -285,12 +285,7 @@ fn a_client_is_dropped_promptly_even_while_a_write_blocks() {
     server.shake_hands();
     assert_connected(&client);
     // More than a socket buffers.
-    client.request(RequestBody::ThreadCreate {
-        cwd: "/".repeat(8 * 1024 * 1024),
-        title: None,
-        options: None,
-        workspace: None,
-    });
+    client.request(thread_create(8 * 1024 * 1024));
     // Once some of it is here, the client is writing it, and the rest has nowhere to go.
     server.stream.read_exact(&mut [0]).unwrap();
     time_to_drop(client);
@@ -303,13 +298,8 @@ fn what_is_queued_when_the_client_is_dropped_still_goes_out() {
     server.shake_hands();
     assert_connected(&client);
     // The first is more than a socket buffers, so the second is still queued behind it.
-    let cwd = "/".repeat(1024 * 1024);
-    client.request(RequestBody::ThreadCreate {
-        cwd: cwd.clone(),
-        title: None,
-        options: None,
-        workspace: None,
-    });
+    const LEN: usize = 1024 * 1024;
+    client.request(thread_create(LEN));
     client.request(RequestBody::Ping);
     let dropping = thread::spawn(move || time_to_drop(client));
     // The server is busy for a moment, so the drop starts with both still to send.
@@ -318,8 +308,7 @@ fn what_is_queued_when_the_client_is_dropped_still_goes_out() {
     assert!(
         matches!(
             &first,
-            ControlFrame::Request(Request { body: RequestBody::ThreadCreate { cwd: sent, .. }, .. })
-                if *sent == cwd
+            ControlFrame::Request(Request { body, .. }) if *body == thread_create(LEN)
         ),
         "not the long request"
     );
