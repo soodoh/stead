@@ -742,7 +742,6 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     Ok(wake)
                 })
                 .await?;
-            self.run.stop_agents = false;
             self.unentered_held_pools.clear();
             self.wake(&wake);
         }
@@ -2451,6 +2450,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         let (state, wake) = self
             .commit(move |tx, run| {
                 remove_run_call_timers(tx, &run.id, false)?;
+                // Keep releasing Pools on pause/hold (even when `stop_agents` failed) so a Run
+                // waiting in Needs You cannot wedge a Pool or diverge from `concurrency` release.
                 let mut wake = release_run_pools(tx, &run.id, false)?;
                 merge_wake(
                     &mut wake,

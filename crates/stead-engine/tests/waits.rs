@@ -7043,30 +7043,65 @@ impl WorkflowHost for GatedStopHost {
     }
 }
 
+impl GatedStopHost {
+    fn new(stop_gate: ExecGate) -> Rc<Self> {
+        Rc::new(Self {
+            inner: MemoryHost::new(),
+            stop_started: Cell::new(false),
+            stop_gate,
+        })
+    }
+
+    fn record_execs(
+        &self,
+        exec_gate: ExecGate,
+        immediate: Option<&'static str>,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let started_execs: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorded = Arc::clone(&started_execs);
+        self.inner.script_exec(move |request| {
+            let exec_gate = exec_gate.clone();
+            let recorded = Arc::clone(&recorded);
+            let label = request.args.join(" ");
+            async move {
+                recorded.lock().unwrap().push(label.clone());
+                if immediate != Some(label.as_str()) {
+                    exec_gate.wait().await;
+                }
+                Ok(common::printed(&label))
+            }
+        });
+        started_execs
+    }
+}
+
+async fn pool_places_on(host: &MemoryHost, pool: &'static str) -> Vec<PoolPlace> {
+    host.transact(move |tx| tx.pool_places(pool)).await.unwrap()
+}
+
+async fn start_workflow_run(
+    engine: &Engine<GatedStopHost>,
+    id: &str,
+    workflow: &str,
+    payload: serde_json::Value,
+) -> RunId {
+    engine
+        .start(NewRun {
+            id: RunId::new(id),
+            workflow: workflow.to_owned(),
+            key: None,
+            payload,
+        })
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn cancelling_pool_holder_keeps_place_until_stop_agents_finishes() {
     let stop_gate = ExecGate::default();
     let exec_gate = ExecGate::default();
-    let host = Rc::new(GatedStopHost {
-        inner: MemoryHost::new(),
-        stop_started: Cell::new(false),
-        stop_gate: stop_gate.clone(),
-    });
-    let started_execs: Arc<Mutex<Vec<String>>> = Arc::default();
-    {
-        let exec_gate = exec_gate.clone();
-        let started_execs = Arc::clone(&started_execs);
-        host.inner.script_exec(move |request| {
-            let exec_gate = exec_gate.clone();
-            let started_execs = Arc::clone(&started_execs);
-            let label = request.args.join(" ");
-            async move {
-                started_execs.lock().unwrap().push(label.clone());
-                exec_gate.wait().await;
-                Ok(common::printed(&label))
-            }
-        });
-    }
+    let host = GatedStopHost::new(stop_gate.clone());
+    let started_execs = host.record_execs(exec_gate.clone(), None);
     let folder = load_with(
         "",
         r#"
@@ -7080,24 +7115,8 @@ async fn cancelling_pool_holder_keeps_place_until_stop_agents_finishes() {
     .await;
     host.inner.set_workflows(folder);
     let engine = Engine::new(Rc::clone(&host));
-    let r0 = engine
-        .start(NewRun {
-            id: RunId::new("r0"),
-            workflow: "example".to_owned(),
-            key: None,
-            payload: json!("r0"),
-        })
-        .await
-        .unwrap();
-    let r1 = engine
-        .start(NewRun {
-            id: RunId::new("r1"),
-            workflow: "example".to_owned(),
-            key: None,
-            payload: json!("r1"),
-        })
-        .await
-        .unwrap();
+    let r0 = start_workflow_run(&engine, "r0", "example", json!("r0")).await;
+    let r1 = start_workflow_run(&engine, "r1", "example", json!("r1")).await;
 
     let mut d0 = pin!(engine.drive(&r0));
     let mut d1 = pin!(engine.drive(&r1));
@@ -7113,13 +7132,8 @@ async fn cancelling_pool_holder_keeps_place_until_stop_agents_finishes() {
     );
     assert_eq!(host.inner.take_woken(), [r0.clone()]);
 
-    let places = host
-        .inner
-        .transact(|tx| tx.pool_places("p0"))
-        .await
-        .unwrap();
     assert_eq!(
-        places,
+        pool_places_on(&host.inner, "p0").await,
         [
             PoolPlace {
                 pool: "p0".to_owned(),
@@ -7155,41 +7169,78 @@ async fn cancelling_pool_holder_keeps_place_until_stop_agents_finishes() {
     assert_eq!(*started_execs.lock().unwrap(), ["r0", "r1"]);
     exec_gate.open();
     assert_eq!(d1.await, Ok(RunState::Completed));
-    assert!(
-        host.inner
-            .transact(|tx| tx.pool_places("p0"))
-            .await
-            .unwrap()
-            .is_empty()
+    assert!(pool_places_on(&host.inner, "p0").await.is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_pool_holder_with_broken_source_keeps_place_until_stop_agents_finishes() {
+    let stop_gate = ExecGate::default();
+    let exec_gate = ExecGate::default();
+    let host = GatedStopHost::new(stop_gate.clone());
+    let started_execs = host.record_execs(exec_gate.clone(), None);
+    let folder = load_with(
+        "",
+        r#"
+        return await within("p0", { limit: 1 }, async () => {
+            return await step("work", { returns: s.string() }, async () =>
+                (await exec("print", [payload])).stdout,
+            );
+        });
+        "#,
+    )
+    .await;
+    host.inner.set_workflows(folder);
+    let engine = Engine::new(Rc::clone(&host));
+    let r0 = start_workflow_run(&engine, "r0", "example", json!("r0")).await;
+    let r1 = start_workflow_run(&engine, "r1", "example", json!("r1")).await;
+
+    let mut d0 = pin!(engine.drive(&r0));
+    let mut d1 = pin!(engine.drive(&r1));
+    assert_waits(d0.as_mut());
+    assert_waits(d1.as_mut());
+    host.inner.take_woken();
+
+    // Corrupt r0's pinned version so `JsRun::open` fails during cancellation reload.
+    let r0_id = r0.clone();
+    host.inner
+        .transact(move |tx| {
+            let version = tx.run(&r0_id)?.unwrap().version;
+            let mut source = tx.version(&version)?.unwrap();
+            for text in source.sources.values_mut() {
+                "throw new Error('refused');".clone_into(text);
+            }
+            tx.put_version(&source)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        engine.cancel(&r0, "cancel broken").await,
+        Ok(RunState::Running)
     );
+    assert_eq!(host.inner.take_woken(), [r0.clone()]);
+    assert_waits(d0.as_mut());
+    assert!(host.stop_started.get());
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0"]);
+
+    stop_gate.open();
+    assert_eq!(d0.await, Ok(RunState::Paused));
+    assert_eq!(host.inner.take_woken(), [r1.clone()]);
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0", "r1"]);
+
+    exec_gate.open();
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert!(pool_places_on(&host.inner, "p0").await.is_empty());
 }
 
 #[tokio::test]
 async fn cancelling_pool_holder_with_on_end_clears_unentered_pools_and_wakes_waiter_once() {
     let stop_gate = ExecGate::default();
     let exec_gate = ExecGate::default();
-    let host = Rc::new(GatedStopHost {
-        inner: MemoryHost::new(),
-        stop_started: Cell::new(false),
-        stop_gate: stop_gate.clone(),
-    });
-    let started_execs: Arc<Mutex<Vec<String>>> = Arc::default();
-    {
-        let exec_gate = exec_gate.clone();
-        let started_execs = Arc::clone(&started_execs);
-        host.inner.script_exec(move |request| {
-            let exec_gate = exec_gate.clone();
-            let started_execs = Arc::clone(&started_execs);
-            let label = request.args.join(" ");
-            async move {
-                started_execs.lock().unwrap().push(label.clone());
-                if label != "cleanup" {
-                    exec_gate.wait().await;
-                }
-                Ok(common::printed(&label))
-            }
-        });
-    }
+    let host = GatedStopHost::new(stop_gate.clone());
+    let started_execs = host.record_execs(exec_gate.clone(), Some("cleanup"));
     let folder = load_with(
         r#"async onEnd(payload: any) {
             if (payload === "r0") {
@@ -7211,24 +7262,8 @@ async fn cancelling_pool_holder_with_on_end_clears_unentered_pools_and_wakes_wai
     .await;
     host.inner.set_workflows(folder);
     let engine = Engine::new(Rc::clone(&host));
-    let r0 = engine
-        .start(NewRun {
-            id: RunId::new("r0"),
-            workflow: "example".to_owned(),
-            key: None,
-            payload: json!("r0"),
-        })
-        .await
-        .unwrap();
-    let r1 = engine
-        .start(NewRun {
-            id: RunId::new("r1"),
-            workflow: "example".to_owned(),
-            key: None,
-            payload: json!("r1"),
-        })
-        .await
-        .unwrap();
+    let r0 = start_workflow_run(&engine, "r0", "example", json!("r0")).await;
+    let r1 = start_workflow_run(&engine, "r1", "example", json!("r1")).await;
 
     let mut d0 = pin!(engine.drive(&r0));
     let mut d1 = pin!(engine.drive(&r1));
@@ -7260,20 +7295,8 @@ async fn cancelling_pool_holder_with_on_end_clears_unentered_pools_and_wakes_wai
 
     exec_gate.open();
     assert_eq!(d1.await, Ok(RunState::Completed));
-    assert!(
-        host.inner
-            .transact(|tx| tx.pool_places("p0"))
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        host.inner
-            .transact(|tx| tx.pool_places("p1"))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pool_places_on(&host.inner, "p0").await.is_empty());
+    assert!(pool_places_on(&host.inner, "p1").await.is_empty());
 }
 
 #[tokio::test]
@@ -7281,11 +7304,7 @@ async fn step_cancel_of_pool_holder_keeps_held_pool_and_releases_unheld_pool() {
     let exec_gate = ExecGate::default();
     let blocker_gate = ExecGate::default();
     let stop_gate = ExecGate::default();
-    let host = Rc::new(GatedStopHost {
-        inner: MemoryHost::new(),
-        stop_started: Cell::new(false),
-        stop_gate: stop_gate.clone(),
-    });
+    let host = GatedStopHost::new(stop_gate.clone());
     let started_execs: Arc<Mutex<Vec<String>>> = Arc::default();
     {
         let exec_gate = exec_gate.clone();
@@ -7345,28 +7364,12 @@ export default [holder, canceller];"#,
     .await;
     host.inner.set_workflows(folder);
     let engine = Engine::new(Rc::clone(&host));
-    let start = |id: &str, workflow: &str, payload: serde_json::Value| {
-        let engine = &engine;
-        let id = id.to_owned();
-        let workflow = workflow.to_owned();
-        async move {
-            engine
-                .start(NewRun {
-                    id: RunId::new(id),
-                    workflow,
-                    key: None,
-                    payload,
-                })
-                .await
-                .unwrap()
-        }
-    };
 
-    let blocker = start("blocker", "holder", json!("blocker")).await;
-    let r0 = start("r0", "holder", json!("r0")).await;
-    let r1 = start("r1", "holder", json!("r1")).await;
-    let r2 = start("r2", "holder", json!("r2")).await;
-    let canceller = start("canceller", "canceller", json!("r0")).await;
+    let blocker = start_workflow_run(&engine, "blocker", "holder", json!("blocker")).await;
+    let r0 = start_workflow_run(&engine, "r0", "holder", json!("r0")).await;
+    let r1 = start_workflow_run(&engine, "r1", "holder", json!("r1")).await;
+    let r2 = start_workflow_run(&engine, "r2", "holder", json!("r2")).await;
+    let canceller = start_workflow_run(&engine, "canceller", "canceller", json!("r0")).await;
 
     let mut d_blocker = pin!(engine.drive(&blocker));
     let mut d0 = pin!(engine.drive(&r0));
@@ -7383,10 +7386,7 @@ export default [holder, canceller];"#,
     assert_eq!(engine.drive(&canceller).await, Ok(RunState::Completed));
     assert_eq!(host.inner.take_woken(), [r0.clone(), r2.clone()]);
     assert_eq!(
-        host.inner
-            .transact(|tx| tx.pool_places("p0"))
-            .await
-            .unwrap(),
+        pool_places_on(&host.inner, "p0").await,
         [
             PoolPlace {
                 pool: "p0".to_owned(),
@@ -7403,10 +7403,7 @@ export default [holder, canceller];"#,
         ]
     );
     assert_eq!(
-        host.inner
-            .transact(|tx| tx.pool_places("p1"))
-            .await
-            .unwrap(),
+        pool_places_on(&host.inner, "p1").await,
         [
             PoolPlace {
                 pool: "p1".to_owned(),
@@ -7443,18 +7440,6 @@ export default [holder, canceller];"#,
     exec_gate.open();
     assert_eq!(d1.await, Ok(RunState::Completed));
     assert_eq!(d2.await, Ok(RunState::Completed));
-    assert!(
-        host.inner
-            .transact(|tx| tx.pool_places("p0"))
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        host.inner
-            .transact(|tx| tx.pool_places("p1"))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pool_places_on(&host.inner, "p0").await.is_empty());
+    assert!(pool_places_on(&host.inner, "p1").await.is_empty());
 }
