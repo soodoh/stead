@@ -15,6 +15,9 @@ use crate::event::{
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
+/// Notice text emitted for a `Checkpoint` (conversation compaction) record.
+pub(super) const COMPACTED_NOTICE: &str = "Antigravity compacted the conversation.";
+
 /// Maps the records of one conversation, in order.
 ///
 /// Every record goes through one mapper, also those before the anchor of a read, because the
@@ -43,6 +46,9 @@ pub(super) struct Mapper<'a> {
     /// Subagents whose new (`is_new`) `sender=system` idle report was suppressed by
     /// `completed_by_message` during this read.
     suppressed_idle: BTreeSet<NativeSessionId>,
+    /// Step anchors of new (`is_new`) stop notices whose preceding `UserInput` already closed the
+    /// interrupted Turn (`stop_handled_by_prompt == true`).
+    handled_prompt_stops: BTreeSet<Anchor>,
     /// Whether the preceding `UserInput` already ended the previous Turn using trailing stop
     /// notice(s) in the current run of `SystemMessage` records.
     stop_handled_by_prompt: bool,
@@ -81,6 +87,7 @@ impl<'a> Mapper<'a> {
             completed_by_message: BTreeSet::new(),
             allow_idle_for: BTreeSet::new(),
             suppressed_idle: BTreeSet::new(),
+            handled_prompt_stops: BTreeSet::new(),
             stop_handled_by_prompt: false,
             usage: Usage::default(),
             anchor: None,
@@ -97,8 +104,8 @@ impl<'a> Mapper<'a> {
         self
     }
 
-    pub fn into_suppressed_idle(self) -> BTreeSet<NativeSessionId> {
-        self.suppressed_idle
+    pub fn into_adapter_notes(self) -> (BTreeSet<NativeSessionId>, BTreeSet<Anchor>) {
+        (self.suppressed_idle, self.handled_prompt_stops)
     }
 
     /// Returns the events of the next record, which `later` follow. `is_new` is true for records
@@ -124,8 +131,7 @@ impl<'a> Mapper<'a> {
             RecordKind::SystemMessage => self.system_message(&record, is_new),
             RecordKind::Checkpoint => {
                 self.add_usage(&record);
-                let text = "Antigravity compacted the conversation.";
-                self.notice(NoticeLevel::Info, text);
+                self.notice(NoticeLevel::Info, COMPACTED_NOTICE);
             }
             RecordKind::ErrorMessage => self.notice(NoticeLevel::Error, &record.content),
             RecordKind::Unknown => self.unrecognized(record),
@@ -367,8 +373,14 @@ impl<'a> Mapper<'a> {
                 self.stop_subagents(|_| true);
             }
             self.notice(NoticeLevel::Info, text);
-            if is_stop && !self.stop_handled_by_prompt {
-                self.finish_turn(TurnOutcome::Interrupted);
+            if is_stop {
+                if self.stop_handled_by_prompt {
+                    if is_new && let Some(anchor) = self.anchor.clone() {
+                        self.handled_prompt_stops.insert(anchor);
+                    }
+                } else {
+                    self.finish_turn(TurnOutcome::Interrupted);
+                }
             }
         }
     }

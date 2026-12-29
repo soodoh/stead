@@ -81,6 +81,13 @@ const WRITTEN_WITHIN: Duration = Duration::from_secs(60);
 /// without a write. The index alone isn't enough: it still says so after agy was killed.
 const RUNNING_WITHIN: Duration = Duration::from_secs(60 * 60);
 
+/// Result of [`AgyReader::read_for_adapter`].
+struct AdapterRead {
+    events: Vec<SessionEvent>,
+    suppressed_idle: BTreeSet<NativeSessionId>,
+    handled_prompt_stops: BTreeSet<Anchor>,
+}
+
 /// Reads the conversations in one agy data directory.
 #[derive(Debug, Clone)]
 pub struct AgyReader {
@@ -206,13 +213,14 @@ impl AgyReader {
     }
     /// Reads new events from `session` for [`AgyAdapter`], allowing `sender=system` idle reports
     /// for Subagents in `allow_idle_for` to bypass `completed_by_message` deduplication on new
-    /// steps, and returning any Subagents whose new idle report was suppressed.
-    pub(super) fn read_for_adapter(
+    /// steps, and returning any Subagents whose new idle report was suppressed plus anchors of
+    /// trailing stop notices already handled by their preceding `UserInput`.
+    fn read_for_adapter(
         &self,
         session: &NativeSessionId,
         after: Option<&Anchor>,
         allow_idle_for: &BTreeSet<NativeSessionId>,
-    ) -> Result<(Vec<SessionEvent>, BTreeSet<NativeSessionId>), ReaderError> {
+    ) -> Result<AdapterRead, ReaderError> {
         let transcript = self.existing_transcript(session)?;
         let after = after
             .map(|anchor| Ok((step(anchor)?, anchor)))
@@ -234,7 +242,12 @@ impl AgyReader {
                 events.extend(mapped);
             }
         }
-        Ok((events, mapper.into_suppressed_idle()))
+        let (suppressed_idle, handled_prompt_stops) = mapper.into_adapter_notes();
+        Ok(AdapterRead {
+            events,
+            suppressed_idle,
+            handled_prompt_stops,
+        })
     }
 }
 
@@ -246,7 +259,7 @@ impl SessionReader for AgyReader {
     ) -> Result<Vec<SessionEvent>, ReaderError> {
         let empty = BTreeSet::new();
         self.read_for_adapter(session, after, &empty)
-            .map(|(events, _)| events)
+            .map(|read| read.events)
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {

@@ -219,6 +219,12 @@ struct ChildPollState {
     /// idle report bypasses `Mapper::completed_by_message` deduplication.
     #[serde(default)]
     woken_for_idle_report: BTreeSet<NativeSessionId>,
+    /// Whether the most recently read parent `UserMessage` already handled an interrupt (either
+    /// via a same-poll stop notice/interrupt event or by crossing a live/popped interrupt in
+    /// `pass_prompt`), persisted across polls so a trailing `STOPPED_NOTICE` arriving in a later
+    /// poll skips already-handled prompts without dropping split-poll transcript-only interrupts.
+    #[serde(default)]
+    last_prompt_handled_interrupt: bool,
     /// Single-poll scratch state, cleared before committing `self.child_poll = next`.
     #[serde(skip)]
     scratch: PollScratch,
@@ -446,6 +452,13 @@ struct AnswerWake {
     child_was_stopped: bool,
     from_idle_starter_send: bool,
     proven_after_starter_answer: bool,
+}
+
+/// Flags describing a transcript-only stop of a direct Subagent.
+#[derive(Debug, Clone, Copy)]
+struct DirectStop {
+    resumed_later: bool,
+    record_while_idle: bool,
 }
 
 /// Pre-stop run accounting persisted across polls for a nested Subagent stopped by an ancestor.
@@ -1138,12 +1151,13 @@ impl ChildPollState {
             }
             // The poll reads it again and handles the error.
             let after = self.subagent_cursors.get(&conversation);
-            let Ok((read, suppressed)) =
+            let Ok(child_read) =
                 reader.read_for_adapter(&conversation, after, &self.woken_for_idle_report)
             else {
                 continue;
             };
-            suppressed_idle.extend(suppressed);
+            suppressed_idle.extend(child_read.suppressed_idle);
+            let read = child_read.events;
             for SessionEvent { event, .. } in &read {
                 if let EventKind::SubagentStarted { subagent, .. } = &event.kind {
                     let id = NativeSessionId::new(subagent.as_str());
@@ -1155,6 +1169,8 @@ impl ChildPollState {
                             .messaged_with_start
                             .insert(id.clone(), RunCount::default());
                         self.scratch.unread_child_starts.insert(id.clone());
+                        self.woken_for_idle_report.insert(id.clone());
+                        self.scratch.woken_in_poll.insert(id.clone());
                     }
                     queue.push_back(id);
                 }
@@ -1207,12 +1223,7 @@ impl ChildPollState {
                 .cloned()
                 .collect();
             for id in targets {
-                if step
-                    .call
-                    .as_ref()
-                    .is_some_and(|live| live.succeeded && live.call.stops().is_some())
-                    && !is_nested(&id, &self.subagent_parents)
-                {
+                if !step.is_interrupt() && !is_nested(&id, &self.subagent_parents) {
                     self.woken_for_idle_report.remove(&id);
                 }
                 let answered_since = self.answered_since_told.contains(&id);
@@ -1304,7 +1315,7 @@ impl ChildPollState {
         let live = self.reach_through(position, finished);
         self.popped_interrupts.clear();
         self.popped_interrupt_awaiting_boundary = false;
-        self.interrupted_subagents.clear();
+        self.clear_interrupted_subagents();
         self.settle_interrupted_nested(finished, killed_descendants);
         live
     }
@@ -1327,16 +1338,17 @@ impl ChildPollState {
     }
 
     /// Moves past the live step of a prompt that the parent transcript holds, which reaches the
-    /// interrupts of the Turns before the prompt's. A prompt that matches no step before the next
-    /// unread call reaches none. If agy records a steer only after a later call, passing that call
-    /// has already removed the steer's step, so a steer with the same text as the next Turn's
-    /// prompt matches that prompt's step and reaches the interrupt too early.
+    /// interrupts of the Turns before the prompt's, and returns whether passing it crossed an
+    /// interrupt boundary. A prompt that matches no step before the next unread call reaches none.
+    /// If agy records a steer only after a later call, passing that call has already removed the
+    /// steer's step, so a steer with the same text as the next Turn's prompt matches that prompt's
+    /// step and reaches the interrupt too early.
     fn pass_prompt(
         &mut self,
         text: &str,
         finished: &mut Vec<Event>,
         killed_descendants: &mut Vec<NativeSessionId>,
-    ) {
+    ) -> bool {
         let matched_popped =
             self.popped_interrupts
                 .iter()
@@ -1348,10 +1360,12 @@ impl ChildPollState {
                         .position(|prompt| prompt == text)
                         .map(|pos| (idx, pos))
                 });
+        let mut crossed_interrupt = false;
         if let Some((idx, pos)) = matched_popped {
             if idx > 0 {
                 self.settle_interrupted_nested(finished, killed_descendants);
                 self.popped_interrupts.drain(..idx);
+                crossed_interrupt = true;
             }
             if let Some(front) = self.popped_interrupts.front_mut() {
                 front.preceding_prompts.drain(..=pos);
@@ -1362,16 +1376,24 @@ impl ChildPollState {
             .take_while(|step| step.call.is_none())
             .position(|step| step.prompt.as_deref() == Some(text))
         {
+            crossed_interrupt = self.has_popped_interrupt()
+                || self
+                    .unread_live
+                    .iter()
+                    .take(position)
+                    .any(LiveStep::is_interrupt);
             self.reach_boundary_through(position, finished, killed_descendants);
-            return;
+            return crossed_interrupt;
         }
         if self.popped_interrupt_awaiting_boundary {
+            crossed_interrupt = true;
             self.popped_interrupt_awaiting_boundary = false;
             if self.popped_interrupts.is_empty() {
-                self.interrupted_subagents.clear();
+                self.clear_interrupted_subagents();
                 self.settle_interrupted_nested(finished, killed_descendants);
             }
         }
+        crossed_interrupt
     }
 
     /// Reaches the interrupts that no unread call comes before, at the end of a read of the parent
@@ -1408,6 +1430,23 @@ impl ChildPollState {
     /// interrupt whose post-interrupt boundary has not been crossed yet.
     fn in_popped_interrupt(&self) -> bool {
         self.popped_interrupt_awaiting_boundary || self.has_ready_popped_interrupt()
+    }
+
+    /// Whether any live Turn interrupt popped before the parent transcript reached it is still
+    /// pending (including one with preceding prompts yet to pass, or awaiting its post-interrupt
+    /// boundary).
+    fn has_popped_interrupt(&self) -> bool {
+        !self.popped_interrupts.is_empty() || self.popped_interrupt_awaiting_boundary
+    }
+
+    /// Clears `interrupted_subagents` at a post-interrupt boundary and drops any direct-Subagent
+    /// idle-report exemption that belonged to the ended pre-interrupt window.
+    fn clear_interrupted_subagents(&mut self) {
+        for id in std::mem::take(&mut self.interrupted_subagents) {
+            if !is_nested(&id, &self.subagent_parents) {
+                self.woken_for_idle_report.remove(&id);
+            }
+        }
     }
 
     /// Ends parent-resumed runs under `id` when a transcript shows a new stop of `id`, returning
@@ -1559,28 +1598,26 @@ impl ChildPollState {
 
     /// Applies a transcript-only stop to direct Subagent `id` when no unread live stop before a
     /// later resume already reported it. Stops `transcript_running` (preserving `running_subagents`
-    /// when `resumed_later` is true), or records `stopped_while_idle` when `record_while_idle` is
-    /// true and `id` was not already stopped.
+    /// when `stop.resumed_later` is true), or records `stopped_while_idle` when
+    /// `stop.record_while_idle` is true.
     fn stop_direct_subagent(
         &mut self,
         id: NativeSessionId,
-        was_already_stopped: bool,
-        resumed_later: bool,
-        record_while_idle: bool,
+        stop: DirectStop,
         parent_finished: &mut Vec<Event>,
     ) {
         self.stopped_subagents.insert(id.clone());
         self.woken_for_idle_report.remove(&id);
         if self.transcript_running.remove(&id) {
             self.stopped_while_idle.remove(&id);
-            if !resumed_later {
+            if !stop.resumed_later {
                 self.running_subagents.remove(&id);
             }
             parent_finished.push(stopped_event(&id));
-        } else if !resumed_later && self.running_subagents.remove(&id) {
+        } else if !stop.resumed_later && self.running_subagents.remove(&id) {
             self.stopped_while_idle.remove(&id);
             parent_finished.push(stopped_event(&id));
-        } else if !was_already_stopped && record_while_idle {
+        } else if stop.record_while_idle {
             self.stopped_while_idle.insert(id);
         }
     }
@@ -1651,25 +1688,16 @@ impl ChildPollState {
             }
             self.stop_direct_subagent(
                 id,
-                was_already_stopped,
-                resumed_later,
-                !self.in_popped_interrupt(),
+                DirectStop {
+                    resumed_later,
+                    record_while_idle: !was_already_stopped && !self.in_popped_interrupt(),
+                },
                 parent_finished,
             );
         } else {
             let parents = &self.subagent_parents;
             self.interrupted_nested
                 .retain(|nested| !has_ancestor(nested, parents, |ancestor| ancestor == &id));
-            if !self.in_popped_interrupt() && !has_unread_stop_before_resume {
-                for desc in self.started_descendants(&id) {
-                    if !self.scratch.unread_child_starts.contains(&desc) {
-                        if !self.is_cleared_later(&desc) {
-                            self.running_subagents.remove(&desc);
-                        }
-                        self.cut_off_nested.insert(desc);
-                    }
-                }
-            }
             if !stopped_before_resume
                 && !was_already_stopped
                 && !self.in_popped_interrupt()
@@ -1795,6 +1823,18 @@ impl ChildPollState {
             self.settle_interrupted_nested(parent_finished, killed_descendants);
             return;
         }
+        self.apply_transcript_only_interrupt(stops_subagents, parent_finished, killed_descendants);
+    }
+
+    /// Applies a genuinely transcript-only Turn interrupt (without consuming or popping any live
+    /// interrupt from `popped_interrupts` or `unread_live`), stopping and cutting off active and
+    /// idle nested Subagents and direct Subagents (when `stops_subagents` is true).
+    fn apply_transcript_only_interrupt(
+        &mut self,
+        stops_subagents: bool,
+        parent_finished: &mut Vec<Event>,
+        killed_descendants: &mut Vec<NativeSessionId>,
+    ) {
         self.scratch.note_stop_all();
         let parents = &self.subagent_parents;
         let to_cut_off: Vec<NativeSessionId> = self
@@ -1866,9 +1906,10 @@ impl ChildPollState {
                     let was_already_stopped = self.stopped_subagents.contains(&id);
                     self.stop_direct_subagent(
                         id,
-                        was_already_stopped,
-                        resumed_later,
-                        true,
+                        DirectStop {
+                            resumed_later,
+                            record_while_idle: !was_already_stopped,
+                        },
                         parent_finished,
                     );
                 }
@@ -2356,8 +2397,7 @@ impl ChildPollState {
             let ancestor_in_pending_calls = has_ancestor(id, parents, |ancestor| {
                 self.scratch.in_flight_sends.contains(ancestor)
             });
-            let has_popped_interrupt =
-                !self.popped_interrupts.is_empty() || self.popped_interrupt_awaiting_boundary;
+            let has_popped_interrupt = self.has_popped_interrupt();
             let has_unread_stop = self
                 .unread_live
                 .iter()
@@ -2581,24 +2621,54 @@ impl ChildPollState {
             .collect()
     }
 
+    /// Whether a popped interrupt is active and `unread_live` holds an active post-prompt
+    /// `send_message` targeting `recipient` or a descendant of `recipient` that no later step in
+    /// `unread_live` ends.
+    fn has_unended_post_prompt_send_under(&self, recipient: &NativeSessionId) -> bool {
+        if !self.has_popped_interrupt() {
+            return false;
+        }
+        let parents = &self.subagent_parents;
+        let Some(prompt_idx) = self
+            .unread_live
+            .iter()
+            .position(|step| step.prompt.is_some())
+        else {
+            return false;
+        };
+        for (offset, step) in self.unread_live.iter().skip(prompt_idx + 1).enumerate() {
+            let Some(target) = step.resumed().map(NativeSessionId::new) else {
+                continue;
+            };
+            let matches_recipient = &target == recipient
+                || has_ancestor(&target, parents, |ancestor| ancestor == recipient);
+            if !matches_recipient {
+                continue;
+            }
+            if !self
+                .unread_live
+                .iter()
+                .skip(prompt_idx + 1 + offset + 1)
+                .any(|later| later.ends(&target, parents))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The Subagents that are stopped as far as live output says (including started Subagents
-    /// stopped while idle, unless a popped interrupt is waiting on an upcoming Turn prompt or an
-    /// in-flight `send_message` is resuming them or an ancestor).
+    /// stopped while idle, unless an in-flight `send_message` is resuming them or an ancestor).
     fn stopped_live(&self) -> BTreeSet<NativeSessionId> {
         let mut stopped = self.stopped_subagents.clone();
-        let defer_popped_interrupt = (!self.popped_interrupts.is_empty()
-            || self.popped_interrupt_awaiting_boundary)
-            && self.unread_live.iter().any(|step| step.prompt.is_some());
-        if !defer_popped_interrupt {
-            let parents = &self.subagent_parents;
-            for id in &self.stopped_while_idle {
-                if !self.scratch.in_flight_sends.contains(id)
-                    && !has_ancestor(id, parents, |ancestor| {
-                        self.scratch.in_flight_sends.contains(ancestor)
-                    })
-                {
-                    stopped.insert(id.clone());
-                }
+        let parents = &self.subagent_parents;
+        for id in &self.stopped_while_idle {
+            let in_flight = self.scratch.in_flight_sends.contains(id)
+                || has_ancestor(id, parents, |ancestor| {
+                    self.scratch.in_flight_sends.contains(ancestor)
+                });
+            if !in_flight {
+                stopped.insert(id.clone());
             }
         }
         let mut cut_off = self.cut_off_nested.clone();
@@ -2619,14 +2689,19 @@ impl ChildPollState {
         stopped_in_poll: &BTreeSet<NativeSessionId>,
         woken_stopped: &mut Vec<NativeSessionId>,
     ) {
+        if !wake.from_idle_starter_send {
+            self.scratch.woken_in_poll.insert(conversation.clone());
+        }
         let nested = is_nested(conversation, &self.subagent_parents);
+        let has_popped_interrupt = self.has_popped_interrupt();
         if self.scratch.answered_in_poll.contains(conversation) && !wake.proven_after_starter_answer
         {
-            if !wake.from_idle_starter_send {
-                self.scratch.woken_in_poll.insert(conversation.clone());
-                if nested || !self.stopped_subagents.contains(conversation) {
-                    self.woken_for_idle_report.insert(conversation.clone());
-                }
+            if !wake.from_idle_starter_send
+                && (nested
+                    || !self.stopped_subagents.contains(conversation)
+                    || self.interrupted_subagents.contains(conversation))
+            {
+                self.woken_for_idle_report.insert(conversation.clone());
             }
             return;
         }
@@ -2642,27 +2717,32 @@ impl ChildPollState {
                     && self.running_subagents.contains(conversation))
         };
         if already_running {
-            if !wake.from_idle_starter_send {
-                self.scratch.woken_in_poll.insert(conversation.clone());
+            if !wake.from_idle_starter_send
+                && ((!nested && !self.transcript_running.contains(conversation))
+                    || (nested && self.stopped_nested.contains(conversation)))
+            {
+                self.woken_for_idle_report.insert(conversation.clone());
             }
             return;
         }
         let already_stopped = wake.child_was_stopped
             || was_stopped_while_idle
+            || (nested && self.is_cut_off_live(conversation))
             || self.is_stopped_or_under(conversation, &self.stopped_subagents)
             || self.stopped_nested.contains(conversation)
             || self.is_stopped_or_under(conversation, stopped_in_poll)
             || self.is_killed_or_under(conversation)
             || self.scratch.is_unresumed_after_stop_all(conversation);
         if pending_live_stop && !was_stopped_while_idle {
+            if !wake.from_idle_starter_send {
+                self.woken_for_idle_report.insert(conversation.clone());
+            }
             let has_active_nested_stop = nested && self.has_active_stopped_nested_run(conversation);
             let needs_pending_stop = (!self.is_told_later_before_clear(conversation)
                 && !self.stopped_subagents.contains(conversation)
                 && !self.stopped_nested.contains(conversation))
                 || (self.answered_since_told.contains(conversation) && !has_active_nested_stop);
             if needs_pending_stop {
-                self.woken_for_idle_report.insert(conversation.clone());
-                self.scratch.woken_in_poll.insert(conversation.clone());
                 if nested {
                     self.stopped_nested.insert(conversation.clone());
                     self.answered_since_told.insert(conversation.clone());
@@ -2679,32 +2759,71 @@ impl ChildPollState {
                 }
             }
         } else if already_stopped {
-            if wake.child_was_stopped
-                && !wake.from_idle_starter_send
-                && self.stopped_while_idle.remove(conversation)
+            if !wake.from_idle_starter_send
+                && (nested
+                    || has_popped_interrupt
+                    || self.interrupted_subagents.contains(conversation))
+                && !self.stopped_by_starter.contains(conversation)
             {
-                self.scratch.woken_in_poll.insert(conversation.clone());
-                woken_stopped.push(conversation.clone());
-                self.answered_since_told.remove(conversation);
-                if nested {
-                    self.woken_for_idle_report.insert(conversation.clone());
+                self.woken_for_idle_report.insert(conversation.clone());
+            }
+            if wake.child_was_stopped && !wake.from_idle_starter_send {
+                if self.stopped_while_idle.remove(conversation) {
+                    woken_stopped.push(conversation.clone());
+                    self.answered_since_told.remove(conversation);
+                    if nested {
+                        self.stopped_nested.insert(conversation.clone());
+                        self.stopped_nested_runs
+                            .entry(conversation.clone())
+                            .or_insert_with(StoppedNestedRun::idle);
+                    } else {
+                        let was_already_stopped = self.stopped_subagents.contains(conversation);
+                        self.stopped_subagents.insert(conversation.clone());
+                        if !was_already_stopped && has_popped_interrupt {
+                            self.interrupted_subagents.insert(conversation.clone());
+                        }
+                    }
+                } else if nested
+                    && !self.stopped_by_starter.contains(conversation)
+                    && !self.has_active_stopped_nested_run(conversation)
+                    && let Some(clear_idx) = self.last_cleared_cut_off(conversation)
+                    && self
+                        .unread_live
+                        .iter()
+                        .skip(clear_idx + 1)
+                        .any(|step| step.ends(conversation, &self.subagent_parents))
+                    && (!self
+                        .unread_live
+                        .iter()
+                        .skip(clear_idx + 1)
+                        .any(|step| step.is_told(conversation))
+                        || self.answered_since_told.contains(conversation))
+                {
+                    let parents = &self.subagent_parents;
+                    if let Some(stop_step) = self
+                        .unread_live
+                        .iter_mut()
+                        .skip(clear_idx + 1)
+                        .find(|step| step.ends(conversation, parents))
+                    {
+                        stop_step.stopped_nested.insert(conversation.clone());
+                    }
+                    woken_stopped.push(conversation.clone());
+                    self.answered_since_told.remove(conversation);
                     self.stopped_nested.insert(conversation.clone());
                     self.stopped_nested_runs
-                        .entry(conversation.clone())
-                        .or_insert_with(StoppedNestedRun::idle);
-                } else {
-                    self.stopped_subagents.insert(conversation.clone());
+                        .insert(conversation.clone(), StoppedNestedRun::running_in_starter());
                 }
             }
         } else if nested {
             self.running_nested.insert(conversation.clone());
             self.woken_for_idle_report.insert(conversation.clone());
-            self.scratch.woken_in_poll.insert(conversation.clone());
-        } else if self.popped_interrupts.is_empty() && !self.popped_interrupt_awaiting_boundary {
+        } else if !has_popped_interrupt {
             self.running_subagents.insert(conversation.clone());
             self.transcript_running.insert(conversation.clone());
             self.woken_for_idle_report.insert(conversation.clone());
-            self.scratch.woken_in_poll.insert(conversation.clone());
+        } else if !wake.from_idle_starter_send {
+            self.woken_for_idle_report.insert(conversation.clone());
         }
     }
 
@@ -3003,8 +3122,10 @@ impl AgyAdapter {
                         next.parent_cursor.as_ref(),
                         &next.woken_for_idle_report,
                     ) {
-                        Ok((read, suppressed)) => {
-                            suppressed_idle.extend(suppressed);
+                        Ok(parent_read) => {
+                            let read = parent_read.events;
+                            let handled_prompt_stops = parent_read.handled_prompt_stops;
+                            suppressed_idle.extend(parent_read.suppressed_idle);
                             early_reads = next.register_messaged_starts(
                                 reader,
                                 &parent,
@@ -3039,13 +3160,12 @@ impl AgyAdapter {
                             let steps: Vec<&[SessionEvent]> = read
                                 .chunk_by(|a, b| a.event.anchor == b.event.anchor)
                                 .collect();
-                            let mut stop_handled_by_prompt = false;
                             for (step_idx, &step) in steps.iter().enumerate() {
                                 if !live_ended && !next.live_reported(step, &open_calls) {
                                     return Ok(Vec::new());
                                 }
                                 if !is_parent_system_message_step(step) {
-                                    stop_handled_by_prompt = false;
+                                    next.last_prompt_handled_interrupt = false;
                                 }
                                 let mut live_call = None;
                                 let mut handled_interrupt_in_step = false;
@@ -3256,9 +3376,6 @@ impl AgyAdapter {
                                         } => {
                                             if !handled_interrupt_in_step {
                                                 handled_interrupt_in_step = true;
-                                                if step_prompt.is_some() {
-                                                    stop_handled_by_prompt = true;
-                                                }
                                                 let stops_subagents = step_prompt.is_some()
                                                     || step
                                                         .iter()
@@ -3272,15 +3389,29 @@ impl AgyAdapter {
                                             }
                                         }
                                         EventKind::Notice { .. } if is_stop_notice_event(event) => {
-                                            if !handled_interrupt_in_step && !stop_handled_by_prompt
-                                            {
+                                            let handled_by_prompt =
+                                                event.anchor.as_ref().is_some_and(|anchor| {
+                                                    handled_prompt_stops.contains(anchor)
+                                                });
+                                            if !handled_interrupt_in_step {
                                                 handled_interrupt_in_step = true;
-                                                next.handle_transcript_interrupt(
-                                                    None,
-                                                    true,
-                                                    &mut parent_finished,
-                                                    &mut killed_descendants,
-                                                );
+                                                if handled_by_prompt {
+                                                    if !next.last_prompt_handled_interrupt {
+                                                        next.apply_transcript_only_interrupt(
+                                                            true,
+                                                            &mut parent_finished,
+                                                            &mut killed_descendants,
+                                                        );
+                                                        next.last_prompt_handled_interrupt = true;
+                                                    }
+                                                } else {
+                                                    next.handle_transcript_interrupt(
+                                                        None,
+                                                        true,
+                                                        &mut parent_finished,
+                                                        &mut killed_descendants,
+                                                    );
+                                                }
                                             }
                                         }
                                         EventKind::UserMessage { content, .. } => {
@@ -3297,7 +3428,6 @@ impl AgyAdapter {
                                                     })
                                             {
                                                 handled_interrupt_in_step = true;
-                                                stop_handled_by_prompt = true;
                                                 next.handle_transcript_interrupt(
                                                     step_prompt.as_deref(),
                                                     true,
@@ -3316,11 +3446,13 @@ impl AgyAdapter {
                                                         .remove(&text);
                                                 }
                                             }
-                                            next.pass_prompt(
+                                            let crossed_interrupt = next.pass_prompt(
                                                 &text,
                                                 &mut parent_finished,
                                                 &mut killed_descendants,
                                             );
+                                            next.last_prompt_handled_interrupt =
+                                                handled_interrupt_in_step || crossed_interrupt;
                                         }
                                         _ => {}
                                     }
@@ -3383,9 +3515,9 @@ impl AgyAdapter {
                     Some(read) => Ok(read),
                     None => reader
                         .read_for_adapter(&conversation, after, &next.woken_for_idle_report)
-                        .map(|(read, suppressed)| {
-                            suppressed_idle.extend(suppressed);
-                            read
+                        .map(|child_read| {
+                            suppressed_idle.extend(child_read.suppressed_idle);
+                            child_read.events
                         }),
                 };
                 let read = match read {
@@ -3439,8 +3571,21 @@ impl AgyAdapter {
                                     && *status == ToolCallStatus::Completed
                                     && next.subagent_parents.get(&recipient) == Some(&sender)
                                 {
-                                    let is_pre_stop =
-                                        next.is_pre_stop(&sender, &recipient, &stopped_in_poll);
+                                    let deferred_by_post_prompt_send = next
+                                        .stopped_while_idle
+                                        .contains(&sender)
+                                        && !next
+                                            .is_stopped_or_under(&sender, &next.stopped_subagents)
+                                        && !next.is_stopped_or_under(&sender, &stopped_by_child)
+                                        && !next.stopped_nested.contains(&sender)
+                                        && !next.is_killed_or_under(&recipient)
+                                        && !next.scratch.is_unresumed_after_stop_all(&sender)
+                                        && next.has_unended_post_prompt_send_under(&recipient);
+                                    if deferred_by_post_prompt_send {
+                                        stopped_in_poll.remove(&sender);
+                                    }
+                                    let is_pre_stop = !deferred_by_post_prompt_send
+                                        && next.is_pre_stop(&sender, &recipient, &stopped_in_poll);
                                     let is_after_stop =
                                         !is_pre_stop && stopped_by_parent.contains(&recipient);
                                     if let Some(count) =
@@ -3593,7 +3738,11 @@ impl AgyAdapter {
                                 }
                                 next.scratch.note_started_by_child(&conversation, &id);
                                 next.scratch.unread_child_starts.remove(&id);
-                                next.woken_for_idle_report.remove(&id);
+                                if !next.scratch.messaged_with_start.contains_key(&id)
+                                    && !next.unread_live.iter().any(|step| step.resumes(&id))
+                                {
+                                    next.woken_for_idle_report.remove(&id);
+                                }
                                 next.started_subagents.insert(id.clone());
                                 next.running_nested.insert(id);
                             }
@@ -3608,8 +3757,8 @@ impl AgyAdapter {
                                     &mut queue,
                                 );
                                 let was_running_nested = next.running_nested.remove(&id);
-                                next.woken_for_idle_report.remove(&id);
                                 if *outcome == SubagentOutcome::Stopped {
+                                    next.woken_for_idle_report.remove(&id);
                                     if !next.scratch.messaged_with_start.contains_key(&id) {
                                         next.transcript_running.remove(&id);
                                     }
@@ -3637,6 +3786,7 @@ impl AgyAdapter {
                                     }
                                 } else {
                                     if next.stopped_by_starter.contains(&id) {
+                                        next.woken_for_idle_report.remove(&id);
                                         if !next.scratch.messaged_with_start.contains_key(&id) {
                                             next.transcript_running.remove(&id);
                                         }
@@ -3656,14 +3806,18 @@ impl AgyAdapter {
                                         .starter_answer_runs
                                         .get_mut(&id)
                                         .is_some_and(StarterAnswerRuns::answer);
+                                    let mut keep_woken_for_idle =
+                                        next.unread_live.iter().any(|step| step.resumes(&id));
                                     if let Some(count) =
                                         next.scratch.messaged_with_start.get_mut(&id)
                                     {
                                         count.answer();
+                                        keep_woken_for_idle |= !count.is_over();
                                     } else if child_was_stopped_nested {
                                         let run = next.stopped_nested_run_mut(&id);
                                         run.answer();
                                         let finished_runs = run.balance <= 0;
+                                        keep_woken_for_idle |= !finished_runs;
                                         remove_from_vec(&mut killed_descendants, &id);
                                         if finished_runs {
                                             next.transcript_running.remove(&id);
@@ -3699,6 +3853,9 @@ impl AgyAdapter {
                                                 false,
                                             );
                                         }
+                                    }
+                                    if !keep_woken_for_idle {
+                                        next.woken_for_idle_report.remove(&id);
                                     }
                                     next.wake_starter_from_answer(
                                         &conversation,
@@ -4108,7 +4265,7 @@ fn is_parent_system_message_step(step: &[SessionEvent]) -> bool {
                 EventKind::Notice {
                     level: NoticeLevel::Info,
                     text,
-                } if text != "Antigravity compacted the conversation."
+                } if text != events::COMPACTED_NOTICE
             )
         })
 }
