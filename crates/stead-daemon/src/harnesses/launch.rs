@@ -668,6 +668,10 @@ fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, 
         write_home_files(home_dir, &home_files)?;
     }
     let mut spawn = SpawnSpec::new(binary, cwd).args(args);
+    spawn.env_remove = crate::MULTIPLEXER_ENV_VARS
+        .iter()
+        .map(|&key| key.to_owned())
+        .collect();
     spawn.env = env;
     Ok(spawn)
 }
@@ -805,7 +809,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_holder_runs_exactly_what_the_adapter_asked_for() {
+    fn a_holder_runs_what_the_adapter_asked_for_without_multiplexer_vars() {
         let mut launch = LaunchSpec::new("claude", "/repo");
         launch.args = vec!["-p".to_owned(), "--verbose".to_owned()];
         launch
@@ -815,6 +819,15 @@ mod tests {
             spawn_spec(launch, None),
             Ok(SpawnSpec::new("claude", "/repo")
                 .args(["-p", "--verbose"])
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .env_remove("ZELLIJ")
+                .env_remove("ZELLIJ_SESSION_NAME")
+                .env_remove("ZELLIJ_PANE_ID")
+                .env_remove("HERDR_ENV")
+                .env_remove("HERDR_PANE_ID")
+                .env_remove("HERDR_SOCKET_PATH")
+                .env_remove("STY")
                 .env("CLAUDE_CONFIG_DIR", "/home/claude"))
         );
     }

@@ -1557,23 +1557,18 @@ pub(super) fn terminal_environment(
     thread_id: Option<&str>,
     extra_env: &BTreeMap<String, String>,
 ) -> (Vec<String>, BTreeMap<String, String>) {
-    let remove = vec![
-        "TERM_PROGRAM".to_owned(),
-        "TERM_PROGRAM_VERSION".to_owned(),
-        // A program that sees a multiplexer's variables takes the Terminal for one of its panes.
-        "TMUX".to_owned(),
-        "TMUX_PANE".to_owned(),
-        "ZELLIJ".to_owned(),
-        "ZELLIJ_SESSION_NAME".to_owned(),
-        "ZELLIJ_PANE_ID".to_owned(),
-        "HERDR_ENV".to_owned(),
-        "HERDR_PANE_ID".to_owned(),
-        "HERDR_SOCKET_PATH".to_owned(),
-        "STY".to_owned(),
+    let mut remove = vec!["TERM_PROGRAM".to_owned(), "TERM_PROGRAM_VERSION".to_owned()];
+    // A program that sees a multiplexer's variables takes the Terminal for one of its panes.
+    remove.extend(
+        crate::MULTIPLEXER_ENV_VARS
+            .iter()
+            .map(|&key| key.to_owned()),
+    );
+    remove.extend([
         "STEAD_THREAD".to_owned(),
         "STEAD_PROJECT".to_owned(),
         "STEAD_TERMINAL".to_owned(),
-    ];
+    ]);
     let mut env = BTreeMap::new();
     env.insert("TERM".to_owned(), "xterm-256color".to_owned());
     env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
