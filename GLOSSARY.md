@@ -81,7 +81,7 @@ A **Fork** that shares its parent's **Worktree**, for asking something without a
 _Avoid_: aside, sub-thread
 
 **Rewind**:
-Taking a **Thread** back to an earlier point in its conversation, and optionally restoring its workspace files from hidden checkpoints. Everything after that point stays in the **Thread log**, marked as rewound, rather than being deleted.
+Taking a **Thread** back to an earlier point in its conversation, and optionally restoring its working-tree files from hidden checkpoints. Everything after that point stays in the **Thread log**, marked as rewound, rather than being deleted.
 _Avoid_: undo, rollback, revert
 
 **Migration**:

@@ -18,7 +18,7 @@ use stead_daemon::checkpoints::git::{
     RefOp, RestoreError, TurnGitActivity, apply_ref_ops, capture_snapshot, detect_turn_activity,
     diff_branch, diff_refs, diff_uncommitted, end_ref, list_refs, pending_end_ref,
     pending_start_ref, pre_rewind_ref, ref_commit, resolve_work_tree, restore_checkpoint,
-    restore_checkpoint_with_hook, start_ref,
+    restore_checkpoint_with_hook, restore_checkpoint_with_hooks, start_ref,
 };
 use stead_daemon::checkpoints::{cleanup_thread_refs, sync_unsynced_refs};
 use stead_daemon::database::checkpoints::{
@@ -1853,6 +1853,175 @@ fn applied_restore_rollback_preserves_unrelated_concurrent_files() {
         fs::read_to_string(repo.join("concurrent.txt")).unwrap(),
         "created concurrently\n",
         "rollback must revert only paths touched by the restore and preserve concurrent files"
+    );
+}
+
+#[test]
+fn rollback_refuses_directory_collisions_and_remove_paths_preserves_unexpected_directories() {
+    let tmp = TempGit::new();
+
+    // 1a. `file -> dir` forward restore succeeds (`morph` file -> `morph/a.txt`), then a
+    //     concurrent file lands inside `morph/` before `AppliedRestore::rollback`: rollback must
+    //     refuse instead of letting `git checkout-index --force` wipe `morph/concurrent.txt`,
+    //     keeping `pre-rewind` intact for recovery.
+    let repo_concurrent = tmp.init_repo("rollback-dir-concurrent");
+    let thread_id = ThreadId::new("01KCP00000THREAD0000000008");
+    let turn_id = TurnId::new("01KCP00000TURN000000000032");
+    let sref = start_ref(&thread_id, &turn_id);
+    fs::create_dir_all(repo_concurrent.join("morph")).unwrap();
+    fs::write(repo_concurrent.join("morph/a.txt"), "start dir file\n").unwrap();
+    capture_snapshot(&repo_concurrent, Some(sref.as_str()), "start", None).unwrap();
+
+    fs::remove_dir_all(repo_concurrent.join("morph")).unwrap();
+    fs::write(repo_concurrent.join("morph"), "pre-rewind file\n").unwrap();
+    fs::write(repo_concurrent.join("tracked.txt"), "edited in turn\n").unwrap();
+
+    let applied = restore_checkpoint(&repo_concurrent, &thread_id, sref.as_str(), None).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo_concurrent.join("morph/a.txt")).unwrap(),
+        "start dir file\n"
+    );
+    fs::write(
+        repo_concurrent.join("morph/concurrent.txt"),
+        "concurrent write\n",
+    )
+    .unwrap();
+
+    let err = applied.rollback(None).unwrap_err();
+    assert!(
+        err.contains("morph"),
+        "expected rollback refusal mentioning morph, got: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_concurrent.join("morph/concurrent.txt")).unwrap(),
+        "concurrent write\n",
+        "rollback must never recursively delete a concurrent file in a restored directory"
+    );
+    assert!(
+        ref_commit(&repo_concurrent, applied.pre_rewind_ref().as_str(), None)
+            .unwrap()
+            .is_some(),
+        "pre-rewind safety ref must remain intact after refused rollback"
+    );
+    // Once the conflicting concurrent file is cleared, rollback completes cleanly from `pre-rewind`.
+    fs::remove_file(repo_concurrent.join("morph/concurrent.txt")).unwrap();
+    applied.rollback(None).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo_concurrent.join("morph")).unwrap(),
+        "pre-rewind file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_concurrent.join("tracked.txt")).unwrap(),
+        "edited in turn\n"
+    );
+
+    // 1b. Same `file -> dir` rollback guard when an ignored file (`.env.local`) lands inside
+    //     `morph/` before `AppliedRestore::rollback`.
+    let repo_ignored = tmp.init_repo("rollback-dir-ignored");
+    fs::create_dir_all(repo_ignored.join("morph")).unwrap();
+    fs::write(repo_ignored.join("morph/a.txt"), "start dir file\n").unwrap();
+    capture_snapshot(&repo_ignored, Some(sref.as_str()), "start", None).unwrap();
+
+    fs::remove_dir_all(repo_ignored.join("morph")).unwrap();
+    fs::write(repo_ignored.join("morph"), "pre-rewind file\n").unwrap();
+
+    let applied_ignored =
+        restore_checkpoint(&repo_ignored, &thread_id, sref.as_str(), None).unwrap();
+    fs::write(repo_ignored.join("morph/.env.local"), "SECRET=keep-me\n").unwrap();
+
+    let err_ignored = applied_ignored.rollback(None).unwrap_err();
+    assert!(
+        err_ignored.contains("morph"),
+        "expected rollback refusal mentioning morph, got: {err_ignored}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_ignored.join("morph/.env.local")).unwrap(),
+        "SECRET=keep-me\n",
+        "rollback must never delete an ignored file inside a restored directory"
+    );
+    assert!(
+        ref_commit(
+            &repo_ignored,
+            applied_ignored.pre_rewind_ref().as_str(),
+            None
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    // 1c. Delete-only restore (`plan.checkout` empty, `!checked_out` rollback branch) also refuses
+    //     to wipe a non-empty directory created at a deleted path before `AppliedRestore::rollback`.
+    let repo_del_only = tmp.init_repo("rollback-delete-only");
+    capture_snapshot(&repo_del_only, Some(sref.as_str()), "start", None).unwrap();
+    fs::write(repo_del_only.join("agent_only.txt"), "agent file\n").unwrap();
+    let applied_del = restore_checkpoint(&repo_del_only, &thread_id, sref.as_str(), None).unwrap();
+    assert!(!repo_del_only.join("agent_only.txt").exists());
+    fs::create_dir_all(repo_del_only.join("agent_only.txt")).unwrap();
+    fs::write(
+        repo_del_only.join("agent_only.txt/nested.txt"),
+        "concurrent nested\n",
+    )
+    .unwrap();
+    let err_del = applied_del.rollback(None).unwrap_err();
+    assert!(
+        err_del.contains("agent_only.txt"),
+        "expected delete-only rollback refusal, got: {err_del}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_del_only.join("agent_only.txt/nested.txt")).unwrap(),
+        "concurrent nested\n"
+    );
+
+    // 2. `remove_paths` directory collision: between capturing `pre-rewind` and unlinking
+    //    `plan.delete`, one path in `plan.delete` (`morph`) becomes a non-empty directory while
+    //    another path (`other_del.txt`) is also in `plan.delete`. `remove_paths` must reject
+    //    before unlinking anything, and rollback must never pass `morph` to `git checkout-index`.
+    let repo_remove = tmp.init_repo("remove-paths-dir-collision");
+    capture_snapshot(&repo_remove, Some(sref.as_str()), "start", None).unwrap();
+    fs::write(repo_remove.join("other_del.txt"), "other pre-rewind\n").unwrap();
+    fs::write(repo_remove.join("morph"), "morph pre-rewind\n").unwrap();
+    fs::write(repo_remove.join("tracked.txt"), "edited before collision\n").unwrap();
+
+    let err_remove = restore_checkpoint_with_hooks(
+        &repo_remove,
+        &thread_id,
+        sref.as_str(),
+        None,
+        |wt| {
+            fs::remove_file(wt.join("morph")).unwrap();
+            fs::create_dir_all(wt.join("morph")).unwrap();
+            fs::write(wt.join("morph/keep.txt"), "unexpected dir content\n").unwrap();
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    match err_remove {
+        RestoreError::RolledBack {
+            cause,
+            pre_rewind_ref: got_ref,
+        } => {
+            assert!(
+                cause.contains("expected file at `morph`, found directory"),
+                "unexpected cause: {cause}"
+            );
+            assert_eq!(got_ref, pre_rewind_ref(&thread_id));
+        }
+        other => panic!("expected RolledBack on remove_paths directory collision, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(repo_remove.join("morph/keep.txt")).unwrap(),
+        "unexpected dir content\n",
+        "remove_paths directory refusal must never hand the directory to rollback checkout"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_remove.join("other_del.txt")).unwrap(),
+        "other pre-rewind\n",
+        "pre-validation must leave other plan.delete files untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_remove.join("tracked.txt")).unwrap(),
+        "edited before collision\n"
     );
 }
 

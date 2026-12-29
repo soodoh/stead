@@ -319,33 +319,13 @@ pub fn apply_ref_ops(
     }
 
     let mut command = git_command(None);
-    command
-        .env("LC_ALL", "C")
-        .arg("-C")
-        .arg(repo)
-        .args(["update-ref", "--stdin", "-z", "--no-deref"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = {
-        let _guard = upgrader.map(Upgrader::hold_off);
-        command
-            .spawn()
-            .map_err(|error| format!("cannot run `git update-ref`: {error}"))?
-    };
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(&payload));
-        let output = child.wait_with_output();
-        let _ = writer.join();
-        output
-    })
-    .map_err(|error| format!("`git update-ref` failed: {error}"))?;
-    if !output.status.success() {
-        return Err(git_error("git update-ref", &output));
-    }
-    Ok(())
+    command.env("LC_ALL", "C").arg("-C").arg(repo).args([
+        "update-ref",
+        "--stdin",
+        "-z",
+        "--no-deref",
+    ]);
+    output_guarded_with_stdin(&mut command, "git update-ref", &payload, upgrader)
 }
 
 /// Lists every ref in `repo` under `prefix` (for example `refs/stead/checkpoints/<thread-id>/`).
@@ -515,6 +495,7 @@ pub struct AppliedRestore {
     pre_ref: CheckpointRef,
     pre_tree: String,
     plan: RestorePlan,
+    removed_deletes: Vec<PathBuf>,
 }
 
 impl AppliedRestore {
@@ -530,6 +511,7 @@ impl AppliedRestore {
             &self.work_tree,
             &self.pre_tree,
             &self.plan,
+            &self.removed_deletes,
             !self.plan.checkout.is_empty(),
             upgrader,
         )
@@ -545,7 +527,14 @@ pub fn restore_checkpoint(
     target_ref: &str,
     upgrader: Option<&Upgrader>,
 ) -> Result<AppliedRestore, RestoreError> {
-    restore_with_hook(work_tree, thread_id, target_ref, upgrader, |_| Ok(()))
+    restore_with_hooks(
+        work_tree,
+        thread_id,
+        target_ref,
+        upgrader,
+        |_| Ok(()),
+        |_| Ok(()),
+    )
 }
 
 /// Like [`restore_checkpoint`], invoking `after_modify` right after working-tree files have been
@@ -561,18 +550,53 @@ pub fn restore_checkpoint_with_hook<F>(
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
-    restore_with_hook(work_tree, thread_id, target_ref, upgrader, after_modify)
+    restore_with_hooks(
+        work_tree,
+        thread_id,
+        target_ref,
+        upgrader,
+        |_| Ok(()),
+        after_modify,
+    )
 }
 
-fn restore_with_hook<F>(
+/// Like [`restore_checkpoint`], invoking `before_modify` right after capturing `pre-rewind` and
+/// planning the restore (before touching disk) and `after_modify` right after working-tree files
+/// have been updated, so Seam 4 tests can inject pre-delete collisions and mid-rewind failures.
+#[cfg(feature = "test-support")]
+pub fn restore_checkpoint_with_hooks<B, A>(
     work_tree: &Path,
     thread_id: &ThreadId,
     target_ref: &str,
     upgrader: Option<&Upgrader>,
-    after_modify: F,
+    before_modify: B,
+    after_modify: A,
 ) -> Result<AppliedRestore, RestoreError>
 where
-    F: FnOnce(&Path) -> Result<(), String>,
+    B: FnOnce(&Path) -> Result<(), String>,
+    A: FnOnce(&Path) -> Result<(), String>,
+{
+    restore_with_hooks(
+        work_tree,
+        thread_id,
+        target_ref,
+        upgrader,
+        before_modify,
+        after_modify,
+    )
+}
+
+fn restore_with_hooks<B, A>(
+    work_tree: &Path,
+    thread_id: &ThreadId,
+    target_ref: &str,
+    upgrader: Option<&Upgrader>,
+    before_modify: B,
+    after_modify: A,
+) -> Result<AppliedRestore, RestoreError>
+where
+    B: FnOnce(&Path) -> Result<(), String>,
+    A: FnOnce(&Path) -> Result<(), String>,
 {
     let Some(wt) = resolve_work_tree(work_tree, upgrader).map_err(RestoreError::PreFlight)? else {
         return Err(RestoreError::PreFlight(
@@ -609,9 +633,11 @@ where
     let plan = diff_trees_for_restore(&wt.top_level, &pre_tree, &target_tree, upgrader)
         .map_err(RestoreError::PreFlight)?;
 
+    let mut removed_deletes = Vec::new();
     let mut checked_out = false;
     let apply_result = (|| -> Result<(), String> {
-        remove_paths(&wt.top_level, &plan.delete)?;
+        before_modify(&wt.top_level)?;
+        remove_paths(&wt.top_level, &plan.delete, &mut removed_deletes)?;
         if !plan.checkout.is_empty() {
             ensure_checkout_paths_safe(&wt.top_level, &plan.checkout, &plan.added)?;
             checked_out = true;
@@ -627,9 +653,17 @@ where
             pre_ref,
             pre_tree,
             plan,
+            removed_deletes,
         }),
         Err(cause) => {
-            match rollback_from_plan(&wt.top_level, &pre_tree, &plan, checked_out, upgrader) {
+            match rollback_from_plan(
+                &wt.top_level,
+                &pre_tree,
+                &plan,
+                &removed_deletes,
+                checked_out,
+                upgrader,
+            ) {
                 Ok(()) => Err(RestoreError::RolledBack {
                     cause,
                     pre_rewind_ref: pre_ref,
@@ -845,7 +879,29 @@ fn validate_rel_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-fn remove_paths(work_tree: &Path, paths: &[PathBuf]) -> Result<(), String> {
+fn remove_paths(
+    work_tree: &Path,
+    paths: &[PathBuf],
+    removed: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    // Validate every path before unlinking anything so an unexpected directory does not leave
+    // earlier deletions on disk or get handed back to rollback checkout.
+    for rel in paths {
+        let full = work_tree.join(rel);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                return Err(format!(
+                    "expected file at `{}`, found directory",
+                    rel.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("cannot inspect `{}`: {error}", rel.display()));
+            }
+        }
+    }
     for rel in paths {
         let full = work_tree.join(rel);
         match fs::symlink_metadata(&full) {
@@ -858,6 +914,7 @@ fn remove_paths(work_tree: &Path, paths: &[PathBuf]) -> Result<(), String> {
             Ok(_) => {
                 fs::remove_file(&full)
                     .map_err(|error| format!("cannot remove `{}`: {error}", rel.display()))?;
+                removed.push(rel.clone());
                 prune_empty_parents(work_tree, full.parent());
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -915,29 +972,8 @@ fn checkout_tree_paths(
         .env("GIT_INDEX_FILE", scratch.path())
         .arg("-C")
         .arg(work_tree)
-        .args(["checkout-index", "--force", "--stdin", "-z"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = {
-        let _guard = upgrader.map(Upgrader::hold_off);
-        checkout
-            .spawn()
-            .map_err(|error| format!("cannot run `git checkout-index`: {error}"))?
-    };
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(&payload));
-        let output = child.wait_with_output();
-        let _ = writer.join();
-        output
-    })
-    .map_err(|error| format!("`git checkout-index` failed: {error}"))?;
-    if !output.status.success() {
-        return Err(git_error("git checkout-index", &output));
-    }
-    Ok(())
+        .args(["checkout-index", "--force", "--stdin", "-z"]);
+    output_guarded_with_stdin(&mut checkout, "git checkout-index", &payload, upgrader)
 }
 
 fn remove_paths_best_effort(work_tree: &Path, paths: &[PathBuf]) -> Result<(), String> {
@@ -1073,14 +1109,17 @@ fn rollback_from_plan(
     work_tree: &Path,
     pre_tree: &str,
     plan: &RestorePlan,
+    removed_deletes: &[PathBuf],
     checked_out: bool,
     upgrader: Option<&Upgrader>,
 ) -> Result<(), String> {
     if !checked_out {
-        // Pre-checkout refusal: `checkout_tree_paths` never ran, so `plan.added` may hold
-        // pre-existing ignored files and `M`/`T` paths were untouched; only restore `plan.delete`.
-        if !plan.delete.is_empty() {
-            checkout_tree_paths(work_tree, pre_tree, &plan.delete, upgrader)?;
+        // Pre-checkout refusal (or delete-only restore): `checkout_tree_paths` never ran, so
+        // `plan.added` may hold pre-existing ignored files and `M`/`T` paths were untouched;
+        // only restore the `plan.delete` paths that `remove_paths` actually removed.
+        if !removed_deletes.is_empty() {
+            ensure_checkout_paths_safe(work_tree, removed_deletes, &[])?;
+            checkout_tree_paths(work_tree, pre_tree, removed_deletes, upgrader)?;
         }
         return Ok(());
     }
@@ -1088,7 +1127,9 @@ fn rollback_from_plan(
     let restore_res = if plan.restore_from_pre.is_empty() {
         Ok(())
     } else {
-        checkout_tree_paths(work_tree, pre_tree, &plan.restore_from_pre, upgrader)
+        ensure_checkout_paths_safe(work_tree, &plan.restore_from_pre, &[]).and_then(|()| {
+            checkout_tree_paths(work_tree, pre_tree, &plan.restore_from_pre, upgrader)
+        })
     };
     restore_res.and(match remove_err {
         Some(error) => Err(error),
@@ -1407,6 +1448,36 @@ fn json_escaped_char_len(ch: char) -> usize {
 
 fn output_guarded(command: &mut Command, upgrader: Option<&Upgrader>) -> Result<Output, String> {
     run_git_output(command, upgrader).map_err(|error| format!("cannot run `git`: {error}"))
+}
+
+fn output_guarded_with_stdin(
+    command: &mut Command,
+    label: &str,
+    payload: &[u8],
+    upgrader: Option<&Upgrader>,
+) -> Result<(), String> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = {
+        let _guard = upgrader.map(Upgrader::hold_off);
+        command
+            .spawn()
+            .map_err(|error| format!("cannot run `{label}`: {error}"))?
+    };
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(payload));
+        let output = child.wait_with_output();
+        let _ = writer.join();
+        output
+    })
+    .map_err(|error| format!("`{label}` failed: {error}"))?;
+    if !output.status.success() {
+        return Err(git_error(label, &output));
+    }
+    Ok(())
 }
 
 fn git_error(label: &str, output: &Output) -> String {
