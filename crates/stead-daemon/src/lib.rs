@@ -17,6 +17,7 @@
 //! - [`terminals`]: Terminals, PTY holders, sizing, palette propagation and Restart;
 //! - [`view_activity`]: in-memory tracking of open Views across connected clients;
 //! - [`worktrees`]: where new Threads work, and making, setting up and naming Worktrees;
+//! - [`checkpoints`]: hidden git-ref checkpoints, safe file Rewind, cleanup and unified diffs;
 //! - [`git_status`]: live git status Environment index records and fetch-while-viewed;
 //! - [`forge`]: GitHub: the pull requests and issues that Threads are linked to;
 //! - [`projects`]: Projects, git repository resolution and remote URLs;
@@ -40,6 +41,7 @@
 #![deny(missing_docs)]
 
 pub mod build;
+pub mod checkpoints;
 pub mod connections;
 pub mod database;
 pub mod forge;

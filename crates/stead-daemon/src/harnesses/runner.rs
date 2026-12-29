@@ -46,9 +46,14 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::adapter::HarnessAdapter;
 use super::catch_up;
-use super::ingest::{self, Batch, ForkAnchorTranslation, PendingRewindChange, ProcessEnd};
+use super::ingest::{
+    self, Batch, CapturedEnd, CheckpointSnapshots, ForkAnchorTranslation, PendingRefSync,
+    PendingRewindChange, ProcessEnd,
+};
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, incompatible, launch};
+use crate::checkpoints::git as checkpoint_git;
+use crate::database::checkpoints::{self as db_checkpoints, PendingStart};
 use crate::database::harness_sessions::SessionStart;
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
@@ -396,9 +401,12 @@ impl Runner {
         let profiles = self.context.profiles.current();
         let mut batch = process.digest(records, Vec::new(), now, None)?;
         batch.end.get_or_insert(end);
-        self.context
-            .database
-            .write(move |tx| ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now))?;
+        batch.checkpoints = self.capture_batch_checkpoints(&Delivers::default(), &batch);
+        let (ref_syncs, changes) = self.context.database.write_unpublished(move |tx| {
+            ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now)
+        })?;
+        self.sync_checkpoint_refs(&ref_syncs);
+        self.context.database.publish(&changes);
         remove_files(&holder.paths)?;
         Ok(Attempt::Done)
     }
@@ -415,7 +423,16 @@ impl Runner {
         tracing::error!(thread_id = %self.thread_id, %holder_id, %reason, "lost a holder");
         // It fails when the holder has gone, which is the usual reason.
         let _ = stop_holder(socket);
-        ingest::end_process(&self.context, &self.thread_id, holder_id, end)?;
+        let checkpoints = self.capture_open_turn_end();
+        let (ref_syncs, changes) = ingest::end_process_with_checkpoints(
+            &self.context,
+            &self.thread_id,
+            holder_id,
+            end,
+            checkpoints,
+        )?;
+        self.sync_checkpoint_refs(&ref_syncs);
+        self.context.database.publish(&changes);
         Ok(Attempt::Done)
     }
 
@@ -706,6 +723,7 @@ impl Runner {
             return Ok(IngestOutcome::Committed);
         }
         batch.fork_translation = self.resolve_fork_anchor_translation(&batch)?;
+        batch.checkpoints = self.capture_batch_checkpoints(&delivers, &batch);
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
         let (outcome, changes) = database.write_unpublished(move |tx| {
             apply_batch(
@@ -718,8 +736,8 @@ impl Runner {
                 now,
             )
         })?;
-        let batch = match outcome {
-            IngestTx::Committed(batch) => *batch,
+        let (batch, ref_syncs) = match outcome {
+            IngestTx::Committed(batch, ref_syncs) => (*batch, ref_syncs),
             IngestTx::Aborted(saved_adapter) => {
                 process.adapter = HarnessAdapter::restore(&saved_adapter)?;
                 process.cursor = cursor_before;
@@ -727,6 +745,7 @@ impl Runner {
             }
             IngestTx::ProcessGone => return Ok(IngestOutcome::ProcessGone),
         };
+        self.sync_checkpoint_refs(&ref_syncs);
         let ack_ok = !read || writer.acknowledge(batch.cursor).is_ok();
         if !ack_ok && batch.end.is_some() {
             // Any other batch is acknowledged with the next one, but this is the last.
@@ -756,6 +775,248 @@ impl Runner {
             process.end(writer, force, ProcessEnd::Exited);
         }
         Ok(IngestOutcome::Committed)
+    }
+
+    /// Captures git workspace snapshots outside SQLite for any Turn boundaries in `batch` (or
+    /// right before a `Prompt` is sent to the Harness). Skips cleanly outside git repos.
+    fn capture_batch_checkpoints(&self, delivers: &Delivers, batch: &Batch) -> CheckpointSnapshots {
+        let has_turn_start = batch.events.iter().any(|event| {
+            event.scope.is_none() && matches!(event.kind, EventKind::TurnStarted { .. })
+        });
+        let has_non_message_start = batch.events.iter().any(|event| {
+            event.scope.is_none()
+                && matches!(
+                    &event.kind,
+                    EventKind::TurnStarted { cause }
+                        if !matches!(cause, stead_harness::TurnCause::Message)
+                )
+        });
+        let has_turn_finish = batch.events.iter().any(|event| {
+            event.scope.is_none() && matches!(event.kind, EventKind::TurnFinished { .. })
+        });
+        let might_end_open_turn = batch.end.is_some();
+        if !delivers.a_prompt && !has_turn_start && !has_turn_finish && !might_end_open_turn {
+            return CheckpointSnapshots::default();
+        }
+        let state = self.context.database.read(|connection| {
+            let Some(thread) = threads::get(connection, &self.thread_id)? else {
+                return Ok(None);
+            };
+            let existing_pending = db_checkpoints::pending_start(connection, &self.thread_id)?;
+            let open_turn_id = harness_sessions::mapping(connection, &self.thread_id)?
+                .visible_turn_id()
+                .cloned();
+            let open_cp = match &open_turn_id {
+                Some(turn_id) => db_checkpoints::get(connection, &self.thread_id, turn_id)?,
+                None => None,
+            };
+            Ok(Some((thread.cwd, existing_pending, open_cp)))
+        });
+        let Ok(Some((cwd, existing_pending, open_cp))) = state else {
+            return CheckpointSnapshots::default();
+        };
+        let upgrader = Some(self.context.upgrader.as_ref());
+        let wt = match checkpoint_git::resolve_work_tree(Path::new(&cwd), upgrader) {
+            Ok(Some(wt)) => wt,
+            Ok(None) => return CheckpointSnapshots::default(),
+            Err(error) => {
+                tracing::debug!(thread_id = %self.thread_id, %cwd, %error, "cannot inspect git repo for checkpoints");
+                return CheckpointSnapshots::default();
+            }
+        };
+
+        let mut snapshots = CheckpointSnapshots::default();
+        if delivers.a_prompt {
+            let pin = checkpoint_git::pending_start_ref(&self.thread_id);
+            match checkpoint_git::capture_snapshot(
+                &wt.top_level,
+                Some(pin.as_str()),
+                "stead turn start checkpoint",
+                upgrader,
+            ) {
+                Ok(Some(snap)) => {
+                    snapshots.pending_start = Some(PendingStart {
+                        repo: snap.repo,
+                        commit_oid: snap.commit_oid,
+                        head_oid: snap.head_oid,
+                        reflog_count: snap.reflog_count,
+                    });
+                }
+                Ok(None) => return CheckpointSnapshots::default(),
+                Err(error) => {
+                    tracing::warn!(thread_id = %self.thread_id, %error, "cannot capture pre-prompt checkpoint");
+                }
+            }
+        }
+
+        let need_turn_start = has_turn_start
+            && (has_non_message_start
+                || (existing_pending.is_none() && snapshots.pending_start.is_none()));
+        if need_turn_start {
+            let pin = existing_pending
+                .is_none()
+                .then(|| checkpoint_git::pending_start_ref(&self.thread_id));
+            match checkpoint_git::capture_snapshot(
+                &wt.top_level,
+                pin.as_ref().map(|r| r.as_str()),
+                "stead turn start checkpoint",
+                upgrader,
+            ) {
+                Ok(Some(snap)) => {
+                    snapshots.turn_start = Some(PendingStart {
+                        repo: snap.repo,
+                        commit_oid: snap.commit_oid,
+                        head_oid: snap.head_oid,
+                        reflog_count: snap.reflog_count,
+                    });
+                }
+                Ok(None) => return snapshots,
+                Err(error) => {
+                    tracing::warn!(thread_id = %self.thread_id, %error, "cannot capture Turn start checkpoint");
+                }
+            }
+        }
+
+        let need_turn_end = has_turn_finish || (might_end_open_turn && open_cp.is_some());
+        if need_turn_end {
+            let pin = checkpoint_git::pending_end_ref(&self.thread_id);
+            match checkpoint_git::capture_snapshot(
+                &wt.top_level,
+                Some(pin.as_str()),
+                "stead turn end checkpoint",
+                upgrader,
+            ) {
+                Ok(Some(end_snap)) => {
+                    let (start_head, start_reflog_count) = open_cp
+                        .as_ref()
+                        .map(|cp| (cp.start_head.as_deref(), cp.start_reflog_count))
+                        .or_else(|| {
+                            existing_pending
+                                .as_ref()
+                                .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                        })
+                        .or_else(|| {
+                            snapshots
+                                .turn_start
+                                .as_ref()
+                                .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                        })
+                        .or_else(|| {
+                            snapshots
+                                .pending_start
+                                .as_ref()
+                                .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                        })
+                        .unwrap_or((None, end_snap.reflog_count));
+                    let activity = checkpoint_git::detect_turn_activity(
+                        &wt.top_level,
+                        start_head,
+                        start_reflog_count,
+                        end_snap.head_oid.as_deref(),
+                        end_snap.reflog_count,
+                        upgrader,
+                    );
+                    snapshots.turn_end = Some(CapturedEnd {
+                        repo: end_snap.repo,
+                        commit_oid: end_snap.commit_oid,
+                        head_oid: end_snap.head_oid,
+                        pulled: activity.pulled,
+                        merged: activity.merged,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(thread_id = %self.thread_id, %error, "cannot capture Turn end checkpoint");
+                }
+            }
+        }
+        snapshots
+    }
+
+    /// Captures a Turn-end snapshot when a holder is lost mid-Turn so the interrupted Turn still
+    /// records its `end` checkpoint and `turn_diff`.
+    fn capture_open_turn_end(&self) -> CheckpointSnapshots {
+        let state = self.context.database.read(|connection| {
+            let Some(thread) = threads::get(connection, &self.thread_id)? else {
+                return Ok(None);
+            };
+            let Some(turn_id) = harness_sessions::mapping(connection, &self.thread_id)?
+                .visible_turn_id()
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let Some(cp) = db_checkpoints::get(connection, &self.thread_id, &turn_id)? else {
+                return Ok(None);
+            };
+            Ok(Some((thread.cwd, cp)))
+        });
+        let Ok(Some((cwd, cp))) = state else {
+            return CheckpointSnapshots::default();
+        };
+        let upgrader = Some(self.context.upgrader.as_ref());
+        let Ok(Some(wt)) = checkpoint_git::resolve_work_tree(Path::new(&cwd), upgrader) else {
+            return CheckpointSnapshots::default();
+        };
+        let pin = checkpoint_git::pending_end_ref(&self.thread_id);
+        let Ok(Some(end_snap)) = checkpoint_git::capture_snapshot(
+            &wt.top_level,
+            Some(pin.as_str()),
+            "stead turn end checkpoint",
+            upgrader,
+        ) else {
+            return CheckpointSnapshots::default();
+        };
+        let activity = checkpoint_git::detect_turn_activity(
+            &wt.top_level,
+            cp.start_head.as_deref(),
+            cp.start_reflog_count,
+            end_snap.head_oid.as_deref(),
+            end_snap.reflog_count,
+            upgrader,
+        );
+        CheckpointSnapshots {
+            turn_end: Some(CapturedEnd {
+                repo: end_snap.repo,
+                commit_oid: end_snap.commit_oid,
+                head_oid: end_snap.head_oid,
+                pulled: activity.pulled,
+                merged: activity.merged,
+            }),
+            ..CheckpointSnapshots::default()
+        }
+    }
+
+    /// Writes committed checkpoint refs to git before `database.publish` notifies subscribers.
+    fn sync_checkpoint_refs(&self, ref_syncs: &[PendingRefSync]) {
+        if ref_syncs.is_empty() {
+            return;
+        }
+        let upgrader = Some(self.context.upgrader.as_ref());
+        let mut synced = Vec::new();
+        for sync in ref_syncs {
+            match checkpoint_git::apply_ref_ops(Path::new(&sync.repo), &sync.ops, upgrader) {
+                Ok(()) => synced.push((sync.thread_id.clone(), sync.turn_id.clone())),
+                Err(error) => {
+                    tracing::warn!(
+                        thread_id = %sync.thread_id,
+                        turn_id = %sync.turn_id,
+                        %error,
+                        "cannot write checkpoint refs to git"
+                    );
+                }
+            }
+        }
+        if !synced.is_empty()
+            && let Err(error) = self.context.database.write(move |tx| {
+                for (thread_id, turn_id) in &synced {
+                    db_checkpoints::mark_refs_synced(tx, thread_id, turn_id)?;
+                }
+                Ok(())
+            })
+        {
+            tracing::warn!(%error, "cannot mark checkpoint refs synced");
+        }
     }
 
     /// Reads Claude's forked transcript outside the write lock to compute any anchor translation
@@ -1011,7 +1272,7 @@ enum IngestOutcome {
 
 /// Internal result of [`apply_batch`] inside `database.write_unpublished`.
 enum IngestTx {
-    Committed(Box<Batch>),
+    Committed(Box<Batch>, Vec<PendingRefSync>),
     Aborted(StateBlob),
     ProcessGone,
 }
@@ -1134,8 +1395,8 @@ fn apply_batch(
         // before its process is gone.
         batch.inputs.clear();
     }
-    ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
-    Ok(IngestTx::Committed(Box::new(batch)))
+    let ref_syncs = ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
+    Ok(IngestTx::Committed(Box::new(batch), ref_syncs))
 }
 
 /// Polling interval for `AgyReader` child work: 250ms while Subagents are tracked or a started one
@@ -1593,6 +1854,7 @@ impl Process {
             adapter_state: self.adapter.save_state()?,
             pending_rewind,
             fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
             end,
             exit_request,
         })
@@ -1874,7 +2136,7 @@ mod tests {
                 move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
-        assert!(matches!(outcome, IngestTx::Committed(_)));
+        assert!(matches!(outcome, IngestTx::Committed(..)));
         let accepted = db.read(|c| outbox::accepted(c, &thread_id)).unwrap();
         assert!(accepted.is_empty(), "prompt should now be marked given");
 
@@ -2910,6 +3172,7 @@ mod tests {
             adapter_state: saved_adapter.clone(),
             pending_rewind: PendingRewindChange::Cleared(anchor),
             fork_translation: None,
+            checkpoints: ingest::CheckpointSnapshots::default(),
             end: None,
             exit_request: None,
         };
@@ -2969,6 +3232,7 @@ mod tests {
                     adapter_state: saved_adapter.clone(),
                     pending_rewind: PendingRewindChange::Unchanged,
                     fork_translation: None,
+                    checkpoints: ingest::CheckpointSnapshots::default(),
                     end: Some(ProcessEnd::Replaced),
                     exit_request: None,
                 };
@@ -3414,7 +3678,7 @@ mod tests {
                 move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
-        assert!(matches!(outcome, IngestTx::Committed(_)));
+        assert!(matches!(outcome, IngestTx::Committed(..)));
 
         let _ = fs::remove_dir_all(&dir);
     }

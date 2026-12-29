@@ -10,7 +10,8 @@ use std::fmt::Debug;
 use stead_protocol::Timestamp;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
-    ErrorCode, FollowUp, RequestBody, ResponseBody, RewindMode, WithdrawalOutcome,
+    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, FollowUp, RequestBody, ResponseBody,
+    RewindMode, WithdrawalOutcome,
 };
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
@@ -19,12 +20,13 @@ use stead_protocol::thread::{
 };
 use stead_protocol::thread_log::{
     ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, RewindId,
-    SubagentId, ThreadId,
+    SubagentId, ThreadId, TurnId,
 };
 
 const THREAD_ID: &str = "01KCRT0000THREAD0000000001";
 const PROJECT_ID: &str = "01KCRT0000PROJECT000000001";
 const ITEM_ID: &str = "01KCRT00000000TEM000000001";
+const TURN_ID: &str = "01KCRT0000TURN000000000001";
 const REWIND_ID: &str = "01KCRT0000RWND000000000001";
 const SUBAGENT_ID: &str = "01KCRT0000SVBAGENT00000001";
 
@@ -766,6 +768,19 @@ fn thread_fork_and_thread_rewind_match_the_wire() {
             "mode": "conversation_only",
         }),
     );
+    assert_golden(
+        RequestBody::ThreadRewind {
+            thread_id: thread_id.clone(),
+            target_item_id: item_id.clone(),
+            mode: RewindMode::FilesToo,
+        },
+        json!({
+            "type": "thread_rewind",
+            "thread_id": THREAD_ID,
+            "target_item_id": ITEM_ID,
+            "mode": "files_too",
+        }),
+    );
     // Omitting `mode` defaults to `conversation_only`.
     assert_eq!(
         serde_json::from_value::<RequestBody>(json!({
@@ -870,4 +885,144 @@ fn usage_limit_resume_requests_responses_and_state_match_the_wire() {
         }),
     );
     assert_golden(UsageLimitResume::Refused, json!({ "type": "refused" }));
+}
+
+#[test]
+fn thread_diff_requests_responses_and_errors_match_the_wire() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    let turn_id = TurnId::new(TURN_ID);
+
+    let turn_diff = RequestBody::ThreadDiff {
+        thread_id: thread_id.clone(),
+        range: DiffRange::Turn {
+            turn_id: turn_id.clone(),
+        },
+        ignore_whitespace: false,
+    };
+    assert!(!turn_diff.mutates());
+    assert_golden(
+        turn_diff,
+        json!({
+            "type": "thread_diff",
+            "thread_id": THREAD_ID,
+            "range": { "type": "turn", "turn_id": TURN_ID },
+        }),
+    );
+
+    let whole_thread = RequestBody::ThreadDiff {
+        thread_id: thread_id.clone(),
+        range: DiffRange::Thread,
+        ignore_whitespace: true,
+    };
+    assert!(!whole_thread.mutates());
+    assert_golden(
+        whole_thread,
+        json!({
+            "type": "thread_diff",
+            "thread_id": THREAD_ID,
+            "range": { "type": "thread" },
+            "ignore_whitespace": true,
+        }),
+    );
+
+    let uncommitted = RequestBody::ThreadDiff {
+        thread_id: thread_id.clone(),
+        range: DiffRange::Uncommitted,
+        ignore_whitespace: false,
+    };
+    assert!(!uncommitted.mutates());
+    assert_golden(
+        uncommitted,
+        json!({
+            "type": "thread_diff",
+            "thread_id": THREAD_ID,
+            "range": { "type": "uncommitted" },
+        }),
+    );
+
+    let branch_default = RequestBody::ThreadDiff {
+        thread_id: thread_id.clone(),
+        range: DiffRange::Branch { base: None },
+        ignore_whitespace: false,
+    };
+    assert!(!branch_default.mutates());
+    assert_golden(
+        branch_default,
+        json!({
+            "type": "thread_diff",
+            "thread_id": THREAD_ID,
+            "range": { "type": "branch" },
+        }),
+    );
+
+    let branch_explicit = RequestBody::ThreadDiff {
+        thread_id,
+        range: DiffRange::Branch {
+            base: Some("origin/main".to_owned()),
+        },
+        ignore_whitespace: false,
+    };
+    assert_golden(
+        branch_explicit,
+        json!({
+            "type": "thread_diff",
+            "thread_id": THREAD_ID,
+            "range": { "type": "branch", "base": "origin/main" },
+        }),
+    );
+
+    assert_golden(
+        ResponseBody::ThreadDiff {
+            patch: String::new(),
+            truncated: false,
+            base_ref: None,
+            labeled_turns: Vec::new(),
+        },
+        json!({
+            "type": "thread_diff",
+            "patch": "",
+        }),
+    );
+    assert_golden(
+        ResponseBody::ThreadDiff {
+            patch: "diff --git a/a.txt b/a.txt\n".to_owned(),
+            truncated: true,
+            base_ref: Some("origin/main".to_owned()),
+            labeled_turns: vec![
+                DiffTurnLabel {
+                    turn_id: turn_id.clone(),
+                    kind: DiffTurnLabelKind::Pulled,
+                },
+                DiffTurnLabel {
+                    turn_id: TurnId::new("01KCRT0000TURN000000000002"),
+                    kind: DiffTurnLabelKind::Merged,
+                },
+                DiffTurnLabel {
+                    turn_id: TurnId::new("01KCRT0000TURN000000000003"),
+                    kind: DiffTurnLabelKind::PulledAndMerged,
+                },
+            ],
+        },
+        json!({
+            "type": "thread_diff",
+            "patch": "diff --git a/a.txt b/a.txt\n",
+            "truncated": true,
+            "base_ref": "origin/main",
+            "labeled_turns": [
+                { "turn_id": TURN_ID, "kind": "pulled" },
+                { "turn_id": "01KCRT0000TURN000000000002", "kind": "merged" },
+                { "turn_id": "01KCRT0000TURN000000000003", "kind": "pulled_and_merged" },
+            ],
+        }),
+    );
+
+    for (code, name) in [
+        (ErrorCode::WorkspaceShared, "workspace_shared"),
+        (ErrorCode::CheckpointUnavailable, "checkpoint_unavailable"),
+        (ErrorCode::RewindFailed, "rewind_failed"),
+        (ErrorCode::UnknownTurn, "unknown_turn"),
+        (ErrorCode::DiffFailed, "diff_failed"),
+    ] {
+        assert_golden(code, json!(name));
+    }
 }

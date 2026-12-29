@@ -8,7 +8,7 @@ use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
 use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId};
 
-use super::{WriteTx, environment_index, open_items, terminals, threads, worktrees};
+use super::{WriteTx, checkpoints, environment_index, open_items, terminals, threads, worktrees};
 use crate::profile::Profiles;
 
 /// Selects the columns that [`decode`] reads.
@@ -123,6 +123,7 @@ pub fn set_path(
         return Ok(None);
     };
     worktrees::move_repo(tx, &before.path, path)?;
+    checkpoints::move_repo(tx, &before.path, path)?;
     tx.prepare_cached("UPDATE projects SET path = ?2, missing = 0, remote_url = ?3 WHERE id = ?1")?
         .execute(params![project_id.as_str(), path, remote_url])?;
     let project = get(tx, project_id)?.expect("just updated");

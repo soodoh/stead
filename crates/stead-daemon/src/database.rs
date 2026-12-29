@@ -29,6 +29,7 @@ use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, Ulid};
 
+pub mod checkpoints;
 pub mod dedupe;
 pub mod environment_index;
 pub mod harness_sessions;

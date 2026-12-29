@@ -15,11 +15,16 @@ use stead_holder::paths::HolderId;
 use stead_holder::spool::{LinkId, Seq};
 use stead_protocol::quota::{QuotaSource, QuotaWindow};
 use stead_protocol::thread_log::{
-    EntryBody, HandoffReason, HarnessAnchor, InterruptReason, ItemId, Patch, ThreadId, TurnOutcome,
+    EntryBody, HandoffReason, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, Origin,
+    Patch, ThreadId, TurnId, TurnOutcome,
 };
 use stead_protocol::{Timestamp, Ulid};
 
 use super::{Context, adapter, recovery};
+use crate::checkpoints::git::{self as checkpoint_git, RefOp};
+use crate::database::checkpoints::{
+    self as db_checkpoints, NewTurnStart, PendingStart, TurnEndUpdate,
+};
 use crate::database::harness_sessions::SessionStart;
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
@@ -55,6 +60,47 @@ pub enum PendingRewindChange {
     Cleared(Anchor),
 }
 
+/// Workspace git snapshots captured outside the SQLite write lock for Turn boundaries in a batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointSnapshots {
+    /// Pre-prompt snapshot captured before delivering a `CommandBody::Prompt` to the Harness.
+    pub pending_start: Option<PendingStart>,
+    /// Fallback snapshot captured when this batch contains an unscoped `TurnStarted` with no
+    /// pre-prompt `pending_start` (for example a `BackgroundWork` or `Harness`-started Turn).
+    pub turn_start: Option<PendingStart>,
+    /// Turn-end snapshot captured outside SQLite, paired with pull/merge detection results.
+    pub turn_end: Option<CapturedEnd>,
+}
+
+/// Turn-end workspace snapshot ready to be committed alongside `TurnFinished`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedEnd {
+    /// Canonical repository path holding the objects and refs.
+    pub repo: String,
+    /// Commit OID of the end snapshot.
+    pub commit_oid: String,
+    /// `HEAD` commit OID at Turn end, or `None` on unborn `HEAD`.
+    pub head_oid: Option<String>,
+    /// Whether the Turn ran `git pull`.
+    pub pulled: bool,
+    /// Whether the Turn ran `git merge` or created a merge commit.
+    pub merged: bool,
+}
+
+/// Hidden-ref updates to apply in git after the ingest transaction commits and before publishing
+/// log changes to subscribers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRefSync {
+    /// The Thread whose Turn refs were committed.
+    pub thread_id: ThreadId,
+    /// The Turn whose refs were committed.
+    pub turn_id: TurnId,
+    /// Canonical path of the repository holding the refs.
+    pub repo: String,
+    /// Ordered ref updates/deletions to apply in `repo`.
+    pub ops: Vec<RefOp>,
+}
+
 /// What spool records and commands led to, to be committed together.
 pub struct Batch {
     /// The seq of the last record read.
@@ -79,6 +125,8 @@ pub struct Batch {
     pub pending_rewind: PendingRewindChange,
     /// Translated Claude Fork anchors computed outside SQLite for this batch, if ready.
     pub fork_translation: Option<ForkAnchorTranslation>,
+    /// Git checkpoint snapshots captured outside SQLite for Turn boundaries in this batch.
+    pub checkpoints: CheckpointSnapshots,
     /// How the process ended, if it has.
     pub end: Option<ProcessEnd>,
     /// The adapter's request to end the process, which is carried out after the commit.
@@ -106,7 +154,8 @@ pub enum ProcessEnd {
     NeverCameUp,
 }
 
-/// Commits a batch from the process that `holder_id` holds.
+/// Commits a batch from the process that `holder_id` holds, returning any hidden git-ref updates
+/// to write before publishing the committed entries to subscribers.
 pub fn apply(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -114,7 +163,7 @@ pub fn apply(
     batch: &Batch,
     profiles: &Profiles,
     now: Timestamp,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<PendingRefSync>> {
     for command_id in &batch.written {
         outbox::remove(tx, command_id)?;
     }
@@ -125,14 +174,20 @@ pub fn apply(
     outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
+    if let Some(pending) = &batch.checkpoints.pending_start {
+        db_checkpoints::set_pending_start(tx, thread_id, pending)?;
+    }
     if let Some(translation) = &batch.fork_translation {
         apply_fork_anchor_translation(tx, thread_id, translation, now)?;
     }
-    record_events(
+    let mut ref_syncs = Vec::new();
+    record_events_with_checkpoints(
         tx,
         thread_id,
         &batch.events,
         batch.saves_session,
+        &batch.checkpoints,
+        &mut ref_syncs,
         profiles,
         now,
     )?;
@@ -145,9 +200,19 @@ pub fn apply(
         harness_sessions::set_pending_rewind(tx, thread_id, None)?;
     }
     if let Some(end) = batch.end {
-        settle(tx, thread_id, Some(holder_id), end, None, profiles, now)?;
+        settle(
+            tx,
+            thread_id,
+            Some(holder_id),
+            end,
+            None,
+            &batch.checkpoints,
+            &mut ref_syncs,
+            profiles,
+            now,
+        )?;
     }
-    Ok(())
+    Ok(ref_syncs)
 }
 
 /// Emits `set_anchor` patches for copied items of a native Claude Fork whose anchors remapped in
@@ -208,6 +273,33 @@ pub fn record_events(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
+    let mut ref_syncs = Vec::new();
+    record_events_with_checkpoints(
+        tx,
+        thread_id,
+        events,
+        saves_session,
+        &CheckpointSnapshots::default(),
+        &mut ref_syncs,
+        profiles,
+        now,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ingest transaction context plus checkpoint snapshots and post-commit ref sync sink"
+)]
+fn record_events_with_checkpoints(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    events: &[Event],
+    saves_session: bool,
+    checkpoints: &CheckpointSnapshots,
+    ref_syncs: &mut Vec<PendingRefSync>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
@@ -244,7 +336,15 @@ pub fn record_events(
                 at: now,
             });
         }
-        append(tx, thread_id, mapped.entries, now)?;
+        append_with_checkpoints(
+            tx,
+            thread_id,
+            mapped.entries,
+            checkpoints,
+            ref_syncs,
+            &mut ids,
+            now,
+        )?;
         is_record_changed |= mapped.session.is_some() || !mapped.updates.is_empty();
         if let Some(update) = mapped.session {
             harness_sessions::report(tx, thread_id, &update)?;
@@ -322,30 +422,48 @@ pub fn settle_stopped(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
+    let mut ref_syncs = Vec::new();
     settle(
         tx,
         thread_id,
         None,
         ProcessEnd::Replaced,
         None,
+        &CheckpointSnapshots::default(),
+        &mut ref_syncs,
         profiles,
         now,
     )
 }
 
-/// Commits the end of a process that can't say so itself.
-pub fn end_process(
+/// Commits the end of a process that can't say so itself, optionally committing an `end`
+/// checkpoint snapshot captured outside SQLite and returning its ref updates to sync before
+/// publishing.
+pub fn end_process_with_checkpoints(
     context: &Context,
     thread_id: &ThreadId,
     holder_id: HolderId,
     end: ProcessEnd,
-) -> rusqlite::Result<()> {
+    checkpoints: CheckpointSnapshots,
+) -> rusqlite::Result<(Vec<PendingRefSync>, crate::database::Changes)> {
     let now = (context.clock)();
     let profiles = context.profiles.current();
     let thread_id = thread_id.clone();
-    context
-        .database
-        .write(move |tx| settle(tx, &thread_id, Some(&holder_id), end, None, &profiles, now))
+    context.database.write_unpublished(move |tx| {
+        let mut ref_syncs = Vec::new();
+        settle(
+            tx,
+            &thread_id,
+            Some(&holder_id),
+            end,
+            None,
+            &checkpoints,
+            &mut ref_syncs,
+            &profiles,
+            now,
+        )?;
+        Ok(ref_syncs)
+    })
 }
 
 /// Commits that a process couldn't be started, and tells the user what the `problem` is.
@@ -361,12 +479,15 @@ pub fn fail_launch(
     let thread_id = thread_id.clone();
     context.database.write(move |tx| {
         let (holder_id, end) = (holder_id.as_ref(), ProcessEnd::NeverStarted);
+        let mut ref_syncs = Vec::new();
         settle(
             tx,
             &thread_id,
             holder_id,
             end,
             Some(&problem),
+            &CheckpointSnapshots::default(),
+            &mut ref_syncs,
             &profiles,
             now,
         )
@@ -753,12 +874,18 @@ fn apply_model_options(
 }
 
 /// Settles everything that waited for a process that has ended.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "process settlement state plus checkpoint snapshots and ref sync sink"
+)]
 fn settle(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     holder_id: Option<&HolderId>,
     end: ProcessEnd,
     problem: Option<&str>,
+    checkpoints: &CheckpointSnapshots,
+    ref_syncs: &mut Vec<PendingRefSync>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
@@ -811,7 +938,6 @@ fn settle(
     let given_up: Vec<ItemId> = state.given_up(&kept).cloned().collect();
     let mut ids = Ids::new(now);
     let mapped = mapper::process_ended(state, outcome, &kept, problem, || ids.next());
-    ids.check()?;
     let goes_on = can_go_on
         && mapped.entries.iter().any(|entry| {
             matches!(
@@ -832,7 +958,16 @@ fn settle(
             at: now,
         });
     }
-    append(tx, thread_id, mapped.entries, now)?;
+    append_with_checkpoints(
+        tx,
+        thread_id,
+        mapped.entries,
+        checkpoints,
+        ref_syncs,
+        &mut ids,
+        now,
+    )?;
+    ids.check()?;
     apply_updates(
         tx,
         thread_id,
@@ -895,6 +1030,158 @@ fn append(
             body,
         };
         thread_log::append(tx, thread_id, entry)?;
+    }
+    Ok(())
+}
+
+/// Appends `entries`, recording Turn `start` checkpoints when `TurnStarted` is appended and
+/// recording Turn `end` checkpoints + emitting `ItemKind::TurnDiff` right before `TurnFinished`.
+fn append_with_checkpoints(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    entries: Vec<MappedEntry>,
+    checkpoints: &CheckpointSnapshots,
+    ref_syncs: &mut Vec<PendingRefSync>,
+    ids: &mut Ids,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    for MappedEntry { turn_id, body } in entries {
+        let is_unscoped_start = match &body {
+            EntryBody::Create { item } if item.scope.is_none() => match &item.kind {
+                ItemKind::TurnStarted { cause } => Some(cause.is_message()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let unscoped_finish_session = match &body {
+            EntryBody::Create { item }
+                if item.scope.is_none() && matches!(item.kind, ItemKind::TurnFinished { .. }) =>
+            {
+                Some(item.session_index)
+            }
+            _ => None,
+        };
+
+        // Emit `TurnDiff` right before `TurnFinished` so `TurnFinished` stays last in the Turn
+        // and any client or Fork observing `TurnFinished` already sees `TurnDiff`.
+        if let (Some(session_index), Some(tid), Some(end_snap)) =
+            (unscoped_finish_session, &turn_id, &checkpoints.turn_end)
+            && let Some(cp) = db_checkpoints::get(tx, thread_id, tid)?
+            && cp.repo == end_snap.repo
+            && cp.end_ref.is_none()
+        {
+            let eref = checkpoint_git::end_ref(thread_id, tid);
+            db_checkpoints::record_end(
+                tx,
+                thread_id,
+                tid,
+                &TurnEndUpdate {
+                    end_ref: eref.clone(),
+                    end_commit: end_snap.commit_oid.clone(),
+                    end_head: end_snap.head_oid.clone(),
+                    pulled: end_snap.pulled,
+                    merged: end_snap.merged,
+                },
+            )?;
+            let diff_item = Item {
+                id: ItemId::new(ids.next().to_string()),
+                turn_id: None,
+                scope: None,
+                session_index,
+                anchor: None,
+                origin: Origin::Live,
+                rewound_by: None,
+                resolution: None,
+                kind: ItemKind::TurnDiff {
+                    start_ref: cp.start_ref,
+                    end_ref: eref.clone(),
+                },
+            };
+            thread_log::append(
+                tx,
+                thread_id,
+                NewEntry {
+                    timestamp: now,
+                    turn_id: Some(tid.clone()),
+                    body: EntryBody::Create { item: diff_item },
+                },
+            )?;
+            ref_syncs.push(PendingRefSync {
+                thread_id: thread_id.clone(),
+                turn_id: tid.clone(),
+                repo: end_snap.repo.clone(),
+                ops: vec![
+                    RefOp::Update {
+                        ref_name: eref.as_str().to_owned(),
+                        oid: end_snap.commit_oid.clone(),
+                    },
+                    RefOp::Delete {
+                        ref_name: checkpoint_git::pending_end_ref(thread_id)
+                            .as_str()
+                            .to_owned(),
+                    },
+                ],
+            });
+        }
+
+        thread_log::append(
+            tx,
+            thread_id,
+            NewEntry {
+                timestamp: now,
+                turn_id: turn_id.clone(),
+                body,
+            },
+        )?;
+
+        if let (Some(is_message), Some(tid)) = (is_unscoped_start, &turn_id) {
+            let (chosen, consumed_pending) = if is_message {
+                match db_checkpoints::take_pending_start(tx, thread_id)? {
+                    Some(pending) => (Some(pending), true),
+                    None => (checkpoints.turn_start.clone(), false),
+                }
+            } else {
+                match checkpoints.turn_start.clone() {
+                    Some(start) => (Some(start), false),
+                    None => match db_checkpoints::take_pending_start(tx, thread_id)? {
+                        Some(pending) => (Some(pending), true),
+                        None => (None, false),
+                    },
+                }
+            };
+            if let Some(snap) = chosen {
+                let sref = checkpoint_git::start_ref(thread_id, tid);
+                db_checkpoints::record_start(
+                    tx,
+                    &NewTurnStart {
+                        thread_id: thread_id.clone(),
+                        turn_id: tid.clone(),
+                        repo: snap.repo.clone(),
+                        start_ref: sref.clone(),
+                        start_commit: snap.commit_oid.clone(),
+                        start_head: snap.head_oid.clone(),
+                        start_reflog_count: snap.reflog_count,
+                    },
+                )?;
+                let mut ops = vec![RefOp::Update {
+                    ref_name: sref.as_str().to_owned(),
+                    oid: snap.commit_oid,
+                }];
+                if consumed_pending {
+                    ops.push(RefOp::Delete {
+                        ref_name: checkpoint_git::pending_start_ref(thread_id)
+                            .as_str()
+                            .to_owned(),
+                    });
+                }
+                ref_syncs.push(PendingRefSync {
+                    thread_id: thread_id.clone(),
+                    turn_id: tid.clone(),
+                    repo: snap.repo,
+                    ops,
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -1064,7 +1351,18 @@ mod tests {
         fn end_process(&self) {
             self.write(|tx, thread_id, profiles| {
                 let end = ProcessEnd::Exited;
-                settle(tx, thread_id, None, end, None, profiles, at(3_000))
+                let mut ref_syncs = Vec::new();
+                settle(
+                    tx,
+                    thread_id,
+                    None,
+                    end,
+                    None,
+                    &CheckpointSnapshots::default(),
+                    &mut ref_syncs,
+                    profiles,
+                    at(3_000),
+                )
             });
         }
 
@@ -1668,7 +1966,18 @@ mod tests {
             // Settle the ended process: the suppressed probe MUST be removed before
             // `outbox::settle`, dropping any orphaned `Command::Interrupt` as well.
             fixture.write(move |tx, thread_id, profiles| {
-                settle(tx, thread_id, None, end, None, profiles, at(3_000))
+                let mut ref_syncs = Vec::new();
+                settle(
+                    tx,
+                    thread_id,
+                    None,
+                    end,
+                    None,
+                    &CheckpointSnapshots::default(),
+                    &mut ref_syncs,
+                    profiles,
+                    at(3_000),
+                )
             });
 
             assert_eq!(

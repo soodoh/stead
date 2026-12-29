@@ -55,7 +55,7 @@ pub use fork::fork;
 pub(crate) use fork::{can_fork, is_at_session_tip};
 pub use messages::{Withdrawal, interrupt_and_send, send, withdraw};
 pub use options::{NewThreadDefaults, rename_profile, set as set_options};
-pub use rewind::rewind;
+pub use rewind::{rewind, rewind_with_files};
 pub use stop::stop;
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,

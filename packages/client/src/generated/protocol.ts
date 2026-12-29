@@ -208,6 +208,38 @@ seq: number, };
 export type DeviceId = string;
 
 /**
+ * Which range a [`RequestBody::ThreadDiff`] asks for.
+ */
+export type DiffRange = { "type": "turn", 
+/**
+ * The Turn to diff.
+ */
+turn_id: TurnId, } | { "type": "thread" } | { "type": "uncommitted" } | { "type": "branch", 
+/**
+ * Override the base ref (such as `"origin/main"` or `"main"`). Without this, Steady
+ * detects the branch's base automatically.
+ */
+base?: string | null, };
+
+/**
+ * A Turn within a diff range that pulled or merged external commits into the working tree.
+ */
+export type DiffTurnLabel = { 
+/**
+ * The Turn that pulled or merged.
+ */
+turn_id: TurnId, 
+/**
+ * What git operation brought external commits into the working tree during this Turn.
+ */
+kind: DiffTurnLabelKind, };
+
+/**
+ * Why a Turn is labelled in [`ResponseBody::ThreadDiff`]: it pulled or merged external commits.
+ */
+export type DiffTurnLabelKind = "pulled" | "merged" | "pulled_and_merged";
+
+/**
  * A 64-byte Ed25519 signature over a handshake challenge.
  *
  * On the wire it is 128 lowercase hex digits.
@@ -308,7 +340,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed";
 
 /**
  * What becomes of a message that is sent while a Thread works.
@@ -1636,7 +1668,19 @@ target_item_id: ItemId,
 /**
  * What the Rewind takes back. Defaults to [`RewindMode::ConversationOnly`].
  */
-mode: RewindMode, } | { "type": "thread_mark_read", 
+mode: RewindMode, } | { "type": "thread_diff", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * Which diff range to compute.
+ */
+range: DiffRange, 
+/**
+ * Ignore whitespace changes (`git diff -w`). Defaults to `false`.
+ */
+ignore_whitespace?: boolean | null, } | { "type": "thread_mark_read", 
 /**
  * The Thread.
  */
@@ -1956,7 +2000,23 @@ thread: Thread, } | { "type": "thread_rewound",
 /**
  * The id of the Rewind marker written to the Thread log.
  */
-rewind_id: RewindId, } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_resumed" } | { "type": "thread_resume_scheduled", 
+rewind_id: RewindId, } | { "type": "thread_diff", 
+/**
+ * The unified diff patch (`git diff` format). Empty when there are no changes.
+ */
+patch: string, 
+/**
+ * Whether `patch` was truncated to fit within Steady's frame limit.
+ */
+truncated?: boolean | null, 
+/**
+ * The base ref compared against, for [`DiffRange::Branch`].
+ */
+base_ref?: string | null, 
+/**
+ * Turns in the diff range that pulled or merged external commits into the working tree.
+ */
+labeled_turns?: Array<DiffTurnLabel> | null, } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_resumed" } | { "type": "thread_resume_scheduled", 
 /**
  * When Steady will try to resume the Thread.
  */
@@ -2041,7 +2101,7 @@ export type RewindId = string;
 /**
  * What a [`RequestBody::ThreadRewind`] takes back.
  */
-export type RewindMode = "conversation_only";
+export type RewindMode = "conversation_only" | "files_too";
 
 /**
  * The id of a Run: one execution of a Workflow.
