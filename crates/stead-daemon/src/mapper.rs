@@ -2000,15 +2000,16 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             // Such a Harness answers each change once and in order. The name can't tell which one
             // it is: a refused model leaves the last one, and an alias has another name.
             let is_model = |asked: &AskedModel| matches!(asked, AskedModel::Model(_));
-            let awaits_model = asked.iter().any(is_model);
             let kind = if asked.is_empty() {
                 ModelChangeKind::Unsolicited
             } else if is_model(&asked.remove(0)) {
                 ModelChangeKind::SetModel
             } else {
-                ModelChangeKind::SetEffort
+                ModelChangeKind::SetEffort {
+                    awaits_model: asked.iter().any(is_model),
+                }
             };
-            options.model_named(is_other, kind, awaits_model);
+            options.model_named(is_other, kind);
         } else if is_first {
             // It can be how the process started, unless it says what was asked for last.
             let (mut is_model, mut is_effort) = (false, false);

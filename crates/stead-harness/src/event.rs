@@ -740,6 +740,11 @@ pub enum EventKind {
     /// Thread for it, and while a `SetModel` is unanswered an adapter must not send an unsolicited
     /// `ModelOptionsChanged` (hold it back until the new model's report), since Steady takes any
     /// report before that `ModelChanged` as answering a pending option change if there is one.
+    /// Likewise, while a `SetModelOption` is unanswered, an adapter must not send an unsolicited
+    /// `ModelOptionsChanged` that changes an option with an unanswered `SetModelOption` (its
+    /// [`ReportedModelOption`] entry — value, `held_back`, metadata, or presence): hold it back so
+    /// the option's answer carries the updated state, since Steady would otherwise take that report
+    /// as answering the pending change and shift every later answer.
     ///
     /// Steady starts no Turn while one of these is due, since it could run at a speed that the Thread
     /// didn't choose. So all of them must come, or the Thread waits until its process ends:

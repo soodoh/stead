@@ -61,7 +61,8 @@ pub(super) enum ModelChangeKind {
     /// Answers a queued `SetModel` command (a `ModelOptionsChanged` follows right after it).
     SetModel,
     /// Answers a queued `SetEffort` command (no unchanged `ModelOptionsChanged` follows it).
-    SetEffort,
+    /// `awaits_model` says whether a `SetModel` is still queued in Steady after this answer.
+    SetEffort { awaits_model: bool },
     /// Unsolicited change by the Harness (no `SetModel` or `SetEffort` was pending).
     Unsolicited,
 }
@@ -126,17 +127,12 @@ impl OptionsState {
     }
 
     /// Records that the Harness has said which model is in force, whether that `is_other` than
-    /// the last one, what `kind` of `ModelChanged` it is, and whether a `SetModel` `awaits_model`.
+    /// the last one, and what `kind` of `ModelChanged` it is.
     ///
     /// The options of another model can't be compared with the last one's. But the answer to an
     /// earlier change can name the next model already, and what the Harness reports then can still
     /// answer a change of an option. So what is known is kept until a change of model is answered.
-    pub(super) fn model_named(
-        &mut self,
-        is_other: bool,
-        kind: ModelChangeKind,
-        awaits_model: bool,
-    ) {
+    pub(super) fn model_named(&mut self, is_other: bool, kind: ModelChangeKind) {
         self.is_next_model_named |= is_other;
         match kind {
             ModelChangeKind::SetModel => {
@@ -147,7 +143,7 @@ impl OptionsState {
                     self.refused.clear();
                 }
             }
-            ModelChangeKind::SetEffort => {
+            ModelChangeKind::SetEffort { awaits_model } => {
                 // No unchanged options report follows a change of effort. When no change of model
                 // is pending, clear `refused` for the new model while keeping `reported` so a
                 // later option answer isn't dropped if the options stayed the same.

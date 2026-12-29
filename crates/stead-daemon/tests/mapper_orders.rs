@@ -278,6 +278,8 @@ struct SimHarness {
     overrides: BTreeMap<&'static str, bool>,
     /// Optional extra option (`loud`) flipped only by unsolicited Harness changes.
     extra_loud: Option<bool>,
+    /// Option pairs carried by the most recent `ModelOptionsChanged` this Harness emitted.
+    last_emitted_pairs: Vec<(&'static str, bool)>,
     pending_model: VecDeque<PendingModelAnswer>,
     pending_options: VecDeque<PendingOptionAnswer>,
     /// Whether the Harness has emitted its initial `ModelOptionsChanged`.
@@ -293,6 +295,7 @@ impl SimHarness {
             effort: "low".to_owned(),
             overrides: BTreeMap::new(),
             extra_loud: None,
+            last_emitted_pairs: Vec::new(),
             pending_model: VecDeque::new(),
             pending_options: VecDeque::new(),
             sent_initial_options,
@@ -317,11 +320,15 @@ impl SimHarness {
         pairs
     }
 
-    fn current_options(&self) -> Vec<ReportedModelOption> {
-        self.current_pairs()
-            .into_iter()
-            .map(|(id, val)| reported_switch(id, val))
-            .collect()
+    fn pairs_after(&self, prepared: &PreparedCommand) -> Vec<(&'static str, bool)> {
+        let mut pairs = self.current_pairs();
+        if let Some((opt, target_val)) = prepared.cmd.option_change()
+            && prepared.carry_out
+            && let Some((_, val)) = pairs.iter_mut().find(|(id, _)| *id == opt)
+        {
+            *val = target_val;
+        }
+        pairs
     }
 
     fn model_changed_event(&self) -> EventKind {
@@ -331,10 +338,14 @@ impl SimHarness {
         }
     }
 
-    fn options_changed_event(&self) -> EventKind {
-        EventKind::ModelOptionsChanged {
-            options: self.current_options(),
-        }
+    fn options_changed_event(&mut self) -> EventKind {
+        let pairs = self.current_pairs();
+        let options = pairs
+            .iter()
+            .map(|&(id, val)| reported_switch(id, val))
+            .collect();
+        self.last_emitted_pairs = pairs;
+        EventKind::ModelOptionsChanged { options }
     }
 
     fn has_pending_model(&self) -> bool {
@@ -349,30 +360,48 @@ impl SimHarness {
         self.pending_model.len() + self.pending_options.len()
     }
 
-    /// Whether reading `next` now would violate the `ModelOptionsChanged` contract rule that,
-    /// while no `SetModel` is unanswered, a report answering a `SetModelOption` must not change
-    /// only other options while leaving the answered option as it was.
+    /// Whether reading `next` now obeys the `ModelOptionsChanged` contract rule that, while no
+    /// `SetModel` is unanswered, a report answering a `SetModelOption` must not change only other
+    /// options while leaving the answered option as it was.
     fn can_read(&self, next: &PreparedCommand, steady_awaits_model: bool) -> bool {
         if steady_awaits_model {
             return true;
         }
-        let Some((next_opt, next_val)) = next.cmd.option_change() else {
+        let Some(first) = self.pending_options.front() else {
             return true;
         };
-        if !next.carry_out {
+        if next.cmd.option_change().is_none() {
             return true;
         }
-        let next_changes_state = self
-            .current_pairs()
-            .into_iter()
-            .any(|(id, val)| id == next_opt && val != next_val);
-        if !next_changes_state {
-            return true;
-        }
-        !self
-            .pending_options
+        let after = self.pairs_after(next);
+        let first_before = self
+            .last_emitted_pairs
             .iter()
-            .any(|p| p.refused || p.asked.option != next_opt)
+            .find(|(id, _)| *id == first.asked.option)
+            .map(|(_, val)| *val);
+        let first_after = after
+            .iter()
+            .find(|(id, _)| *id == first.asked.option)
+            .map(|(_, val)| *val);
+        first_before != first_after || self.last_emitted_pairs == after
+    }
+
+    /// Whether an unsolicited flip of `loud` obeys the `ModelOptionsChanged` contract rule that
+    /// an unsolicited report must not change any option that has an unanswered `SetModelOption`.
+    fn can_flip_extra_loud(&self) -> bool {
+        let current = self.current_pairs();
+        self.pending_options.iter().all(|pending| {
+            let before = self
+                .last_emitted_pairs
+                .iter()
+                .find(|(id, _)| *id == pending.asked.option)
+                .map(|(_, val)| *val);
+            let now = current
+                .iter()
+                .find(|(id, _)| *id == pending.asked.option)
+                .map(|(_, val)| *val);
+            before == now
+        })
     }
 
     fn apply(&mut self, prepared: &PreparedCommand) {
@@ -468,7 +497,7 @@ impl SimHarness {
         Some((next.cmd_index, next.is_model, self.model_changed_event()))
     }
 
-    fn emit_model_report(&self) -> EventKind {
+    fn emit_model_report(&mut self) -> EventKind {
         self.options_changed_event()
     }
 
@@ -1335,6 +1364,68 @@ fn seeded_interleaved_command_arrivals_and_unsolicited_events_match_simulated_ha
     // report), Harness reads and emissions, unsolicited model switches (with their immediately
     // following model report), unsolicited effort-only changes, and unsolicited flips of an
     // unrelated option `loud`, verifying answered options, prompt holds, and refusal notices.
+    struct InterleavedRun {
+        case: u64,
+        steady: SteadySide,
+        harness: SimHarness,
+        planned: Vec<(Cmd, bool)>,
+        queued: usize,
+        read: usize,
+        pending_model_in_steady: usize,
+        pending_effort_in_steady: usize,
+        prepared: Vec<PreparedCommand>,
+        trace: Vec<String>,
+        unsolicited_left: usize,
+    }
+
+    impl InterleavedRun {
+        fn enqueue_next(&mut self, tag: &str) {
+            let (cmd, carry_out) = self.planned[self.queued];
+            let item = self
+                .steady
+                .queue_command(self.queued, cmd, carry_out, false);
+            match cmd {
+                Cmd::SetModel(_) => self.pending_model_in_steady += 1,
+                Cmd::SetEffort => self.pending_effort_in_steady += 1,
+                _ => {}
+            }
+            self.trace.push(format!(
+                "{tag} [{}] {cmd:?} ({})",
+                self.queued,
+                if carry_out { "carry_out" } else { "refuse" }
+            ));
+            self.prepared.push(item);
+            self.queued += 1;
+        }
+
+        fn verify_model_report(&mut self, label: &str) {
+            let pending_before_rep = self.steady.state.options().pending().to_vec();
+            let ev_rep = self.harness.emit_model_report();
+            let updates = self.steady.feed(ev_rep.clone());
+            self.trace.push(format!("{label} {ev_rep:?}"));
+            assert_eq!(
+                self.steady.state.options().pending(),
+                pending_before_rep.as_slice(),
+                "case {}: {label} drained pending options\n{:#?}",
+                self.case,
+                self.trace
+            );
+            if let Some(mut update) = updates.model_options {
+                assert!(
+                    update.is_answer && update.answered.is_empty(),
+                    "case {}: {label} must be an answer that claims no answered options\n{:#?}",
+                    self.case,
+                    self.trace
+                );
+                let case = self.case;
+                let trace = &self.trace;
+                self.steady.settle_and_verify(&mut update, None, None, || {
+                    format!("case {case}\n{trace:#?}")
+                });
+            }
+        }
+    }
+
     let mut rng = Rng(0x1e57_0823_0000_0001);
     for case in 0..4_000u64 {
         let layout = OptionLayout::ALL[rng.pick(OptionLayout::ALL.len())];
@@ -1353,155 +1444,144 @@ fn seeded_interleaved_command_arrivals_and_unsolicited_events_match_simulated_ha
             planned.push((cmd, carry_out));
         }
 
-        let mut queued = 0usize;
-        let mut read = 0usize;
-        let mut pending_model_in_steady = 0usize;
-        let mut pending_effort_in_steady = 0usize;
-        let mut prepared: Vec<PreparedCommand> = Vec::new();
-        let mut trace = Vec::new();
-        let mut unsolicited_left = 2usize;
-
-        let enqueue_next = |queued: &mut usize,
-                            pending_model_in_steady: &mut usize,
-                            pending_effort_in_steady: &mut usize,
-                            steady: &mut SteadySide,
-                            prepared: &mut Vec<PreparedCommand>,
-                            trace: &mut Vec<String>,
-                            tag: &str| {
-            let (cmd, carry_out) = planned[*queued];
-            let item = steady.queue_command(*queued, cmd, carry_out, false);
-            match cmd {
-                Cmd::SetModel(_) => *pending_model_in_steady += 1,
-                Cmd::SetEffort => *pending_effort_in_steady += 1,
-                _ => {}
-            }
-            trace.push(format!(
-                "{tag} [{}] {cmd:?} ({})",
-                *queued,
-                if carry_out { "carry_out" } else { "refuse" }
-            ));
-            prepared.push(item);
-            *queued += 1;
+        let mut run = InterleavedRun {
+            case,
+            steady,
+            harness,
+            planned,
+            queued: 0,
+            read: 0,
+            pending_model_in_steady: 0,
+            pending_effort_in_steady: 0,
+            prepared: Vec::new(),
+            trace: Vec::new(),
+            unsolicited_left: 2,
         };
 
-        while queued < len || read < queued || harness.in_flight() > 0 {
+        while run.queued < len || run.read < run.queued || run.harness.in_flight() > 0 {
             let mut actions = Vec::with_capacity(7);
-            if queued < len {
+            if run.queued < len {
                 actions.push(InterleavedStep::Queue);
             }
-            if read < queued && harness.can_read(&prepared[read], pending_model_in_steady > 0) {
+            if run.read < run.queued
+                && run
+                    .harness
+                    .can_read(&run.prepared[run.read], run.pending_model_in_steady > 0)
+            {
                 actions.push(InterleavedStep::Read);
             }
-            if harness.has_pending_model() {
+            if run.harness.has_pending_model() {
                 actions.push(InterleavedStep::EmitModel);
             }
-            if harness.has_pending_options() {
+            if run.harness.has_pending_options() {
                 actions.push(InterleavedStep::EmitOption);
             }
-            if unsolicited_left > 0
-                && pending_model_in_steady == 0
-                && pending_effort_in_steady == 0
-                && !harness.has_pending_model()
+            if run.unsolicited_left > 0
+                && run.pending_model_in_steady == 0
+                && run.pending_effort_in_steady == 0
+                && !run.harness.has_pending_model()
             {
                 actions.push(InterleavedStep::UnsolicitedModel);
                 actions.push(InterleavedStep::UnsolicitedEffort);
             }
-            if unsolicited_left > 0
-                && pending_model_in_steady == 0
-                && !harness.has_pending_options()
+            if run.unsolicited_left > 0
+                && run.pending_model_in_steady == 0
+                && run.harness.can_flip_extra_loud()
             {
                 actions.push(InterleavedStep::UnsolicitedOption);
             }
 
             match actions[rng.pick(actions.len())] {
-                InterleavedStep::Queue => enqueue_next(
-                    &mut queued,
-                    &mut pending_model_in_steady,
-                    &mut pending_effort_in_steady,
-                    &mut steady,
-                    &mut prepared,
-                    &mut trace,
-                    "queue",
-                ),
+                InterleavedStep::Queue => run.enqueue_next("queue"),
                 InterleavedStep::Read => {
-                    let item = &prepared[read];
-                    harness.apply(item);
-                    trace.push(format!("harness read [{}] {:?}", item.index, item.cmd));
-                    read += 1;
+                    let item = &run.prepared[run.read];
+                    run.harness.apply(item);
+                    run.trace
+                        .push(format!("harness read [{}] {:?}", item.index, item.cmd));
+                    run.read += 1;
                 }
                 InterleavedStep::EmitModel => {
                     let (cmd_index, is_model, ev_model) =
-                        harness.emit_next_model_changed().unwrap();
-                    let pending_before = steady.state.options().pending().to_vec();
-                    steady.feed(ev_model.clone());
-                    trace.push(format!("event {ev_model:?} (cmd #{cmd_index})"));
+                        run.harness.emit_next_model_changed().unwrap_or_else(|| {
+                            panic!(
+                                "case {}: expected pending model event\n{:#?}",
+                                run.case, run.trace
+                            )
+                        });
+                    let pending_before = run.steady.state.options().pending().to_vec();
+                    run.steady.feed(ev_model.clone());
+                    run.trace
+                        .push(format!("event {ev_model:?} (cmd #{cmd_index})"));
                     assert_eq!(
-                        steady.state.options().pending(),
+                        run.steady.state.options().pending(),
                         pending_before.as_slice(),
-                        "case {case}: ModelChanged drained pending options\n{trace:#?}"
+                        "case {}: ModelChanged drained pending options\n{:#?}",
+                        run.case,
+                        run.trace
                     );
                     if is_model {
-                        pending_model_in_steady -= 1;
+                        run.pending_model_in_steady -= 1;
                         assert!(
-                            steady.state.options().holds_prompts(),
-                            "case {case}: prompts not held between SetModel's ModelChanged and report\n{trace:#?}"
+                            run.steady.state.options().holds_prompts(),
+                            "case {}: prompts not held between SetModel's ModelChanged and report\n{:#?}",
+                            run.case,
+                            run.trace
                         );
-                        if queued < len && (rng.next_u64() & 1) == 1 {
-                            enqueue_next(
-                                &mut queued,
-                                &mut pending_model_in_steady,
-                                &mut pending_effort_in_steady,
-                                &mut steady,
-                                &mut prepared,
-                                &mut trace,
-                                "queue-mid",
-                            );
+                        if run.queued < len && (rng.next_u64() & 1) == 1 {
+                            run.enqueue_next("queue-mid");
                         }
-                        let pending_before_rep = steady.state.options().pending().to_vec();
-                        let ev_rep = harness.emit_model_report();
-                        let updates = steady.feed(ev_rep.clone());
-                        trace.push(format!("event {ev_rep:?} (model report cmd #{cmd_index})"));
-                        assert_eq!(
-                            steady.state.options().pending(),
-                            pending_before_rep.as_slice(),
-                            "case {case}: model report drained pending options\n{trace:#?}"
-                        );
-                        if let Some(mut update) = updates.model_options {
-                            assert!(
-                                update.answered.is_empty(),
-                                "case {case}: model report claimed answered\n{trace:#?}"
-                            );
-                            steady.settle_and_verify(&mut update, None, None, || {
-                                format!("case {case}\n{trace:#?}")
-                            });
-                        }
+                        run.verify_model_report(&format!("model report cmd #{cmd_index}"));
                     } else {
-                        pending_effort_in_steady -= 1;
+                        run.pending_effort_in_steady -= 1;
                     }
                 }
                 InterleavedStep::EmitOption => {
-                    let ev = harness.pop_next_option_event().unwrap();
-                    let asked = ev.answers_option.clone().unwrap();
-                    let pending_before = steady.state.options().pending().to_vec();
-                    let updates = steady.feed(ev.kind.clone());
-                    trace.push(format!("event {:?} ({})", ev.kind, ev.why));
-                    steady.record_option_answer(&asked, ev.refused_option.as_deref());
+                    let ev = run.harness.pop_next_option_event().unwrap_or_else(|| {
+                        panic!(
+                            "case {}: expected pending option event\n{:#?}",
+                            run.case, run.trace
+                        )
+                    });
+                    let asked = ev.answers_option.clone().unwrap_or_else(|| {
+                        panic!(
+                            "case {}: option event missing answers_option\n{:#?}",
+                            run.case, run.trace
+                        )
+                    });
+                    let pending_before = run.steady.state.options().pending().to_vec();
+                    let updates = run.steady.feed(ev.kind.clone());
+                    run.trace.push(format!("event {:?} ({})", ev.kind, ev.why));
+                    run.steady
+                        .record_option_answer(&asked, ev.refused_option.as_deref());
+                    assert!(
+                        !pending_before.is_empty(),
+                        "case {}: option answer arrived with no pending options\n{:#?}",
+                        run.case,
+                        run.trace
+                    );
                     assert_eq!(
-                        steady.state.options().pending(),
+                        run.steady.state.options().pending(),
                         &pending_before[1..],
-                        "case {case}: option answer drained wrong count\n{trace:#?}"
+                        "case {}: option answer drained wrong count\n{:#?}",
+                        run.case,
+                        run.trace
                     );
                     assert_eq!(
                         pending_before[0], asked,
-                        "case {case}: drained option mismatch\n{trace:#?}"
+                        "case {}: drained option mismatch\n{:#?}",
+                        run.case, run.trace
                     );
                     if let Some(mut update) = updates.model_options {
                         assert_eq!(
                             update.answered,
                             vec![asked.clone()],
-                            "case {case}: update.answered mismatch\n{trace:#?}"
+                            "case {}: update.answered mismatch\n{:#?}",
+                            run.case,
+                            run.trace
                         );
-                        steady.settle_and_verify(
+                        let case = run.case;
+                        let trace = &run.trace;
+                        run.steady.settle_and_verify(
                             &mut update,
                             Some(&asked),
                             ev.refused_option.as_deref(),
@@ -1510,91 +1590,108 @@ fn seeded_interleaved_command_arrivals_and_unsolicited_events_match_simulated_ha
                     }
                 }
                 InterleavedStep::UnsolicitedModel => {
-                    unsolicited_left -= 1;
-                    let pending_before = steady.state.options().pending().to_vec();
-                    let ev_model = harness.switch_model_unsolicited();
-                    steady.feed(ev_model.clone());
-                    trace.push(format!("unsolicited {ev_model:?}"));
-                    assert_eq!(steady.state.options().pending(), pending_before.as_slice());
-                    assert!(
-                        steady.state.options().holds_prompts(),
-                        "case {case}: prompts not held after unsolicited model switch\n{trace:#?}"
-                    );
-                    if queued < len && (rng.next_u64() & 1) == 1 {
-                        enqueue_next(
-                            &mut queued,
-                            &mut pending_model_in_steady,
-                            &mut pending_effort_in_steady,
-                            &mut steady,
-                            &mut prepared,
-                            &mut trace,
-                            "queue-mid-unsolicited",
-                        );
-                    }
-                    let pending_before_rep = steady.state.options().pending().to_vec();
-                    let ev_rep = harness.emit_model_report();
-                    let updates = steady.feed(ev_rep.clone());
-                    trace.push(format!("unsolicited model report {ev_rep:?}"));
+                    run.unsolicited_left -= 1;
+                    let pending_before = run.steady.state.options().pending().to_vec();
+                    let ev_model = run.harness.switch_model_unsolicited();
+                    run.steady.feed(ev_model.clone());
+                    run.trace.push(format!("unsolicited {ev_model:?}"));
                     assert_eq!(
-                        steady.state.options().pending(),
-                        pending_before_rep.as_slice(),
-                        "case {case}: unsolicited model report drained pending options\n{trace:#?}"
+                        run.steady.state.options().pending(),
+                        pending_before.as_slice(),
+                        "case {}: unsolicited ModelChanged drained pending options\n{:#?}",
+                        run.case,
+                        run.trace
                     );
-                    if let Some(mut update) = updates.model_options {
-                        assert!(update.is_answer && update.answered.is_empty());
-                        steady.settle_and_verify(&mut update, None, None, || {
-                            format!("case {case}\n{trace:#?}")
-                        });
+                    assert!(
+                        run.steady.state.options().holds_prompts(),
+                        "case {}: prompts not held after unsolicited model switch\n{:#?}",
+                        run.case,
+                        run.trace
+                    );
+                    if run.queued < len && (rng.next_u64() & 1) == 1 {
+                        run.enqueue_next("queue-mid-unsolicited");
                     }
+                    run.verify_model_report("unsolicited model report");
                 }
                 InterleavedStep::UnsolicitedOption => {
-                    unsolicited_left -= 1;
-                    let pending_before = steady.state.options().pending().to_vec();
-                    let ev = harness.flip_extra_loud();
-                    let updates = steady.feed(ev.clone());
-                    trace.push(format!("unsolicited {ev:?}"));
+                    run.unsolicited_left -= 1;
+                    let pending_before = run.steady.state.options().pending().to_vec();
+                    let ev = run.harness.flip_extra_loud();
+                    let updates = run.steady.feed(ev.clone());
+                    run.trace.push(format!("unsolicited {ev:?}"));
                     assert_eq!(
-                        steady.state.options().pending(),
+                        run.steady.state.options().pending(),
                         pending_before.as_slice(),
-                        "case {case}: unsolicited loud flip drained pending options\n{trace:#?}"
+                        "case {}: unsolicited loud flip drained pending options\n{:#?}",
+                        run.case,
+                        run.trace
                     );
-                    let mut update = updates.model_options.unwrap();
+                    let mut update = updates.model_options.unwrap_or_else(|| {
+                        panic!(
+                            "case {}: unsolicited loud flip produced no ModelOptionsUpdate\n{:#?}",
+                            run.case, run.trace
+                        )
+                    });
                     assert!(
                         !update.is_answer && update.answered.is_empty(),
-                        "case {case}: unsolicited loud flip counted as answer\n{trace:#?}"
+                        "case {}: unsolicited loud flip counted as answer\n{:#?}",
+                        run.case,
+                        run.trace
                     );
-                    steady.settle_and_verify(&mut update, None, None, || {
+                    let case = run.case;
+                    let trace = &run.trace;
+                    run.steady.settle_and_verify(&mut update, None, None, || {
                         format!("case {case}\n{trace:#?}")
                     });
                 }
                 InterleavedStep::UnsolicitedEffort => {
-                    unsolicited_left -= 1;
-                    let new_effort = steady.next_effort("own-e");
-                    let pending_before = steady.state.options().pending().to_vec();
-                    let holds_before = steady.state.options().holds_prompts();
-                    let ev_model = harness.change_effort_unsolicited(new_effort.clone());
-                    let updates = steady.feed(ev_model.clone());
-                    trace.push(format!("unsolicited effort {ev_model:?}"));
-                    assert_eq!(steady.state.options().pending(), pending_before.as_slice());
-                    assert_eq!(steady.state.options().holds_prompts(), holds_before);
+                    run.unsolicited_left -= 1;
+                    let new_effort = run.steady.next_effort("own-e");
+                    let pending_before = run.steady.state.options().pending().to_vec();
+                    let holds_before = run.steady.state.options().holds_prompts();
+                    let ev_model = run.harness.change_effort_unsolicited(new_effort.clone());
+                    let updates = run.steady.feed(ev_model.clone());
+                    run.trace.push(format!("unsolicited effort {ev_model:?}"));
+                    assert_eq!(
+                        run.steady.state.options().pending(),
+                        pending_before.as_slice(),
+                        "case {}: unsolicited effort drained pending options\n{:#?}",
+                        run.case,
+                        run.trace
+                    );
+                    assert_eq!(
+                        run.steady.state.options().holds_prompts(),
+                        holds_before,
+                        "case {}: unsolicited effort changed holds_prompts\n{:#?}",
+                        run.case,
+                        run.trace
+                    );
                     assert_eq!(
                         updates.model,
                         Some(ModelUpdate {
                             model: None,
                             effort: Some(Some(new_effort)),
-                        })
+                        }),
+                        "case {}: unsolicited effort ModelUpdate mismatch\n{:#?}",
+                        run.case,
+                        run.trace
                     );
                 }
             }
         }
 
         assert!(
-            steady.state.options().pending().is_empty(),
-            "case {case}: options still pending\n{trace:#?}"
+            run.steady.state.options().pending().is_empty(),
+            "case {}: options still pending\n{:#?}",
+            run.case,
+            run.trace
         );
         assert!(
-            !steady.state.options().holds_prompts() && !steady.state.options().holds_steers(),
-            "case {case}: prompt/steer still held\n{trace:#?}"
+            !run.steady.state.options().holds_prompts()
+                && !run.steady.state.options().holds_steers(),
+            "case {}: prompt/steer still held\n{:#?}",
+            run.case,
+            run.trace
         );
     }
 }

@@ -2392,3 +2392,470 @@ fn observed_model_switch_with_unchanged_options_re_reports_options_after_first_m
         [model_changed("claude-opus-5-5", Some("low"))]
     );
 }
+
+#[test]
+fn effort_side_effect_options_report_is_deferred_while_ultracode_or_model_is_pending() {
+    use stead_harness::model_option::ModelOptionValue;
+
+    // When `SetEffort` is in flight and `SetModelOption("ultracode", ...)` is queued behind it,
+    // an option change observed on `SetEffort`'s `get_settings` must not emit an unsolicited
+    // `ModelOptionsChanged` before the deferred `SetModelOption` runs and reports the updated
+    // state.
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    adapter.handle_command(command(
+        "cmd-effort",
+        CommandBody::SetEffort {
+            effort: "high".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-ultra",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, effort_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&effort_req, json!({}))]);
+    let effort_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &effort_settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [model_changed("claude-opus-5-5", Some("high"))]);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0]["request"],
+        json!({
+            "subtype": "apply_flag_settings",
+            "settings": {"ultracode": true},
+        })
+    );
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let ultra_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &ultra_settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": true,
+                "ultracodeRequested": true,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    assert_eq!(events(&mut adapter), [ultracode_reported(true)]);
+
+    // The same holds when both `SetModelOption("ultracode", ...)` and `SetModel` are queued behind
+    // `SetEffort`, and when only `SetModel` is queued behind `SetEffort`.
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    adapter.handle_command(command(
+        "cmd-effort-2",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-ultra-2",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-model-2",
+        CommandBody::SetModel {
+            model: "claude-sonnet-5-6".to_owned(),
+        },
+    ));
+    let (_, effort_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&effort_req, json!({}))]);
+    let effort_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &effort_settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [model_changed("claude-opus-5-5", Some("low"))]);
+    assert_eq!(writes.len(), 1);
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let ultra_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &ultra_settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [ultracode_reported(false)]);
+    assert_eq!(writes.len(), 1);
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let model_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &model_settings,
+            json!({"applied": {
+                "model": "claude-sonnet-5-6",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-sonnet-5-6", Some("low")),
+            no_options()
+        ]
+    );
+
+    // And when only `SetModel` is queued behind `SetEffort`, `SetEffort`'s side-effect option
+    // change is also held back until `SetModel`'s report.
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    adapter.handle_command(command(
+        "cmd-effort-3",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-model-3",
+        CommandBody::SetModel {
+            model: "claude-sonnet-5-6".to_owned(),
+        },
+    ));
+    let (_, effort_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&effort_req, json!({}))]);
+    let effort_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &effort_settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [model_changed("claude-opus-5-5", Some("low"))]);
+    assert_eq!(writes.len(), 1);
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let model_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &model_settings,
+            json!({"applied": {
+                "model": "claude-sonnet-5-6",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-sonnet-5-6", Some("low")),
+            no_options()
+        ]
+    );
+}
+
+#[test]
+fn clear_ultracode_options_report_is_deferred_while_model_change_is_pending() {
+    // When `SetModel` triggers `ClearUltracode` while another `SetModel` is deferred behind it,
+    // `SettingsReason::Clear` must not emit an unsolicited `ModelOptionsChanged` even if options
+    // changed in the meantime.
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    adapter.handle_command(command(
+        "cmd-haiku",
+        CommandBody::SetModel {
+            model: "claude-haiku-4-5".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-opus",
+        CommandBody::SetModel {
+            model: "opus".to_owned(),
+        },
+    ));
+    let (_, haiku_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&haiku_req, json!({}))]);
+    let haiku_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &haiku_settings,
+            json!({"applied": {
+                "model": "claude-haiku-4-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": true,
+                "ultracodeAvailable": false,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [model_changed("claude-haiku-4-5", None), no_options()]
+    );
+    assert_eq!(writes.len(), 1);
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let clear_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &clear_settings,
+            json!({"applied": {
+                "model": "claude-haiku-4-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(
+        emitted.is_empty(),
+        "Clear must not emit while SetModel is deferred: {emitted:?}"
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["request"]["settings"], json!({"model": "opus"}));
+
+    // The same holds when `SetModelOption("ultracode", ...)` is deferred behind `ClearUltracode`.
+    use stead_harness::model_option::ModelOptionValue;
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    adapter.handle_command(command(
+        "cmd-haiku-2",
+        CommandBody::SetModel {
+            model: "claude-haiku-4-5".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-ultra-clear",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, haiku_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&haiku_req, json!({}))]);
+    let haiku_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &haiku_settings,
+            json!({"applied": {
+                "model": "claude-haiku-4-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": true,
+                "ultracodeAvailable": false,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [model_changed("claude-haiku-4-5", None), no_options()]
+    );
+    assert_eq!(writes.len(), 1);
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let clear_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &clear_settings,
+            json!({"applied": {
+                "model": "claude-haiku-4-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(
+        emitted.is_empty(),
+        "Clear must not emit while SetModelOption(\"ultracode\") is deferred: {emitted:?}"
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["request"]["settings"], json!({"ultracode": true}));
+}
+
+#[test]
+fn effort_side_effect_options_report_is_deferred_for_invalid_ultracode_and_preserves_unknown_order()
+{
+    use stead_harness::model_option::ModelOptionValue;
+
+    // Even when a deferred `SetModelOption("ultracode", ...)` carries an invalid value (so it
+    // answers synchronously without a new `get_settings`), `SetEffort` must hold back its
+    // side-effect `ModelOptionsChanged` and let the invalid `ultracode` answer carry the latest
+    // observed state once (never twice).
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    adapter.handle_command(command(
+        "cmd-effort",
+        CommandBody::SetEffort {
+            effort: "high".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-bad-ultra",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Choice("invalid".to_owned()),
+        },
+    ));
+    let (_, effort_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&effort_req, json!({}))]);
+    let effort_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &effort_settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let emitted = events(&mut adapter);
+    assert_eq!(emitted.len(), 3, "{emitted:?}");
+    assert_eq!(emitted[0], model_changed("claude-opus-5-5", Some("high")));
+    assert!(matches!(emitted[1].kind, EventKind::Notice { .. }));
+    assert_eq!(emitted[2], ultracode_reported(false));
+
+    // When an unknown option is queued ahead of that invalid `ultracode`, the unknown option's
+    // synchronous answer repeats the previously reported `[ultracode=true]` (so Steady sees
+    // `before == now` and drains the unknown option), and the invalid `ultracode` answer then
+    // carries the updated `[ultracode=false]`.
+    let mut adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    adapter.handle_command(command(
+        "cmd-effort-2",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-unknown",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-bad-ultra-2",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Choice("invalid".to_owned()),
+        },
+    ));
+    let (_, effort_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&effort_req, json!({}))]);
+    let effort_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &effort_settings,
+            json!({"applied": {
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }}),
+        )],
+    );
+    let emitted = events(&mut adapter);
+    assert_eq!(emitted.len(), 5, "{emitted:?}");
+    assert_eq!(emitted[0], model_changed("claude-opus-5-5", Some("low")));
+    assert!(matches!(emitted[1].kind, EventKind::Notice { .. }));
+    assert_eq!(emitted[2], ultracode_reported(true));
+    assert!(matches!(emitted[3].kind, EventKind::Notice { .. }));
+    assert_eq!(emitted[4], ultracode_reported(false));
+}

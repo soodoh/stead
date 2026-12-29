@@ -205,7 +205,11 @@ struct Settings {
     /// reported model to compare against on later `Observed` switches.
     model_reported: bool,
     ultracode: bool,
+    /// The options most recently emitted to Steady in a `ModelOptionsChanged` event.
     reported_options: Option<Vec<ReportedModelOption>>,
+    /// The options most recently observed in Claude's `get_settings` reply, which can be newer
+    /// than `reported_options` while a side-effect report is held back for a deferred command.
+    latest_options: Option<Vec<ReportedModelOption>>,
 }
 
 impl Settings {
@@ -496,6 +500,17 @@ impl ClaudeAdapter {
 
     fn emit_last_options(&mut self) {
         let options = self.settings.reported_options.clone().unwrap_or_default();
+        self.settings.reported_options = Some(options.clone());
+        self.emit(None, None, EventKind::ModelOptionsChanged { options });
+    }
+
+    fn emit_latest_options(&mut self) {
+        let options = self
+            .settings
+            .latest_options
+            .clone()
+            .or_else(|| self.settings.reported_options.clone())
+            .unwrap_or_default();
         self.settings.reported_options = Some(options.clone());
         self.emit(None, None, EventKind::ModelOptionsChanged { options });
     }
@@ -820,7 +835,8 @@ impl ClaudeAdapter {
                 if reason == SettingsReason::Startup {
                     self.settings.last_model = Some(model_pair);
                     self.settings.ultracode = applied.ultracode;
-                    self.settings.reported_options = Some(options);
+                    self.settings.reported_options = Some(options.clone());
+                    self.settings.latest_options = Some(options);
                     self.settings.startup_settings_answered = true;
                     self.settings.startup_clear_needed = should_clear;
                     self.maybe_finish_startup();
@@ -828,6 +844,15 @@ impl ClaudeAdapter {
                 }
                 self.settings.last_model = Some(model_pair);
                 self.settings.ultracode = applied.ultracode;
+                self.settings.latest_options = Some(options.clone());
+                let defers_options_report =
+                    self.deferred_commands
+                        .iter()
+                        .any(|command| match &command.body {
+                            CommandBody::SetModel { .. } => true,
+                            CommandBody::SetModelOption { option, .. } => option == ULTRACODE_ID,
+                            _ => false,
+                        });
                 let emit_model = matches!(reason, SettingsReason::Model | SettingsReason::Effort)
                     || (reason == SettingsReason::Observed && model_changed);
                 let emit_options = matches!(reason, SettingsReason::Model | SettingsReason::Option)
@@ -835,7 +860,8 @@ impl ClaudeAdapter {
                         && (options_changed
                             || (model_name_changed && self.settings.model_reported)))
                     || (matches!(reason, SettingsReason::Effort | SettingsReason::Clear)
-                        && options_changed);
+                        && options_changed
+                        && !defers_options_report);
                 if emit_model {
                     self.settings.model_reported = true;
                     self.emit(None, None, EventKind::ModelChanged { model, effort });
@@ -860,9 +886,15 @@ impl ClaudeAdapter {
                     .last_model
                     .clone()
                     .unwrap_or_else(|| (self.usage.selected_model().unwrap_or_default(), None));
-                let options = self.settings.reported_options.clone().unwrap_or_default();
+                let options = self
+                    .settings
+                    .latest_options
+                    .clone()
+                    .or_else(|| self.settings.reported_options.clone())
+                    .unwrap_or_default();
                 if reason == SettingsReason::Startup {
-                    self.settings.reported_options = Some(options);
+                    self.settings.reported_options = Some(options.clone());
+                    self.settings.latest_options = Some(options);
                     self.settings.startup_settings_answered = true;
                     self.maybe_finish_startup();
                     return;
@@ -872,6 +904,7 @@ impl ClaudeAdapter {
                     self.emit(None, None, EventKind::ModelChanged { model, effort });
                 }
                 if matches!(reason, SettingsReason::Model | SettingsReason::Option) {
+                    self.settings.reported_options = Some(options.clone());
                     self.emit(None, None, EventKind::ModelOptionsChanged { options });
                 }
                 if reason != SettingsReason::Observed {
@@ -1304,7 +1337,7 @@ impl ClaudeAdapter {
                         NoticeLevel::Warning,
                         "Claude's `ultracode` option is true or false.".to_owned(),
                     );
-                    self.emit_last_options();
+                    self.emit_latest_options();
                     return Ok(None);
                 };
                 self.apply_settings(SettingsReason::Option, &json!({ULTRACODE_ID: on}))
