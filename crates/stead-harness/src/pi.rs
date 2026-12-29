@@ -473,6 +473,15 @@ impl UsageTotal {
         let Some(usage) = usage.and_then(|usage| wire::Usage::deserialize(usage).ok()) else {
             return false;
         };
+        let cost_nanos = Cost::from_amount(usage.cost.total, "USD").map_or(0, |cost| cost.nanos);
+        if usage.input == 0
+            && usage.output == 0
+            && usage.cache_read == 0
+            && usage.cache_write == 0
+            && cost_nanos == 0
+        {
+            return false;
+        }
         if let Some(speed) = speed {
             self.speed = Some(match self.speed {
                 None => TurnSpeed::from_reply(speed),
@@ -483,12 +492,12 @@ impl UsageTotal {
         self.cache_read_tokens += usage.cache_read;
         self.cache_write_tokens += usage.cache_write;
         self.output_tokens += usage.output;
-        let cost_nanos = Cost::from_amount(usage.cost.total, "USD").map_or(0, |cost| cost.nanos);
-        self.cost_nanos += if speed == Some(Speed::Fast) {
+        let added_cost = if speed == Some(Speed::Fast) {
             cost_nanos.saturating_mul(FAST_COST_FACTOR)
         } else {
             cost_nanos
         };
+        self.cost_nanos = self.cost_nanos.saturating_add(added_cost);
         true
     }
 
@@ -1130,9 +1139,13 @@ impl PiAdapter {
                 self.emit(None, EventKind::SessionSwitched { from, to, cause });
             }
             wire::Report::FastMode { available, enabled } => {
-                let changed = available != self.fast_available || enabled != self.fast_enabled;
+                let changed =
+                    available != self.fast_available || (available && enabled != self.fast_enabled);
                 self.fast_available = available;
                 self.fast_enabled = enabled;
+                if !available || !enabled {
+                    self.fast_held_back = None;
+                }
                 if self.session_started {
                     if !self.fast_options_emitted || changed {
                         self.emit_fast_mode();
@@ -1528,10 +1541,9 @@ impl PiAdapter {
             message.stop_reason,
             Some(StopReason::Aborted | StopReason::Error)
         );
-        let speed = speed.filter(|_| completed);
         let recorded_usage = self.usage.add(message.usage, speed);
         self.usage.model = Some(format!("{}/{}", message.provider, message.model));
-        if recorded_usage && self.fast_enabled && self.fast_available {
+        if completed && recorded_usage && self.fast_enabled && self.fast_available {
             match speed {
                 Some(Speed::Standard) => self.set_fast_held_back(Some(FAST_HELD_BACK.to_owned())),
                 Some(Speed::Fast) => self.set_fast_held_back(None),

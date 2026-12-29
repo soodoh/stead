@@ -3406,7 +3406,12 @@ fn fast_mode_reports_after_session_started_and_updates_on_change() {
         [event(EventKind::ModelOptionsChanged { options: vec![] })]
     );
 
-    // Repeating an unchanged fast_mode report does not emit another ModelOptionsChanged.
+    // Repeating an unchanged fast_mode report (including flipping enabled while unavailable)
+    // does not emit another ModelOptionsChanged.
+    feed(&mut adapter, &[fast_mode_report(false, true)]);
+    assert!(events(&mut adapter).is_empty());
+    feed(&mut adapter, &[fast_mode_report(false, false)]);
+    assert!(events(&mut adapter).is_empty());
     feed(&mut adapter, &[fast_mode_report(false, true)]);
     assert!(events(&mut adapter).is_empty());
 
@@ -3446,11 +3451,26 @@ fn fast_mode_reports_after_session_started_and_updates_on_change() {
 }
 
 #[test]
-fn errored_aborted_and_usage_less_replies_do_not_change_speed_or_hold_back() {
+fn zero_usage_and_usage_less_replies_do_not_change_speed_or_hold_back() {
     let mut adapter = started();
     feed(&mut adapter, &[fast_mode_report(true, true)]);
     let _ = adapter.drain_outputs();
     send(&mut adapter, "cmd-1", prompt("go"));
+    let zero_usage = |timestamp: i64, stop_reason: &str, error: Option<&str>| {
+        let mut msg = json!({
+            "role": "assistant",
+            "content": [],
+            "provider": "anthropic",
+            "model": "claude-opus-5-5",
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.0}},
+            "stopReason": stop_reason,
+            "timestamp": timestamp,
+        });
+        if let Some(error) = error {
+            msg["errorMessage"] = json!(error);
+        }
+        message("message_end", &msg)
+    };
     let usage_less = message(
         "message_end",
         &json!({
@@ -3468,16 +3488,9 @@ fn errored_aborted_and_usage_less_replies_do_not_change_speed_or_hold_back() {
             disposition("cmd-1", "started"),
             agent_start(),
             speed_report("standard"),
-            assistant_end_for(
-                2,
-                "anthropic",
-                "claude-opus-5-5",
-                "error",
-                0.0,
-                Some("boom"),
-            ),
+            zero_usage(2, "error", Some("boom")),
             speed_report("standard"),
-            assistant_end_for(3, "anthropic", "claude-opus-5-5", "aborted", 0.0, None),
+            zero_usage(3, "aborted", None),
             speed_report("standard"),
             usage_less,
             speed_report("fast"),
@@ -3515,6 +3528,110 @@ fn errored_aborted_and_usage_less_replies_do_not_change_speed_or_hold_back() {
         [event(EventKind::Unrecognized {
             wire_type: Some("stead_report".to_owned()),
             raw,
+        })]
+    );
+}
+
+#[test]
+fn mid_stream_aborted_or_errored_fast_reply_keeps_speed_and_doubles_cost_without_clearing_hold() {
+    for stop_reason in ["aborted", "error"] {
+        let mut adapter = started();
+        feed(&mut adapter, &[fast_mode_report(true, true)]);
+        let _ = adapter.drain_outputs();
+        send(&mut adapter, "cmd-1", prompt("go"));
+        feed(
+            &mut adapter,
+            &[
+                disposition("cmd-1", "started"),
+                agent_start(),
+                speed_report("standard"),
+                assistant_end_for(2, "anthropic", "claude-opus-5-5", "toolUse", 0.25, None),
+                speed_report("fast"),
+                assistant_end_for(
+                    3,
+                    "anthropic",
+                    "claude-opus-5-5",
+                    stop_reason,
+                    0.25,
+                    (stop_reason == "error").then_some("stream dropped"),
+                ),
+                settled(stop_reason == "aborted"),
+            ],
+        );
+        let emitted = events(&mut adapter);
+        // The completed standard reply set held_back; the aborted/errored fast reply must not clear it.
+        let held_back: Vec<_> = emitted
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ModelOptionsChanged { options } => Some(options.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            held_back,
+            [vec![ReportedModelOption {
+                option: fast_option(),
+                value: ModelOptionValue::Switch(false),
+                held_back: Some("the reply ran at standard speed".to_owned()),
+            }]],
+            "{stop_reason}"
+        );
+        // The billed mid-stream fast reply still doubles its cost and makes TurnUsage mixed.
+        let usage = emitted.iter().find_map(|event| match &event.kind {
+            EventKind::TurnUsage { cost, speed, .. } => Some((cost.clone(), speed.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            usage,
+            Some((
+                Some(Cost {
+                    // 0.25 (standard) + 0.25 * 2 (fast mid-stream) = 0.75
+                    nanos: 750_000_000,
+                    currency: "USD".to_owned(),
+                }),
+                Some("mixed".to_owned()),
+            )),
+            "{stop_reason}"
+        );
+    }
+}
+
+#[test]
+fn leaving_and_re_entering_an_eligible_model_clears_stale_held_back() {
+    let mut adapter = started();
+    feed(&mut adapter, &[fast_mode_report(true, true)]);
+    let _ = adapter.drain_outputs();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    feed(
+        &mut adapter,
+        &[
+            disposition("cmd-1", "started"),
+            agent_start(),
+            speed_report("standard"),
+            assistant_end_for(2, "anthropic", "claude-opus-5-5", "stop", 0.25, None),
+            settled(false),
+        ],
+    );
+    let _ = adapter.drain_outputs();
+
+    // Switching to an ineligible model drops fast mode and clears held_back.
+    feed(&mut adapter, &[fast_mode_report(false, true)]);
+    assert_eq!(
+        events(&mut adapter),
+        [event(EventKind::ModelOptionsChanged { options: vec![] })]
+    );
+
+    // Returning to an eligible model with --stead-fast still on reports Switch(true) unheld,
+    // so Steady can replace the process if the Thread no longer has fast chosen.
+    feed(&mut adapter, &[fast_mode_report(true, true)]);
+    assert_eq!(
+        events(&mut adapter),
+        [event(EventKind::ModelOptionsChanged {
+            options: vec![ReportedModelOption {
+                option: fast_option(),
+                value: ModelOptionValue::Switch(true),
+                held_back: None,
+            }],
         })]
     );
 }

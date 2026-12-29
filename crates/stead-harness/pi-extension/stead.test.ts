@@ -179,9 +179,6 @@ function start(
 		setFlag(name: string, value: boolean | string | undefined) {
 			flagValues.set(name, value);
 		},
-		setModel(model: ModelInfo | undefined) {
-			ctx.model = model;
-		},
 		emit,
 		emitResult,
 		setToolsAtTarget(names: string[]) {
@@ -731,7 +728,8 @@ test("reports each reply's real speed from Anthropic usage.speed", async () => {
 		await pi.emit("message_end", { message: { role: "assistant" } }),
 	).toEqual([]);
 
-	// Errored and aborted replies do not emit speed, and clear it for the next reply.
+	// Errored and aborted replies still emit their real speed (for billed mid-stream usage), and
+	// clear it for the next reply.
 	for (const stopReason of ["error", "aborted"]) {
 		await pi.emit("provider_stream_event", {
 			type: "provider_stream_event",
@@ -740,14 +738,14 @@ test("reports each reply's real speed from Anthropic usage.speed", async () => {
 			model: OPUS.id,
 			data: {
 				type: "message_start",
-				message: { usage: { speed: "standard" } },
+				message: { usage: { speed: "fast" } },
 			},
 		});
 		expect(
 			await pi.emit("message_end", {
 				message: { role: "assistant", stopReason },
 			}),
-		).toEqual([]);
+		).toEqual([{ type: "speed", speed: "fast" }]);
 		expect(
 			await pi.emit("message_end", {
 				message: { role: "assistant", stopReason: "stop" },

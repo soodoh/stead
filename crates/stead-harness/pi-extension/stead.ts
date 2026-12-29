@@ -153,9 +153,7 @@ export default function stead(pi: ExtensionAPI): void {
 			return;
 		}
 		if (isRecord(event.message) && event.message.role === "assistant") {
-			const stopReason = event.message.stopReason;
-			const completed = stopReason !== "error" && stopReason !== "aborted";
-			if (completed && replySpeed !== undefined) {
+			if (replySpeed !== undefined) {
 				report(ctx, { type: "speed", speed: replySpeed });
 			}
 			replySpeed = undefined;
