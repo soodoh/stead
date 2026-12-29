@@ -828,8 +828,16 @@ fn gate_ssh_clones(user_home: &Path, gate: &Path) -> PathBuf {
     log
 }
 
+fn read_diagnostic_file(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "<absent>".to_owned(),
+        Err(error) => format!("<unreadable: {error}>"),
+    }
+}
+
 struct CloneDiagnostics<'a> {
-    wait: &'a Cell<&'static str>,
+    wait: &'a Cell<Option<&'static str>>,
     gate: &'a Path,
     ssh_log: &'a Path,
 }
@@ -844,28 +852,18 @@ impl Drop for CloneDiagnostics<'_> {
             Ok(false) => "shut".to_owned(),
             Err(error) => format!("unknown ({error})"),
         };
-        eprintln!("clone diagnostic: wait={}", self.wait.get());
+        if let Some(wait) = self.wait.get() {
+            eprintln!("clone diagnostic: wait={wait}");
+        }
         eprintln!(
             "clone diagnostic: gate {} is {gate_state}",
             self.gate.display()
         );
-        match fs::read(self.ssh_log) {
-            Ok(bytes) => eprintln!(
-                "clone diagnostic: ssh log {}:\n{}",
-                self.ssh_log.display(),
-                String::from_utf8_lossy(&bytes)
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!(
-                    "clone diagnostic: ssh log {}: <absent>",
-                    self.ssh_log.display()
-                );
-            }
-            Err(error) => eprintln!(
-                "clone diagnostic: ssh log {}: <unreadable: {error}>",
-                self.ssh_log.display()
-            ),
-        }
+        eprintln!(
+            "clone diagnostic: ssh log {}:\n{}",
+            self.ssh_log.display(),
+            read_diagnostic_file(self.ssh_log)
+        );
         if let Some(dir) = self.ssh_log.parent()
             && let Some(prefix) = self.ssh_log.file_name().and_then(|name| name.to_str())
             && let Ok(entries) = fs::read_dir(dir)
@@ -883,12 +881,10 @@ impl Drop for CloneDiagnostics<'_> {
                 .collect();
             err_logs.sort();
             for path in err_logs {
-                let body = fs::read(&path)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_else(|error| format!("<unreadable: {error}>"));
                 eprintln!(
-                    "clone diagnostic: in-flight ssh stderr {}:\n{body}",
-                    path.display()
+                    "clone diagnostic: in-flight ssh stderr {}:\n{}",
+                    path.display(),
+                    read_diagnostic_file(&path)
                 );
             }
         }
@@ -904,13 +900,14 @@ fn a_slow_project_clone_leaves_its_connection_and_other_requests_running() {
     let home = Home::new();
     let ssh_log = gate_ssh_clones(&home.paths().config.parent().unwrap().join("user"), &gate);
     let _steady = home.start(options(&home));
-    let wait = Cell::new("connect client");
+    let wait = Cell::new(Some("connect client"));
     let _diagnostics = CloneDiagnostics {
         wait: &wait,
         gate: &gate,
         ssh_log: &ssh_log,
     };
     let (client, _) = home.connect();
+    wait.set(None);
     let body = RequestBody::ProjectClone {
         source: format!("elsewhere:{}", origin.display()),
         destination: Some(repos.path("cloned").to_str().unwrap().to_owned()),
@@ -923,29 +920,39 @@ fn a_slow_project_clone_leaves_its_connection_and_other_requests_running() {
     let cloning = client.request_with_client_request_id(body.clone(), Some(id));
 
     // The connection that asked for it still answers, and so do others.
-    wait.set("initial list_projects(client) while gate shut");
-    assert_eq!(list_projects(&client), []);
-    wait.set("connect other");
+    wait.set(Some("initial list_projects(client) while gate shut"));
+    let initial = list_projects(&client);
+    wait.set(None);
+    assert_eq!(initial, []);
+    wait.set(Some("connect other"));
     let (other, _) = home.connect();
-    wait.set("add_project(other, origin) while gate shut");
+    wait.set(Some("add_project(other, origin) while gate shut"));
     let added = add_project(&other, &origin, None);
-    wait.set("list_projects(client) after add_project while gate shut");
-    assert_eq!(list_projects(&client), std::slice::from_ref(&added));
+    wait.set(Some(
+        "list_projects(client) after add_project while gate shut",
+    ));
+    let after_add = list_projects(&client);
+    wait.set(None);
+    assert_eq!(after_add, std::slice::from_ref(&added));
 
     // A repeat after a lost connection waits for the same clone.
     let repeated = other.request_with_client_request_id(body, Some(id));
     fs::write(&gate, "").unwrap();
-    wait.set("outcome(client, cloning) after gate opened");
+    wait.set(Some("outcome(client, cloning) after gate opened"));
     let cloned = outcome(&client, cloning);
+    wait.set(None);
     let Outcome::Result(ResponseBody::ProjectCloned { project }) = &cloned else {
         panic!("expected ProjectCloned, got {cloned:?}");
     };
     assert_eq!(project.path, repos.path("cloned").to_str().unwrap());
-    wait.set("outcome(other, repeated) after gate opened");
-    assert_eq!(outcome(&other, repeated), cloned);
-    wait.set("final list_projects(client) after clone");
-    assert_eq!(list_projects(&client), [added, project.clone()]);
-    wait.set("post-wait assertions");
+    wait.set(Some("outcome(other, repeated) after gate opened"));
+    let repeated_outcome = outcome(&other, repeated);
+    wait.set(None);
+    assert_eq!(repeated_outcome, cloned);
+    wait.set(Some("final list_projects(client) after clone"));
+    let final_projects = list_projects(&client);
+    wait.set(None);
+    assert_eq!(final_projects, [added, project.clone()]);
     let mut names: Vec<_> = fs::read_dir(&repos.root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
