@@ -895,6 +895,15 @@ enum ObservedFeature {
     NestedPostHigherOrderRetriedPool,
     /// PR #857 R3-1: restarted `onEnd` with an in-flight direct host call preserving a held Pool ahead of a waiter.
     OnEndDirectHostCallHeldPool,
+    /// PR #888 R1: unchanged `Resume` replays an already-settled `onEnd` `within` Pool with an
+    /// in-flight direct host call concurrently with higher-order recorded `Step`/`within` calls
+    /// while preserving raw pre-`Resume` `settled_order`.
+    OnEndSettledPoolDirectHostCallReplay,
+    /// PR #888 R2-1: unchanged `Resume` replays an already-settled `onEnd` `within` Pool with an
+    /// in-flight direct host call while deferring an enclosed retry (inside a second ended
+    /// settled `onEnd` Pool), an unsettled `Pool` (`entered_order: None`), an elapsed `Sleep`, or
+    /// a retried `Step`.
+    OnEndSettledPoolDefersLiveAndRetriedCalls,
     /// PR #857 R4-1: restarting with an unawaited held inner Pool inside an already-settled outer Pool held by a peer.
     UnawaitedHeldInnerPoolRestart,
     /// PR #857 R5-1a: resuming an unawaited retried/unsettled `within`/`step`/`step.try` inside an
@@ -910,12 +919,14 @@ enum ObservedFeature {
 }
 
 impl ObservedFeature {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::EndedReplayingPoolRetry,
         Self::DroppedHeldPoolAfterCrash,
         Self::UncappedToConcurrencyUpgrade,
         Self::NestedPostHigherOrderRetriedPool,
         Self::OnEndDirectHostCallHeldPool,
+        Self::OnEndSettledPoolDirectHostCallReplay,
+        Self::OnEndSettledPoolDefersLiveAndRetriedCalls,
         Self::UnawaitedHeldInnerPoolRestart,
         Self::RetriedUnawaitedHandle,
         Self::CancelledQueuedReacquire,
@@ -1377,8 +1388,12 @@ struct ExecState {
     /// All active live execs: `exec_id -> (run_idx, call_tag)`.
     active_exec_runs: BTreeMap<u64, (usize, String)>,
     /// Active `onEnd` direct host calls (`step: None` / `open_top_level_host_calls` in
-    /// `engine.rs:2228-2233`): `exec_id -> run_idx`.
-    active_on_end_direct_execs: BTreeMap<u64, usize>,
+    /// `engine.rs:2228-2233`): `exec_id -> (run_idx, raw_enclosing_awaited_pools)`.
+    active_on_end_direct_execs: BTreeMap<u64, (usize, Vec<PoolId>)>,
+    /// `onEnd` non-direct `exec()` calls that launched while another `onEnd` direct host call
+    /// inside an enclosing `within` Pool was already in flight for the same Run:
+    /// `(run_idx, call_tag, enclosing_pools_of_active_direct_exec)`.
+    execs_launched_during_on_end_direct: Vec<(usize, String, Vec<PoolId>)>,
     /// Active live execs per awaited Pool: `pool -> (exec_id -> run_idx)`.
     active_awaited_pool_execs: BTreeMap<PoolId, BTreeMap<u64, usize>>,
     /// Active live execs per concurrency-capped workflow: `exec_id -> (run_idx, cap)`.
@@ -1398,6 +1413,7 @@ struct LiveExecInfo<'a> {
     run_idx: usize,
     call_tag: String,
     is_top_level_on_end_direct: bool,
+    enclosing_awaited_pools: &'a [PoolId],
     tracked_awaited_pools: &'a [PoolId],
     version_cap: Option<u32>,
     retrying_failed: u32,
@@ -1429,6 +1445,7 @@ impl ExecState {
             run_idx,
             call_tag,
             is_top_level_on_end_direct,
+            enclosing_awaited_pools,
             tracked_awaited_pools,
             version_cap,
             retrying_failed,
@@ -1449,7 +1466,20 @@ impl ExecState {
         }
         self.active_exec_runs.insert(exec_id, (run_idx, call_tag));
         if is_top_level_on_end_direct {
-            self.active_on_end_direct_execs.insert(exec_id, run_idx);
+            self.active_on_end_direct_execs
+                .insert(exec_id, (run_idx, enclosing_awaited_pools.to_vec()));
+        } else {
+            let active_direct_pools: Vec<PoolId> = self
+                .active_on_end_direct_execs
+                .values()
+                .filter(|(r, _)| *r == run_idx)
+                .flat_map(|(_, pools)| pools.iter().copied())
+                .collect();
+            if !active_direct_pools.is_empty() {
+                let tag = self.active_exec_runs[&exec_id].1.clone();
+                self.execs_launched_during_on_end_direct
+                    .push((run_idx, tag, active_direct_pools));
+            }
         }
         for &pool in tracked_awaited_pools {
             let active = self.active_awaited_pool_execs.entry(pool).or_default();
@@ -1495,6 +1525,7 @@ impl ExecState {
         self.pending.clear();
         self.active_exec_runs.clear();
         self.active_on_end_direct_execs.clear();
+        self.execs_launched_during_on_end_direct.clear();
         self.active_awaited_pool_execs.clear();
         self.active_concurrency_execs.clear();
         self.restarted_once = true;
@@ -1880,6 +1911,31 @@ struct WitnessTracker {
     /// Runs observed queued (`!held`) to reacquire a `Done` Pool behind a peer, to witness
     /// R5-1b cancellation on `PoolEnded`.
     queued_done_pool_reacquire: BTreeSet<(usize, PoolId)>,
+    /// Raw `(version_hash, settled.order, is_failed)` of permanently settled (`Done` or
+    /// `Failed { retry: false }`) `onEnd` `within` Pools immediately prior to an unchanged
+    /// `Resume`, so spurious re-settlement commits are caught without dense-rank compression.
+    unchanged_on_end_settled_pools: BTreeMap<(usize, String), (VersionHash, u64, bool)>,
+    /// `onEnd` `within` Pools that were unsettled with `entered_order: None` prior to an
+    /// unchanged `Resume`.
+    pre_resume_unentered_pools: BTreeSet<(usize, String)>,
+    /// `onEnd` `Sleep` calls that were unsettled (`settled: None`) prior to an unchanged `Resume`.
+    pre_resume_unsettled_sleeps: BTreeSet<(usize, String)>,
+    /// Non-Pool `onEnd` calls that were `Failed { retry: true }` prior to an unchanged `Resume`,
+    /// recording their raw pre-`Resume` `settled.order`.
+    pre_resume_retried_steps: BTreeMap<(usize, String), u64>,
+}
+
+impl WitnessTracker {
+    fn clear_unchanged_on_end_resume(&mut self, run_idx: usize) {
+        self.unchanged_on_end_settled_pools
+            .retain(|&(r, _), _| r != run_idx);
+        self.pre_resume_unentered_pools
+            .retain(|&(r, _)| r != run_idx);
+        self.pre_resume_unsettled_sleeps
+            .retain(|&(r, _)| r != run_idx);
+        self.pre_resume_retried_steps
+            .retain(|&(r, _), _| r != run_idx);
+    }
 }
 
 struct Runner<'a> {
@@ -1925,6 +1981,7 @@ impl<'a> Runner<'a> {
             pending: BTreeMap::new(),
             active_exec_runs: BTreeMap::new(),
             active_on_end_direct_execs: BTreeMap::new(),
+            execs_launched_during_on_end_direct: Vec::new(),
             active_awaited_pool_execs: BTreeMap::new(),
             active_concurrency_execs: BTreeMap::new(),
             resume_epoch: vec![0; scenario.runs.len()],
@@ -2260,6 +2317,7 @@ impl<'a> Runner<'a> {
                     let state = self.run_state(*run).await;
                     if matches!(state, Some(RunState::Running | RunState::Waiting)) {
                         self.snapshot_pre_upgrade_held_pools(*run).await;
+                        self.witness.clear_unchanged_on_end_resume(*run);
                         self.engine
                             .upgrade(&self.run_ids[*run])
                             .await
@@ -2276,6 +2334,7 @@ impl<'a> Runner<'a> {
             ScheduleOp::RepinAfterCrash { run, version } => {
                 if self.started[*run] {
                     self.snapshot_pre_upgrade_held_pools(*run).await;
+                    self.witness.clear_unchanged_on_end_resume(*run);
                     self.drop_live_engine();
                     let entry = self.compiled.folders[*version]
                         .entry("example.ts")
@@ -2308,7 +2367,7 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if matches!(state, Some(RunState::Paused | RunState::Held)) {
-                        self.snapshot_pre_resume_calls(*run).await;
+                        self.snapshot_pre_resume_calls(*run, true).await;
                         self.engine
                             .resume(&self.run_ids[*run])
                             .await
@@ -2328,7 +2387,8 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if matches!(state, Some(RunState::Paused | RunState::Held)) {
-                        self.snapshot_pre_resume_calls(*run).await;
+                        self.witness.clear_unchanged_on_end_resume(*run);
+                        self.snapshot_pre_resume_calls(*run, false).await;
                         self.engine
                             .resume_latest(&self.run_ids[*run])
                             .await
@@ -2479,7 +2539,7 @@ impl<'a> Runner<'a> {
             self.run_state(run_idx).await,
             Some(RunState::Paused | RunState::Held)
         ) {
-            self.snapshot_pre_resume_calls(run_idx).await;
+            self.snapshot_pre_resume_calls(run_idx, true).await;
             self.exec_state.borrow_mut().resume_epoch[run_idx] += 1;
             self.coverage.run_pause_resume += 1;
         }
@@ -2818,9 +2878,13 @@ impl<'a> Runner<'a> {
         }
     }
 
-    async fn snapshot_pre_resume_calls(&mut self, run_idx: usize) {
+    async fn snapshot_pre_resume_calls(&mut self, run_idx: usize, unchanged: bool) {
         let id = self.run_ids[run_idx].clone();
-        let calls = self.host.transact(move |tx| tx.calls(&id)).await.unwrap();
+        let (run_ver, calls) = self
+            .host
+            .transact(move |tx| Ok((tx.run(&id)?.map(|r| r.version), tx.calls(&id)?)))
+            .await
+            .unwrap();
         for call in calls {
             match &call.settled {
                 Some(settled) => match &settled.outcome {
@@ -2833,11 +2897,24 @@ impl<'a> Runner<'a> {
                                 .retried_pools
                                 .entry((run_idx, call.name))
                                 .or_insert(call.entered_order);
+                        } else if unchanged && call.on_end {
+                            self.witness
+                                .pre_resume_retried_steps
+                                .insert((run_idx, call.name), settled.order);
                         }
                     }
                     CallOutcome::Done { .. } | CallOutcome::Failed { retry: false, .. } => {
                         if call.kind == CallKind::Pool {
                             let is_failed = matches!(settled.outcome, CallOutcome::Failed { .. });
+                            if unchanged
+                                && call.on_end
+                                && let Some(ver) = &run_ver
+                            {
+                                self.witness
+                                    .unchanged_on_end_settled_pools
+                                    .entry((run_idx, call.name.clone()))
+                                    .or_insert((ver.clone(), settled.order, is_failed));
+                            }
                             self.witness
                                 .prior_pool_settled
                                 .insert((run_idx, call.name), (settled.order, is_failed));
@@ -2845,6 +2922,17 @@ impl<'a> Runner<'a> {
                     }
                 },
                 None => {
+                    if unchanged && call.on_end {
+                        if call.kind == CallKind::Pool && call.entered_order.is_none() {
+                            self.witness
+                                .pre_resume_unentered_pools
+                                .insert((run_idx, call.name.clone()));
+                        } else if call.kind == CallKind::Sleep {
+                            self.witness
+                                .pre_resume_unsettled_sleeps
+                                .insert((run_idx, call.name.clone()));
+                        }
+                    }
                     self.witness
                         .unsettled_on_resume
                         .insert((run_idx, call.name));
@@ -3010,14 +3098,23 @@ impl<'a> Runner<'a> {
             self.witness.uncapped_pool_holders.remove(&key);
         }
 
-        let (resume_epochs, active_exec_tags): (Vec<u32>, Vec<Vec<String>>) = {
+        let (resume_epochs, active_exec_tags, active_on_end_direct_pools): (
+            Vec<u32>,
+            Vec<Vec<String>>,
+            Vec<Vec<PoolId>>,
+        ) = {
             let st = self.exec_state.borrow();
             let mut by_run = vec![Vec::new(); self.scenario.runs.len()];
             for &(r, ref tag) in st.active_exec_runs.values() {
                 by_run[r].push(tag.clone());
             }
-            (st.resume_epoch.clone(), by_run)
+            let mut direct_pools = vec![Vec::new(); self.scenario.runs.len()];
+            for (r, pools) in st.active_on_end_direct_execs.values() {
+                direct_pools[*r].extend_from_slice(pools);
+            }
+            (st.resume_epoch.clone(), by_run, direct_pools)
         };
+        let now = self.host.now();
 
         // CancelledQueuedReacquire (R5-1b): track runs queued (`!held`) to reacquire a `Done` Pool
         // behind a peer, and observe when that queued place is cancelled while the peer still holds
@@ -3159,6 +3256,95 @@ impl<'a> Runner<'a> {
                             self.coverage
                                 .record_feature(ObservedFeature::EndedReplayingPoolRetry);
                         }
+                    }
+                }
+            }
+
+            // OnEndSettledPoolDirectHostCallReplay & OnEndSettledPoolDefersLiveAndRetriedCalls
+            // (PR #888 R1/R2-1): observe an in-flight `onEnd` direct host call inside an unchanged
+            // settled `onEnd` `within` Pool (not held) concurrently with higher-order recorded
+            // calls or deferred live/retried calls.
+            if resume_epochs[idx] > 0
+                && run.state == RunState::Running
+                && !active_on_end_direct_pools[idx].is_empty()
+            {
+                let replaying_settled_order = active_on_end_direct_pools[idx]
+                    .iter()
+                    .filter_map(|pid| {
+                        let name = pid.name();
+                        let (pre_ver, pre_order, _) = self
+                            .witness
+                            .unchanged_on_end_settled_pools
+                            .get(&(idx, name.to_owned()))?;
+                        if &run.version != pre_ver || run.upgrade_to.is_some() {
+                            return None;
+                        }
+                        if places.iter().any(|p| p.pool == name && p.held) {
+                            return None;
+                        }
+                        calls.iter().find_map(|c| {
+                            (c.on_end && c.kind == CallKind::Pool && c.name == name)
+                                .then_some(c.settled.as_ref()?.order)
+                                .filter(|&ord| ord == *pre_order)
+                        })
+                    })
+                    .min();
+                if let Some(outer_order) = replaying_settled_order {
+                    let has_higher_order_recorded = calls.iter().any(|c| {
+                        c.on_end
+                            && c.settled.as_ref().is_some_and(|s| {
+                                s.order > outer_order
+                                    && matches!(
+                                        s.outcome,
+                                        CallOutcome::Done { .. }
+                                            | CallOutcome::Failed { retry: false, .. }
+                                    )
+                            })
+                    });
+                    if has_higher_order_recorded {
+                        self.coverage
+                            .record_feature(ObservedFeature::OnEndSettledPoolDirectHostCallReplay);
+                    }
+                    let has_deferred_unentered_pool = calls.iter().any(|c| {
+                        c.on_end
+                            && c.kind == CallKind::Pool
+                            && c.entered_order.is_none()
+                            && c.settled.is_none()
+                            && self
+                                .witness
+                                .pre_resume_unentered_pools
+                                .contains(&(idx, c.name.clone()))
+                    });
+                    let has_deferred_elapsed_sleep = calls.iter().any(|c| {
+                        c.on_end
+                            && c.kind == CallKind::Sleep
+                            && c.settled.is_none()
+                            && c.due_at.is_some_and(|due| due <= now)
+                            && self
+                                .witness
+                                .pre_resume_unsettled_sleeps
+                                .contains(&(idx, c.name.clone()))
+                    });
+                    let has_deferred_retried_step = calls.iter().any(|c| {
+                        c.on_end
+                            && c.kind != CallKind::Pool
+                            && self
+                                .witness
+                                .pre_resume_retried_steps
+                                .get(&(idx, c.name.clone()))
+                                .is_some_and(|&pre_ord| pre_ord > outer_order)
+                            && c.settled.as_ref().is_some_and(|s| {
+                                matches!(s.outcome, CallOutcome::Failed { retry: true, .. })
+                            })
+                            && !active_exec_tags[idx].contains(&c.name)
+                    });
+                    if has_deferred_unentered_pool
+                        || has_deferred_elapsed_sleep
+                        || has_deferred_retried_step
+                    {
+                        self.coverage.record_feature(
+                            ObservedFeature::OnEndSettledPoolDefersLiveAndRetriedCalls,
+                        );
                     }
                 }
             }
@@ -3369,7 +3555,7 @@ impl<'a> Runner<'a> {
                     .borrow()
                     .active_on_end_direct_execs
                     .values()
-                    .any(|&r| r == idx);
+                    .any(|&(r, _)| r == idx);
                 if !has_live_on_end_direct {
                     let role = &self.scenario.runs[idx].role;
                     if let Some(ast) = self.compiled.role_ast.get(&(
@@ -3496,6 +3682,211 @@ impl<'a> Runner<'a> {
                 ),
             ));
         }
+        self.check_unchanged_on_end_pool_invariants(context, true)
+            .await?;
+        Ok(())
+    }
+
+    /// Verifies PR #888 R1/R2-1 invariants across unchanged `Resume`:
+    /// 1. Every permanently settled `onEnd` `within` Pool retains its raw pre-`Resume`
+    ///    `settled.order` (and outcome classification, unless a `fail_epochs` rule > 0 flips it)
+    ///    with zero spurious re-settlement commits masked by dense-rank compression.
+    /// 2. When `check_live_deferral` is true and a direct `onEnd` host call is currently in flight
+    ///    inside an unchanged settled `onEnd` `within` Pool (not held), non-enclosed unentered
+    ///    Pools stay `entered_order: None`, elapsed `Sleep`s stay unsettled, and higher-order
+    ///    retried `Step`s neither launch while the barrier is active nor settle before it clears.
+    async fn check_unchanged_on_end_pool_invariants(
+        &self,
+        context: &str,
+        check_live_deferral: bool,
+    ) -> Result<(), Violation> {
+        let (active_direct_pools, launched_during_direct, has_post_resume_fail_rule): (
+            BTreeMap<usize, Vec<PoolId>>,
+            Vec<(usize, String, Vec<PoolId>)>,
+            Vec<bool>,
+        ) = {
+            let mut st = self.exec_state.borrow_mut();
+            let mut direct: BTreeMap<usize, Vec<PoolId>> = BTreeMap::new();
+            for (r, pools) in st.active_on_end_direct_execs.values() {
+                direct.entry(*r).or_default().extend_from_slice(pools);
+            }
+            let launched = std::mem::take(&mut st.execs_launched_during_on_end_direct);
+            let fail_rules = st
+                .rules
+                .iter()
+                .map(|m| m.values().any(|r| r.fail_epochs.iter().any(|&e| e > 0)))
+                .collect();
+            (direct, launched, fail_rules)
+        };
+        if self.witness.unchanged_on_end_settled_pools.is_empty() {
+            return Ok(());
+        }
+        let now = self.host.now();
+        let mut by_run: BTreeMap<usize, Vec<(&str, &VersionHash, u64, bool)>> = BTreeMap::new();
+        for ((idx, pool_name), (pre_ver, pre_order, pre_failed)) in
+            &self.witness.unchanged_on_end_settled_pools
+        {
+            by_run.entry(*idx).or_default().push((
+                pool_name.as_str(),
+                pre_ver,
+                *pre_order,
+                *pre_failed,
+            ));
+        }
+
+        for (idx, pools) in by_run {
+            let id = self.run_ids[idx].clone();
+            let (run_opt, calls, places) = self
+                .host
+                .transact(move |tx| Ok((tx.run(&id)?, tx.calls(&id)?, tx.run_pool_places(&id)?)))
+                .await
+                .unwrap();
+            let Some(run) = run_opt else {
+                continue;
+            };
+            if run.upgrade_to.is_some() {
+                continue;
+            }
+            let mut unchanged_pool_orders: BTreeMap<&str, u64> = BTreeMap::new();
+            for &(pool_name, pre_ver, pre_order, pre_failed) in &pools {
+                if &run.version != pre_ver {
+                    continue;
+                }
+                let call = calls
+                    .iter()
+                    .find(|c| c.on_end && c.kind == CallKind::Pool && c.name == pool_name);
+                let Some(settled) = call.and_then(|c| c.settled.as_ref()) else {
+                    return Err(Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "ON-END REPLAY (Invariant 4) at {context}: settled onEnd Pool '{pool_name}' on Run '{}' lost its settled record across unchanged Resume (was order {pre_order})",
+                            run.id
+                        ),
+                    ));
+                };
+                let new_failed = matches!(settled.outcome, CallOutcome::Failed { .. });
+                let retried_now =
+                    matches!(settled.outcome, CallOutcome::Failed { retry: true, .. });
+                let flipped_by_rule =
+                    has_post_resume_fail_rule[idx] && (retried_now || new_failed != pre_failed);
+                if flipped_by_rule {
+                    continue;
+                }
+                if settled.order != pre_order || new_failed != pre_failed || retried_now {
+                    return Err(Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "ON-END REPLAY (Invariant 4) at {context}: unchanged settled onEnd Pool '{pool_name}' on Run '{}' re-settled across Resume: raw settled_order {pre_order} -> {}, failed {pre_failed} -> {new_failed} (outcome={:?})",
+                            run.id, settled.order, settled.outcome
+                        ),
+                    ));
+                }
+                unchanged_pool_orders.insert(pool_name, pre_order);
+            }
+
+            if !check_live_deferral {
+                continue;
+            }
+            for (l_idx, call_tag, direct_pools) in &launched_during_direct {
+                if *l_idx != idx {
+                    continue;
+                }
+                let Some(outer_order) = direct_pools
+                    .iter()
+                    .filter(|pid| !places.iter().any(|p| p.pool == pid.name() && p.held))
+                    .filter_map(|pid| unchanged_pool_orders.get(pid.name()).copied())
+                    .min()
+                else {
+                    continue;
+                };
+                if let Some(&pre_ord) = self
+                    .witness
+                    .pre_resume_retried_steps
+                    .get(&(idx, call_tag.clone()))
+                    && pre_ord > outer_order
+                {
+                    return Err(Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "ON-END BARRIER (Invariant 4) at {context}: retried onEnd Step '{call_tag}' (pre_order={pre_ord}) on Run '{}' launched while an in-flight direct host call held barrier {outer_order}",
+                            run.id
+                        ),
+                    ));
+                }
+            }
+            let Some(direct_pools) = active_direct_pools.get(&idx) else {
+                continue;
+            };
+            let barrier = direct_pools
+                .iter()
+                .filter(|pid| !places.iter().any(|p| p.pool == pid.name() && p.held))
+                .filter_map(|pid| unchanged_pool_orders.get(pid.name()).copied())
+                .min();
+            let Some(outer_order) = barrier else {
+                continue;
+            };
+            for call in &calls {
+                if !call.on_end {
+                    continue;
+                }
+                if call.kind == CallKind::Pool
+                    && self
+                        .witness
+                        .pre_resume_unentered_pools
+                        .contains(&(idx, call.name.clone()))
+                    && call.entered_order.is_some()
+                {
+                    return Err(Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "ON-END BARRIER (Invariant 4) at {context}: unsettled onEnd Pool '{}' on Run '{}' entered (entered_order={:?}) while an in-flight direct host call held barrier {outer_order}",
+                            call.name, run.id, call.entered_order
+                        ),
+                    ));
+                }
+                if call.kind == CallKind::Sleep
+                    && self
+                        .witness
+                        .pre_resume_unsettled_sleeps
+                        .contains(&(idx, call.name.clone()))
+                    && call.due_at.is_some_and(|due| due <= now)
+                    && call.settled.is_some()
+                {
+                    return Err(Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "ON-END BARRIER (Invariant 4) at {context}: elapsed onEnd Sleep '{}' on Run '{}' settled ({:?}) while an in-flight direct host call held barrier {outer_order}",
+                            call.name, run.id, call.settled
+                        ),
+                    ));
+                }
+                if call.kind != CallKind::Pool
+                    && let Some(&pre_ord) = self
+                        .witness
+                        .pre_resume_retried_steps
+                        .get(&(idx, call.name.clone()))
+                    && pre_ord > outer_order
+                {
+                    // Note: a parallel retried Step with no earlier prerequisite may legitimately
+                    // start in `next_retry()` before `outer` starts replaying (leaving it
+                    // `settled: None` in `Drive::ending`), so `launched_during_direct` checks
+                    // launches while the barrier is active, and here we ensure it never settles.
+                    let settled_prematurely = call.settled.as_ref().is_some_and(|s| {
+                        s.order != pre_ord
+                            || !matches!(s.outcome, CallOutcome::Failed { retry: true, .. })
+                    });
+                    if settled_prematurely {
+                        return Err(Violation::new(
+                            ViolationKind::RestartEquivalence,
+                            format!(
+                                "ON-END BARRIER (Invariant 4) at {context}: retried onEnd Step '{}' (pre_order={pre_ord}) on Run '{}' settled prematurely ({:?}) while an in-flight direct host call held barrier {outer_order}",
+                                call.name, run.id, call.settled
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3580,6 +3971,8 @@ impl<'a> Runner<'a> {
                 TimerTarget::Trigger { .. } => {}
             }
         }
+        self.check_unchanged_on_end_pool_invariants("post_settle", false)
+            .await?;
         Ok(())
     }
 }
@@ -3697,7 +4090,7 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
             let is_top_level_on_end_direct =
                 phase == ExecPhase::OnEnd && exec_kind == ExecKind::Direct;
             let tracked_awaited_pools = if must_hold_awaited {
-                awaited_pools
+                awaited_pools.clone()
             } else {
                 Vec::new()
             };
@@ -3715,6 +4108,7 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                 run_idx,
                 call_tag: call_tag.clone(),
                 is_top_level_on_end_direct,
+                enclosing_awaited_pools: &awaited_pools,
                 tracked_awaited_pools: &tracked_awaited_pools,
                 version_cap,
                 retrying_failed,
@@ -5261,10 +5655,13 @@ fn gen_upgrade_and_concurrency_scenario(seed: u64, bucket: usize) -> Scenario {
 }
 
 /// Suite 4: Parameterized generator over `onEnd` direct host calls + held Pools across restarts
-/// (R3-1), cancellations into `onEnd` under `concurrency`, and `Waiting -> Running` `onEnd` upgrades.
+/// (R3-1), cancellations into `onEnd` under `concurrency`, `Waiting -> Running` `onEnd` upgrades,
+/// and unchanged `Resume` replay of settled `onEnd` `within` Pools alongside gated direct host
+/// calls and concurrent recorded, live, and retried calls (PR #888 R1/R2-1).
 fn gen_on_end_scenario(seed: u64, bucket: usize) -> Scenario {
     let mut rng = Rng(seed);
-    match bucket % 3 {
+    let sub = bucket / 6;
+    match bucket % 6 {
         // 0: R3-1 — restart while direct `onEnd` exec (+ Store) stays gated ahead of a held Pool
         //    with a queued peer, both keeping and dropping the Pool on upgrade.
         0 => {
@@ -5428,7 +5825,7 @@ fn gen_on_end_scenario(seed: u64, bucket: usize) -> Scenario {
         }
         // 2: Upgrading a Waiting `onEnd` to a direct host call OR resuming a paused `onEnd` under
         //    Workflow `concurrency: 1`.
-        _ => {
+        2 => {
             let pool = rng.pick(&[PoolId::P0, PoolId::P1]);
             let hold_secs = rng.pick(&[120, 180]);
             let v0 = WorkflowVersion::new(
@@ -5494,6 +5891,571 @@ fn gen_on_end_scenario(seed: u64, bucket: usize) -> Scenario {
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
+            }
+        }
+        // 3: PR #888 R1 (a) — unchanged `Resume` with a gated `DirectExec` inside an
+        //    already-settled `onEnd` `within` Pool concurrently with recorded sibling/enclosed
+        //    `Step` and `within` calls (`Candidate::Call`, `PoolReplayStart`, `PoolLiveStart`,
+        //    and `PoolAcquiredStart`).
+        3 => {
+            let store_key = rng.chance(1, 2).then(|| "r1/direct/marker".to_owned());
+            let with_restart = rng.chance(1, 2);
+            match sub % 4 {
+                // `Candidate::Call`: enclosed higher-order settled `Step` (`late`).
+                0 => {
+                    let outer = rng.pick(&[PoolId::P0, PoolId::P1, PoolId::P2]);
+                    let v0 = WorkflowVersion::new(
+                        "v0",
+                        None,
+                        vec![],
+                        [(
+                            "r0".to_owned(),
+                            RoleProgram::on_end_only(vec![
+                                within_clock(
+                                    outer,
+                                    ClockHooks {
+                                        on_exit: true,
+                                        ..ClockHooks::default()
+                                    },
+                                    vec![
+                                        unawaited_step("late", StepKind::Step, false),
+                                        direct_exec("outer_direct", store_key),
+                                    ],
+                                ),
+                                await_h("late"),
+                                step_op("boom"),
+                            ]),
+                        )],
+                    );
+                    let mut ops = vec![
+                        ScheduleOp::StartRun { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "late")),
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::GateExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::Resume { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                    ];
+                    if with_restart {
+                        ops.push(ScheduleOp::Restart {
+                            reverse_reattach: rng.chance(1, 2),
+                        });
+                    }
+                    ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")));
+                    ops.push(ScheduleOp::PollAll { reverse: false });
+                    Scenario {
+                        seed,
+                        suite: "on_end_direct_host_calls",
+                        versions: vec![v0],
+                        runs: run_plans(
+                            1,
+                            [(0, BTreeMap::from([("boom".to_owned(), fail_epoch(0))]))],
+                        ),
+                        initial_gates: BTreeSet::from([GateKey::new(0, "late")]),
+                        ops,
+                        allow_held_end: false,
+                        compare_without_restarts: true,
+                    }
+                }
+                // `Candidate::PoolReplayStart`: enclosed higher-order settled `within(inner)`.
+                1 => {
+                    let (outer, inner) =
+                        rng.pick(&[(PoolId::P0, PoolId::P1), (PoolId::P2, PoolId::P0)]);
+                    let v0 = WorkflowVersion::new(
+                        "v0",
+                        None,
+                        vec![],
+                        [
+                            (
+                                "r0".to_owned(),
+                                RoleProgram::on_end_only(vec![
+                                    within_clock(
+                                        outer,
+                                        ClockHooks {
+                                            on_exit: true,
+                                            ..ClockHooks::default()
+                                        },
+                                        vec![
+                                            within_unawaited(
+                                                inner,
+                                                false,
+                                                vec![step_op("inner_s")],
+                                            ),
+                                            direct_exec("outer_direct", store_key),
+                                        ],
+                                    ),
+                                    await_h(inner.name()),
+                                    step_op("boom"),
+                                ]),
+                            ),
+                            (
+                                "r1".to_owned(),
+                                RoleProgram::on_end_only(vec![within_op(
+                                    inner,
+                                    vec![step_op("hold_inner")],
+                                )]),
+                            ),
+                        ],
+                    );
+                    let mut ops = vec![
+                        ScheduleOp::StartRun { run: 1 },
+                        ScheduleOp::PollRun { run: 1 },
+                        ScheduleOp::StartRun { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(1, "hold_inner")),
+                        ScheduleOp::PollRun { run: 1 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::GateExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::Resume { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                    ];
+                    if with_restart {
+                        ops.push(ScheduleOp::Restart {
+                            reverse_reattach: rng.chance(1, 2),
+                        });
+                    }
+                    ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")));
+                    ops.push(ScheduleOp::PollAll { reverse: false });
+                    Scenario {
+                        seed,
+                        suite: "on_end_direct_host_calls",
+                        versions: vec![v0],
+                        runs: run_plans(
+                            2,
+                            [(0, BTreeMap::from([("boom".to_owned(), fail_epoch(0))]))],
+                        ),
+                        initial_gates: BTreeSet::from([GateKey::new(1, "hold_inner")]),
+                        ops,
+                        allow_held_end: false,
+                        compare_without_restarts: true,
+                    }
+                }
+                // `Candidate::PoolLiveStart`: non-enclosed sibling `within(sib_pool)` held
+                // unsettled across `Restart` and retried across unchanged `Resume`.
+                2 => {
+                    let (outer, sib_pool) =
+                        rng.pick(&[(PoolId::P0, PoolId::P1), (PoolId::P1, PoolId::P0)]);
+                    let v0 = WorkflowVersion::new(
+                        "v0",
+                        None,
+                        vec![],
+                        [
+                            (
+                                "r0".to_owned(),
+                                RoleProgram::on_end_only(vec![Op::Parallel {
+                                    branches: vec![
+                                        vec![within_op(
+                                            outer,
+                                            vec![direct_exec("outer_direct", store_key)],
+                                        )],
+                                        vec![within_op(
+                                            sib_pool,
+                                            vec![
+                                                direct_exec("sib_direct", None),
+                                                step_op("sib_work"),
+                                            ],
+                                        )],
+                                    ],
+                                }]),
+                            ),
+                            (
+                                "r1".to_owned(),
+                                RoleProgram::on_end_only(vec![within_op(
+                                    sib_pool,
+                                    vec![step_op("hold_sib")],
+                                )]),
+                            ),
+                        ],
+                    );
+                    let ops = vec![
+                        ScheduleOp::StartRun { run: 1 },
+                        ScheduleOp::PollRun { run: 1 },
+                        ScheduleOp::StartRun { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(1, "hold_sib")),
+                        ScheduleOp::PollRun { run: 1 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::GateExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::Restart {
+                            reverse_reattach: rng.chance(1, 2),
+                        },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "sib_direct")),
+                        ScheduleOp::PollAll { reverse: false },
+                        ScheduleOp::GateExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::Resume { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::PollAll { reverse: false },
+                    ];
+                    Scenario {
+                        seed,
+                        suite: "on_end_direct_host_calls",
+                        versions: vec![v0],
+                        runs: run_plans(
+                            2,
+                            [(0, BTreeMap::from([("sib_work".to_owned(), fail_epoch(0))]))],
+                        ),
+                        initial_gates: BTreeSet::from([
+                            GateKey::new(1, "hold_sib"),
+                            GateKey::new(0, "sib_direct"),
+                        ]),
+                        ops,
+                        allow_held_end: false,
+                        compare_without_restarts: true,
+                    }
+                }
+                // `Candidate::PoolAcquiredStart`: waiting sibling `within(sib_pool)` with
+                // `entered_order > outer.settled.order` acquires in `poll_waiting_pools` while
+                // `outer_direct` is still in flight on unchanged `Resume`.
+                _ => {
+                    let (outer, sib_pool) =
+                        rng.pick(&[(PoolId::P0, PoolId::P1), (PoolId::P2, PoolId::P1)]);
+                    let v0 = WorkflowVersion::new(
+                        "v0",
+                        None,
+                        vec![],
+                        [
+                            (
+                                "r0".to_owned(),
+                                RoleProgram::on_end_only(vec![Op::Parallel {
+                                    branches: vec![
+                                        vec![within_op(
+                                            outer,
+                                            vec![direct_exec("outer_direct", store_key)],
+                                        )],
+                                        vec![within_op(sib_pool, vec![step_op("sib_work")])],
+                                    ],
+                                }]),
+                            ),
+                            (
+                                "r1".to_owned(),
+                                RoleProgram::on_end_only(vec![within_op(
+                                    sib_pool,
+                                    vec![step_op("hold_sib")],
+                                )]),
+                            ),
+                            (
+                                "r2".to_owned(),
+                                RoleProgram::on_end_only(vec![within_op(
+                                    sib_pool,
+                                    vec![step_op("hold_sib2")],
+                                )]),
+                            ),
+                        ],
+                    );
+                    let ops = vec![
+                        ScheduleOp::StartRun { run: 1 },
+                        ScheduleOp::PollRun { run: 1 },
+                        ScheduleOp::StartRun { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(1, "hold_sib")),
+                        ScheduleOp::PollRun { run: 1 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "sib_work")),
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::GateExec(GateKey::new(2, "hold_sib2")),
+                        ScheduleOp::StartRun { run: 2 },
+                        ScheduleOp::PollRun { run: 2 },
+                        ScheduleOp::GateExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::Resume { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(2, "hold_sib2")),
+                        ScheduleOp::PollRun { run: 2 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::PollAll { reverse: false },
+                    ];
+                    Scenario {
+                        seed,
+                        suite: "on_end_direct_host_calls",
+                        versions: vec![v0],
+                        runs: run_plans(
+                            3,
+                            [(0, BTreeMap::from([("sib_work".to_owned(), fail_epoch(0))]))],
+                        ),
+                        initial_gates: BTreeSet::from([
+                            GateKey::new(1, "hold_sib"),
+                            GateKey::new(0, "sib_work"),
+                        ]),
+                        ops,
+                        allow_held_end: false,
+                        compare_without_restarts: true,
+                    }
+                }
+            }
+        }
+        // 4: PR #888 R1 `Candidate::PoolEnd` + R2-1 (b) — unchanged `Resume` with a gated
+        //    `DirectExec` inside settled `outer1` while a second settled `onEnd` `within` Pool
+        //    (`outer2`) finishes first into `Replaying { ended: true }` with an enclosed retry
+        //    (`late`).
+        4 => {
+            let (outer1, outer2) = rng.pick(&[
+                (PoolId::P0, PoolId::P1),
+                (PoolId::P1, PoolId::P2),
+                (PoolId::P2, PoolId::P3),
+            ]);
+            let store_key = rng.chance(1, 2).then(|| "r1/outer1/marker".to_owned());
+            let with_restart = sub % 2 == 1;
+            let v0 = WorkflowVersion::new(
+                "v0",
+                None,
+                vec![],
+                [(
+                    "r0".to_owned(),
+                    RoleProgram::on_end_only(vec![
+                        Op::Parallel {
+                            branches: vec![
+                                vec![within_op(
+                                    outer1,
+                                    vec![direct_exec("outer1_direct", store_key)],
+                                )],
+                                vec![
+                                    within_clock(
+                                        outer2,
+                                        ClockHooks {
+                                            on_exit: true,
+                                            ..ClockHooks::default()
+                                        },
+                                        vec![
+                                            unawaited_step("late", StepKind::Step, false),
+                                            direct_exec("outer2_direct", None),
+                                        ],
+                                    ),
+                                    step_op("before_late"),
+                                ],
+                            ],
+                        },
+                        await_h("late"),
+                    ]),
+                )],
+            );
+            let mut ops = vec![
+                ScheduleOp::StartRun { run: 0 },
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "outer2_direct")),
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "late")),
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::GateExec(GateKey::new(0, "outer1_direct")),
+                ScheduleOp::Resume { run: 0 },
+                ScheduleOp::PollRun { run: 0 },
+            ];
+            if with_restart {
+                ops.push(ScheduleOp::Restart {
+                    reverse_reattach: rng.chance(1, 2),
+                });
+            }
+            ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "outer1_direct")));
+            ops.push(ScheduleOp::PollAll { reverse: false });
+            Scenario {
+                seed,
+                suite: "on_end_direct_host_calls",
+                versions: vec![v0],
+                runs: run_plans(
+                    1,
+                    [(0, BTreeMap::from([("late".to_owned(), fail_epoch(0))]))],
+                ),
+                initial_gates: BTreeSet::from([
+                    GateKey::new(0, "outer2_direct"),
+                    GateKey::new(0, "late"),
+                ]),
+                ops,
+                allow_held_end: false,
+                compare_without_restarts: true,
+            }
+        }
+        // 5: PR #888 R2-1 (c) — unchanged `Resume` with a gated `DirectExec` inside an
+        //    already-settled `onEnd` `within` Pool concurrently with:
+        //    (0) a non-enclosed unsettled `Pool` (`entered_order: None`),
+        //    (1) an elapsed `Sleep`, and
+        //    (2) a retried `Step` queued behind an earlier replayed `Step`.
+        _ => {
+            let store_key = rng.chance(1, 2).then(|| "r21/direct/marker".to_owned());
+            let with_restart = rng.chance(1, 2);
+            match sub % 3 {
+                // Non-enclosed unsettled `Pool` (`entered_order: None`).
+                0 => {
+                    let (outer, sib_pool) =
+                        rng.pick(&[(PoolId::P0, PoolId::P1), (PoolId::P2, PoolId::P0)]);
+                    let v0 = WorkflowVersion::new(
+                        "v0",
+                        None,
+                        vec![],
+                        [
+                            (
+                                "r0".to_owned(),
+                                RoleProgram::on_end_only(vec![Op::Parallel {
+                                    branches: vec![
+                                        vec![
+                                            within_op(
+                                                outer,
+                                                vec![direct_exec("outer_direct", store_key)],
+                                            ),
+                                            step_op("boom"),
+                                        ],
+                                        vec![within_op(sib_pool, vec![step_op("sib_work")])],
+                                    ],
+                                }]),
+                            ),
+                            (
+                                "r1".to_owned(),
+                                RoleProgram::on_end_only(vec![within_op(
+                                    sib_pool,
+                                    vec![step_op("hold_sib")],
+                                )]),
+                            ),
+                        ],
+                    );
+                    let mut ops = vec![
+                        ScheduleOp::StartRun { run: 1 },
+                        ScheduleOp::PollRun { run: 1 },
+                        ScheduleOp::StartRun { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "boom")),
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(1, "hold_sib")),
+                        ScheduleOp::PollRun { run: 1 },
+                        ScheduleOp::GateExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::Resume { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                    ];
+                    if with_restart {
+                        ops.push(ScheduleOp::Restart {
+                            reverse_reattach: rng.chance(1, 2),
+                        });
+                    }
+                    ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")));
+                    ops.push(ScheduleOp::PollAll { reverse: false });
+                    Scenario {
+                        seed,
+                        suite: "on_end_direct_host_calls",
+                        versions: vec![v0],
+                        runs: run_plans(
+                            2,
+                            [(0, BTreeMap::from([("boom".to_owned(), fail_epoch(0))]))],
+                        ),
+                        initial_gates: BTreeSet::from([
+                            GateKey::new(1, "hold_sib"),
+                            GateKey::new(0, "boom"),
+                        ]),
+                        ops,
+                        allow_held_end: false,
+                        compare_without_restarts: true,
+                    }
+                }
+                // Non-enclosed elapsed `Sleep` (`due_at <= now` on unchanged `Resume`).
+                1 => {
+                    let outer = rng.pick(&[PoolId::P0, PoolId::P1, PoolId::P2]);
+                    let sleep_secs = rng.pick(&[60, 90]);
+                    let v0 = WorkflowVersion::new(
+                        "v0",
+                        None,
+                        vec![],
+                        [(
+                            "r0".to_owned(),
+                            RoleProgram::on_end_only(vec![Op::Parallel {
+                                branches: vec![
+                                    vec![
+                                        within_op(
+                                            outer,
+                                            vec![direct_exec("outer_direct", store_key)],
+                                        ),
+                                        step_op("boom"),
+                                    ],
+                                    vec![sleep_op("nap", sleep_secs)],
+                                ],
+                            }]),
+                        )],
+                    );
+                    let mut ops = vec![
+                        ScheduleOp::StartRun { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "boom")),
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::Advance {
+                            secs: (sleep_secs + 60) as u64,
+                        },
+                        ScheduleOp::GateExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::Resume { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                    ];
+                    if with_restart {
+                        ops.push(ScheduleOp::Restart {
+                            reverse_reattach: rng.chance(1, 2),
+                        });
+                    }
+                    ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")));
+                    ops.push(ScheduleOp::PollAll { reverse: false });
+                    Scenario {
+                        seed,
+                        suite: "on_end_direct_host_calls",
+                        versions: vec![v0],
+                        runs: run_plans(
+                            1,
+                            [(0, BTreeMap::from([("boom".to_owned(), fail_epoch(0))]))],
+                        ),
+                        initial_gates: BTreeSet::from([GateKey::new(0, "boom")]),
+                        ops,
+                        allow_held_end: false,
+                        compare_without_restarts: true,
+                    }
+                }
+                // Non-enclosed retried `Step` queued behind an earlier replayed `Step`.
+                _ => {
+                    let outer = rng.pick(&[PoolId::P0, PoolId::P1, PoolId::P2]);
+                    let v0 = WorkflowVersion::new(
+                        "v0",
+                        None,
+                        vec![],
+                        [(
+                            "r0".to_owned(),
+                            RoleProgram::on_end_only(vec![Op::Parallel {
+                                branches: vec![
+                                    vec![within_op(
+                                        outer,
+                                        vec![direct_exec("outer_direct", store_key)],
+                                    )],
+                                    vec![seen_step("s0"), seen_step("late_step")],
+                                ],
+                            }]),
+                        )],
+                    );
+                    let mut ops = vec![
+                        ScheduleOp::StartRun { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::ReleaseExec(GateKey::new(0, "late_step")),
+                        ScheduleOp::PollRun { run: 0 },
+                        ScheduleOp::GateExec(GateKey::new(0, "outer_direct")),
+                        ScheduleOp::Resume { run: 0 },
+                        ScheduleOp::PollRun { run: 0 },
+                    ];
+                    if with_restart {
+                        ops.push(ScheduleOp::Restart {
+                            reverse_reattach: rng.chance(1, 2),
+                        });
+                    }
+                    ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")));
+                    ops.push(ScheduleOp::PollAll { reverse: false });
+                    Scenario {
+                        seed,
+                        suite: "on_end_direct_host_calls",
+                        versions: vec![v0],
+                        runs: run_plans(
+                            1,
+                            [(0, BTreeMap::from([("late_step".to_owned(), fail_epoch(0))]))],
+                        ),
+                        initial_gates: BTreeSet::from([
+                            GateKey::new(0, "outer_direct"),
+                            GateKey::new(0, "late_step"),
+                        ]),
+                        ops,
+                        allow_held_end: false,
+                        compare_without_restarts: true,
+                    }
+                }
             }
         }
     }
@@ -6305,7 +7267,7 @@ fn suite_upgrade_and_concurrency() -> Vec<Scenario> {
 
 fn suite_on_end() -> Vec<Scenario> {
     let mut rng = Rng(0x8750_0004);
-    (0..15)
+    (0..30)
         .map(|i| gen_on_end_scenario(rng.derive(), i))
         .collect()
 }
@@ -6402,7 +7364,11 @@ const SUITE_UPGRADE_FEATURES: &[ObservedFeature] = &[
     ObservedFeature::ReacquiringPoolReplayOrder,
 ];
 
-const SUITE_ON_END_FEATURES: &[ObservedFeature] = &[ObservedFeature::OnEndDirectHostCallHeldPool];
+const SUITE_ON_END_FEATURES: &[ObservedFeature] = &[
+    ObservedFeature::OnEndDirectHostCallHeldPool,
+    ObservedFeature::OnEndSettledPoolDirectHostCallReplay,
+    ObservedFeature::OnEndSettledPoolDefersLiveAndRetriedCalls,
+];
 
 const SUITE_RETRIED_FEATURES: &[ObservedFeature] = &[
     ObservedFeature::NestedPostHigherOrderRetriedPool,
