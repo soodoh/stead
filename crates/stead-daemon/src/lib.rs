@@ -17,6 +17,7 @@
 //! - [`terminals`]: Terminals, PTY holders, sizing, palette propagation and Restart;
 //! - [`view_activity`]: in-memory tracking of open Views across connected clients;
 //! - [`worktrees`]: where new Threads work, and making, setting up and naming Worktrees;
+//! - [`checkpoints`]: hidden git-ref checkpoints, safe file Rewind, cleanup and unified diffs;
 //! - [`git_status`]: live git status Environment index records and fetch-while-viewed;
 //! - [`forge`]: GitHub: the pull requests and issues that Threads are linked to;
 //! - [`projects`]: Projects, git repository resolution and remote URLs;
@@ -40,6 +41,7 @@
 #![deny(missing_docs)]
 
 pub mod build;
+pub mod checkpoints;
 pub mod connections;
 pub mod database;
 pub mod forge;
@@ -75,3 +77,17 @@ pub mod usage_limits;
 pub mod view_activity;
 pub mod web;
 pub mod worktrees;
+
+/// Multiplexer environment variables stripped from processes Steady launches (ADR 0004), so a
+/// child never mistakes itself for a pane in the user's outer multiplexer.
+pub(crate) const MULTIPLEXER_ENV_VARS: &[&str] = &[
+    "TMUX",
+    "TMUX_PANE",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SOCKET_PATH",
+    "STY",
+];

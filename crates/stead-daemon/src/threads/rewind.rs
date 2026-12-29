@@ -1,15 +1,22 @@
-//! Conversation Rewind: takes a Thread's conversation back to an earlier item without deleting
-//! history from its log.
+//! Thread Rewind: takes a Thread's conversation (and optionally its working-tree files) back to
+//! an earlier item without deleting history from its log.
 //!
 //! Writes an [`ItemKind::Rewind`] marker and one [`Patch::MarkRewound`] for every kept item after
 //! the target (never overwriting earlier `rewound_by` ids and never marking the marker itself).
 //! Then rewinds the Harness natively via `rewind_to(anchor)` (or Claude's `pending_rewind`) when
 //! supported, or falls back to a [`HandoffReason::Rewind`] Handoff of the kept log otherwise.
+//!
+//! When `mode` is [`RewindMode::FilesToo`], [`rewind_with_files`] enforces ADR 0008 safety before
+//! touching disk: refuses when another live Thread shares the workspace, writes a `pre-rewind`
+//! safety ref before modifying files, and restores from `pre-rewind` on any git or commit failure.
+
+use std::path::Path;
 
 use stead_harness::catalogue::Protocol;
 use stead_harness::{Anchor, AnchorKind, Capability, Command, CommandBody};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, Outcome, ResponseBody, RewindMode};
+use stead_protocol::server::DedupeKey;
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{
     EntryBody, HandoffReason, Item, ItemId, ItemKind, Patch, RewindId, ThreadId,
@@ -18,15 +25,20 @@ use stead_protocol::thread_log::{
 use super::fork::resolve_anchor;
 use super::stead_messages::forget_interrupted_turn;
 use super::{add_item, fresh_command_id, fresh_id, index, leave_session, refuse, unknown_thread};
+use crate::checkpoints::{self, git as checkpoint_git};
+use crate::connections::Clock;
 use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
 use crate::database::thread_log::{self, NewEntry};
-use crate::database::{WriteTx, outbox, threads};
+use crate::database::{Database, WriteTx, dedupe, outbox, threads};
 use crate::harnesses::adapter::{self, HarnessAdapter};
-use crate::harnesses::can_resume;
+use crate::harnesses::{can_resume, catch_up};
 use crate::mapper::MappingState;
-use crate::profile::Profiles;
+use crate::profile::{ProfileSource, Profiles};
+use crate::upgrade::Upgrader;
 
-/// Answers a `thread_rewind` request.
+/// Answers a `thread_rewind` request inside a database transaction (`RewindMode::ConversationOnly`).
+/// File-inclusive Rewind (`RewindMode::FilesToo`) runs git outside SQLite through
+/// [`rewind_with_files`].
 pub fn rewind(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -38,42 +50,279 @@ pub fn rewind(
     if mode != RewindMode::ConversationOnly {
         return Ok(refuse(
             ErrorCode::UnsupportedOption,
-            "this Steady only supports conversation_only rewind",
+            "file-inclusive rewind must run through Steady's workspace handler",
         ));
     }
-    let Some(thread) = threads::get(tx, thread_id)? else {
-        return Ok(unknown_thread());
+    apply_conversation_rewind(tx, thread_id, target_item_id, profiles, now)
+}
+
+/// Answers a `thread_rewind` request with [`RewindMode::FilesToo`] outside the SQLite write lock:
+/// validates workspace exclusivity and checkpoint availability, writes a `pre-rewind` safety ref,
+/// restores the target checkpoint (`start` for a Turn's user message, `end` for any later item),
+/// and commits the conversation Rewind—rolling back from `pre-rewind` on any failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "file rewind coordinates database, clock, profiles, dedupe, and upgrade hold-off"
+)]
+pub fn rewind_with_files(
+    database: &Database,
+    thread_id: &ThreadId,
+    target_item_id: &ItemId,
+    key: DedupeKey,
+    profiles: &ProfileSource,
+    clock: &Clock,
+    upgrader: &Upgrader,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    // Hold off upgrades for the whole file restore + DB commit so `git` is never cut short;
+    // pass `None` to inner git helpers so `hold_off()` is never nested on this thread.
+    let _holding_off = upgrader.hold_off();
+    let _file_lock = checkpoints::lock_file_rewind();
+
+    if let Some(recorded) = database.write(move |tx| dedupe::current(tx, &key, now))? {
+        return Ok(recorded);
+    }
+
+    catch_up::check_thread(database, profiles, clock, thread_id)?;
+
+    // Read all SQLite preflight state in one short read transaction without spawning `git`.
+    let db_preflight = database.read(|connection| {
+        let validated = match validate_rewind_target(connection, thread_id, target_item_id)? {
+            Ok(validated) => validated,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let own_worktree_id = threads::worktree_id(connection, thread_id)?;
+        let other_workspaces = threads::live_other_workspaces(connection, thread_id)?;
+        let target_ref = checkpoints::resolve_rewind_checkpoint(
+            connection,
+            thread_id,
+            validated.items.as_slice(),
+            validated.target_pos,
+        )?;
+        Ok(Ok((
+            validated.thread.cwd,
+            own_worktree_id,
+            other_workspaces,
+            target_ref,
+        )))
+    })?;
+
+    let (cwd, own_worktree_id, other_workspaces, target_ref) = match db_preflight {
+        Ok(ready) => ready,
+        Err(refusal) => return record_dedupe(database, key, now, refusal),
     };
-    let mapping = harness_sessions::mapping(tx, thread_id)?;
+
+    // Perform git inspection outside SQLite so no WAL reader connection is held across `git`.
+    let work_tree = match checkpoint_git::resolve_work_tree(Path::new(&cwd), None) {
+        Ok(Some(wt)) => wt,
+        Ok(None) => {
+            return record_dedupe(
+                database,
+                key,
+                now,
+                refuse(
+                    ErrorCode::NotAGitRepository,
+                    "cannot rewind files: the Thread's directory isn't inside a git repository",
+                ),
+            );
+        }
+        Err(error) => {
+            return record_dedupe(database, key, now, refuse(ErrorCode::RewindFailed, &error));
+        }
+    };
+    let safe_others = match checkpoints::check_exclusive_workspace_candidates(
+        own_worktree_id,
+        &other_workspaces,
+        &work_tree,
+        None,
+    ) {
+        Ok(safe) => safe,
+        Err(_) => {
+            return record_dedupe(
+                database,
+                key,
+                now,
+                refuse(
+                    ErrorCode::WorkspaceShared,
+                    "cannot rewind files while another live Thread shares this workspace",
+                ),
+            );
+        }
+    };
+    let Some(target_ref) = target_ref else {
+        return record_dedupe(
+            database,
+            key,
+            now,
+            refuse(
+                ErrorCode::CheckpointUnavailable,
+                "there is no git checkpoint to restore for that item",
+            ),
+        );
+    };
+    match checkpoint_git::ref_commit(&work_tree.top_level, target_ref.as_str(), None) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return record_dedupe(
+                database,
+                key,
+                now,
+                refuse(
+                    ErrorCode::CheckpointUnavailable,
+                    "the checkpoint ref for that item is no longer in git",
+                ),
+            );
+        }
+        Err(error) => {
+            return record_dedupe(database, key, now, refuse(ErrorCode::RewindFailed, &error));
+        }
+    }
+
+    let applied = match checkpoint_git::restore_checkpoint(
+        &work_tree.top_level,
+        thread_id,
+        target_ref.as_str(),
+        None,
+    ) {
+        Ok(applied) => applied,
+        Err(checkpoint_git::RestoreError::MissingCheckpoint(reason)) => {
+            return record_dedupe(
+                database,
+                key,
+                now,
+                refuse(ErrorCode::CheckpointUnavailable, &reason),
+            );
+        }
+        Err(error) => {
+            return record_dedupe(
+                database,
+                key,
+                now,
+                refuse(ErrorCode::RewindFailed, &error.to_string()),
+            );
+        }
+    };
+
+    let current_profiles = profiles.current();
+    let thread_id_owned = thread_id.clone();
+    let target_item_owned = target_item_id.clone();
+    let wt_for_tx = work_tree.clone();
+    let committed = database.write(move |tx| {
+        dedupe::once(tx, &key, now, |tx| {
+            if checkpoints::has_new_workspace_sharer(
+                tx,
+                &thread_id_owned,
+                &wt_for_tx,
+                &safe_others,
+            )? {
+                return Ok(refuse(
+                    ErrorCode::WorkspaceShared,
+                    "cannot rewind files while another live Thread shares this workspace",
+                ));
+            }
+            apply_conversation_rewind(
+                tx,
+                &thread_id_owned,
+                &target_item_owned,
+                &current_profiles,
+                now,
+            )
+        })
+    });
+
+    if !matches!(
+        committed,
+        Ok(Outcome::Result(ResponseBody::ThreadRewound { .. }))
+    ) && let Err(rollback_error) = applied.rollback(None)
+    {
+        tracing::error!(
+            %thread_id,
+            pre_rewind_ref = %applied.pre_rewind_ref(),
+            %rollback_error,
+            "cannot roll back workspace after file rewind commit did not succeed"
+        );
+    }
+
+    committed
+}
+
+fn record_dedupe(
+    database: &Database,
+    key: DedupeKey,
+    now: Timestamp,
+    outcome: Outcome,
+) -> rusqlite::Result<Outcome> {
+    database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
+}
+
+struct ValidatedRewindTarget {
+    thread: Thread,
+    items: stead_protocol::thread_log::Items,
+    target_pos: usize,
+}
+
+fn validate_rewind_target(
+    connection: &rusqlite::Connection,
+    thread_id: &ThreadId,
+    target_item_id: &ItemId,
+) -> rusqlite::Result<Result<ValidatedRewindTarget, Outcome>> {
+    let Some(thread) = threads::get(connection, thread_id)? else {
+        return Ok(Err(unknown_thread()));
+    };
+    let mapping = harness_sessions::mapping(connection, thread_id)?;
     if mapping.is_working_visible() || mapping.has_open_requests() {
-        return Ok(refuse(
+        return Ok(Err(refuse(
             ErrorCode::ThreadWorking,
             "the Thread is working; interrupt it or wait for it first",
-        ));
+        )));
     }
-    let Some((_, items)) = thread_log::snapshot(tx, thread_id)? else {
-        return Ok(unknown_thread());
+    let Some((_, items)) = thread_log::snapshot(connection, thread_id)? else {
+        return Ok(Err(unknown_thread()));
     };
     let slice = items.as_slice();
     let Some(target_pos) = slice.iter().position(|item| item.id == *target_item_id) else {
-        return Ok(refuse(
+        return Ok(Err(refuse(
             ErrorCode::UnknownItem,
             "there is no such item in the Thread log",
-        ));
+        )));
     };
     let target = &slice[target_pos];
     if target.rewound_by.is_some() {
-        return Ok(refuse(
+        return Ok(Err(refuse(
             ErrorCode::InvalidItem,
             "cannot rewind to a rewound item",
-        ));
+        )));
     }
     if target.scope.is_some() {
-        return Ok(refuse(
+        return Ok(Err(refuse(
             ErrorCode::InvalidItem,
             "cannot rewind to a Subagent item",
-        ));
+        )));
     }
+    Ok(Ok(ValidatedRewindTarget {
+        thread,
+        items,
+        target_pos,
+    }))
+}
+
+fn apply_conversation_rewind(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    target_item_id: &ItemId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let ValidatedRewindTarget {
+        thread,
+        items,
+        target_pos,
+    } = match validate_rewind_target(tx, thread_id, target_item_id)? {
+        Ok(validated) => validated,
+        Err(refusal) => return Ok(refusal),
+    };
+    let slice = items.as_slice();
+    let target = &slice[target_pos];
 
     crate::usage_limits::cancel(tx, thread_id, true, now)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;
