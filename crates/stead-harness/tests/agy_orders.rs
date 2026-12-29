@@ -257,11 +257,6 @@ defects! {
     /// while it still worked, and its answer. That looks the same as answering before the message,
     /// so the adapter keeps the run as running (accepted in #813).
     UntellableOrder,
-    /// <https://github.com/soodoh/stead/issues/814>: a stop that only a transcript tells of does
-    /// nothing if its target isn't running as far as that transcript says. That one can be idle, or
-    /// have work from a message or answer that is in another transcript. The stop can also be a
-    /// `kill_all` of the session's own agent that live output left out.
-    StopOfIdle,
     /// Found for <https://github.com/soodoh/stead/issues/822> and reported by its PR, #828: the
     /// adapter doesn't see that a Subagent works again when one that it started answers it.
     WokenByAnswer,
@@ -457,37 +452,32 @@ impl World {
         for who in stopped {
             let is_running = stop.was_running[who as usize];
             let run = self.last_run(who, stop).filter(|_| is_running);
-            match run.map(|run| run.action) {
-                Some(Answer(_)) => {
-                    defects.insert(Defect::WokenByAnswer);
-                }
-                Some(Message(Parent, _)) if by != Parent && who.starter() == by => {
-                    defects.insert(Defect::StopOfIdle);
-                }
-                _ => {}
+            if matches!(run.map(|run| run.action), Some(Answer(_))) {
+                defects.insert(Defect::WokenByAnswer);
             }
-            // This transcript also has the starts, messages and answers of `who`, in order.
-            if by != Parent && who.starter() == by {
-                continue;
-            }
+            // This transcript also has the starts, messages and answers of `who`, in order,
+            // though `Message(Parent, who)` is still in the parent's transcript.
+            let is_direct_child_of_caller = by != Parent && who.starter() == by;
             let is_read = |action| has(before, action, |act| act.end <= read);
             let is_unread = |action| has(before, action, |act| act.end > read);
             if who == Child {
                 continue;
             }
-            if is_read(Start(who)) && is_unread(Answer(who)) {
-                defects.insert(Defect::NestedAnswerAfterStop);
-            }
             let starter = who.starter();
             let stops_starter = stop.action.stops(starter) && stop.was_running[starter as usize];
-            let is_starter_known = self.last_run(starter, stop).is_some_and(|run| {
-                is_read(Start(starter)) && (run.end <= read || run.live == LiveReport::Reported)
-            });
-            // The message begins a run that the stop ends, or seems to begin one after it.
-            if has(before, Message(starter, who), |sent| {
-                sent.end > read && !(is_starter_known && sent.was_running[who as usize])
-            }) {
-                defects.insert(Defect::RunAfterStop);
+            if !is_direct_child_of_caller {
+                if is_read(Start(who)) && is_unread(Answer(who)) {
+                    defects.insert(Defect::NestedAnswerAfterStop);
+                }
+                let is_starter_known = self.last_run(starter, stop).is_some_and(|run| {
+                    is_read(Start(starter)) && (run.end <= read || run.live == LiveReport::Reported)
+                });
+                // The message begins a run that the stop ends, or seems to begin one after it.
+                if has(before, Message(starter, who), |sent| {
+                    sent.end > read && !(is_starter_known && sent.was_running[who as usize])
+                }) {
+                    defects.insert(Defect::RunAfterStop);
+                }
             }
             // The parent's transcript is read first, so the answer seems to end the later run.
             let answers = || before.iter().filter(|act| act.action == Answer(who));
@@ -514,13 +504,8 @@ impl World {
                         defects.insert(Defect::UntellableOrder);
                     }
                 }
-            } else {
-                if !stops_starter && !is_live {
-                    defects.insert(Defect::StopOfIdle);
-                }
-                if !stops_starter && is_unread(Start(who)) {
-                    defects.insert(Defect::RunAfterStop);
-                }
+            } else if !is_direct_child_of_caller && !stops_starter && is_unread(Start(who)) {
+                defects.insert(Defect::RunAfterStop);
             }
         }
     }

@@ -7585,6 +7585,296 @@ fn message_from_parent_delivers_both_live_calls_for_the_same_subagent() {
     assert_nothing_runs(&mut adapter, &reader, &temp, "after stop");
 }
 
+/// `child` kills `nested` (with `kill` or `kill_all`) while `nested` is idle and `deep` still
+/// runs, or after an interrupt already stopped `nested` and the parent messaged `child` and `deep`.
+/// Already-finished Subagents and siblings outside `nested`'s subtree get no new stop.
+#[test]
+fn a_child_kill_of_an_idle_or_stopped_target_ends_what_it_started_once() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    let kill_all = LiveStop::KillAll.args();
+    let setup = |temp: &home::Home, case: &str| {
+        let (mut adapter, reader) = session_with_deep(temp, true);
+        let other_steps = tool_steps("invoke_subagent", &start, &started_output("other"));
+        append_steps(temp, "child", &other_steps);
+        let done_steps = tool_steps("invoke_subagent", &start, &started_output("done"));
+        append_steps(temp, "nested", &done_steps);
+        append_steps(temp, "nested", &[message_step("done", "Finished")]);
+        let sibling_steps = tool_steps("invoke_subagent", &start, &started_output("sibling"));
+        append_steps(temp, "parent", &sibling_steps);
+        feed_live_text(&mut adapter, "parent", 10);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            [
+                "sibling started",
+                "other started",
+                "done started",
+                "done completed: Finished"
+            ],
+            "{case}"
+        );
+        (adapter, reader)
+    };
+    let assert_kill = |adapter: &mut AgyAdapter,
+                       reader: &AgyReader,
+                       temp: &home::Home,
+                       kill: &Value,
+                       expected: &[&str],
+                       left: &[&str],
+                       case: &str| {
+        append_steps(
+            temp,
+            "child",
+            &tool_steps("manage_subagents", kill, "Killed."),
+        );
+        assert_eq!(poll_and_restore(adapter, reader), expected, "{case}");
+        assert_eq!(poll_and_restore(adapter, reader), [""; 0], "{case}");
+        assert_eq!(LiveStop::KillAll.feed(adapter, "again"), left, "{case}");
+    };
+    for (name, kill, is_all) in [("kill", &kill_nested, false), ("kill_all", &kill_all, true)] {
+        // Case 1: target is idle while `deep` still runs; `done`, `sibling`, and (for `kill`)
+        // `other` get no new stop.
+        let case = format!("idle target, {name}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = setup(&temp, &case);
+        append_steps(&temp, "child", &[message_step("nested", "Done")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Done"],
+            "{case}"
+        );
+        let (expected, left): (&[&str], &[&str]) = if is_all {
+            (
+                &["deep stopped", "other stopped"],
+                &["child stopped", "sibling stopped"],
+            )
+        } else {
+            (
+                &["deep stopped"],
+                &["other stopped", "child stopped", "sibling stopped"],
+            )
+        };
+        assert_kill(&mut adapter, &reader, &temp, kill, expected, left, &case);
+
+        // Case 2: target was already stopped by an interrupt; parent messages `child`, `deep`,
+        // and `other`, not `nested`, then `child` kills `nested`.
+        let case = format!("already stopped target, {name}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = setup(&temp, &case);
+        assert_eq!(
+            LiveStop::Interrupt.feed(&mut adapter, "stop"),
+            [
+                "deep stopped",
+                "nested stopped",
+                "other stopped",
+                "child stopped",
+                "sibling stopped"
+            ],
+            "{case}"
+        );
+        send_prompt(&mut adapter, "next", "Go on");
+        let _ = drain_events(&mut adapter);
+        append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+        message_from_parent(&mut adapter, &temp, "child");
+        message_from_parent(&mut adapter, &temp, "deep");
+        message_from_parent(&mut adapter, &temp, "other");
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        let (expected, left): (&[&str], &[&str]) = if is_all {
+            (&["deep stopped", "other stopped"], &["child stopped"])
+        } else {
+            (&["deep stopped"], &["other stopped", "child stopped"])
+        };
+        assert_kill(&mut adapter, &reader, &temp, kill, expected, left, &case);
+    }
+}
+
+/// A `kill_all` in `child`'s transcript must not stop a `nested2` (or its `deep2`) started after
+/// the `kill_all`, even when `register_messaged_starts` or `children_of` discovered `nested2`
+/// before `child`'s transcript walk reached `SubagentStarted("nested2")`.
+#[test]
+fn a_child_kill_all_does_not_stop_children_started_after_it() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let kill_all = LiveStop::KillAll.args();
+
+    // Subcase A: `child` runs `kill_all`, then starts `nested2`, which `parent` messages.
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, true);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("manage_subagents", &kill_all, "Killed."),
+    );
+    let nested2_steps = tool_steps("invoke_subagent", &start, &started_output("nested2"));
+    append_steps(&temp, "child", &nested2_steps);
+    message_from_parent(&mut adapter, &temp, "nested2");
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested2 started", "nested stopped"],
+        "messaged nested2 started after kill_all"
+    );
+    assert_eq!(
+        LiveStop::KillAll.feed(&mut adapter, "again"),
+        ["nested2 stopped", "child stopped"],
+        "messaged nested2 stays running after kill_all"
+    );
+
+    // Subcase B: same, and `nested2` starts `deep2`, which `parent` messages.
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, true);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("manage_subagents", &kill_all, "Killed."),
+    );
+    append_steps(&temp, "child", &nested2_steps);
+    let deep2_steps = tool_steps("invoke_subagent", &start, &started_output("deep2"));
+    append_steps(&temp, "nested2", &deep2_steps);
+    message_from_parent(&mut adapter, &temp, "deep2");
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested2 started", "deep2 started", "nested stopped"],
+        "messaged deep2 under nested2 started after kill_all"
+    );
+    assert_eq!(
+        LiveStop::KillAll.feed(&mut adapter, "again"),
+        ["deep2 stopped", "nested2 stopped", "child stopped"],
+        "messaged deep2 stays running after kill_all"
+    );
+
+    // Subcase C: `children_of` lists `nested2` and `nested2` has started `deep2` before `child`
+    // flushes `SubagentStarted("nested2")`.
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, true);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("manage_subagents", &kill_all, "Killed."),
+    );
+    append_steps(&temp, "nested2", &deep2_steps);
+    let db = rusqlite::Connection::open(temp.path().join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            parent_conversation_id TEXT NOT NULL,
+            last_modified_time TEXT NOT NULL,
+            status TEXT NOT NULL,
+            not_fully_idle INTEGER NOT NULL
+        );",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES ('nested2', 'T', '[]', 'child', '2026-12-20T18:00:05Z', 'CASCADE_RUN_STATUS_IDLE', 0)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["deep2 started", "nested stopped"],
+        "deep2 under children_of nested2 not stopped by earlier kill_all"
+    );
+    append_steps(&temp, "child", &nested2_steps);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested2 started"],
+        "late SubagentStarted for nested2"
+    );
+    append_steps(&temp, "nested2", &[message_step("deep2", "Finished")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["deep2 completed: Finished"],
+        "deep2 completion not dropped"
+    );
+
+    // Subcase D: `child` starts `nested2` BEFORE `kill_all`, with `parent` messaging `nested2`.
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, true);
+    append_steps(&temp, "child", &nested2_steps);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("manage_subagents", &kill_all, "Killed."),
+    );
+    message_from_parent(&mut adapter, &temp, "nested2");
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested2 started", "nested stopped", "nested2 stopped"],
+        "nested2 started before kill_all is still stopped"
+    );
+}
+
+/// A live-omitted `kill_all` in `parent`'s transcript must not stop a `child2` started after it
+/// whose live `invoke_subagent` output already named `child2` (putting it in `started_subagents`
+/// ahead of the transcript walk).
+#[test]
+fn a_live_omitted_parent_kill_all_does_not_stop_a_child_started_after_it() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let kill_all = LiveStop::KillAll.args();
+
+    for finish_early in [false, true] {
+        let case = format!("finish_early {finish_early}");
+        let temp = home::Home::empty();
+        let reader = temp.reader();
+        let (mut adapter, _) = open_session("1.6.4", None, "parent");
+        let child_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+        append_steps(&temp, "parent", &child_steps);
+        feed_live_text(&mut adapter, "parent", 10);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started"],
+            "{case}"
+        );
+
+        append_steps(
+            &temp,
+            "parent",
+            &tool_steps("manage_subagents", &kill_all, "Killed."),
+        );
+        feed_live_text(&mut adapter, "parent", 20);
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "start-child2",
+            "invoke_subagent",
+            &start,
+            &started_output("child2"),
+        );
+        assert_eq!(
+            lifecycle(&drain_events(&mut adapter)),
+            ["child2 started"],
+            "{case}"
+        );
+        if !finish_early {
+            let child2_steps = tool_steps("invoke_subagent", &start, &started_output("child2"));
+            append_steps(&temp, "parent", &child2_steps);
+        }
+
+        let events = if finish_early {
+            lifecycle(&adapter.finish_child_work(&reader).unwrap())
+        } else {
+            poll_and_restore(&mut adapter, &reader)
+        };
+        assert_eq!(events, ["child stopped"], "{case}");
+
+        if finish_early {
+            assert_eq!(
+                LiveStop::KillAll.feed(&mut adapter, "again"),
+                ["child2 stopped"],
+                "{case}"
+            );
+        } else {
+            append_steps(&temp, "parent", &[message_step("child2", "Done")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["child2 completed: Done"],
+                "{case}"
+            );
+        }
+    }
+}
+
 /// The parent messaged `deep`, and in some cases `nested`, before a transcript alone says that
 /// `nested` or `child` is killed.
 #[test]
