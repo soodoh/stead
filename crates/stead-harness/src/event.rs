@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::capabilities::{AccessLevel, Capabilities};
 use crate::command::{Command, CommandId, ContentBlock};
 use crate::id::string_id;
+use crate::launch::UsageWindow;
 use crate::model_option::ReportedModelOption;
 use crate::request::{ApprovalOption, Question, RequestId};
 use crate::time::Timestamp;
@@ -640,6 +641,14 @@ pub enum EventKind {
         /// When the limit resets, if the Harness says so.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resets_at: Option<Timestamp>,
+    },
+    /// The account's current rate-limit windows reported by the Harness (such as Claude's
+    /// `rate_limit_event` or `get_usage` response).
+    ///
+    /// Stopping a Turn because a limit was reached is [`UsageLimit`](Self::UsageLimit) instead.
+    RateLimits {
+        /// The reported rate-limit windows.
+        windows: Vec<UsageWindow>,
     },
     /// The Harness session's title changed.
     TitleChanged {

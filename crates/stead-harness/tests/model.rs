@@ -879,6 +879,23 @@ fn usage_events_carry_tokens_reset_time_and_cost() {
             "resets_at": 1_797_000_000_000_i64
         }),
     );
+    assert_json_roundtrip(
+        &Event::new(EventKind::RateLimits {
+            windows: vec![UsageWindow {
+                name: "five_hour".to_owned(),
+                used_percent: 42,
+                resets_at: Some(Timestamp::from_unix_millis(1_797_000_000_000)),
+            }],
+        }),
+        json!({
+            "type": "rate_limits",
+            "windows": [{
+                "name": "five_hour",
+                "used_percent": 42,
+                "resets_at": 1_797_000_000_000_i64
+            }]
+        }),
+    );
     // The usage and cost of a recorded Claude 2.1.348 Turn.
     assert_json_roundtrip(
         &Event::new(EventKind::TurnUsage {

@@ -2565,3 +2565,85 @@ fn claude_clean_turn_resume_preserves_disjoint_uuids_message_and_request_ids() {
         "clean resume request_ids collided: {r1:?} vs {r2:?}"
     );
 }
+
+#[test]
+fn emits_usage_limit_refusal_rate_limit_event_and_get_usage_rate_limits() {
+    let mut scenario = Scenario::claude().with_turn(
+        TurnSpec::new()
+            .with_action(Action::rate_limit_event(
+                "five_hour",
+                0.65,
+                Some(1_798_099_200),
+            ))
+            .with_action(Action::usage_limit(Some("five_hour"), Some(1_798_099_200))),
+    );
+    scenario.claude_rate_limits = Some(json!({
+        "five_hour": { "utilization": 65.0, "resets_at": "2026-12-24T08:00:00Z" }
+    }));
+    let scenario_json = serde_json::to_string(&scenario).unwrap();
+    let session_id = "77777777-7777-4777-8777-777777777777";
+    let mut child = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "control_request",
+                "request_id": "req_usage",
+                "request": { "subtype": "get_usage" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "user",
+                "message": { "role": "user", "content": "Try" },
+                "session_id": session_id
+            })
+        )
+        .unwrap();
+    }
+    let frames = read_ndjson_frames(child.stdout.take().unwrap());
+    assert!(child.wait().unwrap().success());
+
+    let usage_resp = frames
+        .iter()
+        .find(|f| f["type"] == "control_response" && f["response"]["request_id"] == "req_usage")
+        .expect("get_usage response");
+    assert_eq!(
+        usage_resp["response"]["response"]["rate_limits_available"],
+        true
+    );
+    assert_eq!(
+        usage_resp["response"]["response"]["rate_limits"]["five_hour"]["utilization"],
+        65.0
+    );
+
+    let rate_event = frames
+        .iter()
+        .find(|f| f["type"] == "rate_limit_event")
+        .expect("rate_limit_event frame");
+    assert_eq!(rate_event["rate_limit_info"]["rateLimitType"], "five_hour");
+    assert_eq!(rate_event["rate_limit_info"]["utilization"], 0.65);
+    assert_eq!(rate_event["rate_limit_info"]["resetsAt"], 1_798_099_200);
+
+    let refusal = frames
+        .iter()
+        .find(|f| f["type"] == "assistant" && f["api_error"] == "usage_limit_reached")
+        .expect("usage_limit refusal assistant frame");
+    assert_eq!(
+        refusal["api_error_params"]["rate_limit_info"]["status"],
+        "rejected"
+    );
+    assert_eq!(
+        refusal["api_error_params"]["rate_limit_info"]["rateLimitType"],
+        "five_hour"
+    );
+    assert_eq!(
+        refusal["api_error_params"]["rate_limit_info"]["resetsAt"],
+        1_798_099_200
+    );
+}

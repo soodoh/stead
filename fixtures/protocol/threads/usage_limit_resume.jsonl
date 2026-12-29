@@ -1,0 +1,21 @@
+{"step":"setup","about":"A client schedules a Thread waiting for a usage-limit reset to resume at its reset time, sees no_reset_time when no reset time is known, resumes it immediately with thread_resume_now, and sees not_waiting_for_reset once it is no longer waiting.","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","listener":"local"},"now":"2026-01-01T00:00:00.000Z","outcomes":[{"result":{"type":"thread_resume_scheduled","resume_at":"2026-01-01T01:00:00.000Z"}},{"error":{"code":"no_reset_time","message":"the Thread's usage limit carried no reset time"}},{"result":{"type":"thread_resumed"}},{"error":{"code":"not_waiting_for_reset","message":"the Thread isn't waiting for a usage-limit reset"}}]}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"local"}}}
+{"step":"server","frame":{"type":"welcome"}}
+{"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
+{"step":"action","action":{"type":"request","body":{"type":"thread_resume_at_reset","thread_id":"01KCRT0000THREAD0000000001"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739b1"}}
+{"step":"client","frame":{"type":"request","id":1,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739b1","body":{"type":"thread_resume_at_reset","thread_id":"01KCRT0000THREAD0000000001"}}}
+{"step":"server","frame":{"type":"response","id":1,"result":{"type":"thread_resume_scheduled","resume_at":"2026-01-01T01:00:00.000Z"}}}
+{"step":"client_event","event":{"type":"response","request_id":1,"result":{"type":"thread_resume_scheduled","resume_at":"2026-01-01T01:00:00.000Z"}}}
+{"step":"action","action":{"type":"request","body":{"type":"thread_resume_at_reset","thread_id":"01KCRT0000THREAD0000000002"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739b2"}}
+{"step":"client","frame":{"type":"request","id":2,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739b2","body":{"type":"thread_resume_at_reset","thread_id":"01KCRT0000THREAD0000000002"}}}
+{"step":"server","frame":{"type":"response","id":2,"error":{"code":"no_reset_time","message":"the Thread's usage limit carried no reset time"}}}
+{"step":"client_event","event":{"type":"response","request_id":2,"error":{"code":"no_reset_time","message":"the Thread's usage limit carried no reset time"}}}
+{"step":"action","action":{"type":"request","body":{"type":"thread_resume_now","thread_id":"01KCRT0000THREAD0000000001"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739b3"}}
+{"step":"client","frame":{"type":"request","id":3,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739b3","body":{"type":"thread_resume_now","thread_id":"01KCRT0000THREAD0000000001"}}}
+{"step":"server","frame":{"type":"response","id":3,"result":{"type":"thread_resumed"}}}
+{"step":"client_event","event":{"type":"response","request_id":3,"result":{"type":"thread_resumed"}}}
+{"step":"action","action":{"type":"request","body":{"type":"thread_resume_now","thread_id":"01KCRT0000THREAD0000000001"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739b4"}}
+{"step":"client","frame":{"type":"request","id":4,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c0739b4","body":{"type":"thread_resume_now","thread_id":"01KCRT0000THREAD0000000001"}}}
+{"step":"server","frame":{"type":"response","id":4,"error":{"code":"not_waiting_for_reset","message":"the Thread isn't waiting for a usage-limit reset"}}}
+{"step":"client_event","event":{"type":"response","request_id":4,"error":{"code":"not_waiting_for_reset","message":"the Thread isn't waiting for a usage-limit reset"}}}

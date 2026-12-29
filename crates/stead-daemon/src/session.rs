@@ -36,6 +36,7 @@ use crate::terminals::Terminals;
 use crate::threads::withdrawals::Withdrawals;
 use crate::threads::{self, NewThread, NewThreadDefaults, Withdrawal};
 use crate::upgrade::{self, Upgrader};
+use crate::usage_limits;
 use crate::view_activity::ViewActivityTracker;
 use crate::worktrees::{self, Placement, Worktrees};
 
@@ -137,6 +138,12 @@ impl Requests for SteadyRequests {
             }
             RequestBody::ThreadSetupContinue { thread_id } => {
                 worktrees::continue_anyway(tx, &thread_id, profiles, now)
+            }
+            RequestBody::ThreadResumeNow { thread_id } => {
+                usage_limits::resume_now(tx, &thread_id, profiles, now)
+            }
+            RequestBody::ThreadResumeAtReset { thread_id } => {
+                usage_limits::resume_at_reset(tx, &thread_id, profiles, now)
             }
             RequestBody::ThreadSend {
                 thread_id,

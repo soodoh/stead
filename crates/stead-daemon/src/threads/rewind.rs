@@ -45,7 +45,7 @@ pub fn rewind(
         return Ok(unknown_thread());
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if mapping.is_working() || mapping.has_open_requests() {
+    if mapping.is_working_visible() || mapping.has_open_requests() {
         return Ok(refuse(
             ErrorCode::ThreadWorking,
             "the Thread is working; interrupt it or wait for it first",
@@ -75,6 +75,7 @@ pub fn rewind(
         ));
     }
 
+    crate::usage_limits::cancel(tx, thread_id, true, now)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;
     threads::set_state(tx, thread_id, ThreadState::Idle)?;
     threads::set_resets_at(tx, thread_id, None)?;
@@ -136,14 +137,22 @@ pub fn rewind(
         // Supersede any queued Rewind command from an earlier `thread_rewind` before pushing a new
         // native Rewind or falling back to a Handoff session.
         outbox::remove_rewinds(tx, thread_id)?;
-        match plan_native_rewind(
-            &thread,
-            &current_session,
-            next_session.is_some(),
-            slice,
-            target_pos,
-            profiles,
-        ) {
+        // When a cancelled scheduled-resume probe is still unwinding on the live process, fall
+        // back to a Rewind Handoff instead of racing `RewindTo` against the unwinding probe.
+        let probe_unwinding = harness_sessions::mapping(tx, thread_id)?.has_scheduled_resume();
+        let native = if probe_unwinding {
+            None
+        } else {
+            plan_native_rewind(
+                &thread,
+                &current_session,
+                next_session.is_some(),
+                slice,
+                target_pos,
+                profiles,
+            )
+        };
+        match native {
             Some(NativeRewind::Claude(anchor)) => {
                 // Keep `last_anchor` at the disk tip so external catch-up stays quiet until
                 // another program actually writes past it.

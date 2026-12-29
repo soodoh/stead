@@ -10,7 +10,7 @@ use stead_protocol::environment_index::{IndexRecord, MAX_RECORD_LEN};
 use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{
     AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, THREAD_RECORD_KIND,
-    ThreadParent, ThreadState,
+    ThreadParent, ThreadState, UsageLimitResume,
 };
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, Ulid};
@@ -70,6 +70,9 @@ pub struct ThreadIndexRecord {
     /// When a usage limit resets, while `state == WaitingForReset`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<Timestamp>,
+    /// Scheduled resume or refusal state, while `state == WaitingForReset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_limit_resume: Option<UsageLimitResume>,
     /// When the owner last acted in the Thread, or a Turn that they started ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<Timestamp>,
@@ -131,6 +134,9 @@ pub fn publish(
     let resets_at = (thread.state == ThreadState::WaitingForReset)
         .then_some(meta.resets_at)
         .flatten();
+    let usage_limit_resume = (thread.state == ThreadState::WaitingForReset)
+        .then_some(meta.usage_limit_resume)
+        .flatten();
 
     let mut payload = ThreadIndexRecord {
         cwd: thread.cwd,
@@ -151,6 +157,7 @@ pub fn publish(
         plan_mode: thread.plan_mode,
         commands,
         resets_at,
+        usage_limit_resume,
         updated_at,
     };
 

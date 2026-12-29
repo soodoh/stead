@@ -18,6 +18,24 @@ use crate::database::stead_messages as db_stead_messages;
 use crate::database::{WriteTx, harness_sessions, thread_log, thread_queue, threads};
 use crate::mapper::MappingState;
 use crate::profile::Profiles;
+use crate::usage_limits;
+
+/// Whether adding one more queued message with `text` fits within the Thread's queue limit,
+/// without mutating SQLite.
+pub(super) fn fits_new(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+    text: &str,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let mut queue = thread_queue::get(tx, thread_id)?;
+    queue.messages.push(QueuedMessage {
+        id: ItemId::new(fresh_id(now)?.to_string()),
+        text: text.to_owned(),
+    });
+    queue.held = false;
+    thread_queue::fits(thread_id, &queue)
+}
 
 /// Puts a message at the end of a Thread's queue. That sets a queue going again that was held.
 pub(super) fn add(
@@ -27,12 +45,40 @@ pub(super) fn add(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
+    insert_queued(tx, thread_id, text, false, profiles, now)
+}
+
+/// Puts a message at the front of a Thread's queue and unholds the queue, so it runs next once an
+/// unwinding cancelled probe finishes.
+pub(super) fn add_front(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    text: String,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    insert_queued(tx, thread_id, text, true, profiles, now)
+}
+
+fn insert_queued(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    text: String,
+    at_front: bool,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
     let mut queue = thread_queue::get(tx, thread_id)?;
     let item_id = ItemId::new(fresh_id(now)?.to_string());
-    queue.messages.push(QueuedMessage {
+    let queued = QueuedMessage {
         id: item_id.clone(),
         text,
-    });
+    };
+    if at_front {
+        queue.messages.insert(0, queued);
+    } else {
+        queue.messages.push(queued);
+    }
     queue.held = false;
     if !thread_queue::fits(thread_id, &queue)? {
         return Ok(queue_full());
@@ -124,14 +170,34 @@ pub fn send_now(
         Err(refusal) => return Ok(refusal),
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    let path = messages::path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
-    // An interrupt ends the question along with its Turn.
-    if path != Path::Queue && mapping.has_blocking_question() {
+    let (intended_path, will_be_suppressed) =
+        messages::resolve_path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
+    // An interrupt ends the question along with its Turn; otherwise refuse before mutating.
+    if intended_path != Path::Queue && mapping.has_blocking_question() {
         return Ok(messages::question_pending());
+    }
+    usage_limits::cancel(tx, thread_id, true, now)?;
+    if will_be_suppressed {
+        if mapping.is_working_visible() {
+            messages::interrupt_turn(tx, thread_id, now)?;
+        }
+        // The cancelled probe is unwinding on the Harness; move this message to the front and let
+        // `queue::advance` dispatch it cleanly once settled.
+        let chosen = queue.messages.remove(at);
+        let id = chosen.id.clone();
+        queue.messages.insert(0, chosen);
+        queue.held = false;
+        save(tx, thread_id, &queue, now)?;
+        threads::touch_activity(tx, thread_id, now)?;
+        index::publish(tx, thread_id, profiles, now)?;
+        return Ok(Outcome::Result(ResponseBody::ThreadSent {
+            item_id: id,
+            queued: true,
+        }));
     }
     let QueuedMessage { id, text } = queue.messages.remove(at);
     save(tx, thread_id, &queue, now)?;
-    let delivery = match path {
+    let delivery = match intended_path {
         Path::Harness(delivery) => delivery,
         // The user asks for the interrupt here, so this doesn't fake a steer (ADR 0005).
         Path::Queue => {
@@ -155,7 +221,7 @@ pub fn advance(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    if mapping.is_working() || mapping.has_blocking_request() {
+    if mapping.is_working() || mapping.has_scheduled_resume() || mapping.has_blocking_request() {
         return Ok(());
     }
     let is_from_user = thread_queue::has_messages(tx, thread_id)?;
@@ -243,7 +309,7 @@ pub(super) fn last_sent_first(
 }
 
 /// Sets a Thread's queue going again if it is held.
-pub(super) fn release(
+pub(crate) fn release(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,
@@ -295,7 +361,7 @@ fn unknown_message() -> Outcome {
     )
 }
 
-fn queue_full() -> Outcome {
+pub(super) fn queue_full() -> Outcome {
     refuse(
         ErrorCode::QueueFull,
         "the Thread's queue has no room for a message of that length",

@@ -37,6 +37,7 @@ mod incompatible;
 mod ingest;
 pub use ingest::settle_stopped;
 mod launch;
+pub(crate) use launch::write_home_files;
 pub use launch::{can_resume, sign_in};
 mod recovery;
 pub mod replacement;

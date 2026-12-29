@@ -593,6 +593,62 @@ pub const MIGRATIONS: &[&str] = &[
     -- still need translation once Claude writes the forked transcript on its first Turn.
     ALTER TABLE harness_sessions ADD COLUMN fork_anchor_limit INTEGER;
 ",
+    "
+    -- Per-Turn token and cost usage for the Cost & tokens page (#86). Never in the Thread log.
+    -- `thread_id` has no foreign key so deleting a Thread preserves historical spend.
+    CREATE TABLE turn_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        -- When the Turn ended (Unix time in milliseconds).
+        ended_at INTEGER NOT NULL,
+        harness TEXT NOT NULL,
+        profile TEXT NOT NULL,
+        billing_account TEXT NOT NULL,
+        model TEXT NOT NULL,
+        -- Empty when unknown.
+        speed TEXT NOT NULL DEFAULT '',
+        input_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL,
+        cache_write_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        -- Billionths of `cost_currency`, or NULL when the Harness reported no cost.
+        cost_nanos INTEGER,
+        cost_currency TEXT
+    ) STRICT;
+    CREATE INDEX turn_usage_by_ended_at ON turn_usage (ended_at);
+    CREATE INDEX turn_usage_by_thread ON turn_usage (thread_id);
+    CREATE UNIQUE INDEX turn_usage_by_thread_turn
+        ON turn_usage (thread_id, turn_id)
+        WHERE turn_id <> '';
+
+    -- Durable usage-limit resume schedule and retry state per Thread.
+    CREATE TABLE usage_limit_resumes (
+        thread_id TEXT PRIMARY KEY REFERENCES threads (id),
+        -- `scheduled` or `refused`.
+        status TEXT NOT NULL,
+        -- When Steady will next try to resume (Unix time in milliseconds), NULL when `refused`.
+        resume_at INTEGER,
+        -- Which fixed-interval retry is scheduled (0 for initial reset time or a fresh future
+        -- reset time; 1..=3 for the 2, 5, and 15 minute retries).
+        retry INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+
+    -- Latest quota readings per (billing account, source), aggregated into `quota` Environment
+    -- index records (one per billing account).
+    CREATE TABLE quota_readings (
+        account TEXT NOT NULL,
+        -- Canonical JSON of `stead_protocol::quota::QuotaSource`.
+        source TEXT NOT NULL,
+        -- JSON array of `stead_protocol::quota::QuotaWindow`.
+        windows TEXT NOT NULL,
+        -- When this reading was collected (Unix time in milliseconds).
+        updated_at INTEGER NOT NULL,
+        -- Seconds after `updated_at` before this reading becomes stale.
+        stale_after_secs INTEGER NOT NULL,
+        PRIMARY KEY (account, source)
+    ) STRICT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

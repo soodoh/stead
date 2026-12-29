@@ -87,6 +87,14 @@ impl Home {
         fs::rename(unfinished, config.join("steady.toml")).unwrap();
     }
 
+    pub fn now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(self.now.load(Ordering::SeqCst)).unwrap()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn advance_clock(&self, by: Duration) {
         let millis = i64::try_from(by.as_millis()).unwrap();
         self.now.fetch_add(millis, Ordering::SeqCst);
