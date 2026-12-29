@@ -700,6 +700,7 @@ export default workflow(
             workflow: "tick".to_owned(),
             key: Some("tick/2026-01-01T00:05:00Z".to_owned()),
             payload: json!({ "scheduledAt": "2026-01-01T00:05:00Z" }),
+            subject: None,
         })
         .await
         .unwrap();

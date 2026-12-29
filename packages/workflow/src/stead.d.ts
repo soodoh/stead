@@ -344,8 +344,21 @@ declare module "stead" {
 	}
 
 	/**
-	 * Starts a Run of `definition`. A key names one Run of a Workflow: when a Run already holds
-	 * `key`, finished or not, this returns its id and starts nothing.
+	 * Thrown by {@link start} when a Run of `workflow` with `key` was deleted, so the key can't be
+	 * used to start the work again.
+	 */
+	export class DeletedKeyError extends Error {
+		readonly code: "deleted_key";
+		readonly workflow: string;
+		readonly key: string;
+		private constructor();
+	}
+
+	/**
+	 * Starts a Run of `definition`. A key names one Run of a Workflow across all its versions: when
+	 * a Run already holds `key`, finished or not, this returns its id, starts nothing, and ignores
+	 * `payload` and `subject`. Throws {@link DeletedKeyError} when a Run that held `key` has been
+	 * deleted.
 	 */
 	export function start<Payload>(
 		definition: Workflow<Payload, unknown>,
