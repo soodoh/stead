@@ -71,6 +71,7 @@ beforeEach(() => {
 		"lefthook.yml",
 		"mise.lock",
 		"mise.toml",
+		"rustfmt.toml",
 		"scripts/pre-commit-format.ts",
 	]) {
 		copyFileSync(join(root, file), join(repo, file));
@@ -99,8 +100,19 @@ const probes = [
 	{
 		file: "probe.rs",
 		lines: ["pub const A: u8 = 1;", "pub const B: u8 = 2;"],
-		badly: "pub const C  :  u8   =   3;",
-		formatted: "pub const C: u8 = 3;",
+		badly:
+			"pub fn c(x: Option<u8>) -> bool { if let Some(v) = x && v > 0 { true } else { false } }",
+		formatted: [
+			"pub fn c(x: Option<u8>) -> bool {",
+			"    if let Some(v) = x",
+			"        && v > 0",
+			"    {",
+			"        true",
+			"    } else {",
+			"        false",
+			"    }",
+			"}",
+		].join("\n"),
 		unstaged: "pub const UNSTAGED: u8 = 0;",
 		broken: "pub const = ;",
 	},
