@@ -99,8 +99,8 @@ depends = ["install", "build:web"]
 # A missing or changed insta snapshot fails, and leaves no .snap.new file behind.
 env = { INSTA_UPDATE = "no" }
 run = [
-  "cargo nextest run --workspace --locked",
-  "cargo test --doc --workspace --locked",
+  "bun scripts/with-macos-tmpdir.ts cargo nextest run --workspace --locked",
+  "bun scripts/with-macos-tmpdir.ts cargo test --doc --workspace --locked",
   "bun test",
 ]
 
@@ -117,7 +117,7 @@ if [ "$(uname -sm)" != "Linux x86_64" ]; then
 fi
 # `mise install` adds the target, but `mise run` need not run it on a toolchain that predates it.
 rustup target add x86_64-unknown-linux-musl
-cargo nextest run --workspace --locked --target x86_64-unknown-linux-musl
+bun scripts/with-macos-tmpdir.ts cargo nextest run --workspace --locked --target x86_64-unknown-linux-musl
 """
 
 [tasks."check:stress"]
