@@ -408,6 +408,7 @@ fn is_known_harness_bool_flag(arg: &str) -> bool {
             | "--no-skills"
             | "--no-prompt-templates"
             | "--no-context-files"
+            | "--stead-fast"
             | "-c"
             | "--continue"
     )

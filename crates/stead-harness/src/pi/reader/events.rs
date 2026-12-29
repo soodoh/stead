@@ -202,7 +202,7 @@ impl Mapper {
             "compaction" => {
                 // One inside a Turn was pi's own, and is part of what the Turn used.
                 if self.turn_open {
-                    self.usage.add(entry.raw.get("usage").cloned());
+                    self.usage.add(entry.raw.get("usage").cloned(), None);
                 }
             }
             // These hold nothing of the conversation.
@@ -251,7 +251,7 @@ impl Mapper {
             }
             Message::Assistant(message) => self.assistant(message),
             Message::ToolResult { usage } => {
-                self.usage.add(usage);
+                self.usage.add(usage, None);
                 self.tool_result(raw);
             }
             Message::BashExecution
@@ -264,7 +264,7 @@ impl Mapper {
 
     fn assistant(&mut self, message: AssistantMessage) {
         self.ensure_turn();
-        self.usage.add(message.usage);
+        self.usage.add(message.usage, None);
         self.usage.model = Some(format!("{}/{}", message.provider, message.model));
 
         // pi runs none of the calls of such an answer.

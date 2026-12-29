@@ -101,6 +101,7 @@ fn agy() -> String {
                 held_commands: &[],
             },
         ],
+        launch_option: None,
         migrate: |_| {},
     })
 }
@@ -158,6 +159,7 @@ fn acp() -> String {
                 held_commands: &["c-wait", "c-wait-model"],
             },
         ],
+        launch_option: None,
         migrate: |_| {},
     })
 }
@@ -197,6 +199,7 @@ fn claude() -> String {
                 held_commands: &["c-deferred-opt", "c-deferred-prompt"],
             },
         ],
+        launch_option: None,
         migrate: |_| {},
     })
 }
@@ -236,6 +239,7 @@ fn fake() -> String {
                     held_commands: &[],
                 },
             ],
+            launch_option: None,
             migrate: |_| {},
         })
     });
@@ -270,7 +274,13 @@ fn pi() -> String {
                 open_requests: &[],
                 held_commands: &["c-after"],
             },
+            Frozen {
+                file: "v1-fast.json",
+                open_requests: &[],
+                held_commands: &[],
+            },
         ],
+        launch_option: Some(("fast", ModelOptionValue::Switch(true), "--stead-fast")),
         migrate: |_| {},
     })
 }
@@ -286,6 +296,9 @@ struct Entry<'a, A> {
     opening: &'a [(Capability, Vec<Value>)],
     /// Every file in the adapter's directory of `state_blobs`.
     frozen: &'a [Frozen],
+    /// A model option, its value, and the launch argument it produces when the adapter takes model
+    /// options at launch.
+    launch_option: Option<(&'static str, ModelOptionValue, &'static str)>,
     /// Rewrites the payload of a frozen state into what this build saves for it, where a
     /// backward-compatible change saves something in another form. It gets every state, so it
     /// leaves one that has the new form as it is.
@@ -304,7 +317,7 @@ struct Frozen {
 fn check_adapter<A: Adapter>(entry: Entry<'_, A>) -> String {
     let name = name_of::<A>();
     check_access_levels(&name, &entry.adapter, &entry.launch);
-    check_launch_settings(&name, &entry.adapter, &entry.launch);
+    check_launch_settings(&name, &entry.adapter, &entry.launch, entry.launch_option);
     check_frozen_states::<A>(&name, entry.frozen, entry.migrate);
     check_open_requests(&name, entry.adapter, entry.opening);
     name
@@ -331,7 +344,12 @@ fn check_access_levels<A: Adapter>(name: &str, adapter: &A, launch: &HeadlessLau
 
 /// A Harness launched without the model, effort or model option it was asked for would use another,
 /// so the adapter passes each on or refuses it.
-fn check_launch_settings<A: Adapter>(name: &str, adapter: &A, launch: &HeadlessLaunchRequest) {
+fn check_launch_settings<A: Adapter>(
+    name: &str,
+    adapter: &A,
+    launch: &HeadlessLaunchRequest,
+    launch_option: Option<(&'static str, ModelOptionValue, &'static str)>,
+) {
     let settings = adapter.launch_settings();
     let model = HeadlessLaunchRequest {
         model: Some("some-model".to_owned()),
@@ -341,15 +359,19 @@ fn check_launch_settings<A: Adapter>(name: &str, adapter: &A, launch: &HeadlessL
         effort: Some("some-effort".to_owned()),
         ..launch.clone()
     };
-    let value = ModelOptionValue::Choice("some-value".to_owned());
+    let (option_id, value, expected_arg) = launch_option.unwrap_or((
+        "some-option",
+        ModelOptionValue::Choice("some-value".to_owned()),
+        "some-option=\"some-value\"",
+    ));
     let option = HeadlessLaunchRequest {
-        model_options: [("some-option".to_owned(), value)].into(),
+        model_options: [(option_id.to_owned(), value)].into(),
         ..launch.clone()
     };
     for (request, value, takes) in [
         (model, "some-model", settings.model),
         (effort, "some-effort", settings.effort),
-        (option, "some-option=\"some-value\"", settings.model_options),
+        (option, expected_arg, settings.model_options),
     ] {
         match adapter.headless_launch_spec(&request).map(|spec| spec.args) {
             Ok(args) => assert!(

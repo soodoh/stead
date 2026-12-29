@@ -22,8 +22,15 @@ declare module "@earendil-works/pi-coding-agent" {
 		appendCustomEntry(customType: string, data?: unknown): string;
 	}
 
+	export interface ModelInfo {
+		id: string;
+		provider: string;
+		api: string;
+	}
+
 	export interface ExtensionContext {
 		mode: "tui" | "rpc" | "json" | "print";
+		model?: ModelInfo;
 		sessionManager: ReadonlySessionManager;
 		ui: {
 			setStatus(key: string, text: string | undefined): void;
@@ -79,6 +86,15 @@ declare module "@earendil-works/pi-coding-agent" {
 			},
 		): void;
 		registerTool<Input>(tool: ToolDefinition<Input>): void;
+		registerFlag(
+			name: string,
+			options: {
+				description?: string;
+				type: "boolean";
+				default?: boolean;
+			},
+		): void;
+		getFlag(name: string): boolean | string | undefined;
 		getActiveTools(): string[];
 		setActiveTools(names: string[]): void;
 	}
