@@ -46,9 +46,14 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::adapter::HarnessAdapter;
 use super::catch_up;
-use super::ingest::{self, Batch, ForkAnchorTranslation, PendingRewindChange, ProcessEnd};
+use super::ingest::{
+    self, Batch, CapturedEnd, CheckpointSnapshots, ForkAnchorTranslation, PendingRefSync,
+    PendingRewindChange, ProcessEnd,
+};
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, incompatible, launch};
+use crate::checkpoints::git as checkpoint_git;
+use crate::database::checkpoints::{self as db_checkpoints, PendingStart};
 use crate::database::harness_sessions::SessionStart;
 use crate::database::holders::{Holder, HolderState};
 use crate::database::outbox::Input;
@@ -396,9 +401,12 @@ impl Runner {
         let profiles = self.context.profiles.current();
         let mut batch = process.digest(records, Vec::new(), now, None)?;
         batch.end.get_or_insert(end);
-        self.context
-            .database
-            .write(move |tx| ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now))?;
+        batch.checkpoints = self.capture_batch_checkpoints(&Delivers::default(), &batch);
+        let (ref_syncs, changes) = self.context.database.write_unpublished(move |tx| {
+            ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now)
+        })?;
+        self.sync_checkpoint_refs(&ref_syncs);
+        self.context.database.publish(&changes);
         remove_files(&holder.paths)?;
         Ok(Attempt::Done)
     }
@@ -415,7 +423,16 @@ impl Runner {
         tracing::error!(thread_id = %self.thread_id, %holder_id, %reason, "lost a holder");
         // It fails when the holder has gone, which is the usual reason.
         let _ = stop_holder(socket);
-        ingest::end_process(&self.context, &self.thread_id, holder_id, end)?;
+        let checkpoints = self.capture_open_turn_end();
+        let (ref_syncs, changes) = ingest::end_process_with_checkpoints(
+            &self.context,
+            &self.thread_id,
+            holder_id,
+            end,
+            checkpoints,
+        )?;
+        self.sync_checkpoint_refs(&ref_syncs);
+        self.context.database.publish(&changes);
         Ok(Attempt::Done)
     }
 
@@ -706,6 +723,7 @@ impl Runner {
             return Ok(IngestOutcome::Committed);
         }
         batch.fork_translation = self.resolve_fork_anchor_translation(&batch)?;
+        batch.checkpoints = self.capture_batch_checkpoints(&delivers, &batch);
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
         let (outcome, changes) = database.write_unpublished(move |tx| {
             apply_batch(
@@ -718,8 +736,8 @@ impl Runner {
                 now,
             )
         })?;
-        let batch = match outcome {
-            IngestTx::Committed(batch) => *batch,
+        let (batch, ref_syncs) = match outcome {
+            IngestTx::Committed(batch, ref_syncs) => (*batch, ref_syncs),
             IngestTx::Aborted(saved_adapter) => {
                 process.adapter = HarnessAdapter::restore(&saved_adapter)?;
                 process.cursor = cursor_before;
@@ -727,6 +745,7 @@ impl Runner {
             }
             IngestTx::ProcessGone => return Ok(IngestOutcome::ProcessGone),
         };
+        self.sync_checkpoint_refs(&ref_syncs);
         let ack_ok = !read || writer.acknowledge(batch.cursor).is_ok();
         if !ack_ok && batch.end.is_some() {
             // Any other batch is acknowledged with the next one, but this is the last.
@@ -756,6 +775,296 @@ impl Runner {
             process.end(writer, force, ProcessEnd::Exited);
         }
         Ok(IngestOutcome::Committed)
+    }
+
+    /// Captures git workspace snapshots outside SQLite for any Turn boundaries in `batch` (or
+    /// right before a `Prompt` is sent to the Harness). Skips cleanly outside git repos.
+    fn capture_batch_checkpoints(&self, delivers: &Delivers, batch: &Batch) -> CheckpointSnapshots {
+        let turn_start_count = batch
+            .events
+            .iter()
+            .filter(|event| {
+                event.scope.is_none() && matches!(event.kind, EventKind::TurnStarted { .. })
+            })
+            .count();
+        let has_turn_start = turn_start_count > 0;
+        let has_non_message_start = batch.events.iter().any(|event| {
+            event.scope.is_none()
+                && matches!(
+                    &event.kind,
+                    EventKind::TurnStarted { cause }
+                        if !matches!(cause, stead_harness::TurnCause::Message)
+                )
+        });
+        let has_turn_finish = batch.events.iter().any(|event| {
+            event.scope.is_none() && matches!(event.kind, EventKind::TurnFinished { .. })
+        });
+        let might_end_open_turn = batch.end.is_some();
+        if !delivers.a_prompt && !has_turn_start && !has_turn_finish && !might_end_open_turn {
+            return CheckpointSnapshots::default();
+        }
+        let state = self.context.database.read(|connection| {
+            let Some(thread) = threads::get(connection, &self.thread_id)? else {
+                return Ok(None);
+            };
+            let existing_pending = db_checkpoints::pending_start(connection, &self.thread_id)?;
+            let open_turn_id = harness_sessions::mapping(connection, &self.thread_id)?
+                .visible_turn_id()
+                .cloned();
+            let open_cp = match &open_turn_id {
+                Some(turn_id) => db_checkpoints::get(connection, &self.thread_id, turn_id)?,
+                None => None,
+            };
+            Ok(Some((thread.cwd, existing_pending, open_cp)))
+        });
+        let Ok(Some((cwd, existing_pending, open_cp))) = state else {
+            return CheckpointSnapshots::default();
+        };
+        let upgrader = Some(self.context.upgrader.as_ref());
+        let wt = match checkpoint_git::resolve_work_tree(Path::new(&cwd), upgrader) {
+            Ok(Some(wt)) => wt,
+            Ok(None) => return CheckpointSnapshots::default(),
+            Err(error) => {
+                tracing::debug!(thread_id = %self.thread_id, %cwd, %error, "cannot inspect git repo for checkpoints");
+                return CheckpointSnapshots::default();
+            }
+        };
+
+        let mut snapshots = CheckpointSnapshots::default();
+        if delivers.a_prompt {
+            let pin = checkpoint_git::pending_start_ref(&self.thread_id);
+            match checkpoint_git::capture_snapshot(
+                &wt.top_level,
+                Some(pin.as_str()),
+                "stead turn start checkpoint",
+                upgrader,
+            ) {
+                Ok(Some(snap)) => {
+                    snapshots.pending_start = Some(PendingStart {
+                        repo: snap.repo,
+                        commit_oid: snap.commit_oid,
+                        head_oid: snap.head_oid,
+                        reflog_count: snap.reflog_count,
+                    });
+                }
+                Ok(None) => return CheckpointSnapshots::default(),
+                Err(error) => {
+                    tracing::warn!(thread_id = %self.thread_id, %error, "cannot capture pre-prompt checkpoint");
+                }
+            }
+        }
+
+        let pending_count =
+            usize::from(existing_pending.is_some() || snapshots.pending_start.is_some());
+        let need_turn_start =
+            has_turn_start && (has_non_message_start || turn_start_count > pending_count);
+        if need_turn_start {
+            let pin = (existing_pending.is_none() && snapshots.pending_start.is_none())
+                .then(|| checkpoint_git::pending_start_ref(&self.thread_id));
+            match checkpoint_git::capture_snapshot(
+                &wt.top_level,
+                pin.as_ref().map(|r| r.as_str()),
+                "stead turn start checkpoint",
+                upgrader,
+            ) {
+                Ok(Some(snap)) => {
+                    snapshots.turn_start_pinned = pin.is_some();
+                    snapshots.turn_start = Some(PendingStart {
+                        repo: snap.repo,
+                        commit_oid: snap.commit_oid,
+                        head_oid: snap.head_oid,
+                        reflog_count: snap.reflog_count,
+                    });
+                }
+                Ok(None) => return snapshots,
+                Err(error) => {
+                    tracing::warn!(thread_id = %self.thread_id, %error, "cannot capture Turn start checkpoint");
+                }
+            }
+        }
+
+        let has_turn_for_exit = open_cp.is_some()
+            || has_turn_start
+            || existing_pending.is_some()
+            || snapshots.pending_start.is_some();
+        let need_turn_end = has_turn_finish || (might_end_open_turn && has_turn_for_exit);
+        if need_turn_end {
+            let (start_head, start_reflog_count) = open_cp
+                .as_ref()
+                .map(|cp| (cp.start_head.as_deref(), cp.start_reflog_count))
+                .or_else(|| {
+                    existing_pending
+                        .as_ref()
+                        .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                })
+                .or_else(|| {
+                    snapshots
+                        .turn_start
+                        .as_ref()
+                        .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                })
+                .or_else(|| {
+                    snapshots
+                        .pending_start
+                        .as_ref()
+                        .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                })
+                .unwrap_or((None, u64::MAX));
+            snapshots.turn_end = self.capture_turn_end_snapshot(
+                &wt.top_level,
+                start_head,
+                start_reflog_count,
+                upgrader,
+            );
+        }
+        snapshots
+    }
+
+    /// Captures a Turn-end snapshot when a holder is lost mid-Turn (or after a prompt was delivered
+    /// before `TurnStarted`) so the interrupted Turn still records its `end` checkpoint and
+    /// `turn_diff`.
+    fn capture_open_turn_end(&self) -> CheckpointSnapshots {
+        let state = self.context.database.read(|connection| {
+            let Some(thread) = threads::get(connection, &self.thread_id)? else {
+                return Ok(None);
+            };
+            if let Some(turn_id) = harness_sessions::mapping(connection, &self.thread_id)?
+                .visible_turn_id()
+                .cloned()
+                && let Some(cp) = db_checkpoints::get(connection, &self.thread_id, &turn_id)?
+            {
+                return Ok(Some((thread.cwd, cp.start_head, cp.start_reflog_count)));
+            }
+            if let Some(pending) = db_checkpoints::pending_start(connection, &self.thread_id)? {
+                return Ok(Some((thread.cwd, pending.head_oid, pending.reflog_count)));
+            }
+            Ok(None)
+        });
+        let Ok(Some((cwd, start_head, start_reflog_count))) = state else {
+            return CheckpointSnapshots::default();
+        };
+        let upgrader = Some(self.context.upgrader.as_ref());
+        let Ok(Some(wt)) = checkpoint_git::resolve_work_tree(Path::new(&cwd), upgrader) else {
+            return CheckpointSnapshots::default();
+        };
+        CheckpointSnapshots {
+            turn_end: self.capture_turn_end_snapshot(
+                &wt.top_level,
+                start_head.as_deref(),
+                start_reflog_count,
+                upgrader,
+            ),
+            ..CheckpointSnapshots::default()
+        }
+    }
+
+    /// Captures a pinned `pending-end` snapshot and classifies pull/merge activity against the
+    /// Turn's start head and reflog count.
+    fn capture_turn_end_snapshot(
+        &self,
+        work_tree: &Path,
+        start_head: Option<&str>,
+        start_reflog_count: u64,
+        upgrader: Option<&crate::upgrade::Upgrader>,
+    ) -> Option<CapturedEnd> {
+        let pin = checkpoint_git::pending_end_ref(&self.thread_id);
+        let end_snap = match checkpoint_git::capture_snapshot(
+            work_tree,
+            Some(pin.as_str()),
+            "stead turn end checkpoint",
+            upgrader,
+        ) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(thread_id = %self.thread_id, %error, "cannot capture Turn end checkpoint");
+                return None;
+            }
+        };
+        let baseline_reflog = if start_reflog_count == u64::MAX {
+            end_snap.reflog_count
+        } else {
+            start_reflog_count
+        };
+        let activity = checkpoint_git::detect_turn_activity(
+            work_tree,
+            start_head,
+            baseline_reflog,
+            end_snap.head_oid.as_deref(),
+            end_snap.reflog_count,
+            upgrader,
+        );
+        Some(CapturedEnd {
+            repo: end_snap.repo,
+            commit_oid: end_snap.commit_oid,
+            head_oid: end_snap.head_oid,
+            pulled: activity.pulled,
+            merged: activity.merged,
+        })
+    }
+
+    /// Writes committed checkpoint refs to git before `database.publish` notifies subscribers.
+    ///
+    /// Coalesces operations per `(thread_id, turn_id, repo)` into one atomic `git update-ref`
+    /// transaction and only marks `(thread_id, turn_id)` synced when every sync for that pair
+    /// succeeded.
+    fn sync_checkpoint_refs(&self, ref_syncs: &[PendingRefSync]) {
+        if ref_syncs.is_empty() {
+            return;
+        }
+        let upgrader = Some(self.context.upgrader.as_ref());
+        let mut grouped: Vec<(
+            ThreadId,
+            stead_protocol::thread_log::TurnId,
+            String,
+            Vec<checkpoint_git::RefOp>,
+        )> = Vec::new();
+        for sync in ref_syncs {
+            if let Some(entry) = grouped.iter_mut().find(|(tid, turn, repo, _)| {
+                *tid == sync.thread_id && *turn == sync.turn_id && *repo == sync.repo
+            }) {
+                entry.3.extend(sync.ops.iter().cloned());
+            } else {
+                grouped.push((
+                    sync.thread_id.clone(),
+                    sync.turn_id.clone(),
+                    sync.repo.clone(),
+                    sync.ops.clone(),
+                ));
+            }
+        }
+        let mut succeeded = std::collections::BTreeSet::new();
+        let mut failed = std::collections::BTreeSet::new();
+        for (thread_id, turn_id, repo, ops) in grouped {
+            match checkpoint_git::apply_ref_ops(Path::new(&repo), &ops, upgrader) {
+                Ok(()) => {
+                    succeeded.insert((thread_id, turn_id));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %thread_id,
+                        %turn_id,
+                        %error,
+                        "cannot write checkpoint refs to git"
+                    );
+                    failed.insert((thread_id, turn_id));
+                }
+            }
+        }
+        let synced: Vec<_> = succeeded
+            .into_iter()
+            .filter(|pair| !failed.contains(pair))
+            .collect();
+        if !synced.is_empty()
+            && let Err(error) = self.context.database.write(move |tx| {
+                for (thread_id, turn_id) in &synced {
+                    db_checkpoints::mark_refs_synced(tx, thread_id, turn_id)?;
+                }
+                Ok(())
+            })
+        {
+            tracing::warn!(%error, "cannot mark checkpoint refs synced");
+        }
     }
 
     /// Reads Claude's forked transcript outside the write lock to compute any anchor translation
@@ -1011,7 +1320,7 @@ enum IngestOutcome {
 
 /// Internal result of [`apply_batch`] inside `database.write_unpublished`.
 enum IngestTx {
-    Committed(Box<Batch>),
+    Committed(Box<Batch>, Vec<PendingRefSync>),
     Aborted(StateBlob),
     ProcessGone,
 }
@@ -1134,8 +1443,8 @@ fn apply_batch(
         // before its process is gone.
         batch.inputs.clear();
     }
-    ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
-    Ok(IngestTx::Committed(Box::new(batch)))
+    let ref_syncs = ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
+    Ok(IngestTx::Committed(Box::new(batch), ref_syncs))
 }
 
 /// Polling interval for `AgyReader` child work: 250ms while Subagents are tracked or a started one
@@ -1593,6 +1902,7 @@ impl Process {
             adapter_state: self.adapter.save_state()?,
             pending_rewind,
             fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
             end,
             exit_request,
         })
@@ -1874,7 +2184,7 @@ mod tests {
                 move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
-        assert!(matches!(outcome, IngestTx::Committed(_)));
+        assert!(matches!(outcome, IngestTx::Committed(..)));
         let accepted = db.read(|c| outbox::accepted(c, &thread_id)).unwrap();
         assert!(accepted.is_empty(), "prompt should now be marked given");
 
@@ -2910,6 +3220,7 @@ mod tests {
             adapter_state: saved_adapter.clone(),
             pending_rewind: PendingRewindChange::Cleared(anchor),
             fork_translation: None,
+            checkpoints: ingest::CheckpointSnapshots::default(),
             end: None,
             exit_request: None,
         };
@@ -2969,6 +3280,7 @@ mod tests {
                     adapter_state: saved_adapter.clone(),
                     pending_rewind: PendingRewindChange::Unchanged,
                     fork_translation: None,
+                    checkpoints: ingest::CheckpointSnapshots::default(),
                     end: Some(ProcessEnd::Replaced),
                     exit_request: None,
                 };
@@ -3414,7 +3726,7 @@ mod tests {
                 move |tx| apply_batch(tx, &thread_id, &holder_id, &profiles, &delivers, batch, now)
             })
             .unwrap();
-        assert!(matches!(outcome, IngestTx::Committed(_)));
+        assert!(matches!(outcome, IngestTx::Committed(..)));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3728,5 +4040,671 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn sync_checkpoint_refs_does_not_mark_synced_when_end_ref_fails() {
+        use std::collections::BTreeMap;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::MIGRATIONS;
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-runner-sync-fail-{}",
+            crate::random::uuid().unwrap()
+        ));
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{:?}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@stead.example"]);
+        run_git(&["config", "user.name", "Stead Test"]);
+        fs::write(repo.join("a.txt"), "v0\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+        let repo = fs::canonicalize(&repo).unwrap();
+
+        let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            now,
+            |_| (),
+        )
+        .unwrap();
+        let thread_id = ThreadId::new("01KCP00000SYNCFAIL00000001");
+        let turn_id = stead_protocol::thread_log::TurnId::new("01KCP00000SYNCFAILTURN0001");
+        let sref = checkpoint_git::start_ref(&thread_id, &turn_id);
+        let eref = checkpoint_git::end_ref(&thread_id, &turn_id);
+        let snap = checkpoint_git::capture_snapshot(&repo, None, "start", None)
+            .unwrap()
+            .unwrap();
+        let repo_str = snap.repo.clone();
+        db.write({
+            let thread_id = thread_id.clone();
+            let turn_id = turn_id.clone();
+            let sref = sref.clone();
+            let eref = eref.clone();
+            let repo_str = repo_str.clone();
+            let oid = snap.commit_oid.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: repo_str.clone(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "claude".to_owned(),
+                        model: None,
+                        effort: None,
+                        model_options: BTreeMap::new(),
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                db_checkpoints::record_start(
+                    tx,
+                    &db_checkpoints::NewTurnStart {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        repo: repo_str,
+                        start_ref: sref,
+                        start_commit: oid.clone(),
+                        start_head: snap.head_oid,
+                        start_reflog_count: snap.reflog_count,
+                    },
+                )?;
+                db_checkpoints::record_end(
+                    tx,
+                    &thread_id,
+                    &turn_id,
+                    &db_checkpoints::TurnEndUpdate {
+                        end_ref: eref,
+                        end_commit: oid,
+                        end_head: None,
+                        pulled: false,
+                        merged: false,
+                    },
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|var| (var == "HOME").then(|| "/home/dev".into())),
+        };
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Arc::new(Context::for_test(db, profile_source, paths, lock, now));
+        let (runner, _control) = Runner::new(Arc::clone(&context), thread_id.clone());
+
+        // Same-batch `start` (valid) + `end` (invalid OID) for the same `(thread_id, turn_id)`:
+        // `refs_synced` MUST remain `false` so startup recovery retries it.
+        runner.sync_checkpoint_refs(&[
+            ingest::PendingRefSync {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                repo: repo_str.clone(),
+                ops: vec![checkpoint_git::RefOp::Update {
+                    ref_name: sref.as_str().to_owned(),
+                    oid: snap.commit_oid.clone(),
+                }],
+            },
+            ingest::PendingRefSync {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                repo: repo_str,
+                ops: vec![checkpoint_git::RefOp::Update {
+                    ref_name: eref.as_str().to_owned(),
+                    oid: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned(),
+                }],
+            },
+        ]);
+        let stored = context
+            .database
+            .read(|conn| db_checkpoints::get(conn, &thread_id, &turn_id))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !stored.refs_synced,
+            "failed end_ref sync must leave refs_synced = false"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_checkpoints_cover_same_batch_exit_pending_exit_and_multi_turn_batches() {
+        use std::collections::BTreeMap;
+        use stead_harness::claude::ClaudeAdapter;
+        use stead_harness::{Adapter, CommandId, Event, NativeSessionId, TurnOutcome};
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+        use stead_protocol::thread_log::{EntryBody, Item, ItemId, ItemKind, Origin};
+
+        use crate::database::MIGRATIONS;
+        use crate::database::harness_sessions::SessionProcess;
+        use crate::database::holders::{HolderKind, HolderOwner};
+        use crate::database::thread_log::{self, NewEntry};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-runner-batch-cp-{}",
+            crate::random::uuid().unwrap()
+        ));
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{:?}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@stead.example"]);
+        run_git(&["config", "user.name", "Stead Test"]);
+        fs::write(repo.join("a.txt"), "v0\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+        let repo = fs::canonicalize(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            now,
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|var| (var == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = profile_source.current();
+        let key = profiles.continuation_key(&profiles.find("claude").unwrap());
+        let thread_id = ThreadId::new("01KCP00000BATCHCP000000001");
+        let holder_id = HolderId::new("01KCP00000BATCHH0000000001").unwrap();
+        let adapter_state = ClaudeAdapter::new(NativeSessionId::new("claude-batch-1"))
+            .save_state()
+            .unwrap();
+
+        db.write({
+            let thread_id = thread_id.clone();
+            let holder_id = holder_id.clone();
+            let repo_str = repo_str.clone();
+            let adapter_state = adapter_state.clone();
+            let dir = dir.clone();
+            let key = key.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: repo_str,
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "claude".to_owned(),
+                        model: None,
+                        effort: None,
+                        model_options: BTreeMap::new(),
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(thread_id.clone()),
+                        paths: HolderPaths::new(dir.join("h.sock"), dir.join("h.spool")),
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    },
+                )?;
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    None,
+                    &key,
+                    &SessionProcess {
+                        holder_id,
+                        adapter_state,
+                        runs_with: None,
+                        stale: false,
+                    },
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Arc::new(Context::for_test(db, profile_source, paths, lock, now));
+        let (runner, _control) = Runner::new(Arc::clone(&context), thread_id.clone());
+
+        let make_batch = |events: Vec<Event>, end: Option<ProcessEnd>| Batch {
+            cursor: 0,
+            written: Vec::new(),
+            given: Vec::new(),
+            held: Vec::new(),
+            saves_session: false,
+            events,
+            inputs: Vec::new(),
+            link_frames: Vec::new(),
+            adapter_state: adapter_state.clone(),
+            pending_rewind: PendingRewindChange::Unchanged,
+            fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
+            end,
+            exit_request: None,
+        };
+        let no_delivers = Delivers::of(&[]);
+
+        // 1. Multi-Turn batch (2 `TurnStarted { cause: Message }` in one batch while
+        //    `pending_checkpoints` has 1 row): captures `turn_start` AND `turn_end`, so BOTH
+        //    Turn 1 and Turn 2 record `start`, `end`, and `TurnDiff`, and `sync_checkpoint_refs`
+        //    writes all refs cleanly even though both Turns emit `Delete(pending-end)`.
+        let pending_start_name = checkpoint_git::pending_start_ref(&thread_id);
+        let pending_end_name = checkpoint_git::pending_end_ref(&thread_id);
+        let pre_snap =
+            checkpoint_git::capture_snapshot(&repo, Some(pending_start_name.as_str()), "pre", None)
+                .unwrap()
+                .unwrap();
+        context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                move |tx| {
+                    db_checkpoints::set_pending_start(
+                        tx,
+                        &thread_id,
+                        &PendingStart {
+                            repo: pre_snap.repo,
+                            commit_oid: pre_snap.commit_oid,
+                            head_oid: pre_snap.head_oid,
+                            reflog_count: pre_snap.reflog_count,
+                        },
+                    )
+                }
+            })
+            .unwrap();
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        let mut multi_batch = make_batch(
+            vec![
+                Event::new(EventKind::TurnStarted {
+                    cause: stead_harness::TurnCause::Message,
+                }),
+                Event::new(EventKind::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                }),
+                Event::new(EventKind::TurnStarted {
+                    cause: stead_harness::TurnCause::Message,
+                }),
+                Event::new(EventKind::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                }),
+            ],
+            None,
+        );
+        multi_batch.checkpoints = runner.capture_batch_checkpoints(&no_delivers, &multi_batch);
+        assert!(multi_batch.checkpoints.turn_start.is_some());
+        assert!(multi_batch.checkpoints.turn_end.is_some());
+        let multi_syncs = context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let holder_id = holder_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| ingest::apply(tx, &thread_id, &holder_id, &multi_batch, &profiles, now)
+            })
+            .unwrap();
+        runner.sync_checkpoint_refs(&multi_syncs);
+        let cps = context
+            .database
+            .read(|conn| db_checkpoints::of_thread(conn, &thread_id))
+            .unwrap();
+        assert_eq!(cps.len(), 2, "both Turns must have checkpoints: {cps:?}");
+        assert!(cps.iter().all(|cp| cp.end_ref.is_some()), "{cps:?}");
+        assert!(
+            cps.iter().all(|cp| cp.refs_synced),
+            "both Turns must be marked refs_synced after sync_checkpoint_refs: {cps:?}"
+        );
+        for cp in &cps {
+            assert!(
+                checkpoint_git::ref_commit(&repo, cp.start_ref.as_str(), None)
+                    .unwrap()
+                    .is_some(),
+                "missing synced start_ref {}",
+                cp.start_ref
+            );
+            assert!(
+                checkpoint_git::ref_commit(&repo, cp.end_ref.as_ref().unwrap().as_str(), None)
+                    .unwrap()
+                    .is_some(),
+                "missing synced end_ref {:?}",
+                cp.end_ref
+            );
+        }
+        assert_eq!(
+            checkpoint_git::ref_commit(&repo, pending_start_name.as_str(), None).unwrap(),
+            None
+        );
+        assert_eq!(
+            checkpoint_git::ref_commit(&repo, pending_end_name.as_str(), None).unwrap(),
+            None
+        );
+        let items = context
+            .database
+            .read(|conn| Ok(thread_log::snapshot(conn, &thread_id)?.unwrap().1))
+            .unwrap();
+        let turn_diff_count = items
+            .as_slice()
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::TurnDiff { .. }))
+            .count();
+        assert_eq!(turn_diff_count, 2, "both Turns must emit TurnDiff");
+
+        // 2. Same-batch `TurnStarted` + `ProcessEnd::Exited` (with no `TurnFinished` event and
+        //    `open_cp == None` prior to commit): captures `turn_end`, so `settle()` records
+        //    `end_ref` and emits `TurnDiff`.
+        fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        let mut exit_batch = make_batch(
+            vec![Event::new(EventKind::TurnStarted {
+                cause: stead_harness::TurnCause::Message,
+            })],
+            Some(ProcessEnd::Exited),
+        );
+        exit_batch.checkpoints = runner.capture_batch_checkpoints(&no_delivers, &exit_batch);
+        assert!(
+            exit_batch.checkpoints.turn_end.is_some(),
+            "same-batch TurnStarted + exit must capture turn_end"
+        );
+        let exit_syncs = context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let holder_id = holder_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| ingest::apply(tx, &thread_id, &holder_id, &exit_batch, &profiles, now)
+            })
+            .unwrap();
+        runner.sync_checkpoint_refs(&exit_syncs);
+        let cps_after_exit = context
+            .database
+            .read(|conn| db_checkpoints::of_thread(conn, &thread_id))
+            .unwrap();
+        assert_eq!(cps_after_exit.len(), 3, "{cps_after_exit:?}");
+        assert!(
+            cps_after_exit
+                .iter()
+                .all(|cp| cp.end_ref.is_some() && cp.refs_synced),
+            "same-batch exit Turn must have synced end_ref: {cps_after_exit:?}"
+        );
+
+        // 3. `capture_open_turn_end` with `pending_start` and no `visible_turn_id` (holder lost
+        //    after prompt delivery before `TurnStarted`) still captures `turn_end`, and
+        //    `ingest::apply` + `sync_checkpoint_refs` on a zero-event `ProcessEnd::Exited` batch
+        //    with a pending accepted user message synthesizes the Turn with synced `start_ref`,
+        //    `end_ref`, and `TurnDiff`.
+        let holder_id2 = HolderId::new("01KCP00000BATCHH0000000002").unwrap();
+        let pre3 = checkpoint_git::capture_snapshot(
+            &repo,
+            Some(pending_start_name.as_str()),
+            "pre3",
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let holder_id2 = holder_id2.clone();
+                let adapter_state = adapter_state.clone();
+                let dir = dir.clone();
+                let key = key.clone();
+                move |tx| {
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: holder_id2.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths: HolderPaths::new(dir.join("h2.sock"), dir.join("h2.spool")),
+                            pid: None,
+                            protocol_version: None,
+                            state: HolderState::Running,
+                            cursor: 0,
+                        },
+                    )?;
+                    harness_sessions::start_process(
+                        tx,
+                        &thread_id,
+                        None,
+                        &key,
+                        &SessionProcess {
+                            holder_id: holder_id2,
+                            adapter_state,
+                            runs_with: None,
+                            stale: false,
+                        },
+                    )?;
+                    let user_item_id = ItemId::new("01KCP00000USERMSG000000001");
+                    thread_log::append(
+                        tx,
+                        &thread_id,
+                        NewEntry {
+                            timestamp: now,
+                            turn_id: None,
+                            body: EntryBody::Create {
+                                item: Item {
+                                    id: user_item_id.clone(),
+                                    turn_id: None,
+                                    scope: None,
+                                    session_index: 0,
+                                    anchor: None,
+                                    origin: Origin::Live,
+                                    rewound_by: None,
+                                    resolution: None,
+                                    kind: ItemKind::UserMessage {
+                                        text: "pending prompt".to_owned(),
+                                        attachments: Vec::new(),
+                                        withdrawn: false,
+                                        sender: None,
+                                    },
+                                },
+                            },
+                        },
+                    )?;
+                    harness_sessions::update_mapping(tx, &thread_id, |mapping| {
+                        mapping.user_message_accepted(
+                            CommandId::new("cmd-pending-exit"),
+                            user_item_id,
+                        );
+                    })?;
+                    db_checkpoints::set_pending_start(
+                        tx,
+                        &thread_id,
+                        &PendingStart {
+                            repo: pre3.repo,
+                            commit_oid: pre3.commit_oid,
+                            head_oid: pre3.head_oid,
+                            reflog_count: pre3.reflog_count,
+                        },
+                    )
+                }
+            })
+            .unwrap();
+        fs::write(repo.join("a.txt"), "v3\n").unwrap();
+        let pending_end_snaps = runner.capture_open_turn_end();
+        assert!(
+            pending_end_snaps.turn_end.is_some(),
+            "capture_open_turn_end must fall back to pending_start when visible_turn_id is None"
+        );
+        // Same-batch `pending_start` + `ProcessEnd::Exited` (with zero events) also captures
+        // `turn_end` so `settle()` records `end_ref` and `TurnDiff` on the synthesized Turn.
+        let mut pending_exit_batch = make_batch(Vec::new(), Some(ProcessEnd::Exited));
+        pending_exit_batch.checkpoints =
+            runner.capture_batch_checkpoints(&no_delivers, &pending_exit_batch);
+        assert!(
+            pending_exit_batch.checkpoints.turn_end.is_some(),
+            "process exit with existing pending_start must capture turn_end"
+        );
+        let pending_exit_syncs = context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| {
+                    ingest::apply(
+                        tx,
+                        &thread_id,
+                        &holder_id2,
+                        &pending_exit_batch,
+                        &profiles,
+                        now,
+                    )
+                }
+            })
+            .unwrap();
+        runner.sync_checkpoint_refs(&pending_exit_syncs);
+        let cps_after_pending = context
+            .database
+            .read(|conn| db_checkpoints::of_thread(conn, &thread_id))
+            .unwrap();
+        assert_eq!(cps_after_pending.len(), 4, "{cps_after_pending:?}");
+        assert!(
+            cps_after_pending
+                .iter()
+                .all(|cp| cp.end_ref.is_some() && cp.refs_synced),
+            "every Turn including synthesized Turn must have synced end_ref: {cps_after_pending:?}"
+        );
+        let items_after_pending = context
+            .database
+            .read(|conn| Ok(thread_log::snapshot(conn, &thread_id)?.unwrap().1))
+            .unwrap();
+        let final_turn_diffs: Vec<_> = items_after_pending
+            .as_slice()
+            .iter()
+            .filter_map(|item| match (&item.turn_id, &item.kind) {
+                (Some(turn_id), ItemKind::TurnDiff { start_ref, end_ref }) => {
+                    Some((turn_id, start_ref, end_ref))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            final_turn_diffs.len(),
+            4,
+            "synthesized Turn must emit TurnDiff"
+        );
+        let (synth_turn_id, synth_start_ref, synth_end_ref) = *final_turn_diffs.last().unwrap();
+        let synth_cp = context
+            .database
+            .read(|conn| db_checkpoints::get(conn, &thread_id, synth_turn_id))
+            .unwrap()
+            .expect("synthesized Turn checkpoint row");
+        assert_eq!(&synth_cp.start_ref, synth_start_ref);
+        assert_eq!(synth_cp.end_ref.as_ref(), Some(synth_end_ref));
+        assert!(synth_cp.refs_synced);
+        assert!(
+            checkpoint_git::ref_commit(&repo, synth_cp.start_ref.as_str(), None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            checkpoint_git::ref_commit(&repo, synth_end_ref.as_str(), None)
+                .unwrap()
+                .is_some()
+        );
+        let synth_diff = checkpoint_git::diff_refs(
+            &repo,
+            synth_cp.start_ref.as_str(),
+            synth_end_ref.as_str(),
+            false,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            synth_diff.patch.contains("-v2") && synth_diff.patch.contains("+v3"),
+            "synthesized Turn diff should capture v2 -> v3: {}",
+            synth_diff.patch
+        );
+        assert_eq!(
+            checkpoint_git::ref_commit(&repo, pending_start_name.as_str(), None).unwrap(),
+            None
+        );
+        assert_eq!(
+            checkpoint_git::ref_commit(&repo, pending_end_name.as_str(), None).unwrap(),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

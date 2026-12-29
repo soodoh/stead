@@ -23,8 +23,9 @@ use std::time::Duration;
 
 use stead_protocol::thread_log::ThreadId;
 
+use crate::checkpoints;
 use crate::connections::Clock;
-use crate::database::{Database, holders, outbox};
+use crate::database::{Database, checkpoints as db_checkpoints, holders, outbox};
 use crate::mcp::McpServer;
 use crate::paths::Paths;
 use crate::profile::ProfileSource;
@@ -173,14 +174,19 @@ impl Harnesses {
             runners: BTreeMap::new(),
             cleanups: Vec::new(),
         };
+        if let Err(error) = checkpoints::sync_unsynced_refs(
+            &supervisor.context.database,
+            Some(&supervisor.context.upgrader),
+        ) {
+            tracing::warn!(%error, "cannot sync pending checkpoint refs during recovery");
+        }
         let (open, deleted) = supervisor
             .context
             .database
             .read(|connection| {
-                Ok((
-                    holders::open_for_threads(connection)?,
-                    holders::deleted_threads(connection)?,
-                ))
+                let mut deleted = holders::deleted_threads(connection)?;
+                deleted.extend(db_checkpoints::deleted_threads(connection)?);
+                Ok((holders::open_for_threads(connection)?, deleted))
             })
             .map_err(io::Error::other)?;
         let (recovering, recovered) = mpsc::channel();
@@ -340,6 +346,13 @@ impl Supervisor {
                 }
                 if let Err(error) = end_holders(&context.database, &thread_id) {
                     tracing::error!(%thread_id, %error, "cannot end a deleted Thread's holders");
+                }
+                if let Err(error) = checkpoints::cleanup_thread_refs(
+                    &context.database,
+                    &thread_id,
+                    Some(&context.upgrader),
+                ) {
+                    tracing::warn!(%thread_id, %error, "cannot clean up a deleted Thread's checkpoint refs");
                 }
             });
         match cleanup {
