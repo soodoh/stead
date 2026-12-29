@@ -453,19 +453,14 @@ impl World {
             // though `Message(Parent, who)` is still in the parent's transcript.
             let is_direct_child_of_caller = by != Parent && who.starter() == by;
             let is_read = |action| has(before, action, |act| act.end <= read);
-            let is_unread = |action| has(before, action, |act| act.end > read);
             if who == Child {
                 continue;
             }
             let starter = who.starter();
-            let stops_starter = stop.action.stops(starter) && stop.was_running[starter as usize];
             if !is_direct_child_of_caller {
-                let is_starter_known = self.last_run(starter, stop).is_some_and(|run| {
-                    is_read(Start(starter)) && (run.end <= read || run.live == LiveReport::Reported)
-                });
                 // The message begins a run that the stop ends, or seems to begin one after it.
                 if has(before, Message(starter, who), |sent| {
-                    sent.end > read && !(is_starter_known && sent.was_running[who as usize])
+                    sent.end > read && !sent.was_running[who as usize]
                 }) {
                     defects.insert(Defect::RunAfterStop);
                 }
@@ -534,8 +529,6 @@ impl World {
                         defects.insert(Defect::UntellableOrder);
                     }
                 }
-            } else if !is_direct_child_of_caller && !stops_starter && is_unread(Start(who)) {
-                defects.insert(Defect::RunAfterStop);
             }
         }
     }

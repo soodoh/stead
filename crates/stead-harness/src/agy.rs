@@ -204,14 +204,15 @@ impl AgyReader {
             .any(|path| changed_within(path, within));
         session
     }
-}
-
-impl SessionReader for AgyReader {
-    fn read(
+    /// Reads new events from `session` for [`AgyAdapter`], allowing `sender=system` idle reports
+    /// for Subagents in `allow_idle_for` to bypass `completed_by_message` deduplication on new
+    /// steps, and returning any Subagents whose new idle report was suppressed.
+    pub(super) fn read_for_adapter(
         &self,
         session: &NativeSessionId,
         after: Option<&Anchor>,
-    ) -> Result<Vec<SessionEvent>, ReaderError> {
+        allow_idle_for: &BTreeSet<NativeSessionId>,
+    ) -> Result<(Vec<SessionEvent>, BTreeSet<NativeSessionId>), ReaderError> {
         let transcript = self.existing_transcript(session)?;
         let after = after
             .map(|anchor| Ok((step(anchor)?, anchor)))
@@ -222,17 +223,30 @@ impl SessionReader for AgyReader {
         {
             return Err(ReaderError::AnchorNotFound(anchor.clone()));
         }
-        let mut mapper = Mapper::new(session, self.scope(session, &records)?);
+        let mut mapper = Mapper::new(session, self.scope(session, &records)?)
+            .with_allow_idle_for(allow_idle_for);
         let mut events = Vec::new();
         let mut records = records.into_iter();
         while let Some(record) = records.next() {
             let is_new = after.is_none_or(|(after, _)| record.step_index > after);
-            let mapped = mapper.map(record, records.as_slice());
+            let mapped = mapper.map(record, records.as_slice(), is_new);
             if is_new {
                 events.extend(mapped);
             }
         }
-        Ok(events)
+        Ok((events, mapper.into_suppressed_idle()))
+    }
+}
+
+impl SessionReader for AgyReader {
+    fn read(
+        &self,
+        session: &NativeSessionId,
+        after: Option<&Anchor>,
+    ) -> Result<Vec<SessionEvent>, ReaderError> {
+        let empty = BTreeSet::new();
+        self.read_for_adapter(session, after, &empty)
+            .map(|(events, _)| events)
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {
