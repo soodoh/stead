@@ -75,3 +75,17 @@ pub mod usage_limits;
 pub mod view_activity;
 pub mod web;
 pub mod worktrees;
+
+/// Multiplexer environment variables stripped from processes Steady launches (ADR 0004), so a
+/// child never mistakes itself for a pane in the user's outer multiplexer.
+pub(crate) const MULTIPLEXER_ENV_VARS: &[&str] = &[
+    "TMUX",
+    "TMUX_PANE",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SOCKET_PATH",
+    "STY",
+];
