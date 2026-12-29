@@ -27,7 +27,8 @@ export type PureTest = BinaryName & { test: string };
 // differently: no threads, async tasks, processes, sockets, mutating files, HashMap iteration
 // order, randomness, or wall clock. Each still runs once in check:test, once in check:test-musl
 // and once in the nightly macOS run.
-// The exceptions are stead-harness::{agy,agy_orders,opencode}, noted beside them below.
+// The exceptions are stead-harness::{agy,agy_orders,opencode} and the six stead-engine suites
+// noted beside them below.
 const PURE_BINARIES: BinaryName[] = [
 	// stead-protocol: frame serde, codec, golden files (read-only unless UPDATE_SCHEMA is set),
 	// truncation, wire conventions, and the in-memory ClientSession state machine.
@@ -80,6 +81,17 @@ const PURE_BINARIES: BinaryName[] = [
 		"pi_replay",
 		"version_notices",
 	].map((name) => ({ package: "stead-harness", name })),
+	// stead-engine: deterministic workflow engine runs over MemoryHost (manual clock, SplitMix64
+	// random(), sorted entry-point discovery) on tokio's single-threaded current_thread runtime
+	// (features `macros`, `rt` only); stead.js overrides Date.now/Math.random and deletes
+	// globalThis.performance. These six suites only write per-test tempdir() workflow sources on
+	// one thread via common::load / fs::write / fs::create_dir; schedules uses AtomicBool only for
+	// its single-threaded WakeFlag, and waits uses Arc<Mutex<...>> only for single-threaded
+	// ExecGate and exec recording. Left stressed: load (OS filesystem and symlink behaviour, in
+	// os_paths).
+	...["lifecycle", "replay", "schedules", "schema", "triggers", "waits"].map(
+		(name) => ({ package: "stead-engine", name }),
+	),
 	// stead-cli: key binding resolution and schema form state, both in memory.
 	...["keymap", "schema_form"].map((name) => ({ package: "stead-cli", name })),
 	// stead-vt: emulators fed bytes on the test's own thread.
