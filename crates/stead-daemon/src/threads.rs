@@ -43,7 +43,7 @@ use crate::{handoff, random};
 
 mod fork;
 pub mod index;
-mod messages;
+pub(crate) mod messages;
 mod options;
 pub mod queue;
 mod rewind;
@@ -207,7 +207,7 @@ pub fn interrupt(
         return Ok(unknown_thread());
     }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if !mapping.is_working() {
+    if !mapping.is_working_visible() {
         return Ok(refuse(
             ErrorCode::ThreadNotWorking,
             "the Thread has no Turn to interrupt",
@@ -229,12 +229,13 @@ pub fn start_fresh_session(
         return Ok(unknown_thread());
     }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if mapping.is_working() || mapping.has_open_requests() {
+    if mapping.is_working_visible() || mapping.has_open_requests() {
         return Ok(refuse(
             ErrorCode::ThreadWorking,
             "the Thread is working; interrupt it or wait for it first",
         ));
     }
+    crate::usage_limits::cancel(tx, thread_id, true, now)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;
     threads::set_state(tx, thread_id, ThreadState::Idle)?;
     threads::set_resets_at(tx, thread_id, None)?;
@@ -473,7 +474,7 @@ fn settle_request(
     };
     let entry = NewEntry {
         timestamp: now,
-        turn_id: mapping.current_turn_id().cloned(),
+        turn_id: mapping.visible_turn_id().cloned(),
         body: EntryBody::Patch {
             item_id,
             patch: Patch::Resolve { resolution },
@@ -487,6 +488,7 @@ fn settle_request(
     )?;
     harness_sessions::set_mapping(tx, thread_id, &mapping)?;
     threads::set_state(tx, thread_id, mapping.thread_state())?;
+    crate::usage_limits::wake_if_ready(tx, thread_id, &mapping)?;
     if !matches!(by, ResolvedBy::Thread { .. }) {
         threads::touch_activity(tx, thread_id, now)?;
     }
@@ -675,7 +677,10 @@ pub(crate) fn leave_session(
 }
 
 /// The index of the Harness session that a message sent now goes to.
-fn next_message_session(tx: &WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<u32> {
+pub(crate) fn next_message_session(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<u32> {
     let current = harness_sessions::current(tx, thread_id)?.index;
     let is_leaving = threads::next_session(tx, thread_id)?.is_some();
     Ok(current + u32::from(is_leaving))

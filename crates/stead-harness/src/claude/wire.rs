@@ -49,14 +49,31 @@ pub(super) enum Message {
         /// Set on a scheduled prompt of Claude's own, such as `loop_wakeup`.
         wakeup_source: Option<String>,
     },
+    /// Rate-limit window state update for the account.
+    RateLimitEvent {
+        rate_limit_info: Option<RateLimitInfo>,
+    },
     // Known, with no event yet.
     ActiveGoal,
     AuthStatus,
     KeepAlive,
     PromptSuggestion,
-    RateLimitEvent,
     ToolProgress,
     ToolUseSummary,
+}
+
+/// Rate-limit status carried on Claude's `rate_limit_event` lines.
+///
+/// `utilization` is a `0.0..=1.0` fraction (unlike `get_usage.rate_limits`, which is `0..=100`),
+/// and `resetsAt` is Unix seconds.
+#[derive(Deserialize)]
+pub(super) struct RateLimitInfo {
+    pub(super) status: Option<String>,
+    #[serde(rename = "rateLimitType")]
+    pub(super) rate_limit_type: Option<String>,
+    pub(super) utilization: Option<f64>,
+    #[serde(rename = "resetsAt")]
+    pub(super) resets_at: Option<f64>,
 }
 
 #[derive(Deserialize)]

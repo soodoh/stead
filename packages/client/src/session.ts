@@ -402,6 +402,8 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_rewind":
 		case "thread_setup_retry":
 		case "thread_setup_continue":
+		case "thread_resume_now":
+		case "thread_resume_at_reset":
 		case "thread_mark_read":
 		case "thread_link":
 		case "subagent_stop":

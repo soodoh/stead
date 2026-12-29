@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use stead_protocol::Timestamp;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
     ErrorCode, FollowUp, RequestBody, ResponseBody, RewindMode, WithdrawalOutcome,
@@ -14,7 +15,7 @@ use stead_protocol::request::{
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
     ModelOption, ModelOptionChoice, ModelOptionValue, QueuedMessage, RunId, Thread, ThreadOptions,
-    ThreadParent, ThreadQueue, ThreadState, WorkspaceStrategy,
+    ThreadParent, ThreadQueue, ThreadState, UsageLimitResume, WorkspaceStrategy,
 };
 use stead_protocol::thread_log::{
     ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, RewindId,
@@ -412,6 +413,18 @@ fn only_thread_list_is_a_plain_request() {
             target_item_id: ItemId::new(ITEM_ID),
             mode: RewindMode::ConversationOnly,
         },
+        RequestBody::ThreadSetupRetry {
+            thread_id: thread_id.clone(),
+        },
+        RequestBody::ThreadSetupContinue {
+            thread_id: thread_id.clone(),
+        },
+        RequestBody::ThreadResumeNow {
+            thread_id: thread_id.clone(),
+        },
+        RequestBody::ThreadResumeAtReset {
+            thread_id: thread_id.clone(),
+        },
         RequestBody::ThreadMarkRead {
             thread_id: thread_id.clone(),
             seq: 1,
@@ -565,6 +578,8 @@ fn a_refused_thread_request_says_why() {
         (ErrorCode::InvalidWorkspace, "invalid_workspace"),
         (ErrorCode::WorktreeFailed, "worktree_failed"),
         (ErrorCode::SetupNotFailed, "setup_not_failed"),
+        (ErrorCode::NotWaitingForReset, "not_waiting_for_reset"),
+        (ErrorCode::NoResetTime, "no_reset_time"),
     ] {
         assert_golden(code, json!(name));
     }
@@ -804,4 +819,55 @@ fn thread_fork_and_thread_rewind_match_the_wire() {
         ResponseBody::ThreadRewound { rewind_id },
         json!({ "type": "thread_rewound", "rewind_id": REWIND_ID }),
     );
+}
+
+#[test]
+fn usage_limit_resume_requests_responses_and_state_match_the_wire() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    let resume_at: Timestamp = "2026-12-28T15:00:00.000Z".parse().unwrap();
+
+    assert_golden(
+        RequestBody::ThreadResumeNow {
+            thread_id: thread_id.clone(),
+        },
+        json!({ "type": "thread_resume_now", "thread_id": THREAD_ID }),
+    );
+    assert_golden(
+        RequestBody::ThreadResumeAtReset { thread_id },
+        json!({ "type": "thread_resume_at_reset", "thread_id": THREAD_ID }),
+    );
+    assert_golden(
+        ResponseBody::ThreadResumed,
+        json!({ "type": "thread_resumed" }),
+    );
+    assert_golden(
+        ResponseBody::ThreadResumeScheduled { resume_at },
+        json!({
+            "type": "thread_resume_scheduled",
+            "resume_at": "2026-12-28T15:00:00.000Z",
+        }),
+    );
+    assert_golden(
+        UsageLimitResume::Scheduled {
+            resume_at,
+            retry: 0,
+        },
+        json!({
+            "type": "scheduled",
+            "resume_at": "2026-12-28T15:00:00.000Z",
+            "retry": 0,
+        }),
+    );
+    assert_golden(
+        UsageLimitResume::Scheduled {
+            resume_at,
+            retry: 2,
+        },
+        json!({
+            "type": "scheduled",
+            "resume_at": "2026-12-28T15:00:00.000Z",
+            "retry": 2,
+        }),
+    );
+    assert_golden(UsageLimitResume::Refused, json!({ "type": "refused" }));
 }
