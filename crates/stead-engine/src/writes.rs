@@ -3,8 +3,9 @@
 
 use serde_json::Value;
 
-use crate::controls::{Cancel, cancel_run, put_new_run};
-use crate::journal::{JournalStore, StoreEntry, VersionSource};
+use crate::controls::{Cancel, NewestWorkflow, cancel_run, put_new_run};
+use crate::journal::{JournalStore, StoreEntry};
+use crate::queues::merge_wake;
 use crate::run::{Run, RunId};
 
 /// One change.
@@ -20,7 +21,7 @@ pub(crate) enum StepWrite {
     /// Starts a Run whose key was free when the Step asked for it.
     Start {
         run: Box<Run>,
-        source: Box<VersionSource>,
+        target: Box<NewestWorkflow>,
     },
     Cancel {
         run: RunId,
@@ -77,7 +78,12 @@ pub(crate) fn apply<S: JournalStore>(
                 })?;
             }
             StepWrite::RemoveEntry { key } => tx.remove_store_entry(&key)?,
-            StepWrite::Start { run, source } => ready.push(put_new_run(tx, *run, &source)?),
+            StepWrite::Start { run, target } => {
+                let put = put_new_run(tx, *run, &target)?;
+                if put.wake {
+                    ready.push(put.id);
+                }
+            }
             StepWrite::Cancel { run: id, reason } => {
                 // It may have finished since the Step asked.
                 if let Some(mut run) = tx.run(&id)?
@@ -85,8 +91,15 @@ pub(crate) fn apply<S: JournalStore>(
                 {
                     let cancelled = cancel_run(tx, &mut run, reason, now)?;
                     tx.put_run(&run)?;
-                    if matches!(cancelled, Cancel::CleansUp) && !ready.contains(&id) {
-                        ready.push(id);
+                    match cancelled {
+                        Cancel::CleansUp { wake } => {
+                            if !ready.contains(&id) {
+                                ready.push(id);
+                            }
+                            merge_wake(&mut ready, wake);
+                        }
+                        Cancel::Over { wake } => merge_wake(&mut ready, wake),
+                        Cancel::TooLate(_) => {}
                     }
                 }
             }
