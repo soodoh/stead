@@ -654,6 +654,27 @@ test("the filterset excludes deterministic agy binaries and claude_background", 
 	);
 });
 
+test("the filterset excludes deterministic stead-engine binaries and keeps load", () => {
+	const pure = [
+		binary("stead-engine", "lifecycle"),
+		binary("stead-engine", "replay"),
+		binary("stead-engine", "schedules"),
+		binary("stead-engine", "schema"),
+		binary("stead-engine", "triggers"),
+		binary("stead-engine", "waits"),
+	];
+	const load = binary("stead-engine", "load");
+
+	for (const excluded of pure) {
+		expect(stressFilterset([excluded])).toBeNull();
+	}
+	expect(stressFilterset(pure)).toBeNull();
+	expect(stressFilterset([load])).toBe("(binary_id(stead-engine::load))");
+	expect(stressFilterset([...pure, load])).toBe(
+		"(binary_id(stead-engine::load))",
+	);
+});
+
 test("the iteration count defaults to 20 and never falls back from a bad value", () => {
 	expect(stressCount(undefined)).toBe(20);
 	expect(stressCount("5")).toBe(5);
