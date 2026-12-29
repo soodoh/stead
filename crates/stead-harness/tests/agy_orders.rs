@@ -254,15 +254,13 @@ defects! {
     /// earlier answer, the new run counts as finished instead.
     MessagedNestedAnswer,
     /// One poll reads a nested Subagent's start, a message to it from the session's own agent
-    /// while it still worked, and its answer. That looks the same as answering before the message,
-    /// so the adapter keeps the run as running (accepted in #813).
+    /// while it still worked, and its answer (accepted in #813); or a child-transcript kill of a
+    /// nested Subagent and a later message to it from the session's own agent occur without a poll
+    /// reading the child kill in between, which looks identical to messaging it before the kill.
     UntellableOrder,
     /// Found for <https://github.com/soodoh/stead/issues/822> and reported by its PR, #828: the
     /// adapter doesn't see that a Subagent works again when one that it started answers it.
     WokenByAnswer,
-    /// Found and reported there too: the adapter takes a message from the session's own agent to a
-    /// stopped nested Subagent for the start of a run.
-    MessageToStopped,
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
     RunAfterStop,
@@ -376,14 +374,7 @@ impl World {
         let (mut item, mut line) = (None, None);
         let mut defects = BTreeSet::new();
         match step {
-            Do(action) => {
-                if let Message(Parent, to) = action
-                    && self.truth.cut_off[to as usize]
-                {
-                    defects.insert(Defect::MessageToStopped);
-                }
-                self.act(action);
-            }
+            Do(action) => self.act(action),
             Live | LeaveOut => {
                 item = self.live.pop_front();
                 self.prompts_sent += usize::from(matches!(item, Some(LiveItem::Prompt(_))));
@@ -481,6 +472,32 @@ impl World {
                 })
             {
                 defects.insert(Defect::MessagedNestedAnswer);
+            }
+            // A child-transcript stop and a later root `send_message` read without a poll in
+            // between cannot be ordered across the two transcripts (nor can a live stop know of an
+            // unread child kill ahead of a live root `send_message`).
+            if !is_live
+                && by != Parent
+                && has(&self.acts[stop.index + 1..], Message(Parent, who), |sent| {
+                    self.one_read(stop, sent)
+                })
+            {
+                defects.insert(Defect::UntellableOrder);
+            }
+            if is_live
+                && is_read(Start(who))
+                && before.iter().any(|child_stop| {
+                    child_stop.action.caller().is_some_and(|by| by != Parent)
+                        && child_stop.action.stops(who)
+                        && child_stop.end > read
+                        && has(
+                            &before[child_stop.index + 1..],
+                            Message(Parent, who),
+                            |sent| sent.live == LiveReport::Reported,
+                        )
+                })
+            {
+                defects.insert(Defect::UntellableOrder);
             }
             if !is_running {
                 if let Some(answer) = answers().next_back() {
@@ -1301,11 +1318,9 @@ fn post_interrupt_nested_orders() -> Suite {
     let mut numbers = Numbers(859);
     let active = [Start(Child), Start(Nested)];
     let idle = [Start(Child), Start(Nested), Answer(Nested)];
-    let weight = |truth: &Truth, action| match action {
+    let weight = |_: &Truth, action| match action {
         // Nothing much can come after this one; `for_each_case` appends it anyway.
         KillAll(Parent) => 0,
-        // Known `MessageToStopped` orders are already covered in the other suites.
-        Message(Parent, to) if truth.cut_off[to as usize] => 0,
         Interrupt => 4,
         Start(_) | Message(..) | Answer(_) => 3,
         _ => 1,
