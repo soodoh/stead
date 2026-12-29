@@ -734,11 +734,16 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 let error = format!("the Run's agents couldn't be stopped: {err}");
                 Halt::Failed(Box::new(JsError::without_stack(error).into()))
             })?;
-            self.commit(|tx, run| {
-                run.stop_agents = false;
-                tx.put_run(run)
-            })
-            .await?;
+            let wake = self
+                .commit(|tx, run| {
+                    let wake = release_run_pools(tx, &run.id, false)?;
+                    run.stop_agents = false;
+                    tx.put_run(run)?;
+                    Ok(wake)
+                })
+                .await?;
+            self.unentered_held_pools.clear();
+            self.wake(&wake);
         }
 
         let js = js?;
@@ -2445,6 +2450,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         let (state, wake) = self
             .commit(move |tx, run| {
                 remove_run_call_timers(tx, &run.id, false)?;
+                // Keep releasing Pools on pause/hold (even when `stop_agents` failed) so a Run
+                // waiting in Needs You cannot wedge a Pool or diverge from `concurrency` release.
                 let mut wake = release_run_pools(tx, &run.id, false)?;
                 merge_wake(
                     &mut wake,
