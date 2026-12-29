@@ -1,5 +1,6 @@
 //! Runs and their states.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use jiff::Timestamp;
@@ -169,6 +170,22 @@ impl Run {
     pub fn effective_started_at(&self) -> i64 {
         self.started_at.unwrap_or(self.created_at)
     }
+
+    /// Sort key for newest-first `runs()` ordering: `(effective_started_at, id)`.
+    pub(crate) fn order_key(&self) -> (i64, &str) {
+        (self.effective_started_at(), self.id.as_str())
+    }
+
+    /// Whether this Run appears strictly after `cursor` in newest-first order.
+    pub(crate) fn is_after_cursor(&self, cursor: &(i64, RunId)) -> bool {
+        self.order_key() < (cursor.0, cursor.1.as_str())
+    }
+}
+
+/// Orders Runs newest first by [`Run::effective_started_at`] descending, then [`Run::id`]
+/// descending.
+pub(crate) fn cmp_runs_newest_first(a: &Run, b: &Run) -> Ordering {
+    b.order_key().cmp(&a.order_key())
 }
 
 /// Default number of Runs returned by [`Engine::runs`](crate::Engine::runs) and JS `runs()`.

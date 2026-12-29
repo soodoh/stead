@@ -130,6 +130,8 @@ export async function calls(maybe: string | undefined) {
 	// @ts-expect-error
 	await runs({ status: "failed" });
 	await cancel("run-1", "superseded");
+	// @ts-expect-error
+	new DeletedKeyError("msg");
 	try {
 		await start(target, { issue: 1 }, { key: "deleted" });
 	} catch (err) {

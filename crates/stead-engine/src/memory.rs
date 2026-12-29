@@ -18,7 +18,7 @@ use crate::journal::{
     MetadataUpdate, PoolPlace, StoreEntry, Timer, TimerTarget, VersionSource,
 };
 use crate::load::LoadedFolder;
-use crate::run::{Run, RunId, RunsFilter};
+use crate::run::{Run, RunId, RunsFilter, cmp_runs_newest_first};
 use crate::version::VersionHash;
 
 /// 2026-01-01T00:00:00Z, where a new host's clock stands.
@@ -244,17 +244,13 @@ impl JournalStore for MemoryTx {
             .values()
             .filter(|run| {
                 filter.matches(run)
-                    && cursor.as_ref().is_none_or(|(cursor_ts, cursor_id)| {
-                        (run.effective_started_at(), run.id.as_str())
-                            < (*cursor_ts, cursor_id.as_str())
-                    })
+                    && cursor
+                        .as_ref()
+                        .is_none_or(|cursor| run.is_after_cursor(cursor))
             })
             .cloned()
             .collect();
-        matched.sort_by(|a, b| {
-            (b.effective_started_at(), b.id.as_str())
-                .cmp(&(a.effective_started_at(), a.id.as_str()))
-        });
+        matched.sort_by(cmp_runs_newest_first);
         matched.truncate(filter.effective_limit());
         Ok(matched)
     }

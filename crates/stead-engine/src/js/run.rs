@@ -14,6 +14,7 @@ use super::{
     extract_resume_after, install_stead_module, map_job_error,
 };
 use crate::console::ConsoleLevel;
+use crate::controls::format_deleted_key_error;
 use crate::definition::DefinitionError;
 use crate::duration::parse_duration;
 use crate::host::ExecRequest;
@@ -362,9 +363,7 @@ impl<H: ModuleHost + 'static> JsRun<H> {
                         function("rejectHostCall")?.call((id, message, Option::<String>::None))
                     }
                     Err(HostCallError::DeletedKey { workflow, key }) => {
-                        let message = format!(
-                            "cannot start workflow '{workflow}' with key '{key}': a Run with that key was deleted"
-                        );
+                        let message = format_deleted_key_error(&workflow, &key);
                         let detail = json!({
                             "code": "deleted_key",
                             "workflow": workflow,

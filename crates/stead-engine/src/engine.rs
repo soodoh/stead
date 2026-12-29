@@ -11,12 +11,13 @@ use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::console::{ConsoleCapture, ConsoleLevel, ConsoleLog};
 use crate::controls::{
-    NewestWorkflow, finish_run, format_payload_error, mark_running, new_run, newest_workflow,
-    validate_payload,
+    NewestWorkflow, finish_run, format_deleted_key_error, format_payload_error, mark_running,
+    new_run, newest_workflow, validate_payload,
 };
 use crate::duration::after;
 use crate::host::{HostError, WorkflowHost};
@@ -114,10 +115,9 @@ impl<E: fmt::Display> fmt::Display for RunError<E> {
                 )
             }
             Self::Live(id) => write!(f, "Run '{id}' is running already"),
-            Self::DeletedKey { workflow, key } => write!(
-                f,
-                "cannot start workflow '{workflow}' with key '{key}': a Run with that key was deleted"
-            ),
+            Self::DeletedKey { workflow, key } => {
+                f.write_str(&format_deleted_key_error(workflow, key))
+            }
             Self::InvalidPayload {
                 workflow,
                 mismatches,
@@ -2101,7 +2101,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             })
             .await?;
         let Some(ready) = ready else {
-            // It was given the id of a Run that never came to be, so its result can't be used.
+            // Another Run took or deleted a start key, or modified a Store entry this Step read
+            // in `update()`, so this attempt's result can't be used.
             let mut requests = js
                 .deliver(Event::GiveUpAttempt { name: name.clone() })
                 .await?;
@@ -2426,19 +2427,14 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 let writes = self.writes_of(step);
                 let local_version = written_entry_count(writes, &key);
                 if let Some(written) = written_entry(writes, &key) {
-                    let payload = match written {
-                        Some(value) => json!({
-                            "found": true,
-                            "value": value,
-                            "expected": Value::Null,
-                            "localVersion": local_version,
-                        }),
-                        None => json!({
-                            "found": false,
-                            "expected": Value::Null,
-                            "localVersion": local_version,
-                        }),
+                    let snapshot = EntrySnapshot {
+                        found: written.is_some(),
+                        value: written,
+                        expected: None,
+                        local_version,
                     };
+                    let payload =
+                        serde_json::to_value(snapshot).expect("EntrySnapshot is plain JSON data");
                     return Ok(Box::pin(ready(Ok(Answer::Value(Some(payload))))));
                 }
                 Box::pin(async move {
@@ -2446,23 +2442,17 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                         .transact(move |tx| Ok((tx.store_entry(&key)?, tx.store_revision(&key)?)))
                         .await
                         .map_err(CallFailure::Journal)?;
-                    let expected = EntryVersion {
-                        exists: entry.is_some(),
-                        revision,
-                    };
-                    let payload = match entry {
-                        Some(entry) => json!({
-                            "found": true,
-                            "value": entry.value,
-                            "expected": expected,
-                            "localVersion": local_version,
+                    let snapshot = EntrySnapshot {
+                        found: entry.is_some(),
+                        expected: Some(EntryVersion {
+                            exists: entry.is_some(),
+                            revision,
                         }),
-                        None => json!({
-                            "found": false,
-                            "expected": expected,
-                            "localVersion": local_version,
-                        }),
+                        value: entry.map(|entry| entry.value),
+                        local_version,
                     };
+                    let payload =
+                        serde_json::to_value(snapshot).expect("EntrySnapshot is plain JSON data");
                     Ok(Answer::Value(Some(payload)))
                 })
             }
@@ -2525,44 +2515,40 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 payload,
                 subject,
             } => {
-                let folder = host.workflows();
-                let Some(target) = newest_workflow(&folder, &workflow) else {
-                    return Ok(refuse(format!("there is no workflow named '{workflow}'")));
-                };
                 if let Some(existing) = started(self.writes_of(step)).find(|other| {
                     other.workflow == workflow && other.key.as_deref() == Some(key.as_str())
                 }) {
                     return Ok(Box::pin(ready(Ok(Answer::Value(Some(json!(existing.id)))))));
                 }
-                let new = NewRun {
-                    id: host.new_run_id(),
-                    workflow,
-                    key: Some(key),
-                    payload,
-                    subject,
-                };
-                let run = Box::new(new_run(new, &target.source, host.now()));
+                let folder = host.workflows();
+                let target = newest_workflow(&folder, &workflow);
                 Box::pin(async move {
-                    match key_status(&*host, &run)
+                    match key_status_of(&*host, &workflow, Some(&key))
                         .await
                         .map_err(CallFailure::Journal)?
                     {
-                        KeyStatus::Existing(id) => Ok(Answer::Start {
-                            existing: Some(id),
-                            run,
-                            target: Box::new(target),
-                        }),
-                        KeyStatus::Deleted => Err(CallFailure::DeletedKey {
-                            workflow: run.workflow,
-                            key: run.key.expect("start() always supplies a key"),
-                        }),
+                        KeyStatus::Existing(id) => Ok(Answer::Value(Some(json!(id)))),
+                        KeyStatus::Deleted => Err(CallFailure::DeletedKey { workflow, key }),
                         KeyStatus::Free => {
+                            let Some(target) = target else {
+                                return Err(CallFailure::Host(HostError::new(format!(
+                                    "there is no workflow named '{workflow}'"
+                                ))));
+                            };
                             if let Err(mismatches) =
-                                validate_payload(target.payload.as_ref(), &run.payload)
+                                validate_payload(target.payload.as_ref(), &payload)
                             {
-                                let message = format_payload_error(&run.workflow, &mismatches);
+                                let message = format_payload_error(&workflow, &mismatches);
                                 return Err(CallFailure::Host(HostError::new(message)));
                             }
+                            let new = NewRun {
+                                id: host.new_run_id(),
+                                workflow,
+                                key: Some(key),
+                                payload,
+                                subject,
+                            };
+                            let run = Box::new(new_run(new, &target.source, host.now()));
                             Ok(Answer::Start {
                                 existing: None,
                                 run,
@@ -2638,24 +2624,28 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 if let Some(id) = existing {
                     return Ok(Ok(Some(json!(id))));
                 }
-                let start = StepWrite::Start {
-                    run: run.clone(),
-                    target,
-                };
-                if self.write(step, start).await? {
-                    return Ok(Ok(Some(json!(run.id))));
-                }
-                // Another Run took or deleted the key in the meantime.
-                match key_status(&*self.host, &run)
-                    .await
-                    .map_err(|err| Halt::Broken(RunError::Journal(err)))?
-                {
-                    KeyStatus::Existing(id) => Ok(Ok(Some(json!(id)))),
-                    KeyStatus::Deleted => Ok(Err(HostCallError::DeletedKey {
-                        workflow: run.workflow,
-                        key: run.key.expect("start() always supplies a key"),
-                    })),
-                    KeyStatus::Free => Ok(Ok(None)),
+                loop {
+                    let start = StepWrite::Start {
+                        run: run.clone(),
+                        target: target.clone(),
+                    };
+                    if self.write(step, start).await? {
+                        return Ok(Ok(Some(json!(run.id))));
+                    }
+                    // Another Run took or deleted the key in the meantime.
+                    match key_status_of(&*self.host, &run.workflow, run.key.as_deref())
+                        .await
+                        .map_err(|err| Halt::Broken(RunError::Journal(err)))?
+                    {
+                        KeyStatus::Existing(id) => return Ok(Ok(Some(json!(id)))),
+                        KeyStatus::Deleted => {
+                            return Ok(Err(HostCallError::DeletedKey {
+                                workflow: run.workflow,
+                                key: run.key.expect("start() always supplies a key"),
+                            }));
+                        }
+                        KeyStatus::Free => {}
+                    }
                 }
             }
         }
@@ -2896,6 +2886,17 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     }
 }
 
+/// Snapshot returned to JS `store.entry().update()` for optimistic compare-and-set.
+#[derive(Serialize)]
+struct EntrySnapshot {
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
+    expected: Option<EntryVersion>,
+    #[serde(rename = "localVersion")]
+    local_version: usize,
+}
+
 /// Whether a `(workflow, key)` pair is free, held by an existing Run, or retired by a deleted
 /// Run's receipt.
 enum KeyStatus {
@@ -2904,8 +2905,13 @@ enum KeyStatus {
     Deleted,
 }
 
-async fn key_status<H: WorkflowHost>(host: &H, new: &Run) -> Result<KeyStatus, H::JournalError> {
-    let (workflow, key) = (new.workflow.clone(), new.key.clone());
+async fn key_status_of<H: WorkflowHost>(
+    host: &H,
+    workflow: &str,
+    key: Option<&str>,
+) -> Result<KeyStatus, H::JournalError> {
+    let workflow = workflow.to_owned();
+    let key = key.map(str::to_owned);
     host.transact(move |tx| {
         let Some(key) = key else {
             return Ok(KeyStatus::Free);

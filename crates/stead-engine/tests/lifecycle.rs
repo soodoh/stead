@@ -3269,3 +3269,231 @@ export default workflow(
     let next = steady.engine.fire_due_triggers(true).await.unwrap();
     assert_eq!(next.len(), 1);
 }
+
+#[tokio::test]
+async fn start_checks_existing_key_and_deleted_receipt_even_after_workflow_removal() {
+    let steady = Steady::new();
+    let v1 = load(
+        r#"import { workflow, step, start, DeletedKeyError } from "stead";
+const worker = workflow("worker", {}, async (payload: any) => payload);
+const caller = workflow("caller", {}, async (payload: any) => {
+    return await step("go", {}, async () => {
+        try {
+            return { ok: true, ...(await start(worker, "new", { key: payload.key })) };
+        } catch (err) {
+            return {
+                ok: false,
+                deleted: err instanceof DeletedKeyError,
+                message: err instanceof Error ? err.message : String(err),
+            };
+        }
+    });
+});
+export default [worker, caller];"#,
+    )
+    .await;
+    steady.host.set_workflows(v1);
+
+    let kept = steady
+        .engine
+        .start(NewRun {
+            id: RunId::new("kept-1"),
+            workflow: "worker".to_owned(),
+            key: Some("k-kept".to_owned()),
+            payload: json!("orig"),
+            subject: None,
+        })
+        .await
+        .unwrap();
+    steady.drive_to(&kept, RunState::Completed).await;
+
+    let doomed = steady
+        .engine
+        .start(NewRun {
+            id: RunId::new("doomed-1"),
+            workflow: "worker".to_owned(),
+            key: Some("k-deleted".to_owned()),
+            payload: json!("gone"),
+            subject: None,
+        })
+        .await
+        .unwrap();
+    steady.drive_to(&doomed, RunState::Completed).await;
+    steady.engine.delete_run(&doomed).await.unwrap();
+
+    // Create callers pinned to v1 BEFORE removing `worker` from the active folder.
+    let c_kept = steady
+        .engine
+        .start(NewRun {
+            id: RunId::new("c-kept"),
+            workflow: "caller".to_owned(),
+            key: None,
+            payload: json!({ "key": "k-kept" }),
+            subject: None,
+        })
+        .await
+        .unwrap();
+    let c_deleted = steady
+        .engine
+        .start(NewRun {
+            id: RunId::new("c-deleted"),
+            workflow: "caller".to_owned(),
+            key: None,
+            payload: json!({ "key": "k-deleted" }),
+            subject: None,
+        })
+        .await
+        .unwrap();
+    let c_fresh = steady
+        .engine
+        .start(NewRun {
+            id: RunId::new("c-fresh"),
+            workflow: "caller".to_owned(),
+            key: None,
+            payload: json!({ "key": "k-fresh" }),
+            subject: None,
+        })
+        .await
+        .unwrap();
+
+    // Remove all workflows from the active folder.
+    steady.host.set_workflows(LoadedFolder::default());
+
+    // Both Engine::start and JS start() still return the existing Run id and refuse the deleted key.
+    assert_eq!(
+        steady
+            .engine
+            .start(NewRun {
+                id: RunId::new("direct-kept"),
+                workflow: "worker".to_owned(),
+                key: Some("k-kept".to_owned()),
+                payload: json!("ignored"),
+                subject: None,
+            })
+            .await,
+        Ok(kept.clone())
+    );
+    assert_eq!(
+        steady
+            .engine
+            .start(NewRun {
+                id: RunId::new("direct-del"),
+                workflow: "worker".to_owned(),
+                key: Some("k-deleted".to_owned()),
+                payload: json!("ignored"),
+                subject: None,
+            })
+            .await,
+        Err(RunError::DeletedKey {
+            workflow: "worker".to_owned(),
+            key: "k-deleted".to_owned(),
+        })
+    );
+    assert_eq!(
+        steady
+            .engine
+            .start(NewRun {
+                id: RunId::new("direct-fresh"),
+                workflow: "worker".to_owned(),
+                key: Some("k-fresh".to_owned()),
+                payload: json!("new"),
+                subject: None,
+            })
+            .await,
+        Err(RunError::UnknownWorkflow("worker".to_owned()))
+    );
+
+    steady.drive_to(&c_kept, RunState::Completed).await;
+    assert_eq!(
+        steady.run(&c_kept).await.result,
+        Some(json!({ "ok": true, "runId": "kept-1" }))
+    );
+    steady.drive_to(&c_deleted, RunState::Completed).await;
+    assert_eq!(
+        steady.run(&c_deleted).await.result.unwrap()["deleted"],
+        json!(true)
+    );
+    steady.drive_to(&c_fresh, RunState::Completed).await;
+    assert_eq!(
+        steady.run(&c_fresh).await.result,
+        Some(json!({
+            "ok": false,
+            "deleted": false,
+            "message": "there is no workflow named 'worker'",
+        }))
+    );
+}
+
+#[tokio::test]
+async fn runs_overlay_respects_fifo_concurrency_waiters_when_cap_increases() {
+    let steady = Steady::new();
+    let v1 = load(
+        r#"import { workflow, sleep } from "stead";
+export default workflow("capped", { concurrency: 1 }, async () => {
+    await sleep("hold", "10m");
+});"#,
+    )
+    .await;
+    steady.host.set_workflows(v1);
+
+    let r1 = steady
+        .engine
+        .start(NewRun {
+            id: RunId::new("cap-1"),
+            workflow: "capped".to_owned(),
+            key: Some("c1".to_owned()),
+            payload: json!(null),
+            subject: None,
+        })
+        .await
+        .unwrap();
+    let r2 = steady
+        .engine
+        .start(NewRun {
+            id: RunId::new("cap-2"),
+            workflow: "capped".to_owned(),
+            key: Some("c2".to_owned()),
+            payload: json!(null),
+            subject: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(steady.run(&r1).await.state, RunState::Running);
+    assert_eq!(steady.run(&r2).await.state, RunState::Waiting);
+
+    // Raise concurrency cap to 2 while `cap-2` is still queued in FIFO behind `cap-1`.
+    let v2 = load(
+        r#"import { workflow, step, start, runs, sleep } from "stead";
+const capped = workflow("capped", { concurrency: 2 }, async () => {
+    await sleep("hold", "10m");
+});
+const inspector = workflow("inspector", {}, async () => {
+    return await step("start-and-check", {}, async () => {
+        const { runId } = await start(capped, null, { key: "c3" });
+        const listed = await runs({ workflow: capped, keyPrefix: "c3" });
+        return { runId, statusInStep: listed[0]?.status ?? null };
+    });
+});
+export default [capped, inspector];"#,
+    )
+    .await;
+    steady.host.set_workflows(v2);
+
+    let insp = steady
+        .engine
+        .start(NewRun {
+            id: RunId::new("insp-1"),
+            workflow: "inspector".to_owned(),
+            key: None,
+            payload: json!(null),
+            subject: None,
+        })
+        .await
+        .unwrap();
+    steady.drive_to(&insp, RunState::Completed).await;
+    let res = steady.run(&insp).await.result.unwrap();
+    let c3 = RunId::new(res["runId"].as_str().unwrap());
+    // Both the uncommitted overlay inside the Step AND the committed Run state must be `waiting`.
+    assert_eq!(res["statusInStep"], json!("waiting"));
+    assert_eq!(steady.run(&c3).await.state, RunState::Waiting);
+}

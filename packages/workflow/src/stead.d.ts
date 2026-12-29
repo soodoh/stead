@@ -351,6 +351,7 @@ declare module "stead" {
 		readonly code: "deleted_key";
 		readonly workflow: string;
 		readonly key: string;
+		private constructor();
 	}
 
 	/**

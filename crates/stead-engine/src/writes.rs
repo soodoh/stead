@@ -6,10 +6,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::controls::{Cancel, NewestWorkflow, cancel_run, put_new_run};
-use crate::journal::{JournalStore, StoreEntry};
+use crate::controls::{
+    Cancel, CancelTransition, NewestWorkflow, cancel_run, put_new_run, transition_cancel_state,
+};
+use crate::journal::{ConcurrencyPlace, JournalStore, StoreEntry};
 use crate::queues::merge_wake;
-use crate::run::{MAX_RUNS_LIMIT, Run, RunEnd, RunId, RunOutcome, RunState, RunsFilter};
+use crate::run::{MAX_RUNS_LIMIT, Run, RunId, RunState, RunsFilter, cmp_runs_newest_first};
 
 /// Optimistic concurrency version of a Store entry in the journal.
 ///
@@ -114,25 +116,34 @@ pub(crate) fn list_runs_with_writes<S: JournalStore>(
     }
 
     let mut overlay: BTreeMap<RunId, Run> = BTreeMap::new();
-    let mut pending_concurrency: BTreeMap<String, usize> = BTreeMap::new();
+    // Simulate each workflow's concurrency FIFO queue read-only so buffered `Start` and `Cancel`
+    // writes reflect `try_acquire_concurrency`'s exact `waiters_ahead == 0 && held < limit` rule.
+    let mut concurrency_queues: BTreeMap<String, Vec<ConcurrencyPlace>> = BTreeMap::new();
     for write in writes {
         match write {
             StepWrite::Start { run, target } => {
                 let mut virtual_run = (**run).clone();
                 if let Some(limit) = target.concurrency {
-                    let existing_held = tx
-                        .concurrency_places(&virtual_run.workflow)?
-                        .iter()
-                        .filter(|p| p.held)
-                        .count();
-                    let extra = pending_concurrency
-                        .entry(virtual_run.workflow.clone())
-                        .or_default();
-                    if existing_held + *extra < limit as usize {
-                        *extra += 1;
-                    } else {
+                    let places = match concurrency_queues.get_mut(&virtual_run.workflow) {
+                        Some(places) => places,
+                        None => {
+                            let loaded = tx.concurrency_places(&virtual_run.workflow)?;
+                            concurrency_queues
+                                .entry(virtual_run.workflow.clone())
+                                .or_insert(loaded)
+                        }
+                    };
+                    let held = places.iter().filter(|p| p.held).count();
+                    let waiters = places.iter().filter(|p| !p.held).count();
+                    let acquired = waiters == 0 && held < limit as usize;
+                    if !acquired {
                         virtual_run.state = RunState::Waiting;
                     }
+                    places.push(ConcurrencyPlace {
+                        workflow: virtual_run.workflow.clone(),
+                        run: virtual_run.id.clone(),
+                        held: acquired,
+                    });
                 }
                 overlay.insert(virtual_run.id.clone(), virtual_run);
             }
@@ -145,8 +156,21 @@ pub(crate) fn list_runs_with_writes<S: JournalStore>(
                     },
                 };
                 if !target_run.state.is_finished() {
-                    apply_virtual_cancel(&mut target_run, reason.clone(), now);
-                    overlay.insert(id.clone(), target_run);
+                    let transition = transition_cancel_state(&mut target_run, reason.clone(), now);
+                    if !matches!(transition, CancelTransition::TooLate(_)) {
+                        let only_waiting = matches!(transition, CancelTransition::CleansUp);
+                        let places = match concurrency_queues.get_mut(&target_run.workflow) {
+                            Some(places) => places,
+                            None => {
+                                let loaded = tx.concurrency_places(&target_run.workflow)?;
+                                concurrency_queues
+                                    .entry(target_run.workflow.clone())
+                                    .or_insert(loaded)
+                            }
+                        };
+                        places.retain(|place| place.run != *id || (only_waiting && place.held));
+                        overlay.insert(id.clone(), target_run);
+                    }
                 }
             }
             StepWrite::SetEntry { .. } | StepWrite::RemoveEntry { .. } => {}
@@ -172,9 +196,9 @@ pub(crate) fn list_runs_with_writes<S: JournalStore>(
         .values()
         .filter(|run| {
             filter.matches(run)
-                && cursor.as_ref().is_none_or(|(ts, id)| {
-                    (run.effective_started_at(), run.id.as_str()) < (*ts, id.as_str())
-                })
+                && cursor
+                    .as_ref()
+                    .is_none_or(|cursor| run.is_after_cursor(cursor))
         })
         .cloned()
         .collect();
@@ -199,9 +223,10 @@ pub(crate) fn list_runs_with_writes<S: JournalStore>(
             if overlay.contains_key(&run.id) {
                 continue;
             }
-            if cursor.as_ref().is_some_and(|(ts, id)| {
-                (run.effective_started_at(), run.id.as_str()) >= (*ts, id.as_str())
-            }) {
+            if cursor
+                .as_ref()
+                .is_some_and(|cursor| !run.is_after_cursor(cursor))
+            {
                 continue;
             }
             results.push(run);
@@ -216,33 +241,9 @@ pub(crate) fn list_runs_with_writes<S: JournalStore>(
         page_filter.before = last_id;
     }
 
-    results.sort_by(|a, b| {
-        (b.effective_started_at(), b.id.as_str()).cmp(&(a.effective_started_at(), a.id.as_str()))
-    });
+    results.sort_by(cmp_runs_newest_first);
     results.truncate(limit);
     Ok(results)
-}
-
-fn apply_virtual_cancel(run: &mut Run, reason: String, now: i64) {
-    let on_end_began = run.end.as_ref().filter(|_| !run.stop_agents);
-    if on_end_began.is_some() && !matches!(run.state, RunState::Paused | RunState::Held) {
-        return;
-    }
-    let over = on_end_began.is_some();
-    run.end = Some(RunEnd {
-        outcome: RunOutcome::Cancelled,
-        reason: Some(reason),
-    });
-    run.resumes = 0;
-    run.error = None;
-    if over {
-        run.state = RunState::Cancelled;
-        run.finished_at = Some(now);
-        run.upgrade_to = None;
-    } else {
-        run.state = RunState::Running;
-        run.stop_agents = true;
-    }
 }
 
 /// Makes the changes, and returns the Runs that have to be driven because of them.
@@ -294,9 +295,9 @@ pub(crate) fn apply<S: JournalStore>(
             }
             StepWrite::RemoveEntry { key } => tx.remove_store_entry(&key)?,
             StepWrite::Start { run, target } => {
-                let Ok(put) = put_new_run(tx, *run, &target)? else {
-                    return Ok(None);
-                };
+                // Key absence and receipt absence were pre-checked before any mutation.
+                let put = put_new_run(tx, *run, &target)?
+                    .expect("pre-checked key has no deleted-key receipt");
                 if put.wake {
                     ready.push(put.id);
                 }

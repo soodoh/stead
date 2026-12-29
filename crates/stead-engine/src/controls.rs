@@ -21,15 +21,42 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     /// If a Run of that Workflow has the key already, this returns that Run's id instead.
     pub async fn start(&self, new: NewRun) -> Result<RunId, RunError<H::JournalError>> {
         let folder = self.host.workflows();
-        let target = newest_workflow(&folder, &new.workflow)
-            .ok_or_else(|| RunError::UnknownWorkflow(new.workflow.clone()))?;
-        let run = new_run(new, &target.source, self.host.now());
+        let target = newest_workflow(&folder, &new.workflow);
+        let now = self.host.now();
         let put = self
             .host
-            .transact(move |tx| put_new_run(tx, run, &target))
+            .transact(move |tx| {
+                if let Some(key) = &new.key {
+                    if let Some(existing) = tx.run_by_key(&new.workflow, key)? {
+                        return Ok(Ok(PutRun {
+                            id: existing.id,
+                            wake: false,
+                        }));
+                    }
+                    if tx.deleted_key_receipt(&new.workflow, key)?.is_some() {
+                        return Ok(Err(RunError::DeletedKey {
+                            workflow: new.workflow,
+                            key: key.clone(),
+                        }));
+                    }
+                }
+                let Some(target) = target else {
+                    return Ok(Err(RunError::UnknownWorkflow(new.workflow)));
+                };
+                if let Err(mismatches) = validate_payload(target.payload.as_ref(), &new.payload) {
+                    return Ok(Err(RunError::InvalidPayload {
+                        workflow: new.workflow,
+                        mismatches,
+                    }));
+                }
+                let run = new_run(new, &target.source, now);
+                match put_new_run(tx, run, &target)? {
+                    Ok(put) => Ok(Ok(put)),
+                    Err(deleted) => Ok(Err(deleted.into())),
+                }
+            })
             .await
-            .map_err(RunError::Journal)?
-            .map_err(RunError::from)?;
+            .map_err(RunError::Journal)??;
         if put.wake {
             self.host.wake(&put.id);
         }
@@ -106,10 +133,8 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                     subject: old.subject,
                 };
                 let run = new_run(again, &target.source, now);
-                match put_new_run(tx, run, &target)? {
-                    Ok(put) => Ok(Ok(put)),
-                    Err(rejection) => Ok(Err(rejection.into())),
-                }
+                let put = put_new_run(tx, run, &target)?.expect("rerun has no key");
+                Ok(Ok(put))
             })
             .await
             .map_err(RunError::Journal)??;
@@ -314,31 +339,25 @@ pub(crate) struct PutRun {
     pub(crate) wake: bool,
 }
 
-/// Why [`put_new_run`] refused to start a new Run.
-pub(crate) enum StartRejection {
-    DeletedKey {
-        workflow: String,
-        key: String,
-    },
-    InvalidPayload {
-        workflow: String,
-        mismatches: Vec<Mismatch>,
-    },
+/// A `(workflow, key)` refused by [`put_new_run`] because a Run with that key was deleted.
+#[derive(Debug)]
+pub(crate) struct DeletedKey {
+    pub(crate) workflow: String,
+    pub(crate) key: String,
 }
 
-impl<E> From<StartRejection> for RunError<E> {
-    fn from(rejection: StartRejection) -> Self {
-        match rejection {
-            StartRejection::DeletedKey { workflow, key } => Self::DeletedKey { workflow, key },
-            StartRejection::InvalidPayload {
-                workflow,
-                mismatches,
-            } => Self::InvalidPayload {
-                workflow,
-                mismatches,
-            },
+impl<E> From<DeletedKey> for RunError<E> {
+    fn from(deleted: DeletedKey) -> Self {
+        Self::DeletedKey {
+            workflow: deleted.workflow,
+            key: deleted.key,
         }
     }
+}
+
+/// Formats the error message when starting a deleted Run's `(workflow, key)`.
+pub(crate) fn format_deleted_key_error(workflow: &str, key: &str) -> String {
+    format!("cannot start workflow '{workflow}' with key '{key}': a Run with that key was deleted")
 }
 
 /// Checks a payload against an optional Workflow payload JSON Schema.
@@ -369,11 +388,13 @@ pub(crate) fn format_payload_error(workflow: &str, mismatches: &[Mismatch]) -> S
 }
 
 /// Writes a new Run and returns its id, or returns the id of the Run that has its key already.
+///
+/// Refuses a key that belongs to a deleted Run's receipt with [`DeletedKey`].
 pub(crate) fn put_new_run<S: JournalStore>(
     tx: &mut S,
     mut run: Run,
     target: &NewestWorkflow,
-) -> Result<Result<PutRun, StartRejection>, S::Error> {
+) -> Result<Result<PutRun, DeletedKey>, S::Error> {
     if let Some(key) = &run.key {
         if let Some(existing) = tx.run_by_key(&run.workflow, key)? {
             return Ok(Ok(PutRun {
@@ -382,17 +403,11 @@ pub(crate) fn put_new_run<S: JournalStore>(
             }));
         }
         if tx.deleted_key_receipt(&run.workflow, key)?.is_some() {
-            return Ok(Err(StartRejection::DeletedKey {
+            return Ok(Err(DeletedKey {
                 workflow: run.workflow,
                 key: key.clone(),
             }));
         }
-    }
-    if let Err(mismatches) = validate_payload(target.payload.as_ref(), &run.payload) {
-        return Ok(Err(StartRejection::InvalidPayload {
-            workflow: run.workflow,
-            mismatches,
-        }));
     }
     let wake = if let Some(limit) = target.concurrency {
         let outcome = try_acquire_concurrency(tx, &run.workflow, &run.id, limit)?;
@@ -406,6 +421,41 @@ pub(crate) fn put_new_run<S: JournalStore>(
     tx.put_version(&target.source)?;
     tx.put_run(&run)?;
     Ok(Ok(PutRun { id: run.id, wake }))
+}
+
+/// Pure Run state transition for cancelling an unfinished Run, shared by [`cancel_run`] and the
+/// virtual read-your-writes overlay in `writes.rs`.
+pub(crate) enum CancelTransition {
+    CleansUp,
+    Over,
+    TooLate(RunOutcome),
+}
+
+pub(crate) fn transition_cancel_state(run: &mut Run, reason: String, now: i64) -> CancelTransition {
+    // `onEnd` doesn't run before the agents have stopped.
+    let on_end_began = run.end.as_ref().filter(|_| !run.stop_agents);
+    if let Some(end) = on_end_began
+        && !is_paused_or_held(run)
+    {
+        return CancelTransition::TooLate(end.outcome);
+    }
+    let over = on_end_began.is_some();
+    run.end = Some(RunEnd {
+        outcome: RunOutcome::Cancelled,
+        reason: Some(reason),
+    });
+    run.resumes = 0;
+    run.error = None;
+    if over {
+        run.state = RunState::Cancelled;
+        run.finished_at = Some(now);
+        run.upgrade_to = None;
+        CancelTransition::Over
+    } else {
+        run.state = RunState::Running;
+        run.stop_agents = true;
+        CancelTransition::CleansUp
+    }
 }
 
 /// What cancelling a Run did.
@@ -425,32 +475,29 @@ pub(crate) fn cancel_run<S: JournalStore>(
     reason: String,
     now: i64,
 ) -> Result<Cancel, S::Error> {
-    // `onEnd` doesn't run before the agents have stopped.
-    let on_end_began = run.end.as_ref().filter(|_| !run.stop_agents);
-    if let Some(end) = on_end_began
-        && !is_paused_or_held(run)
-    {
-        return Ok(Cancel::TooLate(end.outcome));
+    let transition = transition_cancel_state(run, reason, now);
+    match transition {
+        CancelTransition::TooLate(outcome) => Ok(Cancel::TooLate(outcome)),
+        CancelTransition::Over => {
+            tx.remove_timer(&TimerTarget::Resume {
+                run: run.id.clone(),
+            })?;
+            let wake = finish_run(tx, run, now)?;
+            Ok(Cancel::Over { wake })
+        }
+        CancelTransition::CleansUp => {
+            remove_run_call_timers(tx, &run.id, false)?;
+            let mut wake = release_run_pools(tx, &run.id, true)?;
+            tx.remove_timer(&TimerTarget::Resume {
+                run: run.id.clone(),
+            })?;
+            merge_wake(
+                &mut wake,
+                release_run_concurrency(tx, &run.workflow, &run.id, true)?,
+            );
+            Ok(Cancel::CleansUp { wake })
+        }
     }
-    let over = on_end_began.is_some();
-    run.end = Some(RunEnd {
-        outcome: RunOutcome::Cancelled,
-        reason: Some(reason),
-    });
-    run.resumes = 0;
-    remove_run_call_timers(tx, &run.id, false)?;
-    let mut wake = release_run_pools(tx, &run.id, true)?;
-    mark_running(tx, run)?;
-    if over {
-        merge_wake(&mut wake, finish_run(tx, run, now)?);
-        return Ok(Cancel::Over { wake });
-    }
-    merge_wake(
-        &mut wake,
-        release_run_concurrency(tx, &run.workflow, &run.id, true)?,
-    );
-    run.stop_agents = true;
-    Ok(Cancel::CleansUp { wake })
 }
 
 /// Ends a Run whose body has ended and whose `onEnd` is done or given up.
