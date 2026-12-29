@@ -9,7 +9,7 @@ use jiff::civil::{Date, Time, Weekday as JiffWeekday};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use serde_json::{Value, json};
 
-use crate::controls::{new_run, newest_source, put_new_run};
+use crate::controls::{new_run, newest_workflow, put_new_run};
 use crate::definition::TriggerSpec;
 use crate::duration::parse_duration;
 use crate::engine::{Engine, RunError};
@@ -675,7 +675,8 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     /// rule for `daily`). Each fired Run and its next timer commit together in one transaction,
     /// keyed by `<workflow>/<due time>` with payload `{ scheduledAt }`.
     ///
-    /// Returns the newly started Run ids, which have already been passed to [`WorkflowHost::wake`].
+    /// Returns the newly started Run ids. Those not queued behind a Workflow `concurrency` cap have
+    /// already been passed to [`WorkflowHost::wake`]; queued Runs are woken once a slot frees up.
     pub async fn fire_due_triggers(
         &self,
         enabled: bool,
@@ -703,14 +704,14 @@ impl<H: WorkflowHost + 'static> Engine<H> {
 
         let mut planned_fires = Vec::with_capacity(planned.to_fire.len());
         for fire in planned.to_fire {
-            let Some(source) = newest_source(&folder, &fire.workflow) else {
+            let Some(target) = newest_workflow(&folder, &fire.workflow) else {
                 continue;
             };
             let run_id = self.host.new_run_id();
-            planned_fires.push((fire, run_id, source));
+            planned_fires.push((fire, run_id, target));
         }
 
-        let woken = self
+        let started = self
             .host
             .transact(move |tx| {
                 let current = existing_trigger_timers(tx)?;
@@ -728,7 +729,7 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                     }
                 }
                 let mut started = Vec::new();
-                for (fire, run_id, source) in planned_fires {
+                for (fire, run_id, target) in planned_fires {
                     let key = (fire.workflow.clone(), fire.trigger.clone());
                     if current.get(&key).copied() != Some(fire.expected_armed_at) {
                         continue;
@@ -739,14 +740,14 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                         key: Some(fire.key),
                         payload: fire.payload,
                     };
-                    let run = new_run(new, &source, now);
-                    let actual = put_new_run(tx, run, &source)?;
+                    let run = new_run(new, &target.source, now);
+                    let put = put_new_run(tx, run, &target)?;
                     tx.put_timer(&Timer {
                         target: trigger_target(fire.workflow, fire.trigger),
                         due_at: fire.next_due_at,
                     })?;
-                    if actual == run_id {
-                        started.push(actual);
+                    if put.id == run_id {
+                        started.push((put.id, put.wake));
                     }
                 }
                 Ok(started)
@@ -754,10 +755,14 @@ impl<H: WorkflowHost + 'static> Engine<H> {
             .await
             .map_err(RunError::Journal)?;
 
-        for id in &woken {
-            self.host.wake(id);
+        let mut ids = Vec::with_capacity(started.len());
+        for (id, wake) in started {
+            if wake {
+                self.host.wake(&id);
+            }
+            ids.push(id);
         }
-        Ok(woken)
+        Ok(ids)
     }
 
     async fn clear_triggers(&self) -> Result<(), RunError<H::JournalError>> {

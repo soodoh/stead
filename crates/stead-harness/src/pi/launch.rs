@@ -2,19 +2,22 @@
 
 use serde_json::Value;
 
-use super::wire::{Message, StopReason, WireEvent};
+use super::wire::{FAST_ID, Message, StopReason, WireEvent};
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, SignInLaunchRequest,
     StateFile,
 };
+use crate::model_option::ModelOptionValue;
 use std::path::{Path, PathBuf};
 
 /// The Stead pi extension.
 const EXTENSION: &str = include_str!("../../pi-extension/stead.ts");
 /// Where it goes in Steady's state directory.
 const EXTENSION_PATH: &str = "pi/stead.ts";
+/// The extension flag that enables Anthropic fast mode.
+const FAST_FLAG: &str = "--stead-fast";
 
 /// Flags that keep a one-shot to answering its prompt. The profile's extensions stay on, because
 /// they can provide the model.
@@ -45,6 +48,17 @@ pub(super) fn headless(
     for (flag, value) in [("--model", &request.model), ("--thinking", &request.effort)] {
         if let Some(value) = value {
             spec.args.extend([flag.to_owned(), value.clone()]);
+        }
+    }
+    for (id, value) in &request.model_options {
+        match (id.as_str(), value) {
+            (FAST_ID, ModelOptionValue::Switch(true)) => spec.args.push(FAST_FLAG.to_owned()),
+            (FAST_ID, ModelOptionValue::Switch(false)) => {}
+            _ => {
+                return Err(LaunchError::Unsupported(format!(
+                    "model option {id}={value:?}"
+                )));
+            }
         }
     }
     let session_flags = match own {

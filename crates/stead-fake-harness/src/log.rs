@@ -244,8 +244,9 @@ impl StdinLogger {
     pub(crate) fn record_line(&mut self, line: &str) -> io::Result<StdinLogEntry> {
         let entry = StdinLogEntry::from_line(self.next_seq, line);
         self.next_seq += 1;
-        serde_json::to_writer(&mut self.file, &entry).map_err(io::Error::other)?;
-        self.file.write_all(b"\n")?;
+        let mut buf = serde_json::to_vec(&entry).map_err(io::Error::other)?;
+        buf.push(b'\n');
+        self.file.write_all(&buf)?;
         self.file.flush()?;
         Ok(entry)
     }

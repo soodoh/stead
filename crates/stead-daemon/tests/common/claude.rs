@@ -1,18 +1,19 @@
 //! `stead-fake-harness` as Claude, and a client that follows what it does in a Thread.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use stead_client::Client;
 use stead_daemon::serve::RunningSteady;
-use stead_fake_harness::{Action, Scenario, TurnSpec, read_stdin_log};
+use stead_fake_harness::{Action, Scenario, StdinLogEntry, TurnSpec};
 use stead_protocol::request::{FollowUp, Outcome, RequestBody, ResponseBody, RewindMode};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::{Thread, ThreadOptions, ThreadState};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, RewindId, ThreadId, TurnOutcome};
 
-use super::{Home, PATIENCE, outcome, write_script};
+use super::{Home, PATIENCE, outcome, wait_for, write_script};
 
 /// `stead-fake-harness` as the `claude` that Steady runs, noting each launch.
 pub struct FakeClaude {
@@ -94,8 +95,12 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
     /// What it was sent, over all its processes: each prompt's text and each control request's
     /// subtype, with what it sets. The three requests that follow every `initialize` are checked
     /// and left out.
+    ///
+    /// Waits until the stdin log has at least one whole line and ends with a newline before
+    /// parsing it, so a line that is still being written finishes first. It doesn't wait for
+    /// messages that haven't been sent yet.
     pub fn received(&self) -> Vec<String> {
-        let mut entries = read_stdin_log(&self.dir.join("stdin.jsonl"))
+        let mut entries = read_complete_stdin_log(&self.dir.join("stdin.jsonl"))
             .unwrap()
             .into_iter()
             .map(|entry| {
@@ -131,6 +136,31 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
         }
         received
     }
+}
+
+/// Waits until the stdin log at `path` has at least one whole line and ends with a newline, then
+/// parses the bytes it read.
+///
+/// Parsing the snapshot that passed the newline check avoids a race with another line being
+/// appended between checking and reading. A complete line that isn't valid JSON still fails with
+/// [`io::ErrorKind::InvalidData`].
+pub fn read_complete_stdin_log(path: &Path) -> io::Result<Vec<StdinLogEntry>> {
+    let bytes = wait_for("a whole last line in the stdin log", || {
+        match fs::read(path) {
+            Ok(bytes) => bytes.ends_with(b"\n").then_some(Ok(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => Some(Err(err)),
+        }
+    })?;
+    let text =
+        String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        })
+        .collect()
 }
 
 /// The Harness session, or anything else, that a launch's arguments name with `flag`.

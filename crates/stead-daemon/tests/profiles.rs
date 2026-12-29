@@ -1001,6 +1001,7 @@ fn an_agent_that_refuses_a_session_says_why_in_the_thread() {
 const PI: &str = r#"
     *'"get_state"'*)
         say '{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}"}'
+        say '{"type":"extension_ui_request","id":"r-fast","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"fast_mode\",\"available\":false,\"enabled\":false}"}'
         say '{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1","sessionFile":"/s.jsonl"}}';;
     *'/slow'*) ;;
     *'"prompt"'*)
@@ -1311,6 +1312,7 @@ fn pi_starts_a_new_session_after_a_refused_first_prompt_or_handled_command() {
     let refused_then_ok = r#"
         *'"get_state"'*)
             say '{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}"}'
+            say '{"type":"extension_ui_request","id":"r-fast","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"fast_mode\",\"available\":false,\"enabled\":false}"}'
             say '{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1","sessionFile":"/s.jsonl"}}';;
         *'--session p-1'*) ;;
         *'"prompt"'*)
@@ -1431,6 +1433,7 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     let pi_script = r#"
         *'"get_state"'*)
             say '{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}"}'
+            say '{"type":"extension_ui_request","id":"r-fast","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"fast_mode\",\"available\":false,\"enabled\":false}"}'
             say '{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1","sessionFile":"/s.jsonl"}}';;
         *'"prompt"'*)
             case "$line" in
