@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	Client,
+	DEAD_AFTER_MS,
 	localClientConfig,
 	PROTOCOL_MAJOR,
 	type RequestBody,
@@ -617,6 +618,182 @@ describe("Client", () => {
 			type: "protocol_error",
 		});
 		expect(steady.isClosed()).toBe(true);
+		client.close();
+	});
+
+	test("reconnectNow reconnects immediately when disconnected, resumes without duplicates, and does nothing while connected", async () => {
+		const clock = new ManualClock(1_000);
+		const transport = createInMemoryTransport();
+		const client = Client.connect({
+			config: localClientConfig(BUILD, "web"),
+			dial: transport.dial,
+			clock,
+			backoff: { initialMs: 5_000, maxMs: 5_000, jitter: 0 },
+		});
+
+		const conn1 = acceptOrFail(transport);
+		sendServerHello(conn1);
+		conn1.receive(); // hello
+		conn1.sendJson({ type: "welcome" });
+		expect((await client.events.next()).value).toEqual({
+			type: "connected",
+			environment_id: ENV_ID,
+		});
+
+		// While connected and healthy, reconnectNow does nothing.
+		client.reconnectNow();
+		expect(conn1.isClosed()).toBe(false);
+		expect(transport.accept()).toBeUndefined();
+		expect(conn1.receive()).toBeUndefined();
+
+		const subId = client.subscribeThreadLog(THREAD_ID);
+		conn1.receive(); // subscribe
+		sendSnapshot(conn1, subId, 2, "Hel");
+		expect((await client.events.next()).value?.type).toBe(
+			"thread_log_snapshot",
+		);
+
+		client.request({
+			type: "test_increment",
+		} as unknown as RequestBody);
+		const firstReq = JSON.parse(conn1.receive() as string) as {
+			type: string;
+			id: number;
+			client_request_id: string;
+			body: { type: string };
+		};
+		expect(firstReq.client_request_id).toMatch(UUID_V7_PATTERN);
+
+		// Drop connection and verify reconnectNow skips the 5 s backoff wait.
+		conn1.close();
+		expect((await client.events.next()).value).toEqual({
+			type: "disconnected",
+		});
+		expect(transport.accept()).toBeUndefined();
+
+		client.reconnectNow();
+		const conn2 = acceptOrFail(transport);
+		sendServerHello(conn2);
+		conn2.receive(); // hello
+		conn2.sendJson({ type: "welcome" });
+		expect((await client.events.next()).value).toEqual({
+			type: "connected",
+			environment_id: ENV_ID,
+		});
+
+		expect(JSON.parse(conn2.receive() as string)).toEqual({
+			type: "request",
+			id: 1,
+			body: {
+				type: "subscribe",
+				subscription_id: subId,
+				stream: {
+					type: "thread_log",
+					thread_id: THREAD_ID,
+					cursor: { epoch: EPOCH, seq: 2 },
+				},
+			},
+		});
+		expect(JSON.parse(conn2.receive() as string)).toEqual({
+			...firstReq,
+			id: 2,
+		});
+
+		// Replayed entry at committed cursor is ignored; only the new entry folds in.
+		conn2.sendJson(threadLogEntry(subId, 2, "DUP"));
+		conn2.sendJson(threadLogEntry(subId, 3, "lo"));
+		expect((await client.events.next()).value).toEqual({
+			type: "thread_log_entry",
+			subscription_id: subId,
+			cursor: { epoch: EPOCH, seq: 3 },
+		});
+		expect(client.threadLog(subId)?.items).toMatchObject([{ text: "Hello" }]);
+
+		// Old backoff deadline does not trigger a stray dial.
+		clock.advanceBy(5_000);
+		expect(transport.accept()).toBeUndefined();
+
+		client.close();
+	});
+
+	test("reconnectNow drops and redials a socket silent past DEAD_AFTER_MS before its keepalive fires", async () => {
+		let nowMs = 1_000;
+		const clock = {
+			now: () => nowMs,
+			setTimeout: () => () => {},
+		};
+		const transport = createInMemoryTransport();
+		const client = Client.connect({
+			config: localClientConfig(BUILD, "web"),
+			dial: transport.dial,
+			clock,
+			backoff: { initialMs: 5_000, maxMs: 5_000, jitter: 0 },
+		});
+
+		const conn1 = acceptOrFail(transport);
+		sendServerHello(conn1);
+		conn1.receive(); // hello
+		conn1.sendJson({ type: "welcome" });
+		expect((await client.events.next()).value).toEqual({
+			type: "connected",
+			environment_id: ENV_ID,
+		});
+
+		// Simulate a suspended page whose clock jumped past DEAD_AFTER_MS without firing timers.
+		nowMs += DEAD_AFTER_MS;
+		client.reconnectNow();
+		expect(conn1.isClosed()).toBe(true);
+		expect((await client.events.next()).value).toEqual({
+			type: "disconnected",
+		});
+		expect(transport.accept()).toBeDefined();
+
+		client.close();
+	});
+
+	test("reconnectNow keeps a silent socket whose upload is still draining past DEAD_AFTER_MS", async () => {
+		let nowMs = 1_000;
+		let buffered = 8_000_000;
+		const clock = {
+			now: () => nowMs,
+			setTimeout: () => () => {},
+		};
+		const transport = createInMemoryTransport();
+		const client = Client.connect({
+			config: localClientConfig(BUILD, "web"),
+			dial: (callbacks) => {
+				const connection = transport.dial(callbacks);
+				return {
+					send: (message) => connection.send(message),
+					close: () => connection.close(),
+					get bufferedAmount() {
+						return buffered;
+					},
+				};
+			},
+			clock,
+			backoff: { initialMs: 5_000, maxMs: 5_000, jitter: 0 },
+		});
+
+		const conn1 = acceptOrFail(transport);
+		sendServerHello(conn1);
+		conn1.receive(); // hello
+		conn1.sendJson({ type: "welcome" });
+		expect((await client.events.next()).value).toEqual({
+			type: "connected",
+			environment_id: ENV_ID,
+		});
+
+		// Record the initial bufferedAmount via a send.
+		client.request({ type: "ping" });
+
+		// Clock jumped past DEAD_AFTER_MS, but bytes are still draining out.
+		buffered = 4_000_000;
+		nowMs += DEAD_AFTER_MS;
+		client.reconnectNow();
+		expect(conn1.isClosed()).toBe(false);
+		expect(transport.accept()).toBeUndefined();
+
 		client.close();
 	});
 });
