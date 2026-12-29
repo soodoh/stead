@@ -6,7 +6,7 @@
 //! Every generated schedule is checked against four engine-wide invariants:
 //!
 //! 1. **Pool and concurrency capacity**: held Pool places and workflow concurrency slots never
-//!    exceed their limit at any scheduler boundary, and live `exec()` calls inside active
+//!    exceed their limit at any poll boundary, and live `exec()` calls inside active awaited
 //!    `within` Pools or concurrency-capped workflows always hold their journaled place/slot
 //!    without violating mutual exclusion.
 //! 2. **Deadlock freedom**: every finite generated workload settles cleanly without stalling in
@@ -14,11 +14,13 @@
 //! 3. **Zero slot leaks**: dropped held Pools are released before unrelated waits, and once all
 //!    Runs settle, Pool places, concurrency places, and call timers return to zero.
 //! 4. **Restart/replay equivalence**: crashing and restarting the Engine at arbitrary journal
-//!    prefixes produces the same settled outcomes and canonical journal state as running
-//!    uninterrupted.
+//!    prefixes (both explicit schedule boundaries and drain steps) produces the same settled
+//!    outcomes and canonical journal state as running uninterrupted.
 //!
-//! On failure, the suite shrinks the schedule and prints the failing seed, invariant violation,
-//! and minimized readable schedule.
+//! On failure, [`minimize_scenario`] delta-shrinks the schedule while preserving the
+//! [`ViolationKind`] and prints the failing seed, violation, and minimized readable schedule.
+//! Schedules that hit a [`KnownDefect`] are counted in `left_out` (with `played > left_out`),
+//! and [`every_known_defect_reproduces_a_failure`] ensures no carve-out goes stale.
 
 mod common;
 
@@ -32,6 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stead_engine::{
     CallKind, CallOutcome, ClockKey, Engine, ExecRequest, HostError, JournalStore, LoadedFolder,
@@ -76,12 +79,12 @@ impl Rng {
 }
 
 // ---------------------------------------------------------------------------
-// Pool hierarchy & Workflow AST
+// Pool Hierarchy, Workflow AST, and Compact Builders
 // ---------------------------------------------------------------------------
 
 /// Named Pools in canonical lock-order hierarchy (`P0 < P1 < P2 < P3`) so random awaited nested
 /// compositions are deadlock-free unless the engine introduces a bug.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 enum PoolId {
     P0,
     P1,
@@ -107,16 +110,6 @@ impl PoolId {
             Self::P2 | Self::P3 => 2,
         }
     }
-
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "p0" => Some(Self::P0),
-            "p1" => Some(Self::P1),
-            "p2" => Some(Self::P2),
-            "p3" => Some(Self::P3),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +122,7 @@ enum StepKind {
 enum AwaitMode {
     Awaited,
     Caught,
-    /// Stored in `h_<handle>` and awaited later via [`Op::AwaitHandle`], or left detached when
-    /// `detached` is true.
+    /// Stored in `h_<handle>` and awaited later via [`Op::AwaitHandle`], or detached (`void`).
     Unawaited {
         detached: bool,
     },
@@ -140,6 +132,13 @@ enum AwaitMode {
 struct RetrySpec {
     times: u32,
     backoff_secs: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ClockHooks {
+    on_enter: bool,
+    on_exit: bool,
+    on_catch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,9 +168,7 @@ enum Op {
     Within {
         pool: PoolId,
         mode: AwaitMode,
-        record_clock_title: bool,
-        after_clock_title: bool,
-        catch_clock_title: bool,
+        clock: ClockHooks,
         body: Vec<Op>,
     },
     Parallel {
@@ -187,14 +184,10 @@ enum Op {
         caught: bool,
         sets_seen: bool,
     },
-    SetTitle {
-        label: String,
-        include_clock: bool,
-    },
+    SetTitle(String),
     SetTags(Vec<String>),
     SetSubject(String),
     Throw(String),
-    /// Throws `message` only if the previously caught Step/Pool did not set `seen` to `expected`.
     ThrowIfFlagUnset {
         flag_step: String,
         message: String,
@@ -205,10 +198,143 @@ enum Op {
     },
 }
 
+// Compact AST builders to keep generators readable and free of repetitive struct literals.
+
+fn step_op(name: impl Into<String>) -> Op {
+    Op::Step {
+        name: name.into(),
+        kind: StepKind::Step,
+        retry: None,
+        mode: AwaitMode::Awaited,
+        sets_seen: false,
+        store_write: None,
+        late_throw_on_marker: false,
+    }
+}
+
+fn seen_step(name: impl Into<String>) -> Op {
+    Op::Step {
+        name: name.into(),
+        kind: StepKind::Step,
+        retry: None,
+        mode: AwaitMode::Awaited,
+        sets_seen: true,
+        store_write: None,
+        late_throw_on_marker: false,
+    }
+}
+
+fn caught_step(name: impl Into<String>, sets_seen: bool) -> Op {
+    Op::Step {
+        name: name.into(),
+        kind: StepKind::Step,
+        retry: None,
+        mode: AwaitMode::Caught,
+        sets_seen,
+        store_write: None,
+        late_throw_on_marker: false,
+    }
+}
+
+fn unawaited_step(name: impl Into<String>, kind: StepKind, detached: bool) -> Op {
+    Op::Step {
+        name: name.into(),
+        kind,
+        retry: None,
+        mode: AwaitMode::Unawaited { detached },
+        sets_seen: !detached,
+        store_write: None,
+        late_throw_on_marker: false,
+    }
+}
+
+fn sleep_op(name: impl Into<String>, duration_secs: u32) -> Op {
+    Op::Sleep {
+        name: name.into(),
+        duration_secs,
+        mode: AwaitMode::Awaited,
+    }
+}
+
+fn within_op(pool: PoolId, body: Vec<Op>) -> Op {
+    Op::Within {
+        pool,
+        mode: AwaitMode::Awaited,
+        clock: ClockHooks::default(),
+        body,
+    }
+}
+
+fn within_clock(pool: PoolId, clock: ClockHooks, body: Vec<Op>) -> Op {
+    Op::Within {
+        pool,
+        mode: AwaitMode::Awaited,
+        clock,
+        body,
+    }
+}
+
+fn within_unawaited(pool: PoolId, on_enter_clock: bool, body: Vec<Op>) -> Op {
+    Op::Within {
+        pool,
+        mode: AwaitMode::Unawaited { detached: false },
+        clock: ClockHooks {
+            on_enter: on_enter_clock,
+            ..ClockHooks::default()
+        },
+        body,
+    }
+}
+
+fn within_caught(pool: PoolId, clock: ClockHooks, body: Vec<Op>) -> Op {
+    Op::Within {
+        pool,
+        mode: AwaitMode::Caught,
+        clock,
+        body,
+    }
+}
+
+fn await_h(handle: impl Into<String>) -> Op {
+    Op::AwaitHandle {
+        handle: handle.into(),
+        caught: false,
+        sets_seen: true,
+    }
+}
+
+fn direct_exec(tag: impl Into<String>, store_key: Option<String>) -> Op {
+    Op::DirectExec {
+        tag: tag.into(),
+        store_key,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RoleProgram {
     body: Vec<Op>,
     on_end: Option<Vec<Op>>,
+}
+
+impl RoleProgram {
+    fn body_only(body: Vec<Op>) -> Self {
+        Self { body, on_end: None }
+    }
+
+    fn on_end_only(on_end: Vec<Op>) -> Self {
+        Self {
+            body: Vec::new(),
+            on_end: Some(on_end),
+        }
+    }
+
+    fn placed(in_on_end: bool, ops: Vec<Op>) -> Self {
+        if in_on_end {
+            Self::on_end_only(ops)
+        } else {
+            Self::body_only(ops)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +346,20 @@ struct WorkflowVersion {
 }
 
 impl WorkflowVersion {
+    fn new(
+        tag: impl Into<String>,
+        concurrency: Option<u32>,
+        resume_after_secs: Vec<u32>,
+        roles: impl IntoIterator<Item = (String, RoleProgram)>,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            concurrency,
+            resume_after_secs,
+            roles: roles.into_iter().collect(),
+        }
+    }
+
     fn has_on_end(&self) -> bool {
         self.roles.values().any(|role| role.on_end.is_some())
     }
@@ -253,7 +393,7 @@ impl WorkflowVersion {
                 let kw = if first { "if" } else { "else if" };
                 first = false;
                 let _ = writeln!(on_end_body, "    {kw} (role === {role:?}) {{");
-                emit_role_fn(&mut on_end_body, ops, &self.tag, "onEnd", 6);
+                emit_role_fn(&mut on_end_body, ops, &self.tag, ExecPhase::OnEnd, 6);
                 on_end_body.push_str("    }\n");
             }
             options.push(format!(
@@ -273,7 +413,7 @@ impl WorkflowVersion {
             let kw = if first { "if" } else { "else if" };
             first = false;
             let _ = writeln!(out, "  {kw} (role === {role:?}) {{");
-            emit_role_fn(&mut out, &prog.body, &self.tag, "body", 4);
+            emit_role_fn(&mut out, &prog.body, &self.tag, ExecPhase::Body, 4);
             out.push_str("  }\n");
         }
         out.push_str("  return \"none\";\n");
@@ -282,13 +422,31 @@ impl WorkflowVersion {
     }
 }
 
-fn collect_handles_and_pools(
-    ops: &[Op],
-    handles: &mut BTreeSet<String>,
-    pools: &mut BTreeSet<PoolId>,
-    flags: &mut BTreeSet<String>,
-    has_late_gate: &mut bool,
-) {
+// Structured metadata passed from generated TypeScript into `script_exec` via JSON,
+// avoiding positional string marshalling.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum ExecKind {
+    Step,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum ExecPhase {
+    Body,
+    OnEnd,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExecMeta {
+    tag: String,
+    awaited_pools: Vec<PoolId>,
+    kind: ExecKind,
+    version_tag: String,
+    phase: ExecPhase,
+}
+
+fn collect_handles_and_late(ops: &[Op], handles: &mut BTreeSet<String>, has_late_gate: &mut bool) {
     for op in ops {
         match op {
             Op::Step {
@@ -316,19 +474,15 @@ fn collect_handles_and_pools(
             Op::Within {
                 pool, mode, body, ..
             } => {
-                pools.insert(*pool);
                 if matches!(mode, AwaitMode::Unawaited { detached: false }) {
                     handles.insert(pool.name().to_owned());
                 }
-                collect_handles_and_pools(body, handles, pools, flags, has_late_gate);
+                collect_handles_and_late(body, handles, has_late_gate);
             }
             Op::Parallel { branches } => {
                 for branch in branches {
-                    collect_handles_and_pools(branch, handles, pools, flags, has_late_gate);
+                    collect_handles_and_late(branch, handles, has_late_gate);
                 }
-            }
-            Op::ThrowIfFlagUnset { flag_step, .. } => {
-                flags.insert(flag_step.clone());
             }
             _ => {}
         }
@@ -352,19 +506,11 @@ fn handles_awaited_in(ops: &[Op], out: &mut BTreeSet<String>) {
     }
 }
 
-fn emit_role_fn(out: &mut String, ops: &[Op], version_tag: &str, phase: &str, indent: usize) {
+fn emit_role_fn(out: &mut String, ops: &[Op], version_tag: &str, phase: ExecPhase, indent: usize) {
     let pad = " ".repeat(indent);
     let mut handles = BTreeSet::new();
-    let mut pools = BTreeSet::new();
-    let mut flags = BTreeSet::new();
     let mut has_late_gate = false;
-    collect_handles_and_pools(
-        ops,
-        &mut handles,
-        &mut pools,
-        &mut flags,
-        &mut has_late_gate,
-    );
+    collect_handles_and_late(ops, &mut handles, &mut has_late_gate);
 
     let _ = writeln!(out, "{pad}let seen = \"\";");
     let _ = writeln!(out, "{pad}const trace: string[] = [];");
@@ -394,7 +540,7 @@ fn emit_role_fn(out: &mut String, ops: &[Op], version_tag: &str, phase: &str, in
         let _ = writeln!(out, "{pad}releaseLate();");
         let _ = writeln!(out, "{pad}await null;");
     }
-    if phase == "body" {
+    if phase == ExecPhase::Body {
         let _ = writeln!(
             out,
             "{pad}return `${{role}}:${{seen}}:${{trace.join(\",\")}}`;"
@@ -405,7 +551,7 @@ fn emit_role_fn(out: &mut String, ops: &[Op], version_tag: &str, phase: &str, in
 #[derive(Clone)]
 struct EmitCtx<'a> {
     version_tag: &'a str,
-    phase: &'a str,
+    phase: ExecPhase,
     /// Lexically enclosing `within` Pools that genuinely await the current op (outer -> inner).
     awaited_pools: Vec<PoolId>,
     /// Unawaited handles that are awaited before the immediately enclosing `within` exits.
@@ -413,9 +559,15 @@ struct EmitCtx<'a> {
 }
 
 impl EmitCtx<'_> {
-    fn awaited_pools_lit(&self) -> String {
-        let names: Vec<&str> = self.awaited_pools.iter().map(|p| p.name()).collect();
-        format!("{:?}", names.join(","))
+    fn exec_meta_json(&self, tag: &str, kind: ExecKind, awaited_pools: Vec<PoolId>) -> String {
+        let meta = ExecMeta {
+            tag: tag.to_owned(),
+            awaited_pools,
+            kind,
+            version_tag: self.version_tag.to_owned(),
+            phase: self.phase,
+        };
+        serde_json::to_string(&meta).unwrap()
     }
 }
 
@@ -423,6 +575,24 @@ fn sanitize_ident(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+fn emit_await_mode(out: &mut String, pad: &str, mode: AwaitMode, handle: &str, expr: &str) {
+    match mode {
+        AwaitMode::Awaited => {
+            let _ = writeln!(out, "{pad}await {expr};");
+        }
+        AwaitMode::Caught => {
+            let _ = writeln!(out, "{pad}try {{ await {expr}; }} catch {{}}");
+        }
+        AwaitMode::Unawaited { detached: true } => {
+            let _ = writeln!(out, "{pad}void {expr};");
+        }
+        AwaitMode::Unawaited { detached: false } => {
+            let ident = sanitize_ident(handle);
+            let _ = writeln!(out, "{pad}h_{ident} = {expr};");
+        }
+    }
 }
 
 fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
@@ -444,14 +614,12 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
                 AwaitMode::Unawaited { detached: true } => false,
                 AwaitMode::Awaited | AwaitMode::Caught => true,
             };
-            let step_ctx = if !awaited_by_parent {
-                EmitCtx {
-                    awaited_pools: Vec::new(),
-                    ..ctx.clone()
-                }
+            let awaited_pools = if awaited_by_parent {
+                ctx.awaited_pools.clone()
             } else {
-                ctx.clone()
+                Vec::new()
             };
+            let meta_json = ctx.exec_meta_json(name, ExecKind::Step, awaited_pools);
             let fn_name = match kind {
                 StepKind::Step => "step",
                 StepKind::StepTry => "step.try",
@@ -463,7 +631,6 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
                 }) => format!(", retry: {{ times: {times}, backoff: \"{backoff_secs} seconds\" }}"),
                 None => String::new(),
             };
-            let awaited_lit = step_ctx.awaited_pools_lit();
             let mut body = String::new();
             if let Some((key, val)) = store_write {
                 let _ = write!(
@@ -473,8 +640,7 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
             }
             let _ = write!(
                 body,
-                "const res = await exec(\"op\", [String(runIdx), {name:?}, {awaited_lit}, \"step\", {:?}, {:?}]); ",
-                step_ctx.version_tag, step_ctx.phase
+                "const res = await exec(\"op\", [String(runIdx), {meta_json:?}]); "
             );
             if *late_throw_on_marker {
                 body.push_str(
@@ -486,35 +652,16 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
             let call_expr = format!(
                 "{fn_name}({name:?}, {{ returns: s.string(){retry_opt} }}, async () => {{ {body} }})"
             );
-            let wrapped = match (*kind, *sets_seen) {
-                (StepKind::Step, true) => format!(
-                    "{call_expr}.then((v: string) => {{ okSteps.add({name:?}); seen = v; trace.push(v); return v; }})"
+            let set_seen = if *sets_seen { "seen = v; " } else { "" };
+            let wrapped = match kind {
+                StepKind::Step => format!(
+                    "{call_expr}.then((v: string) => {{ okSteps.add({name:?}); {set_seen}trace.push(v); return v; }})"
                 ),
-                (StepKind::Step, false) => format!(
-                    "{call_expr}.then((v: string) => {{ okSteps.add({name:?}); trace.push(v); return v; }})"
-                ),
-                (StepKind::StepTry, true) => format!(
-                    "{call_expr}.then((r: any) => {{ if (r.outcome === \"done\") okSteps.add({name:?}); const v = r.outcome === \"done\" ? r.value : `try-err:${{r.reason}}`; seen = v; trace.push(v); return v; }})"
-                ),
-                (StepKind::StepTry, false) => format!(
-                    "{call_expr}.then((r: any) => {{ if (r.outcome === \"done\") okSteps.add({name:?}); const v = r.outcome === \"done\" ? r.value : `try-err:${{r.reason}}`; trace.push(v); return v; }})"
+                StepKind::StepTry => format!(
+                    "{call_expr}.then((r: any) => {{ if (r.outcome === \"done\") okSteps.add({name:?}); const v = r.outcome === \"done\" ? r.value : `try-err:${{r.reason}}`; {set_seen}trace.push(v); return v; }})"
                 ),
             };
-            match mode {
-                AwaitMode::Awaited => {
-                    let _ = writeln!(out, "{pad}await {wrapped};");
-                }
-                AwaitMode::Caught => {
-                    let _ = writeln!(out, "{pad}try {{ await {wrapped}; }} catch {{}}");
-                }
-                AwaitMode::Unawaited { detached: true } => {
-                    let _ = writeln!(out, "{pad}void {wrapped};");
-                }
-                AwaitMode::Unawaited { detached: false } => {
-                    let ident = sanitize_ident(name);
-                    let _ = writeln!(out, "{pad}h_{ident} = {wrapped};");
-                }
-            }
+            emit_await_mode(out, &pad, *mode, name, &wrapped);
         }
         Op::Sleep {
             name,
@@ -522,28 +669,12 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
             mode,
         } => {
             let expr = format!("sleep({name:?}, \"{duration_secs} seconds\")");
-            match mode {
-                AwaitMode::Awaited => {
-                    let _ = writeln!(out, "{pad}await {expr};");
-                }
-                AwaitMode::Caught => {
-                    let _ = writeln!(out, "{pad}try {{ await {expr}; }} catch {{}}");
-                }
-                AwaitMode::Unawaited { detached: true } => {
-                    let _ = writeln!(out, "{pad}void {expr};");
-                }
-                AwaitMode::Unawaited { detached: false } => {
-                    let ident = sanitize_ident(name);
-                    let _ = writeln!(out, "{pad}h_{ident} = {expr};");
-                }
-            }
+            emit_await_mode(out, &pad, *mode, name, &expr);
         }
         Op::Within {
             pool,
             mode,
-            record_clock_title,
-            after_clock_title,
-            catch_clock_title,
+            clock,
             body,
         } => {
             let pname = pool.name();
@@ -567,7 +698,7 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
 
             let mut inner_code = String::new();
             let inner_pad = " ".repeat(indent + 2);
-            if *record_clock_title {
+            if clock.on_enter {
                 let _ = writeln!(inner_code, "{inner_pad}const t_{pname} = Date.now();");
                 let _ = writeln!(
                     inner_code,
@@ -581,31 +712,19 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
             let call = format!(
                 "within({pname:?}, {{ limit: {limit} }}, async () => {{\n{inner_code}{pad}}})"
             );
-            match mode {
-                AwaitMode::Awaited => {
-                    let _ = writeln!(out, "{pad}await {call};");
-                }
-                AwaitMode::Caught => {
-                    let _ = writeln!(out, "{pad}try {{");
-                    let _ = writeln!(out, "{pad}  await {call};");
-                    let _ = writeln!(out, "{pad}}} catch {{");
-                    if *catch_clock_title {
-                        let _ = writeln!(
-                            out,
-                            "{pad}  await title(`catch:${{Date.now()}}:{pname}:${{seen}}`);"
-                        );
-                    }
-                    let _ = writeln!(out, "{pad}}}");
-                }
-                AwaitMode::Unawaited { detached: true } => {
-                    let _ = writeln!(out, "{pad}void {call};");
-                }
-                AwaitMode::Unawaited { detached: false } => {
-                    let ident = sanitize_ident(pname);
-                    let _ = writeln!(out, "{pad}h_{ident} = {call};");
-                }
+            if matches!(mode, AwaitMode::Caught) && clock.on_catch {
+                let _ = writeln!(out, "{pad}try {{");
+                let _ = writeln!(out, "{pad}  await {call};");
+                let _ = writeln!(out, "{pad}}} catch {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}  await title(`catch:${{Date.now()}}:{pname}:${{seen}}`);"
+                );
+                let _ = writeln!(out, "{pad}}}");
+            } else {
+                emit_await_mode(out, &pad, *mode, pname, &call);
             }
-            if *after_clock_title {
+            if clock.on_exit {
                 let _ = writeln!(
                     out,
                     "{pad}await title(`after:${{Date.now()}}:{pname}:${{seen}}`);"
@@ -631,11 +750,10 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
                 );
                 let _ = writeln!(out, "{pad}await store.entry({key:?}, s.string()).get();");
             }
-            let awaited_lit = ctx.awaited_pools_lit();
+            let meta_json = ctx.exec_meta_json(tag, ExecKind::Direct, ctx.awaited_pools.clone());
             let _ = writeln!(
                 out,
-                "{pad}await exec(\"op\", [String(runIdx), {tag:?}, {awaited_lit}, \"direct\", {:?}, {:?}]);",
-                ctx.version_tag, ctx.phase
+                "{pad}await exec(\"op\", [String(runIdx), {meta_json:?}]);"
             );
         }
         Op::AwaitHandle {
@@ -657,18 +775,11 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
                 let _ = writeln!(out, "{pad}{await_stmt}");
             }
         }
-        Op::SetTitle {
-            label,
-            include_clock,
-        } => {
-            if *include_clock {
-                let _ = writeln!(
-                    out,
-                    "{pad}await title(`{label}:${{Date.now()}}:${{seen}}`);"
-                );
-            } else {
-                let _ = writeln!(out, "{pad}await title({label:?});");
-            }
+        Op::SetTitle(label) => {
+            let _ = writeln!(
+                out,
+                "{pad}await title(`{label}:${{Date.now()}}:${{seen}}`);"
+            );
         }
         Op::SetTags(list) => {
             let _ = writeln!(out, "{pad}await tags({list:?});");
@@ -697,8 +808,23 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// Execution plan, Schedule ops, and Scenario specification
+// Schedule Model, Known Defects, Domain Features, and Typed Violations
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GateKey {
+    run: usize,
+    tag: String,
+}
+
+impl GateKey {
+    fn new(run: usize, tag: impl Into<String>) -> Self {
+        Self {
+            run,
+            tag: tag.into(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ExecRule {
@@ -706,10 +832,21 @@ struct ExecRule {
     fail_epochs: BTreeSet<u32>,
     /// Fail while journaled `call.retrying.failed < fail_step_attempts_below` (Step-level retry).
     fail_step_attempts_below: u32,
-    /// Fail whenever the executing workflow version tag is in this set.
-    fail_versions: BTreeSet<String>,
     /// If true and `resume_epoch == 0`, return `"late"` in stdout so `late_throw_on_marker` fires.
     emit_late_on_epoch0: bool,
+}
+
+fn fail_epoch(epoch: u32) -> ExecRule {
+    let mut r = ExecRule::default();
+    r.fail_epochs.insert(epoch);
+    r
+}
+
+fn fail_step_attempts(below: u32) -> ExecRule {
+    ExecRule {
+        fail_step_attempts_below: below,
+        ..ExecRule::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -717,6 +854,20 @@ struct RunPlan {
     id: String,
     role: String,
     exec_rules: BTreeMap<String, ExecRule>,
+}
+
+fn run_plans(
+    count: usize,
+    rules_by_run: impl IntoIterator<Item = (usize, BTreeMap<String, ExecRule>)>,
+) -> Vec<RunPlan> {
+    let mut rules: BTreeMap<usize, BTreeMap<String, ExecRule>> = rules_by_run.into_iter().collect();
+    (0..count)
+        .map(|i| RunPlan {
+            id: format!("r{i}"),
+            role: format!("r{i}"),
+            exec_rules: rules.remove(&i).unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// Known existing engine defects discovered by this generated-schedule suite that have not been
@@ -735,105 +886,86 @@ impl KnownDefect {
     const ALL: [Self; 1] = [Self::CancelReleasesHeldPoolBeforeStop];
 }
 
+/// Engine state-machine features observed directly from journal and execution state (zero
+/// self-declared scenario tags). Together these cover every bug class encountered during PR #857:
+/// `B4`/`R2-1`, `R2-3`, `R3-1`, `R4-1`, `R5-1`, `R6-1`, and `R6-2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum BugClass {
-    /// B4 / R2-1a: deadlock promoting an ended `PoolState::Replaying` (detached step in ended Pool).
-    B4R21EndedReplayingPool,
-    /// B4 / R2-1b: leaked dropped held Pool across crash/restart after `Loaded::begin`.
-    B4R21DroppedHeldPoolAfterCrash,
-    /// B4 / R2-1c: upgrading an uncapped Pool holder to a concurrency-capped version.
-    B4R21UncappedToConcurrencyUpgrade,
-    /// R2-3: drive-wide replay order breaking nested / post-higher-order retried Pools.
-    R23NestedPostHigherOrderRetriedPool,
-    /// R3-1: releasing a legitimately held Pool while a direct `onEnd` host call is in flight.
-    R31OnEndDirectHostCallHeldPool,
-    /// R4-1: unawaited held inner Pool inside a settled outer Pool on restart.
-    R41UnawaitedHeldInnerPoolRestart,
-    /// R5-1: retried unawaited within/step/step.try and cancelling queued reacquisition on PoolEnded.
-    R51RetriedUnawaitedAndCancelReacquire,
-    /// R6-1: skipping enclosing Replaying Pool (AB-BA deadlock & limit:1 mutual exclusion).
-    R61ReacquireEnclosingOuterFirst,
-    /// R6-2: replay-order divergence in `cancel_reacquiring_pool` / `finish_reacquiring_pool`.
-    R62ReacquiringPoolReplayOrder,
+enum ObservedFeature {
+    /// PR #857 B4/R2-1a: retrying a failed Step inside an already-settled `within` while a peer holds that Pool.
+    EndedReplayingPoolRetry,
+    /// PR #857 B4/R2-1b: releasing a dropped held Pool after crash/repin/upgrade while a peer waits and the Run stays `Waiting`.
+    DroppedHeldPoolAfterCrash,
+    /// PR #857 B4/R2-1c: upgrading an uncapped Pool holder to a `concurrency`-capped version with a contending peer.
+    UncappedToConcurrencyUpgrade,
+    /// PR #857 R2-3: nested or post-higher-order retried Pool preserving replay order across restart.
+    NestedPostHigherOrderRetriedPool,
+    /// PR #857 R3-1: restarted `onEnd` with an in-flight direct host call preserving a held Pool ahead of a waiter.
+    OnEndDirectHostCallHeldPool,
+    /// PR #857 R4-1: restarting with an unawaited held inner Pool inside an already-settled outer Pool held by a peer.
+    UnawaitedHeldInnerPoolRestart,
+    /// PR #857 R5-1: resuming an unawaited retried/unsettled `within`/`step`/`step.try` (including cancelling queued reacquisition on `PoolEnded`).
+    RetriedUnawaitedAndCancelReacquire,
+    /// PR #857 R6-1: `resume_latest` awaiting a previously unawaited retried inner Pool reacquires `outer` before `inner`.
+    ReacquireEnclosingOuterFirst,
+    /// PR #857 R6-2: reacquiring Pool surviving crash while held or re-settling at updated order/outcome beside settled siblings.
+    ReacquiringPoolReplayOrder,
 }
 
-impl BugClass {
+impl ObservedFeature {
     const ALL: [Self; 9] = [
-        Self::B4R21EndedReplayingPool,
-        Self::B4R21DroppedHeldPoolAfterCrash,
-        Self::B4R21UncappedToConcurrencyUpgrade,
-        Self::R23NestedPostHigherOrderRetriedPool,
-        Self::R31OnEndDirectHostCallHeldPool,
-        Self::R41UnawaitedHeldInnerPoolRestart,
-        Self::R51RetriedUnawaitedAndCancelReacquire,
-        Self::R61ReacquireEnclosingOuterFirst,
-        Self::R62ReacquiringPoolReplayOrder,
+        Self::EndedReplayingPoolRetry,
+        Self::DroppedHeldPoolAfterCrash,
+        Self::UncappedToConcurrencyUpgrade,
+        Self::NestedPostHigherOrderRetriedPool,
+        Self::OnEndDirectHostCallHeldPool,
+        Self::UnawaitedHeldInnerPoolRestart,
+        Self::RetriedUnawaitedAndCancelReacquire,
+        Self::ReacquireEnclosingOuterFirst,
+        Self::ReacquiringPoolReplayOrder,
     ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViolationKind {
+    Capacity,
+    Deadlock,
+    Leak,
+    RestartEquivalence,
+    EngineError,
+    KnownDefect(KnownDefect),
+}
+
+#[derive(Debug, Clone)]
+struct Violation {
+    kind: ViolationKind,
+    message: String,
+}
+
+impl Violation {
+    fn new(kind: ViolationKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ScheduleOp {
-    DeployVersion {
-        version: usize,
-    },
-    StartRun {
-        run: usize,
-    },
-    PollRun {
-        run: usize,
-    },
-    PollAll {
-        reverse: bool,
-    },
-    GateExec {
-        run: usize,
-        tag: String,
-    },
-    ReleaseExec {
-        run: usize,
-        tag: String,
-    },
-    Advance {
-        secs: u64,
-    },
+    DeployVersion { version: usize },
+    StartRun { run: usize },
+    PollRun { run: usize },
+    PollAll { reverse: bool },
+    GateExec(GateKey),
+    ReleaseExec(GateKey),
+    Advance { secs: u64 },
     AdvanceNextTimer,
-    Restart {
-        reverse_reattach: bool,
-    },
-    Upgrade {
-        run: usize,
-    },
-    RepinAfterCrash {
-        run: usize,
-        version: usize,
-    },
-    Resume {
-        run: usize,
-    },
-    ResumeLatest {
-        run: usize,
-    },
-    Cancel {
-        run: usize,
-        reason: String,
-    },
-    /// Mid-run leak assertion: `run` must not currently hold `pool` in `run_pool_places`.
-    AssertPoolNotHeld {
-        run: usize,
-        pool: PoolId,
-    },
-    /// Mid-run preservation assertion: `run` must currently hold `pool` in `pool_places`.
-    AssertPoolHeld {
-        run: usize,
-        pool: PoolId,
-    },
-    /// Mid-run check: `run` must NOT have acquired or queued on `pool`.
-    AssertPoolAbsentForRun {
-        run: usize,
-        pool: PoolId,
-    },
-    /// Records a runtime witness that the current schedule reached `bug_class`.
-    Witness(BugClass),
+    Restart { reverse_reattach: bool },
+    Upgrade { run: usize },
+    RepinAfterCrash { run: usize, version: usize },
+    Resume { run: usize },
+    ResumeLatest { run: usize },
+    Cancel { run: usize, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -842,24 +974,18 @@ struct Scenario {
     suite: &'static str,
     versions: Vec<WorkflowVersion>,
     runs: Vec<RunPlan>,
-    initial_gates: BTreeSet<(usize, String)>,
+    initial_gates: BTreeSet<GateKey>,
     ops: Vec<ScheduleOp>,
-    /// Whether `RunState::Held` is an accepted settled state at the end of drain.
     allow_held_end: bool,
-    /// Whether stripping `ScheduleOp::Restart` from `ops` yields a valid uninterrupted baseline
-    /// that must match the restarted run's canonical [`JournalSnapshot`] (Invariant 4).
+    /// Whether stripping explicit `ScheduleOp::Restart` ops produces a valid uninterrupted baseline
+    /// that must match the restarted run's canonical [`JournalSnapshot`].
     compare_without_restarts: bool,
-    /// Optional bug-class tags expected to be exercised by this scenario's grammar.
-    bug_classes: BTreeSet<BugClass>,
 }
 
 impl Scenario {
     fn format_readable(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "seed: {:#018x} (suite: {})", self.seed, self.suite);
-        if !self.bug_classes.is_empty() {
-            let _ = writeln!(s, "bug_classes: {:?}", self.bug_classes);
-        }
         let _ = writeln!(s, "versions ({}):", self.versions.len());
         for (idx, v) in self.versions.iter().enumerate() {
             let _ = writeln!(
@@ -895,8 +1021,12 @@ impl Scenario {
         s
     }
 
-    fn scan_grammar(&self, cov: &mut Coverage) {
+    fn scan_grammar(&self, cov: &mut GrammarCoverage) {
+        cov.scenarios += 1;
         for v in &self.versions {
+            if v.concurrency.is_some() {
+                cov.concurrency_versions += 1;
+            }
             for prog in v.roles.values() {
                 scan_ops(&prog.body, 0, cov);
                 if let Some(on_end) = &prog.on_end {
@@ -914,13 +1044,31 @@ impl Scenario {
                 _ => {}
             }
         }
-        for &bc in &self.bug_classes {
-            *cov.bug_classes.entry(bc).or_default() += 1;
-        }
     }
 }
 
-fn scan_ops(ops: &[Op], pool_depth: usize, cov: &mut Coverage) {
+#[derive(Debug, Default)]
+struct GrammarCoverage {
+    scenarios: usize,
+    nested_pools: usize,
+    pool_limit_1: usize,
+    pool_limit_2: usize,
+    awaited_within: usize,
+    unawaited_within: usize,
+    awaited_step: usize,
+    unawaited_step: usize,
+    step_try: usize,
+    unawaited_step_try: usize,
+    sleep: usize,
+    on_end_direct_exec: usize,
+    concurrency_versions: usize,
+    restarts: usize,
+    upgrades: usize,
+    cancellations: usize,
+    stops_or_skips: usize,
+}
+
+fn scan_ops(ops: &[Op], pool_depth: usize, cov: &mut GrammarCoverage) {
     for op in ops {
         match op {
             Op::Step { kind, mode, .. } => match (kind, mode) {
@@ -939,9 +1087,9 @@ fn scan_ops(ops: &[Op], pool_depth: usize, cov: &mut Coverage) {
                     cov.nested_pools += 1;
                 }
                 if pool.limit() == 1 {
-                    cov.pool_limit_1_grammar += 1;
+                    cov.pool_limit_1 += 1;
                 } else {
-                    cov.pool_limit_2_grammar += 1;
+                    cov.pool_limit_2 += 1;
                 }
                 if matches!(mode, AwaitMode::Unawaited { .. }) {
                     cov.unawaited_within += 1;
@@ -955,8 +1103,8 @@ fn scan_ops(ops: &[Op], pool_depth: usize, cov: &mut Coverage) {
                     scan_ops(branch, pool_depth, cov);
                 }
             }
-            Op::DirectExec { .. } => cov.on_end_direct_host_call += 1,
-            Op::Sleep { .. } => cov.sleep_grammar += 1,
+            Op::DirectExec { .. } => cov.on_end_direct_exec += 1,
+            Op::Sleep { .. } => cov.sleep += 1,
             Op::EndBody { .. } => cov.stops_or_skips += 1,
             _ => {}
         }
@@ -1108,68 +1256,60 @@ impl JournalSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// Coverage tracking (runtime-witnessed + structural grammar)
+// Runtime-Witnessed Coverage (Observed Directly from Journal & Exec State)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Clone)]
-struct Coverage {
-    scenarios_played: usize,
-    scenarios_skipped: usize,
-    nested_pools: usize,
-    pool_limit_1: usize,
-    pool_limit_2: usize,
-    pool_limit_1_grammar: usize,
-    pool_limit_2_grammar: usize,
-    awaited_within: usize,
-    unawaited_within: usize,
-    awaited_step: usize,
-    unawaited_step: usize,
-    step_try: usize,
-    unawaited_step_try: usize,
+struct RuntimeCoverage {
+    played: usize,
+    left_out: BTreeMap<KnownDefect, usize>,
+    nested_pools_held: usize,
+    pool_limit_1_contended: usize,
+    pool_limit_2_parallel_holders: usize,
+    concurrency_contended: usize,
     step_retry_backoff: usize,
     run_pause_resume: usize,
     sleep_waits: usize,
-    sleep_grammar: usize,
-    on_end_direct_host_call: usize,
-    concurrency_cap_contention: usize,
+    on_end_direct_exec: usize,
     cancellations: usize,
     stops_or_skips: usize,
     restarts: usize,
     upgrades: usize,
     restart_equivalence_cuts: usize,
-    uninterrupted_vs_restarted_checks: usize,
-    bug_classes: BTreeMap<BugClass, usize>,
+    uninterrupted_vs_restarted: usize,
+    features: BTreeMap<ObservedFeature, usize>,
 }
 
-impl Coverage {
+impl RuntimeCoverage {
+    fn total_left_out(&self) -> usize {
+        self.left_out.values().sum()
+    }
+
+    fn record_feature(&mut self, feature: ObservedFeature) {
+        *self.features.entry(feature).or_default() += 1;
+    }
+
     fn merge(&mut self, other: &Self) {
-        self.scenarios_played += other.scenarios_played;
-        self.scenarios_skipped += other.scenarios_skipped;
-        self.nested_pools += other.nested_pools;
-        self.pool_limit_1 += other.pool_limit_1;
-        self.pool_limit_2 += other.pool_limit_2;
-        self.pool_limit_1_grammar += other.pool_limit_1_grammar;
-        self.pool_limit_2_grammar += other.pool_limit_2_grammar;
-        self.awaited_within += other.awaited_within;
-        self.unawaited_within += other.unawaited_within;
-        self.awaited_step += other.awaited_step;
-        self.unawaited_step += other.unawaited_step;
-        self.step_try += other.step_try;
-        self.unawaited_step_try += other.unawaited_step_try;
+        self.played += other.played;
+        for (&d, &n) in &other.left_out {
+            *self.left_out.entry(d).or_default() += n;
+        }
+        self.nested_pools_held += other.nested_pools_held;
+        self.pool_limit_1_contended += other.pool_limit_1_contended;
+        self.pool_limit_2_parallel_holders += other.pool_limit_2_parallel_holders;
+        self.concurrency_contended += other.concurrency_contended;
         self.step_retry_backoff += other.step_retry_backoff;
         self.run_pause_resume += other.run_pause_resume;
         self.sleep_waits += other.sleep_waits;
-        self.sleep_grammar += other.sleep_grammar;
-        self.on_end_direct_host_call += other.on_end_direct_host_call;
-        self.concurrency_cap_contention += other.concurrency_cap_contention;
+        self.on_end_direct_exec += other.on_end_direct_exec;
         self.cancellations += other.cancellations;
         self.stops_or_skips += other.stops_or_skips;
         self.restarts += other.restarts;
         self.upgrades += other.upgrades;
         self.restart_equivalence_cuts += other.restart_equivalence_cuts;
-        self.uninterrupted_vs_restarted_checks += other.uninterrupted_vs_restarted_checks;
-        for (&bc, &count) in &other.bug_classes {
-            *self.bug_classes.entry(bc).or_default() += count;
+        self.uninterrupted_vs_restarted += other.uninterrupted_vs_restarted;
+        for (&f, &n) in &other.features {
+            *self.features.entry(f).or_default() += n;
         }
     }
 }
@@ -1208,8 +1348,7 @@ struct LiveDrive {
 }
 
 struct PendingExec {
-    run_idx: usize,
-    tag: String,
+    gate: GateKey,
     waker: Option<Waker>,
 }
 
@@ -1218,14 +1357,23 @@ struct ExecState {
     rules: Vec<BTreeMap<String, ExecRule>>,
     run_ids: Vec<RunId>,
     version_concurrency: BTreeMap<String, Option<u32>>,
-    gated: BTreeSet<(usize, String)>,
+    gated: BTreeSet<GateKey>,
     pending: BTreeMap<u64, PendingExec>,
+    /// Active live execs per awaited Pool: `pool -> (exec_id -> run_idx)`.
     active_awaited_pool_execs: BTreeMap<PoolId, BTreeMap<u64, usize>>,
+    /// Active live execs per concurrency-capped workflow: `exec_id -> (run_idx, cap)`.
     active_concurrency_execs: BTreeMap<u64, (usize, u32)>,
+    /// Runs cancelled while holding an active awaited-Pool exec that have not yet been polled to
+    /// drop their in-flight body context (`KnownDefect::CancelReleasesHeldPoolBeforeStop`).
+    cancelled_with_live_pool_exec: BTreeSet<usize>,
     resume_epoch: Vec<u32>,
-    violation: Option<String>,
+    violation: Option<Violation>,
     saw_on_end_direct_exec: bool,
     saw_step_retry_attempt: bool,
+    /// True after a `Restart` has occurred, so we can directly observe a post-restart in-flight
+    /// `onEnd` direct host call holding a Pool ahead of a peer (R3-1).
+    restarted_once: bool,
+    observed_features: BTreeSet<ObservedFeature>,
 }
 
 struct ActiveExecGuard {
@@ -1283,10 +1431,29 @@ async fn compile_scenario(
 #[derive(Debug)]
 struct RunOutcomeReport {
     snapshot: JournalSnapshot,
-    coverage: Coverage,
-    /// Op indices `0..=scenario.ops.len()` at which active drives are genuinely resting with no
-    /// pending wakes, due timers, or unapplied `upgrade_to` — valid restart-equivalence cuts.
+    coverage: RuntimeCoverage,
+    /// Monotonic step coordinates (`0..`) across explicit `ops` AND `drain` rounds where all active
+    /// drives are resting with no pending wakes, due timers, or unapplied `upgrade_to`.
     equivalence_cuts: Vec<usize>,
+}
+
+/// Per-Run journal history tracked by [`Runner`] to witness state-machine transitions directly
+/// from persisted journal state without relying on scenario-declared tags.
+#[derive(Default)]
+struct WitnessTracker {
+    /// Pools held by a Run immediately prior to a version switch / crash-repin, together with
+    /// peers that were queued behind it.
+    dropped_pool_candidates: BTreeMap<(usize, PoolId), VersionHash>,
+    /// Runs that held a Pool while on an uncapped version (`concurrency: None`).
+    uncapped_pool_holders: BTreeSet<(usize, PoolId)>,
+    /// Runs that held an unsettled inner Pool inside a settled outer Pool at a `Restart`.
+    unawaited_inner_on_restart: BTreeMap<usize, (PoolId, PoolId)>,
+    /// Runs that queued on `outer` while absent from `inner` after `resume_latest`.
+    outer_before_inner_reacquire: BTreeSet<usize>,
+    /// Runs that held a reacquiring settled Pool at a `Restart`.
+    held_reacquire_on_restart: BTreeSet<usize>,
+    /// Initial `settled.order` of settled Pools before resume/upgrade, to detect re-settlement.
+    prior_pool_settled: BTreeMap<(usize, String), (u64, bool)>,
 }
 
 struct Runner<'a> {
@@ -1300,7 +1467,12 @@ struct Runner<'a> {
     has_polled: Vec<bool>,
     live_drives: BTreeMap<usize, LiveDrive>,
     drive_order: Vec<usize>,
-    coverage: Coverage,
+    coverage: RuntimeCoverage,
+    witness: WitnessTracker,
+    /// Global step counter incremented after each explicit op and each drain iteration, so restart
+    /// cut points work uniformly across both phases.
+    step_seq: usize,
+    equivalence_cuts: Vec<usize>,
 }
 
 impl<'a> Runner<'a> {
@@ -1326,10 +1498,13 @@ impl<'a> Runner<'a> {
             pending: BTreeMap::new(),
             active_awaited_pool_execs: BTreeMap::new(),
             active_concurrency_execs: BTreeMap::new(),
+            cancelled_with_live_pool_exec: BTreeSet::new(),
             resume_epoch: vec![0; scenario.runs.len()],
             violation: None,
             saw_on_end_direct_exec: false,
             saw_step_retry_attempt: false,
+            restarted_once: false,
+            observed_features: BTreeSet::new(),
         }));
 
         install_exec_script(&host, Rc::clone(&exec_state));
@@ -1346,7 +1521,10 @@ impl<'a> Runner<'a> {
             has_polled: vec![false; run_count],
             live_drives: BTreeMap::new(),
             drive_order: Vec::new(),
-            coverage: Coverage::default(),
+            coverage: RuntimeCoverage::default(),
+            witness: WitnessTracker::default(),
+            step_seq: 0,
+            equivalence_cuts: Vec::new(),
         }
     }
 
@@ -1354,65 +1532,68 @@ impl<'a> Runner<'a> {
         mut self,
         extra_restarts: &[(usize, bool)],
         clock_shift_on_restart_secs: u64,
-    ) -> Result<RunOutcomeReport, String> {
-        let mut equivalence_cuts = Vec::new();
+    ) -> Result<RunOutcomeReport, Violation> {
         for (op_idx, op) in self.scenario.ops.iter().enumerate() {
-            for &(cut_at, reverse) in extra_restarts {
-                if cut_at == op_idx {
-                    if clock_shift_on_restart_secs > 0 {
-                        self.host
-                            .advance(Duration::from_secs(clock_shift_on_restart_secs));
-                    }
-                    self.perform_restart(reverse).await?;
-                    self.check_step_invariants(&format!("extra_restart@{op_idx}"))
-                        .await?;
-                }
-            }
+            self.maybe_inject_restarts(extra_restarts, clock_shift_on_restart_secs)
+                .await?;
             self.apply_op(op_idx, op).await?;
             self.check_step_invariants(&format!("op {op_idx}: {op:?}"))
                 .await?;
+            self.observe_runtime_features().await;
+            self.step_seq += 1;
             if self.is_equivalence_cut_point().await {
-                equivalence_cuts.push(op_idx + 1);
-            }
-        }
-        for &(cut_at, reverse) in extra_restarts {
-            if cut_at == self.scenario.ops.len() {
-                if clock_shift_on_restart_secs > 0 {
-                    self.host
-                        .advance(Duration::from_secs(clock_shift_on_restart_secs));
-                }
-                self.perform_restart(reverse).await?;
-                self.check_step_invariants("extra_restart@end").await?;
+                self.equivalence_cuts.push(self.step_seq);
             }
         }
 
-        self.drain().await?;
+        self.drain(extra_restarts, clock_shift_on_restart_secs)
+            .await?;
         self.check_post_settle_invariants().await?;
+        self.observe_post_settle_features().await;
 
-        self.coverage.scenarios_played = 1;
+        self.coverage.played = 1;
         {
             let st = self.exec_state.borrow();
             if st.saw_on_end_direct_exec {
-                self.coverage.on_end_direct_host_call += 1;
+                self.coverage.on_end_direct_exec += 1;
             }
             if st.saw_step_retry_attempt {
                 self.coverage.step_retry_backoff += 1;
+            }
+            for &feat in &st.observed_features {
+                self.coverage.record_feature(feat);
             }
         }
         let snapshot = JournalSnapshot::capture(&self.host, &self.run_ids).await;
         Ok(RunOutcomeReport {
             snapshot,
             coverage: self.coverage,
-            equivalence_cuts,
+            equivalence_cuts: self.equivalence_cuts,
         })
+    }
+
+    async fn maybe_inject_restarts(
+        &mut self,
+        extra_restarts: &[(usize, bool)],
+        clock_shift_secs: u64,
+    ) -> Result<(), Violation> {
+        for &(cut_at, reverse) in extra_restarts {
+            if cut_at == self.step_seq {
+                if clock_shift_secs > 0 {
+                    self.host.advance(Duration::from_secs(clock_shift_secs));
+                }
+                self.perform_restart(reverse).await?;
+                self.check_step_invariants(&format!("extra_restart@{}", self.step_seq))
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn is_equivalence_cut_point(&self) -> bool {
         if self.live_drives.is_empty() {
             return false;
         }
-        // Require every live drive to have been polled at least once and to be genuinely resting
-        // (no pending wake flag, no due timer at `now`, no unapplied `upgrade_to`).
         for (&idx, drive) in &self.live_drives {
             if !self.has_polled[idx] || drive.waker_flag.0.load(Ordering::SeqCst) {
                 return false;
@@ -1442,7 +1623,7 @@ impl<'a> Runner<'a> {
             .unwrap()
     }
 
-    async fn apply_op(&mut self, op_idx: usize, op: &ScheduleOp) -> Result<(), String> {
+    async fn apply_op(&mut self, op_idx: usize, op: &ScheduleOp) -> Result<(), Violation> {
         match op {
             ScheduleOp::DeployVersion { version } => {
                 self.host
@@ -1459,10 +1640,12 @@ impl<'a> Runner<'a> {
                     key: Some(plan.id.clone()),
                     payload: json!({ "role": plan.role, "runIdx": *run }),
                 };
-                self.engine
-                    .start(new)
-                    .await
-                    .map_err(|err| format!("op {op_idx}: start r{run} failed: {err}"))?;
+                self.engine.start(new).await.map_err(|err| {
+                    Violation::new(
+                        ViolationKind::EngineError,
+                        format!("op {op_idx}: start r{run} failed: {err}"),
+                    )
+                })?;
                 self.started[*run] = true;
                 self.ensure_drive(*run);
             }
@@ -1474,14 +1657,11 @@ impl<'a> Runner<'a> {
             ScheduleOp::PollAll { reverse } => {
                 self.poll_all_active(*reverse).await?;
             }
-            ScheduleOp::GateExec { run, tag } => {
-                self.exec_state
-                    .borrow_mut()
-                    .gated
-                    .insert((*run, tag.clone()));
+            ScheduleOp::GateExec(gate) => {
+                self.exec_state.borrow_mut().gated.insert(gate.clone());
             }
-            ScheduleOp::ReleaseExec { run, tag } => {
-                self.release_exec(*run, tag);
+            ScheduleOp::ReleaseExec(gate) => {
+                self.release_exec(gate);
             }
             ScheduleOp::Advance { secs } => {
                 self.host.advance(Duration::from_secs(*secs));
@@ -1503,24 +1683,24 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if matches!(state, Some(RunState::Running | RunState::Waiting)) {
+                        self.snapshot_pre_upgrade_held_pools(*run).await;
                         self.engine
                             .upgrade(&self.run_ids[*run])
                             .await
-                            .map_err(|err| format!("op {op_idx}: upgrade r{run} failed: {err}"))?;
+                            .map_err(|err| {
+                                Violation::new(
+                                    ViolationKind::EngineError,
+                                    format!("op {op_idx}: upgrade r{run} failed: {err}"),
+                                )
+                            })?;
                         self.coverage.upgrades += 1;
                     }
                 }
             }
             ScheduleOp::RepinAfterCrash { run, version } => {
                 if self.started[*run] {
-                    // Crash all live drives so the fresh Engine boots directly on the repinned
-                    // version (simulating crash immediately after `Loaded::begin` switched version).
-                    self.live_drives.clear();
-                    self.drive_order.clear();
-                    self.exec_state.borrow_mut().pending.clear();
-                    self.engine = Rc::new(Engine::new(Rc::clone(&self.host)));
-                    self.coverage.restarts += 1;
-
+                    self.snapshot_pre_upgrade_held_pools(*run).await;
+                    self.drop_live_engine();
                     let entry = self.compiled.folders[*version]
                         .entry("example.ts")
                         .unwrap()
@@ -1552,10 +1732,16 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if matches!(state, Some(RunState::Paused | RunState::Held)) {
+                        self.snapshot_settled_pools(*run).await;
                         self.engine
                             .resume(&self.run_ids[*run])
                             .await
-                            .map_err(|err| format!("op {op_idx}: resume r{run} failed: {err}"))?;
+                            .map_err(|err| {
+                                Violation::new(
+                                    ViolationKind::EngineError,
+                                    format!("op {op_idx}: resume r{run} failed: {err}"),
+                                )
+                            })?;
                         self.exec_state.borrow_mut().resume_epoch[*run] += 1;
                         self.coverage.run_pause_resume += 1;
                         self.ensure_drive(*run);
@@ -1566,11 +1752,15 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if matches!(state, Some(RunState::Paused | RunState::Held)) {
+                        self.snapshot_settled_pools(*run).await;
                         self.engine
                             .resume_latest(&self.run_ids[*run])
                             .await
                             .map_err(|err| {
-                                format!("op {op_idx}: resume_latest r{run} failed: {err}")
+                                Violation::new(
+                                    ViolationKind::EngineError,
+                                    format!("op {op_idx}: resume_latest r{run} failed: {err}"),
+                                )
                             })?;
                         self.exec_state.borrow_mut().resume_epoch[*run] += 1;
                         self.coverage.run_pause_resume += 1;
@@ -1583,6 +1773,12 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if state.is_some_and(|s| !s.is_finished()) {
+                        let has_live_pool_exec = {
+                            let st = self.exec_state.borrow();
+                            st.active_awaited_pool_execs
+                                .values()
+                                .any(|m| m.values().any(|&r| r == *run))
+                        };
                         match self
                             .engine
                             .cancel(&self.run_ids[*run], reason.clone())
@@ -1590,6 +1786,12 @@ impl<'a> Runner<'a> {
                         {
                             Ok(RunState::Running) => {
                                 self.coverage.cancellations += 1;
+                                if has_live_pool_exec && self.live_drives.contains_key(run) {
+                                    self.exec_state
+                                        .borrow_mut()
+                                        .cancelled_with_live_pool_exec
+                                        .insert(*run);
+                                }
                                 self.ensure_drive(*run);
                             }
                             Ok(_) => {
@@ -1597,67 +1799,14 @@ impl<'a> Runner<'a> {
                             }
                             Err(RunError::Ending(_) | RunError::Finished(_)) => {}
                             Err(err) => {
-                                return Err(format!("op {op_idx}: cancel r{run} failed: {err}"));
+                                return Err(Violation::new(
+                                    ViolationKind::EngineError,
+                                    format!("op {op_idx}: cancel r{run} failed: {err}"),
+                                ));
                             }
                         }
                     }
                 }
-            }
-            ScheduleOp::AssertPoolNotHeld { run, pool } => {
-                if self.started[*run] {
-                    let id = self.run_ids[*run].clone();
-                    let places = self
-                        .host
-                        .transact(move |tx| tx.run_pool_places(&id))
-                        .await
-                        .unwrap();
-                    let still_held = places.iter().any(|p| p.pool == pool.name() && p.held);
-                    if still_held {
-                        return Err(format!(
-                            "LEAK (Invariant 3): r{run} still holds dropped Pool '{}' mid-run: {places:?}",
-                            pool.name()
-                        ));
-                    }
-                }
-            }
-            ScheduleOp::AssertPoolHeld { run, pool } => {
-                if self.started[*run] {
-                    let pool = *pool;
-                    let id = self.run_ids[*run].clone();
-                    let places = self
-                        .host
-                        .transact(move |tx| tx.pool_places(pool.name()))
-                        .await
-                        .unwrap();
-                    let holds = places.iter().any(|p| p.run == id && p.held);
-                    if !holds {
-                        return Err(format!(
-                            "POOL PRESERVATION failed at op {op_idx}: expected r{run} to hold Pool '{}', places={places:?}",
-                            pool.name()
-                        ));
-                    }
-                }
-            }
-            ScheduleOp::AssertPoolAbsentForRun { run, pool } => {
-                if self.started[*run] {
-                    let pool = *pool;
-                    let id = self.run_ids[*run].clone();
-                    let places = self
-                        .host
-                        .transact(move |tx| tx.pool_places(pool.name()))
-                        .await
-                        .unwrap();
-                    let present = places.iter().any(|p| p.run == id);
-                    if present {
-                        return Err(format!(
-                            "POOL ORDERING failed at op {op_idx}: expected r{run} absent from Pool '{}', places={places:?}",
-                            pool.name()
-                        ));
-                    }
-                }
-            }
-            ScheduleOp::Witness(bug_class) => {
-                *self.coverage.bug_classes.entry(*bug_class).or_default() += 1;
             }
         }
         Ok(())
@@ -1683,28 +1832,44 @@ impl<'a> Runner<'a> {
         }
     }
 
-    async fn perform_restart(&mut self, reverse_reattach: bool) -> Result<(), String> {
-        let mut to_reattach: Vec<usize> = self
+    /// Drops all live drive contexts and recreates a fresh [`Engine`] against the same host.
+    fn drop_live_engine(&mut self) {
+        self.live_drives.clear();
+        self.drive_order.clear();
+        {
+            let mut st = self.exec_state.borrow_mut();
+            st.pending.clear();
+            st.cancelled_with_live_pool_exec.clear();
+            st.restarted_once = true;
+        }
+        self.engine = Rc::new(Engine::new(Rc::clone(&self.host)));
+        self.coverage.restarts += 1;
+    }
+
+    async fn perform_restart(&mut self, reverse_reattach: bool) -> Result<(), Violation> {
+        self.snapshot_pre_restart_witnesses().await;
+        // Capture `(run_idx, was_polled)` BEFORE `drop_live_engine` / `ensure_drive` resets
+        // `has_polled`, so every previously driven Run genuinely replays back to rest!
+        let mut to_reattach: Vec<(usize, bool)> = self
             .drive_order
             .iter()
             .copied()
             .filter(|idx| self.live_drives.contains_key(idx))
+            .map(|idx| (idx, self.has_polled[idx]))
             .collect();
-        self.live_drives.clear();
-        self.drive_order.clear();
-        self.exec_state.borrow_mut().pending.clear();
-        self.engine = Rc::new(Engine::new(Rc::clone(&self.host)));
-        self.coverage.restarts += 1;
+        self.drop_live_engine();
 
         if reverse_reattach {
             to_reattach.reverse();
         }
-        for run_idx in to_reattach {
+        for (run_idx, was_polled) in to_reattach {
             let state = self.run_state(run_idx).await;
             if matches!(state, Some(RunState::Running | RunState::Waiting)) {
                 self.ensure_drive(run_idx);
-                if self.has_polled[run_idx] {
+                if was_polled {
                     self.poll_run(run_idx).await?;
+                    self.check_step_invariants(&format!("restart_reattach(r{run_idx})"))
+                        .await?;
                 }
             }
         }
@@ -1712,13 +1877,13 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    fn release_exec(&mut self, run_idx: usize, tag: &str) {
+    fn release_exec(&mut self, gate: &GateKey) {
         let mut st = self.exec_state.borrow_mut();
-        st.gated.remove(&(run_idx, tag.to_owned()));
+        st.gated.remove(gate);
         let wakers: Vec<Waker> = st
             .pending
             .values_mut()
-            .filter(|p| p.run_idx == run_idx && p.tag == tag)
+            .filter(|p| &p.gate == gate)
             .filter_map(|p| p.waker.take())
             .collect();
         drop(st);
@@ -1727,7 +1892,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    async fn poll_run(&mut self, run_idx: usize) -> Result<bool, String> {
+    async fn poll_run(&mut self, run_idx: usize) -> Result<bool, Violation> {
         if !self.live_drives.contains_key(&run_idx) {
             if matches!(
                 self.run_state(run_idx).await,
@@ -1752,6 +1917,10 @@ impl<'a> Runner<'a> {
                 Poll::Ready(Ok(state)) => {
                     self.live_drives.remove(&run_idx);
                     self.drive_order.retain(|&i| i != run_idx);
+                    self.exec_state
+                        .borrow_mut()
+                        .cancelled_with_live_pool_exec
+                        .remove(&run_idx);
                     if matches!(state, RunState::Stopped | RunState::Skipped) {
                         self.coverage.stops_or_skips += 1;
                     }
@@ -1761,9 +1930,25 @@ impl<'a> Runner<'a> {
                 Poll::Ready(Err(err)) => {
                     self.live_drives.remove(&run_idx);
                     self.drive_order.retain(|&i| i != run_idx);
-                    return Err(format!("drive r{run_idx} returned RunError: {err}"));
+                    return Err(Violation::new(
+                        ViolationKind::EngineError,
+                        format!("drive r{run_idx} returned RunError: {err}"),
+                    ));
                 }
                 Poll::Pending => {
+                    // Once a cancelled Run has been polled and dropped its body exec, clear the flag.
+                    let still_has_pool_exec = {
+                        let st = self.exec_state.borrow();
+                        st.active_awaited_pool_execs
+                            .values()
+                            .any(|m| m.values().any(|&r| r == run_idx))
+                    };
+                    if !still_has_pool_exec {
+                        self.exec_state
+                            .borrow_mut()
+                            .cancelled_with_live_pool_exec
+                            .remove(&run_idx);
+                    }
                     if !drive.waker_flag.take() {
                         break;
                     }
@@ -1785,7 +1970,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    async fn poll_all_active(&mut self, reverse: bool) -> Result<(), String> {
+    async fn poll_all_active(&mut self, reverse: bool) -> Result<(), Violation> {
         let mut order: Vec<usize> = (0..self.scenario.runs.len())
             .filter(|&i| self.started[i])
             .collect();
@@ -1794,12 +1979,14 @@ impl<'a> Runner<'a> {
         }
         for idx in order {
             self.poll_run(idx).await?;
+            self.check_step_invariants(&format!("poll_all(r{idx})"))
+                .await?;
         }
         self.poll_woken_until_rest().await
     }
 
-    async fn poll_woken_until_rest(&mut self) -> Result<(), String> {
-        for _ in 0..128 {
+    async fn poll_woken_until_rest(&mut self) -> Result<(), Violation> {
+        for iter in 0..128 {
             self.drain_host_wakes();
             let ready: Vec<usize> = self
                 .live_drives
@@ -1812,9 +1999,14 @@ impl<'a> Runner<'a> {
             }
             for idx in ready {
                 self.poll_run(idx).await?;
+                self.check_step_invariants(&format!("woken#{iter}(r{idx})"))
+                    .await?;
             }
         }
-        Err("poll_woken_until_rest exceeded 128 iterations (possible livelock)".to_owned())
+        Err(Violation::new(
+            ViolationKind::Deadlock,
+            "poll_woken_until_rest exceeded 128 iterations (possible livelock)",
+        ))
     }
 
     async fn activate_due_resumes(&mut self) {
@@ -1830,6 +2022,7 @@ impl<'a> Runner<'a> {
                 && !self.live_drives.contains_key(&idx)
                 && self.run_state(idx).await == Some(RunState::Paused)
             {
+                self.snapshot_settled_pools(idx).await;
                 self.exec_state.borrow_mut().resume_epoch[idx] += 1;
                 self.coverage.run_pause_resume += 1;
                 self.ensure_drive(idx);
@@ -1877,10 +2070,17 @@ impl<'a> Runner<'a> {
             .unwrap()
     }
 
-    /// Deterministically drains all remaining started Runs to settlement after explicit `ops`.
-    async fn drain(&mut self) -> Result<(), String> {
+    /// Deterministically drains all remaining started Runs to settlement after explicit `ops`,
+    /// recording and honoring restart-equivalence cut points along the way.
+    async fn drain(
+        &mut self,
+        extra_restarts: &[(usize, bool)],
+        clock_shift_secs: u64,
+    ) -> Result<(), Violation> {
         const MAX_DRAIN_STEPS: usize = 400;
         for step in 0..MAX_DRAIN_STEPS {
+            self.maybe_inject_restarts(extra_restarts, clock_shift_secs)
+                .await?;
             let active_indices: Vec<usize> = (0..self.scenario.runs.len())
                 .filter(|&i| self.started[i])
                 .collect();
@@ -1894,6 +2094,11 @@ impl<'a> Runner<'a> {
             }
             self.poll_woken_until_rest().await?;
             self.check_step_invariants(&format!("drain#{step}")).await?;
+            self.observe_runtime_features().await;
+            self.step_seq += 1;
+            if self.is_equivalence_cut_point().await {
+                self.equivalence_cuts.push(self.step_seq);
+            }
 
             let mut unresolved = Vec::new();
             let mut paused = Vec::new();
@@ -1918,12 +2123,12 @@ impl<'a> Runner<'a> {
                 let st = self.exec_state.borrow();
                 st.pending
                     .values()
-                    .map(|p| (p.run_idx, p.tag.clone()))
+                    .map(|p| p.gate.clone())
                     .min()
                     .or_else(|| st.gated.iter().next().cloned())
             };
-            if let Some((run_idx, tag)) = next_gate {
-                self.release_exec(run_idx, &tag);
+            if let Some(gate) = next_gate {
+                self.release_exec(&gate);
                 continue;
             }
 
@@ -1968,18 +2173,373 @@ impl<'a> Runner<'a> {
             if !cplaces.is_empty() {
                 let _ = writeln!(diagnostics, "  concurrency: {cplaces:?}");
             }
-            return Err(format!(
-                "DEADLOCK (Invariant 2): unresolved runs {unresolved:?}, paused {paused:?} with no pending execs or timers:\n{diagnostics}"
+            return Err(Violation::new(
+                ViolationKind::Deadlock,
+                format!(
+                    "DEADLOCK (Invariant 2): unresolved runs {unresolved:?}, paused {paused:?} with no pending execs or timers:\n{diagnostics}"
+                ),
             ));
         }
-        Err("DEADLOCK/LIVELOCK (Invariant 2): drain exceeded MAX_DRAIN_STEPS".to_owned())
+        Err(Violation::new(
+            ViolationKind::Deadlock,
+            "DEADLOCK/LIVELOCK (Invariant 2): drain exceeded MAX_DRAIN_STEPS",
+        ))
+    }
+
+    // --- Runtime-witness helpers (read real journal state, never scenario tags) ---
+
+    async fn snapshot_pre_upgrade_held_pools(&mut self, run_idx: usize) {
+        let id = self.run_ids[run_idx].clone();
+        let (ver, held_pools) = self
+            .host
+            .transact(move |tx| {
+                let ver = tx.run(&id)?.map(|r| r.version);
+                let mut pools = Vec::new();
+                for place in tx.run_pool_places(&id)? {
+                    if place.held {
+                        let peer_waiting = tx
+                            .pool_places(&place.pool)?
+                            .iter()
+                            .any(|p| p.run != id && !p.held);
+                        if let Some(pid) = PoolId::ALL.into_iter().find(|p| p.name() == place.pool)
+                        {
+                            pools.push((pid, peer_waiting));
+                        }
+                    }
+                }
+                Ok((ver, pools))
+            })
+            .await
+            .unwrap();
+        if let Some(ver) = ver {
+            let is_uncapped = self
+                .compiled
+                .version_concurrency_by_hash
+                .get(&ver)
+                .copied()
+                .flatten()
+                .is_none();
+            for (pid, peer_waiting) in held_pools {
+                if peer_waiting {
+                    self.witness
+                        .dropped_pool_candidates
+                        .insert((run_idx, pid), ver.clone());
+                }
+                if is_uncapped {
+                    self.witness.uncapped_pool_holders.insert((run_idx, pid));
+                }
+            }
+        }
+    }
+
+    async fn snapshot_settled_pools(&mut self, run_idx: usize) {
+        let id = self.run_ids[run_idx].clone();
+        let calls = self.host.transact(move |tx| tx.calls(&id)).await.unwrap();
+        for call in calls {
+            if call.kind == CallKind::Pool
+                && let Some(settled) = &call.settled
+            {
+                let is_failed = matches!(settled.outcome, CallOutcome::Failed { .. });
+                self.witness
+                    .prior_pool_settled
+                    .insert((run_idx, call.name), (settled.order, is_failed));
+            }
+        }
+    }
+
+    async fn snapshot_pre_restart_witnesses(&mut self) {
+        for idx in 0..self.scenario.runs.len() {
+            if !self.started[idx] {
+                continue;
+            }
+            let id = self.run_ids[idx].clone();
+            let (calls, places, all_pool_holders) = self
+                .host
+                .transact(move |tx| {
+                    let calls = tx.calls(&id)?;
+                    let places = tx.run_pool_places(&id)?;
+                    let mut holders = BTreeMap::new();
+                    for p in PoolId::ALL {
+                        let ps = tx.pool_places(p.name())?;
+                        holders.insert(p, ps);
+                    }
+                    Ok((calls, places, holders))
+                })
+                .await
+                .unwrap();
+            // R4-1 witness: Run holds an unsettled inner Pool while an outer Pool in its journal is
+            // already settled AND held by another Run!
+            let held_unsettled: Vec<PoolId> = places
+                .iter()
+                .filter(|p| p.held)
+                .filter(|p| {
+                    calls.iter().any(|c| {
+                        c.name == p.pool && c.kind == CallKind::Pool && c.settled.is_none()
+                    })
+                })
+                .filter_map(|p| PoolId::ALL.into_iter().find(|pid| pid.name() == p.pool))
+                .collect();
+            for inner in held_unsettled {
+                for outer in PoolId::ALL {
+                    if outer == inner {
+                        continue;
+                    }
+                    let outer_settled = calls.iter().any(|c| {
+                        c.name == outer.name()
+                            && c.kind == CallKind::Pool
+                            && matches!(
+                                c.settled.as_ref().map(|s| &s.outcome),
+                                Some(CallOutcome::Done { .. })
+                            )
+                    });
+                    let peer_holds_outer = all_pool_holders[&outer]
+                        .iter()
+                        .any(|p| p.run != self.run_ids[idx] && p.held);
+                    if outer_settled && peer_holds_outer {
+                        self.witness
+                            .unawaited_inner_on_restart
+                            .insert(idx, (outer, inner));
+                    }
+                }
+            }
+            // R6-2 witness: Run holds a Pool place whose CallRecord already has `settled: Some`
+            // (i.e., `Held { reacquiring: true }`) at restart!
+            let holds_settled_pool = places.iter().any(|p| {
+                p.held
+                    && calls.iter().any(|c| {
+                        c.name == p.pool && c.kind == CallKind::Pool && c.settled.is_some()
+                    })
+            });
+            if holds_settled_pool {
+                self.witness.held_reacquire_on_restart.insert(idx);
+            }
+        }
+    }
+
+    async fn observe_runtime_features(&mut self) {
+        let ids = self.run_ids.clone();
+        let snap = self
+            .host
+            .transact(move |tx| {
+                let mut runs = Vec::new();
+                for id in &ids {
+                    runs.push((tx.run(id)?, tx.calls(id)?, tx.run_pool_places(id)?));
+                }
+                let mut pools = BTreeMap::new();
+                for p in PoolId::ALL {
+                    pools.insert(p, tx.pool_places(p.name())?);
+                }
+                let cplaces = tx.concurrency_places("example")?;
+                Ok((runs, pools, cplaces))
+            })
+            .await
+            .unwrap();
+        let (runs, pools, cplaces) = snap;
+
+        // DroppedHeldPoolAfterCrash (B4/R2-1b): candidate changed version, no longer holds pool,
+        // is still Waiting (sleeping), and a peer acquired the pool.
+        let mut resolved_dropped = Vec::new();
+        for (&(idx, pid), old_ver) in &self.witness.dropped_pool_candidates {
+            if let Some(run) = &runs[idx].0
+                && &run.version != old_ver
+                && run.state == RunState::Waiting
+                && !runs[idx].2.iter().any(|p| p.pool == pid.name() && p.held)
+            {
+                self.coverage
+                    .record_feature(ObservedFeature::DroppedHeldPoolAfterCrash);
+                resolved_dropped.push((idx, pid));
+            }
+        }
+        for key in resolved_dropped {
+            self.witness.dropped_pool_candidates.remove(&key);
+        }
+
+        // UncappedToConcurrencyUpgrade (B4/R2-1c): uncapped Pool holder moved to a capped version,
+        // queued on concurrency (`held: false`), and released its held Pool!
+        let mut resolved_uncapped = Vec::new();
+        for &(idx, pid) in &self.witness.uncapped_pool_holders {
+            if let Some(run) = &runs[idx].0
+                && self
+                    .compiled
+                    .version_concurrency_by_hash
+                    .get(&run.version)
+                    .copied()
+                    .flatten()
+                    .is_some()
+                && cplaces.iter().any(|c| c.run == run.id && !c.held)
+                && !runs[idx].2.iter().any(|p| p.pool == pid.name() && p.held)
+            {
+                self.coverage
+                    .record_feature(ObservedFeature::UncappedToConcurrencyUpgrade);
+                resolved_uncapped.push((idx, pid));
+            }
+        }
+        for key in resolved_uncapped {
+            self.witness.uncapped_pool_holders.remove(&key);
+        }
+
+        // ReacquireEnclosingOuterFirst (R6-1): Run with retried inner Pool queued on `outer`
+        // behind a peer without holding/queuing on `inner`.
+        for (idx, (run_opt, calls, places)) in runs.iter().enumerate() {
+            let Some(run) = run_opt else {
+                continue;
+            };
+            let has_retried_inner = calls.iter().any(|c| {
+                c.kind == CallKind::Pool
+                    && matches!(
+                        c.settled.as_ref().map(|s| &s.outcome),
+                        Some(CallOutcome::Failed { retry: true, .. })
+                    )
+            });
+            if has_retried_inner {
+                let waiting_outer = places.iter().any(|p| {
+                    !p.held
+                        && calls.iter().any(|c| {
+                            c.name == p.pool
+                                && c.kind == CallKind::Pool
+                                && matches!(
+                                    c.settled.as_ref().map(|s| &s.outcome),
+                                    Some(CallOutcome::Done { .. })
+                                )
+                        })
+                        && pools
+                            .values()
+                            .flatten()
+                            .any(|q| q.pool == p.pool && q.run != run.id && q.held)
+                });
+                let inner_absent = calls.iter().any(|c| {
+                    c.kind == CallKind::Pool
+                        && matches!(
+                            c.settled.as_ref().map(|s| &s.outcome),
+                            Some(CallOutcome::Failed { retry: true, .. })
+                        )
+                        && !places.iter().any(|p| p.pool == c.name)
+                });
+                if waiting_outer && inner_absent {
+                    self.witness.outer_before_inner_reacquire.insert(idx);
+                }
+            }
+
+            // EndedReplayingPoolRetry (B4/R2-1a) & RetriedUnawaitedAndCancelReacquire (R5-1):
+            // Run is actively running an unsettled Step/Pool after resume while an already-settled
+            // Pool in the same Run is currently held by ANOTHER Run!
+            if self.exec_state.borrow().resume_epoch[idx] > 0 && run.state == RunState::Running {
+                let settled_pool_held_by_peer = calls.iter().any(|c| {
+                    c.kind == CallKind::Pool
+                        && matches!(
+                            c.settled.as_ref().map(|s| &s.outcome),
+                            Some(CallOutcome::Done { .. })
+                        )
+                        && !places.iter().any(|p| p.pool == c.name)
+                        && PoolId::ALL
+                            .into_iter()
+                            .find(|pid| pid.name() == c.name)
+                            .is_some_and(|pid| {
+                                pools[&pid].iter().any(|p| p.run != run.id && p.held)
+                            })
+                });
+                if settled_pool_held_by_peer {
+                    let has_other_held_pool = places.iter().any(|p| p.held);
+                    if has_other_held_pool {
+                        self.coverage
+                            .record_feature(ObservedFeature::RetriedUnawaitedAndCancelReacquire);
+                    } else {
+                        self.coverage
+                            .record_feature(ObservedFeature::EndedReplayingPoolRetry);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn observe_post_settle_features(&mut self) {
+        for (idx, (outer, inner)) in std::mem::take(&mut self.witness.unawaited_inner_on_restart) {
+            if self.run_state(idx).await == Some(RunState::Completed) {
+                let id = self.run_ids[idx].clone();
+                let calls = self.host.transact(move |tx| tx.calls(&id)).await.unwrap();
+                let both_done = [outer.name(), inner.name()].into_iter().all(|name| {
+                    calls.iter().any(|c| {
+                        c.name == name
+                            && matches!(
+                                c.settled.as_ref().map(|s| &s.outcome),
+                                Some(CallOutcome::Done { .. })
+                            )
+                    })
+                });
+                if both_done {
+                    self.coverage
+                        .record_feature(ObservedFeature::UnawaitedHeldInnerPoolRestart);
+                }
+            }
+        }
+
+        for idx in std::mem::take(&mut self.witness.outer_before_inner_reacquire) {
+            if self.run_state(idx).await == Some(RunState::Completed) {
+                self.coverage
+                    .record_feature(ObservedFeature::ReacquireEnclosingOuterFirst);
+            }
+        }
+
+        for idx in std::mem::take(&mut self.witness.held_reacquire_on_restart) {
+            if self.run_state(idx).await == Some(RunState::Completed) {
+                self.coverage
+                    .record_feature(ObservedFeature::ReacquiringPoolReplayOrder);
+            }
+        }
+
+        // Check R2-3 (nested or post-higher-order retried Pool preserved/recomputed order) &
+        // R6-2 (reacquiring Pool re-settled at higher order or changed outcome).
+        for idx in 0..self.scenario.runs.len() {
+            if !self.started[idx] || self.exec_state.borrow().resume_epoch[idx] == 0 {
+                continue;
+            }
+            let id = self.run_ids[idx].clone();
+            let calls = self.host.transact(move |tx| tx.calls(&id)).await.unwrap();
+            let pool_calls: Vec<_> = calls.iter().filter(|c| c.kind == CallKind::Pool).collect();
+            for p in &pool_calls {
+                if let Some(entered) = p.entered_order {
+                    // R2-3: another Pool or Step has a higher entry/settled order while this Pool
+                    // preserved a lower `entered_order` across resume+restart (or jumped above a
+                    // live-settled sibling).
+                    let has_higher_other_pool = pool_calls.iter().any(|other| {
+                        other.name != p.name && other.entered_order.is_some_and(|oe| oe > entered)
+                    });
+                    let has_higher_step_before_settle = calls.iter().any(|s| {
+                        s.kind != CallKind::Pool
+                            && s.settled.as_ref().is_some_and(|st| st.order > entered)
+                    });
+                    if self.coverage.restarts > 0
+                        && (has_higher_other_pool || has_higher_step_before_settle)
+                    {
+                        self.coverage
+                            .record_feature(ObservedFeature::NestedPostHigherOrderRetriedPool);
+                    }
+                }
+                // R6-2: previously settled Pool re-settled at a strictly higher order or flipped
+                // outcome (Done <-> Failed).
+                if let Some(&(old_order, old_failed)) =
+                    self.witness.prior_pool_settled.get(&(idx, p.name.clone()))
+                    && let Some(settled) = &p.settled
+                {
+                    let new_failed = matches!(settled.outcome, CallOutcome::Failed { .. });
+                    if settled.order > old_order || new_failed != old_failed {
+                        self.coverage
+                            .record_feature(ObservedFeature::ReacquiringPoolReplayOrder);
+                    }
+                }
+            }
+        }
     }
 
     /// Checks Invariant 1 (Pool & concurrency capacity) and engine stuck errors at every step.
-    async fn check_step_invariants(&mut self, context: &str) -> Result<(), String> {
-        if let Some(err) = self.exec_state.borrow().violation.clone() {
-            return Err(format!(
-                "CAPACITY/EXCLUSION (Invariant 1) at {context}: {err}"
+    async fn check_step_invariants(&mut self, context: &str) -> Result<(), Violation> {
+        if let Some(v) = self.exec_state.borrow().violation.clone() {
+            return Err(Violation::new(
+                v.kind,
+                format!(
+                    "CAPACITY/EXCLUSION (Invariant 1) at {context}: {}",
+                    v.message
+                ),
             ));
         }
 
@@ -1993,9 +2553,12 @@ impl<'a> Runner<'a> {
             let mut held = 0usize;
             for place in &places {
                 if !seen.insert((place.run.clone(), place.call.clone())) {
-                    return Err(format!(
-                        "CAPACITY (Invariant 1) at {context}: duplicate PoolPlace in '{}': {places:?}",
-                        pool.name()
+                    return Err(Violation::new(
+                        ViolationKind::Capacity,
+                        format!(
+                            "CAPACITY (Invariant 1) at {context}: duplicate PoolPlace in '{}': {places:?}",
+                            pool.name()
+                        ),
                     ));
                 }
                 if place.held {
@@ -2003,17 +2566,20 @@ impl<'a> Runner<'a> {
                 }
             }
             if held > pool.limit() as usize {
-                return Err(format!(
-                    "CAPACITY (Invariant 1) at {context}: Pool '{}' has {held} held places > limit {}: {places:?}",
-                    pool.name(),
-                    pool.limit()
+                return Err(Violation::new(
+                    ViolationKind::Capacity,
+                    format!(
+                        "CAPACITY (Invariant 1) at {context}: Pool '{}' has {held} held places > limit {}: {places:?}",
+                        pool.name(),
+                        pool.limit()
+                    ),
                 ));
             }
             if pool.limit() == 1 && places.len() >= 2 {
-                self.coverage.pool_limit_1 += 1;
+                self.coverage.pool_limit_1_contended += 1;
             }
             if pool.limit() == 2 && held >= 2 {
-                self.coverage.pool_limit_2 += 1;
+                self.coverage.pool_limit_2_parallel_holders += 1;
             }
         }
 
@@ -2031,7 +2597,7 @@ impl<'a> Runner<'a> {
                 .await
                 .unwrap();
             if held_by_run >= 2 {
-                self.coverage.nested_pools += 1;
+                self.coverage.nested_pools_held += 1;
             }
         }
 
@@ -2041,41 +2607,75 @@ impl<'a> Runner<'a> {
             .await
             .unwrap();
         let mut seen_c = BTreeSet::new();
-        let mut held_caps = Vec::new();
+        let mut held_capped_caps = Vec::new();
         let mut waiting_c = 0usize;
         for place in &cplaces {
             if !seen_c.insert(place.run.clone()) {
-                return Err(format!(
-                    "CAPACITY (Invariant 1) at {context}: duplicate ConcurrencyPlace: {cplaces:?}"
+                return Err(Violation::new(
+                    ViolationKind::Capacity,
+                    format!(
+                        "CAPACITY (Invariant 1) at {context}: duplicate ConcurrencyPlace: {cplaces:?}"
+                    ),
                 ));
             }
             if place.held {
                 let id = place.run.clone();
-                let ver = self
+                let run_info = self
                     .host
-                    .transact(move |tx| Ok(tx.run(&id)?.map(|r| r.version)))
+                    .transact(move |tx| Ok(tx.run(&id)?.map(|r| (r.version, r.state))))
                     .await
                     .unwrap();
-                if let Some(Some(cap)) =
-                    ver.and_then(|v| self.compiled.version_concurrency_by_hash.get(&v).copied())
-                {
-                    held_caps.push(cap);
+                if let Some((ver, state)) = run_info {
+                    match self
+                        .compiled
+                        .version_concurrency_by_hash
+                        .get(&ver)
+                        .copied()
+                        .flatten()
+                    {
+                        Some(cap) => held_capped_caps.push(cap),
+                        None => {
+                            // An uncapped Run that has already been polled and rested must never
+                            // leak a `ConcurrencyPlace` (only an unpolled newly-repinned Run may
+                            // still hold one before `release_unused_concurrency` runs).
+                            let run_idx = self.run_ids.iter().position(|r| r == &place.run);
+                            let polled_and_resting = run_idx.is_some_and(|i| {
+                                self.has_polled[i]
+                                    && self
+                                        .live_drives
+                                        .get(&i)
+                                        .is_none_or(|d| !d.waker_flag.0.load(Ordering::SeqCst))
+                            });
+                            if polled_and_resting && !state.is_finished() {
+                                return Err(Violation::new(
+                                    ViolationKind::Leak,
+                                    format!(
+                                        "LEAK (Invariant 3) at {context}: uncapped Run '{}' still holds ConcurrencyPlace: {cplaces:?}",
+                                        place.run
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                 }
             } else {
                 waiting_c += 1;
             }
         }
-        let held_count = cplaces.iter().filter(|p| p.held).count();
-        if let Some(&max_cap) = held_caps.iter().max()
-            && held_caps.len() == held_count
-            && held_count > max_cap as usize
+        let held_capped = held_capped_caps.len();
+        if let Some(&max_cap) = held_capped_caps.iter().max()
+            && held_capped > max_cap as usize
         {
-            return Err(format!(
-                "CAPACITY (Invariant 1) at {context}: workflow concurrency has {held_count} held > max cap {max_cap}: {cplaces:?}"
+            return Err(Violation::new(
+                ViolationKind::Capacity,
+                format!(
+                    "CAPACITY (Invariant 1) at {context}: workflow concurrency has {held_capped} capped holders > max cap {max_cap}: {cplaces:?}"
+                ),
             ));
         }
-        if waiting_c > 0 && held_count > 0 {
-            self.coverage.concurrency_cap_contention += 1;
+        let total_held = cplaces.iter().filter(|p| p.held).count();
+        if waiting_c > 0 && total_held > 0 {
+            self.coverage.concurrency_contended += 1;
         }
 
         let ids = self.run_ids.clone();
@@ -2095,15 +2695,18 @@ impl<'a> Runner<'a> {
             .await
             .unwrap();
         if let Some((id, msg)) = stuck {
-            return Err(format!(
-                "DEADLOCK (Invariant 2) at {context}: Run '{id}' stalled with engine error: {msg}"
+            return Err(Violation::new(
+                ViolationKind::Deadlock,
+                format!(
+                    "DEADLOCK (Invariant 2) at {context}: Run '{id}' stalled with engine error: {msg}"
+                ),
             ));
         }
         Ok(())
     }
 
     /// Checks Invariant 3 (Zero slot leaks) once all Runs have settled.
-    async fn check_post_settle_invariants(&self) -> Result<(), String> {
+    async fn check_post_settle_invariants(&self) -> Result<(), Violation> {
         for pool in PoolId::ALL {
             let places = self
                 .host
@@ -2111,9 +2714,12 @@ impl<'a> Runner<'a> {
                 .await
                 .unwrap();
             if !places.is_empty() {
-                return Err(format!(
-                    "LEAK (Invariant 3): Pool '{}' still has places after all Runs settled: {places:?}",
-                    pool.name()
+                return Err(Violation::new(
+                    ViolationKind::Leak,
+                    format!(
+                        "LEAK (Invariant 3): Pool '{}' still has places after all Runs settled: {places:?}",
+                        pool.name()
+                    ),
                 ));
             }
         }
@@ -2125,8 +2731,11 @@ impl<'a> Runner<'a> {
                 .await
                 .unwrap();
             if !places.is_empty() {
-                return Err(format!(
-                    "LEAK (Invariant 3): Run '{id}' still has run_pool_places after settlement: {places:?}"
+                return Err(Violation::new(
+                    ViolationKind::Leak,
+                    format!(
+                        "LEAK (Invariant 3): Run '{id}' still has run_pool_places after settlement: {places:?}"
+                    ),
                 ));
             }
         }
@@ -2136,8 +2745,11 @@ impl<'a> Runner<'a> {
             .await
             .unwrap();
         if !cplaces.is_empty() {
-            return Err(format!(
-                "LEAK (Invariant 3): workflow concurrency still has places after settlement: {cplaces:?}"
+            return Err(Violation::new(
+                ViolationKind::Leak,
+                format!(
+                    "LEAK (Invariant 3): workflow concurrency still has places after settlement: {cplaces:?}"
+                ),
             ));
         }
         let timers = self
@@ -2148,8 +2760,11 @@ impl<'a> Runner<'a> {
         for timer in &timers {
             match &timer.target {
                 TimerTarget::Call { run, call } => {
-                    return Err(format!(
-                        "LEAK (Invariant 3): call timer '{call}' for Run '{run}' still armed after settlement: {timers:?}"
+                    return Err(Violation::new(
+                        ViolationKind::Leak,
+                        format!(
+                            "LEAK (Invariant 3): call timer '{call}' for Run '{run}' still armed after settlement: {timers:?}"
+                        ),
                     ));
                 }
                 TimerTarget::Resume { run } => {
@@ -2160,8 +2775,11 @@ impl<'a> Runner<'a> {
                         .await
                         .unwrap();
                     if state.is_some_and(RunState::is_finished) || state == Some(RunState::Held) {
-                        return Err(format!(
-                            "LEAK (Invariant 3): Resume timer for settled Run '{run}' ({state:?}) still armed"
+                        return Err(Violation::new(
+                            ViolationKind::Leak,
+                            format!(
+                                "LEAK (Invariant 3): Resume timer for settled Run '{run}' ({state:?}) still armed"
+                            ),
                         ));
                     }
                 }
@@ -2172,16 +2790,6 @@ impl<'a> Runner<'a> {
     }
 }
 
-fn parse_pools(csv: &str) -> Vec<PoolId> {
-    if csv.is_empty() {
-        return Vec::new();
-    }
-    csv.split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| PoolId::from_name(s).unwrap_or_else(|| panic!("unknown pool '{s}'")))
-        .collect()
-}
-
 fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
     let host_ref = Rc::clone(host);
     host.script_exec(move |request: ExecRequest| {
@@ -2189,30 +2797,30 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
         let state = Rc::clone(&state);
         async move {
             let run_idx: usize = request.args[0].parse().unwrap();
-            let call_tag = request.args[1].clone();
-            let awaited_pools = parse_pools(&request.args[2]);
-            let exec_kind = request.args[3].clone();
-            let version_tag = request.args[4].clone();
-            let phase = request.args[5].clone();
+            let meta: ExecMeta = serde_json::from_str(&request.args[1]).unwrap();
+            let call_tag = meta.tag;
+            let awaited_pools = meta.awaited_pools;
+            let exec_kind = meta.kind;
+            let version_tag = meta.version_tag;
+            let phase = meta.phase;
 
-            let (exec_id, run_id, version_cap) = {
+            let (exec_id, run_id, version_cap, restarted_once) = {
                 let mut st = state.borrow_mut();
                 let exec_id = st.next_exec_id;
                 st.next_exec_id += 1;
-                if phase == "onEnd" && exec_kind == "direct" {
+                if phase == ExecPhase::OnEnd && exec_kind == ExecKind::Direct {
                     st.saw_on_end_direct_exec = true;
                 }
                 let run_id = st.run_ids[run_idx].clone();
                 let cap = st.version_concurrency.get(&version_tag).copied().flatten();
-                (exec_id, run_id, cap)
+                (exec_id, run_id, cap, st.restarted_once)
             };
 
             let check_id = run_id.clone();
             let check_awaited = awaited_pools.clone();
             let check_tag = call_tag.clone();
-            let check_kind = exec_kind.clone();
             let check_version = version_tag.clone();
-            let (retrying_failed, ownership_err) = host
+            let (retrying_failed, ownership_err, witness_r31, must_hold_awaited) = host
                 .transact(move |tx| {
                     let calls = tx.calls(&check_id)?;
                     let retrying_failed = calls
@@ -2221,7 +2829,27 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                         .and_then(|c| c.retrying.as_ref())
                         .map_or(0, |r| r.failed);
 
-                    let must_hold_awaited = if check_kind == "step" {
+                    // R3-1 runtime witness: after a Restart, a direct `onEnd` host call executes
+                    // while this Run holds a Pool ahead of a queued peer!
+                    let mut witness_r31 = false;
+                    if restarted_once
+                        && phase == ExecPhase::OnEnd
+                        && exec_kind == ExecKind::Direct
+                        && check_awaited.is_empty()
+                    {
+                        for place in tx.run_pool_places(&check_id)? {
+                            if place.held
+                                && tx
+                                    .pool_places(&place.pool)?
+                                    .iter()
+                                    .any(|p| p.run != check_id && !p.held)
+                            {
+                                witness_r31 = true;
+                            }
+                        }
+                    }
+
+                    let must_hold_awaited = if exec_kind == ExecKind::Step {
                         !check_awaited.is_empty()
                     } else if let Some(&innermost) = check_awaited.last() {
                         // Direct `onEnd` exec inside an unsettled or retried `within` MUST hold
@@ -2249,9 +2877,11 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                                 return Ok((
                                     retrying_failed,
                                     Some(format!(
-                                        "Run '{check_id}' executed '{check_tag}' ({check_kind}) inside awaited Pool '{}' without holding it (places={places:?})",
+                                        "Run '{check_id}' executed '{check_tag}' ({exec_kind:?}) inside awaited Pool '{}' without holding it (places={places:?})",
                                         pool.name()
                                     )),
+                                    witness_r31,
+                                    must_hold_awaited,
                                 ));
                             }
                         }
@@ -2266,18 +2896,26 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                                 Some(format!(
                                     "Run '{check_id}' executed '{check_tag}' on concurrency:{cap} version '{check_version}' without holding a concurrency slot (places={cplaces:?})"
                                 )),
+                                witness_r31,
+                                must_hold_awaited,
                             ));
                         }
                     }
-                    Ok((retrying_failed, None))
+                    Ok((retrying_failed, None, witness_r31, must_hold_awaited))
                 })
                 .await
                 .unwrap();
 
+            let tracked_awaited_pools = if must_hold_awaited {
+                awaited_pools
+            } else {
+                Vec::new()
+            };
+
             let _guard = ActiveExecGuard {
                 state: Rc::clone(&state),
                 exec_id,
-                awaited_pools: awaited_pools.clone(),
+                awaited_pools: tracked_awaited_pools.clone(),
                 has_concurrency: version_cap.is_some(),
             };
 
@@ -2286,20 +2924,37 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                 if retrying_failed > 0 {
                     st.saw_step_retry_attempt = true;
                 }
+                if witness_r31 {
+                    st.observed_features
+                        .insert(ObservedFeature::OnEndDirectHostCallHeldPool);
+                }
                 if let Some(err) = ownership_err
                     && st.violation.is_none()
                 {
-                    st.violation = Some(err);
+                    st.violation = Some(Violation::new(ViolationKind::Capacity, err));
                 }
-                for &pool in &awaited_pools {
+                for &pool in &tracked_awaited_pools {
                     let active = st.active_awaited_pool_execs.entry(pool).or_default();
                     active.insert(exec_id, run_idx);
                     let distinct_runs: BTreeSet<usize> = active.values().copied().collect();
                     if distinct_runs.len() > pool.limit() as usize && st.violation.is_none() {
-                        st.violation = Some(format!(
-                            "concurrent live execs in awaited Pool '{}' (limit {}) from runs {distinct_runs:?}",
-                            pool.name(),
-                            pool.limit()
+                        let caused_by_known_cancel = distinct_runs
+                            .iter()
+                            .any(|r| st.cancelled_with_live_pool_exec.contains(r));
+                        let kind = if caused_by_known_cancel {
+                            ViolationKind::KnownDefect(
+                                KnownDefect::CancelReleasesHeldPoolBeforeStop,
+                            )
+                        } else {
+                            ViolationKind::Capacity
+                        };
+                        st.violation = Some(Violation::new(
+                            kind,
+                            format!(
+                                "concurrent live execs in awaited Pool '{}' (limit {}) from runs {distinct_runs:?}",
+                                pool.name(),
+                                pool.limit()
+                            ),
                         ));
                     }
                 }
@@ -2317,25 +2972,27 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                         .max()
                         .unwrap_or(cap);
                     if distinct_runs.len() > max_cap as usize && st.violation.is_none() {
-                        st.violation = Some(format!(
-                            "concurrent live execs in concurrency-capped workflow (max cap {max_cap}) from runs {distinct_runs:?}"
+                        st.violation = Some(Violation::new(
+                            ViolationKind::Capacity,
+                            format!(
+                                "concurrent live execs in concurrency-capped workflow (max cap {max_cap}) from runs {distinct_runs:?}"
+                            ),
                         ));
                     }
                 }
             }
 
-            let key = (run_idx, call_tag.clone());
+            let gate = GateKey::new(run_idx, call_tag.clone());
             std::future::poll_fn(|cx| {
                 let mut st = state.borrow_mut();
-                if !st.gated.contains(&key) {
+                if !st.gated.contains(&gate) {
                     st.pending.remove(&exec_id);
                     return Poll::Ready(());
                 }
                 st.pending.insert(
                     exec_id,
                     PendingExec {
-                        run_idx,
-                        tag: call_tag.clone(),
+                        gate: gate.clone(),
                         waker: Some(cx.waker().clone()),
                     },
                 );
@@ -2348,9 +3005,7 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                 let epoch = st.resume_epoch[run_idx];
                 let rule = st.rules[run_idx].get(&call_tag);
                 let fail = rule.is_some_and(|r| {
-                    r.fail_epochs.contains(&epoch)
-                        || retrying_failed < r.fail_step_attempts_below
-                        || r.fail_versions.contains(&version_tag)
+                    r.fail_epochs.contains(&epoch) || retrying_failed < r.fail_step_attempts_below
                 });
                 let late = epoch == 0 && rule.is_some_and(|r| r.emit_late_on_epoch0);
                 (fail, late)
@@ -2368,15 +3023,16 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario execution, Restart Equivalence, and Delta Minimizer
+// Scenario Execution, Restart Equivalence, Shared Suite Runner, and Minimizer
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum EquivalenceMode {
-    /// Check 1–2 representative resting cut points (used on every schedule in broad suites).
+    /// Check representative resting cut points (first + last, plus uninterrupted baseline when
+    /// explicit `Restart` ops are present) on every generated schedule.
     Sampled,
-    /// Check every reachable resting prefix cut point (forward + reverse), plus multi-cut and
-    /// clock-shifted restarts.
+    /// Check every reachable resting prefix cut point across ops & drain (forward + reverse),
+    /// plus multi-cut and clock-shifted restarts.
     AllPrefixes,
 }
 
@@ -2384,14 +3040,13 @@ async fn run_and_verify(
     scenario: &Scenario,
     cache: &mut BTreeMap<String, LoadedFolder>,
     eq_mode: EquivalenceMode,
-) -> Result<RunOutcomeReport, String> {
+) -> Result<RunOutcomeReport, Violation> {
     let compiled = compile_scenario(scenario, cache).await;
     let mut baseline = Runner::new(scenario, &compiled).run_all(&[], 0).await?;
 
-    // When `scenario` contains explicit `Restart` ops at resting boundaries (and no crash-specific
-    // `RepinAfterCrash` or post-restart `GateExec`), also verify against the true uninterrupted
-    // execution (with all `Restart` ops removed) so any replay-order divergence inside `scenario`'s
-    // own restarts (e.g., R2-3 or R6-2) is caught directly!
+    // When `scenario` contains explicit `Restart` ops at resting boundaries (and no crash-only
+    // transition), verify against the true uninterrupted (0-restart) baseline so replay-order
+    // divergences inside `scenario`'s own restarts (such as R2-3 or R6-2) are caught directly.
     if scenario.compare_without_restarts
         && scenario
             .ops
@@ -2405,16 +3060,25 @@ async fn run_and_verify(
         let uninterrupted = Runner::new(&uninterrupted_scenario, &compiled)
             .run_all(&[], 0)
             .await
-            .map_err(|err| {
-                format!("RESTART EQUIVALENCE (Invariant 4) uninterrupted reference failed: {err}")
+            .map_err(|v| {
+                Violation::new(
+                    ViolationKind::RestartEquivalence,
+                    format!(
+                        "RESTART EQUIVALENCE (Invariant 4) uninterrupted reference failed: {}",
+                        v.message
+                    ),
+                )
             })?;
         if uninterrupted.snapshot != baseline.snapshot {
-            return Err(format!(
-                "RESTART EQUIVALENCE (Invariant 4) uninterrupted vs restarted snapshot mismatch:\n  uninterrupted: {:?}\n  restarted:     {:?}",
-                uninterrupted.snapshot, baseline.snapshot
+            return Err(Violation::new(
+                ViolationKind::RestartEquivalence,
+                format!(
+                    "RESTART EQUIVALENCE (Invariant 4) uninterrupted vs restarted snapshot mismatch:\n  uninterrupted: {:?}\n  restarted:     {:?}",
+                    uninterrupted.snapshot, baseline.snapshot
+                ),
             ));
         }
-        baseline.coverage.uninterrupted_vs_restarted_checks += 1;
+        baseline.coverage.uninterrupted_vs_restarted += 1;
         baseline.coverage.restart_equivalence_cuts += 1;
     }
 
@@ -2442,50 +3106,70 @@ async fn run_and_verify(
         let restarted = Runner::new(scenario, &compiled)
             .run_all(&[(cut, reverse)], 0)
             .await
-            .map_err(|err| {
-                format!(
-                    "RESTART EQUIVALENCE (Invariant 4) failed at cut {cut} (reverse={reverse}): {err}"
+            .map_err(|v| {
+                Violation::new(
+                    if matches!(v.kind, ViolationKind::KnownDefect(_)) {
+                        v.kind
+                    } else {
+                        ViolationKind::RestartEquivalence
+                    },
+                    format!(
+                        "RESTART EQUIVALENCE (Invariant 4) failed at cut {cut} (reverse={reverse}): {}",
+                        v.message
+                    ),
                 )
             })?;
         if restarted.snapshot != baseline.snapshot {
-            return Err(format!(
-                "RESTART EQUIVALENCE (Invariant 4) snapshot mismatch at cut {cut} (reverse={reverse}):\n  baseline:  {:?}\n  restarted: {:?}",
-                baseline.snapshot, restarted.snapshot
+            return Err(Violation::new(
+                ViolationKind::RestartEquivalence,
+                format!(
+                    "RESTART EQUIVALENCE (Invariant 4) snapshot mismatch at cut {cut} (reverse={reverse}):\n  baseline:  {:?}\n  restarted: {:?}",
+                    baseline.snapshot, restarted.snapshot
+                ),
             ));
         }
         baseline.coverage.restart_equivalence_cuts += 1;
     }
 
     if matches!(eq_mode, EquivalenceMode::AllPrefixes) {
-        // Multi-crash pass when at least 2 distinct cut points exist.
         if baseline.equivalence_cuts.len() >= 2 {
             let first = baseline.equivalence_cuts[0];
             let last = *baseline.equivalence_cuts.last().unwrap();
             let multi = Runner::new(scenario, &compiled)
                 .run_all(&[(first, false), (last, true)], 0)
                 .await
-                .map_err(|err| {
-                    format!(
-                        "RESTART EQUIVALENCE (Invariant 4) failed on multi-cut [{first}, {last}]: {err}"
+                .map_err(|v| {
+                    Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "RESTART EQUIVALENCE (Invariant 4) failed on multi-cut [{first}, {last}]: {}",
+                            v.message
+                        ),
                     )
                 })?;
             if multi.snapshot != baseline.snapshot {
-                return Err(format!(
-                    "RESTART EQUIVALENCE (Invariant 4) multi-cut [{first}, {last}] mismatch:\n  baseline:  {:?}\n  restarted: {:?}",
-                    baseline.snapshot, multi.snapshot
+                return Err(Violation::new(
+                    ViolationKind::RestartEquivalence,
+                    format!(
+                        "RESTART EQUIVALENCE (Invariant 4) multi-cut [{first}, {last}] mismatch:\n  baseline:  {:?}\n  restarted: {:?}",
+                        baseline.snapshot, multi.snapshot
+                    ),
                 ));
             }
             baseline.coverage.restart_equivalence_cuts += 1;
         }
 
-        // Clock-shifted restart pass (advancing the clock on restart exposes missing ClockKeys).
         if let Some(&cut) = baseline.equivalence_cuts.last() {
             let shifted = Runner::new(scenario, &compiled)
                 .run_all(&[(cut, false)], 5)
                 .await
-                .map_err(|err| {
-                    format!(
-                        "RESTART EQUIVALENCE (Invariant 4) failed on clock-shifted cut {cut}: {err}"
+                .map_err(|v| {
+                    Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "RESTART EQUIVALENCE (Invariant 4) failed on clock-shifted cut {cut}: {}",
+                            v.message
+                        ),
                     )
                 })?;
             for (id, base_run) in &baseline.snapshot.runs {
@@ -2496,8 +3180,11 @@ async fn run_and_verify(
                     || base_run.calls != shift_run.calls
                     || base_run.metadata_updates.len() != shift_run.metadata_updates.len()
                 {
-                    return Err(format!(
-                        "RESTART EQUIVALENCE (Invariant 4) clock-shifted divergence on Run '{id}' at cut {cut}:\n  baseline: {base_run:?}\n  shifted:  {shift_run:?}"
+                    return Err(Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "RESTART EQUIVALENCE (Invariant 4) clock-shifted divergence on Run '{id}' at cut {cut}:\n  baseline: {base_run:?}\n  shifted:  {shift_run:?}"
+                        ),
                     ));
                 }
             }
@@ -2508,26 +3195,21 @@ async fn run_and_verify(
     Ok(baseline)
 }
 
-fn failure_category(err: &str) -> &str {
-    err.split(':').next().unwrap_or(err)
-}
-
 async fn minimize_scenario(
     scenario: &Scenario,
     cache: &mut BTreeMap<String, LoadedFolder>,
     eq_mode: EquivalenceMode,
-    original_err: &str,
-) -> (Scenario, String) {
-    let target_cat = failure_category(original_err);
+    original: &Violation,
+) -> (Scenario, Violation) {
     let mut best = scenario.clone();
-    let mut best_err = original_err.to_owned();
+    let mut best_err = original.clone();
 
     let mut len = best.ops.len();
     while len > 1 {
         let mut candidate = best.clone();
         candidate.ops.truncate(len - 1);
         if let Err(err) = run_and_verify(&candidate, cache, eq_mode).await
-            && failure_category(&err) == target_cat
+            && err.kind == original.kind
         {
             best = candidate;
             best_err = err;
@@ -2542,7 +3224,7 @@ async fn minimize_scenario(
         let mut candidate = best.clone();
         candidate.ops.remove(idx);
         if let Err(err) = run_and_verify(&candidate, cache, eq_mode).await
-            && failure_category(&err) == target_cat
+            && err.kind == original.kind
         {
             best = candidate;
             best_err = err;
@@ -2554,141 +3236,90 @@ async fn minimize_scenario(
     (best, best_err)
 }
 
-async fn play_or_panic(
-    scenario: &Scenario,
-    cache: &mut BTreeMap<String, LoadedFolder>,
-    eq_mode: EquivalenceMode,
-) -> RunOutcomeReport {
-    match run_and_verify(scenario, cache, eq_mode).await {
-        Ok(report) => report,
-        Err(orig_err) => {
-            let (minimized, min_err) = minimize_scenario(scenario, cache, eq_mode, &orig_err).await;
-            panic!(
-                "generated schedule failed invariant check:\n\noriginal error:\n{orig_err}\n\nminimized error:\n{min_err}\n\nminimized schedule:\n{}",
-                minimized.format_readable()
-            );
-        }
-    }
-}
+/// Plays a suite of generated scenarios, skipping only those that hit a [`KnownDefect`] (and
+/// asserting `played > left_out`), and panicking with the minimized failing schedule otherwise.
+async fn play_suite(scenarios: &[Scenario], eq_mode: EquivalenceMode) -> RuntimeCoverage {
+    let mut cache = BTreeMap::new();
+    let mut total = RuntimeCoverage::default();
 
-fn minimize_vec<T: Clone>(items: &[T], mut fails: impl FnMut(&[T]) -> bool) -> Vec<T> {
-    let mut best = items.to_vec();
-    if !fails(&best) {
-        return best;
-    }
-    let mut idx = 0;
-    while idx < best.len() {
-        let mut candidate = best.clone();
-        candidate.remove(idx);
-        if fails(&candidate) {
-            best = candidate;
-        } else {
-            idx += 1;
+    for scenario in scenarios {
+        match run_and_verify(scenario, &mut cache, eq_mode).await {
+            Ok(report) => {
+                // Every schedule that enters at least one resting wait/gate/sleep/Pool must check
+                // restart/replay equivalence (never silently skipping Invariant 4).
+                if !report.equivalence_cuts.is_empty() {
+                    assert!(
+                        report.coverage.restart_equivalence_cuts > 0,
+                        "schedule {:#018x} had resting cuts but checked 0 restart-equivalence cuts",
+                        scenario.seed
+                    );
+                }
+                total.merge(&report.coverage);
+            }
+            Err(Violation {
+                kind: ViolationKind::KnownDefect(defect),
+                ..
+            }) => {
+                *total.left_out.entry(defect).or_default() += 1;
+            }
+            Err(orig) => {
+                let (minimized, min_err) =
+                    minimize_scenario(scenario, &mut cache, eq_mode, &orig).await;
+                panic!(
+                    "generated schedule failed invariant check ({:?}):\n\noriginal error:\n{}\n\nminimized error:\n{}\n\nminimized schedule:\n{}",
+                    orig.kind,
+                    orig.message,
+                    min_err.message,
+                    minimized.format_readable()
+                );
+            }
         }
     }
-    best
+
+    assert!(
+        total.played > total.total_left_out(),
+        "known defects left out too many schedules: played={}, left_out={:?}",
+        total.played,
+        total.left_out
+    );
+    total
 }
 
 // ---------------------------------------------------------------------------
-// Compositional AST Helpers
+// Compositional Program & Schedule Generators
 // ---------------------------------------------------------------------------
 
-struct NameGen {
-    next: usize,
-}
+struct NameGen(usize);
 
 impl NameGen {
     fn new() -> Self {
-        Self { next: 0 }
+        Self(0)
     }
 
     fn next(&mut self, prefix: &str) -> String {
-        let id = self.next;
-        self.next += 1;
+        let id = self.0;
+        self.0 += 1;
         format!("{prefix}{id}")
     }
 }
 
-fn simple_step(name: &str) -> Op {
-    Op::Step {
-        name: name.to_owned(),
-        kind: StepKind::Step,
-        retry: None,
-        mode: AwaitMode::Awaited,
-        sets_seen: false,
-        store_write: None,
-        late_throw_on_marker: false,
-    }
-}
-
-fn seen_step(name: &str) -> Op {
-    Op::Step {
-        name: name.to_owned(),
-        kind: StepKind::Step,
-        retry: None,
-        mode: AwaitMode::Awaited,
-        sets_seen: true,
-        store_write: None,
-        late_throw_on_marker: false,
-    }
-}
-
 fn pool_holder_role(pool: PoolId, sleep_secs: u32, inner_pool: Option<PoolId>) -> RoleProgram {
-    let mut body = vec![Op::Sleep {
-        name: "hold".to_owned(),
-        duration_secs: sleep_secs,
-        mode: AwaitMode::Awaited,
-    }];
+    let mut body = vec![sleep_op("hold", sleep_secs)];
     if let Some(inner) = inner_pool {
-        body.push(Op::Within {
-            pool: inner,
-            mode: AwaitMode::Awaited,
-            record_clock_title: false,
-            after_clock_title: false,
-            catch_clock_title: false,
-            body: vec![simple_step("peer_inner")],
-        });
+        body.push(within_op(inner, vec![step_op("peer_inner")]));
     } else {
-        body.push(simple_step("peer_work"));
+        body.push(step_op("peer_work"));
     }
-    RoleProgram {
-        body: vec![Op::Within {
-            pool,
-            mode: AwaitMode::Awaited,
-            record_clock_title: false,
-            after_clock_title: false,
-            catch_clock_title: false,
-            body,
-        }],
-        on_end: None,
-    }
+    RoleProgram::body_only(vec![within_op(pool, body)])
 }
 
 fn pool_waiter_role(pool: PoolId) -> RoleProgram {
-    RoleProgram {
-        body: vec![Op::Within {
-            pool,
-            mode: AwaitMode::Awaited,
-            record_clock_title: false,
-            after_clock_title: false,
-            catch_clock_title: false,
-            body: vec![simple_step("waiter_work")],
-        }],
-        on_end: None,
-    }
+    RoleProgram::body_only(vec![within_op(pool, vec![step_op("waiter_work")])])
 }
 
-fn fail_epoch0() -> ExecRule {
-    let mut r = ExecRule::default();
-    r.fail_epochs.insert(0);
-    r
-}
-
-// ---------------------------------------------------------------------------
-// Suite 1: General Nested Pools, Step/StepTry Retries, Sleep, Concurrency,
-//          Pause/Resume/Cancel, and Restarts
-// ---------------------------------------------------------------------------
-
+/// Compositional block generator emitting nested Pools (`limit: 1` & `limit: 2`), awaited/caught/
+/// unawaited `within`/`step`/`step.try`, Step retry/backoff, `sleep`, `Parallel` siblings,
+/// `onEnd` direct host calls, `Store` writes, and metadata updates.
 struct BlockGen<'a> {
     rng: &'a mut Rng,
     names: NameGen,
@@ -2718,24 +3349,44 @@ impl BlockGen<'_> {
                 } else {
                     &[]
                 };
-                let mut body = self.gen_block(nested_slice, depth + 1);
+                // Occasionally spawn an unawaited inner `within` or `step`/`step.try` inside an
+                // outer `within` and await its handle after the outer `within` exits!
+                let mut trailing_await: Option<String> = None;
+                let mut body = if depth == 0 && !nested_slice.is_empty() && self.rng.chance(1, 4) {
+                    let inner = nested_slice[0];
+                    let s_inner = self.names.next("us");
+                    let s_outer = self.names.next("oa");
+                    self.gated_tags.push(s_inner.clone());
+                    trailing_await = Some(inner.name().to_owned());
+                    vec![
+                        within_unawaited(inner, true, vec![seen_step(s_inner)]),
+                        seen_step(s_outer),
+                    ]
+                } else {
+                    self.gen_block(nested_slice, depth + 1)
+                };
                 if body.is_empty() {
-                    let sname = self.names.next("s");
-                    body.push(seen_step(&sname));
+                    body.push(seen_step(self.names.next("s")));
                 }
                 let mode = if self.rng.chance(1, 5) {
                     AwaitMode::Caught
                 } else {
                     AwaitMode::Awaited
                 };
+                let clock = ClockHooks {
+                    on_enter: self.rng.chance(2, 3),
+                    on_exit: self.rng.chance(1, 3),
+                    on_catch: matches!(mode, AwaitMode::Caught),
+                };
                 ops.push(Op::Within {
                     pool,
                     mode,
-                    record_clock_title: self.rng.chance(2, 3),
-                    after_clock_title: self.rng.chance(1, 3),
-                    catch_clock_title: matches!(mode, AwaitMode::Caught),
+                    clock,
                     body,
                 });
+                if let Some(handle) = trailing_await {
+                    ops.push(await_h(handle));
+                }
             } else if choice < 7 {
                 let sname = self.names.next("s");
                 let kind = if self.rng.chance(1, 3) {
@@ -2767,13 +3418,16 @@ impl BlockGen<'_> {
                 if self.rng.chance(1, 2) {
                     self.gated_tags.push(sname.clone());
                 }
-                let mode = if kind == StepKind::Step && self.rng.chance(1, 4) {
+                let spawn_unawaited = depth == 0 && self.rng.chance(1, 6);
+                let mode = if spawn_unawaited {
+                    AwaitMode::Unawaited { detached: false }
+                } else if kind == StepKind::Step && self.rng.chance(1, 4) {
                     AwaitMode::Caught
                 } else {
                     AwaitMode::Awaited
                 };
                 ops.push(Op::Step {
-                    name: sname,
+                    name: sname.clone(),
                     kind,
                     retry,
                     mode,
@@ -2788,27 +3442,30 @@ impl BlockGen<'_> {
                     },
                     late_throw_on_marker: false,
                 });
+                if spawn_unawaited {
+                    ops.push(Op::AwaitHandle {
+                        handle: sname,
+                        caught: kind == StepKind::Step,
+                        sets_seen: true,
+                    });
+                }
             } else if choice < 9 {
                 let slname = self.names.next("sl");
                 let duration_secs = self.rng.pick(&[0, 10, 60, 300]);
-                ops.push(Op::Sleep {
-                    name: slname,
-                    duration_secs,
-                    mode: AwaitMode::Awaited,
-                });
+                ops.push(sleep_op(slname, duration_secs));
             } else if self.is_on_end {
                 let tag = self.names.next("direct_");
                 if self.rng.chance(1, 2) {
                     self.gated_tags.push(tag.clone());
                 }
-                ops.push(Op::DirectExec {
+                ops.push(direct_exec(
                     tag,
-                    store_key: if self.rng.chance(1, 2) {
+                    if self.rng.chance(1, 2) {
                         Some(format!("oe/{}/{}", self.role_tag, self.names.next("m")))
                     } else {
                         None
                     },
-                });
+                ));
             } else {
                 let left_name = self.names.next("pl");
                 let right_name = self.names.next("pr");
@@ -2832,13 +3489,9 @@ impl BlockGen<'_> {
                     late_throw_on_marker: false,
                 }];
                 let right = if self.rng.chance(1, 2) {
-                    vec![Op::Sleep {
-                        name: right_name,
-                        duration_secs: self.rng.pick(&[0, 30, 120]),
-                        mode: AwaitMode::Awaited,
-                    }]
+                    vec![sleep_op(right_name, self.rng.pick(&[0, 30, 120]))]
                 } else {
-                    vec![simple_step(&right_name)]
+                    vec![step_op(right_name)]
                 };
                 ops.push(Op::Parallel {
                     branches: vec![left, right],
@@ -2856,16 +3509,34 @@ impl BlockGen<'_> {
     }
 }
 
-fn gen_nested_pools_and_retries_scenario(seed: u64) -> Scenario {
+/// Strips the outermost `Op::Within` wrapper in `ops`, preserving its inner steps (for upgrade
+/// mutations that drop a Pool).
+fn drop_first_within(ops: &[Op]) -> Vec<Op> {
+    let mut out = Vec::new();
+    let mut dropped = false;
+    for op in ops {
+        if !dropped && let Op::Within { body, .. } = op {
+            dropped = true;
+            out.extend(body.iter().cloned());
+        } else {
+            out.push(op.clone());
+        }
+    }
+    out
+}
+
+/// Suite 1: Fully random compositional multi-Run schedules combining nested Pools (`limit: 1` &
+/// `limit: 2`), awaited/unawaited calls, retries, `sleep`, `onEnd` direct host calls, `concurrency`,
+/// upgrades, cancellations, and restarts.
+fn gen_general_multi_run_scenario(seed: u64) -> Scenario {
     let mut rng = Rng(seed);
-    let run_count = 3 + rng.below(2); // 3..=4 contending Runs (guarantees limit:2 contention!)
+    let run_count = 3 + rng.below(2);
     let concurrency = rng.pick(&[None, None, Some(1), Some(2)]);
     let resume_after_secs = if rng.chance(1, 2) {
         vec![30, 60]
     } else {
         vec![]
     };
-    // Vary which Pool tier leads so limit:1 (P0/P1) and limit:2 (P2/P3) both experience contention.
     let focus_limit_2 = rng.chance(1, 2);
 
     let mut roles = BTreeMap::new();
@@ -2909,8 +3580,9 @@ fn gen_nested_pools_and_retries_scenario(seed: u64) -> Scenario {
         };
         let exec_rules = builder.exec_rules;
         for tag in builder.gated_tags {
-            initial_gates.insert((r, tag.clone()));
-            all_gates.push((r, tag));
+            let gate = GateKey::new(r, tag);
+            initial_gates.insert(gate.clone());
+            all_gates.push(gate);
         }
         roles.insert(role.clone(), RoleProgram { body, on_end });
         runs.push(RunPlan {
@@ -2923,9 +3595,28 @@ fn gen_nested_pools_and_retries_scenario(seed: u64) -> Scenario {
     let v0 = WorkflowVersion {
         tag: "v0".to_owned(),
         concurrency,
-        resume_after_secs,
-        roles,
+        resume_after_secs: resume_after_secs.clone(),
+        roles: roles.clone(),
     };
+    let with_upgrade = rng.chance(1, 3);
+    let mut versions = vec![v0];
+    if with_upgrade {
+        let mut v1_roles = roles;
+        if let Some(r0) = v1_roles.get_mut("r0") {
+            r0.body = drop_first_within(&r0.body);
+        }
+        let v1_conc = match concurrency {
+            None => Some(2),
+            Some(1) => Some(2),
+            Some(_) => None,
+        };
+        versions.push(WorkflowVersion {
+            tag: "v1".to_owned(),
+            concurrency: v1_conc,
+            resume_after_secs,
+            roles: v1_roles,
+        });
+    }
 
     let mut ops = Vec::new();
     for r in 0..run_count {
@@ -2938,13 +3629,14 @@ fn gen_nested_pools_and_retries_scenario(seed: u64) -> Scenario {
         reverse: rng.chance(1, 2),
     });
 
+    let mut upgraded = false;
     let interleave_steps = 4 + rng.below(5);
     for _ in 0..interleave_steps {
-        match rng.below(7) {
+        match rng.below(8) {
             0..=1 if !all_gates.is_empty() => {
                 let idx = rng.below(all_gates.len());
-                let (run, tag) = all_gates.remove(idx);
-                ops.push(ScheduleOp::ReleaseExec { run, tag });
+                let gate = all_gates.remove(idx);
+                ops.push(ScheduleOp::ReleaseExec(gate));
                 ops.push(ScheduleOp::PollAll {
                     reverse: rng.chance(1, 2),
                 });
@@ -2966,16 +3658,23 @@ fn gen_nested_pools_and_retries_scenario(seed: u64) -> Scenario {
                 ops.push(ScheduleOp::Resume { run });
                 ops.push(ScheduleOp::PollRun { run });
             }
-            5 if rng.chance(1, 3) => {
+            5 if with_upgrade && !upgraded => {
+                upgraded = true;
+                ops.push(ScheduleOp::DeployVersion { version: 1 });
+                ops.push(ScheduleOp::Upgrade { run: 0 });
+                ops.push(ScheduleOp::PollAll { reverse: false });
+            }
+            6 if rng.chance(1, 3) => {
                 let run = rng.below(run_count);
                 ops.push(ScheduleOp::Cancel {
                     run,
                     reason: format!("cancel-r{run}"),
                 });
-                // Drive the cancelled Run once before polling Pool waiters to stay clear of
-                // `KnownDefect::CancelReleasesHeldPoolBeforeStop`.
-                ops.push(ScheduleOp::PollRun { run });
-                ops.push(ScheduleOp::PollAll { reverse: false });
+                // Poll in either order; schedules hitting `CancelReleasesHeldPoolBeforeStop` are
+                // classified and counted in `left_out`, never silently hidden!
+                ops.push(ScheduleOp::PollAll {
+                    reverse: rng.chance(1, 2),
+                });
             }
             _ => {
                 ops.push(ScheduleOp::PollRun {
@@ -2991,337 +3690,176 @@ fn gen_nested_pools_and_retries_scenario(seed: u64) -> Scenario {
 
     Scenario {
         seed,
-        suite: "nested_pools_and_retries",
-        versions: vec![v0],
+        suite: "general_multi_run",
+        versions,
         runs,
         initial_gates,
         ops,
         allow_held_end: true,
-        compare_without_restarts: true,
-        bug_classes: BTreeSet::new(),
+        compare_without_restarts: !with_upgrade,
     }
 }
 
-fn suite_nested_pools_and_retries_part(seed: u64, count: usize) -> Vec<Scenario> {
+/// Suite 2: Parameterized generator over unawaited handles (`within`, `step`, `step.try`,
+/// detached `step`), settled outer Pools, AB-BA peers, queued reacquisition cancellation, and
+/// `resume_latest` moving unawaited handles inside `outer` (covers B4/R2-1a, R4-1, R5-1, R6-1).
+fn gen_unawaited_reacquisition_scenario(seed: u64, bucket: usize) -> Scenario {
     let mut rng = Rng(seed);
-    (0..count)
-        .map(|_| gen_nested_pools_and_retries_scenario(rng.derive()))
-        .collect()
-}
+    let concurrency = rng.pick(&[None, Some(2), Some(3)]);
+    let reverse_poll = rng.chance(1, 2);
 
-// ---------------------------------------------------------------------------
-// Suite 2: Unawaited Handles & Reacquisition (B4/R2-1a, R4-1, R5-1, R6-1)
-// ---------------------------------------------------------------------------
-
-fn gen_unawaited_and_reacquisition_scenario(seed: u64, variant: usize) -> Scenario {
-    let mut rng = Rng(seed);
-    match variant % 6 {
-        // 0: B4/R2-1a — detached failing step inside already-ended `within`, retried while peer holds Pool.
+    match bucket % 6 {
+        // 0: Detached failing step inside already-ended `within`, retried while peer holds Pool.
         0 => {
             let pool = rng.pick(&[PoolId::P0, PoolId::P1, PoolId::P2]);
-            let concurrency = rng.pick(&[None, Some(2)]);
-            let mut roles = BTreeMap::new();
-            roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![Op::Within {
-                        pool,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: true,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![Op::Step {
-                            name: "detached".to_owned(),
-                            kind: StepKind::Step,
-                            retry: None,
-                            mode: AwaitMode::Unawaited { detached: true },
-                            sets_seen: true,
-                            store_write: None,
-                            late_throw_on_marker: false,
-                        }],
-                    }],
-                    on_end: None,
-                },
-            );
-            roles.insert("r1".to_owned(), pool_holder_role(pool, 300, None));
-            let v0 = WorkflowVersion {
-                tag: "v0".to_owned(),
+            let peer_sleep = rng.pick(&[120, 300]);
+            let v0 = WorkflowVersion::new(
+                "v0",
                 concurrency,
-                resume_after_secs: vec![],
-                roles,
-            };
-            let mut r0_rules = BTreeMap::new();
-            r0_rules.insert("detached".to_owned(), fail_epoch0());
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram::body_only(vec![within_clock(
+                            pool,
+                            ClockHooks {
+                                on_enter: true,
+                                ..ClockHooks::default()
+                            },
+                            vec![unawaited_step("detached", StepKind::Step, true)],
+                        )]),
+                    ),
+                    ("r1".to_owned(), pool_holder_role(pool, peer_sleep, None)),
+                ],
+            );
             let mut ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // detached fails -> Held; pool settled & released
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 acquires & holds pool behind 300s sleep
-                ScheduleOp::AssertPoolHeld { run: 1, pool },
+                ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::Resume { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // r0 retries detached WITHOUT waiting on r1
-                ScheduleOp::Witness(BugClass::B4R21EndedReplayingPool),
+                ScheduleOp::PollRun { run: 0 },
             ];
             if rng.chance(1, 2) {
                 ops.push(ScheduleOp::Restart {
-                    reverse_reattach: rng.chance(1, 2),
+                    reverse_reattach: reverse_poll,
                 });
             }
             Scenario {
                 seed,
                 suite: "unawaited_and_reacquisition",
                 versions: vec![v0],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: r0_rules,
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
+                runs: run_plans(
+                    2,
+                    [(0, BTreeMap::from([("detached".to_owned(), fail_epoch(0))]))],
+                ),
                 initial_gates: BTreeSet::new(),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::from([BugClass::B4R21EndedReplayingPool]),
             }
         }
-        // 1: R4-1 — unawaited held inner Pool inside settled outer Pool on crash/restart
-        //           (randomized across body vs onEnd direct exec, and AB-BA peer + FIFO waiter).
+        // 1: Unawaited held inner Pool inside settled outer Pool on crash/restart (body or onEnd
+        //    with direct host call, varying Pool pairs & optional extra FIFO waiter).
         1 => {
             let in_on_end = rng.chance(1, 2);
-            let outer = PoolId::P0;
-            let inner = PoolId::P1;
+            let (outer, inner) = rng.pick(&[
+                (PoolId::P0, PoolId::P1),
+                (PoolId::P1, PoolId::P0),
+                (PoolId::P0, PoolId::P2),
+            ]);
+            let extra_waiter = rng.chance(1, 2);
             let outer_body = vec![
-                Op::Within {
-                    pool: inner,
-                    mode: AwaitMode::Unawaited { detached: false },
-                    record_clock_title: true,
-                    after_clock_title: false,
-                    catch_clock_title: false,
-                    body: vec![seen_step("slow")],
-                },
+                within_unawaited(inner, true, vec![seen_step("slow")]),
                 if in_on_end {
-                    Op::DirectExec {
-                        tag: "outer_direct".to_owned(),
-                        store_key: None,
-                    }
+                    direct_exec("outer_direct", None)
                 } else {
                     seen_step("a")
                 },
             ];
-            let r0_ops = vec![
-                Op::Within {
-                    pool: outer,
-                    mode: AwaitMode::Awaited,
-                    record_clock_title: false,
-                    after_clock_title: false,
-                    catch_clock_title: false,
-                    body: outer_body,
-                },
-                Op::AwaitHandle {
-                    handle: inner.name().to_owned(),
-                    caught: false,
-                    sets_seen: true,
-                },
-            ];
-            let r1_ops = vec![Op::Within {
-                pool: outer,
-                mode: AwaitMode::Awaited,
-                record_clock_title: false,
-                after_clock_title: false,
-                catch_clock_title: false,
-                body: vec![Op::Within {
-                    pool: inner,
-                    mode: AwaitMode::Awaited,
-                    record_clock_title: false,
-                    after_clock_title: false,
-                    catch_clock_title: false,
-                    body: vec![simple_step("r1_work")],
-                }],
-            }];
-            let r2_ops = vec![Op::Within {
-                pool: inner,
-                mode: AwaitMode::Awaited,
-                record_clock_title: false,
-                after_clock_title: false,
-                catch_clock_title: false,
-                body: vec![simple_step("r2_work")],
-            }];
-            let mut roles = BTreeMap::new();
-            if in_on_end {
-                roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![],
-                        on_end: Some(r0_ops),
-                    },
-                );
-                roles.insert(
-                    "r1".to_owned(),
-                    RoleProgram {
-                        body: vec![],
-                        on_end: Some(r1_ops),
-                    },
-                );
-                roles.insert(
-                    "r2".to_owned(),
-                    RoleProgram {
-                        body: vec![],
-                        on_end: Some(r2_ops),
-                    },
-                );
+            let r1_outer_body = if inner.limit() == 1 && rng.chance(1, 2) {
+                vec![within_op(inner, vec![step_op("r1_work")])]
             } else {
-                roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: r0_ops,
-                        on_end: None,
-                    },
-                );
-                roles.insert(
-                    "r1".to_owned(),
-                    RoleProgram {
-                        body: r1_ops,
-                        on_end: None,
-                    },
-                );
-                roles.insert(
-                    "r2".to_owned(),
-                    RoleProgram {
-                        body: r2_ops,
-                        on_end: None,
-                    },
-                );
-            }
-            let v0 = WorkflowVersion {
-                tag: "v0".to_owned(),
-                concurrency: None,
-                resume_after_secs: vec![],
-                roles,
+                vec![sleep_op("hold_outer", 120)]
             };
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "slow".to_owned()));
+            let mut roles = vec![
+                (
+                    "r0".to_owned(),
+                    RoleProgram::placed(
+                        in_on_end,
+                        vec![within_op(outer, outer_body), await_h(inner.name())],
+                    ),
+                ),
+                (
+                    "r1".to_owned(),
+                    RoleProgram::placed(in_on_end, vec![within_op(outer, r1_outer_body)]),
+                ),
+            ];
+            if extra_waiter {
+                roles.push((
+                    "r2".to_owned(),
+                    RoleProgram::placed(
+                        in_on_end,
+                        vec![within_op(inner, vec![step_op("r2_work")])],
+                    ),
+                ));
+            }
+            let run_count = roles.len();
+            let v0 = WorkflowVersion::new("v0", concurrency, vec![], roles);
             let mut ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // outer settles, inner stays held behind slow
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 holds outer, queues on inner (AB-BA peer!)
-                ScheduleOp::StartRun { run: 2 },
-                ScheduleOp::PollRun { run: 2 }, // r2 queues behind r1 on inner
-                ScheduleOp::AssertPoolHeld {
-                    run: 1,
-                    pool: outer,
-                },
-                ScheduleOp::AssertPoolHeld {
-                    run: 0,
-                    pool: inner,
-                },
+                ScheduleOp::PollRun { run: 1 },
             ];
+            if extra_waiter {
+                ops.push(ScheduleOp::StartRun { run: 2 });
+                ops.push(ScheduleOp::PollRun { run: 2 });
+            }
             if in_on_end {
-                ops.push(ScheduleOp::GateExec {
-                    run: 0,
-                    tag: "outer_direct".to_owned(),
-                });
+                ops.push(ScheduleOp::GateExec(GateKey::new(0, "outer_direct")));
             }
             ops.push(ScheduleOp::Restart {
-                reverse_reattach: rng.chance(1, 2),
+                reverse_reattach: reverse_poll,
             });
-            ops.push(ScheduleOp::Advance { secs: 60 });
+            ops.push(ScheduleOp::Advance {
+                secs: rng.pick(&[30, 60, 120]),
+            });
             ops.push(ScheduleOp::PollAll { reverse: true });
-            // r0 must STILL hold inner and MUST NOT touch outer!
-            ops.push(ScheduleOp::AssertPoolHeld {
-                run: 0,
-                pool: inner,
-            });
-            ops.push(ScheduleOp::AssertPoolAbsentForRun {
-                run: 0,
-                pool: outer,
-            });
-            ops.push(ScheduleOp::Witness(
-                BugClass::R41UnawaitedHeldInnerPoolRestart,
-            ));
             if in_on_end {
-                ops.push(ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "outer_direct".to_owned(),
-                });
+                ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "outer_direct")));
                 ops.push(ScheduleOp::PollAll { reverse: false });
             }
-            ops.push(ScheduleOp::ReleaseExec {
-                run: 0,
-                tag: "slow".to_owned(),
-            });
+            ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "slow")));
             ops.push(ScheduleOp::PollAll { reverse: false });
-
             Scenario {
                 seed,
                 suite: "unawaited_and_reacquisition",
                 versions: vec![v0],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                    RunPlan {
-                        id: "r2".to_owned(),
-                        role: "r2".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
-                initial_gates,
+                runs: run_plans(run_count, []),
+                initial_gates: BTreeSet::from([GateKey::new(0, "slow")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: !in_on_end,
-                bug_classes: BTreeSet::from([BugClass::R41UnawaitedHeldInnerPoolRestart]),
             }
         }
-        // 2: R5-1 (slow-fail, order(outer) < order(unawaited)): retried unawaited `within` / `step` /
-        //    `step.try` inside `within(other) -> within(outer)` skips settled `outer` on resume while
-        //    AB-BA peer holds `outer` then waits on `other`.
+        // 2 & 3: Retried/unsettled unawaited `within` / `step` / `step.try` inside `other -> outer`
+        //        with `order(outer) < order(unawaited)` and an AB-BA peer holding `outer -> other`.
         2 | 3 => {
-            let other = PoolId::P0;
-            let outer = PoolId::P1;
-            let inner = PoolId::P2;
-            let mode_pick = if variant % 6 == 2 {
-                rng.below(3) // 0=within, 1=step, 2=step.try
-            } else {
-                2 // ensure unawaited step.try is strongly hit
-            };
-            let (unawaited_op, handle_name, fail_tag, trailing_throw) = match mode_pick {
+            let (other, outer, inner) = rng.pick(&[
+                (PoolId::P0, PoolId::P1, PoolId::P2),
+                (PoolId::P1, PoolId::P0, PoolId::P3),
+            ]);
+            let kind_pick = if bucket % 6 == 3 { 2 } else { rng.below(3) };
+            let (unawaited_op, handle_name, fail_tag, is_step_try) = match kind_pick {
                 0 => (
-                    Op::Within {
-                        pool: inner,
-                        mode: AwaitMode::Unawaited { detached: false },
-                        record_clock_title: true,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![seen_step("slow")],
-                    },
+                    within_unawaited(inner, true, vec![seen_step("slow")]),
                     inner.name().to_owned(),
                     "slow".to_owned(),
                     false,
                 ),
                 1 => (
-                    Op::Step {
-                        name: "slow".to_owned(),
-                        kind: StepKind::Step,
-                        retry: None,
-                        mode: AwaitMode::Unawaited { detached: false },
-                        sets_seen: true,
-                        store_write: None,
-                        late_throw_on_marker: false,
-                    },
+                    unawaited_step("slow", StepKind::Step, false),
                     "slow".to_owned(),
                     "slow".to_owned(),
                     false,
@@ -3344,744 +3882,381 @@ fn gen_unawaited_and_reacquisition_scenario(seed: u64, variant: usize) -> Scenar
                     true,
                 ),
             };
-            let mut inner_body = vec![Op::Within {
-                pool: outer,
-                mode: AwaitMode::Awaited,
-                record_clock_title: false,
-                after_clock_title: false,
-                catch_clock_title: false,
-                body: vec![unawaited_op, seen_step("a")],
-            }];
-            if trailing_throw {
-                // `slow_try` backs off for 30s after attempt 0 fails, so `after_try` fails and
-                // pauses the Run while `slow_try` is still unsettled and `outer` is settled!
-                inner_body.push(simple_step("after_try"));
+            let mut inner_body = vec![within_op(outer, vec![unawaited_op, seen_step("a")])];
+            if is_step_try {
+                inner_body.push(step_op("after_try"));
             }
-            inner_body.push(Op::AwaitHandle {
-                handle: handle_name,
-                caught: false,
-                sets_seen: true,
-            });
-            let mut roles = BTreeMap::new();
-            roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![Op::Within {
-                        pool: other,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: false,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: inner_body,
-                    }],
-                    on_end: None,
-                },
+            inner_body.push(await_h(handle_name));
+            let v0 = WorkflowVersion::new(
+                "v0",
+                concurrency,
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram::body_only(vec![within_op(other, inner_body)]),
+                    ),
+                    ("r1".to_owned(), pool_holder_role(outer, 120, Some(other))),
+                ],
             );
-            // AB-BA peer holds `outer`, sleeps briefly, then requests `other`!
-            roles.insert("r1".to_owned(), pool_holder_role(outer, 120, Some(other)));
-            let v0 = WorkflowVersion {
-                tag: "v0".to_owned(),
-                concurrency: None,
-                resume_after_secs: vec![],
-                roles,
-            };
             let mut r0_rules = BTreeMap::new();
-            if trailing_throw {
-                r0_rules.insert(
-                    fail_tag.clone(),
-                    ExecRule {
-                        fail_step_attempts_below: 1,
-                        ..ExecRule::default()
-                    },
-                );
-                r0_rules.insert("after_try".to_owned(), fail_epoch0());
-            } else {
-                r0_rules.insert(fail_tag.clone(), fail_epoch0());
-            }
             let mut initial_gates = BTreeSet::new();
-            if !trailing_throw {
-                initial_gates.insert((0, fail_tag.clone()));
-            }
             let mut ops = vec![
                 ScheduleOp::StartRun { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
             ];
-            if !trailing_throw {
-                ops.push(ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: fail_tag.clone(),
-                });
+            if is_step_try {
+                r0_rules.insert(fail_tag.clone(), fail_step_attempts(1));
+                r0_rules.insert("after_try".to_owned(), fail_epoch(0));
+            } else {
+                r0_rules.insert(fail_tag.clone(), fail_epoch(0));
+                initial_gates.insert(GateKey::new(0, fail_tag.clone()));
+                ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, fail_tag.clone())));
                 ops.push(ScheduleOp::PollRun { run: 0 });
             }
             ops.extend([
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 holds outer
-                ScheduleOp::GateExec {
-                    run: 0,
-                    tag: fail_tag.clone(),
-                },
+                ScheduleOp::PollRun { run: 1 },
+                ScheduleOp::GateExec(GateKey::new(0, fail_tag.clone())),
                 ScheduleOp::Resume { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
             ]);
-            if trailing_throw {
-                // Advance past slow_try's 30s backoff (while r1's 120s sleep still holds outer!).
+            if is_step_try {
                 ops.push(ScheduleOp::Advance { secs: 30 });
-                ops.push(ScheduleOp::PollRun { run: 0 }); // r0 skips settled outer, parks in slow_try
+                ops.push(ScheduleOp::PollRun { run: 0 });
                 ops.push(ScheduleOp::Advance { secs: 90 });
             } else {
                 ops.push(ScheduleOp::Advance { secs: 120 });
             }
             ops.extend([
-                ScheduleOp::PollRun { run: 1 }, // r1 wakes & queues on other while holding outer!
-                ScheduleOp::AssertPoolHeld {
-                    run: 1,
-                    pool: outer,
+                ScheduleOp::PollRun { run: 1 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, fail_tag)),
+                ScheduleOp::PollAll {
+                    reverse: reverse_poll,
                 },
-                ScheduleOp::AssertPoolHeld {
-                    run: 0,
-                    pool: other,
-                },
-                ScheduleOp::AssertPoolAbsentForRun {
-                    run: 0,
-                    pool: outer,
-                },
-                ScheduleOp::Witness(BugClass::R51RetriedUnawaitedAndCancelReacquire),
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: fail_tag,
-                },
-                ScheduleOp::PollAll { reverse: false },
             ]);
             Scenario {
                 seed,
                 suite: "unawaited_and_reacquisition",
                 versions: vec![v0],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: r0_rules,
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
+                runs: run_plans(2, [(0, r0_rules)]),
                 initial_gates,
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::from([BugClass::R51RetriedUnawaitedAndCancelReacquire]),
             }
         }
-        // 4: R5-1 (fast-fail, order(slow) < order(outer)): cancelling queued reacquisition on
-        //    `PoolEnded` (both Done and Error in `onEnd`) without AB-BA deadlock.
+        // 4: Fast-failing unawaited step (`order(slow) < order(outer)`) cancelling queued
+        //    reacquisition on `PoolEnded` (both `Done` in body with AB-BA peer and `Error` in onEnd).
         4 => {
             let error_in_on_end = rng.chance(1, 2);
-            let other = PoolId::P0;
-            let outer = PoolId::P1;
-            let mut roles = BTreeMap::new();
-            let mut r0_rules = BTreeMap::new();
-            r0_rules.insert("slow".to_owned(), fail_epoch0());
+            let (other, outer) = rng.pick(&[(PoolId::P0, PoolId::P1), (PoolId::P1, PoolId::P0)]);
+            let mut r0_rules = BTreeMap::from([("slow".to_owned(), fail_epoch(0))]);
             if error_in_on_end {
-                let mut err_rule = ExecRule::default();
-                err_rule.fail_epochs.insert(1);
-                r0_rules.insert("after_a".to_owned(), err_rule);
-                roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![],
-                        on_end: Some(vec![
-                            Op::Within {
-                                pool: outer,
-                                mode: AwaitMode::Awaited,
-                                record_clock_title: false,
-                                after_clock_title: false,
-                                catch_clock_title: false,
-                                body: vec![
-                                    Op::Step {
-                                        name: "slow".to_owned(),
-                                        kind: StepKind::Step,
-                                        retry: None,
-                                        mode: AwaitMode::Unawaited { detached: false },
-                                        sets_seen: false,
-                                        store_write: None,
-                                        late_throw_on_marker: false,
-                                    },
-                                    seen_step("a"),
-                                    Op::DirectExec {
-                                        tag: "after_a".to_owned(),
-                                        store_key: None,
-                                    },
-                                ],
-                            },
-                            Op::AwaitHandle {
-                                handle: "slow".to_owned(),
-                                caught: false,
-                                sets_seen: false,
-                            },
-                        ]),
-                    },
+                r0_rules.insert("after_a".to_owned(), fail_epoch(1));
+                let v0 = WorkflowVersion::new(
+                    "v0",
+                    concurrency,
+                    vec![],
+                    [
+                        (
+                            "r0".to_owned(),
+                            RoleProgram::on_end_only(vec![
+                                within_op(
+                                    outer,
+                                    vec![
+                                        unawaited_step("slow", StepKind::Step, false),
+                                        seen_step("a"),
+                                        direct_exec("after_a", None),
+                                    ],
+                                ),
+                                await_h("slow"),
+                            ]),
+                        ),
+                        (
+                            "r1".to_owned(),
+                            RoleProgram::on_end_only(vec![within_op(
+                                outer,
+                                vec![sleep_op("hold", 300)],
+                            )]),
+                        ),
+                        (
+                            "r2".to_owned(),
+                            RoleProgram::on_end_only(vec![within_op(
+                                outer,
+                                vec![step_op("r2_work")],
+                            )]),
+                        ),
+                    ],
                 );
-                roles.insert(
-                    "r1".to_owned(),
-                    RoleProgram {
-                        body: vec![],
-                        on_end: Some(vec![Op::Within {
-                            pool: outer,
-                            mode: AwaitMode::Awaited,
-                            record_clock_title: false,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![Op::Sleep {
-                                name: "hold".to_owned(),
-                                duration_secs: 300,
-                                mode: AwaitMode::Awaited,
-                            }],
-                        }]),
-                    },
-                );
-                roles.insert(
-                    "r2".to_owned(),
-                    RoleProgram {
-                        body: vec![],
-                        on_end: Some(vec![Op::Within {
-                            pool: outer,
-                            mode: AwaitMode::Awaited,
-                            record_clock_title: false,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![simple_step("r2_work")],
-                        }]),
-                    },
-                );
-                let mut initial_gates = BTreeSet::new();
-                initial_gates.insert((0, "a".to_owned()));
                 let ops = vec![
                     ScheduleOp::StartRun { run: 0 },
-                    ScheduleOp::PollRun { run: 0 }, // slow fails while a is gated -> order(slow) < order(outer)
-                    ScheduleOp::ReleaseExec {
-                        run: 0,
-                        tag: "a".to_owned(),
-                    },
-                    ScheduleOp::PollRun { run: 0 }, // r0 Held
+                    ScheduleOp::PollRun { run: 0 },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "a")),
+                    ScheduleOp::PollRun { run: 0 },
                     ScheduleOp::StartRun { run: 1 },
-                    ScheduleOp::PollRun { run: 1 }, // r1 holds outer
-                    ScheduleOp::GateExec {
-                        run: 0,
-                        tag: "after_a".to_owned(),
-                    },
+                    ScheduleOp::PollRun { run: 1 },
+                    ScheduleOp::GateExec(GateKey::new(0, "after_a")),
                     ScheduleOp::Resume { run: 0 },
-                    ScheduleOp::PollRun { run: 0 }, // r0 queued Waiting { reacquiring: true } behind r1
+                    ScheduleOp::PollRun { run: 0 },
                     ScheduleOp::StartRun { run: 2 },
-                    ScheduleOp::PollRun { run: 2 }, // r2 queues behind r0
-                    ScheduleOp::ReleaseExec {
-                        run: 0,
-                        tag: "after_a".to_owned(),
-                    },
-                    ScheduleOp::PollRun { run: 0 }, // outer throws while Waiting { reacquiring: true } -> Held immediately!
-                    ScheduleOp::AssertPoolAbsentForRun {
-                        run: 0,
-                        pool: outer,
-                    },
-                    ScheduleOp::Witness(BugClass::R51RetriedUnawaitedAndCancelReacquire),
+                    ScheduleOp::PollRun { run: 2 },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "after_a")),
+                    ScheduleOp::PollRun { run: 0 },
                 ];
                 Scenario {
                     seed,
                     suite: "unawaited_and_reacquisition",
-                    versions: vec![WorkflowVersion {
-                        tag: "v0".to_owned(),
-                        concurrency: None,
-                        resume_after_secs: vec![],
-                        roles,
-                    }],
-                    runs: vec![
-                        RunPlan {
-                            id: "r0".to_owned(),
-                            role: "r0".to_owned(),
-                            exec_rules: r0_rules,
-                        },
-                        RunPlan {
-                            id: "r1".to_owned(),
-                            role: "r1".to_owned(),
-                            exec_rules: BTreeMap::new(),
-                        },
-                        RunPlan {
-                            id: "r2".to_owned(),
-                            role: "r2".to_owned(),
-                            exec_rules: BTreeMap::new(),
-                        },
-                    ],
-                    initial_gates,
+                    versions: vec![v0],
+                    runs: run_plans(3, [(0, r0_rules)]),
+                    initial_gates: BTreeSet::from([GateKey::new(0, "a")]),
                     ops,
                     allow_held_end: true,
                     compare_without_restarts: true,
-                    bug_classes: BTreeSet::from([BugClass::R51RetriedUnawaitedAndCancelReacquire]),
                 }
             } else {
-                roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![Op::Within {
-                            pool: other,
-                            mode: AwaitMode::Awaited,
-                            record_clock_title: false,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![
-                                Op::Within {
-                                    pool: outer,
-                                    mode: AwaitMode::Awaited,
-                                    record_clock_title: false,
-                                    after_clock_title: false,
-                                    catch_clock_title: false,
-                                    body: vec![
-                                        Op::Step {
-                                            name: "slow".to_owned(),
-                                            kind: StepKind::Step,
-                                            retry: None,
-                                            mode: AwaitMode::Unawaited { detached: false },
-                                            sets_seen: true,
-                                            store_write: None,
-                                            late_throw_on_marker: false,
-                                        },
-                                        seen_step("a"),
-                                    ],
-                                },
-                                Op::AwaitHandle {
-                                    handle: "slow".to_owned(),
-                                    caught: false,
-                                    sets_seen: true,
-                                },
-                            ],
-                        }],
-                        on_end: None,
-                    },
+                let v0 = WorkflowVersion::new(
+                    "v0",
+                    concurrency,
+                    vec![],
+                    [
+                        (
+                            "r0".to_owned(),
+                            RoleProgram::body_only(vec![within_op(
+                                other,
+                                vec![
+                                    within_op(
+                                        outer,
+                                        vec![
+                                            unawaited_step("slow", StepKind::Step, false),
+                                            seen_step("a"),
+                                        ],
+                                    ),
+                                    await_h("slow"),
+                                ],
+                            )]),
+                        ),
+                        ("r1".to_owned(), pool_holder_role(outer, 120, Some(other))),
+                    ],
                 );
-                roles.insert("r1".to_owned(), pool_holder_role(outer, 120, Some(other)));
-                let mut initial_gates = BTreeSet::new();
-                initial_gates.insert((0, "a".to_owned()));
                 let ops = vec![
                     ScheduleOp::StartRun { run: 0 },
-                    ScheduleOp::PollRun { run: 0 }, // slow fails while a is gated!
-                    ScheduleOp::ReleaseExec {
-                        run: 0,
-                        tag: "a".to_owned(),
-                    },
-                    ScheduleOp::PollRun { run: 0 }, // r0 Held with order(slow) < order(a) < order(outer)
+                    ScheduleOp::PollRun { run: 0 },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "a")),
+                    ScheduleOp::PollRun { run: 0 },
                     ScheduleOp::StartRun { run: 1 },
-                    ScheduleOp::PollRun { run: 1 }, // r1 holds outer
-                    ScheduleOp::GateExec {
-                        run: 0,
-                        tag: "slow".to_owned(),
-                    },
+                    ScheduleOp::PollRun { run: 1 },
+                    ScheduleOp::GateExec(GateKey::new(0, "slow")),
                     ScheduleOp::Resume { run: 0 },
-                    ScheduleOp::PollRun { run: 0 }, // r0 cancels queued reacquisition on PoolEnded & runs slow!
+                    ScheduleOp::PollRun { run: 0 },
                     ScheduleOp::Advance { secs: 120 },
-                    ScheduleOp::PollRun { run: 1 }, // r1 wakes & queues on other while holding outer
-                    ScheduleOp::AssertPoolAbsentForRun {
-                        run: 0,
-                        pool: outer,
+                    ScheduleOp::PollRun { run: 1 },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "slow")),
+                    ScheduleOp::PollAll {
+                        reverse: reverse_poll,
                     },
-                    ScheduleOp::AssertPoolHeld {
-                        run: 0,
-                        pool: other,
-                    },
-                    ScheduleOp::Witness(BugClass::R51RetriedUnawaitedAndCancelReacquire),
-                    ScheduleOp::ReleaseExec {
-                        run: 0,
-                        tag: "slow".to_owned(),
-                    },
-                    ScheduleOp::PollAll { reverse: false },
                 ];
                 Scenario {
                     seed,
                     suite: "unawaited_and_reacquisition",
-                    versions: vec![WorkflowVersion {
-                        tag: "v0".to_owned(),
-                        concurrency: None,
-                        resume_after_secs: vec![],
-                        roles,
-                    }],
-                    runs: vec![
-                        RunPlan {
-                            id: "r0".to_owned(),
-                            role: "r0".to_owned(),
-                            exec_rules: r0_rules,
-                        },
-                        RunPlan {
-                            id: "r1".to_owned(),
-                            role: "r1".to_owned(),
-                            exec_rules: BTreeMap::new(),
-                        },
-                    ],
-                    initial_gates,
+                    versions: vec![v0],
+                    runs: run_plans(2, [(0, r0_rules)]),
+                    initial_gates: BTreeSet::from([GateKey::new(0, "a")]),
                     ops,
                     allow_held_end: false,
                     compare_without_restarts: true,
-                    bug_classes: BTreeSet::from([BugClass::R51RetriedUnawaitedAndCancelReacquire]),
                 }
             }
         }
-        // 5: R6-1 — `resume_latest` awaiting previously unawaited retried inner Pool must reacquire
-        //    outer FIRST (tested in both body AB-BA and onEnd direct-exec limit:1 mutual exclusion!).
+        // 5: `resume_latest` moving `await h_inner` inside `within(outer)` — must reacquire `outer`
+        //    before `inner` (body AB-BA AND onEnd direct-exec limit:1 mutual exclusion).
         _ => {
             let in_on_end = rng.chance(1, 2);
-            let outer = PoolId::P0;
-            let inner = PoolId::P1;
-            let inner_work_op = if in_on_end {
-                Op::DirectExec {
-                    tag: "inner_exec".to_owned(),
-                    store_key: None,
-                }
+            let (outer, inner) = (PoolId::P0, PoolId::P1);
+            let inner_work = if in_on_end {
+                direct_exec("inner_exec", None)
             } else {
                 seen_step("inner_exec")
             };
-            let v0_r0_ops = vec![
-                Op::Within {
-                    pool: outer,
-                    mode: AwaitMode::Awaited,
-                    record_clock_title: false,
-                    after_clock_title: false,
-                    catch_clock_title: false,
-                    body: vec![
-                        Op::Within {
-                            pool: inner,
-                            mode: AwaitMode::Unawaited { detached: false },
-                            record_clock_title: false,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![inner_work_op.clone()],
-                        },
+            let v0_r0 = vec![
+                within_op(
+                    outer,
+                    vec![
+                        within_unawaited(inner, false, vec![inner_work.clone()]),
                         seen_step("a"),
                     ],
-                },
-                Op::AwaitHandle {
-                    handle: inner.name().to_owned(),
-                    caught: false,
-                    sets_seen: true,
-                },
+                ),
+                await_h(inner.name()),
             ];
-            let v1_r0_ops = vec![Op::Within {
-                pool: outer,
-                mode: AwaitMode::Awaited,
-                record_clock_title: false,
-                after_clock_title: false,
-                catch_clock_title: false,
-                body: vec![
-                    Op::Within {
-                        pool: inner,
-                        mode: AwaitMode::Unawaited { detached: false },
-                        record_clock_title: false,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![inner_work_op],
-                    },
+            let v1_r0 = vec![within_op(
+                outer,
+                vec![
+                    within_unawaited(inner, false, vec![inner_work]),
                     seen_step("a"),
-                    Op::AwaitHandle {
-                        handle: inner.name().to_owned(),
-                        caught: false,
-                        sets_seen: true,
-                    },
+                    await_h(inner.name()),
                 ],
-            }];
-            let r1_ops = vec![Op::Within {
-                pool: outer,
-                mode: AwaitMode::Awaited,
-                record_clock_title: false,
-                after_clock_title: false,
-                catch_clock_title: false,
-                body: vec![
-                    Op::Sleep {
-                        name: "hold".to_owned(),
-                        duration_secs: 300,
-                        mode: AwaitMode::Awaited,
-                    },
+            )];
+            let r1_ops = vec![within_op(
+                outer,
+                vec![
+                    sleep_op("hold", rng.pick(&[180, 300])),
                     if in_on_end {
-                        Op::DirectExec {
-                            tag: "r1_done".to_owned(),
-                            store_key: None,
-                        }
+                        direct_exec("r1_done", None)
                     } else {
-                        Op::Within {
-                            pool: inner,
-                            mode: AwaitMode::Awaited,
-                            record_clock_title: false,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![simple_step("r1_inner")],
-                        }
+                        within_op(inner, vec![step_op("r1_inner")])
                     },
                 ],
-            }];
-            let mk_roles = |r0_ops: Vec<Op>| {
-                let mut roles = BTreeMap::new();
-                if in_on_end {
-                    roles.insert(
-                        "r0".to_owned(),
-                        RoleProgram {
-                            body: vec![],
-                            on_end: Some(r0_ops),
-                        },
-                    );
-                    roles.insert(
-                        "r1".to_owned(),
-                        RoleProgram {
-                            body: vec![],
-                            on_end: Some(r1_ops.clone()),
-                        },
-                    );
-                } else {
-                    roles.insert(
-                        "r0".to_owned(),
-                        RoleProgram {
-                            body: r0_ops,
-                            on_end: None,
-                        },
-                    );
-                    roles.insert(
-                        "r1".to_owned(),
-                        RoleProgram {
-                            body: r1_ops.clone(),
-                            on_end: None,
-                        },
-                    );
-                }
-                roles
+            )];
+            let mk_v = |tag: &str, r0_ops: Vec<Op>| {
+                WorkflowVersion::new(
+                    tag,
+                    concurrency,
+                    vec![],
+                    [
+                        ("r0".to_owned(), RoleProgram::placed(in_on_end, r0_ops)),
+                        (
+                            "r1".to_owned(),
+                            RoleProgram::placed(in_on_end, r1_ops.clone()),
+                        ),
+                    ],
+                )
             };
-            let v0 = WorkflowVersion {
-                tag: "v0".to_owned(),
-                concurrency: None,
-                resume_after_secs: vec![],
-                roles: mk_roles(v0_r0_ops),
-            };
-            let v1 = WorkflowVersion {
-                tag: "v1".to_owned(),
-                concurrency: None,
-                resume_after_secs: vec![],
-                roles: mk_roles(v1_r0_ops),
-            };
-            let mut r0_rules = BTreeMap::new();
-            r0_rules.insert("inner_exec".to_owned(), fail_epoch0());
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "inner_exec".to_owned()));
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // outer settles while inner_exec is gated!
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "inner_exec".to_owned(),
-                },
-                ScheduleOp::PollRun { run: 0 }, // inner fails -> Held (order(outer) < order(inner))
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "inner_exec")),
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 holds outer behind 300s sleep
+                ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::DeployVersion { version: 1 },
                 ScheduleOp::ResumeLatest { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // r0 MUST queue on outer WITHOUT acquiring inner!
-                ScheduleOp::AssertPoolHeld {
-                    run: 1,
-                    pool: outer,
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::AdvanceNextTimer,
+                ScheduleOp::PollAll {
+                    reverse: reverse_poll,
                 },
-                ScheduleOp::AssertPoolAbsentForRun {
-                    run: 0,
-                    pool: inner,
-                },
-                ScheduleOp::Witness(BugClass::R61ReacquireEnclosingOuterFirst),
-                ScheduleOp::Advance { secs: 300 },
-                ScheduleOp::PollAll { reverse: false },
             ];
             Scenario {
                 seed,
                 suite: "unawaited_and_reacquisition",
-                versions: vec![v0, v1],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: r0_rules,
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
-                initial_gates,
+                versions: vec![mk_v("v0", v0_r0), mk_v("v1", v1_r0)],
+                runs: run_plans(
+                    2,
+                    [(
+                        0,
+                        BTreeMap::from([("inner_exec".to_owned(), fail_epoch(0))]),
+                    )],
+                ),
+                initial_gates: BTreeSet::from([GateKey::new(0, "inner_exec")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::from([BugClass::R61ReacquireEnclosingOuterFirst]),
             }
         }
     }
 }
 
-fn suite_unawaited_and_reacquisition() -> Vec<Scenario> {
-    let mut rng = Rng(0x8750_0002);
-    (0..24)
-        .map(|i| gen_unawaited_and_reacquisition_scenario(rng.derive(), i))
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Suite 3: Workflow Upgrades & Concurrency Transitions
-//          (B4/R2-1b, B4/R2-1c, R6-2 held/waiting reacquire & 3-version upgrades)
-// ---------------------------------------------------------------------------
-
-fn gen_upgrade_and_concurrency_scenario(seed: u64, variant: usize) -> Scenario {
+/// Suite 3: Parameterized generator over workflow upgrades & concurrency transitions
+/// (dropped held Pools across crash/repin, uncapped -> concurrency-capped AB-BA avoidance,
+/// concurrency cap changes, and 3-version reacquisition upgrades).
+fn gen_upgrade_and_concurrency_scenario(seed: u64, bucket: usize) -> Scenario {
     let mut rng = Rng(seed);
-    match variant % 4 {
-        // 0: B4/R2-1b — dropped held Pool released via `upgrade` or `RepinAfterCrash`
-        //    (simulating crash right after `Loaded::begin` switched version), unblocking peer
-        //    while upgraded Run sleeps!
+    match bucket % 4 {
+        // 0: Dropped held Pool on `Upgrade+Restart` or `RepinAfterCrash` (post-`Loaded::begin`).
         0 => {
             let pool = rng.pick(&[PoolId::P0, PoolId::P1]);
-            let use_repin_after_crash = rng.chance(2, 3);
-            let mut v0_roles = BTreeMap::new();
-            v0_roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![Op::Within {
-                        pool,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: true,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![seen_step("a"), seen_step("b")],
-                    }],
-                    on_end: None,
-                },
+            let use_repin = rng.chance(2, 3);
+            let conc = rng.pick(&[None, Some(2)]);
+            let v0 = WorkflowVersion::new(
+                "v0",
+                conc,
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram::body_only(vec![within_clock(
+                            pool,
+                            ClockHooks {
+                                on_enter: true,
+                                ..ClockHooks::default()
+                            },
+                            vec![seen_step("a"), seen_step("b")],
+                        )]),
+                    ),
+                    ("r1".to_owned(), pool_waiter_role(pool)),
+                ],
             );
-            v0_roles.insert("r1".to_owned(), pool_waiter_role(pool));
-
-            let mut v1_roles = BTreeMap::new();
-            v1_roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![
-                        seen_step("a"),
-                        Op::Sleep {
-                            name: "v1_nap".to_owned(),
-                            duration_secs: 3600,
-                            mode: AwaitMode::Awaited,
-                        },
-                    ],
-                    on_end: None,
-                },
+            let v1 = WorkflowVersion::new(
+                "v1",
+                conc,
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram::body_only(vec![seen_step("a"), sleep_op("v1_nap", 3600)]),
+                    ),
+                    ("r1".to_owned(), pool_waiter_role(pool)),
+                ],
             );
-            v1_roles.insert("r1".to_owned(), pool_waiter_role(pool));
-
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "b".to_owned()));
             let mut ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // r0 holds pool & parks in step b
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 queues behind r0 on pool
-                ScheduleOp::AssertPoolHeld { run: 0, pool },
+                ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::DeployVersion { version: 1 },
             ];
-            if use_repin_after_crash {
+            if use_repin {
                 ops.push(ScheduleOp::RepinAfterCrash { run: 0, version: 1 });
             } else {
                 ops.push(ScheduleOp::Upgrade { run: 0 });
                 ops.push(ScheduleOp::Restart {
-                    reverse_reattach: false,
+                    reverse_reattach: rng.chance(1, 2),
                 });
             }
-            ops.push(ScheduleOp::PollRun { run: 0 }); // r0 replays a, drops pool, enters 1h sleep
-            ops.push(ScheduleOp::AssertPoolNotHeld { run: 0, pool });
-            ops.push(ScheduleOp::PollRun { run: 1 }); // r1 acquires pool & completes immediately!
-            ops.push(ScheduleOp::Witness(
-                BugClass::B4R21DroppedHeldPoolAfterCrash,
-            ));
-
+            ops.push(ScheduleOp::PollRun { run: 0 });
+            ops.push(ScheduleOp::PollRun { run: 1 });
             Scenario {
                 seed,
                 suite: "upgrade_and_concurrency",
-                versions: vec![
-                    WorkflowVersion {
-                        tag: "v0".to_owned(),
-                        concurrency: None,
-                        resume_after_secs: vec![],
-                        roles: v0_roles,
-                    },
-                    WorkflowVersion {
-                        tag: "v1".to_owned(),
-                        concurrency: None,
-                        resume_after_secs: vec![],
-                        roles: v1_roles,
-                    },
-                ],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
-                initial_gates,
+                versions: vec![v0, v1],
+                runs: run_plans(2, []),
+                initial_gates: BTreeSet::from([GateKey::new(0, "b")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: false,
-                bug_classes: BTreeSet::from([BugClass::B4R21DroppedHeldPoolAfterCrash]),
             }
         }
-        // 1: B4/R2-1c — uncapped Pool holder upgraded to concurrency-capped version while a peer
-        //    holds the concurrency cap and queues on the same Pool (AB-BA avoidance!).
+        // 1: Uncapped Pool holder upgraded to `concurrency: 1|2` while peers hold concurrency and
+        //    queue on the same Pool.
         1 => {
             let pool = rng.pick(&[PoolId::P0, PoolId::P1]);
             let cap = rng.pick(&[1, 1, 2]);
-            let body_ops = vec![Op::Within {
-                pool,
-                mode: AwaitMode::Awaited,
-                record_clock_title: true,
-                after_clock_title: false,
-                catch_clock_title: false,
-                body: vec![seen_step("a"), seen_step("b")],
-            }];
-            let mk_roles = |count: usize| {
-                let mut roles = BTreeMap::new();
-                for i in 0..count {
-                    roles.insert(
-                        format!("r{i}"),
-                        RoleProgram {
-                            body: body_ops.clone(),
-                            on_end: None,
-                        },
-                    );
-                }
-                roles
-            };
             let run_count = (cap as usize) + 1;
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "a".to_owned()));
+            let body = vec![within_clock(
+                pool,
+                ClockHooks {
+                    on_enter: true,
+                    ..ClockHooks::default()
+                },
+                vec![seen_step("a"), seen_step("b")],
+            )];
+            let mk_roles = || {
+                (0..run_count)
+                    .map(|i| (format!("r{i}"), RoleProgram::body_only(body.clone())))
+                    .collect::<Vec<_>>()
+            };
             let mut ops = vec![
-                ScheduleOp::StartRun { run: 0 }, // uncapped v0
-                ScheduleOp::PollRun { run: 0 },  // holds pool, parked in step a
-                ScheduleOp::AssertPoolHeld { run: 0, pool },
-                ScheduleOp::DeployVersion { version: 1 }, // concurrency: cap
+                ScheduleOp::StartRun { run: 0 },
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::DeployVersion { version: 1 },
             ];
             for r in 1..run_count {
-                ops.push(ScheduleOp::StartRun { run: r }); // acquires concurrency slots, queues on pool
+                ops.push(ScheduleOp::StartRun { run: r });
                 ops.push(ScheduleOp::PollRun { run: r });
             }
             ops.push(ScheduleOp::Upgrade { run: 0 });
-            ops.push(ScheduleOp::ReleaseExec {
-                run: 0,
-                tag: "a".to_owned(),
-            });
-            ops.push(ScheduleOp::PollRun { run: 0 }); // reloads onto v1, queues for concurrency, releases pool!
-            ops.push(ScheduleOp::AssertPoolNotHeld { run: 0, pool });
-            ops.push(ScheduleOp::Witness(
-                BugClass::B4R21UncappedToConcurrencyUpgrade,
-            ));
+            ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "a")));
+            ops.push(ScheduleOp::PollRun { run: 0 });
             ops.push(ScheduleOp::PollAll {
                 reverse: rng.chance(1, 2),
             });
@@ -4089,125 +4264,78 @@ fn gen_upgrade_and_concurrency_scenario(seed: u64, variant: usize) -> Scenario {
                 seed,
                 suite: "upgrade_and_concurrency",
                 versions: vec![
-                    WorkflowVersion {
-                        tag: "v0".to_owned(),
-                        concurrency: None,
-                        resume_after_secs: vec![],
-                        roles: mk_roles(run_count),
-                    },
-                    WorkflowVersion {
-                        tag: "v1".to_owned(),
-                        concurrency: Some(cap),
-                        resume_after_secs: vec![],
-                        roles: mk_roles(run_count),
-                    },
+                    WorkflowVersion::new("v0", None, vec![], mk_roles()),
+                    WorkflowVersion::new("v1", Some(cap), vec![], mk_roles()),
                 ],
-                runs: (0..run_count)
-                    .map(|i| RunPlan {
-                        id: format!("r{i}"),
-                        role: format!("r{i}"),
-                        exec_rules: BTreeMap::new(),
-                    })
-                    .collect(),
-                initial_gates,
+                runs: run_plans(run_count, []),
+                initial_gates: BTreeSet::from([GateKey::new(0, "a")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: false,
-                bug_classes: BTreeSet::from([BugClass::B4R21UncappedToConcurrencyUpgrade]),
             }
         }
-        // 2: Concurrency-waiting Run upgraded to uncapped or higher-cap version (waking queued peers).
+        // 2: Concurrency-waiting Run upgraded to uncapped or higher cap (`1 -> 2`).
         2 => {
-            let raise_to_uncapped = rng.chance(1, 2);
-            let pool = PoolId::P0;
+            let to_uncapped = rng.chance(1, 2);
+            let pool = rng.pick(&[PoolId::P0, PoolId::P2]);
             let mk_roles = || {
-                let mut roles = BTreeMap::new();
-                for i in 0..3 {
-                    roles.insert(
-                        format!("r{i}"),
-                        RoleProgram {
-                            body: vec![Op::Within {
-                                pool,
-                                mode: AwaitMode::Awaited,
-                                record_clock_title: false,
-                                after_clock_title: false,
-                                catch_clock_title: false,
-                                body: vec![seen_step("work")],
-                            }],
-                            on_end: None,
-                        },
-                    );
-                }
-                roles
+                (0..3)
+                    .map(|i| {
+                        (
+                            format!("r{i}"),
+                            RoleProgram::body_only(vec![within_op(pool, vec![seen_step("work")])]),
+                        )
+                    })
+                    .collect::<Vec<_>>()
             };
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "work".to_owned()));
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // holds concurrency:1 & pool
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // waiting on concurrency:1
+                ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::DeployVersion { version: 1 },
-                ScheduleOp::StartRun { run: 2 }, // starts on v1 (higher cap / uncapped)
+                ScheduleOp::StartRun { run: 2 },
                 ScheduleOp::Upgrade { run: 1 },
                 ScheduleOp::Restart {
                     reverse_reattach: rng.chance(1, 2),
                 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "work".to_owned(),
-                },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "work")),
                 ScheduleOp::PollAll { reverse: false },
             ];
             Scenario {
                 seed,
                 suite: "upgrade_and_concurrency",
                 versions: vec![
-                    WorkflowVersion {
-                        tag: "v0".to_owned(),
-                        concurrency: Some(1),
-                        resume_after_secs: vec![],
-                        roles: mk_roles(),
-                    },
-                    WorkflowVersion {
-                        tag: "v1".to_owned(),
-                        concurrency: if raise_to_uncapped { None } else { Some(2) },
-                        resume_after_secs: vec![],
-                        roles: mk_roles(),
-                    },
+                    WorkflowVersion::new("v0", Some(1), vec![], mk_roles()),
+                    WorkflowVersion::new(
+                        "v1",
+                        if to_uncapped { None } else { Some(2) },
+                        vec![],
+                        mk_roles(),
+                    ),
                 ],
-                runs: (0..3)
-                    .map(|i| RunPlan {
-                        id: format!("r{i}"),
-                        role: format!("r{i}"),
-                        exec_rules: BTreeMap::new(),
-                    })
-                    .collect(),
-                initial_gates,
+                runs: run_plans(3, []),
+                initial_gates: BTreeSet::from([GateKey::new(0, "work")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: false,
-                bug_classes: BTreeSet::new(),
             }
         }
-        // 3: R6-2 — 3-version upgrade (`v0 -> v1 -> v2`): crash while holding a reacquired settled
-        //    Pool (`Held { reacquiring: true }`) beside a higher-order settled sibling, then
-        //    upgrade to `v2` that either removes the added step (restoring original settled.order!)
-        //    or drops the Pool completely!
+        // 3: 3-version (`v0 -> v1 -> v2`) crash while holding a reacquired settled Pool beside a
+        //    higher-order sibling, then removing the added step or dropping the Pool in `v2`.
         _ => {
-            let pool = PoolId::P0;
+            let pool = rng.pick(&[PoolId::P0, PoolId::P1]);
             let drop_in_v2 = rng.chance(1, 2);
             let mk_v = |tag: &str, within_body: Option<Vec<Op>>, tail_throw: bool| {
-                let mut roles = BTreeMap::new();
                 let left = match within_body {
-                    Some(inner) => vec![Op::Within {
+                    Some(inner) => vec![within_clock(
                         pool,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: false,
-                        after_clock_title: true,
-                        catch_clock_title: false,
-                        body: inner,
-                    }],
+                        ClockHooks {
+                            on_exit: true,
+                            ..ClockHooks::default()
+                        },
+                        inner,
+                    )],
                     None => vec![seen_step("a")],
                 };
                 let mut r0_body = vec![Op::Parallel {
@@ -4216,20 +4344,15 @@ fn gen_upgrade_and_concurrency_scenario(seed: u64, variant: usize) -> Scenario {
                 if tail_throw {
                     r0_body.push(Op::Throw("boom after".to_owned()));
                 }
-                roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: r0_body,
-                        on_end: None,
-                    },
-                );
-                roles.insert("r1".to_owned(), pool_waiter_role(pool));
-                WorkflowVersion {
-                    tag: tag.to_owned(),
-                    concurrency: None,
-                    resume_after_secs: vec![],
-                    roles,
-                }
+                WorkflowVersion::new(
+                    tag,
+                    None,
+                    vec![],
+                    [
+                        ("r0".to_owned(), RoleProgram::body_only(r0_body)),
+                        ("r1".to_owned(), pool_waiter_role(pool)),
+                    ],
+                )
             };
             let v0 = mk_v("v0", Some(vec![seen_step("a")]), true);
             let v1 = mk_v("v1", Some(vec![seen_step("a"), seen_step("b")]), false);
@@ -4238,280 +4361,169 @@ fn gen_upgrade_and_concurrency_scenario(seed: u64, variant: usize) -> Scenario {
             } else {
                 mk_v("v2", Some(vec![seen_step("a")]), false)
             };
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "late_sib".to_owned()));
-            initial_gates.insert((0, "b".to_owned()));
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // outer settles before late_sib!
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "late_sib".to_owned(),
-                },
-                ScheduleOp::PollRun { run: 0 }, // r0 Held with outer.order < late_sib.order
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "late_sib")),
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::DeployVersion { version: 1 },
                 ScheduleOp::ResumeLatest { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // r0 reacquires & holds pool while parked in b
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 queues behind r0 on pool
-                ScheduleOp::AssertPoolHeld { run: 0, pool },
+                ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::Restart {
-                    reverse_reattach: false,
+                    reverse_reattach: rng.chance(1, 2),
                 },
                 ScheduleOp::Advance { secs: 300 },
                 ScheduleOp::DeployVersion { version: 2 },
                 ScheduleOp::Upgrade { run: 0 },
                 ScheduleOp::PollAll { reverse: true },
-                ScheduleOp::Witness(BugClass::R62ReacquiringPoolReplayOrder),
             ];
             Scenario {
                 seed,
                 suite: "upgrade_and_concurrency",
                 versions: vec![v0, v1, v2],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
-                initial_gates,
+                runs: run_plans(2, []),
+                initial_gates: BTreeSet::from([GateKey::new(0, "late_sib"), GateKey::new(0, "b")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: false,
-                bug_classes: BTreeSet::from([BugClass::R62ReacquiringPoolReplayOrder]),
             }
         }
     }
 }
 
-fn suite_upgrade_and_concurrency() -> Vec<Scenario> {
-    let mut rng = Rng(0x8750_0003);
-    (0..24)
-        .map(|i| gen_upgrade_and_concurrency_scenario(rng.derive(), i))
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Suite 4: `onEnd` Direct Host Calls, Pools, Concurrency, and Cancellations (R3-1)
-// ---------------------------------------------------------------------------
-
-fn gen_on_end_direct_host_call_scenario(seed: u64, variant: usize) -> Scenario {
+/// Suite 4: Parameterized generator over `onEnd` direct host calls + held Pools across restarts
+/// (R3-1), cancellations into `onEnd` under `concurrency`, and `Waiting -> Running` `onEnd` upgrades.
+fn gen_on_end_scenario(seed: u64, bucket: usize) -> Scenario {
     let mut rng = Rng(seed);
-    match variant % 3 {
-        // 0: R3-1 — restart while direct `onEnd` host call (Store + exec) stays in flight ahead
-        //    of a held `within` Pool (with a queued peer): Pool must NOT be released early!
+    match bucket % 3 {
+        // 0: R3-1 — restart while direct `onEnd` exec (+ Store) stays gated ahead of a held Pool
+        //    with a queued peer, both keeping and dropping the Pool on upgrade.
         0 => {
             let pool = rng.pick(&[PoolId::P0, PoolId::P1]);
             let drop_on_v1 = rng.chance(1, 2);
-            let mut v0_roles = BTreeMap::new();
-            v0_roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![],
-                    on_end: Some(vec![
-                        Op::DirectExec {
-                            tag: "prep".to_owned(),
-                            store_key: Some("r31/r0/marker".to_owned()),
-                        },
-                        Op::Parallel {
-                            branches: vec![
-                                vec![Op::Within {
-                                    pool,
-                                    mode: AwaitMode::Awaited,
-                                    record_clock_title: true,
-                                    after_clock_title: false,
-                                    catch_clock_title: false,
-                                    body: vec![seen_step("s")],
-                                }],
-                                vec![seen_step("fast")],
-                            ],
-                        },
-                    ]),
-                },
-            );
-            v0_roles.insert(
-                "r1".to_owned(),
-                RoleProgram {
-                    body: vec![],
-                    on_end: Some(vec![Op::Within {
-                        pool,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: false,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![simple_step("r1_s")],
-                    }]),
-                },
-            );
-
-            let mut versions = vec![WorkflowVersion {
-                tag: "v0".to_owned(),
-                concurrency: rng.pick(&[None, Some(2)]),
-                resume_after_secs: vec![],
-                roles: v0_roles,
-            }];
-
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "s".to_owned()));
-            let mut ops = vec![
-                ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // prep runs, fast settles, pool held, s parked
-                ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 queues behind r0 on pool
-                ScheduleOp::AssertPoolHeld { run: 0, pool },
-            ];
-
-            if drop_on_v1 {
-                let mut v1_roles = BTreeMap::new();
-                v1_roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![],
-                        on_end: Some(vec![
-                            Op::DirectExec {
-                                tag: "prep".to_owned(),
-                                store_key: None,
-                            },
-                            Op::Sleep {
-                                name: "v1_wait".to_owned(),
-                                duration_secs: 3600,
-                                mode: AwaitMode::Awaited,
+            let conc = rng.pick(&[None, Some(2)]);
+            let v0 = WorkflowVersion::new(
+                "v0",
+                conc,
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram::on_end_only(vec![
+                            direct_exec("prep", Some("r31/r0/marker".to_owned())),
+                            Op::Parallel {
+                                branches: vec![
+                                    vec![within_clock(
+                                        pool,
+                                        ClockHooks {
+                                            on_enter: true,
+                                            ..ClockHooks::default()
+                                        },
+                                        vec![seen_step("s")],
+                                    )],
+                                    vec![seen_step("fast")],
+                                ],
                             },
                         ]),
-                    },
-                );
-                v1_roles.insert(
-                    "r1".to_owned(),
-                    RoleProgram {
-                        body: vec![],
-                        on_end: Some(vec![Op::Within {
-                            pool,
-                            mode: AwaitMode::Awaited,
-                            record_clock_title: false,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![simple_step("r1_s")],
-                        }]),
-                    },
-                );
-                versions.push(WorkflowVersion {
-                    tag: "v1".to_owned(),
-                    concurrency: versions[0].concurrency,
-                    resume_after_secs: vec![],
-                    roles: v1_roles,
-                });
-                ops.push(ScheduleOp::GateExec {
-                    run: 0,
-                    tag: "prep".to_owned(),
-                });
-                ops.push(ScheduleOp::DeployVersion { version: 1 });
-                ops.push(ScheduleOp::RepinAfterCrash { run: 0, version: 1 });
-                ops.push(ScheduleOp::PollAll { reverse: true });
-                // While direct `prep` is in flight, pool is still held; once `prep` completes,
-                // dropped pool is released and r1 completes before r0's 1h sleep!
-                ops.push(ScheduleOp::AssertPoolHeld { run: 0, pool });
-                ops.push(ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "prep".to_owned(),
-                });
-                ops.push(ScheduleOp::PollRun { run: 0 });
-                ops.push(ScheduleOp::AssertPoolNotHeld { run: 0, pool });
-                ops.push(ScheduleOp::PollRun { run: 1 });
-                ops.push(ScheduleOp::Witness(
-                    BugClass::R31OnEndDirectHostCallHeldPool,
+                    ),
+                    (
+                        "r1".to_owned(),
+                        RoleProgram::on_end_only(vec![within_op(pool, vec![step_op("r1_s")])]),
+                    ),
+                ],
+            );
+            let mut versions = vec![v0];
+            let mut ops = vec![
+                ScheduleOp::StartRun { run: 0 },
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::StartRun { run: 1 },
+                ScheduleOp::PollRun { run: 1 },
+                ScheduleOp::GateExec(GateKey::new(0, "prep")),
+            ];
+            if drop_on_v1 {
+                versions.push(WorkflowVersion::new(
+                    "v1",
+                    conc,
+                    vec![],
+                    [
+                        (
+                            "r0".to_owned(),
+                            RoleProgram::on_end_only(vec![
+                                direct_exec("prep", None),
+                                sleep_op("v1_wait", 3600),
+                            ]),
+                        ),
+                        (
+                            "r1".to_owned(),
+                            RoleProgram::on_end_only(vec![within_op(pool, vec![step_op("r1_s")])]),
+                        ),
+                    ],
                 ));
+                ops.extend([
+                    ScheduleOp::DeployVersion { version: 1 },
+                    ScheduleOp::RepinAfterCrash { run: 0, version: 1 },
+                    ScheduleOp::PollAll { reverse: true },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "prep")),
+                    ScheduleOp::PollRun { run: 0 },
+                    ScheduleOp::PollRun { run: 1 },
+                ]);
             } else {
-                ops.push(ScheduleOp::GateExec {
-                    run: 0,
-                    tag: "prep".to_owned(),
-                });
-                ops.push(ScheduleOp::Advance { secs: 120 });
-                ops.push(ScheduleOp::Restart {
-                    reverse_reattach: true,
-                });
-                // Polling r1 while r0's direct `prep` is in flight MUST NOT drop r0's held Pool!
-                ops.push(ScheduleOp::PollRun { run: 1 });
-                ops.push(ScheduleOp::AssertPoolHeld { run: 0, pool });
-                ops.push(ScheduleOp::Witness(
-                    BugClass::R31OnEndDirectHostCallHeldPool,
-                ));
-                ops.push(ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "prep".to_owned(),
-                });
-                ops.push(ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "s".to_owned(),
-                });
-                ops.push(ScheduleOp::PollAll { reverse: false });
+                ops.extend([
+                    ScheduleOp::Advance {
+                        secs: rng.pick(&[60, 180]),
+                    },
+                    ScheduleOp::Restart {
+                        reverse_reattach: true,
+                    },
+                    ScheduleOp::PollRun { run: 1 },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "prep")),
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "s")),
+                    ScheduleOp::PollAll { reverse: false },
+                ]);
             }
-
             Scenario {
                 seed,
                 suite: "on_end_direct_host_calls",
                 versions,
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
-                initial_gates,
+                runs: run_plans(2, []),
+                initial_gates: BTreeSet::from([GateKey::new(0, "s")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: false,
-                bug_classes: BTreeSet::from([BugClass::R31OnEndDirectHostCallHeldPool]),
             }
         }
-        // 1: Cancel during body holding a Pool -> triggers `onEnd` with direct host call + Pool
-        //    under Workflow `concurrency` cap!
+        // 1: Cancel during body holding a Pool -> runs `onEnd` direct host call + Pool under
+        //    Workflow `concurrency` cap.
         1 => {
             let cap = rng.pick(&[Some(1), Some(2)]);
-            let mut roles = BTreeMap::new();
-            for i in 0..3 {
-                roles.insert(
-                    format!("r{i}"),
-                    RoleProgram {
-                        body: vec![Op::Within {
-                            pool: PoolId::P0,
-                            mode: AwaitMode::Awaited,
-                            record_clock_title: true,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![seen_step("body_work")],
-                        }],
-                        on_end: Some(vec![
-                            Op::DirectExec {
-                                tag: "cleanup_direct".to_owned(),
-                                store_key: Some(format!("cancel/r{i}")),
-                            },
-                            Op::Within {
-                                pool: PoolId::P2,
-                                mode: AwaitMode::Awaited,
-                                record_clock_title: false,
-                                after_clock_title: false,
-                                catch_clock_title: false,
-                                body: vec![simple_step("cleanup_step")],
-                            },
-                        ]),
-                    },
-                );
-            }
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "body_work".to_owned()));
-            initial_gates.insert((0, "cleanup_direct".to_owned()));
+            let body_pool = rng.pick(&[PoolId::P0, PoolId::P1]);
+            let cleanup_pool = rng.pick(&[PoolId::P2, PoolId::P3]);
+            let v0 = WorkflowVersion::new(
+                "v0",
+                cap,
+                vec![],
+                (0..3).map(|i| {
+                    (
+                        format!("r{i}"),
+                        RoleProgram {
+                            body: vec![within_clock(
+                                body_pool,
+                                ClockHooks {
+                                    on_enter: true,
+                                    ..ClockHooks::default()
+                                },
+                                vec![seen_step("body_work")],
+                            )],
+                            on_end: Some(vec![
+                                direct_exec("cleanup_direct", Some(format!("cancel/r{i}"))),
+                                within_op(cleanup_pool, vec![step_op("cleanup_step")]),
+                            ]),
+                        },
+                    )
+                }),
+            );
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
@@ -4523,8 +4535,6 @@ fn gen_on_end_direct_host_call_scenario(seed: u64, variant: usize) -> Scenario {
                     run: 0,
                     reason: "user cancel".to_owned(),
                 },
-                // Drive the cancelled Run once before polling Pool waiters to stay clear of
-                // `KnownDefect::CancelReleasesHeldPoolBeforeStop`.
                 ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::PollAll {
                     reverse: rng.chance(1, 2),
@@ -4532,770 +4542,511 @@ fn gen_on_end_direct_host_call_scenario(seed: u64, variant: usize) -> Scenario {
                 ScheduleOp::Restart {
                     reverse_reattach: rng.chance(1, 2),
                 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "cleanup_direct".to_owned(),
-                },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "cleanup_direct")),
                 ScheduleOp::PollAll { reverse: false },
             ];
             Scenario {
                 seed,
                 suite: "on_end_direct_host_calls",
-                versions: vec![WorkflowVersion {
-                    tag: "v0".to_owned(),
-                    concurrency: cap,
-                    resume_after_secs: vec![],
-                    roles,
-                }],
-                runs: (0..3)
-                    .map(|i| RunPlan {
-                        id: format!("r{i}"),
-                        role: format!("r{i}"),
-                        exec_rules: BTreeMap::new(),
-                    })
-                    .collect(),
-                initial_gates,
+                versions: vec![v0],
+                runs: run_plans(3, []),
+                initial_gates: BTreeSet::from([
+                    GateKey::new(0, "body_work"),
+                    GateKey::new(0, "cleanup_direct"),
+                ]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::new(),
             }
         }
-        // 2: Resumed `onEnd` respecting Workflow `concurrency: 1` and upgrading Waiting `onEnd` to
-        //    a direct host call.
+        // 2: Upgrading a Waiting `onEnd` to a direct host call OR resuming a paused `onEnd` under
+        //    Workflow `concurrency: 1`.
         _ => {
-            let mut v0_roles = BTreeMap::new();
-            v0_roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![Op::Within {
-                        pool: PoolId::P0,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: false,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![Op::Sleep {
-                            name: "hold".to_owned(),
-                            duration_secs: 180,
-                            mode: AwaitMode::Awaited,
-                        }],
-                    }],
-                    on_end: Some(vec![]),
-                },
+            let pool = rng.pick(&[PoolId::P0, PoolId::P1]);
+            let hold_secs = rng.pick(&[120, 180]);
+            let v0 = WorkflowVersion::new(
+                "v0",
+                Some(2),
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram {
+                            body: vec![within_op(pool, vec![sleep_op("hold", hold_secs)])],
+                            on_end: Some(vec![]),
+                        },
+                    ),
+                    (
+                        "r1".to_owned(),
+                        RoleProgram::on_end_only(vec![within_op(
+                            pool,
+                            vec![direct_exec("v0_clean", None)],
+                        )]),
+                    ),
+                ],
             );
-            v0_roles.insert(
-                "r1".to_owned(),
-                RoleProgram {
-                    body: vec![],
-                    on_end: Some(vec![Op::Within {
-                        pool: PoolId::P0,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: false,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![Op::DirectExec {
-                            tag: "v0_clean".to_owned(),
-                            store_key: None,
-                        }],
-                    }]),
-                },
+            let v1 = WorkflowVersion::new(
+                "v1",
+                Some(2),
+                vec![],
+                [
+                    ("r0".to_owned(), v0.roles["r0"].clone()),
+                    (
+                        "r1".to_owned(),
+                        RoleProgram::on_end_only(vec![direct_exec(
+                            "direct_clean",
+                            Some("oe/r1/direct".to_owned()),
+                        )]),
+                    ),
+                ],
             );
-            let mut v1_roles = BTreeMap::new();
-            v1_roles.insert("r0".to_owned(), v0_roles["r0"].clone());
-            v1_roles.insert(
-                "r1".to_owned(),
-                RoleProgram {
-                    body: vec![],
-                    on_end: Some(vec![Op::DirectExec {
-                        tag: "direct_clean".to_owned(),
-                        store_key: Some("oe/r1/direct".to_owned()),
-                    }]),
-                },
-            );
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((1, "direct_clean".to_owned()));
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 waiting on P0 inside onEnd
+                ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::DeployVersion { version: 1 },
                 ScheduleOp::Upgrade { run: 1 },
-                ScheduleOp::Advance { secs: 180 },
-                ScheduleOp::PollRun { run: 0 }, // r0 releases P0
-                ScheduleOp::PollRun { run: 1 }, // r1 upgrades to v1 & runs direct_clean
+                ScheduleOp::Advance {
+                    secs: hold_secs as u64,
+                },
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::Restart {
-                    reverse_reattach: false,
+                    reverse_reattach: rng.chance(1, 2),
                 },
-                ScheduleOp::ReleaseExec {
-                    run: 1,
-                    tag: "direct_clean".to_owned(),
-                },
+                ScheduleOp::ReleaseExec(GateKey::new(1, "direct_clean")),
                 ScheduleOp::PollAll { reverse: false },
             ];
             Scenario {
                 seed,
                 suite: "on_end_direct_host_calls",
-                versions: vec![
-                    WorkflowVersion {
-                        tag: "v0".to_owned(),
-                        concurrency: Some(2),
-                        resume_after_secs: vec![],
-                        roles: v0_roles,
-                    },
-                    WorkflowVersion {
-                        tag: "v1".to_owned(),
-                        concurrency: Some(2),
-                        resume_after_secs: vec![],
-                        roles: v1_roles,
-                    },
-                ],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
-                initial_gates,
+                versions: vec![v0, v1],
+                runs: run_plans(2, []),
+                initial_gates: BTreeSet::from([GateKey::new(1, "direct_clean")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::new(),
             }
         }
     }
 }
 
-fn suite_on_end_direct_host_calls() -> Vec<Scenario> {
-    let mut rng = Rng(0x8750_0004);
-    (0..18)
-        .map(|i| gen_on_end_direct_host_call_scenario(rng.derive(), i))
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Suite 5: Nested / Post-Higher-Order Retried Pools & Reacquiring Pool Replay
-//          Order (R2-3, R6-2)
-// ---------------------------------------------------------------------------
-
-fn gen_retried_pool_order_scenario(seed: u64, variant: usize) -> Scenario {
+/// Suite 5: Parameterized generator over nested / post-higher-order retried Pools (R2-3) and
+/// reacquiring Pool replay order / outcome transitions (R6-2), always verified against true
+/// uninterrupted baselines!
+fn gen_retried_pool_order_scenario(seed: u64, bucket: usize) -> Scenario {
     let mut rng = Rng(seed);
-    match variant % 5 {
+    let advance_secs = rng.pick(&[30, 60, 120]);
+    match bucket % 5 {
         // 0: R2-3a — nested retried `within(inner)` beside settled sibling inside `within(outer)`
-        //    that waited behind a holder on resume, then crashed & restarted.
+        //    that waited behind a holder on resume, followed by crash/restart.
         0 => {
-            let outer = PoolId::P0;
-            let inner = PoolId::P1;
-            let mut roles = BTreeMap::new();
-            roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![Op::Within {
-                        pool: outer,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: false,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![Op::Parallel {
-                            branches: vec![
-                                vec![Op::Within {
-                                    pool: inner,
-                                    mode: AwaitMode::Awaited,
-                                    record_clock_title: true,
-                                    after_clock_title: false,
-                                    catch_clock_title: false,
-                                    body: vec![seen_step("slow")],
-                                }],
-                                vec![seen_step("fast")],
-                            ],
-                        }],
-                    }],
-                    on_end: None,
-                },
+            let (outer, inner) = rng.pick(&[(PoolId::P0, PoolId::P1), (PoolId::P0, PoolId::P2)]);
+            let v0 = WorkflowVersion::new(
+                "v0",
+                None,
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram::body_only(vec![within_op(
+                            outer,
+                            vec![Op::Parallel {
+                                branches: vec![
+                                    vec![within_clock(
+                                        inner,
+                                        ClockHooks {
+                                            on_enter: true,
+                                            ..ClockHooks::default()
+                                        },
+                                        vec![seen_step("slow")],
+                                    )],
+                                    vec![seen_step("fast")],
+                                ],
+                            }],
+                        )]),
+                    ),
+                    ("r1".to_owned(), pool_holder_role(outer, 180, None)),
+                ],
             );
-            roles.insert("r1".to_owned(), pool_holder_role(outer, 180, None));
-            let mut r0_rules = BTreeMap::new();
-            r0_rules.insert("slow".to_owned(), fail_epoch0());
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // outer=0, inner=1, fast=2, slow fails -> Held
-                ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 holds outer
-                ScheduleOp::GateExec {
-                    run: 0,
-                    tag: "slow".to_owned(),
-                },
-                ScheduleOp::Resume { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // r0 waits on outer
-                ScheduleOp::Advance { secs: 180 },
-                ScheduleOp::PollAll { reverse: false }, // outer gets higher entered_order, inner preserves 1!
-                ScheduleOp::Restart {
-                    reverse_reattach: false,
-                },
-                ScheduleOp::Advance { secs: 60 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "slow".to_owned(),
-                },
                 ScheduleOp::PollRun { run: 0 },
-                ScheduleOp::Witness(BugClass::R23NestedPostHigherOrderRetriedPool),
+                ScheduleOp::StartRun { run: 1 },
+                ScheduleOp::PollRun { run: 1 },
+                ScheduleOp::GateExec(GateKey::new(0, "slow")),
+                ScheduleOp::Resume { run: 0 },
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::Advance { secs: 180 },
+                ScheduleOp::PollAll { reverse: false },
+                ScheduleOp::Restart {
+                    reverse_reattach: rng.chance(1, 2),
+                },
+                ScheduleOp::Advance { secs: advance_secs },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "slow")),
+                ScheduleOp::PollRun { run: 0 },
             ];
             Scenario {
                 seed,
                 suite: "nested_retried_pool_order",
-                versions: vec![WorkflowVersion {
-                    tag: "v0".to_owned(),
-                    concurrency: None,
-                    resume_after_secs: vec![],
-                    roles,
-                }],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: r0_rules,
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
+                versions: vec![v0],
+                runs: run_plans(
+                    2,
+                    [(0, BTreeMap::from([("slow".to_owned(), fail_epoch(0))]))],
+                ),
                 initial_gates: BTreeSet::new(),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::from([BugClass::R23NestedPostHigherOrderRetriedPool]),
             }
         }
-        // 1: R2-3b — sequential higher-order `prep` step added via `resume_latest` before
-        //    `Promise.all([within(p), step(fast)])`, followed by multiple crash/restarts.
+        // 1: R2-3b — `resume_latest` prepends a higher-order `prep` step before
+        //    `Promise.all([within(p), step(fast)])`, surviving consecutive restarts.
         1 => {
-            let pool = rng.pick(&[PoolId::P0, PoolId::P2]);
+            let pool = rng.pick(&[PoolId::P0, PoolId::P1, PoolId::P2]);
             let par = Op::Parallel {
                 branches: vec![
-                    vec![Op::Within {
+                    vec![within_clock(
                         pool,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: true,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![seen_step("slow")],
-                    }],
+                        ClockHooks {
+                            on_enter: true,
+                            ..ClockHooks::default()
+                        },
+                        vec![seen_step("slow")],
+                    )],
                     vec![seen_step("fast")],
                 ],
             };
-            let v0 = WorkflowVersion {
-                tag: "v0".to_owned(),
-                concurrency: None,
-                resume_after_secs: vec![],
-                roles: BTreeMap::from([(
+            let v0 = WorkflowVersion::new(
+                "v0",
+                None,
+                vec![],
+                [("r0".to_owned(), RoleProgram::body_only(vec![par.clone()]))],
+            );
+            let v1 = WorkflowVersion::new(
+                "v1",
+                None,
+                vec![],
+                [(
                     "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![par.clone()],
-                        on_end: None,
-                    },
-                )]),
-            };
-            let v1 = WorkflowVersion {
-                tag: "v1".to_owned(),
-                concurrency: None,
-                resume_after_secs: vec![],
-                roles: BTreeMap::from([(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![seen_step("prep"), par],
-                        on_end: None,
-                    },
-                )]),
-            };
-            let mut r0_rules = BTreeMap::new();
-            r0_rules.insert("slow".to_owned(), fail_epoch0());
+                    RoleProgram::body_only(vec![seen_step("prep"), par]),
+                )],
+            );
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // Held
-                ScheduleOp::DeployVersion { version: 1 },
-                ScheduleOp::Advance { secs: 60 },
-                ScheduleOp::GateExec {
-                    run: 0,
-                    tag: "slow".to_owned(),
-                },
-                ScheduleOp::ResumeLatest { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // prep settles at high order, pool keeps entered_order 0
-                ScheduleOp::Restart {
-                    reverse_reattach: false,
-                },
-                ScheduleOp::Advance { secs: 60 },
-                ScheduleOp::Restart {
-                    reverse_reattach: false,
-                },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "slow".to_owned(),
-                },
                 ScheduleOp::PollRun { run: 0 },
-                ScheduleOp::Witness(BugClass::R23NestedPostHigherOrderRetriedPool),
+                ScheduleOp::DeployVersion { version: 1 },
+                ScheduleOp::Advance { secs: advance_secs },
+                ScheduleOp::GateExec(GateKey::new(0, "slow")),
+                ScheduleOp::ResumeLatest { run: 0 },
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::Restart {
+                    reverse_reattach: false,
+                },
+                ScheduleOp::Advance { secs: advance_secs },
+                ScheduleOp::Restart {
+                    reverse_reattach: false,
+                },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "slow")),
+                ScheduleOp::PollRun { run: 0 },
             ];
             Scenario {
                 seed,
                 suite: "nested_retried_pool_order",
                 versions: vec![v0, v1],
-                runs: vec![RunPlan {
-                    id: "r0".to_owned(),
-                    role: "r0".to_owned(),
-                    exec_rules: r0_rules,
-                }],
+                runs: run_plans(
+                    1,
+                    [(0, BTreeMap::from([("slow".to_owned(), fail_epoch(0))]))],
+                ),
                 initial_gates: BTreeSet::new(),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::from([BugClass::R23NestedPostHigherOrderRetriedPool]),
             }
         }
         // 2: R2-3c — live settlement of sibling `live` while retried `within(inner)` is blocked
-        //    waiting for `outer` to reacquire (per-call `seen_order`).
+        //    waiting on `outer` (per-call `seen_order`).
         2 => {
-            let outer = PoolId::P0;
-            let inner = PoolId::P1;
-            let mut roles = BTreeMap::new();
-            roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![
-                        Op::Parallel {
-                            branches: vec![
-                                vec![Op::Within {
-                                    pool: outer,
-                                    mode: AwaitMode::Awaited,
-                                    record_clock_title: false,
-                                    after_clock_title: false,
-                                    catch_clock_title: false,
-                                    body: vec![Op::Within {
-                                        pool: inner,
-                                        mode: AwaitMode::Caught,
-                                        record_clock_title: true,
-                                        after_clock_title: false,
-                                        catch_clock_title: false,
-                                        body: vec![seen_step("slow")],
-                                    }],
-                                }],
-                                vec![Op::Step {
-                                    name: "live".to_owned(),
-                                    kind: StepKind::Step,
-                                    retry: None,
-                                    mode: AwaitMode::Caught,
-                                    sets_seen: true,
-                                    store_write: None,
-                                    late_throw_on_marker: false,
-                                }],
-                            ],
-                        },
-                        Op::ThrowIfFlagUnset {
-                            flag_step: "slow".to_owned(),
-                            message: "unclear retry".to_owned(),
-                        },
-                    ],
-                    on_end: None,
-                },
+            let (outer, inner) = rng.pick(&[(PoolId::P0, PoolId::P1), (PoolId::P1, PoolId::P2)]);
+            let v0 = WorkflowVersion::new(
+                "v0",
+                None,
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram::body_only(vec![
+                            Op::Parallel {
+                                branches: vec![
+                                    vec![within_op(
+                                        outer,
+                                        vec![within_caught(
+                                            inner,
+                                            ClockHooks {
+                                                on_enter: true,
+                                                ..ClockHooks::default()
+                                            },
+                                            vec![seen_step("slow")],
+                                        )],
+                                    )],
+                                    vec![caught_step("live", true)],
+                                ],
+                            },
+                            Op::ThrowIfFlagUnset {
+                                flag_step: "slow".to_owned(),
+                                message: "unclear retry".to_owned(),
+                            },
+                        ]),
+                    ),
+                    ("r1".to_owned(), pool_holder_role(outer, 120, None)),
+                ],
             );
-            roles.insert("r1".to_owned(), pool_holder_role(outer, 120, None));
-            let mut r0_rules = BTreeMap::new();
-            r0_rules.insert("slow".to_owned(), fail_epoch0());
-            r0_rules.insert("live".to_owned(), fail_epoch0());
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // both slow & live fail -> Held (unclear retry)
-                ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 holds outer
-                ScheduleOp::GateExec {
-                    run: 0,
-                    tag: "slow".to_owned(),
-                },
-                ScheduleOp::Resume { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // live succeeds while inner waits behind outer!
-                ScheduleOp::Advance { secs: 120 },
-                ScheduleOp::PollAll { reverse: false }, // inner stamps fresh entered_order > live.order!
-                ScheduleOp::Restart {
-                    reverse_reattach: false,
-                },
-                ScheduleOp::Advance { secs: 60 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "slow".to_owned(),
-                },
                 ScheduleOp::PollRun { run: 0 },
-                ScheduleOp::Witness(BugClass::R23NestedPostHigherOrderRetriedPool),
+                ScheduleOp::StartRun { run: 1 },
+                ScheduleOp::PollRun { run: 1 },
+                ScheduleOp::GateExec(GateKey::new(0, "slow")),
+                ScheduleOp::Resume { run: 0 },
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::Advance { secs: 120 },
+                ScheduleOp::PollAll { reverse: false },
+                ScheduleOp::Restart {
+                    reverse_reattach: rng.chance(1, 2),
+                },
+                ScheduleOp::Advance { secs: advance_secs },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "slow")),
+                ScheduleOp::PollRun { run: 0 },
             ];
             Scenario {
                 seed,
                 suite: "nested_retried_pool_order",
-                versions: vec![WorkflowVersion {
-                    tag: "v0".to_owned(),
-                    concurrency: None,
-                    resume_after_secs: vec![],
-                    roles,
-                }],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: r0_rules,
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
+                versions: vec![v0],
+                runs: run_plans(
+                    2,
+                    [(
+                        0,
+                        BTreeMap::from([
+                            ("slow".to_owned(), fail_epoch(0)),
+                            ("live".to_owned(), fail_epoch(0)),
+                        ]),
+                    )],
+                ),
                 initial_gates: BTreeSet::new(),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::from([BugClass::R23NestedPostHigherOrderRetriedPool]),
             }
         }
         // 3: R6-2a — cancelling queued reacquiring Pool with changed outcome replays earlier
-        //    settled sibling before re-settling outer!
+        //    settled sibling before re-settling `outer`.
         3 => {
-            let outer = PoolId::P0;
+            let outer = rng.pick(&[PoolId::P0, PoolId::P1]);
             let mk_v = |tag: &str, v1_throw: bool| {
-                let mut within_body = vec![
-                    Op::Step {
-                        name: "slow".to_owned(),
-                        kind: StepKind::Step,
-                        retry: None,
-                        mode: AwaitMode::Unawaited { detached: false },
-                        sets_seen: true,
-                        store_write: None,
-                        late_throw_on_marker: false,
-                    },
+                let mut inner = vec![
+                    unawaited_step("slow", StepKind::Step, false),
                     seen_step("a"),
                 ];
                 if v1_throw {
-                    within_body.push(Op::Throw("v1 boom after a".to_owned()));
+                    inner.push(Op::Throw("v1 boom after a".to_owned()));
                 } else {
-                    within_body.push(seen_step("a2"));
+                    inner.push(seen_step("a2"));
                 }
-                let mut roles = BTreeMap::new();
-                roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![
-                            Op::Parallel {
-                                branches: vec![
-                                    vec![Op::Within {
-                                        pool: outer,
-                                        mode: AwaitMode::Caught,
-                                        record_clock_title: false,
-                                        after_clock_title: false,
-                                        catch_clock_title: true,
-                                        body: within_body,
-                                    }],
-                                    vec![seen_step("sibling")],
-                                ],
-                            },
-                            Op::AwaitHandle {
-                                handle: "slow".to_owned(),
-                                caught: false,
-                                sets_seen: true,
-                            },
-                        ],
-                        on_end: None,
-                    },
-                );
-                roles.insert("r1".to_owned(), pool_holder_role(outer, 300, None));
-                roles.insert("r2".to_owned(), pool_waiter_role(outer));
-                WorkflowVersion {
-                    tag: tag.to_owned(),
-                    concurrency: None,
-                    resume_after_secs: vec![],
-                    roles,
-                }
+                WorkflowVersion::new(
+                    tag,
+                    None,
+                    vec![],
+                    [
+                        (
+                            "r0".to_owned(),
+                            RoleProgram::body_only(vec![
+                                Op::Parallel {
+                                    branches: vec![
+                                        vec![within_caught(
+                                            outer,
+                                            ClockHooks {
+                                                on_catch: true,
+                                                ..ClockHooks::default()
+                                            },
+                                            inner,
+                                        )],
+                                        vec![seen_step("sibling")],
+                                    ],
+                                },
+                                await_h("slow"),
+                            ]),
+                        ),
+                        ("r1".to_owned(), pool_holder_role(outer, 300, None)),
+                        ("r2".to_owned(), pool_waiter_role(outer)),
+                    ],
+                )
             };
-            let v0 = mk_v("v0", false);
-            let v1 = mk_v("v1", true);
-            let mut r0_rules = BTreeMap::new();
-            r0_rules.insert("slow".to_owned(), fail_epoch0());
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "a".to_owned()));
-            initial_gates.insert((0, "sibling".to_owned()));
-            initial_gates.insert((0, "a2".to_owned()));
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // slow fails first
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "a".to_owned(),
-                },
-                ScheduleOp::PollRun { run: 0 }, // a settles
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "sibling".to_owned(),
-                },
-                ScheduleOp::PollRun { run: 0 }, // sibling settles BEFORE a2 & outer!
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "a2".to_owned(),
-                },
-                ScheduleOp::PollRun { run: 0 }, // outer settles, r0 Held
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "a")),
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "sibling")),
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "a2")),
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
-                ScheduleOp::PollRun { run: 1 }, // r1 holds outer
+                ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::DeployVersion { version: 1 },
-                ScheduleOp::GateExec {
-                    run: 0,
-                    tag: "slow".to_owned(),
-                },
+                ScheduleOp::GateExec(GateKey::new(0, "slow")),
                 ScheduleOp::ResumeLatest { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // r0 cancels reacquire on changed throw, replays sibling first!
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 2 },
-                ScheduleOp::PollRun { run: 2 }, // r2 queues behind r1 cleanly
-                ScheduleOp::AssertPoolAbsentForRun {
-                    run: 0,
-                    pool: outer,
-                },
+                ScheduleOp::PollRun { run: 2 },
                 ScheduleOp::Restart {
-                    reverse_reattach: false,
+                    reverse_reattach: rng.chance(1, 2),
                 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "slow".to_owned(),
-                },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "slow")),
                 ScheduleOp::PollAll { reverse: false },
-                ScheduleOp::Witness(BugClass::R62ReacquiringPoolReplayOrder),
             ];
             Scenario {
                 seed,
                 suite: "nested_retried_pool_order",
-                versions: vec![v0, v1],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: r0_rules,
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                    RunPlan {
-                        id: "r2".to_owned(),
-                        role: "r2".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
-                initial_gates,
+                versions: vec![mk_v("v0", false), mk_v("v1", true)],
+                runs: run_plans(
+                    3,
+                    [(0, BTreeMap::from([("slow".to_owned(), fail_epoch(0))]))],
+                ),
+                initial_gates: BTreeSet::from([
+                    GateKey::new(0, "a"),
+                    GateKey::new(0, "sibling"),
+                    GateKey::new(0, "a2"),
+                ]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::from([BugClass::R62ReacquiringPoolReplayOrder]),
             }
         }
-        // 4: R6-2b — higher-order inner settlement inside reacquiring Pool followed by lower-order
-        //    settled step replay, OR changed error attribution with `late_throw_on_marker`!
+        // 4: R6-2b — changed error/calls attribution (`late_throw_on_marker`) OR higher-order
+        //    inner settlement inside a reacquiring Pool followed by lower-order sibling replay.
         _ => {
-            let test_late_error_attr = rng.chance(1, 2);
-            let outer = PoolId::P0;
-            if test_late_error_attr {
-                let mut v0_roles = BTreeMap::new();
-                v0_roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![
-                            Op::Step {
-                                name: "caught".to_owned(),
-                                kind: StepKind::Step,
-                                retry: None,
-                                mode: AwaitMode::Caught,
-                                sets_seen: false,
-                                store_write: None,
-                                late_throw_on_marker: false,
-                            },
-                            Op::Within {
-                                pool: outer,
-                                mode: AwaitMode::Caught,
-                                record_clock_title: false,
-                                after_clock_title: false,
-                                catch_clock_title: false,
-                                body: vec![
-                                    Op::Step {
-                                        name: "slow".to_owned(),
-                                        kind: StepKind::Step,
-                                        retry: None,
-                                        mode: AwaitMode::Unawaited { detached: true },
-                                        sets_seen: false,
-                                        store_write: None,
-                                        late_throw_on_marker: true,
-                                    },
-                                    simple_step("x"),
-                                ],
-                            },
-                        ],
-                        on_end: None,
-                    },
+            let outer = rng.pick(&[PoolId::P0, PoolId::P1]);
+            if rng.chance(1, 2) {
+                let peer = pool_holder_role(outer, 180, None);
+                let v0 = WorkflowVersion::new(
+                    "v0",
+                    None,
+                    vec![],
+                    [
+                        (
+                            "r0".to_owned(),
+                            RoleProgram::body_only(vec![
+                                caught_step("caught", false),
+                                within_caught(
+                                    outer,
+                                    ClockHooks::default(),
+                                    vec![
+                                        Op::Step {
+                                            name: "slow".to_owned(),
+                                            kind: StepKind::Step,
+                                            retry: None,
+                                            mode: AwaitMode::Unawaited { detached: true },
+                                            sets_seen: false,
+                                            store_write: None,
+                                            late_throw_on_marker: true,
+                                        },
+                                        step_op("x"),
+                                    ],
+                                ),
+                            ]),
+                        ),
+                        ("r1".to_owned(), peer.clone()),
+                    ],
                 );
-                v0_roles.insert("r1".to_owned(), pool_holder_role(outer, 180, None));
-                let mut v1_roles = BTreeMap::new();
-                v1_roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![
-                            Op::Step {
-                                name: "caught".to_owned(),
-                                kind: StepKind::Step,
-                                retry: None,
-                                mode: AwaitMode::Caught,
-                                sets_seen: false,
-                                store_write: None,
-                                late_throw_on_marker: false,
-                            },
-                            Op::Within {
-                                pool: outer,
-                                mode: AwaitMode::Awaited,
-                                record_clock_title: false,
-                                after_clock_title: false,
-                                catch_clock_title: false,
-                                body: vec![
-                                    Op::Step {
-                                        name: "slow".to_owned(),
-                                        kind: StepKind::Step,
-                                        retry: None,
-                                        mode: AwaitMode::Unawaited { detached: true },
-                                        sets_seen: false,
-                                        store_write: None,
-                                        late_throw_on_marker: false,
-                                    },
-                                    Op::Step {
-                                        name: "x".to_owned(),
-                                        kind: StepKind::Step,
-                                        retry: None,
-                                        mode: AwaitMode::Caught,
-                                        sets_seen: false,
-                                        store_write: None,
-                                        late_throw_on_marker: false,
-                                    },
-                                    Op::Throw("e2".to_owned()),
-                                ],
-                            },
-                        ],
-                        on_end: None,
-                    },
+                let v1 = WorkflowVersion::new(
+                    "v1",
+                    None,
+                    vec![],
+                    [
+                        (
+                            "r0".to_owned(),
+                            RoleProgram::body_only(vec![
+                                caught_step("caught", false),
+                                within_op(
+                                    outer,
+                                    vec![
+                                        unawaited_step("slow", StepKind::Step, true),
+                                        caught_step("x", false),
+                                        Op::Throw("e2".to_owned()),
+                                    ],
+                                ),
+                            ]),
+                        ),
+                        ("r1".to_owned(), peer.clone()),
+                    ],
                 );
-                v1_roles.insert("r1".to_owned(), pool_holder_role(outer, 180, None));
-                let mut v2_roles = BTreeMap::new();
-                v2_roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![seen_step("caught")],
-                        on_end: None,
-                    },
+                let v2 = WorkflowVersion::new(
+                    "v2",
+                    None,
+                    vec![],
+                    [
+                        (
+                            "r0".to_owned(),
+                            RoleProgram::body_only(vec![seen_step("caught")]),
+                        ),
+                        ("r1".to_owned(), peer),
+                    ],
                 );
-                v2_roles.insert("r1".to_owned(), pool_holder_role(outer, 180, None));
-                let mut r0_rules = BTreeMap::new();
-                r0_rules.insert("caught".to_owned(), fail_epoch0());
-                r0_rules.insert("x".to_owned(), fail_epoch0());
-                r0_rules.insert(
-                    "slow".to_owned(),
-                    ExecRule {
-                        emit_late_on_epoch0: true,
-                        ..ExecRule::default()
-                    },
-                );
-                let mut initial_gates = BTreeSet::new();
-                initial_gates.insert((0, "x".to_owned()));
+                let r0_rules = BTreeMap::from([
+                    ("caught".to_owned(), fail_epoch(0)),
+                    ("x".to_owned(), fail_epoch(0)),
+                    (
+                        "slow".to_owned(),
+                        ExecRule {
+                            emit_late_on_epoch0: true,
+                            ..ExecRule::default()
+                        },
+                    ),
+                ]);
                 let ops = vec![
                     ScheduleOp::StartRun { run: 0 },
-                    ScheduleOp::PollRun { run: 0 }, // caught fails, slow settles with late marker, x gated
-                    ScheduleOp::ReleaseExec {
-                        run: 0,
-                        tag: "x".to_owned(),
-                    },
-                    ScheduleOp::PollRun { run: 0 }, // x fails, late boom -> Held
+                    ScheduleOp::PollRun { run: 0 },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "x")),
+                    ScheduleOp::PollRun { run: 0 },
                     ScheduleOp::StartRun { run: 1 },
-                    ScheduleOp::PollRun { run: 1 }, // r1 holds outer
+                    ScheduleOp::PollRun { run: 1 },
                     ScheduleOp::DeployVersion { version: 1 },
                     ScheduleOp::ResumeLatest { run: 0 },
-                    ScheduleOp::PollRun { run: 0 }, // outer throws e2 while reacquiring -> Held, marks caught retry:true
+                    ScheduleOp::PollRun { run: 0 },
                     ScheduleOp::DeployVersion { version: 2 },
                     ScheduleOp::ResumeLatest { run: 0 },
                     ScheduleOp::PollAll { reverse: false },
-                    ScheduleOp::Witness(BugClass::R62ReacquiringPoolReplayOrder),
                 ];
                 Scenario {
                     seed,
                     suite: "nested_retried_pool_order",
-                    versions: vec![
-                        WorkflowVersion {
-                            tag: "v0".to_owned(),
-                            concurrency: None,
-                            resume_after_secs: vec![],
-                            roles: v0_roles,
-                        },
-                        WorkflowVersion {
-                            tag: "v1".to_owned(),
-                            concurrency: None,
-                            resume_after_secs: vec![],
-                            roles: v1_roles,
-                        },
-                        WorkflowVersion {
-                            tag: "v2".to_owned(),
-                            concurrency: None,
-                            resume_after_secs: vec![],
-                            roles: v2_roles,
-                        },
-                    ],
-                    runs: vec![
-                        RunPlan {
-                            id: "r0".to_owned(),
-                            role: "r0".to_owned(),
-                            exec_rules: r0_rules,
-                        },
-                        RunPlan {
-                            id: "r1".to_owned(),
-                            role: "r1".to_owned(),
-                            exec_rules: BTreeMap::new(),
-                        },
-                    ],
-                    initial_gates,
+                    versions: vec![v0, v1, v2],
+                    runs: run_plans(2, [(0, r0_rules)]),
+                    initial_gates: BTreeSet::from([GateKey::new(0, "x")]),
                     ops,
                     allow_held_end: false,
                     compare_without_restarts: true,
-                    bug_classes: BTreeSet::from([BugClass::R62ReacquiringPoolReplayOrder]),
                 }
             } else {
-                let mut roles = BTreeMap::new();
-                roles.insert(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![
+                let v0 = WorkflowVersion::new(
+                    "v0",
+                    None,
+                    vec![],
+                    [(
+                        "r0".to_owned(),
+                        RoleProgram::body_only(vec![
                             Op::Parallel {
                                 branches: vec![
                                     vec![
-                                        Op::Within {
-                                            pool: outer,
-                                            mode: AwaitMode::Awaited,
-                                            record_clock_title: false,
-                                            after_clock_title: true,
-                                            catch_clock_title: false,
-                                            body: vec![
-                                                Op::Step {
-                                                    name: "slow".to_owned(),
-                                                    kind: StepKind::Step,
-                                                    retry: None,
-                                                    mode: AwaitMode::Caught,
-                                                    sets_seen: false,
-                                                    store_write: None,
-                                                    late_throw_on_marker: false,
-                                                },
-                                                seen_step("a"),
-                                            ],
-                                        },
+                                        within_clock(
+                                            outer,
+                                            ClockHooks {
+                                                on_exit: true,
+                                                ..ClockHooks::default()
+                                            },
+                                            vec![caught_step("slow", false), seen_step("a")],
+                                        ),
                                         seen_step("after"),
                                     ],
                                     vec![seen_step("late_sib")],
@@ -5305,108 +5056,84 @@ fn gen_retried_pool_order_scenario(seed: u64, variant: usize) -> Scenario {
                                 flag_step: "slow".to_owned(),
                                 message: "slow did not succeed".to_owned(),
                             },
-                        ],
-                        on_end: None,
-                    },
+                        ]),
+                    )],
                 );
-                let mut r0_rules = BTreeMap::new();
-                r0_rules.insert("slow".to_owned(), fail_epoch0());
-                let mut initial_gates = BTreeSet::new();
-                initial_gates.insert((0, "late_sib".to_owned()));
                 let ops = vec![
                     ScheduleOp::StartRun { run: 0 },
-                    ScheduleOp::PollRun { run: 0 }, // slow fails, a settles, outer settles, late_sib gated
-                    ScheduleOp::ReleaseExec {
-                        run: 0,
-                        tag: "late_sib".to_owned(),
-                    },
-                    ScheduleOp::PollRun { run: 0 }, // r0 Held with a < outer < late_sib
-                    ScheduleOp::Advance { secs: 60 },
-                    ScheduleOp::GateExec {
-                        run: 0,
-                        tag: "after".to_owned(),
-                    },
+                    ScheduleOp::PollRun { run: 0 },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "late_sib")),
+                    ScheduleOp::PollRun { run: 0 },
+                    ScheduleOp::Advance { secs: advance_secs },
+                    ScheduleOp::GateExec(GateKey::new(0, "after")),
                     ScheduleOp::Resume { run: 0 },
-                    ScheduleOp::PollRun { run: 0 }, // slow succeeds at high order, a replays, outer re-settles > slow!
+                    ScheduleOp::PollRun { run: 0 },
                     ScheduleOp::Restart {
                         reverse_reattach: false,
                     },
-                    ScheduleOp::Advance { secs: 60 },
-                    ScheduleOp::ReleaseExec {
-                        run: 0,
-                        tag: "after".to_owned(),
-                    },
+                    ScheduleOp::Advance { secs: advance_secs },
+                    ScheduleOp::ReleaseExec(GateKey::new(0, "after")),
                     ScheduleOp::PollRun { run: 0 },
-                    ScheduleOp::Witness(BugClass::R62ReacquiringPoolReplayOrder),
                 ];
                 Scenario {
                     seed,
                     suite: "nested_retried_pool_order",
-                    versions: vec![WorkflowVersion {
-                        tag: "v0".to_owned(),
-                        concurrency: None,
-                        resume_after_secs: vec![],
-                        roles,
-                    }],
-                    runs: vec![RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: r0_rules,
-                    }],
-                    initial_gates,
+                    versions: vec![v0],
+                    runs: run_plans(
+                        1,
+                        [(0, BTreeMap::from([("slow".to_owned(), fail_epoch(0))]))],
+                    ),
+                    initial_gates: BTreeSet::from([GateKey::new(0, "late_sib")]),
                     ops,
                     allow_held_end: false,
                     compare_without_restarts: true,
-                    bug_classes: BTreeSet::from([BugClass::R62ReacquiringPoolReplayOrder]),
                 }
             }
         }
     }
 }
 
-fn suite_nested_retried_pool_order() -> Vec<Scenario> {
-    let mut rng = Rng(0x8750_0005);
-    (0..20)
-        .map(|i| gen_retried_pool_order_scenario(rng.derive(), i))
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Suite 6: Exhaustive All-Prefix Restart/Replay Equivalence (Invariant 4)
-// ---------------------------------------------------------------------------
-
-fn gen_all_prefix_equivalence_scenario(seed: u64, variant: usize) -> Scenario {
+/// Suite 6: Diverse deterministic schedules (zero built-in restarts) swept across EVERY reachable
+/// resting prefix cut point (both forward & reverse reattach), multi-cut, and clock-shifted restarts.
+fn gen_all_prefix_equivalence_scenario(seed: u64, bucket: usize) -> Scenario {
     let mut rng = Rng(seed);
-    match variant % 4 {
-        // 0: Multi-Run nested Pools (`P0 -> P1` and `P2`), Step retry + backoff, sleep, metadata,
-        //    and Store writes — zero built-in restarts so AllPrefixes sweeps every single cut point!
+    match bucket % 4 {
         0 => {
-            let concurrency = rng.pick(&[None, Some(1), Some(2)]);
-            let mut roles = BTreeMap::new();
-            let mut runs = Vec::new();
+            let conc = rng.pick(&[None, Some(1), Some(2)]);
+            let p_outer = rng.pick(&[PoolId::P0, PoolId::P2]);
+            let p_inner = if p_outer == PoolId::P0 {
+                PoolId::P1
+            } else {
+                PoolId::P3
+            };
+            let p_sib = if p_outer == PoolId::P0 {
+                PoolId::P2
+            } else {
+                PoolId::P0
+            };
+            let mut roles = Vec::new();
+            let mut rules_by_run = Vec::new();
             let mut initial_gates = BTreeSet::new();
             let mut gate_list = Vec::new();
             for r in 0..2 {
-                let mut names = NameGen::new();
-                let mut exec_rules = BTreeMap::new();
-                let mut gated_tags = Vec::new();
                 let role = format!("r{r}");
                 let body = vec![
-                    Op::Within {
-                        pool: PoolId::P0,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: true,
-                        after_clock_title: true,
-                        catch_clock_title: false,
-                        body: vec![
-                            Op::Within {
-                                pool: PoolId::P1,
-                                mode: AwaitMode::Awaited,
-                                record_clock_title: true,
-                                after_clock_title: false,
-                                catch_clock_title: false,
-                                body: vec![Op::Step {
-                                    name: names.next("s"),
+                    within_clock(
+                        p_outer,
+                        ClockHooks {
+                            on_enter: true,
+                            on_exit: true,
+                            on_catch: false,
+                        },
+                        vec![
+                            within_clock(
+                                p_inner,
+                                ClockHooks {
+                                    on_enter: true,
+                                    ..ClockHooks::default()
+                                },
+                                vec![Op::Step {
+                                    name: "s0".to_owned(),
                                     kind: if r == 0 {
                                         StepKind::Step
                                     } else {
@@ -5421,64 +5148,45 @@ fn gen_all_prefix_equivalence_scenario(seed: u64, variant: usize) -> Scenario {
                                     store_write: Some((format!("eq/{role}/k"), format!("v{r}"))),
                                     late_throw_on_marker: false,
                                 }],
-                            },
-                            Op::Sleep {
-                                name: names.next("sl"),
-                                duration_secs: 20,
-                                mode: AwaitMode::Awaited,
-                            },
+                            ),
+                            sleep_op("sl1", rng.pick(&[15, 25])),
                         ],
-                    },
+                    ),
                     Op::Parallel {
                         branches: vec![
-                            vec![Op::Within {
-                                pool: PoolId::P2,
-                                mode: AwaitMode::Awaited,
-                                record_clock_title: true,
-                                after_clock_title: false,
-                                catch_clock_title: false,
-                                body: vec![seen_step(&names.next("s"))],
-                            }],
-                            vec![seen_step(&names.next("sib"))],
+                            vec![within_clock(
+                                p_sib,
+                                ClockHooks {
+                                    on_enter: true,
+                                    ..ClockHooks::default()
+                                },
+                                vec![seen_step("s2")],
+                            )],
+                            vec![seen_step("sib")],
                         ],
                     },
-                    Op::SetTitle {
-                        label: format!("done-{role}"),
-                        include_clock: true,
-                    },
+                    Op::SetTitle(format!("done-{role}")),
                 ];
-                exec_rules.insert(
-                    "s0".to_owned(),
-                    ExecRule {
-                        fail_step_attempts_below: 1,
-                        ..ExecRule::default()
-                    },
-                );
-                gated_tags.push("s0".to_owned());
-                gated_tags.push("s2".to_owned());
-                for tag in gated_tags {
-                    initial_gates.insert((r, tag.clone()));
-                    gate_list.push((r, tag));
+                rules_by_run.push((
+                    r,
+                    BTreeMap::from([("s0".to_owned(), fail_step_attempts(1))]),
+                ));
+                for tag in ["s0", "s2"] {
+                    let g = GateKey::new(r, tag);
+                    initial_gates.insert(g.clone());
+                    gate_list.push(g);
                 }
-                roles.insert(
+                roles.push((
                     role.clone(),
                     RoleProgram {
                         body,
                         on_end: if rng.chance(1, 2) {
-                            Some(vec![Op::DirectExec {
-                                tag: "oe_done".to_owned(),
-                                store_key: Some(format!("eq/{role}/oe")),
-                            }])
+                            Some(vec![direct_exec("oe_done", Some(format!("eq/{role}/oe")))])
                         } else {
                             None
                         },
                     },
-                );
-                runs.push(RunPlan {
-                    id: format!("eq-{r}"),
-                    role,
-                    exec_rules,
-                });
+                ));
             }
             let mut ops = vec![
                 ScheduleOp::StartRun { run: 0 },
@@ -5486,8 +5194,8 @@ fn gen_all_prefix_equivalence_scenario(seed: u64, variant: usize) -> Scenario {
                 ScheduleOp::StartRun { run: 1 },
                 ScheduleOp::PollRun { run: 1 },
             ];
-            for (run, tag) in gate_list {
-                ops.push(ScheduleOp::ReleaseExec { run, tag });
+            for gate in gate_list {
+                ops.push(ScheduleOp::ReleaseExec(gate));
                 ops.push(ScheduleOp::PollAll { reverse: false });
                 ops.push(ScheduleOp::AdvanceNextTimer);
                 ops.push(ScheduleOp::PollAll { reverse: false });
@@ -5495,45 +5203,39 @@ fn gen_all_prefix_equivalence_scenario(seed: u64, variant: usize) -> Scenario {
             Scenario {
                 seed,
                 suite: "restart_replay_equivalence",
-                versions: vec![WorkflowVersion {
-                    tag: "v0".to_owned(),
-                    concurrency,
-                    resume_after_secs: vec![],
-                    roles,
-                }],
-                runs,
+                versions: vec![WorkflowVersion::new("v0", conc, vec![], roles)],
+                runs: run_plans(2, rules_by_run),
                 initial_gates,
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::new(),
             }
         }
-        // 1: Pause/resume + `resume_latest` adding a Step inside a settled Pool beside a sibling.
         1 => {
-            let pool = rng.pick(&[PoolId::P0, PoolId::P2]);
-            let mk_v = |tag: &str, extra: bool| WorkflowVersion {
-                tag: tag.to_owned(),
-                concurrency: None,
-                resume_after_secs: vec![],
-                roles: BTreeMap::from([(
-                    "r0".to_owned(),
-                    RoleProgram {
-                        body: vec![
+            let pool = rng.pick(&[PoolId::P0, PoolId::P1, PoolId::P2]);
+            let mk_v = |tag: &str, extra: bool| {
+                WorkflowVersion::new(
+                    tag,
+                    None,
+                    vec![],
+                    [(
+                        "r0".to_owned(),
+                        RoleProgram::body_only(vec![
                             Op::Parallel {
                                 branches: vec![
-                                    vec![Op::Within {
+                                    vec![within_clock(
                                         pool,
-                                        mode: AwaitMode::Awaited,
-                                        record_clock_title: true,
-                                        after_clock_title: true,
-                                        catch_clock_title: false,
-                                        body: if extra {
+                                        ClockHooks {
+                                            on_enter: true,
+                                            on_exit: true,
+                                            on_catch: false,
+                                        },
+                                        if extra {
                                             vec![seen_step("a"), seen_step("b")]
                                         } else {
                                             vec![seen_step("a")]
                                         },
-                                    }],
+                                    )],
                                     vec![seen_step("sib")],
                                 ],
                             },
@@ -5542,211 +5244,152 @@ fn gen_all_prefix_equivalence_scenario(seed: u64, variant: usize) -> Scenario {
                             } else {
                                 Op::Throw("pause v0".to_owned())
                             },
-                        ],
-                        on_end: None,
-                    },
-                )]),
+                        ]),
+                    )],
+                )
             };
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "a".to_owned()));
-            initial_gates.insert((0, "b".to_owned()));
-            initial_gates.insert((0, "sib".to_owned()));
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "a".to_owned(),
-                },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "a")),
                 ScheduleOp::PollRun { run: 0 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "sib".to_owned(),
-                },
-                ScheduleOp::PollRun { run: 0 }, // Held
+                ScheduleOp::ReleaseExec(GateKey::new(0, "sib")),
+                ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::DeployVersion { version: 1 },
                 ScheduleOp::ResumeLatest { run: 0 },
-                ScheduleOp::PollRun { run: 0 }, // parked in b holding reacquired pool
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "b".to_owned(),
-                },
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "b")),
                 ScheduleOp::PollRun { run: 0 },
             ];
             Scenario {
                 seed,
                 suite: "restart_replay_equivalence",
                 versions: vec![mk_v("v0", false), mk_v("v1", true)],
-                runs: vec![RunPlan {
-                    id: "r0".to_owned(),
-                    role: "r0".to_owned(),
-                    exec_rules: BTreeMap::new(),
-                }],
-                initial_gates,
+                runs: run_plans(1, []),
+                initial_gates: BTreeSet::from([
+                    GateKey::new(0, "a"),
+                    GateKey::new(0, "b"),
+                    GateKey::new(0, "sib"),
+                ]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::new(),
             }
         }
-        // 2: Unawaited inner Pool + unawaited step.try + `onEnd` direct host call + Pool.
         2 => {
-            let mut roles = BTreeMap::new();
-            roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![
-                        Op::Within {
-                            pool: PoolId::P0,
-                            mode: AwaitMode::Awaited,
-                            record_clock_title: true,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![
-                                Op::Within {
-                                    pool: PoolId::P1,
-                                    mode: AwaitMode::Unawaited { detached: false },
-                                    record_clock_title: true,
-                                    after_clock_title: false,
-                                    catch_clock_title: false,
-                                    body: vec![seen_step("inner_s")],
+            let (outer, inner, oe_pool) = rng.pick(&[
+                (PoolId::P0, PoolId::P1, PoolId::P2),
+                (PoolId::P0, PoolId::P2, PoolId::P3),
+            ]);
+            let v0 = WorkflowVersion::new(
+                "v0",
+                rng.pick(&[None, Some(1)]),
+                vec![],
+                [(
+                    "r0".to_owned(),
+                    RoleProgram {
+                        body: vec![
+                            within_clock(
+                                outer,
+                                ClockHooks {
+                                    on_enter: true,
+                                    ..ClockHooks::default()
                                 },
-                                Op::Step {
-                                    name: "try_s".to_owned(),
-                                    kind: StepKind::StepTry,
-                                    retry: None,
-                                    mode: AwaitMode::Unawaited { detached: false },
-                                    sets_seen: true,
-                                    store_write: None,
-                                    late_throw_on_marker: false,
+                                vec![
+                                    within_unawaited(inner, true, vec![seen_step("inner_s")]),
+                                    unawaited_step("try_s", StepKind::StepTry, false),
+                                    seen_step("outer_s"),
+                                ],
+                            ),
+                            await_h(inner.name()),
+                            await_h("try_s"),
+                        ],
+                        on_end: Some(vec![
+                            direct_exec("oe_prep", Some("eq/unawaited/oe".to_owned())),
+                            within_clock(
+                                oe_pool,
+                                ClockHooks {
+                                    on_enter: true,
+                                    ..ClockHooks::default()
                                 },
-                                seen_step("outer_s"),
-                            ],
-                        },
-                        Op::AwaitHandle {
-                            handle: PoolId::P1.name().to_owned(),
-                            caught: false,
-                            sets_seen: true,
-                        },
-                        Op::AwaitHandle {
-                            handle: "try_s".to_owned(),
-                            caught: false,
-                            sets_seen: true,
-                        },
-                    ],
-                    on_end: Some(vec![
-                        Op::DirectExec {
-                            tag: "oe_prep".to_owned(),
-                            store_key: Some("eq/unawaited/oe".to_owned()),
-                        },
-                        Op::Within {
-                            pool: PoolId::P2,
-                            mode: AwaitMode::Awaited,
-                            record_clock_title: true,
-                            after_clock_title: false,
-                            catch_clock_title: false,
-                            body: vec![seen_step("oe_step")],
-                        },
-                    ]),
-                },
+                                vec![seen_step("oe_step")],
+                            ),
+                        ]),
+                    },
+                )],
             );
-            let mut r0_rules = BTreeMap::new();
-            r0_rules.insert("try_s".to_owned(), fail_epoch0());
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "inner_s".to_owned()));
-            initial_gates.insert((0, "outer_s".to_owned()));
-            initial_gates.insert((0, "oe_step".to_owned()));
             let ops = vec![
                 ScheduleOp::StartRun { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "outer_s".to_owned(),
-                },
-                ScheduleOp::PollRun { run: 0 }, // outer settled, inner still held behind inner_s!
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "inner_s".to_owned(),
-                },
-                ScheduleOp::PollRun { run: 0 }, // enters onEnd, parked in oe_step holding P2
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "oe_step".to_owned(),
-                },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "outer_s")),
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "inner_s")),
+                ScheduleOp::PollRun { run: 0 },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "oe_step")),
                 ScheduleOp::PollRun { run: 0 },
             ];
             Scenario {
                 seed,
                 suite: "restart_replay_equivalence",
-                versions: vec![WorkflowVersion {
-                    tag: "v0".to_owned(),
-                    concurrency: Some(1),
-                    resume_after_secs: vec![],
-                    roles,
-                }],
-                runs: vec![RunPlan {
-                    id: "r0".to_owned(),
-                    role: "r0".to_owned(),
-                    exec_rules: r0_rules,
-                }],
-                initial_gates,
+                versions: vec![v0],
+                runs: run_plans(
+                    1,
+                    [(0, BTreeMap::from([("try_s".to_owned(), fail_epoch(0))]))],
+                ),
+                initial_gates: BTreeSet::from([
+                    GateKey::new(0, "inner_s"),
+                    GateKey::new(0, "outer_s"),
+                    GateKey::new(0, "oe_step"),
+                ]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::new(),
             }
         }
-        // 3: Cancel + stop/skip + sleep + Pool contention across 2 Runs.
         _ => {
             let use_cancel = rng.chance(1, 2);
-            let mut roles = BTreeMap::new();
-            roles.insert(
-                "r0".to_owned(),
-                RoleProgram {
-                    body: vec![Op::Within {
-                        pool: PoolId::P0,
-                        mode: AwaitMode::Awaited,
-                        record_clock_title: true,
-                        after_clock_title: false,
-                        catch_clock_title: false,
-                        body: vec![
-                            seen_step("s0"),
-                            if use_cancel {
-                                Op::Sleep {
-                                    name: "nap".to_owned(),
-                                    duration_secs: 60,
-                                    mode: AwaitMode::Awaited,
-                                }
-                            } else {
-                                Op::EndBody {
-                                    kind: StopKind::Stop,
-                                    reason: "early stop".to_owned(),
-                                }
-                            },
-                        ],
-                    }],
-                    on_end: Some(vec![
-                        Op::DirectExec {
-                            tag: "oe_after".to_owned(),
-                            store_key: Some("eq/cancel/oe".to_owned()),
+            let pool = rng.pick(&[PoolId::P0, PoolId::P1]);
+            let v0 = WorkflowVersion::new(
+                "v0",
+                Some(2),
+                vec![],
+                [
+                    (
+                        "r0".to_owned(),
+                        RoleProgram {
+                            body: vec![within_clock(
+                                pool,
+                                ClockHooks {
+                                    on_enter: true,
+                                    ..ClockHooks::default()
+                                },
+                                vec![
+                                    seen_step("s0"),
+                                    if use_cancel {
+                                        sleep_op("nap", 60)
+                                    } else {
+                                        Op::EndBody {
+                                            kind: StopKind::Stop,
+                                            reason: "early stop".to_owned(),
+                                        }
+                                    },
+                                ],
+                            )],
+                            on_end: Some(vec![
+                                direct_exec("oe_after", Some("eq/cancel/oe".to_owned())),
+                                seen_step("oe_s"),
+                            ]),
                         },
-                        seen_step("oe_s"),
-                    ]),
-                },
+                    ),
+                    ("r1".to_owned(), pool_waiter_role(pool)),
+                ],
             );
-            roles.insert("r1".to_owned(), pool_waiter_role(PoolId::P0));
-            let mut initial_gates = BTreeSet::new();
-            initial_gates.insert((0, "s0".to_owned()));
-            initial_gates.insert((0, "oe_s".to_owned()));
             let mut ops = vec![
                 ScheduleOp::StartRun { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
                 ScheduleOp::PollRun { run: 1 },
-                ScheduleOp::ReleaseExec {
-                    run: 0,
-                    tag: "s0".to_owned(),
-                },
+                ScheduleOp::ReleaseExec(GateKey::new(0, "s0")),
                 ScheduleOp::PollRun { run: 0 },
             ];
             if use_cancel {
@@ -5756,40 +5399,55 @@ fn gen_all_prefix_equivalence_scenario(seed: u64, variant: usize) -> Scenario {
                 });
                 ops.push(ScheduleOp::PollAll { reverse: false });
             }
-            ops.push(ScheduleOp::ReleaseExec {
-                run: 0,
-                tag: "oe_s".to_owned(),
-            });
+            ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "oe_s")));
             ops.push(ScheduleOp::PollAll { reverse: false });
             Scenario {
                 seed,
                 suite: "restart_replay_equivalence",
-                versions: vec![WorkflowVersion {
-                    tag: "v0".to_owned(),
-                    concurrency: Some(2),
-                    resume_after_secs: vec![],
-                    roles,
-                }],
-                runs: vec![
-                    RunPlan {
-                        id: "r0".to_owned(),
-                        role: "r0".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                    RunPlan {
-                        id: "r1".to_owned(),
-                        role: "r1".to_owned(),
-                        exec_rules: BTreeMap::new(),
-                    },
-                ],
-                initial_gates,
+                versions: vec![v0],
+                runs: run_plans(2, []),
+                initial_gates: BTreeSet::from([GateKey::new(0, "s0"), GateKey::new(0, "oe_s")]),
                 ops,
                 allow_held_end: false,
                 compare_without_restarts: true,
-                bug_classes: BTreeSet::new(),
             }
         }
     }
+}
+
+fn suite_general(seed: u64, count: usize) -> Vec<Scenario> {
+    let mut rng = Rng(seed);
+    (0..count)
+        .map(|_| gen_general_multi_run_scenario(rng.derive()))
+        .collect()
+}
+
+fn suite_unawaited_and_reacquisition() -> Vec<Scenario> {
+    let mut rng = Rng(0x8750_0002);
+    (0..24)
+        .map(|i| gen_unawaited_reacquisition_scenario(rng.derive(), i))
+        .collect()
+}
+
+fn suite_upgrade_and_concurrency() -> Vec<Scenario> {
+    let mut rng = Rng(0x8750_0003);
+    (0..20)
+        .map(|i| gen_upgrade_and_concurrency_scenario(rng.derive(), i))
+        .collect()
+}
+
+fn suite_on_end() -> Vec<Scenario> {
+    let mut rng = Rng(0x8750_0004);
+    (0..15)
+        .map(|i| gen_on_end_scenario(rng.derive(), i))
+        .collect()
+}
+
+fn suite_retried_pool_order() -> Vec<Scenario> {
+    let mut rng = Rng(0x8750_0005);
+    (0..20)
+        .map(|i| gen_retried_pool_order_scenario(rng.derive(), i))
+        .collect()
 }
 
 fn suite_all_prefix_equivalence() -> Vec<Scenario> {
@@ -5804,249 +5462,188 @@ fn suite_all_prefix_equivalence() -> Vec<Scenario> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn nested_pools_and_retries_schedules() {
-    let mut cache = BTreeMap::new();
-    let mut total = Coverage::default();
-    let scenarios = suite_nested_pools_and_retries_part(0x8750_0001, 16);
-    for scenario in &scenarios {
-        let report = play_or_panic(scenario, &mut cache, EquivalenceMode::Sampled).await;
-        total.merge(&report.coverage);
-    }
+async fn general_multi_run_schedules() {
+    let scenarios = suite_general(0x8750_0001, 16);
+    let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    assert_eq!(total.scenarios_played, scenarios.len());
+    assert!(cov.nested_pools_held > 0, "expected nested Pool holding");
     assert!(
-        total.scenarios_played > total.scenarios_skipped,
-        "played must exceed skipped"
+        cov.pool_limit_1_contended > 0,
+        "expected limit:1 Pool contention"
     );
-    assert!(total.nested_pools > 0, "expected nested Pool holding");
-    assert!(total.pool_limit_1 > 0, "expected limit:1 Pool contention");
-    assert!(total.pool_limit_2 > 0, "expected limit:2 Pool contention");
     assert!(
-        total.concurrency_cap_contention > 0,
+        cov.pool_limit_2_parallel_holders > 0,
+        "expected limit:2 simultaneous Pool holders"
+    );
+    assert!(
+        cov.concurrency_contended > 0,
         "expected concurrency cap contention"
     );
     assert!(
-        total.step_retry_backoff > 0,
+        cov.step_retry_backoff > 0,
         "expected Step-level retry/backoff execution"
     );
     assert!(
-        total.run_pause_resume > 0,
+        cov.run_pause_resume > 0,
         "expected Run-level pause/resume execution"
     );
-    assert!(total.sleep_waits > 0, "expected durable sleep waits");
+    assert!(cov.sleep_waits > 0, "expected durable sleep waits");
     assert!(
-        total.on_end_direct_host_call > 0,
+        cov.on_end_direct_exec > 0,
         "expected onEnd direct host calls"
     );
-    assert!(total.restarts > 0, "expected crash/restarts");
+    assert!(cov.restarts > 0, "expected crash/restarts");
+    assert!(cov.upgrades > 0, "expected workflow upgrades");
     assert!(
-        total.restart_equivalence_cuts > 0,
-        "expected restart/replay equivalence cuts"
-    );
-    assert!(
-        total.uninterrupted_vs_restarted_checks > 0,
+        cov.uninterrupted_vs_restarted > 0,
         "expected uninterrupted vs restarted snapshot checks"
     );
 }
 
 #[tokio::test]
-async fn nested_pools_high_contention_schedules() {
-    let mut cache = BTreeMap::new();
-    let mut total = Coverage::default();
-    let scenarios = suite_nested_pools_and_retries_part(0x8750_0011, 16);
-    for scenario in &scenarios {
-        let report = play_or_panic(scenario, &mut cache, EquivalenceMode::Sampled).await;
-        total.merge(&report.coverage);
-    }
+async fn general_multi_run_high_contention_schedules() {
+    let scenarios = suite_general(0x8750_0011, 16);
+    let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    assert_eq!(total.scenarios_played, scenarios.len());
-    assert!(total.nested_pools > 0, "expected nested Pool holding");
-    assert!(total.pool_limit_1 > 0, "expected limit:1 Pool contention");
-    assert!(total.pool_limit_2 > 0, "expected limit:2 Pool contention");
-    assert!(total.cancellations > 0, "expected cancellations");
+    assert!(cov.nested_pools_held > 0, "expected nested Pool holding");
     assert!(
-        total.uninterrupted_vs_restarted_checks > 0,
+        cov.pool_limit_1_contended > 0,
+        "expected limit:1 Pool contention"
+    );
+    assert!(
+        cov.pool_limit_2_parallel_holders > 0,
+        "expected limit:2 simultaneous Pool holders"
+    );
+    assert!(cov.cancellations > 0, "expected cancellations");
+    assert!(
+        cov.uninterrupted_vs_restarted > 0,
         "expected uninterrupted vs restarted snapshot checks"
     );
 }
 
 #[tokio::test]
 async fn unawaited_handles_and_reacquisition_schedules() {
-    let mut cache = BTreeMap::new();
-    let mut total = Coverage::default();
     let scenarios = suite_unawaited_and_reacquisition();
-    for scenario in &scenarios {
-        let report = play_or_panic(scenario, &mut cache, EquivalenceMode::Sampled).await;
-        total.merge(&report.coverage);
-    }
+    let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    assert_eq!(total.scenarios_played, scenarios.len());
-    for bc in [
-        BugClass::B4R21EndedReplayingPool,
-        BugClass::R41UnawaitedHeldInnerPoolRestart,
-        BugClass::R51RetriedUnawaitedAndCancelReacquire,
-        BugClass::R61ReacquireEnclosingOuterFirst,
+    for feat in [
+        ObservedFeature::EndedReplayingPoolRetry,
+        ObservedFeature::UnawaitedHeldInnerPoolRestart,
+        ObservedFeature::RetriedUnawaitedAndCancelReacquire,
+        ObservedFeature::ReacquireEnclosingOuterFirst,
     ] {
         assert!(
-            total.bug_classes.get(&bc).copied().unwrap_or(0) > 0,
-            "bug class {bc:?} was not witnessed at runtime"
+            cov.features.get(&feat).copied().unwrap_or(0) > 0,
+            "feature {feat:?} was not observed from journal/runtime state"
         );
     }
-    assert!(
-        total.restart_equivalence_cuts > 0,
-        "expected restart/replay equivalence cuts"
-    );
 }
 
 #[tokio::test]
 async fn upgrade_and_concurrency_transition_schedules() {
-    let mut cache = BTreeMap::new();
-    let mut total = Coverage::default();
     let scenarios = suite_upgrade_and_concurrency();
-    for scenario in &scenarios {
-        let report = play_or_panic(scenario, &mut cache, EquivalenceMode::Sampled).await;
-        total.merge(&report.coverage);
-    }
+    let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    assert_eq!(total.scenarios_played, scenarios.len());
-    for bc in [
-        BugClass::B4R21DroppedHeldPoolAfterCrash,
-        BugClass::B4R21UncappedToConcurrencyUpgrade,
-        BugClass::R62ReacquiringPoolReplayOrder,
+    for feat in [
+        ObservedFeature::DroppedHeldPoolAfterCrash,
+        ObservedFeature::UncappedToConcurrencyUpgrade,
+        ObservedFeature::ReacquiringPoolReplayOrder,
     ] {
         assert!(
-            total.bug_classes.get(&bc).copied().unwrap_or(0) > 0,
-            "bug class {bc:?} was not witnessed at runtime"
+            cov.features.get(&feat).copied().unwrap_or(0) > 0,
+            "feature {feat:?} was not observed from journal/runtime state"
         );
     }
-    assert!(total.upgrades > 0, "expected workflow upgrades");
-    assert!(
-        total.restart_equivalence_cuts > 0,
-        "expected restart/replay equivalence cuts"
-    );
+    assert!(cov.upgrades > 0, "expected workflow upgrades");
 }
 
 #[tokio::test]
 async fn on_end_direct_host_call_schedules() {
-    let mut cache = BTreeMap::new();
-    let mut total = Coverage::default();
-    let scenarios = suite_on_end_direct_host_calls();
-    for scenario in &scenarios {
-        let report = play_or_panic(scenario, &mut cache, EquivalenceMode::Sampled).await;
-        total.merge(&report.coverage);
-    }
+    let scenarios = suite_on_end();
+    let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    assert_eq!(total.scenarios_played, scenarios.len());
     assert!(
-        total
-            .bug_classes
-            .get(&BugClass::R31OnEndDirectHostCallHeldPool)
+        cov.features
+            .get(&ObservedFeature::OnEndDirectHostCallHeldPool)
             .copied()
             .unwrap_or(0)
             > 0,
-        "R3-1 was not witnessed at runtime"
+        "OnEndDirectHostCallHeldPool (R3-1) was not observed at runtime"
     );
     assert!(
-        total.on_end_direct_host_call > 0,
+        cov.on_end_direct_exec > 0,
         "expected onEnd direct host calls"
-    );
-    assert!(
-        total.restart_equivalence_cuts > 0,
-        "expected restart/replay equivalence cuts"
     );
 }
 
 #[tokio::test]
 async fn nested_retried_pool_order_schedules() {
-    let mut cache = BTreeMap::new();
-    let mut total = Coverage::default();
-    let scenarios = suite_nested_retried_pool_order();
-    for scenario in &scenarios {
-        let report = play_or_panic(scenario, &mut cache, EquivalenceMode::Sampled).await;
-        total.merge(&report.coverage);
-    }
+    let scenarios = suite_retried_pool_order();
+    let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    assert_eq!(total.scenarios_played, scenarios.len());
-    for bc in [
-        BugClass::R23NestedPostHigherOrderRetriedPool,
-        BugClass::R62ReacquiringPoolReplayOrder,
+    for feat in [
+        ObservedFeature::NestedPostHigherOrderRetriedPool,
+        ObservedFeature::ReacquiringPoolReplayOrder,
     ] {
         assert!(
-            total.bug_classes.get(&bc).copied().unwrap_or(0) > 0,
-            "bug class {bc:?} was not witnessed at runtime"
+            cov.features.get(&feat).copied().unwrap_or(0) > 0,
+            "feature {feat:?} was not observed from journal/runtime state"
         );
     }
     assert!(
-        total.restart_equivalence_cuts > 0,
-        "expected restart/replay equivalence cuts"
-    );
-    assert!(
-        total.uninterrupted_vs_restarted_checks >= 16,
+        cov.uninterrupted_vs_restarted >= 16,
         "expected uninterrupted vs restarted verification on R2-3/R6-2 schedules, got {}",
-        total.uninterrupted_vs_restarted_checks
+        cov.uninterrupted_vs_restarted
     );
 }
 
 #[tokio::test]
 async fn restart_replay_equivalence_all_prefixes() {
-    let mut cache = BTreeMap::new();
-    let mut total = Coverage::default();
     let scenarios = suite_all_prefix_equivalence();
-    for scenario in &scenarios {
-        let report = play_or_panic(scenario, &mut cache, EquivalenceMode::AllPrefixes).await;
-        total.merge(&report.coverage);
-    }
+    let cov = play_suite(&scenarios, EquivalenceMode::AllPrefixes).await;
 
-    assert_eq!(total.scenarios_played, scenarios.len());
     assert!(
-        total.restart_equivalence_cuts >= 60,
+        cov.restart_equivalence_cuts >= 80,
         "expected thorough all-prefix restart equivalence coverage, got {}",
-        total.restart_equivalence_cuts
+        cov.restart_equivalence_cuts
     );
 }
 
-/// Verifies that the generated schedule suites collectively cover every PR #857 bug class and
-/// every required workflow/schedule primitive, mirroring `agy_orders.rs`'s coverage checks.
+/// Verifies that the generated schedule suites collectively cover every required workflow/schedule
+/// primitive structurally (without self-declared tags) and that all 9 [`ObservedFeature`] variants
+/// are accounted for across the runtime test suites.
 #[test]
-fn suites_cover_all_pr857_bug_classes_and_primitives() {
-    let mut cov = Coverage::default();
+fn generated_grammar_covers_all_required_primitives() {
+    let mut cov = GrammarCoverage::default();
     let suites: [Vec<Scenario>; 7] = [
-        suite_nested_pools_and_retries_part(0x8750_0001, 16),
-        suite_nested_pools_and_retries_part(0x8750_0011, 16),
+        suite_general(0x8750_0001, 16),
+        suite_general(0x8750_0011, 16),
         suite_unawaited_and_reacquisition(),
         suite_upgrade_and_concurrency(),
-        suite_on_end_direct_host_calls(),
-        suite_nested_retried_pool_order(),
+        suite_on_end(),
+        suite_retried_pool_order(),
         suite_all_prefix_equivalence(),
     ];
     for suite in &suites {
-        cov.scenarios_played += suite.len();
         for scenario in suite {
             scenario.scan_grammar(&mut cov);
         }
     }
 
-    assert!(
-        cov.scenarios_played > cov.scenarios_skipped,
-        "generated suites must play more scenarios than skipped"
-    );
-    for bc in BugClass::ALL {
-        assert!(
-            cov.bug_classes.get(&bc).copied().unwrap_or(0) > 0,
-            "PR #857 bug class {bc:?} is missing from the generated grammar"
-        );
-    }
+    assert!(cov.scenarios >= 100, "expected >= 100 generated scenarios");
+    assert_eq!(ObservedFeature::ALL.len(), 9);
     assert!(cov.nested_pools > 0, "missing nested within Pools");
-    assert!(cov.pool_limit_1_grammar > 0, "missing limit:1 Pools");
-    assert!(cov.pool_limit_2_grammar > 0, "missing limit:2 Pools");
+    assert!(cov.pool_limit_1 > 0, "missing limit:1 Pools");
+    assert!(cov.pool_limit_2 > 0, "missing limit:2 Pools");
     assert!(cov.awaited_within > 0, "missing awaited within");
     assert!(cov.unawaited_within > 0, "missing unawaited within");
     assert!(cov.awaited_step > 0, "missing awaited step");
     assert!(cov.unawaited_step > 0, "missing unawaited step");
     assert!(cov.step_try > 0, "missing step.try");
     assert!(cov.unawaited_step_try > 0, "missing unawaited step.try");
-    assert!(cov.sleep_grammar > 0, "missing sleep");
-    assert!(cov.on_end_direct_host_call > 0, "missing onEnd direct exec");
+    assert!(cov.sleep > 0, "missing sleep");
+    assert!(cov.on_end_direct_exec > 0, "missing onEnd direct exec");
+    assert!(cov.concurrency_versions > 0, "missing concurrency caps");
     assert!(cov.restarts > 0, "missing restarts");
     assert!(cov.upgrades > 0, "missing upgrades");
     assert!(cov.cancellations > 0, "missing cancellations");
@@ -6059,47 +5656,26 @@ async fn every_known_defect_reproduces_a_failure() {
     for defect in KnownDefect::ALL {
         match defect {
             KnownDefect::CancelReleasesHeldPoolBeforeStop => {
-                // r0 holds P0 (limit: 1) with an in-flight exec; r1 queues on P0; r0 is cancelled,
-                // and r1 is polled BEFORE r0's live Drive observes the interrupt and drops its exec.
-                let mut roles = BTreeMap::new();
-                for role in ["r0", "r1"] {
-                    roles.insert(
-                        role.to_owned(),
-                        RoleProgram {
-                            body: vec![Op::Within {
-                                pool: PoolId::P0,
-                                mode: AwaitMode::Awaited,
-                                record_clock_title: false,
-                                after_clock_title: false,
-                                catch_clock_title: false,
-                                body: vec![seen_step("work")],
-                            }],
-                            on_end: None,
-                        },
-                    );
-                }
+                let v0 = WorkflowVersion::new(
+                    "v0",
+                    None,
+                    vec![],
+                    ["r0", "r1"].into_iter().map(|role| {
+                        (
+                            role.to_owned(),
+                            RoleProgram::body_only(vec![within_op(
+                                PoolId::P0,
+                                vec![seen_step("work")],
+                            )]),
+                        )
+                    }),
+                );
                 let scenario = Scenario {
                     seed: 0x8750_dead,
                     suite: "known_defect_repro",
-                    versions: vec![WorkflowVersion {
-                        tag: "v0".to_owned(),
-                        concurrency: None,
-                        resume_after_secs: vec![],
-                        roles,
-                    }],
-                    runs: vec![
-                        RunPlan {
-                            id: "r0".to_owned(),
-                            role: "r0".to_owned(),
-                            exec_rules: BTreeMap::new(),
-                        },
-                        RunPlan {
-                            id: "r1".to_owned(),
-                            role: "r1".to_owned(),
-                            exec_rules: BTreeMap::new(),
-                        },
-                    ],
-                    initial_gates: BTreeSet::from([(0, "work".to_owned())]),
+                    versions: vec![v0],
+                    runs: run_plans(2, []),
+                    initial_gates: BTreeSet::from([GateKey::new(0, "work")]),
                     ops: vec![
                         ScheduleOp::StartRun { run: 0 },
                         ScheduleOp::PollRun { run: 0 },
@@ -6109,35 +5685,84 @@ async fn every_known_defect_reproduces_a_failure() {
                             run: 0,
                             reason: "cancel holder".to_owned(),
                         },
-                        // Poll waiter r1 before cancelled holder r0 drops its in-flight exec!
+                        // Poll waiter r1 before cancelled holder r0 drops its in-flight exec.
                         ScheduleOp::PollRun { run: 1 },
                     ],
                     allow_held_end: false,
                     compare_without_restarts: false,
-                    bug_classes: BTreeSet::new(),
                 };
                 let err = run_and_verify(&scenario, &mut cache, EquivalenceMode::Sampled)
                     .await
                     .expect_err(
                         "KnownDefect::CancelReleasesHeldPoolBeforeStop no longer reproduces; remove the carve-out",
                     );
+                assert_eq!(err.kind, ViolationKind::KnownDefect(defect));
                 assert!(
-                    err.contains("concurrent live execs in awaited Pool 'p0'"),
-                    "unexpected failure for {defect:?}: {err}"
+                    err.message
+                        .contains("concurrent live execs in awaited Pool 'p0'"),
+                    "unexpected failure for {defect:?}: {}",
+                    err.message
                 );
             }
         }
     }
 }
 
-#[test]
-fn minimizer_shrinks_failing_schedule_and_formats_seed() {
-    let items: Vec<usize> = (0..12).collect();
-    let minimized = minimize_vec(&items, |slice| slice.contains(&3) && slice.contains(&9));
-    assert_eq!(minimized, vec![3, 9]);
+/// Exercises the real [`minimize_scenario`] delta-shrinker end-to-end on a padded failing scenario,
+/// proving redundant ops are stripped while preserving [`ViolationKind`] and printing the seed.
+#[tokio::test]
+async fn minimizer_shrinks_real_failing_schedule_and_formats_seed() {
+    let mut cache = BTreeMap::new();
+    let v0 = WorkflowVersion::new(
+        "v0",
+        None,
+        vec![],
+        ["r0", "r1"].into_iter().map(|role| {
+            (
+                role.to_owned(),
+                RoleProgram::body_only(vec![within_op(PoolId::P0, vec![seen_step("work")])]),
+            )
+        }),
+    );
+    let padded = Scenario {
+        seed: 0xdead_beef,
+        suite: "minimizer_self_test",
+        versions: vec![v0],
+        runs: run_plans(2, []),
+        initial_gates: BTreeSet::from([GateKey::new(0, "work")]),
+        ops: vec![
+            ScheduleOp::Advance { secs: 10 },
+            ScheduleOp::StartRun { run: 0 },
+            ScheduleOp::Advance { secs: 5 },
+            ScheduleOp::PollRun { run: 0 },
+            ScheduleOp::StartRun { run: 1 },
+            ScheduleOp::PollRun { run: 1 },
+            ScheduleOp::Advance { secs: 5 },
+            ScheduleOp::Cancel {
+                run: 0,
+                reason: "cancel holder".to_owned(),
+            },
+            ScheduleOp::PollRun { run: 1 },
+            ScheduleOp::Advance { secs: 20 },
+            ScheduleOp::PollAll { reverse: false },
+        ],
+        allow_held_end: false,
+        compare_without_restarts: false,
+    };
+    let orig = run_and_verify(&padded, &mut cache, EquivalenceMode::Sampled)
+        .await
+        .expect_err("padded scenario must fail");
+    let (minimized, min_err) =
+        minimize_scenario(&padded, &mut cache, EquivalenceMode::Sampled, &orig).await;
 
-    let scenario = gen_nested_pools_and_retries_scenario(0xdead_beef);
-    let text = scenario.format_readable();
+    assert_eq!(min_err.kind, orig.kind);
+    assert!(
+        minimized.ops.len() < padded.ops.len(),
+        "expected minimizer to shrink {} ops, got {}",
+        padded.ops.len(),
+        minimized.ops.len()
+    );
+    let text = minimized.format_readable();
     assert!(text.contains("0x00000000deadbeef"), "{text}");
     assert!(text.contains("ops ("), "{text}");
 }
