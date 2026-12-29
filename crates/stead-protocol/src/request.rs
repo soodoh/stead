@@ -26,6 +26,7 @@ use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
 use crate::thread::{BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
 use crate::thread_log::{
     ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, RewindId, SubagentId, ThreadId,
+    TurnId,
 };
 use crate::{Timestamp, UuidV7};
 
@@ -39,6 +40,10 @@ pub const MAX_MESSAGE_LEN: usize = 2 * 1024 * 1024;
 
 /// The longest title a Thread may have, in bytes of UTF-8: 1 KiB.
 pub const MAX_TITLE_LEN: usize = 1024;
+
+/// The longest unified diff patch a [`ResponseBody::ThreadDiff`] carries before truncating, in
+/// bytes of UTF-8: 4 MiB.
+pub const MAX_DIFF_LEN: usize = 4 * 1024 * 1024;
 
 /// A request from the client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +383,12 @@ pub enum RequestBody {
     /// `target_item_id`, rewinds the Harness natively where supported or starts a new session
     /// with a Handoff otherwise, and answers [`ResponseBody::ThreadRewound`].
     ///
+    /// When `mode` is [`RewindMode::FilesToo`], Steady also restores the working tree from the
+    /// target Turn's hidden git checkpoint (its `start` checkpoint for a Turn's user message, or
+    /// its `end` checkpoint for any later item), refusing with [`ErrorCode::WorkspaceShared`] when
+    /// another live Thread shares the workspace and restoring from a `pre-rewind` safety ref on
+    /// any failure.
+    ///
     /// A Thread that is working or has open requests is refused with [`ErrorCode::ThreadWorking`].
     ThreadRewind {
         /// The Thread to rewind.
@@ -387,6 +398,20 @@ pub enum RequestBody {
         /// What the Rewind takes back. Defaults to [`RewindMode::ConversationOnly`].
         #[serde(default)]
         mode: RewindMode,
+    },
+    /// Asks for a unified diff patch for one of a Thread's four diff ranges: a single Turn, the
+    /// whole Thread, uncommitted workspace changes, or the branch against its base ref. Steady
+    /// answers [`ResponseBody::ThreadDiff`], labelling any Turns in the range that pulled or
+    /// merged external commits.
+    ThreadDiff {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// Which diff range to compute.
+        range: DiffRange,
+        /// Ignore whitespace changes (`git diff -w`). Defaults to `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        ignore_whitespace: bool,
     },
     /// Says that the user has read a Thread's log as far as `seq`. Steady moves the Thread's
     /// read watermark, which every Device shares, up to it: never back, and never past the end
@@ -671,6 +696,7 @@ impl RequestBody {
             | Self::TerminalResize { .. }
             | Self::TerminalPalette { .. }
             | Self::ThreadList
+            | Self::ThreadDiff { .. }
             | Self::SettingsSchema
             | Self::SettingsText
             | Self::SecretList
@@ -738,6 +764,59 @@ pub enum RewindMode {
     /// Only the conversation: the working tree is left alone.
     #[default]
     ConversationOnly,
+    /// Both the conversation and the working tree files, restored from the target Turn's hidden
+    /// git checkpoint.
+    FilesToo,
+}
+
+/// Which range a [`RequestBody::ThreadDiff`] asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DiffRange {
+    /// What one Turn changed between its `start` and `end` checkpoints.
+    Turn {
+        /// The Turn to diff.
+        turn_id: TurnId,
+    },
+    /// What the whole Thread changed, from its first kept Turn's `start` checkpoint to its last
+    /// kept Turn's `end` checkpoint.
+    Thread,
+    /// Uncommitted changes currently in the Thread's working tree (tracked and untracked
+    /// non-ignored files compared against `HEAD`, without touching the user's index).
+    Uncommitted,
+    /// The Thread's current branch (including uncommitted workspace changes) compared against its
+    /// base ref from their merge-base.
+    Branch {
+        /// Override the base ref (such as `"origin/main"` or `"main"`). Without this, Steady
+        /// detects the branch's base automatically.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
+}
+
+/// A Turn within a diff range that pulled or merged external commits into the working tree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DiffTurnLabel {
+    /// The Turn that pulled or merged.
+    pub turn_id: TurnId,
+    /// What git operation brought external commits into the working tree during this Turn.
+    pub kind: DiffTurnLabelKind,
+}
+
+/// Why a Turn is labelled in [`ResponseBody::ThreadDiff`]: it pulled or merged external commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum DiffTurnLabelKind {
+    /// The Turn ran `git pull` without creating a merge commit (fast-forward or rebase).
+    Pulled,
+    /// The Turn ran `git merge` or created a merge commit.
+    Merged,
+    /// The Turn both pulled and merged (for example a merge `git pull`, or both operations).
+    PulledAndMerged,
 }
 
 /// What becomes of a message that is sent while a Thread works.
@@ -979,6 +1058,25 @@ pub enum ResponseBody {
     ThreadRewound {
         /// The id of the Rewind marker written to the Thread log.
         rewind_id: RewindId,
+    },
+    /// The answer to [`RequestBody::ThreadDiff`].
+    ThreadDiff {
+        /// The unified diff patch (`git diff` format). Empty when there are no changes.
+        patch: String,
+        /// Whether `patch` was truncated to fit within Steady's frame limit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        truncated: bool,
+        /// The base ref compared against, for [`DiffRange::Branch`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+        /// Turns in the diff range that pulled or merged external commits into the working tree.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(
+            feature = "ts",
+            ts(optional = nullable, as = "Option<Vec<DiffTurnLabel>>")
+        )]
+        labeled_turns: Vec<DiffTurnLabel>,
     },
     /// The answer to [`RequestBody::ThreadSetupRetry`].
     ThreadSetupRetried,
@@ -1222,7 +1320,8 @@ pub enum ErrorCode {
     /// A `project_add`, `project_clone` or `project_move` has a path that isn't an absolute path
     /// to a directory (or, for `project_clone`, a valid absolute destination path).
     InvalidProjectPath,
-    /// A `project_add` or `project_move` points to a directory that isn't a git repository.
+    /// A `project_add`, `project_move`, file-inclusive `thread_rewind` or `thread_diff` points to
+    /// a directory that isn't a git repository.
     NotAGitRepository,
     /// A `project_remove` without `force` names a Project that still has Threads.
     ProjectHasThreads,
@@ -1302,4 +1401,18 @@ pub enum ErrorCode {
     /// A `thread_link` has a `url` that isn't the page of a pull request or an issue on a forge
     /// that Steady knows.
     InvalidLink,
+    /// A file-inclusive `thread_rewind` was refused because another live Thread shares the same
+    /// working tree.
+    WorkspaceShared,
+    /// A file-inclusive `thread_rewind` or Turn diff has no git checkpoint for the target (for
+    /// example outside a git repository or when the checkpoint ref is missing).
+    CheckpointUnavailable,
+    /// A file-inclusive `thread_rewind` failed while restoring working tree files (Steady restored
+    /// the working tree from its `pre-rewind` safety ref when possible).
+    RewindFailed,
+    /// A `thread_diff` names a Turn that doesn't exist in the Thread.
+    UnknownTurn,
+    /// A `thread_diff` could not compute its patch (for example when no base ref could be
+    /// resolved for a branch diff, or git failed).
+    DiffFailed,
 }

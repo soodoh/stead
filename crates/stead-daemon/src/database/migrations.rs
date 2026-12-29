@@ -649,6 +649,41 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (account, source)
     ) STRICT;
 ",
+    "
+    -- Hidden git-ref checkpoints captured at Turn boundaries (ADR 0008).
+    -- `thread_id` has no foreign key so rows for a deleted Thread survive until its hidden refs
+    -- are deleted (or kept while a live Fork's copied `turn_diff` items still reference them).
+    CREATE TABLE checkpoints (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        -- Canonical repository path holding the refs; outlives the Project row for `project_delete`.
+        repo TEXT NOT NULL,
+        start_ref TEXT NOT NULL,
+        start_commit TEXT NOT NULL,
+        end_ref TEXT,
+        end_commit TEXT,
+        start_head TEXT,
+        start_reflog_count INTEGER NOT NULL DEFAULT 0,
+        end_head TEXT,
+        pulled INTEGER NOT NULL DEFAULT 0,
+        merged INTEGER NOT NULL DEFAULT 0,
+        refs_synced INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (thread_id, turn_id)
+    ) STRICT;
+    CREATE INDEX checkpoints_by_repo ON checkpoints (repo);
+    CREATE INDEX checkpoints_by_refs ON checkpoints (start_ref, end_ref);
+
+    -- Pre-prompt workspace snapshot waiting to be promoted once `TurnStarted` assigns a Turn id.
+    -- Carries no foreign key on `threads(id)` so deleting a Thread before `TurnStarted` still
+    -- leaves its repository path available for post-commit cleanup of `pending-start`.
+    CREATE TABLE pending_checkpoints (
+        thread_id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        commit_oid TEXT NOT NULL,
+        head_oid TEXT,
+        reflog_count INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

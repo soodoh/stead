@@ -348,6 +348,13 @@ describe("ClientSession (sans-IO core)", () => {
 		);
 		expect(isMutatingRequest({ type: "unsupported" })).toBe(false);
 		expect(isMutatingRequest({ type: "thread_list" })).toBe(false);
+		expect(
+			isMutatingRequest({
+				type: "thread_diff",
+				thread_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+				range: { type: "thread" },
+			}),
+		).toBe(false);
 		expect(isMutatingRequest({ type: "project_list" })).toBe(false);
 		expect(isMutatingRequest({ type: "harness_list" })).toBe(false);
 		expect(
@@ -389,6 +396,12 @@ describe("ClientSession (sans-IO core)", () => {
 				thread_id,
 				target_item_id: "01KCRT0000ITEM000000000003",
 				mode: "conversation_only",
+			},
+			{
+				type: "thread_rewind",
+				thread_id,
+				target_item_id: "01KCRT0000ITEM000000000003",
+				mode: "files_too",
 			},
 			{ type: "thread_setup_retry", thread_id },
 			{ type: "thread_setup_continue", thread_id },
