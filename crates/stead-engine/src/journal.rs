@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::console::ConsoleLog;
 use crate::js::JsError;
-use crate::run::{Run, RunId, RunSubject};
+use crate::run::{Run, RunId, RunSubject, RunsFilter};
 use crate::version::VersionHash;
 
 /// The engine's storage, within one transaction. Reads see the transaction's own writes.
@@ -26,8 +26,28 @@ pub trait JournalStore {
     fn run(&mut self, id: &RunId) -> Result<Option<Run>, Self::Error>;
     /// Finds the Run of a Workflow that has this key, whatever its state and version.
     fn run_by_key(&mut self, workflow: &str, key: &str) -> Result<Option<Run>, Self::Error>;
+    /// Lists Runs matching `filter`, ordered newest first by
+    /// [`Run::effective_started_at`] descending, then [`Run::id`] descending.
+    ///
+    /// `filter.key_prefix` must be treated as a literal prefix (never a wildcard pattern) and
+    /// excludes Runs with no key. `filter.limit` is clamped to `1..=500` (default `500`).
+    /// `filter.before` names a cursor Run id and returns only Runs strictly after it in the sort
+    /// order (or empty if no Run has that id). `RunState::Skipped` Runs are included.
+    fn list_runs(&mut self, filter: &RunsFilter) -> Result<Vec<Run>, Self::Error>;
     /// Writes a Run, by its id.
     fn put_run(&mut self, run: &Run) -> Result<(), Self::Error>;
+    /// Deletes a finished Run and its per-Run journal records (calls, clock reads, metadata).
+    /// Callers deleting a keyed Run must also write a [`DeletedKeyReceipt`] in the same
+    /// transaction so its key can never be reused.
+    fn remove_run(&mut self, id: &RunId) -> Result<(), Self::Error>;
+    /// Reads the receipt left behind when a Run of `workflow` with `key` was deleted.
+    fn deleted_key_receipt(
+        &mut self,
+        workflow: &str,
+        key: &str,
+    ) -> Result<Option<DeletedKeyReceipt>, Self::Error>;
+    /// Records a receipt for a deleted Run's `(workflow, key)` pair.
+    fn put_deleted_key_receipt(&mut self, receipt: &DeletedKeyReceipt) -> Result<(), Self::Error>;
 
     /// Reads a version's source.
     fn version(&mut self, version: &VersionHash) -> Result<Option<VersionSource>, Self::Error>;
@@ -79,9 +99,13 @@ pub trait JournalStore {
     fn store_entry(&mut self, key: &str) -> Result<Option<StoreEntry>, Self::Error>;
     /// Reads the Store entries whose key starts with exactly `prefix`, by key.
     fn store_entries(&mut self, prefix: &str) -> Result<Vec<StoreEntry>, Self::Error>;
+    /// Reads the highest revision ever written for a Store key (including deleted entries), or `0`
+    /// if the key has never been written.
+    fn store_revision(&mut self, key: &str) -> Result<u64, Self::Error>;
     /// Writes a Store entry, by its key.
     fn put_store_entry(&mut self, entry: &StoreEntry) -> Result<(), Self::Error>;
-    /// Deletes a Store entry, if there is one.
+    /// Deletes a Store entry, if there is one, while preserving [`Self::store_revision`] so a
+    /// subsequent write still receives a strictly higher revision.
     fn remove_store_entry(&mut self, key: &str) -> Result<(), Self::Error>;
 
     /// Reads the timers due at or before `now`, the earliest first.
@@ -90,6 +114,20 @@ pub trait JournalStore {
     fn put_timer(&mut self, timer: &Timer) -> Result<(), Self::Error>;
     /// Clears a timer, if there is one.
     fn remove_timer(&mut self, target: &TimerTarget) -> Result<(), Self::Error>;
+}
+
+/// A receipt left behind when a keyed Run is deleted, so its `(workflow, key)` cannot be
+/// started again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedKeyReceipt {
+    /// The Workflow's name.
+    pub workflow: String,
+    /// The deleted Run's key.
+    pub key: String,
+    /// The deleted Run's id.
+    pub run_id: RunId,
+    /// When the Run was deleted, in milliseconds since the Unix epoch.
+    pub deleted_at: i64,
 }
 
 /// The source closure of one version of an entry point, which outlives changes to the files.

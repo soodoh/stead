@@ -11,10 +11,14 @@ use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::console::{ConsoleCapture, ConsoleLevel, ConsoleLog};
-use crate::controls::{NewestWorkflow, finish_run, mark_running, new_run, newest_workflow};
+use crate::controls::{
+    NewestWorkflow, finish_run, format_deleted_key_error, format_payload_error, mark_running,
+    new_run, newest_workflow, validate_payload,
+};
 use crate::duration::after;
 use crate::host::{HostError, WorkflowHost};
 use crate::journal::{
@@ -23,7 +27,8 @@ use crate::journal::{
     VersionSource,
 };
 use crate::js::{
-    CallSpec, EngineError, Event, HostCall, JsError, JsRun, Request, RunObserver, Thrown,
+    CallSpec, EngineError, Event, HostCall, HostCallError, JsError, JsRun, Request, RunObserver,
+    Thrown,
 };
 use crate::live::{Interrupt, LiveRuns};
 use crate::load::PinnedModules;
@@ -31,10 +36,14 @@ use crate::queues::{
     merge_wake, release_pool_place, release_run_concurrency, release_run_pools,
     remove_run_call_timers, try_acquire_concurrency, try_acquire_pool,
 };
-use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
+use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState, RunSummary};
+use crate::schema::Mismatch;
 use crate::triggers::TriggerError;
 use crate::version::VersionHash;
-use crate::writes::{StepWrite, apply, started, written_entry};
+use crate::writes::{
+    EntryVersion, StepWrite, apply, list_runs_with_writes, list_store_entries_with_writes, started,
+    written_entry, written_entry_count,
+};
 
 /// Runs Workflows on a [`WorkflowHost`].
 pub struct Engine<H> {
@@ -63,6 +72,20 @@ pub enum RunError<E> {
     Ending(RunOutcome),
     /// The Run has a live context already.
     Live(RunId),
+    /// A Run of this Workflow with this key was deleted, so the key can't be started again.
+    DeletedKey {
+        /// The Workflow's name.
+        workflow: String,
+        /// The key that belonged to a deleted Run.
+        key: String,
+    },
+    /// The payload did not fit the Workflow's `payload` schema.
+    InvalidPayload {
+        /// The Workflow's name.
+        workflow: String,
+        /// Every mismatch reported by the schema validator.
+        mismatches: Vec<Mismatch>,
+    },
     /// A Workflow declared or kept a Trigger rule that could not be parsed or evaluated.
     InvalidTrigger {
         /// The Workflow's name.
@@ -92,6 +115,13 @@ impl<E: fmt::Display> fmt::Display for RunError<E> {
                 )
             }
             Self::Live(id) => write!(f, "Run '{id}' is running already"),
+            Self::DeletedKey { workflow, key } => {
+                f.write_str(&format_deleted_key_error(workflow, key))
+            }
+            Self::InvalidPayload {
+                workflow,
+                mismatches,
+            } => f.write_str(&format_payload_error(workflow, mismatches)),
             Self::InvalidTrigger {
                 workflow,
                 index,
@@ -362,6 +392,8 @@ enum Waited<E> {
 enum CallFailure<E> {
     /// The workflow gets this one.
     Host(HostError),
+    /// A Run with `(workflow, key)` was deleted, leaving a receipt.
+    DeletedKey { workflow: String, key: String },
     /// The database failed.
     Journal(E),
 }
@@ -466,26 +498,43 @@ enum PollPools {
     },
 }
 
+/// How a `within` Pool reached [`PoolState::Ending`], deciding whether settling it counts as
+/// forward progress and whether it holds a Pool place to release.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolEndMode {
+    /// Live Pool acquisition that was not already settled (`made_progress` on success, releases
+    /// its Pool place).
+    Live,
+    /// Already-settled Pool that reacquired a place (`!made_progress`, releases its Pool place).
+    Reacquired,
+    /// Already-settled Pool that replayed without acquiring a place (`!made_progress`, no Pool
+    /// place to release).
+    Replaying,
+}
+
 /// Lifecycle of one active `within(pool, …)` call in the current drive.
 enum PoolState {
     /// Queued in the Pool waiting for a place. When `reacquiring` is true, this was promoted from
     /// `Replaying` (`fn` is already running).
     Waiting { limit: u32, reacquiring: bool },
-    /// `fn` ended while queued for or holding a reacquired Pool place; awaiting release and return
-    /// to `Replaying { ended: true }` if its outcome and causal order still match, or transition to
-    /// `Ending` otherwise.
-    FinishingReacquire { error: Option<Thrown> },
+    /// `fn` ended while replaying, queued for, or holding a reacquired Pool place; awaiting
+    /// outcome and causal order check, releasing the place when `has_place` is true, and returning
+    /// to `Replaying { ended: true }` if unchanged or transitioning to `Ending` otherwise.
+    FinishingReplay {
+        error: Option<Thrown>,
+        has_place: bool,
+    },
     /// Acquired a Pool place while polling waiting Pools; awaiting `Event::StartPool` delivery in
     /// `entered_order`.
     Starting { entered_order: u64 },
     /// Holds a Pool place while `fn` runs (`reacquiring` is true when promoted from `Replaying`
     /// or re-entered from `unentered_held_pools` on restart).
     Held { reacquiring: bool },
-    /// `fn` ended while holding or finishing reacquisition of a Pool place; awaiting commit to
-    /// release the place and settle.
+    /// `fn` ended while holding, replaying, or finishing reacquisition of a Pool place; awaiting
+    /// commit to settle (and release the place when `mode` holds one).
     Ending {
         error: Option<Thrown>,
-        reacquiring: bool,
+        mode: PoolEndMode,
     },
     /// Already settled in an earlier drive; `fn` is replaying without holding a Pool place.
     Replaying { ended: bool },
@@ -937,14 +986,22 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                         }
                     }
                     Request::StepEnded { name, result } => self.ending.push((name, result)),
-                    Request::PoolEnded { name, error } => match self.pools.get_mut(&name) {
-                        Some(PoolState::Replaying { ended }) => *ended = true,
+                    Request::PoolEnded { name, error } => match self.pools.get(&name) {
+                        Some(PoolState::Replaying { ended: false }) => {
+                            self.pools.insert(
+                                name,
+                                PoolState::FinishingReplay {
+                                    error,
+                                    has_place: false,
+                                },
+                            );
+                        }
                         Some(PoolState::Held { reacquiring: false }) => {
                             self.pools.insert(
                                 name,
                                 PoolState::Ending {
                                     error,
-                                    reacquiring: false,
+                                    mode: PoolEndMode::Live,
                                 },
                             );
                         }
@@ -954,8 +1011,13 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                                 reacquiring: true, ..
                             },
                         ) => {
-                            self.pools
-                                .insert(name, PoolState::FinishingReacquire { error });
+                            self.pools.insert(
+                                name,
+                                PoolState::FinishingReplay {
+                                    error,
+                                    has_place: true,
+                                },
+                            );
                         }
                         _ => {}
                     },
@@ -980,8 +1042,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             // Nothing in the code can go on after that.
             let closed = matches!(ended, Some(Ended::Threw(_) | Ended::Stopped(_)));
             if !closed {
-                if let Some((name, error)) = self.take_finishing_reacquire_pool() {
-                    self.finish_reacquiring_pool(name, error).await?;
+                if let Some((name, error, has_place)) = self.take_finishing_replay_pool() {
+                    self.finish_replaying_pool(name, error, has_place).await?;
                     continue;
                 }
                 // A result from the journal may end the code, so the calls to retry start first.
@@ -1030,6 +1092,11 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                                 self.note_seen_order(o);
                             }
                             self.pools.remove(&name);
+                            if self.has_other_open_calls()
+                                && self.records.get(&name).is_some_and(is_failure)
+                            {
+                                self.failed_beside_others.insert(name.clone());
+                            }
                             inbox.extend(js.deliver(Event::FinishPool { name }).await?);
                         }
                     }
@@ -1037,12 +1104,17 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 }
             }
 
-            if let Some((name, result)) = self.next_ended_step(js).await? {
+            if (closed || self.top_level_host_call_pool_order_barrier().is_none())
+                && let Some((name, result)) = self.next_ended_step(js).await?
+            {
                 inbox.extend(self.end_attempt(js, name, result, closed).await?);
                 continue;
             }
-            if !closed && let Some((name, error, reacquiring)) = self.take_ending_pool() {
-                inbox.extend(self.end_pool(js, name, error, reacquiring).await?);
+            if !closed
+                && self.top_level_host_call_pool_order_barrier().is_none()
+                && let Some((name, error, mode)) = self.take_ending_pool()
+            {
+                inbox.extend(self.end_pool(js, name, error, mode).await?);
                 continue;
             }
 
@@ -1097,7 +1169,10 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     }
                     let result = match result {
                         Ok(answer) => self.take_answer(step, answer).await?,
-                        Err(CallFailure::Host(err)) => Err(err.message),
+                        Err(CallFailure::Host(err)) => Err(HostCallError::Message(err.message)),
+                        Err(CallFailure::DeletedKey { workflow, key }) => {
+                            Err(HostCallError::DeletedKey { workflow, key })
+                        }
                         Err(CallFailure::Journal(err)) => {
                             return Err(Halt::Broken(RunError::Journal(err)));
                         }
@@ -1107,13 +1182,21 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 Wake::Waited(Waited::Backoff { step }) => {
                     if !closed && !self.upgrading {
                         self.backing_off.remove(&step);
-                        inbox.extend(self.start_attempt(js, step).await?);
+                        if self.top_level_host_call_pool_order_barrier().is_some() {
+                            self.called.push_back(step);
+                        } else {
+                            inbox.extend(self.start_attempt(js, step).await?);
+                        }
                     }
                 }
                 Wake::Waited(Waited::Sleep { name }) => {
                     self.sleeping.remove(&name);
                     if !closed && !self.upgrading {
-                        inbox.extend(self.finish_sleep(js, name).await?);
+                        if self.top_level_host_call_pool_order_barrier().is_some() {
+                            self.called.push_back(name);
+                        } else {
+                            inbox.extend(self.finish_sleep(js, name).await?);
+                        }
                     }
                 }
                 // The Run's state is checked with every commit, and waiting Pools may now be free.
@@ -1170,7 +1253,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             || self.pools.values().any(|state| {
                 matches!(
                     state,
-                    PoolState::FinishingReacquire { .. }
+                    PoolState::FinishingReplay { .. }
                         | PoolState::Starting { .. }
                         | PoolState::Ending { .. }
                         | PoolState::Replaying { ended: true }
@@ -1196,12 +1279,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             || !self.running.is_empty()
             || !self.backing_off.is_empty()
             || !self.sleeping.is_empty()
-            || self.pools.values().any(|state| {
-                matches!(
-                    state,
-                    PoolState::Waiting { .. } | PoolState::Starting { .. } | PoolState::Held { .. }
-                )
-            })
+            || !self.pools.is_empty()
     }
 
     fn is_blocked_by_waiting_pool(&self, name: &str) -> bool {
@@ -1226,6 +1304,21 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             .cloned()
     }
 
+    fn blocked_by_top_level_host_call(&self, name: &str) -> bool {
+        self.open_top_level_host_calls > 0
+            && self.made.get(name).is_some_and(|made| {
+                made.pools.iter().any(|pool| {
+                    matches!(
+                        self.pools.get(pool),
+                        Some(
+                            PoolState::Replaying { ended: false }
+                                | PoolState::Held { reacquiring: true }
+                        )
+                    )
+                })
+            })
+    }
+
     /// Returns an enclosing `PoolState::Replaying { ended: false }` Pool that must be reacquired
     /// before starting `name`.
     ///
@@ -1241,10 +1334,49 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         self.enclosing_replaying_pool(name)
     }
 
+    /// Order barrier active only while a top-level (`onEnd`) host call is in flight
+    /// (`self.open_top_level_host_calls > 0`) alongside an open settled Pool in
+    /// `Replaying { ended: false }`, `Held { reacquiring: true }`, or
+    /// `Waiting { reacquiring: true, .. }`.
+    ///
+    /// Returns the lowest journaled `settled.order` among those open settled Pools, or `None` when
+    /// no top-level host call is in flight or no settled Pool is still open. Recorded events at or
+    /// after this order and all live launches/settlements wait until the barrier clears so nothing
+    /// can advance `last_delivered_order` past an unchanged Pool's `settled.order`.
+    fn top_level_host_call_pool_order_barrier(&self) -> Option<u64> {
+        if self.open_top_level_host_calls == 0 {
+            return None;
+        }
+        self.pools
+            .iter()
+            .filter_map(|(name, state)| {
+                matches!(
+                    state,
+                    PoolState::Replaying { ended: false }
+                        | PoolState::Held { reacquiring: true }
+                        | PoolState::Waiting {
+                            reacquiring: true,
+                            ..
+                        }
+                )
+                .then(|| self.records.get(name).and_then(order))
+                .flatten()
+            })
+            .min()
+    }
+
+    fn pool_live_start_order(&self, name: &str, call: &CallRecord) -> u64 {
+        self.preserved_entered_order(name, call)
+            .unwrap_or(self.next_order)
+    }
+
     /// Whether starting retried call `name` in [`Self::next_retry`] or [`Self::next_recorded`]
     /// should wait for an enclosing replaying or ending Pool to finish closing via replay,
     /// [`Self::end_pool`], or an in-flight top-level (`onEnd`) host call.
     fn should_defer_retry(&self, name: &str) -> bool {
+        if self.blocked_by_top_level_host_call(name) {
+            return true;
+        }
         let Some(made) = self.made.get(name) else {
             return false;
         };
@@ -1252,24 +1384,17 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         made.pools.iter().any(|pool| match self.pools.get(pool) {
             Some(
                 PoolState::Replaying { ended: true }
-                | PoolState::FinishingReacquire { .. }
+                | PoolState::FinishingReplay { .. }
                 | PoolState::Ending { .. },
             ) => true,
-            Some(PoolState::Replaying { ended: false }) => {
-                self.open_top_level_host_calls > 0
-                    || call_order.is_some_and(|call_order| {
-                        self.records
-                            .get(pool)
-                            .and_then(order)
-                            .is_some_and(|pool_order| pool_order < call_order)
-                    })
+            Some(PoolState::Replaying { ended: false } | PoolState::Held { reacquiring: true }) => {
+                call_order.is_some_and(|call_order| {
+                    self.records
+                        .get(pool)
+                        .and_then(order)
+                        .is_some_and(|pool_order| pool_order < call_order)
+                })
             }
-            Some(PoolState::Held { reacquiring: true }) => call_order.is_some_and(|call_order| {
-                self.records
-                    .get(pool)
-                    .and_then(order)
-                    .is_some_and(|pool_order| pool_order < call_order)
-            }),
             _ => false,
         })
     }
@@ -1292,24 +1417,24 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         seen.is_none_or(|max| entered > max).then_some(entered)
     }
 
-    fn take_finishing_reacquire_pool(&mut self) -> Option<(String, Option<Thrown>)> {
+    fn take_finishing_replay_pool(&mut self) -> Option<(String, Option<Thrown>, bool)> {
         let name = self.pools.iter().find_map(|(name, state)| {
-            matches!(state, PoolState::FinishingReacquire { .. }).then(|| name.clone())
+            matches!(state, PoolState::FinishingReplay { .. }).then(|| name.clone())
         })?;
-        let Some(PoolState::FinishingReacquire { error }) = self.pools.remove(&name) else {
+        let Some(PoolState::FinishingReplay { error, has_place }) = self.pools.remove(&name) else {
             unreachable!();
         };
-        Some((name, error))
+        Some((name, error, has_place))
     }
 
-    fn take_ending_pool(&mut self) -> Option<(String, Option<Thrown>, bool)> {
+    fn take_ending_pool(&mut self) -> Option<(String, Option<Thrown>, PoolEndMode)> {
         let name = self.pools.iter().find_map(|(name, state)| {
             matches!(state, PoolState::Ending { .. }).then(|| name.clone())
         })?;
-        let Some(PoolState::Ending { error, reacquiring }) = self.pools.remove(&name) else {
+        let Some(PoolState::Ending { error, mode }) = self.pools.remove(&name) else {
             unreachable!();
         };
-        Some((name, error, reacquiring))
+        Some((name, error, mode))
     }
 
     /// Releases any held Pool places from before this drive that replay did not re-enter (for
@@ -1480,17 +1605,19 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         Ok(())
     }
 
-    /// Finishes a reacquiring Pool (queued or held) whose `fn` ended. When no event at or beyond
-    /// its journaled `settled.order` has been delivered in this drive and its outcome matches the
-    /// journaled settlement, this releases the Pool place without modifying `settled` and returns
-    /// the Pool to `PoolState::Replaying { ended: true }` so `Recorded::PoolEnd` closes it at its
-    /// original `settled.order`; otherwise it transitions to `PoolState::Ending` so
-    /// [`Self::take_ending_pool`] releases the place and settles it at `next_order` after
-    /// [`Self::next_recorded`] replays earlier-ordered settled siblings.
-    async fn finish_reacquiring_pool(
+    /// Finishes a replaying or reacquiring Pool (queued or held) whose `fn` ended. When no event at
+    /// or beyond its journaled `settled.order` has been delivered in this drive and its outcome
+    /// matches the journaled settlement, this releases the Pool place (when `has_place` is true)
+    /// without modifying `settled` and returns the Pool to `PoolState::Replaying { ended: true }`
+    /// so `Recorded::PoolEnd` closes it at its original `settled.order`; otherwise it transitions
+    /// to `PoolState::Ending` so [`Self::take_ending_pool`] settles it at `next_order` (releasing
+    /// the place only when `has_place` is true) after [`Self::next_recorded`] replays
+    /// earlier-ordered settled siblings.
+    async fn finish_replaying_pool(
         &mut self,
         name: String,
         error: Option<Thrown>,
+        has_place: bool,
     ) -> Result<(), Halt<H::JournalError>> {
         let matches_recorded = self
             .records
@@ -1513,26 +1640,27 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     }
             });
         if !matches_recorded {
-            self.pools.insert(
-                name,
-                PoolState::Ending {
-                    error,
-                    reacquiring: true,
-                },
-            );
+            let mode = if has_place {
+                PoolEndMode::Reacquired
+            } else {
+                PoolEndMode::Replaying
+            };
+            self.pools.insert(name, PoolState::Ending { error, mode });
             return Ok(());
         }
-        let now = self.host.now();
-        let pool = name.clone();
-        let wake = self
-            .commit(move |tx, run| {
-                let wake = release_pool_place(tx, &pool, &run.id, &pool)?;
-                ensure_running(tx, run, now)?;
-                Ok(wake)
-            })
-            .await?;
-        self.run.state = RunState::Running;
-        self.wake(&wake);
+        if has_place {
+            let now = self.host.now();
+            let pool = name.clone();
+            let wake = self
+                .commit(move |tx, run| {
+                    let wake = release_pool_place(tx, &pool, &run.id, &pool)?;
+                    ensure_running(tx, run, now)?;
+                    Ok(wake)
+                })
+                .await?;
+            self.run.state = RunState::Running;
+            self.wake(&wake);
+        }
         self.pools
             .insert(name, PoolState::Replaying { ended: true });
         Ok(())
@@ -1648,17 +1776,18 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         Ok(())
     }
 
-    /// Releases a Pool place and settles its `within` call once `fn` finishes.
+    /// Settles a `within` call once `fn` finishes, releasing its Pool place when `mode` holds one.
     async fn end_pool(
         &mut self,
         js: &JsRun<PinnedModules>,
         name: String,
         error: Option<Thrown>,
-        reacquiring: bool,
+        mode: PoolEndMode,
     ) -> Result<Vec<Request>, Halt<H::JournalError>> {
         let now = self.host.now();
         let done = error.is_none();
-        let made_progress = done && !reacquiring;
+        let made_progress = done && mode == PoolEndMode::Live;
+        let release_place = matches!(mode, PoolEndMode::Live | PoolEndMode::Reacquired);
         let outcome = match error {
             None => CallOutcome::Done { value: None },
             Some(Thrown { error, calls, .. }) => CallOutcome::Failed {
@@ -1677,7 +1806,11 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         let journaled = record.clone();
         let wake = self
             .commit(move |tx, run| {
-                let wake = release_pool_place(tx, &journaled.name, &run.id, &journaled.name)?;
+                let wake = if release_place {
+                    release_pool_place(tx, &journaled.name, &run.id, &journaled.name)?
+                } else {
+                    Vec::new()
+                };
                 tx.put_call(&run.id, &journaled)?;
                 ensure_running_progress(tx, run, now, made_progress)?;
                 Ok(wake)
@@ -1968,7 +2101,8 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             })
             .await?;
         let Some(ready) = ready else {
-            // It was given the id of a Run that never came to be, so its result can't be used.
+            // Another Run took or deleted a start key, or modified a Store entry this Step read
+            // in `update()`, so this attempt's result can't be used.
             let mut requests = js
                 .deliver(Event::GiveUpAttempt { name: name.clone() })
                 .await?;
@@ -2006,23 +2140,37 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     }
 
     /// Takes the next call in `self.called` that isn't waiting on an enclosing Pool acquisition or
-    /// on an in-flight top-level (`onEnd`) host call that may finish an enclosing replaying Pool.
+    /// on an in-flight top-level (`onEnd`) host call while an open settled Pool is replaying or
+    /// reacquiring.
+    ///
+    /// Also skips already-settled non-retry calls defensively so deferred recorded events are
+    /// never executed live.
     fn next_runnable_call(&mut self) -> Option<String> {
+        if self.top_level_host_call_pool_order_barrier().is_some() {
+            return None;
+        }
         let index = self.called.iter().position(|name| {
-            !self.is_blocked_by_waiting_pool(name)
-                && !(self.open_top_level_host_calls > 0
-                    && self.enclosing_replaying_pool(name).is_some())
+            if self.is_blocked_by_waiting_pool(name) || self.blocked_by_top_level_host_call(name) {
+                return false;
+            }
+            self.records
+                .get(name)
+                .is_none_or(|call| call.settled.is_none() || failed(call, true))
         })?;
         self.called.remove(index)
     }
 
     /// Takes the next non-Pool call that the code made and that the last pause marked to run
-    /// again, deferring calls whose enclosing replaying Pool settled earlier or is waiting on an
-    /// in-flight top-level (`onEnd`) host call so replay closes that Pool first.
+    /// again, deferring calls while an in-flight top-level (`onEnd`) host call keeps an open
+    /// settled Pool's order barrier active or while an enclosing replaying Pool settled earlier so
+    /// replay closes that Pool first.
     ///
     /// Retried `within` Pools are scheduled by [`Self::next_recorded`] at their recorded
     /// `entered_order` so concurrent siblings replay in the same order.
     fn next_retry(&mut self) -> Option<String> {
+        if self.top_level_host_call_pool_order_barrier().is_some() {
+            return None;
+        }
         let index = self.called.iter().position(|name| {
             !self.is_blocked_by_waiting_pool(name)
                 && !self.should_defer_retry(name)
@@ -2062,8 +2210,12 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             }
         }
 
+        let barrier = self.top_level_host_call_pool_order_barrier();
         let mut best: Option<Candidate> = None;
         let mut consider = |candidate: Candidate| {
+            if barrier.is_some_and(|min| candidate.order() >= min) {
+                return;
+            }
             if best.as_ref().is_none_or(|b| candidate.order() < b.order()) {
                 best = Some(candidate);
             }
@@ -2084,10 +2236,12 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     && !self.is_blocked_by_waiting_pool(name)
                     && (retry || call.entered_order.is_some())
                     && !(retry && self.should_defer_retry(name))
+                    // `barrier` defers candidates at or after any open settled Pool's
+                    // `settled.order`; also defer enclosed unsettled held Pools whose earlier
+                    // `entered_order` would still run during an enclosing `onEnd` host call.
+                    && !self.blocked_by_top_level_host_call(name)
                 {
-                    let order = self
-                        .preserved_entered_order(name, call)
-                        .unwrap_or(self.next_order);
+                    let order = self.pool_live_start_order(name, call);
                     consider(Candidate::PoolLiveStart(index, order));
                 }
                 continue;
@@ -2269,9 +2423,87 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     Ok(Answer::Value(entry.map(|entry| entry.value)))
                 })
             }
+            HostCall::ReadEntryVersioned { key } => {
+                let writes = self.writes_of(step);
+                let local_version = written_entry_count(writes, &key);
+                if let Some(written) = written_entry(writes, &key) {
+                    let snapshot = EntrySnapshot {
+                        found: written.is_some(),
+                        value: written,
+                        expected: None,
+                        local_version,
+                    };
+                    let payload =
+                        serde_json::to_value(snapshot).expect("EntrySnapshot is plain JSON data");
+                    return Ok(Box::pin(ready(Ok(Answer::Value(Some(payload))))));
+                }
+                Box::pin(async move {
+                    let (entry, revision) = host
+                        .transact(move |tx| Ok((tx.store_entry(&key)?, tx.store_revision(&key)?)))
+                        .await
+                        .map_err(CallFailure::Journal)?;
+                    let snapshot = EntrySnapshot {
+                        found: entry.is_some(),
+                        expected: Some(EntryVersion {
+                            exists: entry.is_some(),
+                            revision,
+                        }),
+                        value: entry.map(|entry| entry.value),
+                        local_version,
+                    };
+                    let payload =
+                        serde_json::to_value(snapshot).expect("EntrySnapshot is plain JSON data");
+                    Ok(Answer::Value(Some(payload)))
+                })
+            }
+            HostCall::ReadEntries { prefix } => {
+                let writes = self.writes_of(step).to_vec();
+                Box::pin(async move {
+                    let entries = host
+                        .transact(move |tx| list_store_entries_with_writes(tx, &prefix, &writes))
+                        .await
+                        .map_err(CallFailure::Journal)?;
+                    let list: Vec<Value> = entries
+                        .into_iter()
+                        .map(|(key, value)| json!({ "key": key, "value": value }))
+                        .collect();
+                    Ok(Answer::Value(Some(Value::Array(list))))
+                })
+            }
             HostCall::SetEntry { key, value } => {
-                self.write(step, StepWrite::SetEntry { key, value }).await?;
+                self.write(
+                    step,
+                    StepWrite::SetEntry {
+                        key,
+                        value,
+                        expected: None,
+                    },
+                )
+                .await?;
                 Box::pin(ready(Ok(Answer::Value(None))))
+            }
+            HostCall::UpdateEntry {
+                key,
+                value,
+                expected,
+                local_version,
+            } => {
+                if step.is_some()
+                    && written_entry_count(self.writes_of(step), &key) != local_version
+                {
+                    return Ok(Box::pin(ready(Ok(Answer::Value(Some(json!(false)))))));
+                }
+                let committed = self
+                    .write(
+                        step,
+                        StepWrite::SetEntry {
+                            key,
+                            value,
+                            expected,
+                        },
+                    )
+                    .await?;
+                Box::pin(ready(Ok(Answer::Value(Some(json!(committed))))))
             }
             HostCall::RemoveEntry { key } => {
                 self.write(step, StepWrite::RemoveEntry { key }).await?;
@@ -2281,25 +2513,64 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 workflow,
                 key,
                 payload,
+                subject,
             } => {
+                if let Some(existing) = started(self.writes_of(step)).find(|other| {
+                    other.workflow == workflow && other.key.as_deref() == Some(key.as_str())
+                }) {
+                    return Ok(Box::pin(ready(Ok(Answer::Value(Some(json!(existing.id)))))));
+                }
                 let folder = host.workflows();
-                let Some(target) = newest_workflow(&folder, &workflow) else {
-                    return Ok(refuse(format!("there is no workflow named '{workflow}'")));
-                };
-                let new = NewRun {
-                    id: host.new_run_id(),
-                    workflow,
-                    key: Some(key),
-                    payload,
-                };
-                let run = Box::new(new_run(new, &target.source, host.now()));
+                let target = newest_workflow(&folder, &workflow);
                 Box::pin(async move {
-                    let existing = run_with_key_of(&*host, &run).await;
-                    Ok(Answer::Start {
-                        existing: existing.map_err(CallFailure::Journal)?,
-                        run,
-                        target: Box::new(target),
-                    })
+                    match key_status_of(&*host, &workflow, Some(&key))
+                        .await
+                        .map_err(CallFailure::Journal)?
+                    {
+                        KeyStatus::Existing(id) => Ok(Answer::Value(Some(json!(id)))),
+                        KeyStatus::Deleted => Err(CallFailure::DeletedKey { workflow, key }),
+                        KeyStatus::Free => {
+                            let Some(target) = target else {
+                                return Err(CallFailure::Host(HostError::new(format!(
+                                    "there is no workflow named '{workflow}'"
+                                ))));
+                            };
+                            if let Err(mismatches) =
+                                validate_payload(target.payload.as_ref(), &payload)
+                            {
+                                let message = format_payload_error(&workflow, &mismatches);
+                                return Err(CallFailure::Host(HostError::new(message)));
+                            }
+                            let new = NewRun {
+                                id: host.new_run_id(),
+                                workflow,
+                                key: Some(key),
+                                payload,
+                                subject,
+                            };
+                            let run = Box::new(new_run(new, &target.source, host.now()));
+                            Ok(Answer::Start {
+                                existing: None,
+                                run,
+                                target: Box::new(target),
+                            })
+                        }
+                    }
+                })
+            }
+            HostCall::Runs { filter } => {
+                let writes = self.writes_of(step).to_vec();
+                let now = host.now();
+                Box::pin(async move {
+                    let runs = host
+                        .transact(move |tx| list_runs_with_writes(tx, &filter, &writes, now))
+                        .await
+                        .map_err(CallFailure::Journal)?;
+                    let summaries: Vec<RunSummary> =
+                        runs.iter().map(RunSummary::from_run).collect();
+                    let value =
+                        serde_json::to_value(summaries).expect("RunSummary is plain JSON data");
+                    Ok(Answer::Value(Some(value)))
                 })
             }
             HostCall::Cancel { run, reason } => {
@@ -2330,7 +2601,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         &mut self,
         step: Option<String>,
         answer: Answer,
-    ) -> Result<Result<Option<Value>, String>, Halt<H::JournalError>> {
+    ) -> Result<Result<Option<Value>, HostCallError>, Halt<H::JournalError>> {
         let step = step.as_deref();
         match answer {
             Answer::Value(value) => Ok(Ok(value)),
@@ -2353,17 +2624,29 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 if let Some(id) = existing {
                     return Ok(Ok(Some(json!(id))));
                 }
-                let start = StepWrite::Start {
-                    run: run.clone(),
-                    target,
-                };
-                if self.write(step, start).await? {
-                    return Ok(Ok(Some(json!(run.id))));
+                loop {
+                    let start = StepWrite::Start {
+                        run: run.clone(),
+                        target: target.clone(),
+                    };
+                    if self.write(step, start).await? {
+                        return Ok(Ok(Some(json!(run.id))));
+                    }
+                    // Another Run took or deleted the key in the meantime.
+                    match key_status_of(&*self.host, &run.workflow, run.key.as_deref())
+                        .await
+                        .map_err(|err| Halt::Broken(RunError::Journal(err)))?
+                    {
+                        KeyStatus::Existing(id) => return Ok(Ok(Some(json!(id)))),
+                        KeyStatus::Deleted => {
+                            return Ok(Err(HostCallError::DeletedKey {
+                                workflow: run.workflow,
+                                key: run.key.expect("start() always supplies a key"),
+                            }));
+                        }
+                        KeyStatus::Free => {}
+                    }
                 }
-                // Another Run took the key in the meantime.
-                let existing = run_with_key_of(&*self.host, &run).await;
-                let existing = existing.map_err(|err| Halt::Broken(RunError::Journal(err)))?;
-                Ok(Ok(existing.map(|id| json!(id))))
             }
         }
     }
@@ -2603,17 +2886,45 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     }
 }
 
-/// The id of the Run that already has the key of a new one.
-async fn run_with_key_of<H: WorkflowHost>(
+/// Snapshot returned to JS `store.entry().update()` for optimistic compare-and-set.
+#[derive(Serialize)]
+struct EntrySnapshot {
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
+    expected: Option<EntryVersion>,
+    #[serde(rename = "localVersion")]
+    local_version: usize,
+}
+
+/// Whether a `(workflow, key)` pair is free, held by an existing Run, or retired by a deleted
+/// Run's receipt.
+enum KeyStatus {
+    Free,
+    Existing(RunId),
+    Deleted,
+}
+
+async fn key_status_of<H: WorkflowHost>(
     host: &H,
-    new: &Run,
-) -> Result<Option<RunId>, H::JournalError> {
-    let (workflow, key) = (new.workflow.clone(), new.key.clone());
-    let run = host.transact(move |tx| match key {
-        Some(key) => tx.run_by_key(&workflow, &key),
-        None => Ok(None),
-    });
-    Ok(run.await?.map(|run| run.id))
+    workflow: &str,
+    key: Option<&str>,
+) -> Result<KeyStatus, H::JournalError> {
+    let workflow = workflow.to_owned();
+    let key = key.map(str::to_owned);
+    host.transact(move |tx| {
+        let Some(key) = key else {
+            return Ok(KeyStatus::Free);
+        };
+        if let Some(existing) = tx.run_by_key(&workflow, &key)? {
+            return Ok(KeyStatus::Existing(existing.id));
+        }
+        if tx.deleted_key_receipt(&workflow, &key)?.is_some() {
+            return Ok(KeyStatus::Deleted);
+        }
+        Ok(KeyStatus::Free)
+    })
+    .await
 }
 
 /// Keeps what a Run's code reads and writes between commits: clock values until the next one, and

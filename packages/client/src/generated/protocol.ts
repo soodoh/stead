@@ -308,7 +308,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link";
 
 /**
  * What becomes of a message that is sent while a Thread works.
@@ -1316,6 +1316,77 @@ id: ItemId,
 text: string, };
 
 /**
+ * Per-billing-account quota published to the Environment index under [`QUOTA_RECORD_KIND`].
+ */
+export type QuotaRecord = { 
+/**
+ * The billing account id, matching the Environment index record's key:
+ * `profiles.<slug>.usage.account` when configured, or `<harness>:<home>` otherwise.
+ */
+account: string, 
+/**
+ * Quota windows reported for this account (such as 5-hour, weekly, or monthly limits).
+ */
+windows: Array<QuotaWindow>, 
+/**
+ * Where the latest data for this record came from.
+ */
+source: QuotaSource, 
+/**
+ * When the latest reading in this record was collected.
+ */
+updated_at: Timestamp, 
+/**
+ * How long after `updated_at`, in seconds, before the reading is considered stale
+ * (twice the source's poll interval, or 15 minutes for Harness reports).
+ */
+stale_after_secs: number, 
+/**
+ * Whether the latest reading is older than `stale_after_secs`.
+ */
+stale: boolean, 
+/**
+ * Enabled profile slugs that bill to this account, sorted by slug.
+ */
+profiles: Array<string>, };
+
+/**
+ * Where a [`QuotaRecord`] reading came from.
+ *
+ * Later work may add sources, so matches outside this crate need a wildcard arm.
+ */
+export type QuotaSource = { "type": "harness", 
+/**
+ * The Harness id, such as `"claude"`.
+ */
+harness: string, } | { "type": "agy_usage" } | { "type": "http", 
+/**
+ * The source's id in `steady.toml`.
+ */
+id: string, };
+
+/**
+ * One usage window within a [`QuotaRecord`].
+ */
+export type QuotaWindow = { 
+/**
+ * Window name, such as `"5h"`, `"7d"`, `"five_hour"`, or a model group name.
+ */
+name: string, 
+/**
+ * How much of the window has been used. For percentage-only sources, `0.0..=100.0`.
+ */
+used: number, 
+/**
+ * The window's limit. For percentage-only sources, `100.0`.
+ */
+limit: number, 
+/**
+ * When the window resets, if known.
+ */
+resets_at?: Timestamp | null, };
+
+/**
  * Why the server refused a [`Hello`].
  */
 export type RejectReason = { "type": "major_mismatch" } | { "type": "build_mismatch", 
@@ -1440,6 +1511,14 @@ workspace?: WorkspaceStrategy | null, } | { "type": "thread_setup_retry",
  * The Thread.
  */
 thread_id: ThreadId, } | { "type": "thread_setup_continue", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_resume_now", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_resume_at_reset", 
 /**
  * The Thread.
  */
@@ -1877,7 +1956,11 @@ thread: Thread, } | { "type": "thread_rewound",
 /**
  * The id of the Rewind marker written to the Thread log.
  */
-rewind_id: RewindId, } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_marked_read" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+rewind_id: RewindId, } | { "type": "thread_setup_retried" } | { "type": "thread_setup_continued" } | { "type": "thread_resumed" } | { "type": "thread_resume_scheduled", 
+/**
+ * When Steady will try to resume the Thread.
+ */
+resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -2125,7 +2208,7 @@ threads?: Array<ThreadId> | null, };
  * What a [`SteadReason`] is about. A name this build doesn't know decodes as
  * [`SteadReasonKind::Unknown`], which keeps it.
  */
-export type SteadReasonKind = "interrupted_turn" | "lost_background_work" | string;
+export type SteadReasonKind = "interrupted_turn" | "lost_background_work" | "usage_limit_reset" | string;
 
 /**
  * What a client subscribes to.
@@ -2787,6 +2870,23 @@ export type Ulid = string;
  * Which side of a build mismatch to upgrade.
  */
 export type Upgrade = "client" | "server" | "either";
+
+/**
+ * Whether a Thread in [`ThreadState::WaitingForReset`] has a scheduled resume, or ran out of
+ * retries after hitting the usage limit again.
+ *
+ * Later work may add variants, so matches outside this crate need a wildcard arm.
+ */
+export type UsageLimitResume = { "type": "scheduled", 
+/**
+ * When Steady will next try to resume the Thread.
+ */
+resume_at: Timestamp, 
+/**
+ * Which fixed-interval retry this is (0 for the initial reset-time schedule or a
+ * fresh future reset time, 1..=3 for the 2, 5, and 15 minute retries).
+ */
+retry: number, } | { "type": "refused" };
 
 /**
  * A UUIDv7 (RFC 9562), the form of every client request id.

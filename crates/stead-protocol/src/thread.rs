@@ -97,6 +97,30 @@ pub enum ThreadState {
     Interrupted,
 }
 
+/// Whether a Thread in [`ThreadState::WaitingForReset`] has a scheduled resume, or ran out of
+/// retries after hitting the usage limit again.
+///
+/// Later work may add variants, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UsageLimitResume {
+    /// Steady will try to resume the Thread at `resume_at`.
+    Scheduled {
+        /// When Steady will next try to resume the Thread.
+        resume_at: Timestamp,
+        /// Which fixed-interval retry this is (0 for the initial reset-time schedule or a
+        /// fresh future reset time, 1..=3 for the 2, 5, and 15 minute retries).
+        #[serde(default)]
+        retry: u32,
+    },
+    /// The scheduled resume and all retries were refused by the usage limit. The Thread stays
+    /// [`ThreadState::WaitingForReset`] until the user resumes it now, sends a message, or
+    /// switches profile.
+    Refused,
+}
+
 /// The messages to a Thread that Steady holds: those sent while it worked that don't steer its
 /// Turn, those sent to queue while its agent waited for the answer to a question, and those that a
 /// [Stop](crate::request::RequestBody::ThreadStop) took back unread. They go out in order, one

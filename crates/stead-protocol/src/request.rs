@@ -195,6 +195,21 @@ pub enum RequestBody {
         /// The Thread.
         thread_id: ThreadId,
     },
+    /// Resumes a Thread that is [`WaitingForReset`](crate::thread::ThreadState::WaitingForReset)
+    /// right away, cancelling any scheduled resume or retries. Never retried automatically if the
+    /// usage limit hits again. Steady answers [`ResponseBody::ThreadResumed`].
+    ThreadResumeNow {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Schedules a durable timer to resume a Thread that is
+    /// [`WaitingForReset`](crate::thread::ThreadState::WaitingForReset) at its recorded reset
+    /// time. Refused with [`ErrorCode::NoResetTime`] when the Harness reported no reset time.
+    /// Steady answers [`ResponseBody::ThreadResumeScheduled`].
+    ThreadResumeAtReset {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
     /// Asks for every Thread. Steady answers [`ResponseBody::ThreadList`].
     ThreadList,
     /// Sends a Thread's agent a message. Steady answers [`ResponseBody::ThreadSent`] once it has
@@ -681,6 +696,8 @@ impl RequestBody {
             | Self::ThreadRewind { .. }
             | Self::ThreadSetupRetry { .. }
             | Self::ThreadSetupContinue { .. }
+            | Self::ThreadResumeNow { .. }
+            | Self::ThreadResumeAtReset { .. }
             | Self::ThreadMarkRead { .. }
             | Self::ThreadLink { .. }
             | Self::SubagentStop { .. }
@@ -967,6 +984,13 @@ pub enum ResponseBody {
     ThreadSetupRetried,
     /// The answer to [`RequestBody::ThreadSetupContinue`].
     ThreadSetupContinued,
+    /// The answer to [`RequestBody::ThreadResumeNow`].
+    ThreadResumed,
+    /// The answer to [`RequestBody::ThreadResumeAtReset`].
+    ThreadResumeScheduled {
+        /// When Steady will try to resume the Thread.
+        resume_at: Timestamp,
+    },
     /// The answer to [`RequestBody::ThreadMarkRead`].
     ThreadMarkedRead,
     /// The answer to [`RequestBody::ThreadLink`].
@@ -1238,6 +1262,11 @@ pub enum ErrorCode {
     /// A `thread_setup_retry` or `thread_setup_continue` names a Thread whose Worktree setup
     /// hasn't failed.
     SetupNotFailed,
+    /// A `thread_resume_now` or `thread_resume_at_reset` names a Thread that isn't waiting for a
+    /// usage-limit reset.
+    NotWaitingForReset,
+    /// A `thread_resume_at_reset` names a Thread whose usage limit carried no reset time.
+    NoResetTime,
     /// Steady can't speak to a Terminal's holder, as during M2 to one of an incompatible version,
     /// so the Terminal can't be attached to or restarted.
     TerminalNotAttachable,

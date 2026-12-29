@@ -14,11 +14,11 @@ use jiff::tz::TimeZone;
 
 use crate::host::{ExecOutput, ExecRequest, HostError, WorkflowHost};
 use crate::journal::{
-    CallRecord, ClockKey, ClockRead, ConcurrencyPlace, JournalStore, MetadataUpdate, PoolPlace,
-    StoreEntry, Timer, TimerTarget, VersionSource,
+    CallRecord, ClockKey, ClockRead, ConcurrencyPlace, DeletedKeyReceipt, JournalStore,
+    MetadataUpdate, PoolPlace, StoreEntry, Timer, TimerTarget, VersionSource,
 };
 use crate::load::LoadedFolder;
-use crate::run::{Run, RunId};
+use crate::run::{Run, RunId, RunsFilter, cmp_runs_newest_first};
 use crate::version::VersionHash;
 
 /// 2026-01-01T00:00:00Z, where a new host's clock stands.
@@ -202,6 +202,7 @@ impl Error for MemoryJournalError {}
 #[derive(Debug, Clone, Default)]
 pub struct MemoryTx {
     runs: BTreeMap<RunId, Run>,
+    deleted_keys: BTreeMap<(String, String), DeletedKeyReceipt>,
     versions: BTreeMap<VersionHash, VersionSource>,
     calls: BTreeMap<RunId, BTreeMap<String, CallRecord>>,
     clock: BTreeMap<RunId, BTreeMap<ClockKey, f64>>,
@@ -209,6 +210,7 @@ pub struct MemoryTx {
     pools: BTreeMap<String, Vec<PoolPlace>>,
     concurrency: BTreeMap<String, Vec<ConcurrencyPlace>>,
     store: BTreeMap<String, StoreEntry>,
+    store_revisions: BTreeMap<String, u64>,
     timers: BTreeMap<TimerTarget, i64>,
 }
 
@@ -227,8 +229,71 @@ impl JournalStore for MemoryTx {
             .cloned())
     }
 
+    fn list_runs(&mut self, filter: &RunsFilter) -> Result<Vec<Run>, Self::Error> {
+        let cursor = match &filter.before {
+            Some(before) => {
+                let Some(run) = self.runs.get(before) else {
+                    return Ok(Vec::new());
+                };
+                Some((run.effective_started_at(), run.id.clone()))
+            }
+            None => None,
+        };
+        let mut matched: Vec<Run> = self
+            .runs
+            .values()
+            .filter(|run| {
+                filter.matches(run)
+                    && cursor
+                        .as_ref()
+                        .is_none_or(|cursor| run.is_after_cursor(cursor))
+            })
+            .cloned()
+            .collect();
+        matched.sort_by(cmp_runs_newest_first);
+        matched.truncate(filter.effective_limit());
+        Ok(matched)
+    }
+
     fn put_run(&mut self, run: &Run) -> Result<(), Self::Error> {
         self.runs.insert(run.id.clone(), run.clone());
+        Ok(())
+    }
+
+    fn remove_run(&mut self, id: &RunId) -> Result<(), Self::Error> {
+        self.runs.remove(id);
+        self.calls.remove(id);
+        self.clock.remove(id);
+        self.metadata.remove(id);
+        for places in self.pools.values_mut() {
+            places.retain(|place| place.run != *id);
+        }
+        for places in self.concurrency.values_mut() {
+            places.retain(|place| place.run != *id);
+        }
+        self.timers.retain(|target, _| match target {
+            TimerTarget::Call { run, .. } | TimerTarget::Resume { run } => run != id,
+            TimerTarget::Trigger { .. } => true,
+        });
+        Ok(())
+    }
+
+    fn deleted_key_receipt(
+        &mut self,
+        workflow: &str,
+        key: &str,
+    ) -> Result<Option<DeletedKeyReceipt>, Self::Error> {
+        Ok(self
+            .deleted_keys
+            .get(&(workflow.to_owned(), key.to_owned()))
+            .cloned())
+    }
+
+    fn put_deleted_key_receipt(&mut self, receipt: &DeletedKeyReceipt) -> Result<(), Self::Error> {
+        self.deleted_keys.insert(
+            (receipt.workflow.clone(), receipt.key.clone()),
+            receipt.clone(),
+        );
         Ok(())
     }
 
@@ -364,13 +429,24 @@ impl JournalStore for MemoryTx {
             .collect())
     }
 
+    fn store_revision(&mut self, key: &str) -> Result<u64, Self::Error> {
+        let tracked = self.store_revisions.get(key).copied().unwrap_or(0);
+        let live = self.store.get(key).map_or(0, |entry| entry.revision);
+        Ok(tracked.max(live))
+    }
+
     fn put_store_entry(&mut self, entry: &StoreEntry) -> Result<(), Self::Error> {
+        let rev = self.store_revisions.entry(entry.key.clone()).or_insert(0);
+        *rev = (*rev).max(entry.revision);
         self.store.insert(entry.key.clone(), entry.clone());
         Ok(())
     }
 
     fn remove_store_entry(&mut self, key: &str) -> Result<(), Self::Error> {
-        self.store.remove(key);
+        if let Some(removed) = self.store.remove(key) {
+            let rev = self.store_revisions.entry(removed.key).or_insert(0);
+            *rev = (*rev).max(removed.revision);
+        }
         Ok(())
     }
 

@@ -392,6 +392,8 @@ describe("ClientSession (sans-IO core)", () => {
 			},
 			{ type: "thread_setup_retry", thread_id },
 			{ type: "thread_setup_continue", thread_id },
+			{ type: "thread_resume_now", thread_id },
+			{ type: "thread_resume_at_reset", thread_id },
 			{ type: "thread_mark_read", thread_id, seq: 7 },
 			{
 				type: "thread_link",

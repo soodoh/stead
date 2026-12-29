@@ -1,7 +1,9 @@
 //! Runs and their states.
 
+use std::cmp::Ordering;
 use std::fmt;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -162,6 +164,174 @@ pub struct Run {
     pub finished_at: Option<i64>,
 }
 
+impl Run {
+    /// Effective start timestamp in ms since Unix epoch (`started_at` once code ran, else
+    /// `created_at`), used for `runs()` newest-first ordering and `RunSummary.startedAt`.
+    pub fn effective_started_at(&self) -> i64 {
+        self.started_at.unwrap_or(self.created_at)
+    }
+
+    /// Sort key for newest-first `runs()` ordering: `(effective_started_at, id)`.
+    pub(crate) fn order_key(&self) -> (i64, &str) {
+        (self.effective_started_at(), self.id.as_str())
+    }
+
+    /// Whether this Run appears strictly after `cursor` in newest-first order.
+    pub(crate) fn is_after_cursor(&self, cursor: &(i64, RunId)) -> bool {
+        self.order_key() < (cursor.0, cursor.1.as_str())
+    }
+}
+
+/// Orders Runs newest first by [`Run::effective_started_at`] descending, then [`Run::id`]
+/// descending.
+pub(crate) fn cmp_runs_newest_first(a: &Run, b: &Run) -> Ordering {
+    b.order_key().cmp(&a.order_key())
+}
+
+/// Default number of Runs returned by [`Engine::runs`](crate::Engine::runs) and JS `runs()`.
+pub const DEFAULT_RUNS_LIMIT: u32 = 500;
+
+/// Maximum number of Runs returned by [`Engine::runs`](crate::Engine::runs) and JS `runs()`.
+pub const MAX_RUNS_LIMIT: u32 = 500;
+
+/// Filters and pagination for listing Runs, matching `RunsFilter` in `@stead/workflow`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunsFilter {
+    /// Restrict to Runs of this Workflow name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// Restrict to Runs in this state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RunState>,
+    /// Literal prefix of the Run's key (not a pattern; excludes Runs without a key).
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "keyPrefix")]
+    pub key_prefix: Option<String>,
+    /// Restrict to Runs carrying this tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Restrict to Runs with this exact subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<RunSubject>,
+    /// Page size; clamped to `1..=500`, defaulting to `500`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Cursor Run id; returns the page strictly after this Run in newest-first order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<RunId>,
+}
+
+impl RunsFilter {
+    /// Returns the effective page size clamped to `1..=500` (default `500`).
+    pub fn effective_limit(&self) -> usize {
+        self.limit
+            .map_or(DEFAULT_RUNS_LIMIT, |n| n.clamp(1, MAX_RUNS_LIMIT)) as usize
+    }
+
+    /// Whether `run` matches all filter predicates (ignoring `limit` and `before`).
+    pub(crate) fn matches(&self, run: &Run) -> bool {
+        if let Some(workflow) = &self.workflow
+            && run.workflow != *workflow
+        {
+            return false;
+        }
+        if let Some(status) = self.status
+            && run.state != status
+        {
+            return false;
+        }
+        if let Some(prefix) = &self.key_prefix
+            && !run
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with(prefix.as_str()))
+        {
+            return false;
+        }
+        if let Some(tag) = &self.tag
+            && !run.tags.iter().any(|candidate| candidate == tag)
+        {
+            return false;
+        }
+        if let Some(subject) = &self.subject
+            && run.subject.as_ref() != Some(subject)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// A compact summary of a Run, matching `RunSummary` in `@stead/workflow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    /// The Run's id.
+    pub id: RunId,
+    /// The name of its Workflow.
+    pub workflow: String,
+    /// Its deduplication key, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The title it gave itself, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Its current state.
+    pub status: RunState,
+    /// The reason or error behind the status, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The tags it gave itself.
+    pub tags: Vec<String>,
+    /// What it is about, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<RunSubject>,
+    /// Effective start time (RFC 3339 UTC string).
+    pub started_at: String,
+    /// Finish time (RFC 3339 UTC string), if the Run has finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+impl RunSummary {
+    /// Builds a [`RunSummary`] from a journal [`Run`].
+    pub fn from_run(run: &Run) -> Self {
+        let detail = match run.state {
+            RunState::Paused | RunState::Held => run.error.as_ref().and_then(error_detail),
+            _ => run
+                .end
+                .as_ref()
+                .and_then(|end| end.reason.clone())
+                .or_else(|| run.error.as_ref().and_then(error_detail)),
+        };
+        Self {
+            id: run.id.clone(),
+            workflow: run.workflow.clone(),
+            key: run.key.clone(),
+            title: run.title.clone(),
+            status: run.state,
+            detail,
+            tags: run.tags.clone(),
+            subject: run.subject.clone(),
+            started_at: format_timestamp_ms(run.effective_started_at()),
+            ended_at: run.finished_at.map(format_timestamp_ms),
+        }
+    }
+}
+
+fn error_detail(err: &JsError) -> Option<String> {
+    if !err.message.is_empty() {
+        Some(err.message.clone())
+    } else {
+        err.name.clone()
+    }
+}
+
+fn format_timestamp_ms(millis: i64) -> String {
+    Timestamp::from_millisecond(millis)
+        .map(|ts| ts.to_string())
+        .unwrap_or_else(|_| millis.to_string())
+}
+
 /// What [`Engine::start`](crate::Engine::start) makes a Run from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewRun {
@@ -173,4 +343,6 @@ pub struct NewRun {
     pub key: Option<String>,
     /// The value the body is called with.
     pub payload: Value,
+    /// What the Run is about, if known at start time.
+    pub subject: Option<RunSubject>,
 }

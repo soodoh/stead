@@ -475,9 +475,13 @@ fn a_sign_in_gets_the_settings_that_its_harness_reads_from_its_home() {
     let agy_home = home.paths().data.join("agy-home");
     let settings = agy_home.join("antigravity-cli/settings.json");
     let args = home.paths().data.join("args");
-    // It exits at once, so Steady soon asks it for its version, which must not count as the TUI.
+    // It exits at once, so Steady soon asks it for its version, and the quota monitor asks for
+    // `agy usage`; neither may count as the TUI.
     let script = format!(
-        r#"[ "$*" = --version ] && echo 1.6.4 && exit
+        r#"case "$*" in
+            --version) echo 1.6.4; exit ;;
+            *" usage --output-format json") exit ;;
+        esac
         cp '{}' '{args}.json'
         echo "$*" > '{args}.part'
         mv '{args}.part' '{args}'"#,
