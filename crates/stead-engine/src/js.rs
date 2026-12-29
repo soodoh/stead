@@ -28,15 +28,30 @@ use crate::triggers::ParsedTrigger;
 
 mod run;
 
-pub(crate) use run::{CallSpec, Event, HostCall, JsRun, Request, RunObserver, Thrown};
+pub(crate) use run::{
+    CallSpec, Event, HostCall, HostCallError, JsRun, Request, RunObserver, Thrown,
+};
 
 const STEAD_INTERNAL_MODULE: &str = "stead:internal";
 const STEAD_INTERNAL_SOURCE: &str = include_str!("stead.js");
 const STEAD_BRIDGE_GLOBAL: &str = "__stead_init__";
 const STEAD_PUBLIC_SOURCE: &str = "\
-const { workflow, every, daily, s, step, sleep, within, title, tags, subject, exec, stop, skip, start, cancel, store } = globalThis.__stead_init__;
-export { workflow, every, daily, s, step, sleep, within, title, tags, subject, exec, stop, skip, start, cancel, store };
+const { workflow, every, daily, s, step, sleep, within, title, tags, subject, exec, stop, skip, start, runs, cancel, store, DeletedKeyError } = globalThis.__stead_init__;
+export { workflow, every, daily, s, step, sleep, within, title, tags, subject, exec, stop, skip, start, runs, cancel, store, DeletedKeyError };
 ";
+
+/// Structured kind for typed errors thrown by the `stead` module, preserved across journal replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum JsErrorKind {
+    /// `DeletedKeyError`: `start()` targeted a `(workflow, key)` whose Run was deleted.
+    DeletedKey {
+        /// The Workflow's name.
+        workflow: String,
+        /// The key that belonged to the deleted Run.
+        key: String,
+    },
+}
 
 /// An uncaught JavaScript error with a source-mapped stack trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +64,9 @@ pub struct JsError {
     pub stack: String,
     /// Parsed stack frames remapped back to original `.ts` files and lines.
     pub frames: Vec<StackFrame>,
+    /// Structured kind for typed errors thrown by the `stead` module, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Box<JsErrorKind>>,
 }
 
 impl fmt::Display for JsError {
@@ -75,6 +93,7 @@ impl JsError {
             message: message.into(),
             stack: String::new(),
             frames: Vec::new(),
+            kind: None,
         }
     }
 }
@@ -329,11 +348,22 @@ impl<'a, 'js, H: ModuleHost> EvalCtx<'a, 'js, H> {
         }
         let raw_stack = exc.stack().unwrap_or_default();
         let mapped = self.host.borrow().remap_stack(&raw_stack);
+        let obj = exc.as_object();
+        let code = obj.get::<_, Option<String>>("code").ok().flatten();
+        let kind = if code.as_deref() == Some("deleted_key")
+            && let Ok(Some(workflow)) = obj.get::<_, Option<String>>("workflow")
+            && let Ok(Some(key)) = obj.get::<_, Option<String>>("key")
+        {
+            Some(Box::new(JsErrorKind::DeletedKey { workflow, key }))
+        } else {
+            None
+        };
         EngineError::Script(JsError {
             name,
             message,
             stack: mapped.stack,
             frames: mapped.frames,
+            kind,
         })
     }
 

@@ -86,7 +86,7 @@ pub enum LoadError {
         /// Entry point being evaluated when the error was thrown.
         entry: String,
         /// Source-mapped JavaScript exception.
-        error: JsError,
+        error: Box<JsError>,
     },
     /// Internal JS engine runtime error.
     Runtime {
@@ -125,7 +125,7 @@ impl std::error::Error for LoadError {
         match self {
             Self::Module(err) => Some(err),
             Self::Definition(err) => Some(err),
-            Self::Script { error, .. } => Some(error),
+            Self::Script { error, .. } => Some(error.as_ref()),
             Self::DuplicateWorkflow { .. } | Self::Runtime { .. } => None,
         }
     }
@@ -159,7 +159,7 @@ async fn load_folder_with_engine<E: JsEngine>(
                 EngineError::Definition(e) => LoadError::Definition(e),
                 EngineError::Script(e) => LoadError::Script {
                     entry: entry_path.clone(),
-                    error: e,
+                    error: Box::new(e),
                 },
                 EngineError::Runtime(message) => LoadError::Runtime {
                     entry: entry_path.clone(),

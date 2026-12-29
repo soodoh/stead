@@ -22,11 +22,43 @@ const ALLOWED_WITHIN_OPTIONS = new Set(["limit"]);
 
 const ALLOWED_THREAD_REF_KEYS = new Set(["threadId"]);
 
-const ALLOWED_START_OPTIONS = new Set(["key"]);
+const ALLOWED_START_OPTIONS = new Set(["key", "subject"]);
+
+const ALLOWED_RUNS_FILTER_OPTIONS = new Set([
+	"workflow",
+	"status",
+	"keyPrefix",
+	"tag",
+	"subject",
+	"limit",
+	"before",
+]);
+
+const RUN_STATUSES = new Set([
+	"running",
+	"waiting",
+	"paused",
+	"held",
+	"suspended",
+	"completed",
+	"stopped",
+	"skipped",
+	"cancelled",
+]);
 
 const ALLOWED_EXEC_OPTIONS = new Set(["cwd", "env", "input"]);
 
 const CONSOLE_METHODS = ["trace", "debug", "log", "info", "warn", "error"];
+
+class DeletedKeyError extends Error {
+	constructor(workflow, key, message) {
+		super(message);
+		this.name = "DeletedKeyError";
+		this.code = "deleted_key";
+		this.workflow = workflow;
+		this.key = key;
+	}
+}
 
 function isPlainObject(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -458,20 +490,21 @@ function createRun(bridge, readDuration, isWorkflow) {
 		return setMetadata("tags()", { field: "tags", value: cleaned });
 	}
 
-	function subject(target) {
-		let value;
+	function parseSubject(target, label) {
 		if (typeof target === "string") {
-			assertNonEmptyString(target, "subject() target");
-			value = target.toWellFormed();
-		} else if (isPlainObject(target)) {
-			assertOptions(target, ALLOWED_THREAD_REF_KEYS, "subject() thread");
-			assertNonEmptyString(target.threadId, "subject() threadId");
-			value = { threadId: target.threadId.toWellFormed() };
-		} else {
-			throw new TypeError(
-				"subject() target must be a URL string or a ThreadRef",
-			);
+			assertNonEmptyString(target, `${label} target`);
+			return target.toWellFormed();
 		}
+		if (isPlainObject(target)) {
+			assertOptions(target, ALLOWED_THREAD_REF_KEYS, `${label} thread`);
+			assertNonEmptyString(target.threadId, `${label} threadId`);
+			return { threadId: target.threadId.toWellFormed() };
+		}
+		throw new TypeError(`${label} target must be a URL string or a ThreadRef`);
+	}
+
+	function subject(target) {
+		const value = parseSubject(target, "subject()");
 		return setMetadata("subject()", { field: "subject", value });
 	}
 
@@ -496,14 +529,81 @@ function createRun(bridge, readDuration, isWorkflow) {
 		assertOptions(options, ALLOWED_START_OPTIONS, "start()");
 		const { key } = options;
 		assertNonEmptyString(key, "start() option 'key'");
+		const subjectValue =
+			options.subject === undefined
+				? undefined
+				: parseSubject(options.subject, "start() option 'subject'");
 		// Every Run has a payload, and JSON has no `undefined`.
 		const request = {
 			call: "start",
 			workflow: definition.name,
-			key,
+			key: key.toWellFormed(),
 			payload: payload ?? null,
 		};
+		if (subjectValue !== undefined) {
+			request.subject = subjectValue;
+		}
 		return { runId: await callHost("start()", request) };
+	}
+
+	async function runs(filter = {}) {
+		if (filter === undefined) {
+			filter = {};
+		}
+		assertOptions(filter, ALLOWED_RUNS_FILTER_OPTIONS, "runs()");
+		const normalized = {};
+		if (filter.workflow !== undefined) {
+			if (isWorkflow(filter.workflow)) {
+				normalized.workflow = filter.workflow.name;
+			} else if (typeof filter.workflow === "string") {
+				assertNonEmptyString(filter.workflow, "runs() option 'workflow'");
+				normalized.workflow = filter.workflow.toWellFormed();
+			} else {
+				throw new TypeError(
+					"runs() option 'workflow' must be a workflow name or definition",
+				);
+			}
+		}
+		if (filter.status !== undefined) {
+			if (
+				typeof filter.status !== "string" ||
+				!RUN_STATUSES.has(filter.status)
+			) {
+				throw new TypeError(
+					`runs() option 'status' must be a valid RunStatus; got ${String(filter.status)}`,
+				);
+			}
+			normalized.status = filter.status;
+		}
+		if (filter.keyPrefix !== undefined) {
+			if (typeof filter.keyPrefix !== "string") {
+				throw new TypeError("runs() option 'keyPrefix' must be a string");
+			}
+			normalized.keyPrefix = filter.keyPrefix.toWellFormed();
+		}
+		if (filter.tag !== undefined) {
+			if (typeof filter.tag !== "string") {
+				throw new TypeError("runs() option 'tag' must be a string");
+			}
+			normalized.tag = filter.tag.toWellFormed();
+		}
+		if (filter.subject !== undefined) {
+			normalized.subject = parseSubject(
+				filter.subject,
+				"runs() option 'subject'",
+			);
+		}
+		if (filter.limit !== undefined) {
+			if (typeof filter.limit !== "number" || !Number.isFinite(filter.limit)) {
+				throw new TypeError("runs() option 'limit' must be a finite number");
+			}
+			normalized.limit = Math.min(500, Math.max(1, Math.trunc(filter.limit)));
+		}
+		if (filter.before !== undefined) {
+			assertNonEmptyString(filter.before, "runs() option 'before'");
+			normalized.before = filter.before.toWellFormed();
+		}
+		return await callHost("runs()", { call: "runs", filter: normalized });
 	}
 
 	async function cancel(runId, reason) {
@@ -512,46 +612,102 @@ function createRun(bridge, readDuration, isWorkflow) {
 		await callHost("cancel()", { call: "cancel", run: runId, reason });
 	}
 
+	function assertEntryFits(key, schema, value) {
+		const mismatches = schema.check(value);
+		if (mismatches.length > 0) {
+			throw new TypeError(
+				`the Store entry '${key}' doesn't fit its schema: ${listMismatches(mismatches)}`,
+			);
+		}
+	}
+
 	function entry(key, schema) {
 		assertNonEmptyString(key, "store.entry() key");
 		if (typeof schema?.check !== "function") {
 			throw new TypeError("store.entry() needs an s schema");
 		}
-		function assertFits(value) {
-			const mismatches = schema.check(value);
-			if (mismatches.length > 0) {
-				throw new TypeError(
-					`the Store entry '${key}' doesn't fit its schema: ${listMismatches(mismatches)}`,
-				);
-			}
-		}
+		const normalizedKey = key.toWellFormed();
 		return Object.freeze({
 			async get() {
-				const request = { call: "read_entry", key };
+				const request = { call: "read_entry", key: normalizedKey };
 				const value = await callHost("store.entry().get()", request);
 				if (value !== undefined) {
-					assertFits(value);
+					assertEntryFits(normalizedKey, schema, value);
 				}
 				return value;
 			},
 			async set(value) {
-				assertFits(value);
+				assertEntryFits(normalizedKey, schema, value);
 				if (toJson(value) === undefined) {
 					throw new TypeError(
-						`the Store entry '${key}' can't be undefined; delete() removes it`,
+						`the Store entry '${normalizedKey}' can't be undefined; delete() removes it`,
 					);
 				}
-				const request = { call: "set_entry", key, value };
+				const request = { call: "set_entry", key: normalizedKey, value };
 				await callHost("store.entry().set()", request);
 			},
 			async delete() {
-				const request = { call: "remove_entry", key };
+				const request = { call: "remove_entry", key: normalizedKey };
 				await callHost("store.entry().delete()", request);
+			},
+			async update(fn) {
+				if (typeof fn !== "function") {
+					throw new TypeError("store.entry().update() needs a function");
+				}
+				while (true) {
+					const snap = await callHost("store.entry().update()", {
+						call: "read_entry_versioned",
+						key: normalizedKey,
+					});
+					const current = snap.found ? snap.value : undefined;
+					if (current !== undefined) {
+						assertEntryFits(normalizedKey, schema, current);
+					}
+					const next = fn(current);
+					if (next instanceof Promise) {
+						throw new TypeError(
+							"store.entry().update() callback must be synchronous",
+						);
+					}
+					assertEntryFits(normalizedKey, schema, next);
+					if (toJson(next) === undefined) {
+						throw new TypeError(
+							`the Store entry '${normalizedKey}' can't be undefined; delete() removes it`,
+						);
+					}
+					const committed = await callHost("store.entry().update()", {
+						call: "update_entry",
+						key: normalizedKey,
+						value: next,
+						expected: snap.expected ?? null,
+						localVersion: snap.localVersion,
+					});
+					if (committed) {
+						return next;
+					}
+				}
 			},
 		});
 	}
 
-	const store = Object.freeze({ entry });
+	async function entries(prefix, schema) {
+		if (typeof prefix !== "string") {
+			throw new TypeError("store.entries() prefix must be a string");
+		}
+		if (typeof schema?.check !== "function") {
+			throw new TypeError("store.entries() needs an s schema");
+		}
+		const list = await callHost("store.entries()", {
+			call: "read_entries",
+			prefix: prefix.toWellFormed(),
+		});
+		for (const item of list) {
+			assertEntryFits(item.key, schema, item.value);
+		}
+		return list;
+	}
+
+	const store = Object.freeze({ entry, entries });
 
 	function exec(cmd, args = [], options = {}) {
 		assertNonEmptyString(cmd, "exec() command");
@@ -698,7 +854,16 @@ function createRun(bridge, readDuration, isWorkflow) {
 		);
 
 	function fromJournal(name, journaled) {
-		const error = new Error(journaled.message);
+		const error =
+			journaled.kind?.code === "deleted_key" &&
+			typeof journaled.kind.workflow === "string" &&
+			typeof journaled.kind.key === "string"
+				? new DeletedKeyError(
+						journaled.kind.workflow,
+						journaled.kind.key,
+						journaled.message,
+					)
+				: new Error(journaled.message);
 		Object.defineProperty(error, "name", {
 			value: journaled.name ?? "Error",
 			configurable: true,
@@ -852,8 +1017,13 @@ function createRun(bridge, readDuration, isWorkflow) {
 			endHostCall(id).resolve(parse(json));
 		},
 
-		rejectHostCall(id, message) {
-			endHostCall(id).reject(new Error(message));
+		rejectHostCall(id, message, detailJson) {
+			const detail = parse(detailJson);
+			const error =
+				detail?.code === "deleted_key"
+					? new DeletedKeyError(detail.workflow, detail.key, message)
+					: new Error(message);
+			endHostCall(id).reject(error);
 		},
 	};
 
@@ -869,6 +1039,7 @@ function createRun(bridge, readDuration, isWorkflow) {
 			stop,
 			skip,
 			start,
+			runs,
 			cancel,
 			store,
 		},
@@ -1040,7 +1211,7 @@ export function createSteadRuntime(findMismatches, parseDuration, bridge) {
 	}
 
 	return {
-		exports: { workflow, every, daily, s, ...run.exports },
+		exports: { workflow, every, daily, s, DeletedKeyError, ...run.exports },
 		isWorkflow,
 		control: run.control,
 	};
