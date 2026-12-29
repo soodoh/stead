@@ -28,14 +28,14 @@ use crate::triggers::ParsedTrigger;
 
 mod run;
 
-pub(crate) use run::{Event, HostCall, JsRun, Request, RetryPolicy, RunObserver, Thrown};
+pub(crate) use run::{CallSpec, Event, HostCall, JsRun, Request, RunObserver, Thrown};
 
 const STEAD_INTERNAL_MODULE: &str = "stead:internal";
 const STEAD_INTERNAL_SOURCE: &str = include_str!("stead.js");
 const STEAD_BRIDGE_GLOBAL: &str = "__stead_init__";
 const STEAD_PUBLIC_SOURCE: &str = "\
-const { workflow, every, daily, s, step, exec, stop, skip, start, cancel, store } = globalThis.__stead_init__;
-export { workflow, every, daily, s, step, exec, stop, skip, start, cancel, store };
+const { workflow, every, daily, s, step, sleep, within, title, tags, subject, exec, stop, skip, start, cancel, store } = globalThis.__stead_init__;
+export { workflow, every, daily, s, step, sleep, within, title, tags, subject, exec, stop, skip, start, cancel, store };
 ";
 
 /// An uncaught JavaScript error with a source-mapped stack trace.

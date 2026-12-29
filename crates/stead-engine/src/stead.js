@@ -18,6 +18,10 @@ const ALLOWED_STEP_OPTIONS = new Set(["returns", "retry"]);
 
 const ALLOWED_RETRY_OPTIONS = new Set(["times", "backoff"]);
 
+const ALLOWED_WITHIN_OPTIONS = new Set(["limit"]);
+
+const ALLOWED_THREAD_REF_KEYS = new Set(["threadId"]);
+
 const ALLOWED_START_OPTIONS = new Set(["key"]);
 
 const ALLOWED_EXEC_OPTIONS = new Set(["cwd", "env", "input"]);
@@ -246,6 +250,8 @@ function createRun(bridge, readDuration, isWorkflow) {
 	// The errors that durable calls threw, with the call's name and the error's journaled form. Its
 	// stack is mapped to the workflow's source already, so it must not be mapped again.
 	const callErrors = new WeakMap();
+	// Enclosing `within` Pool names through which an error propagated out of `fn`.
+	const propagatedPoolCalls = new WeakMap();
 	let nextHostCall = 0;
 	let workflow;
 
@@ -310,15 +316,16 @@ function createRun(bridge, readDuration, isWorkflow) {
 		});
 	}
 
-	// `call.retry` is how a Step retries, and `call.handsBack` whether it hands back its failure.
-	function durable(kind, name, call) {
-		assertNonEmptyString(name, `${kind}() name`);
-		if (scope === LOADING) {
-			throw new Error(`${kind} '${name}' was called outside a Run`);
+	// `call.kind` is the bridge call kind (`step`, `step_try`, `sleep`, `pool`), and `call.options`
+	// carries its options to Rust.
+	function durable(label, name, call) {
+		assertNonEmptyString(name, `${label}() name`);
+		if (scope.kind === "loading") {
+			throw new Error(`${label} '${name}' was called outside a Run`);
 		}
 		if (scope.kind === "step") {
 			throw new Error(
-				`${kind} '${name}' was called inside Step '${scope.name}'; durable calls don't nest`,
+				`${label} '${name}' was called inside Step '${scope.name}'; durable calls don't nest`,
 			);
 		}
 		if (usedNames.has(name)) {
@@ -327,19 +334,16 @@ function createRun(bridge, readDuration, isWorkflow) {
 			);
 		}
 		usedNames.add(name);
+		const pools = scope.pools ?? [];
 		return new Promise((resolve, reject) => {
 			calls.set(name, { ...call, scope, resolve, reject });
-			bridge.call(
-				name,
-				call.handsBack ? "step_try" : "step",
-				toJson(call.retry),
-			);
+			bridge.call(name, call.kind, toJson(call.options), pools);
 		});
 	}
 
 	// For every call that reads or changes something outside the Run.
 	function callHost(label, request) {
-		if (scope !== ON_END && !scope.open) {
+		if (scope.kind !== "onEnd" && !scope.open) {
 			throw new Error(`${label} can only be called inside a Step or onEnd`);
 		}
 		return new Promise((resolve, reject) => {
@@ -372,18 +376,110 @@ function createRun(bridge, readDuration, isWorkflow) {
 			throw new TypeError(`${kind}() needs a function to run`);
 		}
 		const handsBack = kind === "step.try";
-		return durable(kind, name, { fn, returns, retry, handsBack });
+		return durable(kind, name, {
+			kind: handsBack ? "step_try" : "step",
+			fn,
+			returns,
+			options: retry,
+			handsBack,
+		});
 	}
 
 	const step = (name, options, fn) => runStep("step", name, options, fn);
 	step.try = (name, options, fn) => runStep("step.try", name, options, fn);
 	Object.freeze(step);
 
+	function sleep(name, duration) {
+		assertNonEmptyString(name, "sleep() name");
+		const millis = readDuration(duration, "sleep() duration");
+		return durable("sleep", name, {
+			kind: "sleep",
+			options: { duration: millis },
+		});
+	}
+
+	function within(pool, options, fn) {
+		assertNonEmptyString(pool, "within() pool");
+		assertOptions(options, ALLOWED_WITHIN_OPTIONS, "within()");
+		const { limit } = options;
+		if (
+			typeof limit !== "number" ||
+			!Number.isInteger(limit) ||
+			limit < 1 ||
+			limit > 0xffffffff
+		) {
+			throw new TypeError("within() option 'limit' must be a positive integer");
+		}
+		if (typeof fn !== "function") {
+			throw new TypeError("within() needs a function to run");
+		}
+		return durable("within", pool, {
+			kind: "pool",
+			fn,
+			options: { limit },
+		});
+	}
+
+	function setMetadata(label, change) {
+		if (scope.kind === "loading") {
+			throw new Error(`${label} was called outside a Run`);
+		}
+		if (scope.kind === "step" && !scope.open) {
+			throw new Error(
+				`${label} can't be called after Step '${scope.name}' has ended`,
+			);
+		}
+		return new Promise((resolve, reject) => {
+			const id = nextHostCall++;
+			hostCalls.set(id, { scope, resolve, reject });
+			const stepName = scope.kind === "step" ? scope.name : undefined;
+			const afterCall = scope.kind === "step" ? undefined : after;
+			bridge.setMetadata(id, stepName, afterCall, toJson(change));
+		});
+	}
+
+	function title(text) {
+		assertNonEmptyString(text, "title() text");
+		return setMetadata("title()", {
+			field: "title",
+			value: text.toWellFormed(),
+		});
+	}
+
+	function tags(list) {
+		if (!Array.isArray(list)) {
+			throw new TypeError("tags() list must be an array of strings");
+		}
+		const cleaned = [];
+		for (const tag of list) {
+			assertNonEmptyString(tag, "tags() entry");
+			cleaned.push(tag.toWellFormed());
+		}
+		return setMetadata("tags()", { field: "tags", value: cleaned });
+	}
+
+	function subject(target) {
+		let value;
+		if (typeof target === "string") {
+			assertNonEmptyString(target, "subject() target");
+			value = target.toWellFormed();
+		} else if (isPlainObject(target)) {
+			assertOptions(target, ALLOWED_THREAD_REF_KEYS, "subject() thread");
+			assertNonEmptyString(target.threadId, "subject() threadId");
+			value = { threadId: target.threadId.toWellFormed() };
+		} else {
+			throw new TypeError(
+				"subject() target must be a URL string or a ThreadRef",
+			);
+		}
+		return setMetadata("subject()", { field: "subject", value });
+	}
+
 	// Steady ends the body once it hears of this, even if the workflow catches the error. The error
 	// only keeps the code after the call from running.
 	function endBody(call, outcome, reason) {
 		assertNonEmptyString(reason, `${call}() reason`);
-		if (scope !== BODY) {
+		if (scope.kind !== "body") {
 			throw new Error(`${call}() can only be called in a workflow's body`);
 		}
 		bridge.endBody(outcome, reason.toWellFormed());
@@ -553,6 +649,18 @@ function createRun(bridge, readDuration, isWorkflow) {
 		);
 	}
 
+	function markPoolError(error, name) {
+		if (!(error instanceof Error)) {
+			return;
+		}
+		let set = propagatedPoolCalls.get(error);
+		if (set === undefined) {
+			set = new Set();
+			propagatedPoolCalls.set(error, set);
+		}
+		set.add(name);
+	}
+
 	// The durable calls whose errors this one is, or was made from with `cause` or `errors`.
 	function failedCalls(error) {
 		const names = [];
@@ -567,6 +675,12 @@ function createRun(bridge, readDuration, isWorkflow) {
 			const known = callErrors.get(next);
 			if (known) {
 				names.push(known.name);
+			}
+			const propagated = propagatedPoolCalls.get(next);
+			if (propagated) {
+				for (const name of propagated) {
+					names.push(name);
+				}
 			}
 			pending.push(next.cause);
 			if (next instanceof AggregateError) {
@@ -682,6 +796,40 @@ function createRun(bridge, readDuration, isWorkflow) {
 			enter(call.scope);
 		},
 
+		startPool(name) {
+			const call = calls.get(name);
+			enter({
+				kind: call.scope.kind,
+				pools: [...(call.scope.pools ?? []), name],
+			});
+			invoke(call.fn).then(
+				(value) => {
+					call.outcome = { ok: true, value };
+					bridge.poolReturned(name);
+				},
+				(error) => {
+					const innerCalls = failedCalls(error);
+					markPoolError(error, name);
+					call.outcome = { ok: false, error };
+					bridge.poolThrew(
+						name,
+						withUsableMessage(error),
+						journaledForm(error),
+						innerCalls,
+					);
+				},
+			);
+		},
+
+		finishPool(name) {
+			const call = endCall(name);
+			if (call.outcome.ok) {
+				call.resolve(call.outcome.value);
+			} else {
+				call.reject(call.outcome.error);
+			}
+		},
+
 		// A result always comes from its journaled form, so a replay sees what the first run saw.
 		resolveCall(name, json) {
 			const call = endCall(name);
@@ -710,7 +858,20 @@ function createRun(bridge, readDuration, isWorkflow) {
 	};
 
 	return {
-		exports: { step, exec, stop, skip, start, cancel, store },
+		exports: {
+			step,
+			sleep,
+			within,
+			title,
+			tags,
+			subject,
+			exec,
+			stop,
+			skip,
+			start,
+			cancel,
+			store,
+		},
 		control: {
 			bind(definition) {
 				workflow = definition;

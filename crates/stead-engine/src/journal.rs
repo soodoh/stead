@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::console::ConsoleLog;
 use crate::js::JsError;
-use crate::run::{Run, RunId};
+use crate::run::{Run, RunId, RunSubject};
 use crate::version::VersionHash;
 
 /// The engine's storage, within one transaction. Reads see the transaction's own writes.
@@ -46,14 +46,34 @@ pub trait JournalStore {
     /// Deletes a Run's values whose [`ClockKey::after`] is this call.
     fn remove_clock_reads(&mut self, run: &RunId, after: &str) -> Result<(), Self::Error>;
 
+    /// Reads every metadata update of a Run, in the order they were recorded.
+    fn metadata_updates(&mut self, run: &RunId) -> Result<Vec<MetadataUpdate>, Self::Error>;
+    /// Records a metadata update of a Run, by its Run and [`MetadataUpdate::sequence`].
+    fn put_metadata_update(
+        &mut self,
+        run: &RunId,
+        update: &MetadataUpdate,
+    ) -> Result<(), Self::Error>;
+
     /// Reads the places in a Pool, held and waited for, in the order they were first written.
     fn pool_places(&mut self, pool: &str) -> Result<Vec<PoolPlace>, Self::Error>;
+    /// Reads every place a Run holds or waits for, across all Pools.
+    fn run_pool_places(&mut self, run: &RunId) -> Result<Vec<PoolPlace>, Self::Error>;
     /// Writes a place, by its Pool, Run and call. A new one goes to the end of the queue, and a
     /// known one keeps its position.
     fn put_pool_place(&mut self, place: &PoolPlace) -> Result<(), Self::Error>;
     /// Gives a place back, if there is one.
     fn remove_pool_place(&mut self, pool: &str, run: &RunId, call: &str)
     -> Result<(), Self::Error>;
+
+    /// Reads the places for a Workflow's `concurrency` cap, held and waited for, in the order they
+    /// were first written.
+    fn concurrency_places(&mut self, workflow: &str) -> Result<Vec<ConcurrencyPlace>, Self::Error>;
+    /// Writes a concurrency place, by its Workflow and Run. A new one goes to the end of the queue,
+    /// and a known one keeps its position.
+    fn put_concurrency_place(&mut self, place: &ConcurrencyPlace) -> Result<(), Self::Error>;
+    /// Gives a concurrency place back, if there is one.
+    fn remove_concurrency_place(&mut self, workflow: &str, run: &RunId) -> Result<(), Self::Error>;
 
     /// Reads a Store entry.
     fn store_entry(&mut self, key: &str) -> Result<Option<StoreEntry>, Self::Error>;
@@ -94,6 +114,13 @@ pub struct CallRecord {
     pub on_end: bool,
     /// When it last started, in milliseconds since the Unix epoch.
     pub started_at: i64,
+    /// When a durable timer call is due, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<i64>,
+    /// Its place in the Run's event order when a `within` Pool place was acquired, so replay
+    /// starts its body at the exact point it entered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_order: Option<u64>,
     /// The failed attempts that others followed, or will follow, because of its `retry`. The failure
     /// of the last one is in `settled`.
     pub retrying: Option<Retrying>,
@@ -113,6 +140,10 @@ pub enum CallKind {
     /// `step.try(name, …)`, which hands the workflow its failure as a value. That is a result like
     /// any other, so a pause never has it run again.
     StepTry,
+    /// `sleep(name, duration)`, a durable timer.
+    Sleep,
+    /// `within(pool, { limit }, fn)`, a named Pool place held across its body.
+    Pool,
 }
 
 /// The failed attempts of a Step that tries again.
@@ -202,6 +233,65 @@ pub struct ClockRead {
     pub value: f64,
 }
 
+/// One change a Run made to its title, tags or subject, as recorded in the journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataUpdate {
+    /// Its order among the Run's metadata updates, starting at 0.
+    pub sequence: u64,
+    /// When it took effect, in milliseconds since the Unix epoch.
+    pub at: i64,
+    /// Whether `onEnd` made it. Otherwise the body did.
+    pub on_end: bool,
+    /// The Step that made it, if it came from inside a Step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// The durable call that ended before it, when made outside a Step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// How many updates of the same field came before it after that call, outside a Step.
+    pub ordinal: u32,
+    /// The field and its new value.
+    pub change: MetadataChange,
+}
+
+/// Which metadata field a [`MetadataUpdate`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MetadataField {
+    Title,
+    Tags,
+    Subject,
+}
+
+/// What a [`MetadataUpdate`] changed on its Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "field", content = "value", rename_all = "snake_case")]
+pub enum MetadataChange {
+    /// `title(text)`
+    Title(String),
+    /// `tags(list)`
+    Tags(Vec<String>),
+    /// `subject(target)`
+    Subject(RunSubject),
+}
+
+impl MetadataChange {
+    pub(crate) fn field(&self) -> MetadataField {
+        match self {
+            Self::Title(_) => MetadataField::Title,
+            Self::Tags(_) => MetadataField::Tags,
+            Self::Subject(_) => MetadataField::Subject,
+        }
+    }
+
+    pub(crate) fn apply_to(&self, run: &mut Run) {
+        match self {
+            Self::Title(text) => run.title = Some(text.clone()),
+            Self::Tags(list) => run.tags = list.clone(),
+            Self::Subject(target) => run.subject = Some(target.clone()),
+        }
+    }
+}
+
 /// A Run's place in a Pool, either held or in the queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolPlace {
@@ -212,6 +302,17 @@ pub struct PoolPlace {
     /// The name of the durable call that asked for the place.
     pub call: String,
     /// Whether the Run holds the place. Otherwise it waits for it.
+    pub held: bool,
+}
+
+/// A Run's place in its Workflow's `concurrency` cap, either held or in the queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConcurrencyPlace {
+    /// The Workflow's name.
+    pub workflow: String,
+    /// The Run.
+    pub run: RunId,
+    /// Whether the Run holds a slot. Otherwise it waits for one.
     pub held: bool,
 }
 
