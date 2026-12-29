@@ -809,7 +809,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_holder_runs_exactly_what_the_adapter_asked_for() {
+    fn a_holder_runs_what_the_adapter_asked_for_without_multiplexer_vars() {
         let mut launch = LaunchSpec::new("claude", "/repo");
         launch.args = vec!["-p".to_owned(), "--verbose".to_owned()];
         launch
