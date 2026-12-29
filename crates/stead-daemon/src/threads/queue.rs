@@ -170,16 +170,12 @@ pub fn send_now(
         Err(refusal) => return Ok(refusal),
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    let will_be_suppressed = messages::probe_will_be_suppressed(tx, &mapping)?;
-    let effective_path = if will_be_suppressed {
-        Path::Queue
-    } else if mapping.has_scheduled_resume() {
-        Path::Harness(Delivery::Prompt)
-    } else {
-        messages::path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?
-    };
+    let (effective_path, will_be_suppressed) =
+        messages::resolve_path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
     // An interrupt ends the question along with its Turn.
-    if effective_path != Path::Queue && mapping.has_blocking_question() {
+    if (effective_path != Path::Queue || (will_be_suppressed && !mapping.is_working_visible()))
+        && mapping.has_blocking_question()
+    {
         return Ok(messages::question_pending());
     }
     usage_limits::cancel(tx, thread_id, true, now)?;

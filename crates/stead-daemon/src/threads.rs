@@ -207,7 +207,7 @@ pub fn interrupt(
         return Ok(unknown_thread());
     }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if !mapping.is_working() || mapping.has_scheduled_resume() {
+    if !mapping.is_working_visible() {
         return Ok(refuse(
             ErrorCode::ThreadNotWorking,
             "the Thread has no Turn to interrupt",
@@ -229,7 +229,7 @@ pub fn start_fresh_session(
         return Ok(unknown_thread());
     }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if (mapping.is_working() && !mapping.has_scheduled_resume()) || mapping.has_open_requests() {
+    if mapping.is_working_visible() || mapping.has_open_requests() {
         return Ok(refuse(
             ErrorCode::ThreadWorking,
             "the Thread is working; interrupt it or wait for it first",
@@ -474,7 +474,7 @@ fn settle_request(
     };
     let entry = NewEntry {
         timestamp: now,
-        turn_id: mapping.current_turn_id().cloned(),
+        turn_id: mapping.visible_turn_id().cloned(),
         body: EntryBody::Patch {
             item_id,
             patch: Patch::Resolve { resolution },
@@ -488,7 +488,13 @@ fn settle_request(
     )?;
     harness_sessions::set_mapping(tx, thread_id, &mapping)?;
     threads::set_state(tx, thread_id, mapping.thread_state())?;
-    if !mapping.has_blocking_request() && mapping.is_usage_limited() {
+    if mapping.is_usage_limited()
+        && mapping.can_fire_scheduled_resume()
+        && matches!(
+            crate::database::usage_limit_resumes::get(tx, thread_id)?,
+            Some(stead_protocol::thread::UsageLimitResume::Scheduled { .. })
+        )
+    {
         tx.usage_limits_changed();
     }
     if !matches!(by, ResolvedBy::Thread { .. }) {

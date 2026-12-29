@@ -1355,3 +1355,447 @@ fn refused_send_leaves_usage_limit_schedule_untouched_and_rewind_succeeds_during
         assert!(facts.snapshot().is_empty());
     }
 }
+
+#[test]
+fn suppressed_probe_resume_now_stop_and_queue_send_now_preserve_user_intent() {
+    // Part A (R2-2A): When a refused probe is still unwinding and a held user message `M1` is in
+    // `thread_queue`, `thread_resume_now` unholds `M1` without appending a stray trailing
+    // "Continue from where you left off." Turn after `M1`.
+    {
+        let home = Home::new();
+        let facts = FactRecorder::new();
+        let reset_secs = unix_secs(home.now()) + 5 * 60;
+        let scenario = Scenario::claude()
+            .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+            .with_turn(
+                TurnSpec::new()
+                    .with_action(Action::usage_limit(Some("five_hour"), None))
+                    .with_action(Action::wait_for_interrupt()),
+            )
+            .with_turn(ok_turn("Answered M1 only"));
+        let claude = FakeClaude::install(&home, &scenario);
+
+        let steady = home.start(facts.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Start");
+        thread.wait_for_turns(1);
+
+        // Add a held user message `M1` to `thread_queue` and schedule Resume at reset.
+        let tid = thread.thread_id.clone();
+        steady
+            .database()
+            .write(move |tx| {
+                let queue = stead_protocol::thread::ThreadQueue {
+                    held: true,
+                    messages: vec![stead_protocol::thread::QueuedMessage {
+                        id: stead_protocol::thread_log::ItemId::new("m1-held"),
+                        text: "Follow-up M1".to_owned(),
+                    }],
+                };
+                stead_daemon::database::thread_queue::set(tx, &tid, &queue)
+            })
+            .unwrap();
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+
+        // Fire the probe and wait until `UsageLimit` has marked it refused (`suppressed`) while
+        // its Turn is still waiting for Interrupt (unwinding).
+        home.advance_clock(5 * MINUTE);
+        wait_for("probe marked refused while still unwinding", || {
+            let mapping = steady
+                .database()
+                .read(|c| stead_daemon::database::harness_sessions::mapping(c, &thread.thread_id))
+                .ok()?;
+            mapping.is_scheduled_resume_suppressed().then_some(())
+        });
+
+        // Call `thread_resume_now`: must release M1 without queueing a trailing Resume now Stead
+        // message! Then unblock the probe Turn by sending Interrupt directly? Wait: `resume_now`
+        // kept the refused probe suppressed; wait for M1 once the probe finishes (send Interrupt
+        // via outbox so our synthetic wait_for_interrupt finishes cleanly).
+        let req = thread.client.request(RequestBody::ThreadResumeNow {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert_eq!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumed)
+        );
+        // Verify no `UsageLimitReset` Stead message was queued behind M1!
+        let waiting_stead = steady
+            .database()
+            .read(|c| stead_daemon::database::stead_messages::waiting(c, &thread.thread_id))
+            .unwrap();
+        assert!(
+            waiting_stead.is_empty(),
+            "resume_now with held user messages must not append a stray Resume now Stead message: {waiting_stead:?}"
+        );
+        // Unblock the held fake turn so M1 runs and completes.
+        let tid = thread.thread_id.clone();
+        steady
+            .database()
+            .write(move |tx| {
+                stead_daemon::database::outbox::push(
+                    tx,
+                    &tid,
+                    &stead_harness::Command::interrupt(stead_harness::CommandId::new(
+                        "unblock-refused-probe",
+                    )),
+                )
+            })
+            .unwrap();
+
+        let items = thread.wait_for_turns(2);
+        assert!(items.iter().any(
+            |i| matches!(&i.kind, ItemKind::AssistantMessage { text } if text == "Answered M1 only")
+        ));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            items.iter().all(|i| !matches!(
+                &i.kind,
+                ItemKind::UserMessage {
+                    sender: Some(MessageSender::Stead { .. }),
+                    ..
+                }
+            )),
+            "must never log an unsolicited Resume now Stead message after M1: {items:?}"
+        );
+        assert_eq!(
+            claude
+                .received()
+                .iter()
+                .filter(|m| m.contains("Continue from where you left off."))
+                .count(),
+            1,
+            "only the initial probe (never a trailing Resume now turn) should reach Claude: {:?}",
+            claude.received()
+        );
+    }
+
+    // Part B (R2-2B): Calling `thread_stop` right after `thread_send` or `thread_resume_now`
+    // queued behind an unwinding cancelled probe succeeds, holds the queue, forgets pending
+    // `UsageLimitReset` Stead messages, and prevents dispatch once the probe finishes.
+    {
+        let home = Home::new();
+        let facts = FactRecorder::new();
+        let reset_secs = unix_secs(home.now()) + 5 * 60;
+        let scenario = Scenario::claude()
+            .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+            .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()))
+            .with_turn(ok_turn("Must never run after stop"));
+        let claude = FakeClaude::install(&home, &scenario);
+
+        let steady = home.start(facts.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Start");
+        thread.wait_for_turns(1);
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+
+        home.advance_clock(5 * MINUTE);
+        wait_for("in-flight probe received before send+stop", || {
+            claude.was_sent("The usage limit has reset").then_some(())
+        });
+
+        // Queue a new message behind the unwinding cancelled probe (note: do this in the same
+        // instant before the probe finishes by pausing? Actually even simpler: run send + stop
+        // back-to-back, or set up suppressed probe + queued message atomically before unblocking).
+        let tid = thread.thread_id.clone();
+        let now = home.now();
+        let profiles = steady
+            .database()
+            .read(|_| Ok(()))
+            .map(|()| {
+                stead_daemon::settings::watch::Watcher::start(
+                    Arc::new(stead_daemon::settings::files::SettingsFiles::new(
+                        home.paths().settings(),
+                        home.paths().secrets(),
+                        stead_daemon::settings::registry(),
+                    )),
+                    |_| {},
+                )
+                .unwrap()
+            })
+            .unwrap();
+        let current_profiles = stead_daemon::profile::ProfileSource {
+            settings: profiles.settings().clone(),
+            files: Arc::new(stead_daemon::settings::files::SettingsFiles::new(
+                home.paths().settings(),
+                home.paths().secrets(),
+                stead_daemon::settings::registry(),
+            )),
+            variables: home.variables(),
+        }
+        .current();
+
+        // Execute `send` (cancels probe, queues user message) and immediately `stop` while the
+        // cancelled probe is still unwinding (before its Interrupt settles).
+        let (send_outcome, stop_outcome, second_stop_outcome) = steady
+            .database()
+            .write(move |tx| {
+                let s1 = stead_daemon::threads::send(
+                    tx,
+                    &tid,
+                    "Do not dispatch after stop".to_owned(),
+                    None,
+                    &current_profiles,
+                    now,
+                )?;
+                let stop1 = stead_daemon::threads::stop(tx, &tid, &current_profiles, now)?;
+                let stop2 = stead_daemon::threads::stop(tx, &tid, &current_profiles, now)?;
+                Ok((s1, stop1, stop2))
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                send_outcome,
+                Outcome::Result(ResponseBody::ThreadSent { queued: true, .. })
+            ),
+            "expected queued send behind unwinding probe, got {send_outcome:?}"
+        );
+        assert_eq!(
+            stop_outcome,
+            Outcome::Result(ResponseBody::ThreadStopRequested),
+            "thread_stop must stop a message queued behind an unwinding cancelled probe"
+        );
+        assert!(
+            matches!(&second_stop_outcome, Outcome::Error(err) if err.code == ErrorCode::ThreadNotWorking),
+            "second thread_stop must be idempotent: {second_stop_outcome:?}"
+        );
+        // Wait for the probe to unwind and verify the stopped message was NEVER dispatched.
+        wait_for("cancelled probe unwound", || {
+            let mapping = steady
+                .database()
+                .read(|c| stead_daemon::database::harness_sessions::mapping(c, &thread.thread_id))
+                .ok()?;
+            (!mapping.has_scheduled_resume()).then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !claude.was_sent("Do not dispatch after stop"),
+            "stopped message must stay held after unwinding probe settles"
+        );
+        let q = steady
+            .database()
+            .read(|c| stead_daemon::database::thread_queue::get(c, &thread.thread_id))
+            .unwrap();
+        assert!(q.held);
+        assert_eq!(q.messages.len(), 1);
+    }
+
+    // Part B2 (R2-2B): Calling `thread_stop` right after `thread_resume_now` queued a
+    // `UsageLimitReset` Stead message behind an unwinding refused probe forgets that Stead
+    // message, holds the queue, and never dispatches `"Continue from where you left off."`.
+    {
+        let home = Home::new();
+        let facts = FactRecorder::new();
+        let reset_secs = unix_secs(home.now()) + 5 * 60;
+        let scenario = Scenario::claude()
+            .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+            .with_turn(
+                TurnSpec::new()
+                    .with_action(Action::usage_limit(Some("five_hour"), None))
+                    .with_action(Action::wait_for_interrupt()),
+            )
+            .with_turn(ok_turn("Must never run Resume now after stop"));
+        let claude = FakeClaude::install(&home, &scenario);
+
+        let steady = home.start(facts.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Start");
+        thread.wait_for_turns(1);
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+
+        home.advance_clock(5 * MINUTE);
+        wait_for("probe marked refused before resume_now+stop", || {
+            let mapping = steady
+                .database()
+                .read(|c| stead_daemon::database::harness_sessions::mapping(c, &thread.thread_id))
+                .ok()?;
+            mapping.is_scheduled_resume_suppressed().then_some(())
+        });
+
+        let resume_req = thread.client.request(RequestBody::ThreadResumeNow {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert_eq!(
+            outcome(&thread.client, resume_req),
+            Outcome::Result(ResponseBody::ThreadResumed)
+        );
+        // Immediately stop before the unwinding refused probe finishes.
+        let stop_req = thread.client.request(RequestBody::ThreadStop {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert_eq!(
+            outcome(&thread.client, stop_req),
+            Outcome::Result(ResponseBody::ThreadStopRequested)
+        );
+        let waiting_stead = steady
+            .database()
+            .read(|c| stead_daemon::database::stead_messages::waiting(c, &thread.thread_id))
+            .unwrap();
+        assert!(
+            waiting_stead.is_empty(),
+            "thread_stop must forget pending UsageLimitReset Stead message: {waiting_stead:?}"
+        );
+        // Unblock the held refused probe and verify Resume now never fires.
+        let tid = thread.thread_id.clone();
+        steady
+            .database()
+            .write(move |tx| {
+                stead_daemon::database::outbox::push(
+                    tx,
+                    &tid,
+                    &stead_harness::Command::interrupt(stead_harness::CommandId::new(
+                        "unblock-refused-probe-b2",
+                    )),
+                )
+            })
+            .unwrap();
+        wait_for("refused probe unwound after stop", || {
+            let mapping = steady
+                .database()
+                .read(|c| stead_daemon::database::harness_sessions::mapping(c, &thread.thread_id))
+                .ok()?;
+            (!mapping.has_scheduled_resume()).then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            claude
+                .received()
+                .iter()
+                .filter(|m| m.contains("Continue from where you left off."))
+                .count(),
+            1,
+            "stopped Resume now Stead message must never fire: {:?}",
+            claude.received()
+        );
+    }
+
+    // Part C (R2-3): `thread_queue_send_now` (and `thread_send` Steer) while an in-flight probe is
+    // running and a background Subagent has an open blocking question must refuse `QuestionPending`
+    // before cancelling the probe.
+    {
+        let home = Home::new();
+        let facts = FactRecorder::new();
+        let reset_secs = unix_secs(home.now()) + 5 * 60;
+        let scenario = Scenario::claude()
+            .with_turn(usage_limit_turn(Some("five_hour"), Some(reset_secs)))
+            .with_turn(TurnSpec::new().with_action(Action::wait_for_interrupt()));
+        let claude = FakeClaude::install(&home, &scenario);
+
+        let steady = home.start(facts.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Start");
+        thread.wait_for_turns(1);
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+
+        home.advance_clock(5 * MINUTE);
+        wait_for("in-flight probe received before question check", || {
+            claude.was_sent("The usage limit has reset").then_some(())
+        });
+
+        let queued_id = stead_protocol::thread_log::ItemId::new("q-msg-1");
+        let tid = thread.thread_id.clone();
+        let qid = queued_id.clone();
+        steady
+            .database()
+            .write(move |tx| {
+                stead_daemon::database::thread_queue::set(
+                    tx,
+                    &tid,
+                    &stead_protocol::thread::ThreadQueue {
+                        held: true,
+                        messages: vec![stead_protocol::thread::QueuedMessage {
+                            id: qid,
+                            text: "Send now blocked by bg question".to_owned(),
+                        }],
+                    },
+                )?;
+                stead_daemon::database::harness_sessions::update_mapping(tx, &tid, |mapping| {
+                    let mut ev =
+                        stead_harness::Event::new(stead_harness::EventKind::QuestionAsked {
+                            request_id: stead_harness::request::RequestId::new("bg-q-probe"),
+                            call_id: None,
+                            questions: vec![stead_harness::request::Question {
+                                id: stead_harness::request::QuestionId::new("q1"),
+                                header: None,
+                                text: "Confirm?".to_owned(),
+                                options: vec![],
+                                multi_select: false,
+                                free_text: true,
+                                required: false,
+                                default: None,
+                                min_selected: None,
+                                max_selected: None,
+                            }],
+                            blocking: true,
+                        });
+                    ev.scope = Some(stead_harness::SubagentScope::new("bg"));
+                    let mut ids = 0u128;
+                    let mapped =
+                        stead_daemon::mapper::map_event(std::mem::take(mapping), &ev, || {
+                            ids += 1;
+                            stead_protocol::Ulid::from_u128(500 + ids)
+                        });
+                    *mapping = mapped.state;
+                })
+            })
+            .unwrap();
+
+        let send_now = thread.client.request(RequestBody::ThreadQueueSendNow {
+            thread_id: thread.thread_id.clone(),
+            item_id: queued_id,
+        });
+        assert!(matches!(
+            outcome(&thread.client, send_now),
+            Outcome::Error(err) if err.code == ErrorCode::QuestionPending
+        ));
+        let send_steer = thread.client.request(RequestBody::ThreadSend {
+            thread_id: thread.thread_id.clone(),
+            text: "Steer blocked by bg question".to_owned(),
+            follow_up: Some(stead_protocol::request::FollowUp::Steer),
+        });
+        assert!(matches!(
+            outcome(&thread.client, send_steer),
+            Outcome::Error(err) if err.code == ErrorCode::QuestionPending
+        ));
+        // Neither refusal cancelled the in-flight probe or cleared `usage_limit_resumes`.
+        let (mapping, schedule) = steady
+            .database()
+            .read(|c| {
+                Ok((
+                    stead_daemon::database::harness_sessions::mapping(c, &thread.thread_id)?,
+                    stead_daemon::database::usage_limit_resumes::get(c, &thread.thread_id)?,
+                ))
+            })
+            .unwrap();
+        assert!(mapping.has_scheduled_resume());
+        assert!(!mapping.is_scheduled_resume_cancelled());
+        assert!(matches!(
+            schedule,
+            Some(UsageLimitResume::Scheduled { retry: 0, .. })
+        ));
+    }
+}

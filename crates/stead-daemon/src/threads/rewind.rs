@@ -45,7 +45,7 @@ pub fn rewind(
         return Ok(unknown_thread());
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if (mapping.is_working() && !mapping.has_scheduled_resume()) || mapping.has_open_requests() {
+    if mapping.is_working_visible() || mapping.has_open_requests() {
         return Ok(refuse(
             ErrorCode::ThreadWorking,
             "the Thread is working; interrupt it or wait for it first",

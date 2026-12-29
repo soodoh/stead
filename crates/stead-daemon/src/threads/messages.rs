@@ -105,6 +105,33 @@ pub(super) fn probe_will_be_suppressed(
     Ok(mapping.is_scheduled_resume_suppressed() || !outbox::can_take_back(connection, cmd_id)?)
 }
 
+/// Resolves `(effective_path, will_be_suppressed)` for delivering a message when a
+/// scheduled-resume probe may be armed or unwinding.
+pub(super) fn resolve_path(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    mapping: &MappingState,
+    follow_up: FollowUp,
+    profiles: &Profiles,
+) -> rusqlite::Result<(Path, bool)> {
+    let will_be_suppressed = probe_will_be_suppressed(connection, mapping)?;
+    let effective_path = if will_be_suppressed {
+        Path::Queue
+    } else if mapping.has_scheduled_resume() {
+        // The probe will be taken back cleanly before delivery.
+        if mapping.is_working_visible() {
+            path(connection, thread_id, mapping, follow_up, profiles)?
+        } else if follow_up == FollowUp::Queue && mapping.has_blocking_question() {
+            Path::Queue
+        } else {
+            Path::Harness(Delivery::Prompt)
+        }
+    } else {
+        path(connection, thread_id, mapping, follow_up, profiles)?
+    };
+    Ok((effective_path, will_be_suppressed))
+}
+
 /// Answers a `thread_send` that passed [`check`](super::check). One that isn't queued is written
 /// to the Thread log, for clients to see before the Harness has it, together with the command that
 /// gives it to the Harness. When none runs for the Thread, the command starts one.
@@ -124,19 +151,15 @@ pub fn send(
         sections::FollowUp::Steer => FollowUp::Steer,
         sections::FollowUp::Queue => FollowUp::Queue,
     });
-    let will_be_suppressed = probe_will_be_suppressed(tx, &mapping)?;
-    let effective_path = if will_be_suppressed {
-        Path::Queue
-    } else if mapping.has_scheduled_resume() {
-        // The probe will be taken back cleanly before delivery.
-        if follow_up == FollowUp::Queue && mapping.has_blocking_question() {
-            Path::Queue
-        } else {
-            Path::Harness(Delivery::Prompt)
-        }
-    } else {
-        path(tx, thread_id, &mapping, follow_up, profiles)?
-    };
+    let (effective_path, will_be_suppressed) =
+        resolve_path(tx, thread_id, &mapping, follow_up, profiles)?;
+    if will_be_suppressed
+        && !mapping.is_working_visible()
+        && follow_up != FollowUp::Queue
+        && mapping.has_blocking_question()
+    {
+        return Ok(question_pending());
+    }
     match effective_path {
         Path::Queue => {
             if !queue::fits_new(tx, thread_id, &text, now)? {
@@ -172,7 +195,7 @@ pub fn interrupt_and_send(
     }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     let will_be_suppressed = probe_will_be_suppressed(tx, &mapping)?;
-    let working_ordinary = mapping.is_working() && !mapping.has_scheduled_resume();
+    let working_ordinary = mapping.is_working_visible();
     if !working_ordinary && mapping.has_blocking_question() {
         return Ok(question_pending());
     }
@@ -369,7 +392,7 @@ fn end_unsent(
     mapping.message_withdrawn(command_id);
     let entry = NewEntry {
         timestamp: now,
-        turn_id: mapping.current_turn_id().cloned(),
+        turn_id: mapping.visible_turn_id().cloned(),
         body: EntryBody::Patch {
             item_id: item_id.clone(),
             patch: Patch::Withdraw,

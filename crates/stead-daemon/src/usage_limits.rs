@@ -30,7 +30,10 @@ use stead_protocol::thread_log::{
 };
 
 use crate::connections::Clock;
-use crate::database::{Database, WriteTx, harness_sessions, outbox, threads, usage_limit_resumes};
+use crate::database::stead_messages as db_stead_messages;
+use crate::database::{
+    Database, WriteTx, harness_sessions, outbox, thread_queue, threads, usage_limit_resumes,
+};
 use crate::mapper::MappedEntry;
 use crate::notifications::NotificationFact;
 use crate::profile::{ProfileSource, Profiles};
@@ -221,27 +224,30 @@ pub fn resume_now(
 
     if !promoted {
         if mapping.is_scheduled_resume_suppressed() {
-            // The prior refused/cancelled probe is still unwinding; queue the Resume now Stead
-            // message so `queue::advance` dispatches it once the probe settles instead of pushing
-            // a competing Prompt into the outbox.
+            // The prior refused/cancelled probe is still unwinding; clear the usage limit and
+            // release any held queue. When user messages are already queued, releasing the queue
+            // resumes the Thread directly with the user's message instead of appending a stray
+            // trailing Resume now Turn behind them.
             mapping.clear_usage_limit();
             harness_sessions::set_mapping(tx, thread_id, &mapping)?;
             threads::set_state(tx, thread_id, mapping.thread_state())?;
             threads::set_resets_at(tx, thread_id, None)?;
             queue::release(tx, thread_id, now)?;
-            stead_messages::queue(
-                tx,
-                thread_id,
-                SteadMessage {
-                    text: RESUME_NOW_TEXT.to_owned(),
-                    reasons: vec![SteadReason {
-                        kind: SteadReasonKind::UsageLimitReset,
-                        threads: Vec::new(),
-                    }],
-                },
-                profiles,
-                now,
-            )?;
+            if !thread_queue::has_messages(tx, thread_id)? {
+                stead_messages::queue(
+                    tx,
+                    thread_id,
+                    SteadMessage {
+                        text: RESUME_NOW_TEXT.to_owned(),
+                        reasons: vec![SteadReason {
+                            kind: SteadReasonKind::UsageLimitReset,
+                            threads: Vec::new(),
+                        }],
+                    },
+                    profiles,
+                    now,
+                )?;
+            }
         } else {
             let item_id = ItemId::new(thread_requests::fresh_id(now)?.to_string());
             let message = Message {
@@ -358,6 +364,7 @@ pub fn cancel(
     if clear_waiting_for_reset {
         mapping.clear_usage_limit();
         threads::set_resets_at(tx, thread_id, None)?;
+        db_stead_messages::forget(tx, thread_id, &SteadReasonKind::UsageLimitReset)?;
     }
 
     if had_uncancelled_probe || clear_waiting_for_reset {
@@ -416,10 +423,7 @@ pub fn fire_due(
         let mut ready = Vec::new();
         for timer in usage_limit_resumes::due(connection, now)? {
             let mapping = harness_sessions::mapping(connection, &timer.thread_id)?;
-            if mapping.has_scheduled_resume()
-                || mapping.is_working()
-                || mapping.has_blocking_request()
-            {
+            if !mapping.can_fire_scheduled_resume() {
                 continue;
             }
             ready.push(timer);
@@ -437,10 +441,7 @@ pub fn fire_due(
         let mut next: Option<Timestamp> = None;
         for timer in usage_limit_resumes::all_scheduled(connection)? {
             let mapping = harness_sessions::mapping(connection, &timer.thread_id)?;
-            if mapping.has_scheduled_resume()
-                || mapping.is_working()
-                || mapping.has_blocking_request()
-            {
+            if !mapping.can_fire_scheduled_resume() {
                 continue;
             }
             next = Some(next.map_or(timer.resume_at, |cur| cur.min(timer.resume_at)));
@@ -473,7 +474,7 @@ fn fire_one(
         index::publish(tx, thread_id, profiles, now)?;
         return Ok(());
     }
-    if mapping.has_scheduled_resume() || mapping.is_working() || mapping.has_blocking_request() {
+    if !mapping.can_fire_scheduled_resume() {
         return Ok(());
     }
 
