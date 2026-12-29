@@ -22,8 +22,8 @@ pub struct OptionsState {
     /// What the process was launched with. Its first report answers that.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     launched_with: BTreeMap<String, ModelOptionValue>,
-    /// Whether a report is due, for a new process or after a change of model that was asked for.
-    /// Until it is there, nobody knows at what speed a Turn would run.
+    /// Whether a report is due, for a new process or after a change of model. Until it is there,
+    /// nobody knows at what speed a Turn would run.
     #[serde(skip_serializing_if = "is_false")]
     awaits_report: bool,
     /// Whether the Harness has answered a change of model, so that its next report is the one that
@@ -123,10 +123,12 @@ impl OptionsState {
     /// answer a change of an option. So what is known is kept until a change of model is answered.
     pub fn model_named(&mut self, is_other: bool, was_asked: bool, answers_model: bool) {
         self.is_model_report_next |= answers_model;
+        self.awaits_report |= answers_model;
         self.is_next_model_named |= is_other;
         if (answers_model || !was_asked) && std::mem::take(&mut self.is_next_model_named) {
             self.reported = None;
             self.refused.clear();
+            self.awaits_report = true;
         }
     }
 
@@ -134,6 +136,12 @@ impl OptionsState {
     /// answer each change of the model and effort.
     pub fn has_report(&self) -> bool {
         self.has_report
+    }
+
+    /// The changes of model options that Steady asked for and the Harness hasn't answered yet, in
+    /// order.
+    pub fn pending(&self) -> &[AskedOption] {
+        &self.pending
     }
 
     /// The changes that the Harness hasn't made yet, each with what it last said of the option. The
@@ -182,6 +190,9 @@ impl OptionsState {
         };
         let mut answered: Vec<AskedOption> = self.pending.drain(..count).collect();
         if !is_current {
+            // A change of model is still unanswered, and this process reports options, so that
+            // model's report is due even if the change was queued before the first report.
+            self.awaits_report = true;
             // One that wasn't set back is looked at again with the next model.
             self.set_back_before
                 .extend(answered.into_iter().filter(|it| {
@@ -219,11 +230,12 @@ impl OptionsState {
 
     /// How many of the pending changes the report `now` answers, after the one `before`.
     ///
-    /// A Harness reports its options after every change of an option, in order. So a report answers
-    /// the first one, or a later one that it shows to be carried out. A refusal changes nothing else,
-    /// so a report that does, while the first one's option is as it was, is about what the Harness
-    /// did by itself. Unless it `is_current`, though, it can be about another model than the one
-    /// `before`, where the others differ anyway.
+    /// A Harness reports its options once after every change of an option, in order. So a report
+    /// answers at most the first pending change: when that option changed at all (carried out,
+    /// held back, or already superseded), when nothing changed (a refusal or a no-op carry-out),
+    /// or when a model change is still unanswered so the report may already be about another
+    /// model. Otherwise, a report that changes only other options while the first stays as it was
+    /// is about what the Harness did by itself.
     fn answers(
         &self,
         before: &[ReportedModelOption],
@@ -233,14 +245,6 @@ impl OptionsState {
         let Some(first) = self.pending.first() else {
             return 0;
         };
-        let carried_out = self.pending.iter().enumerate().position(|(index, asked)| {
-            let id = &asked.option;
-            value(now, id) == Some(&asked.value)
-                && (index == 0 || value(before, id) != value(now, id))
-        });
-        if let Some(index) = carried_out {
-            return index + 1;
-        }
         let is_first_as_it_was = find(before, &first.option) == find(now, &first.option);
         usize::from(!is_first_as_it_was || before == now || !is_current)
     }
