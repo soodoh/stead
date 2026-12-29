@@ -148,8 +148,13 @@
 			"00000000-0000-4000-8000-000000000033",
 			"00000000-0000-4000-8000-000000000034"
 		],
-		"pending_popped_interrupts": 1,
+		"popped_interrupts": [
+			{
+				"preceding_prompts": ["Go on"]
+			}
+		],
 		"popped_interrupt_awaiting_boundary": true,
+		"pending_cleared_cut_off_nested": ["00000000-0000-4000-8000-000000000033"],
 		"resumed_nested": [],
 		"unread_live": [
 			{
