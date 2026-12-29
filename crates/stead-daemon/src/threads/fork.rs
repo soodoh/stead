@@ -161,12 +161,9 @@ pub fn fork(
         }
         if orig.scope.is_none() {
             if let Some(tid) = &orig.turn_id {
-                if !matches!(
-                    orig.kind,
-                    ItemKind::TurnStarted { .. }
-                        | ItemKind::UserMessage { .. }
-                        | ItemKind::TurnDiff { .. }
-                ) {
+                if !crate::checkpoints::is_pre_work_turn_item(&orig.kind)
+                    && !matches!(orig.kind, ItemKind::TurnDiff { .. })
+                {
                     kept_turn_work.insert(tid.clone());
                 }
                 if matches!(orig.kind, ItemKind::TurnDiff { .. }) {

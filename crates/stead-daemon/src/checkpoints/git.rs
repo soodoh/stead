@@ -5,6 +5,7 @@
 //! real `.git/index` is never read, locked, or modified, and `.gitignore`d files (such as
 //! `.env.local`) are never captured or removed.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io::Write;
@@ -281,27 +282,68 @@ pub fn capture_snapshot(
     }))
 }
 
-/// Applies hidden-ref updates and deletions in `repo`.
+/// Applies hidden-ref updates and deletions in `repo` atomically in a single
+/// `git update-ref --stdin -z --no-deref` transaction.
 pub fn apply_ref_ops(
     repo: &Path,
     ops: &[RefOp],
     upgrader: Option<&Upgrader>,
 ) -> Result<(), String> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let mut payload = Vec::new();
     for op in ops {
-        let mut command = git_command(None);
-        command.env("LC_ALL", "C").arg("-C").arg(repo);
         match op {
             RefOp::Update { ref_name, oid } => {
-                command.args(["update-ref", "--no-deref", ref_name, oid]);
+                if ref_name.contains('\0') || oid.contains('\0') {
+                    return Err("checkpoint ref name or OID contains NUL byte".to_owned());
+                }
+                payload.extend_from_slice(b"update ");
+                payload.extend_from_slice(ref_name.as_bytes());
+                payload.push(0);
+                payload.extend_from_slice(oid.as_bytes());
+                payload.push(0);
+                payload.push(0);
             }
             RefOp::Delete { ref_name } => {
-                command.args(["update-ref", "-d", "--no-deref", ref_name]);
+                if ref_name.contains('\0') {
+                    return Err("checkpoint ref name contains NUL byte".to_owned());
+                }
+                payload.extend_from_slice(b"delete ");
+                payload.extend_from_slice(ref_name.as_bytes());
+                payload.push(0);
+                payload.push(0);
             }
         }
-        let output = output_guarded(&mut command, upgrader)?;
-        if !output.status.success() {
-            return Err(git_error("git update-ref", &output));
-        }
+    }
+
+    let mut command = git_command(None);
+    command
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(repo)
+        .args(["update-ref", "--stdin", "-z", "--no-deref"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = {
+        let _guard = upgrader.map(Upgrader::hold_off);
+        command
+            .spawn()
+            .map_err(|error| format!("cannot run `git update-ref`: {error}"))?
+    };
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(&payload));
+        let output = child.wait_with_output();
+        let _ = writer.join();
+        output
+    })
+    .map_err(|error| format!("`git update-ref` failed: {error}"))?;
+    if !output.status.success() {
+        return Err(git_error("git update-ref", &output));
     }
     Ok(())
 }
@@ -464,15 +506,45 @@ pub(crate) fn classify_reflog_subject(subject: &str) -> TurnGitActivity {
     }
 }
 
+/// Handle returned by a successful [`restore_checkpoint`], holding the `pre-rewind` safety ref
+/// and the exact forward restore plan so a subsequent commit refusal rolls back ONLY the paths
+/// modified by this restore without deleting unrelated files created concurrently.
+#[derive(Debug)]
+pub struct AppliedRestore {
+    work_tree: PathBuf,
+    pre_ref: CheckpointRef,
+    pre_tree: String,
+    plan: RestorePlan,
+}
+
+impl AppliedRestore {
+    /// The `pre-rewind` safety ref written before modifying working-tree files.
+    pub fn pre_rewind_ref(&self) -> &CheckpointRef {
+        &self.pre_ref
+    }
+
+    /// Reverts only the paths touched by this restore back to `pre-rewind`, preserving any
+    /// unrelated files created concurrently.
+    pub fn rollback(&self, upgrader: Option<&Upgrader>) -> Result<(), String> {
+        rollback_from_plan(
+            &self.work_tree,
+            &self.pre_tree,
+            &self.plan,
+            !self.plan.checkout.is_empty(),
+            upgrader,
+        )
+    }
+}
+
 /// Captures a `pre-rewind` safety ref, restores `work_tree` to the tree of `target_ref` without
-/// touching `.git/index` or ignored files, and restores every file and folder from `pre-rewind` on
-/// any failure.
+/// touching `.git/index` or ignored files, and restores every modified file and folder from
+/// `pre-rewind` on any failure.
 pub fn restore_checkpoint(
     work_tree: &Path,
     thread_id: &ThreadId,
     target_ref: &str,
     upgrader: Option<&Upgrader>,
-) -> Result<CheckpointRef, RestoreError> {
+) -> Result<AppliedRestore, RestoreError> {
     restore_with_hook(work_tree, thread_id, target_ref, upgrader, |_| Ok(()))
 }
 
@@ -485,7 +557,7 @@ pub fn restore_checkpoint_with_hook<F>(
     target_ref: &str,
     upgrader: Option<&Upgrader>,
     after_modify: F,
-) -> Result<CheckpointRef, RestoreError>
+) -> Result<AppliedRestore, RestoreError>
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
@@ -498,7 +570,7 @@ fn restore_with_hook<F>(
     target_ref: &str,
     upgrader: Option<&Upgrader>,
     after_modify: F,
-) -> Result<CheckpointRef, RestoreError>
+) -> Result<AppliedRestore, RestoreError>
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
@@ -537,10 +609,12 @@ where
     let plan = diff_trees_for_restore(&wt.top_level, &pre_tree, &target_tree, upgrader)
         .map_err(RestoreError::PreFlight)?;
 
+    let mut checked_out = false;
     let apply_result = (|| -> Result<(), String> {
         remove_paths(&wt.top_level, &plan.delete)?;
         if !plan.checkout.is_empty() {
-            ensure_checkout_paths_safe(&wt.top_level, &plan.checkout)?;
+            ensure_checkout_paths_safe(&wt.top_level, &plan.checkout, &plan.added)?;
+            checked_out = true;
             checkout_tree_paths(&wt.top_level, &target_tree, &plan.checkout, upgrader)?;
         }
         after_modify(&wt.top_level)?;
@@ -548,50 +622,26 @@ where
     })();
 
     match apply_result {
-        Ok(()) => Ok(pre_ref),
-        Err(cause) => match rollback_from_plan(&wt.top_level, &pre_tree, &plan, upgrader) {
-            Ok(()) => Err(RestoreError::RolledBack {
-                cause,
-                pre_rewind_ref: pre_ref,
-            }),
-            Err(rollback_error) => Err(RestoreError::RollbackFailed {
-                cause,
-                rollback_error,
-                pre_rewind_ref: pre_ref,
-            }),
-        },
+        Ok(()) => Ok(AppliedRestore {
+            work_tree: wt.top_level,
+            pre_ref,
+            pre_tree,
+            plan,
+        }),
+        Err(cause) => {
+            match rollback_from_plan(&wt.top_level, &pre_tree, &plan, checked_out, upgrader) {
+                Ok(()) => Err(RestoreError::RolledBack {
+                    cause,
+                    pre_rewind_ref: pre_ref,
+                }),
+                Err(rollback_error) => Err(RestoreError::RollbackFailed {
+                    cause,
+                    rollback_error,
+                    pre_rewind_ref: pre_ref,
+                }),
+            }
+        }
     }
-}
-
-/// Restores `work_tree` back to a previously captured `pre-rewind` ref (for example when a
-/// concurrent database commit conflict aborts a file Rewind after files were already restored).
-pub fn rollback_to_ref(
-    work_tree: &Path,
-    safety_ref: &str,
-    upgrader: Option<&Upgrader>,
-) -> Result<(), String> {
-    let Some(wt) = resolve_work_tree(work_tree, upgrader)? else {
-        return Err("cannot roll back: directory is no longer a git working tree".to_owned());
-    };
-    let Some(target_tree) = rev_parse_tree(&wt.top_level, safety_ref, upgrader)? else {
-        return Err(format!("safety ref `{safety_ref}` does not exist"));
-    };
-    let head_oid = rev_parse_commit(&wt.top_level, "HEAD", upgrader)?;
-    let scratch = ScratchIndex::new()?;
-    let current_tree = stage_work_tree(&wt.top_level, &scratch, head_oid.as_deref(), upgrader)?;
-    let plan = diff_trees_for_restore(&wt.top_level, &current_tree, &target_tree, upgrader)?;
-    let remove_err = remove_paths_best_effort(&wt.top_level, &plan.delete).err();
-    let checkout_res = if plan.checkout.is_empty() {
-        Ok(())
-    } else {
-        ensure_checkout_paths_safe(&wt.top_level, &plan.checkout).and_then(|()| {
-            checkout_tree_paths(&wt.top_level, &target_tree, &plan.checkout, upgrader)
-        })
-    };
-    checkout_res.and(match remove_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    })
 }
 
 /// Computes a unified diff between two refs or commit OIDs (`from_ref` -> `to_ref`) in `repo`.
@@ -687,6 +737,7 @@ pub fn diff_branch(
 }
 
 /// Plan of filesystem changes to transition from `pre_tree` to `target_tree`.
+#[derive(Debug)]
 struct RestorePlan {
     /// Non-ignored paths present in `pre_tree` that are absent in `target_tree`.
     delete: Vec<PathBuf>,
@@ -931,9 +982,17 @@ fn remove_paths_best_effort(work_tree: &Path, paths: &[PathBuf]) -> Result<(), S
     }
 }
 
-/// Ensures `git checkout-index --force` will not overwrite or recursively delete ignored files
-/// when a restore performs a `dir <-> file` swap.
-fn ensure_checkout_paths_safe(work_tree: &Path, paths: &[PathBuf]) -> Result<(), String> {
+/// Ensures `git checkout-index --force` will not overwrite or recursively delete ignored (or
+/// concurrently created) files on `dir <-> file` swaps or `plan.added` paths that have no backup
+/// in `pre-rewind` (ADR 0008). Validates every path before removing any empty directories.
+fn ensure_checkout_paths_safe(
+    work_tree: &Path,
+    paths: &[PathBuf],
+    added: &[PathBuf],
+) -> Result<(), String> {
+    let added_set: BTreeSet<&Path> = added.iter().map(PathBuf::as_path).collect();
+    let mut empty_dirs_to_remove = Vec::new();
+
     for rel in paths {
         for anc in rel.ancestors().skip(1) {
             if anc.as_os_str().is_empty() {
@@ -971,9 +1030,13 @@ fn ensure_checkout_paths_safe(work_tree: &Path, paths: &[PathBuf]) -> Result<(),
                         rel.display(),
                     ));
                 }
-                fs::remove_dir_all(&full).map_err(|error| {
-                    format!("cannot remove empty directory `{}`: {error}", rel.display())
-                })?;
+                empty_dirs_to_remove.push((rel, full));
+            }
+            Ok(_) if added_set.contains(rel.as_path()) => {
+                return Err(format!(
+                    "cannot restore `{}`: an ignored or untracked file already exists there",
+                    rel.display(),
+                ));
             }
             Ok(_) => {}
             Err(error)
@@ -985,6 +1048,12 @@ fn ensure_checkout_paths_safe(work_tree: &Path, paths: &[PathBuf]) -> Result<(),
                 return Err(format!("cannot inspect `{}`: {error}", rel.display()));
             }
         }
+    }
+
+    for (rel, full) in empty_dirs_to_remove {
+        fs::remove_dir_all(&full).map_err(|error| {
+            format!("cannot remove empty directory `{}`: {error}", rel.display())
+        })?;
     }
     Ok(())
 }
@@ -1004,8 +1073,17 @@ fn rollback_from_plan(
     work_tree: &Path,
     pre_tree: &str,
     plan: &RestorePlan,
+    checked_out: bool,
     upgrader: Option<&Upgrader>,
 ) -> Result<(), String> {
+    if !checked_out {
+        // Pre-checkout refusal: `checkout_tree_paths` never ran, so `plan.added` may hold
+        // pre-existing ignored files and `M`/`T` paths were untouched; only restore `plan.delete`.
+        if !plan.delete.is_empty() {
+            checkout_tree_paths(work_tree, pre_tree, &plan.delete, upgrader)?;
+        }
+        return Ok(());
+    }
     let remove_err = remove_paths_best_effort(work_tree, &plan.added).err();
     let restore_res = if plan.restore_from_pre.is_empty() {
         Ok(())

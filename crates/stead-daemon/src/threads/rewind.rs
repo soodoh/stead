@@ -178,13 +178,13 @@ pub fn rewind_with_files(
         }
     }
 
-    let pre_ref = match checkpoint_git::restore_checkpoint(
+    let applied = match checkpoint_git::restore_checkpoint(
         &work_tree.top_level,
         thread_id,
         target_ref.as_str(),
         None,
     ) {
-        Ok(pre_ref) => pre_ref,
+        Ok(applied) => applied,
         Err(checkpoint_git::RestoreError::MissingCheckpoint(reason)) => {
             return record_dedupe(
                 database,
@@ -233,12 +233,11 @@ pub fn rewind_with_files(
     if !matches!(
         committed,
         Ok(Outcome::Result(ResponseBody::ThreadRewound { .. }))
-    ) && let Err(rollback_error) =
-        checkpoint_git::rollback_to_ref(&work_tree.top_level, pre_ref.as_str(), None)
+    ) && let Err(rollback_error) = applied.rollback(None)
     {
         tracing::error!(
             %thread_id,
-            pre_rewind_ref = %pre_ref,
+            pre_rewind_ref = %applied.pre_rewind_ref(),
             %rollback_error,
             "cannot roll back workspace after file rewind commit did not succeed"
         );

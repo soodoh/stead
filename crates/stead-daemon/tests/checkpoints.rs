@@ -14,18 +14,24 @@ use common::claude::{FakeClaude, Follower, outcomes, says, shape};
 use common::{Home, outcome, wait_for};
 use serde_json::json;
 use stead_client::Client;
-use stead_daemon::checkpoints::cleanup_thread_refs;
 use stead_daemon::checkpoints::git::{
     RefOp, RestoreError, TurnGitActivity, apply_ref_ops, capture_snapshot, detect_turn_activity,
-    diff_branch, diff_refs, diff_uncommitted, end_ref, list_refs, pending_start_ref,
-    pre_rewind_ref, ref_commit, resolve_work_tree, restore_checkpoint,
+    diff_branch, diff_refs, diff_uncommitted, end_ref, list_refs, pending_end_ref,
+    pending_start_ref, pre_rewind_ref, ref_commit, resolve_work_tree, restore_checkpoint,
     restore_checkpoint_with_hook, start_ref,
 };
-use stead_daemon::database::checkpoints::{self as db_checkpoints, PendingStart};
+use stead_daemon::checkpoints::{cleanup_thread_refs, sync_unsynced_refs};
+use stead_daemon::database::checkpoints::{
+    self as db_checkpoints, NewTurnStart, PendingStart, TurnEndUpdate,
+};
+use stead_daemon::database::holders::{
+    self as db_holders, Holder, HolderKind, HolderOwner, HolderState,
+};
 use stead_daemon::database::threads as db_threads;
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
+use stead_holder::paths::{HolderId, HolderPaths};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{
     DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, Outcome, RequestBody, ResponseBody,
@@ -78,6 +84,7 @@ impl Drop for TempGit {
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
+        .args(["-c", "commit.gpgsign=false"])
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -424,8 +431,8 @@ fn file_restore_writes_pre_rewind_ref_preserves_ignored_and_rolls_back_on_inject
     // 2. Real restore succeeds: restores `tracked.txt`, `kept_dir/old.txt`, `morph` (as file),
     //    `run.sh` (with executable mode), deletes agent-added files and empty dirs, and preserves
     //    both root and nested `.env.local`.
-    let pre_ref = restore_checkpoint(&repo, &thread_id, sref.as_str(), None).unwrap();
-    assert_eq!(pre_ref, pre_rewind_ref(&thread_id));
+    let applied = restore_checkpoint(&repo, &thread_id, sref.as_str(), None).unwrap();
+    assert_eq!(*applied.pre_rewind_ref(), pre_rewind_ref(&thread_id));
     assert_eq!(
         fs::read_to_string(repo.join("tracked.txt")).unwrap(),
         "line 1\nline 2\n"
@@ -1707,4 +1714,510 @@ fn rewind_to_assistant_preserves_turn_diff_for_later_fork_and_cleanup_deletes_or
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn unignored_then_ignored_file_is_never_clobbered_or_deleted_on_restore_or_rollback() {
+    let tmp = TempGit::new();
+    let repo = tmp.init_repo("ignored-plan-added");
+    let thread_id = ThreadId::new("01KCP00000THREAD0000000006");
+    let turn_id = TurnId::new("01KCP00000TURN000000000030");
+    let sref = start_ref(&thread_id, &turn_id);
+
+    // At Turn start, `secret.env` (tracked) and `draft.env` (untracked) are NOT ignored, and
+    // `morph` is a regular file.
+    fs::write(repo.join("secret.env"), "TEMPLATE=placeholder\n").unwrap();
+    fs::write(repo.join("morph"), "file at start\n").unwrap();
+    git(&repo, &["add", "secret.env", "morph"]);
+    git(
+        &repo,
+        &["commit", "-m", "add template secret.env and morph"],
+    );
+    fs::write(repo.join("draft.env"), "DRAFT=v0\n").unwrap();
+    capture_snapshot(&repo, Some(sref.as_str()), "start", None).unwrap();
+
+    // Later, the user adds `secret.env` and `draft.env` to `.gitignore`, untracks `secret.env`
+    // and commits the untrack, puts real secrets inside both, adds an agent file `agent_only.txt`,
+    // and edits `tracked.txt`.
+    fs::write(
+        repo.join(".gitignore"),
+        ".env.local\nignored_dir/\nsecret.env\ndraft.env\n",
+    )
+    .unwrap();
+    git(&repo, &["rm", "--cached", "secret.env"]);
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-m", "ignore secret.env and draft.env"]);
+    fs::write(repo.join("secret.env"), "PROD_SECRET=must-survive\n").unwrap();
+    fs::write(repo.join("draft.env"), "DRAFT_SECRET=must-survive\n").unwrap();
+    fs::write(repo.join("agent_only.txt"), "added in turn\n").unwrap();
+    fs::write(repo.join("tracked.txt"), "modified in turn\n").unwrap();
+
+    // Case 1: direct restore to `start` puts `secret.env` and `draft.env` in `plan.added` because
+    // `pre-rewind` excludes ignored files. Restore must refuse before overwriting either, roll
+    // back `agent_only.txt` (`plan.delete`), and leave both ignored files untouched.
+    let err = restore_checkpoint(&repo, &thread_id, sref.as_str(), None).unwrap_err();
+    assert!(
+        matches!(err, RestoreError::RolledBack { .. }),
+        "expected RolledBack when ignored file sits at plan.added, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("secret.env")).unwrap(),
+        "PROD_SECRET=must-survive\n",
+        "ignored file at plan.added must not be clobbered or deleted"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("draft.env")).unwrap(),
+        "DRAFT_SECRET=must-survive\n",
+        "untracked-then-ignored file at plan.added must not be clobbered or deleted"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("agent_only.txt")).unwrap(),
+        "added in turn\n",
+        "plan.delete must be restored after pre-checkout refusal"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "modified in turn\n"
+    );
+
+    // Case 2: even when another path (`morph` dir containing `.env.local`) triggers a pre-checkout
+    // refusal while `secret.env`/`draft.env` are also in `plan.added`, rollback must NOT delete
+    // them.
+    fs::remove_file(repo.join("morph")).unwrap();
+    fs::create_dir_all(repo.join("morph")).unwrap();
+    fs::write(repo.join("morph/nested.txt"), "nested\n").unwrap();
+    fs::write(repo.join("morph/.env.local"), "KEEP_MORPH_SECRET=1\n").unwrap();
+    let err2 = restore_checkpoint(&repo, &thread_id, sref.as_str(), None).unwrap_err();
+    assert!(
+        matches!(err2, RestoreError::RolledBack { .. }),
+        "expected RolledBack, got {err2:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("secret.env")).unwrap(),
+        "PROD_SECRET=must-survive\n",
+        "pre-checkout refusal on another path must never delete ignored file at plan.added"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("draft.env")).unwrap(),
+        "DRAFT_SECRET=must-survive\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("morph/nested.txt")).unwrap(),
+        "nested\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("morph/.env.local")).unwrap(),
+        "KEEP_MORPH_SECRET=1\n"
+    );
+}
+
+#[test]
+fn applied_restore_rollback_preserves_unrelated_concurrent_files() {
+    let tmp = TempGit::new();
+    let repo = tmp.init_repo("concurrent-rollback");
+    let thread_id = ThreadId::new("01KCP00000THREAD0000000007");
+    let turn_id = TurnId::new("01KCP00000TURN000000000031");
+    let sref = start_ref(&thread_id, &turn_id);
+
+    fs::write(repo.join("only_at_start.txt"), "start only\n").unwrap();
+    capture_snapshot(&repo, Some(sref.as_str()), "start", None).unwrap();
+
+    fs::write(repo.join("tracked.txt"), "edited before rewind\n").unwrap();
+    fs::remove_file(repo.join("only_at_start.txt")).unwrap();
+    fs::write(repo.join("agent_added.txt"), "agent added\n").unwrap();
+
+    let applied = restore_checkpoint(&repo, &thread_id, sref.as_str(), None).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "line 1\nline 2\n"
+    );
+    assert!(repo.join("only_at_start.txt").exists());
+    assert!(!repo.join("agent_added.txt").exists());
+
+    // Simulate a concurrent Turn or new Thread writing an unrelated file before the DB commit
+    // refuses the rewind and triggers `applied.rollback(None)`.
+    fs::write(repo.join("concurrent.txt"), "created concurrently\n").unwrap();
+
+    applied.rollback(None).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "edited before rewind\n"
+    );
+    assert!(!repo.join("only_at_start.txt").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("agent_added.txt")).unwrap(),
+        "agent added\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("concurrent.txt")).unwrap(),
+        "created concurrently\n",
+        "rollback must revert only paths touched by the restore and preserve concurrent files"
+    );
+}
+
+#[test]
+fn file_rewind_to_turn_started_restores_start_checkpoint_and_stays_consistent() {
+    let tmp = TempGit::new();
+    let repo = tmp.init_repo("rewind-turn-started");
+    fs::write(repo.join("file.txt"), "v0\n").unwrap();
+    git(&repo, &["add", "file.txt"]);
+    git(&repo, &["commit", "-m", "add file.txt"]);
+
+    let home = Home::new();
+    FakeClaude::install(
+        &home,
+        &Scenario::claude().with_turn(paused_turn("req-1", "Turn 1 done")),
+    );
+    let _steady = home.start(options(&home));
+
+    let (client, _) = home.connect();
+    let thread = create_thread_in(&client, &repo, None);
+    let follower = Follower::follow(client, thread.id.clone());
+
+    let items = run_turn_with_edits(&follower, "Modify file", "req-1", 1, || {
+        fs::write(repo.join("file.txt"), "v1\n").unwrap();
+        fs::write(repo.join("added.txt"), "from turn 1\n").unwrap();
+    });
+    let turn_started = items
+        .iter()
+        .find(|item| item.scope.is_none() && matches!(item.kind, ItemKind::TurnStarted { .. }))
+        .expect("TurnStarted item present")
+        .clone();
+
+    let ResponseBody::ThreadRewound { rewind_id } = result(
+        &follower.client,
+        RequestBody::ThreadRewind {
+            thread_id: thread.id.clone(),
+            target_item_id: turn_started.id,
+            mode: RewindMode::FilesToo,
+        },
+    ) else {
+        panic!("expected ThreadRewound for TurnStarted");
+    };
+    assert_eq!(
+        fs::read_to_string(repo.join("file.txt")).unwrap(),
+        "v0\n",
+        "rewinding to TurnStarted must restore the Turn's start checkpoint"
+    );
+    assert!(!repo.join("added.txt").exists());
+
+    // Whole-Thread diff is now empty (matching files on disk).
+    let ResponseBody::ThreadDiff { patch, .. } = result(
+        &follower.client,
+        RequestBody::ThreadDiff {
+            thread_id: thread.id.clone(),
+            range: DiffRange::Thread,
+            ignore_whitespace: false,
+        },
+    ) else {
+        panic!("expected ThreadDiff");
+    };
+    assert!(patch.is_empty(), "expected empty Thread diff, got {patch}");
+
+    // Subsequent rewind to the Rewind marker stays at `start` (`v0`).
+    let after = follower.wait_until("rewind marker", |items| {
+        items.iter().any(|item| {
+            matches!(&item.kind, ItemKind::Rewind { rewind_id: rid, .. } if *rid == rewind_id)
+        })
+    });
+    let marker = after
+        .iter()
+        .find(|item| {
+            matches!(&item.kind, ItemKind::Rewind { rewind_id: rid, .. } if *rid == rewind_id)
+        })
+        .unwrap()
+        .clone();
+    fs::write(repo.join("file.txt"), "dirty\n").unwrap();
+    assert!(matches!(
+        result(
+            &follower.client,
+            RequestBody::ThreadRewind {
+                thread_id: thread.id,
+                target_item_id: marker.id,
+                mode: RewindMode::FilesToo,
+            },
+        ),
+        ResponseBody::ThreadRewound { .. }
+    ));
+    assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "v0\n");
+}
+
+#[test]
+fn cleanup_serializes_concurrent_calls_skips_active_holders_and_defers_unsynced_missing_repo() {
+    let tmp = TempGit::new();
+    let repo = tmp.init_repo("concurrent-cleanup");
+    let home = Home::new();
+    let steady = home.start(options(&home));
+
+    // 1. Multiple deleted Threads in the same repo cleaned concurrently across threads: serialized
+    //    without `.lock` contention, leaving zero refs and zero DB rows.
+    let mut thread_ids = Vec::new();
+    for idx in 0..6 {
+        let tid = ThreadId::new(format!("01KCP00000CONC00000000000{idx}"));
+        let turn_id = TurnId::new(format!("01KCP00000TURNC0000000000{idx}"));
+        let sref = start_ref(&tid, &turn_id);
+        let eref = end_ref(&tid, &turn_id);
+        let s_snap = capture_snapshot(&repo, Some(sref.as_str()), "s", None)
+            .unwrap()
+            .unwrap();
+        let e_snap = capture_snapshot(&repo, Some(eref.as_str()), "e", None)
+            .unwrap()
+            .unwrap();
+        let tid_tx = tid.clone();
+        steady
+            .database()
+            .write(move |tx| {
+                db_checkpoints::record_start(
+                    tx,
+                    &NewTurnStart {
+                        thread_id: tid_tx.clone(),
+                        turn_id: turn_id.clone(),
+                        repo: s_snap.repo,
+                        start_ref: sref,
+                        start_commit: s_snap.commit_oid,
+                        start_head: s_snap.head_oid,
+                        start_reflog_count: s_snap.reflog_count,
+                    },
+                )?;
+                db_checkpoints::record_end(
+                    tx,
+                    &tid_tx,
+                    &turn_id,
+                    &TurnEndUpdate {
+                        end_ref: eref,
+                        end_commit: e_snap.commit_oid,
+                        end_head: e_snap.head_oid,
+                        pulled: false,
+                        merged: false,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        thread_ids.push(tid);
+    }
+
+    // Add a deleted Thread A that STILL has a row in `holders` (simulating a stopping runner):
+    // concurrent cleanups for other Threads must NOT sweep A's refs or rows prematurely.
+    let active_deleted_id = ThreadId::new("01KCP00000ACTIVEDEL0000001");
+    let active_turn_id = TurnId::new("01KCP00000ACTIVETURN000001");
+    let active_sref = start_ref(&active_deleted_id, &active_turn_id);
+    let active_snap = capture_snapshot(&repo, Some(active_sref.as_str()), "active", None)
+        .unwrap()
+        .unwrap();
+    let active_holder_id = HolderId::new("01KCP00000HOLDER0000000001").unwrap();
+    {
+        let active_id = active_deleted_id.clone();
+        let holder_id = active_holder_id.clone();
+        let sref = active_sref.clone();
+        let turn_id = active_turn_id.clone();
+        let fake_sock = tmp.path("fake.sock");
+        let fake_spool = tmp.path("fake.spool");
+        steady
+            .database()
+            .write(move |tx| {
+                db_checkpoints::record_start(
+                    tx,
+                    &NewTurnStart {
+                        thread_id: active_id.clone(),
+                        turn_id,
+                        repo: active_snap.repo,
+                        start_ref: sref,
+                        start_commit: active_snap.commit_oid,
+                        start_head: active_snap.head_oid,
+                        start_reflog_count: active_snap.reflog_count,
+                    },
+                )?;
+                db_holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id,
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(active_id),
+                        paths: HolderPaths::new(fake_sock, fake_spool),
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // Add a deleted Thread whose `repo` points to a non-git directory (so `list_refs` fails):
+    // `cleanup_thread_refs` must NOT delete its `pending_checkpoints` row after the failed sweep.
+    let failing_dir = tmp.path("not-a-git-repo-dir");
+    fs::create_dir_all(&failing_dir).unwrap();
+    let failing_id = ThreadId::new("01KCP00000FAILING000000001");
+    let failing_turn_id = TurnId::new("01KCP00000FAILTURN00000001");
+    {
+        let fid = failing_id.clone();
+        let dir_str = failing_dir.to_string_lossy().into_owned();
+        steady
+            .database()
+            .write(move |tx| {
+                db_checkpoints::record_start(
+                    tx,
+                    &NewTurnStart {
+                        thread_id: fid.clone(),
+                        turn_id: failing_turn_id,
+                        repo: dir_str.clone(),
+                        start_ref: start_ref(&fid, &TurnId::new("01KCP00000FAILTURN00000001")),
+                        start_commit: "0000000000000000000000000000000000000000".to_owned(),
+                        start_head: None,
+                        start_reflog_count: 0,
+                    },
+                )?;
+                db_checkpoints::set_pending_start(
+                    tx,
+                    &fid,
+                    &PendingStart {
+                        repo: dir_str,
+                        commit_oid: "0000000000000000000000000000000000000000".to_owned(),
+                        head_oid: None,
+                        reflog_count: 0,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    std::thread::scope(|scope| {
+        for tid in &thread_ids {
+            let db = steady.database();
+            scope.spawn(move || {
+                cleanup_thread_refs(db, tid, None).unwrap();
+            });
+        }
+    });
+
+    // All 6 idle deleted Threads' refs and rows are gone, while `active_deleted_id` (still in
+    // `holders`) kept its ref and row, and `failing_id` kept its `pending_checkpoints` row.
+    for tid in &thread_ids {
+        assert!(
+            steady
+                .database()
+                .read(|conn| db_checkpoints::of_thread(conn, tid))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(
+        ref_commit(&repo, active_sref.as_str(), None)
+            .unwrap()
+            .is_some(),
+        "deleted Thread still in holders must not be swept by another Thread's cleanup"
+    );
+    assert!(
+        steady
+            .database()
+            .read(|conn| db_checkpoints::pending_start(conn, &failing_id))
+            .unwrap()
+            .is_some(),
+        "failed sweep must not delete pending_checkpoints"
+    );
+
+    // Once `active_deleted_id`'s holder ends, its own cleanup deletes its ref and row.
+    steady
+        .database()
+        .write(move |tx| db_holders::delete(tx, &active_holder_id))
+        .unwrap();
+    cleanup_thread_refs(steady.database(), &active_deleted_id, None).unwrap();
+    assert_eq!(ref_commit(&repo, active_sref.as_str(), None).unwrap(), None);
+
+    // 2. `sync_unsynced_refs` leaves `refs_synced = 0` for a live Thread whose repo directory is
+    //    temporarily absent, then promotes the refs and removes stale pending refs once it returns.
+    let (client, _) = home.connect();
+    let temp_repo = tmp.init_repo("vanishing-repo");
+    let live_thread = create_thread_in(&client, &temp_repo, None);
+    let live_turn = TurnId::new("01KCP00000LIVETURN00000001");
+    let live_sref = start_ref(&live_thread.id, &live_turn);
+    let live_eref = end_ref(&live_thread.id, &live_turn);
+    let p_start = pending_start_ref(&live_thread.id);
+    let p_end = pending_end_ref(&live_thread.id);
+    let s_snap = capture_snapshot(&temp_repo, Some(p_start.as_str()), "s", None)
+        .unwrap()
+        .unwrap();
+    let e_snap = capture_snapshot(&temp_repo, Some(p_end.as_str()), "e", None)
+        .unwrap()
+        .unwrap();
+    {
+        let tid = live_thread.id.clone();
+        let turn_id = live_turn.clone();
+        let sref = live_sref.clone();
+        let eref = live_eref.clone();
+        steady
+            .database()
+            .write(move |tx| {
+                db_checkpoints::record_start(
+                    tx,
+                    &NewTurnStart {
+                        thread_id: tid.clone(),
+                        turn_id: turn_id.clone(),
+                        repo: s_snap.repo,
+                        start_ref: sref,
+                        start_commit: s_snap.commit_oid,
+                        start_head: s_snap.head_oid,
+                        start_reflog_count: s_snap.reflog_count,
+                    },
+                )?;
+                db_checkpoints::record_end(
+                    tx,
+                    &tid,
+                    &turn_id,
+                    &TurnEndUpdate {
+                        end_ref: eref,
+                        end_commit: e_snap.commit_oid,
+                        end_head: e_snap.head_oid,
+                        pulled: false,
+                        merged: false,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let parked = tmp.path("vanishing-repo-parked");
+    fs::rename(&temp_repo, &parked).unwrap();
+    sync_unsynced_refs(steady.database(), None).unwrap();
+    assert!(
+        !steady
+            .database()
+            .read(|conn| db_checkpoints::get(conn, &live_thread.id, &live_turn))
+            .unwrap()
+            .unwrap()
+            .refs_synced,
+        "live Thread must stay unsynced while its repo is temporarily absent"
+    );
+
+    fs::rename(&parked, &temp_repo).unwrap();
+    sync_unsynced_refs(steady.database(), None).unwrap();
+    assert!(
+        steady
+            .database()
+            .read(|conn| db_checkpoints::get(conn, &live_thread.id, &live_turn))
+            .unwrap()
+            .unwrap()
+            .refs_synced
+    );
+    assert!(
+        ref_commit(&temp_repo, live_sref.as_str(), None)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ref_commit(&temp_repo, live_eref.as_str(), None)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        ref_commit(&temp_repo, p_start.as_str(), None).unwrap(),
+        None
+    );
+    assert_eq!(ref_commit(&temp_repo, p_end.as_str(), None).unwrap(), None);
 }

@@ -14,7 +14,9 @@ use stead_protocol::request::{
 use stead_protocol::thread_log::{CheckpointRef, Item, ItemKind, ThreadId, TurnId};
 
 use crate::database::checkpoints::{self as db_checkpoints, StoredCheckpoint};
-use crate::database::{Database, thread_log as db_thread_log, threads as db_threads};
+use crate::database::{
+    Database, holders as db_holders, thread_log as db_thread_log, threads as db_threads,
+};
 use crate::threads::refuse;
 use crate::upgrade::Upgrader;
 
@@ -24,11 +26,25 @@ use git::{RefOp, WorkTree};
 /// file Rewinds cannot interleave working-tree mutations or `pre-rewind` rollbacks.
 static FILE_REWIND_LOCK: Mutex<()> = Mutex::new(());
 
+/// Serializes checkpoint-ref cleanup within one Steady process so concurrent `end_deleted`
+/// threads (for example on `project_delete` or startup recovery) never race `git update-ref` on
+/// the same repository.
+static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
+
 /// Acquires the process-wide file-Rewind lock, recovering cleanly from poison.
 pub(crate) fn lock_file_rewind() -> std::sync::MutexGuard<'static, ()> {
     FILE_REWIND_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether `kind` is a pre-work Turn boundary item (`TurnStarted` or `UserMessage`), before any
+/// agent output or file edits in that Turn have occurred.
+pub(crate) fn is_pre_work_turn_item(kind: &ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::TurnStarted { .. } | ItemKind::UserMessage { .. }
+    )
 }
 
 /// Summary returned by [`cleanup_thread_refs`].
@@ -63,10 +79,21 @@ pub fn cleanup_thread_refs(
     thread_id: &ThreadId,
     upgrader: Option<&Upgrader>,
 ) -> Result<CleanupReport, String> {
+    let _cleanup_lock = CLEANUP_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let (live_refs, owners, rows_by_owner_repo, pending_by_owner, all_repos) = database
         .read(|connection| {
             let live_refs = db_checkpoints::live_referenced_refs(connection, Some(thread_id))?;
-            let mut owners = db_checkpoints::deleted_threads(connection)?;
+            // Skip other deleted Threads that still have rows in `holders` (their `end_deleted`
+            // thread has not finished joining their runner / ending their holders yet, so sweeping
+            // them early would race with a stopping runner writing late refs).
+            let still_holding = db_holders::deleted_threads(connection)?;
+            let mut owners: BTreeSet<ThreadId> = db_checkpoints::deleted_threads(connection)?
+                .into_iter()
+                .filter(|owner| owner == thread_id || !still_holding.contains(owner))
+                .collect();
             owners.insert(thread_id.clone());
 
             let mut grouped: BTreeMap<(ThreadId, String), Vec<StoredCheckpoint>> = BTreeMap::new();
@@ -91,9 +118,9 @@ pub fn cleanup_thread_refs(
     let mut rows_to_delete: Vec<(ThreadId, TurnId)> = Vec::new();
     let mut pending_to_delete: Vec<ThreadId> = Vec::new();
     let mut visited_prefixes: BTreeSet<(ThreadId, String)> = BTreeSet::new();
+    let mut failed_prefixes: BTreeSet<(ThreadId, String)> = BTreeSet::new();
 
     for ((owner_id, repo), rows) in rows_by_owner_repo {
-        visited_prefixes.insert((owner_id.clone(), repo.clone()));
         let mut extra_refs: BTreeSet<String> = BTreeSet::new();
         for row in &rows {
             extra_refs.insert(row.start_ref.as_str().to_owned());
@@ -109,8 +136,10 @@ pub fn cleanup_thread_refs(
             upgrader,
             &mut report,
         ) {
+            failed_prefixes.insert((owner_id, repo));
             continue;
         }
+        visited_prefixes.insert((owner_id, repo));
         for row in rows {
             let start_kept = live_refs.contains(row.start_ref.as_str());
             let end_kept = row
@@ -126,7 +155,11 @@ pub fn cleanup_thread_refs(
     // Sweep any leftover `refs/stead/checkpoints/<owner>/*` (such as a Thread deleted before
     // `TurnStarted` with only `pending-start`, or a Fork that only wrote `pre-rewind`).
     for (owner_id, repo) in pending_by_owner {
-        if !visited_prefixes.insert((owner_id.clone(), repo.clone()))
+        let key = (owner_id.clone(), repo.clone());
+        if failed_prefixes.contains(&key) {
+            continue;
+        }
+        let swept = visited_prefixes.contains(&key)
             || sweep_thread_prefix(
                 Path::new(&repo),
                 &owner_id,
@@ -134,24 +167,32 @@ pub fn cleanup_thread_refs(
                 &live_refs,
                 upgrader,
                 &mut report,
-            )
-        {
+            );
+        if swept {
+            visited_prefixes.insert(key);
             pending_to_delete.push(owner_id);
+        } else {
+            failed_prefixes.insert(key);
         }
     }
     for owner_id in &owners {
         for repo in &all_repos {
-            if !visited_prefixes.insert((owner_id.clone(), repo.clone())) {
+            let key = (owner_id.clone(), repo.clone());
+            if visited_prefixes.contains(&key) || failed_prefixes.contains(&key) {
                 continue;
             }
-            sweep_thread_prefix(
+            if sweep_thread_prefix(
                 Path::new(repo),
                 owner_id,
                 BTreeSet::new(),
                 &live_refs,
                 upgrader,
                 &mut report,
-            );
+            ) {
+                visited_prefixes.insert(key);
+            } else {
+                failed_prefixes.insert(key);
+            }
         }
     }
 
@@ -218,27 +259,55 @@ fn sweep_thread_prefix(
 
 /// Ensures any checkpoint rows committed before a crash have their hidden git refs written.
 pub fn sync_unsynced_refs(database: &Database, upgrader: Option<&Upgrader>) -> Result<(), String> {
-    let unsynced = database
-        .read(db_checkpoints::unsynced)
+    let entries = database
+        .read(|connection| {
+            let unsynced = db_checkpoints::unsynced(connection)?;
+            let mut enriched = Vec::with_capacity(unsynced.len());
+            for row in unsynced {
+                let is_live = db_threads::get(connection, &row.thread_id)?.is_some();
+                let has_pending_start =
+                    db_checkpoints::pending_start(connection, &row.thread_id)?.is_some();
+                enriched.push((row, is_live, has_pending_start));
+            }
+            Ok(enriched)
+        })
         .map_err(|error| format!("cannot read unsynced checkpoints: {error}"))?;
-    if unsynced.is_empty() {
+    if entries.is_empty() {
         return Ok(());
     }
     let mut synced = Vec::new();
-    for row in unsynced {
+    for (row, is_live, has_pending_start) in entries {
         let repo_path = Path::new(&row.repo);
         if !repo_path.is_dir() {
-            synced.push((row.thread_id, row.turn_id));
+            // Leave live Threads unsynced so refs are written once a temporarily absent
+            // repository returns; deleted Threads are cleaned up by `cleanup_thread_refs`.
+            if !is_live {
+                continue;
+            }
+            tracing::debug!(
+                thread_id = %row.thread_id,
+                turn_id = %row.turn_id,
+                repo = %row.repo,
+                "deferring checkpoint ref sync while repository is unavailable"
+            );
             continue;
         }
         let mut ops = vec![RefOp::Update {
             ref_name: row.start_ref.as_str().to_owned(),
             oid: row.start_commit.clone(),
         }];
+        if !has_pending_start {
+            ops.push(RefOp::Delete {
+                ref_name: git::pending_start_ref(&row.thread_id).as_str().to_owned(),
+            });
+        }
         if let (Some(end_ref), Some(end_commit)) = (&row.end_ref, &row.end_commit) {
             ops.push(RefOp::Update {
                 ref_name: end_ref.as_str().to_owned(),
                 oid: end_commit.clone(),
+            });
+            ops.push(RefOp::Delete {
+                ref_name: git::pending_end_ref(&row.thread_id).as_str().to_owned(),
             });
         }
         match git::apply_ref_ops(repo_path, &ops, upgrader) {
@@ -268,11 +337,11 @@ pub fn sync_unsynced_refs(database: &Database, upgrader: Option<&Upgrader>) -> R
 
 /// Resolves which checkpoint ref a file-inclusive Rewind to `items[target_pos]` should restore:
 ///
-/// - Rewinding to a Turn's `user_message` restores that Turn's `start` checkpoint.
+/// - Rewinding to a Turn's `turn_started` or `user_message` restores that Turn's `start` checkpoint.
 /// - Rewinding to any later item in a Turn restores that Turn's `end` checkpoint.
 /// - Rewinding to a non-Turn item (such as `fork_origin`, `fresh_session`, or `notice`) restores
-///   the most recent earlier kept Turn's `end` checkpoint, or the first later kept Turn's `start`
-///   checkpoint when rewinding before Turn 1.
+///   the most recent earlier kept Turn's `end` checkpoint (or `start` if only pre-work items
+///   survived), or the first later kept Turn's `start` checkpoint when rewinding before Turn 1.
 pub fn resolve_rewind_checkpoint(
     connection: &Connection,
     thread_id: &ThreadId,
@@ -281,7 +350,7 @@ pub fn resolve_rewind_checkpoint(
 ) -> rusqlite::Result<Option<CheckpointRef>> {
     let target = &items[target_pos];
     if let Some(turn_id) = &target.turn_id {
-        return if matches!(target.kind, ItemKind::UserMessage { .. }) {
+        return if is_pre_work_turn_item(&target.kind) {
             turn_start_ref(connection, thread_id, items, turn_id)
         } else {
             turn_end_ref(connection, thread_id, items, turn_id)
@@ -296,10 +365,7 @@ pub fn resolve_rewind_checkpoint(
             continue;
         }
         if let Some(turn_id) = &item.turn_id {
-            let checkpoint = if matches!(
-                item.kind,
-                ItemKind::UserMessage { .. } | ItemKind::TurnStarted { .. }
-            ) {
+            let checkpoint = if is_pre_work_turn_item(&item.kind) {
                 turn_start_ref(connection, thread_id, items, turn_id)?
             } else {
                 turn_end_ref(connection, thread_id, items, turn_id)?
@@ -718,10 +784,7 @@ fn collect_kept_turn_diffs(items: &[Item]) -> Vec<(TurnId, CheckpointRef, Checkp
             continue;
         }
         if let Some(turn_id) = &item.turn_id
-            && !matches!(
-                item.kind,
-                ItemKind::TurnStarted { .. } | ItemKind::UserMessage { .. }
-            )
+            && !is_pre_work_turn_item(&item.kind)
         {
             turns_with_kept_work.insert(turn_id);
         }
