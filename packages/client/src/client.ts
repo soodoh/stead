@@ -264,6 +264,29 @@ export class Client {
 		return this.threadLogs.getSubscription(subscriptionId);
 	}
 
+	/**
+	 * Reconnects immediately when waiting in backoff (for example when a page returns to the
+	 * foreground or regains connectivity). If the live connection has been silent past
+	 * `DEAD_AFTER_MS` before its keepalive timer fired (and is not draining an upload), drops
+	 * it and reconnects right away. Does nothing while connected and healthy, rejected, or
+	 * closed.
+	 */
+	reconnectNow(): void {
+		const live = this.live;
+		if (live !== null) {
+			if (this.clock.now() - live.heardAt < DEAD_AFTER_MS) {
+				return;
+			}
+			// A suspended page can wake before its throttled keepalive timer notices the
+			// socket went silent past DEAD_AFTER_MS.
+			if (!this.dropIfDead(live)) {
+				return;
+			}
+		}
+		this.session.reconnectNow();
+		this.flushOutputs();
+	}
+
 	/** Closes the active connection, stops reconnecting, and ends the event stream. */
 	close(): void {
 		this.clearTickTimer();
@@ -506,14 +529,13 @@ export class Client {
 		if (this.live !== live) {
 			return;
 		}
-		this.noteDrain(live);
-		const now = this.clock.now();
-		if (now - live.heardAt >= DEAD_AFTER_MS) {
-			this.closeLive();
-			this.reportLoss(live.opened);
+		if (this.dropIfDead(live)) {
 			return;
 		}
-		if (this.session.isOpen() && now - live.sentAt >= PING_AFTER_MS) {
+		if (
+			this.session.isOpen() &&
+			this.clock.now() - live.sentAt >= PING_AFTER_MS
+		) {
 			this.session.ping();
 			this.flushOutputs();
 		}
@@ -521,6 +543,17 @@ export class Client {
 		if (this.live === live) {
 			this.armKeepalive();
 		}
+	}
+
+	/** Checks whether `live` went silent past `DEAD_AFTER_MS` (accounting for draining uploads) and drops it if so. */
+	private dropIfDead(live: LiveConnection): boolean {
+		this.noteDrain(live);
+		if (this.clock.now() - live.heardAt >= DEAD_AFTER_MS) {
+			this.closeLive();
+			this.reportLoss(live.opened);
+			return true;
+		}
+		return false;
 	}
 
 	/**
