@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use stead_fake_harness::{Scenario, read_stdin_log};
+use stead_fake_harness::Scenario;
 
-use super::claude::says;
+use super::claude::{read_complete_stdin_log, says};
 use super::{Home, write_script};
 
 /// `stead-fake-harness` as the `pi` that Steady runs, noting each launch.
@@ -68,8 +68,11 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
     }
 
     /// The text of each prompt it was sent, over all its processes, the refused ones too.
+    ///
+    /// Waits until the stdin log exists and ends with a newline before parsing it. It doesn't
+    /// wait for messages that haven't been sent yet.
     pub fn prompts(&self) -> Vec<String> {
-        let entries = read_stdin_log(&self.dir.join("stdin.jsonl")).unwrap();
+        let entries = read_complete_stdin_log(&self.dir.join("stdin.jsonl")).unwrap();
         entries
             .into_iter()
             .filter_map(|entry| entry.prompt_text)

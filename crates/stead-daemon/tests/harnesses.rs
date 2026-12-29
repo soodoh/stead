@@ -3,18 +3,22 @@
 
 mod common;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use common::claude::{FakeClaude, Follower, outcomes, says, session_after, shape};
+use common::claude::{
+    FakeClaude, Follower, outcomes, read_complete_stdin_log, says, session_after, shape,
+};
+use common::pi::FakePi;
 use common::{Home, PATIENCE, wait_for};
 use serde_json::json;
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
-use stead_fake_harness::{Action, HoldSpec, Scenario, TurnSpec};
+use stead_fake_harness::{Action, HoldSpec, Scenario, TurnSpec, read_stdin_log};
 use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{HolderMessage, Signal};
@@ -867,5 +871,89 @@ fn threads_run_side_by_side() {
     assert_eq!(threads[0].state(), ThreadState::Interrupted);
     for thread in &threads[1..] {
         assert_eq!(thread.state(), ThreadState::Working);
+    }
+}
+
+#[test]
+fn received_waits_for_a_half_written_last_line() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude());
+    let stdin_log = home.claude().with_file_name("fake").join("stdin.jsonl");
+    let complete = concat!(
+        r#"{"seq":0,"kind":"control_request","control_subtype":"initialize","request_id":"r0","raw":{"type":"control_request","request_id":"r0","request":{"subtype":"initialize"}}}"#,
+        "\n",
+        r#"{"seq":1,"kind":"control_request","control_subtype":"apply_flag_settings","request_id":"r1","raw":{"type":"control_request","request_id":"r1","request":{"subtype":"apply_flag_settings","settings":{"autoContinueAtUsageLimit":false}}}}"#,
+        "\n",
+        r#"{"seq":2,"kind":"control_request","control_subtype":"get_usage","request_id":"r2","raw":{"type":"control_request","request_id":"r2","request":{"subtype":"get_usage"}}}"#,
+        "\n",
+        r#"{"seq":3,"kind":"control_request","control_subtype":"get_settings","request_id":"r3","raw":{"type":"control_request","request_id":"r3","request":{"subtype":"get_settings"}}}"#,
+        "\n",
+    );
+    let head = r#"{"seq":4,"kind":"user","prompt_text":"Hi"#;
+    let tail = concat!(
+        r#" there","raw":{"type":"user","message":{"content":"Hi there"}}}"#,
+        "\n",
+    );
+    fs::write(&stdin_log, format!("{complete}{head}")).unwrap();
+
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let mut file = OpenOptions::new().append(true).open(&stdin_log).unwrap();
+        file.write_all(tail.as_bytes()).unwrap();
+    });
+
+    assert_eq!(claude.received(), ["initialize", "Hi there"]);
+    writer.join().unwrap();
+}
+
+#[test]
+fn prompts_waits_for_a_half_written_last_line() {
+    let home = Home::new();
+    let pi = FakePi::install(&home, &Scenario::pi());
+    let stdin_log = home.claude().with_file_name("fake-pi").join("stdin.jsonl");
+    let complete = concat!(
+        r#"{"seq":0,"kind":"rpc_command","prompt_text":"First","control_subtype":"prompt","raw":{"type":"prompt","message":"First"}}"#,
+        "\n",
+    );
+    let head = r#"{"seq":1,"kind":"rpc_command","prompt_text":"Sec"#;
+    let tail = concat!(
+        r#"ond","control_subtype":"prompt","raw":{"type":"prompt","message":"Second"}}"#,
+        "\n",
+    );
+    fs::write(&stdin_log, format!("{complete}{head}")).unwrap();
+
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let mut file = OpenOptions::new().append(true).open(&stdin_log).unwrap();
+        file.write_all(tail.as_bytes()).unwrap();
+    });
+
+    assert_eq!(pi.prompts(), ["First", "Second"]);
+    writer.join().unwrap();
+}
+
+#[test]
+fn a_complete_invalid_json_last_line_still_fails() {
+    let home = Home::new();
+    let stdin_log = home.paths().state.join("invalid-stdin.jsonl");
+    fs::create_dir_all(stdin_log.parent().unwrap()).unwrap();
+    let content = concat!(
+        r#"{"seq":0,"kind":"user","prompt_text":"First","raw":{"type":"user","message":{"content":"First"}}}"#,
+        "\n",
+        r#"{"seq":1,"kind":"user","prompt_text":"broken"#,
+        "\n",
+    );
+    fs::write(&stdin_log, content).unwrap();
+
+    for err in [
+        read_complete_stdin_log(&stdin_log).unwrap_err(),
+        read_stdin_log(&stdin_log).unwrap_err(),
+    ] {
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.get_ref()
+                .is_some_and(|inner| inner.is::<serde_json::Error>()),
+            "expected serde_json parse error, got {err:?}"
+        );
     }
 }
