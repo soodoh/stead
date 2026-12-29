@@ -539,6 +539,20 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
+    pub(crate) fn with_terminal_for_test(spool: Spool) -> io::Result<Self> {
+        let (_, wakeup_tx) = nonblocking_cloexec_pipe()?;
+        let (_, terminal_wakeup_tx) = nonblocking_cloexec_pipe()?;
+        Ok(Self {
+            steady_handshake: Mutex::new(()),
+            state: Mutex::new(HolderState::with_terminal(spool)),
+            changed: Condvar::new(),
+            child_pid: 0,
+            wakeup_tx,
+            terminal_wakeup_tx: Some(terminal_wakeup_tx),
+        })
+    }
+
     fn lock_steady_handshake(&self) -> MutexGuard<'_, ()> {
         self.steady_handshake
             .lock()
