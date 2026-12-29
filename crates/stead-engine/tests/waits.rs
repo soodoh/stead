@@ -7816,6 +7816,80 @@ async fn resume_latest_replaying_pool_commits_flipped_and_out_of_order_outcomes(
     hold_gate.open();
     assert_eq!(d_holder.await, Ok(RunState::Completed));
     assert_eq!(d_r2.await, Ok(RunState::Completed));
+
+    // 4) Matching outcome (`Done -> Done`) with `last_delivered_order < settled.order` without
+    // reacquiring keeps the original `settled.order` and does not wake queued peers.
+    let steady = Steady::new();
+    let hold_gate = ExecGate::default();
+    let wait_hold = hold_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_hold = wait_hold.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "holder" {
+                wait_hold.wait().await;
+            } else if arg == "boom" {
+                return Err(stead_engine::HostError::new("boom"));
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let match_v1 = load_with(
+        "resumeAfter: []",
+        r#"
+        if (payload === "holder" || payload === "r2") {
+            return await within("outer", { limit: 1 }, async () =>
+                await step("work", { returns: s.string() }, async () =>
+                    (await exec("print", [payload])).stdout,
+                ),
+            );
+        }
+        await within("outer", { limit: 1 }, async () => {
+            await step("a", { returns: s.string() }, async () =>
+                (await exec("print", ["a"])).stdout,
+            );
+        });
+        await step("boom", { returns: s.string() }, async () =>
+            (await exec("print", ["boom"])).stdout,
+        );
+        "#,
+    )
+    .await;
+    let r1 = start_run(&steady, &match_v1, "r1", json!("r1")).await;
+    assert_eq!(steady.engine.drive(&r1).await, Ok(RunState::Held));
+    let v1_outer_order = steady.call(&r1, "outer").await.settled.unwrap().order;
+
+    let holder = start_run(&steady, &match_v1, "holder", json!("holder")).await;
+    let r2 = start_run(&steady, &match_v1, "r2", json!("r2")).await;
+    let mut d_holder = pin!(steady.engine.drive(&holder));
+    let mut d_r2 = pin!(steady.engine.drive(&r2));
+    assert_waits(d_holder.as_mut());
+    assert_waits(d_r2.as_mut());
+    steady.host.take_woken();
+
+    let match_v2 = load_with(
+        "resumeAfter: []",
+        r#"
+        await within("outer", { limit: 1 }, async () => {
+            await step("a", { returns: s.string() }, async () =>
+                (await exec("print", ["a"])).stdout,
+            );
+        });
+        return "matched";
+        "#,
+    )
+    .await;
+    steady.host.set_workflows(match_v2);
+    steady.engine.resume_latest(&r1).await.unwrap();
+    assert_eq!(steady.engine.drive(&r1).await, Ok(RunState::Completed));
+    assert!(!steady.host.take_woken().contains(&r2));
+    let v2_outer = steady.call(&r1, "outer").await.settled.unwrap();
+    assert_eq!(v2_outer.order, v1_outer_order);
+    assert_eq!(v2_outer.outcome, CallOutcome::Done { value: None });
+
+    hold_gate.open();
+    assert_eq!(d_holder.await, Ok(RunState::Completed));
+    assert_eq!(d_r2.await, Ok(RunState::Completed));
 }
 
 #[tokio::test]

@@ -2132,6 +2132,9 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     && !self.is_blocked_by_waiting_pool(name)
                     && (retry || call.entered_order.is_some())
                     && !(retry && self.should_defer_retry(name))
+                    // Also defer unsettled held inner Pools while an `onEnd` host call is open so
+                    // entering them cannot advance `last_delivered_order` past an enclosing
+                    // replaying Pool's `settled.order` before that host call finishes.
                     && !self.blocked_by_top_level_host_call(name)
                 {
                     let order = self
