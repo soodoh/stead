@@ -1063,6 +1063,19 @@ impl ChildPollState {
             .any(|step| step.ends(id, &self.subagent_parents))
     }
 
+    /// Whether a transcript event in `starter` for `target` precedes a stop that already covers
+    /// `starter` or `target` in this poll.
+    fn is_pre_stop(
+        &self,
+        starter: &NativeSessionId,
+        target: &NativeSessionId,
+        stopped_in_poll: &BTreeSet<NativeSessionId>,
+    ) -> bool {
+        self.is_stopped_or_under(starter, stopped_in_poll)
+            || self.is_killed_or_under(target)
+            || self.scratch.is_unresumed_after_stop_all(starter)
+    }
+
     /// Whether an unread live stop will report `id` once the parent transcript reaches it (either
     /// `id` is already in `transcript_running`, or an earlier unread live `send_message` will put
     /// it there before the stop).
@@ -1673,11 +1686,8 @@ impl AgyAdapter {
                                 && *status == ToolCallStatus::Completed
                                 && next.subagent_parents.get(&recipient) == Some(&sender)
                             {
-                                let is_sender_stopped =
-                                    next.is_stopped_or_under(&sender, &stopped_in_poll);
-                                let is_pre_stop = is_sender_stopped
-                                    || next.is_killed_or_under(&recipient)
-                                    || next.scratch.is_unresumed_after_stop_all(&sender);
+                                let is_pre_stop =
+                                    next.is_pre_stop(&sender, &recipient, &stopped_in_poll);
                                 let is_after_stop =
                                     !is_pre_stop && stopped_by_parent.contains(&recipient);
                                 if let Some(count) =
@@ -1691,13 +1701,19 @@ impl AgyAdapter {
                                 }
                                 next.stopped_by_starter.remove(&recipient);
                                 if is_pre_stop {
-                                    if next.stopped_nested.contains(&recipient)
-                                        && !next
-                                            .scratch
-                                            .messaged_with_start
-                                            .contains_key(&recipient)
-                                    {
-                                        next.stopped_nested_run_mut(&recipient).begin_in_starter();
+                                    if !next.scratch.messaged_with_start.contains_key(&recipient) {
+                                        if next.stopped_nested.contains(&recipient) {
+                                            next.stopped_nested_run_mut(&recipient)
+                                                .begin_in_starter();
+                                        } else if next.has_pending_live_stop(&recipient) {
+                                            next.running_nested.remove(&recipient);
+                                            stopped_in_poll.insert(recipient.clone());
+                                            next.record_stopped_nested(
+                                                recipient,
+                                                StoppedNestedRun::running_in_starter(),
+                                                false,
+                                            );
+                                        }
                                     }
                                 } else {
                                     // A stop still in `unread_live` applies again once it is reached.
@@ -1847,15 +1863,10 @@ impl AgyAdapter {
                                     }
                                 } else {
                                     next.transcript_running.remove(&id);
-                                    let is_under_pending_live_stop = next
-                                        .has_pending_live_stop(&id)
-                                        && (next
-                                            .is_stopped_or_under(&conversation, &stopped_in_poll)
-                                            || next.is_killed_or_under(&id)
-                                            || next
-                                                .scratch
-                                                .is_unresumed_after_stop_all(&conversation));
-                                    if is_under_pending_live_stop {
+                                    if next.has_pending_live_stop(&id)
+                                        && next.is_pre_stop(&conversation, &id, &stopped_in_poll)
+                                    {
+                                        stopped_in_poll.insert(id.clone());
                                         next.record_stopped_nested(
                                             id,
                                             StoppedNestedRun {
