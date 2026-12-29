@@ -9,7 +9,9 @@ use std::thread::{self, JoinHandle};
 
 use rusqlite::Connection;
 use stead_protocol::handshake::Build;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
+};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, DeviceRegistry,
     EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal,
@@ -22,6 +24,7 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ItemId, Items, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
+use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
@@ -543,20 +546,68 @@ impl RequestHandler for SteadyCore {
         }
         // Only a mutating request has a key.
         let Some(key) = dedupe_key else {
-            if body != RequestBody::HarnessList {
-                return Some(body);
+            match body {
+                RequestBody::HarnessList => {
+                    let profiles = self.profiles.clone();
+                    let upgrader = Arc::clone(&self.upgrader);
+                    let requests = Arc::clone(&self.projects.clones);
+                    self.begun.begin(id, move || {
+                        let is_stopping = || requests.is_stopping();
+                        let harnesses = harness_list::list(&profiles, &upgrader, &is_stopping);
+                        Ok(Outcome::Result(ResponseBody::HarnessList { harnesses }))
+                    });
+                    return None;
+                }
+                RequestBody::ThreadDiff {
+                    thread_id,
+                    range,
+                    ignore_whitespace,
+                } => {
+                    let database = Arc::clone(&self.database);
+                    let upgrader = Arc::clone(&self.upgrader);
+                    let requests = Arc::clone(&self.projects.clones);
+                    self.begun.begin(id, move || {
+                        let is_stopping = || requests.is_stopping();
+                        checkpoints::answer_diff(
+                            &database,
+                            &thread_id,
+                            range,
+                            ignore_whitespace,
+                            Some(&upgrader),
+                            &is_stopping,
+                        )
+                    });
+                    return None;
+                }
+                other => return Some(other),
             }
-            let profiles = self.profiles.clone();
-            let upgrader = Arc::clone(&self.upgrader);
-            let requests = Arc::clone(&self.projects.clones);
-            self.begun.begin(id, move || {
-                let is_stopping = || requests.is_stopping();
-                let harnesses = harness_list::list(&profiles, &upgrader, &is_stopping);
-                Ok(Outcome::Result(ResponseBody::HarnessList { harnesses }))
-            });
-            return None;
         };
         match body {
+            RequestBody::ThreadRewind {
+                thread_id,
+                target_item_id,
+                mode: RewindMode::FilesToo,
+            } => {
+                let database = Arc::clone(&self.database);
+                let profiles = self.profiles.clone();
+                let clock = Arc::clone(&self.clock);
+                let upgrader = Arc::clone(&self.upgrader);
+                let clones = Arc::clone(&self.projects.clones);
+                self.begun.begin(id, move || {
+                    let _under_way = clones.begin(key);
+                    threads::rewind_with_files(
+                        &database,
+                        &thread_id,
+                        &target_item_id,
+                        key,
+                        &profiles,
+                        &clock,
+                        &upgrader,
+                        now,
+                    )
+                });
+                None
+            }
             RequestBody::ThreadCreate { .. } => {
                 let creation = ThreadCreation {
                     database: Arc::clone(&self.database),

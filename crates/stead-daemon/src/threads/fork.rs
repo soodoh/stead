@@ -136,9 +136,21 @@ pub fn fork(
     let keep_anchors = native_plan.is_some();
     let mut open_turn: Option<TurnId> = None;
     let mut last_copied_seq = 0_u64;
+    let mut kept_turn_work: std::collections::BTreeSet<TurnId> = std::collections::BTreeSet::new();
+    let mut copied_turn_diffs: std::collections::BTreeSet<TurnId> =
+        std::collections::BTreeSet::new();
 
     for orig in &slice[..=fork_pos] {
-        if orig.rewound_by.is_some()
+        // A Rewind to a Turn's `AssistantMessage` marks its trailing `TurnDiff` rewound even
+        // though the Turn's work is kept; preserve that `TurnDiff` in Forks so refs stay live.
+        let keep_rewound_turn_diff = orig.rewound_by.is_some()
+            && orig.scope.is_none()
+            && matches!(orig.kind, ItemKind::TurnDiff { .. })
+            && orig.turn_id.as_ref().is_some_and(|tid| {
+                kept_turn_work.contains(tid) && !copied_turn_diffs.contains(tid)
+            });
+
+        if (orig.rewound_by.is_some() && !keep_rewound_turn_diff)
             || is_waiting_user_message(orig)
             || matches!(
                 orig.kind,
@@ -148,6 +160,16 @@ pub fn fork(
             continue;
         }
         if orig.scope.is_none() {
+            if let Some(tid) = &orig.turn_id {
+                if !crate::checkpoints::is_pre_work_turn_item(&orig.kind)
+                    && !matches!(orig.kind, ItemKind::TurnDiff { .. })
+                {
+                    kept_turn_work.insert(tid.clone());
+                }
+                if matches!(orig.kind, ItemKind::TurnDiff { .. }) {
+                    copied_turn_diffs.insert(tid.clone());
+                }
+            }
             match &orig.kind {
                 ItemKind::TurnStarted { .. } => open_turn = orig.turn_id.clone(),
                 ItemKind::TurnFinished { .. } => open_turn = None,
@@ -184,19 +206,62 @@ pub fn fork(
     }
 
     if let Some(turn_id) = open_turn {
-        let outcome = slice[fork_pos + 1..]
+        let trailing_kept_items: Vec<&Item> = slice[fork_pos + 1..]
             .iter()
-            .find_map(|item| {
-                if item.rewound_by.is_some()
-                    || item.scope.is_some()
-                    || item.turn_id.as_ref() != Some(&turn_id)
-                {
-                    return None;
-                }
-                match item.kind {
-                    ItemKind::TurnFinished { outcome } => Some(outcome),
-                    _ => None,
-                }
+            .filter(|item| {
+                item.rewound_by.is_none()
+                    && item.scope.is_none()
+                    && item.turn_id.as_ref() == Some(&turn_id)
+            })
+            .collect();
+        let has_later_work = trailing_kept_items.iter().any(|item| {
+            matches!(
+                item.kind,
+                ItemKind::UserMessage {
+                    withdrawn: false,
+                    ..
+                } | ItemKind::AssistantMessage { .. }
+                    | ItemKind::Reasoning { .. }
+                    | ItemKind::ToolCall { .. }
+                    | ItemKind::Plan { .. }
+                    | ItemKind::SubagentStarted { .. }
+            )
+        });
+        if !has_later_work
+            && kept_turn_work.contains(&turn_id)
+            && !copied_turn_diffs.contains(&turn_id)
+            && let Some(turn_diff) = slice[fork_pos + 1..].iter().find(|item| {
+                item.scope.is_none()
+                    && item.turn_id.as_ref() == Some(&turn_id)
+                    && matches!(item.kind, ItemKind::TurnDiff { .. })
+            })
+        {
+            let copied_diff = Item {
+                id: ItemId::new(fresh_id(now)?.to_string()),
+                turn_id: None,
+                scope: None,
+                session_index: 0,
+                anchor: None,
+                origin: turn_diff.origin,
+                rewound_by: None,
+                resolution: None,
+                kind: turn_diff.kind.clone(),
+            };
+            thread_log::append(
+                tx,
+                &thread.id,
+                NewEntry {
+                    timestamp: now,
+                    turn_id: Some(turn_id.clone()),
+                    body: EntryBody::Create { item: copied_diff },
+                },
+            )?;
+        }
+        let outcome = trailing_kept_items
+            .iter()
+            .find_map(|item| match item.kind {
+                ItemKind::TurnFinished { outcome } => Some(outcome),
+                _ => None,
             })
             .unwrap_or(TurnOutcome::Interrupted {
                 reason: InterruptReason::User,
