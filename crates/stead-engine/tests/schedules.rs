@@ -110,6 +110,16 @@ impl PoolId {
             Self::P2 | Self::P3 => 2,
         }
     }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "p0" => Some(Self::P0),
+            "p1" => Some(Self::P1),
+            "p2" => Some(Self::P2),
+            "p3" => Some(Self::P3),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +173,6 @@ enum Op {
     Sleep {
         name: String,
         duration_secs: u32,
-        mode: AwaitMode,
     },
     Within {
         pool: PoolId,
@@ -252,7 +261,6 @@ fn sleep_op(name: impl Into<String>, duration_secs: u32) -> Op {
     Op::Sleep {
         name: name.into(),
         duration_secs,
-        mode: AwaitMode::Awaited,
     }
 }
 
@@ -464,13 +472,6 @@ fn collect_handles_and_late(ops: &[Op], handles: &mut BTreeSet<String>, has_late
             } => {
                 *has_late_gate |= *late_throw_on_marker;
             }
-            Op::Sleep {
-                name,
-                mode: AwaitMode::Unawaited { detached: false },
-                ..
-            } => {
-                handles.insert(name.clone());
-            }
             Op::Within {
                 pool, mode, body, ..
             } => {
@@ -530,8 +531,7 @@ fn emit_role_fn(out: &mut String, ops: &[Op], version_tag: &str, phase: ExecPhas
     let ctx = EmitCtx {
         version_tag,
         phase,
-        awaited_pools: Vec::new(),
-        enclosing_awaited_handles: BTreeSet::new(),
+        within_frames: Vec::new(),
     };
     for op in ops {
         emit_op(out, op, &ctx, indent);
@@ -549,16 +549,44 @@ fn emit_role_fn(out: &mut String, ops: &[Op], version_tag: &str, phase: ExecPhas
 }
 
 #[derive(Clone)]
+struct WithinFrame {
+    pool: PoolId,
+    /// Unawaited handle names awaited anywhere inside this `within` block's body.
+    awaited_handles: BTreeSet<String>,
+}
+
+#[derive(Clone)]
 struct EmitCtx<'a> {
     version_tag: &'a str,
     phase: ExecPhase,
-    /// Lexically enclosing `within` Pools that genuinely await the current op (outer -> inner).
-    awaited_pools: Vec<PoolId>,
-    /// Unawaited handles that are awaited before the immediately enclosing `within` exits.
-    enclosing_awaited_handles: BTreeSet<String>,
+    /// Lexically enclosing `within` frames (outer -> inner) that genuinely await the current op.
+    within_frames: Vec<WithinFrame>,
 }
 
 impl EmitCtx<'_> {
+    fn retained_frames_for(&self, mode: AwaitMode, handle: &str) -> Vec<WithinFrame> {
+        match mode {
+            AwaitMode::Awaited | AwaitMode::Caught => self.within_frames.clone(),
+            AwaitMode::Unawaited { detached: true } => Vec::new(),
+            AwaitMode::Unawaited { detached: false } => self
+                .within_frames
+                .iter()
+                .rposition(|f| f.awaited_handles.contains(handle))
+                .map_or_else(Vec::new, |idx| self.within_frames[..=idx].to_vec()),
+        }
+    }
+
+    fn awaited_pools_for(&self, mode: AwaitMode, handle: &str) -> Vec<PoolId> {
+        self.retained_frames_for(mode, handle)
+            .into_iter()
+            .map(|f| f.pool)
+            .collect()
+    }
+
+    fn all_awaited_pools(&self) -> Vec<PoolId> {
+        self.within_frames.iter().map(|f| f.pool).collect()
+    }
+
     fn exec_meta_json(&self, tag: &str, kind: ExecKind, awaited_pools: Vec<PoolId>) -> String {
         let meta = ExecMeta {
             tag: tag.to_owned(),
@@ -607,18 +635,7 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
             store_write,
             late_throw_on_marker,
         } => {
-            let awaited_by_parent = match mode {
-                AwaitMode::Unawaited { detached: false } => {
-                    ctx.enclosing_awaited_handles.contains(name)
-                }
-                AwaitMode::Unawaited { detached: true } => false,
-                AwaitMode::Awaited | AwaitMode::Caught => true,
-            };
-            let awaited_pools = if awaited_by_parent {
-                ctx.awaited_pools.clone()
-            } else {
-                Vec::new()
-            };
+            let awaited_pools = ctx.awaited_pools_for(*mode, name);
             let meta_json = ctx.exec_meta_json(name, ExecKind::Step, awaited_pools);
             let fn_name = match kind {
                 StepKind::Step => "step",
@@ -666,10 +683,9 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
         Op::Sleep {
             name,
             duration_secs,
-            mode,
         } => {
             let expr = format!("sleep({name:?}, \"{duration_secs} seconds\")");
-            emit_await_mode(out, &pad, *mode, name, &expr);
+            emit_await_mode(out, &pad, AwaitMode::Awaited, name, &expr);
         }
         Op::Within {
             pool,
@@ -679,22 +695,18 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
         } => {
             let pname = pool.name();
             let limit = pool.limit();
-            let awaited_by_parent = match mode {
-                AwaitMode::Unawaited { detached: false } => {
-                    ctx.enclosing_awaited_handles.contains(pname)
-                }
-                AwaitMode::Unawaited { detached: true } => false,
-                AwaitMode::Awaited | AwaitMode::Caught => true,
-            };
             let mut inner_awaited_handles = BTreeSet::new();
             handles_awaited_in(body, &mut inner_awaited_handles);
-            let mut inner_ctx = ctx.clone();
-            inner_ctx.enclosing_awaited_handles = inner_awaited_handles;
-            if !awaited_by_parent {
-                inner_ctx.awaited_pools = vec![*pool];
-            } else {
-                inner_ctx.awaited_pools.push(*pool);
-            }
+            let mut inner_frames = ctx.retained_frames_for(*mode, pname);
+            inner_frames.push(WithinFrame {
+                pool: *pool,
+                awaited_handles: inner_awaited_handles,
+            });
+            let inner_ctx = EmitCtx {
+                version_tag: ctx.version_tag,
+                phase: ctx.phase,
+                within_frames: inner_frames,
+            };
 
             let mut inner_code = String::new();
             let inner_pad = " ".repeat(indent + 2);
@@ -750,7 +762,7 @@ fn emit_op(out: &mut String, op: &Op, ctx: &EmitCtx<'_>, indent: usize) {
                 );
                 let _ = writeln!(out, "{pad}await store.entry({key:?}, s.string()).get();");
             }
-            let meta_json = ctx.exec_meta_json(tag, ExecKind::Direct, ctx.awaited_pools.clone());
+            let meta_json = ctx.exec_meta_json(tag, ExecKind::Direct, ctx.all_awaited_pools());
             let _ = writeln!(
                 out,
                 "{pad}await exec(\"op\", [String(runIdx), {meta_json:?}]);"
@@ -903,8 +915,12 @@ enum ObservedFeature {
     OnEndDirectHostCallHeldPool,
     /// PR #857 R4-1: restarting with an unawaited held inner Pool inside an already-settled outer Pool held by a peer.
     UnawaitedHeldInnerPoolRestart,
-    /// PR #857 R5-1: resuming an unawaited retried/unsettled `within`/`step`/`step.try` (including cancelling queued reacquisition on `PoolEnded`).
-    RetriedUnawaitedAndCancelReacquire,
+    /// PR #857 R5-1a: resuming an unawaited retried/unsettled `within`/`step`/`step.try` inside an
+    /// enclosing Pool while skipping an already-settled `outer` Pool held by a peer.
+    RetriedUnawaitedHandle,
+    /// PR #857 R5-1b: queued reacquisition (`!held`) on a `Done` Pool cancelled on `PoolEnded`
+    /// while a peer still holds that Pool.
+    CancelledQueuedReacquire,
     /// PR #857 R6-1: `resume_latest` awaiting a previously unawaited retried inner Pool reacquires `outer` before `inner`.
     ReacquireEnclosingOuterFirst,
     /// PR #857 R6-2: reacquiring Pool surviving crash while held or re-settling at updated order/outcome beside settled siblings.
@@ -912,14 +928,15 @@ enum ObservedFeature {
 }
 
 impl ObservedFeature {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::EndedReplayingPoolRetry,
         Self::DroppedHeldPoolAfterCrash,
         Self::UncappedToConcurrencyUpgrade,
         Self::NestedPostHigherOrderRetriedPool,
         Self::OnEndDirectHostCallHeldPool,
         Self::UnawaitedHeldInnerPoolRestart,
-        Self::RetriedUnawaitedAndCancelReacquire,
+        Self::RetriedUnawaitedHandle,
+        Self::CancelledQueuedReacquire,
         Self::ReacquireEnclosingOuterFirst,
         Self::ReacquiringPoolReplayOrder,
     ];
@@ -1209,6 +1226,31 @@ impl JournalSnapshot {
                         },
                     );
                 }
+                // Dense-rank compress `entered_order` and `settled_order` within each Run:
+                // `Loaded::begin` recomputes `next_order = max_order(calls) + 1`, so crashing while
+                // a highest-order `Failed { retry: true }` call is in flight (`settled: None`)
+                // compresses unused numeric gaps (e.g. `0, 1, 3` -> `0, 1, 2`) without changing any
+                // relative causal order. Rank compression catches every relative-order divergence
+                // (R2-3, R6-2) while ignoring harmless dead-gap compression.
+                let mut distinct_orders = BTreeSet::new();
+                for call in calls.values() {
+                    if let Some(o) = call.entered_order {
+                        distinct_orders.insert(o);
+                    }
+                    if let Some(o) = call.settled_order {
+                        distinct_orders.insert(o);
+                    }
+                }
+                let rank_map: BTreeMap<u64, u64> = distinct_orders
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, raw)| (raw, rank as u64))
+                    .collect();
+                for call in calls.values_mut() {
+                    call.entered_order = call.entered_order.map(|o| rank_map[&o]);
+                    call.settled_order = call.settled_order.map(|o| rank_map[&o]);
+                }
+
                 let metadata_updates = tx
                     .metadata_updates(id)?
                     .into_iter()
@@ -1359,13 +1401,18 @@ struct ExecState {
     version_concurrency: BTreeMap<String, Option<u32>>,
     gated: BTreeSet<GateKey>,
     pending: BTreeMap<u64, PendingExec>,
+    /// All active live execs: `exec_id -> (run_idx, call_tag)`.
+    active_exec_runs: BTreeMap<u64, (usize, String)>,
+    /// Active top-level `onEnd` direct host calls (outside awaited Pools): `exec_id -> run_idx`.
+    active_on_end_direct_execs: BTreeMap<u64, usize>,
     /// Active live execs per awaited Pool: `pool -> (exec_id -> run_idx)`.
     active_awaited_pool_execs: BTreeMap<PoolId, BTreeMap<u64, usize>>,
     /// Active live execs per concurrency-capped workflow: `exec_id -> (run_idx, cap)`.
     active_concurrency_execs: BTreeMap<u64, (usize, u32)>,
-    /// Runs cancelled while holding an active awaited-Pool exec that have not yet been polled to
-    /// drop their in-flight body context (`KnownDefect::CancelReleasesHeldPoolBeforeStop`).
-    cancelled_with_live_pool_exec: BTreeSet<usize>,
+    /// Exact `(pool -> {exec_id})` body execs that were already active when `Engine::cancel` ran
+    /// (`KnownDefect::CancelReleasesHeldPoolBeforeStop`). Each entry is automatically removed when
+    /// that specific body exec's [`ActiveExecGuard`] drops, so new `onEnd` execs never inherit it.
+    cancelled_pool_execs: BTreeMap<PoolId, BTreeSet<u64>>,
     resume_epoch: Vec<u32>,
     violation: Option<Violation>,
     saw_on_end_direct_exec: bool,
@@ -1376,20 +1423,152 @@ struct ExecState {
     observed_features: BTreeSet<ObservedFeature>,
 }
 
+impl ExecState {
+    fn begin_exec(
+        &mut self,
+        run_idx: usize,
+        phase: ExecPhase,
+        kind: ExecKind,
+        version_tag: &str,
+    ) -> (u64, RunId, Option<u32>, bool) {
+        let exec_id = self.next_exec_id;
+        self.next_exec_id += 1;
+        if phase == ExecPhase::OnEnd && kind == ExecKind::Direct {
+            self.saw_on_end_direct_exec = true;
+        }
+        let run_id = self.run_ids[run_idx].clone();
+        let cap = self.version_concurrency.get(version_tag).copied().flatten();
+        (exec_id, run_id, cap, self.restarted_once)
+    }
+
+    fn record_cancelled_execs(&mut self, run_idx: usize) {
+        for (&pool, active) in &self.active_awaited_pool_execs {
+            for (&exec_id, &r) in active {
+                if r == run_idx {
+                    self.cancelled_pool_execs
+                        .entry(pool)
+                        .or_default()
+                        .insert(exec_id);
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn register_live_exec(
+        &mut self,
+        exec_id: u64,
+        run_idx: usize,
+        call_tag: String,
+        is_top_level_on_end_direct: bool,
+        tracked_awaited_pools: &[PoolId],
+        version_cap: Option<u32>,
+        retrying_failed: u32,
+        witness_r31: bool,
+        ownership_err: Option<String>,
+    ) {
+        if retrying_failed > 0 {
+            self.saw_step_retry_attempt = true;
+        }
+        if witness_r31 {
+            self.observed_features
+                .insert(ObservedFeature::OnEndDirectHostCallHeldPool);
+        }
+        if let Some(err) = ownership_err
+            && self.violation.is_none()
+        {
+            self.violation = Some(Violation::new(ViolationKind::Capacity, err));
+        }
+        self.active_exec_runs.insert(exec_id, (run_idx, call_tag));
+        if is_top_level_on_end_direct {
+            self.active_on_end_direct_execs.insert(exec_id, run_idx);
+        }
+        for &pool in tracked_awaited_pools {
+            let active = self.active_awaited_pool_execs.entry(pool).or_default();
+            active.insert(exec_id, run_idx);
+            let distinct_runs: BTreeSet<usize> = active.values().copied().collect();
+            if distinct_runs.len() > pool.limit() as usize && self.violation.is_none() {
+                let cancelled_ids = self.cancelled_pool_execs.get(&pool);
+                let uncancelled_runs: BTreeSet<usize> = active
+                    .iter()
+                    .filter(|(eid, _)| !cancelled_ids.is_some_and(|set| set.contains(eid)))
+                    .map(|(_, &r)| r)
+                    .collect();
+                let solely_known_cancel = uncancelled_runs.len() <= pool.limit() as usize
+                    && uncancelled_runs.len() < distinct_runs.len();
+                let kind = if solely_known_cancel {
+                    ViolationKind::KnownDefect(KnownDefect::CancelReleasesHeldPoolBeforeStop)
+                } else {
+                    ViolationKind::Capacity
+                };
+                self.violation = Some(Violation::new(
+                    kind,
+                    format!(
+                        "concurrent live execs in awaited Pool '{}' (limit {}) from runs {distinct_runs:?}",
+                        pool.name(),
+                        pool.limit()
+                    ),
+                ));
+            }
+        }
+        if let Some(cap) = version_cap {
+            self.active_concurrency_execs
+                .insert(exec_id, (run_idx, cap));
+            let distinct_runs: BTreeSet<usize> = self
+                .active_concurrency_execs
+                .values()
+                .map(|&(r, _)| r)
+                .collect();
+            let max_cap = self
+                .active_concurrency_execs
+                .values()
+                .map(|&(_, c)| c)
+                .max()
+                .unwrap_or(cap);
+            if distinct_runs.len() > max_cap as usize && self.violation.is_none() {
+                self.violation = Some(Violation::new(
+                    ViolationKind::Capacity,
+                    format!(
+                        "concurrent live execs in concurrency-capped workflow (max cap {max_cap}) from runs {distinct_runs:?}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    fn clear_live_on_restart(&mut self) {
+        self.pending.clear();
+        self.active_exec_runs.clear();
+        self.active_on_end_direct_execs.clear();
+        self.active_awaited_pool_execs.clear();
+        self.active_concurrency_execs.clear();
+        self.cancelled_pool_execs.clear();
+        self.restarted_once = true;
+    }
+}
+
 struct ActiveExecGuard {
     state: Rc<RefCell<ExecState>>,
     exec_id: u64,
     awaited_pools: Vec<PoolId>,
     has_concurrency: bool,
+    is_top_level_on_end_direct: bool,
 }
 
 impl Drop for ActiveExecGuard {
     fn drop(&mut self) {
         let mut st = self.state.borrow_mut();
         st.pending.remove(&self.exec_id);
+        st.active_exec_runs.remove(&self.exec_id);
+        if self.is_top_level_on_end_direct {
+            st.active_on_end_direct_execs.remove(&self.exec_id);
+        }
         for pool in &self.awaited_pools {
             if let Some(map) = st.active_awaited_pool_execs.get_mut(pool) {
                 map.remove(&self.exec_id);
+            }
+            if let Some(set) = st.cancelled_pool_execs.get_mut(pool) {
+                set.remove(&self.exec_id);
             }
         }
         if self.has_concurrency {
@@ -1401,6 +1580,111 @@ impl Drop for ActiveExecGuard {
 struct CompiledScenario {
     folders: Vec<LoadedFolder>,
     version_concurrency_by_hash: BTreeMap<VersionHash, Option<u32>>,
+    /// Pools declared in each `(version, role, on_end)` AST, used to detect leaked dropped Pools.
+    version_role_pools: BTreeMap<(VersionHash, String, bool), BTreeSet<PoolId>>,
+    /// Call names lexically inside each `within(pool)` body in `(version, role, on_end, pool)`.
+    version_pool_inner_calls: BTreeMap<(VersionHash, String, bool, PoolId), BTreeSet<String>>,
+    /// Call names spawned with `AwaitMode::Unawaited` (or inside an unawaited `within`) per
+    /// `(version, role, on_end)`.
+    version_unawaited_calls: BTreeMap<(VersionHash, String, bool), BTreeSet<String>>,
+    /// Call names whose failure is uncaught (cannot be swallowed by `try/catch` in the role body),
+    /// used to detect when a Run is in `closed = true && open_host_calls > 0` shutdown wait.
+    version_uncaught_calls: BTreeMap<(VersionHash, String, bool), BTreeSet<String>>,
+}
+
+fn collect_call_names(ops: &[Op], out: &mut BTreeSet<String>) {
+    for op in ops {
+        match op {
+            Op::Step { name, .. } | Op::Sleep { name, .. } => {
+                out.insert(name.clone());
+            }
+            Op::Within { pool, body, .. } => {
+                out.insert(pool.name().to_owned());
+                collect_call_names(body, out);
+            }
+            Op::Parallel { branches } => {
+                for branch in branches {
+                    collect_call_names(branch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_role_ast_info(
+    ops: &[Op],
+    inside_unawaited_within: bool,
+    inside_caught: bool,
+    pools: &mut BTreeSet<PoolId>,
+    pool_bodies: &mut BTreeMap<PoolId, BTreeSet<String>>,
+    unawaited: &mut BTreeSet<String>,
+    uncaught: &mut BTreeSet<String>,
+) {
+    for op in ops {
+        match op {
+            Op::Step {
+                name, kind, mode, ..
+            } => {
+                if inside_unawaited_within || matches!(mode, AwaitMode::Unawaited { .. }) {
+                    unawaited.insert(name.clone());
+                }
+                if !inside_caught
+                    && *kind == StepKind::Step
+                    && matches!(
+                        mode,
+                        AwaitMode::Awaited | AwaitMode::Unawaited { detached: true }
+                    )
+                {
+                    uncaught.insert(name.clone());
+                }
+            }
+            Op::AwaitHandle { handle, caught, .. } => {
+                if !inside_caught && !*caught {
+                    uncaught.insert(handle.clone());
+                }
+            }
+            Op::Within {
+                pool, mode, body, ..
+            } => {
+                pools.insert(*pool);
+                let inner_names = pool_bodies.entry(*pool).or_default();
+                collect_call_names(body, inner_names);
+                let child_unawaited =
+                    inside_unawaited_within || matches!(mode, AwaitMode::Unawaited { .. });
+                if child_unawaited {
+                    unawaited.insert(pool.name().to_owned());
+                }
+                let child_caught = inside_caught || matches!(mode, AwaitMode::Caught);
+                if !child_caught && matches!(mode, AwaitMode::Awaited) {
+                    uncaught.insert(pool.name().to_owned());
+                }
+                collect_role_ast_info(
+                    body,
+                    child_unawaited,
+                    child_caught,
+                    pools,
+                    pool_bodies,
+                    unawaited,
+                    uncaught,
+                );
+            }
+            Op::Parallel { branches } => {
+                for branch in branches {
+                    collect_role_ast_info(
+                        branch,
+                        inside_unawaited_within,
+                        inside_caught,
+                        pools,
+                        pool_bodies,
+                        unawaited,
+                        uncaught,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn compile_scenario(
@@ -1409,6 +1693,10 @@ async fn compile_scenario(
 ) -> CompiledScenario {
     let mut folders = Vec::with_capacity(scenario.versions.len());
     let mut version_concurrency_by_hash = BTreeMap::new();
+    let mut version_role_pools = BTreeMap::new();
+    let mut version_pool_inner_calls = BTreeMap::new();
+    let mut version_unawaited_calls = BTreeMap::new();
+    let mut version_uncaught_calls = BTreeMap::new();
     for version in &scenario.versions {
         let ts = version.emit_ts();
         let folder = if let Some(cached) = cache.get(&ts) {
@@ -1419,12 +1707,43 @@ async fn compile_scenario(
             loaded
         };
         let entry = folder.entry("example.ts").unwrap();
-        version_concurrency_by_hash.insert(entry.version.clone(), version.concurrency);
+        let ver_hash = entry.version.clone();
+        version_concurrency_by_hash.insert(ver_hash.clone(), version.concurrency);
+        for (role, prog) in &version.roles {
+            for (on_end, ops) in [(false, Some(&prog.body)), (true, prog.on_end.as_ref())] {
+                let mut pools = BTreeSet::new();
+                let mut pool_bodies = BTreeMap::new();
+                let mut unawaited = BTreeSet::new();
+                let mut uncaught = BTreeSet::new();
+                if let Some(ops) = ops {
+                    collect_role_ast_info(
+                        ops,
+                        false,
+                        false,
+                        &mut pools,
+                        &mut pool_bodies,
+                        &mut unawaited,
+                        &mut uncaught,
+                    );
+                }
+                version_role_pools.insert((ver_hash.clone(), role.clone(), on_end), pools);
+                version_unawaited_calls.insert((ver_hash.clone(), role.clone(), on_end), unawaited);
+                version_uncaught_calls.insert((ver_hash.clone(), role.clone(), on_end), uncaught);
+                for (pid, names) in pool_bodies {
+                    version_pool_inner_calls
+                        .insert((ver_hash.clone(), role.clone(), on_end, pid), names);
+                }
+            }
+        }
         folders.push(folder);
     }
     CompiledScenario {
         folders,
         version_concurrency_by_hash,
+        version_role_pools,
+        version_pool_inner_calls,
+        version_unawaited_calls,
+        version_uncaught_calls,
     }
 }
 
@@ -1435,6 +1754,11 @@ struct RunOutcomeReport {
     /// Monotonic step coordinates (`0..`) across explicit `ops` AND `drain` rounds where all active
     /// drives are resting with no pending wakes, due timers, or unapplied `upgrade_to`.
     equivalence_cuts: Vec<usize>,
+    /// True when an explicit `ScheduleOp::Restart` happened while a Run had already committed an
+    /// uncaught failure and was only draining an in-flight unawaited host call (`engine.rs:1045`).
+    /// Crashing there kills the in-flight unawaited host call before commit whereas uninterrupted
+    /// execution lets it commit before pausing, so strict order/trace equality does not apply.
+    restarted_during_unawaited_shutdown: bool,
 }
 
 /// Per-Run journal history tracked by [`Runner`] to witness state-machine transitions directly
@@ -1442,18 +1766,31 @@ struct RunOutcomeReport {
 #[derive(Default)]
 struct WitnessTracker {
     /// Pools held by a Run immediately prior to a version switch / crash-repin, together with
-    /// peers that were queued behind it.
-    dropped_pool_candidates: BTreeMap<(usize, PoolId), VersionHash>,
+    /// the old version hash and the peer Run indices that were queued behind it.
+    dropped_pool_candidates: BTreeMap<(usize, PoolId), (VersionHash, Vec<usize>)>,
     /// Runs that held a Pool while on an uncapped version (`concurrency: None`).
     uncapped_pool_holders: BTreeSet<(usize, PoolId)>,
     /// Runs that held an unsettled inner Pool inside a settled outer Pool at a `Restart`.
     unawaited_inner_on_restart: BTreeMap<usize, (PoolId, PoolId)>,
     /// Runs that queued on `outer` while absent from `inner` after `resume_latest`.
     outer_before_inner_reacquire: BTreeSet<usize>,
-    /// Runs that held a reacquiring settled Pool at a `Restart`.
+    /// Runs that held a reacquiring permanently settled Pool at a `Restart`.
     held_reacquire_on_restart: BTreeSet<usize>,
-    /// Initial `settled.order` of settled Pools before resume/upgrade, to detect re-settlement.
+    /// Initial `(settled.order, is_failed)` of permanently settled (`Done` or
+    /// `Failed { retry: false }`) Pools before resume/upgrade, to detect R6-2 re-settlement.
     prior_pool_settled: BTreeMap<(usize, String), (u64, bool)>,
+    /// Pools that genuinely failed with `Failed { retry: true }` before resume, recording their
+    /// pre-resume `entered_order` to witness R2-3.
+    retried_pools: BTreeMap<(usize, String), Option<u64>>,
+    /// Any Step/Pool call that had `Failed { retry: true }` before resume, recording its
+    /// pre-resume `settled.order` (for B4/R2-1a and R5-1a witnesses).
+    retried_call_orders: BTreeMap<(usize, String), u64>,
+    /// Calls that were still unsettled (`settled: None`, e.g., backing-off `step.try`) before
+    /// resume (for R5-1a witnesses).
+    unsettled_on_resume: BTreeSet<(usize, String)>,
+    /// Runs observed queued (`!held`) to reacquire a `Done` Pool behind a peer, to witness
+    /// R5-1b cancellation on `PoolEnded`.
+    queued_done_pool_reacquire: BTreeSet<(usize, PoolId)>,
 }
 
 struct Runner<'a> {
@@ -1473,6 +1810,7 @@ struct Runner<'a> {
     /// cut points work uniformly across both phases.
     step_seq: usize,
     equivalence_cuts: Vec<usize>,
+    restarted_during_unawaited_shutdown: bool,
 }
 
 impl<'a> Runner<'a> {
@@ -1496,9 +1834,11 @@ impl<'a> Runner<'a> {
             version_concurrency,
             gated: scenario.initial_gates.clone(),
             pending: BTreeMap::new(),
+            active_exec_runs: BTreeMap::new(),
+            active_on_end_direct_execs: BTreeMap::new(),
             active_awaited_pool_execs: BTreeMap::new(),
             active_concurrency_execs: BTreeMap::new(),
-            cancelled_with_live_pool_exec: BTreeSet::new(),
+            cancelled_pool_execs: BTreeMap::new(),
             resume_epoch: vec![0; scenario.runs.len()],
             violation: None,
             saw_on_end_direct_exec: false,
@@ -1525,6 +1865,7 @@ impl<'a> Runner<'a> {
             witness: WitnessTracker::default(),
             step_seq: 0,
             equivalence_cuts: Vec::new(),
+            restarted_during_unawaited_shutdown: false,
         }
     }
 
@@ -1569,7 +1910,53 @@ impl<'a> Runner<'a> {
             snapshot,
             coverage: self.coverage,
             equivalence_cuts: self.equivalence_cuts,
+            restarted_during_unawaited_shutdown: self.restarted_during_unawaited_shutdown,
         })
+    }
+
+    async fn has_uncaught_failure_shutdown(&self) -> bool {
+        let pending_runs: BTreeSet<usize> = self
+            .exec_state
+            .borrow()
+            .pending
+            .values()
+            .map(|p| p.gate.run)
+            .collect();
+        for idx in pending_runs {
+            if !self.live_drives.contains_key(&idx) {
+                continue;
+            }
+            let id = self.run_ids[idx].clone();
+            let (run_opt, calls) = self
+                .host
+                .transact(move |tx| Ok((tx.run(&id)?, tx.calls(&id)?)))
+                .await
+                .unwrap();
+            let Some(run) = run_opt else {
+                continue;
+            };
+            if run.state != RunState::Running {
+                continue;
+            }
+            let role = &self.scenario.runs[idx].role;
+            let uncaught = self.compiled.version_uncaught_calls.get(&(
+                run.version.clone(),
+                role.clone(),
+                run.end.is_some(),
+            ));
+            let has_committed_uncaught_failure = calls.iter().any(|c| {
+                c.on_end == run.end.is_some()
+                    && uncaught.is_some_and(|set| set.contains(&c.name))
+                    && matches!(
+                        c.settled.as_ref().map(|s| &s.outcome),
+                        Some(CallOutcome::Failed { retry: false, .. })
+                    )
+            });
+            if has_committed_uncaught_failure {
+                return true;
+            }
+        }
+        false
     }
 
     async fn maybe_inject_restarts(
@@ -1598,6 +1985,9 @@ impl<'a> Runner<'a> {
             if !self.has_polled[idx] || drive.waker_flag.0.load(Ordering::SeqCst) {
                 return false;
             }
+        }
+        if self.has_uncaught_failure_shutdown().await {
+            return false;
         }
         let now = self.host.now();
         let ids: Vec<RunId> = self
@@ -1732,7 +2122,7 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if matches!(state, Some(RunState::Paused | RunState::Held)) {
-                        self.snapshot_settled_pools(*run).await;
+                        self.snapshot_pre_resume_calls(*run).await;
                         self.engine
                             .resume(&self.run_ids[*run])
                             .await
@@ -1752,7 +2142,7 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if matches!(state, Some(RunState::Paused | RunState::Held)) {
-                        self.snapshot_settled_pools(*run).await;
+                        self.snapshot_pre_resume_calls(*run).await;
                         self.engine
                             .resume_latest(&self.run_ids[*run])
                             .await
@@ -1773,12 +2163,6 @@ impl<'a> Runner<'a> {
                 if self.started[*run] {
                     let state = self.run_state(*run).await;
                     if state.is_some_and(|s| !s.is_finished()) {
-                        let has_live_pool_exec = {
-                            let st = self.exec_state.borrow();
-                            st.active_awaited_pool_execs
-                                .values()
-                                .any(|m| m.values().any(|&r| r == *run))
-                        };
                         match self
                             .engine
                             .cancel(&self.run_ids[*run], reason.clone())
@@ -1786,11 +2170,8 @@ impl<'a> Runner<'a> {
                         {
                             Ok(RunState::Running) => {
                                 self.coverage.cancellations += 1;
-                                if has_live_pool_exec && self.live_drives.contains_key(run) {
-                                    self.exec_state
-                                        .borrow_mut()
-                                        .cancelled_with_live_pool_exec
-                                        .insert(*run);
+                                if self.live_drives.contains_key(run) {
+                                    self.exec_state.borrow_mut().record_cancelled_execs(*run);
                                 }
                                 self.ensure_drive(*run);
                             }
@@ -1836,17 +2217,16 @@ impl<'a> Runner<'a> {
     fn drop_live_engine(&mut self) {
         self.live_drives.clear();
         self.drive_order.clear();
-        {
-            let mut st = self.exec_state.borrow_mut();
-            st.pending.clear();
-            st.cancelled_with_live_pool_exec.clear();
-            st.restarted_once = true;
-        }
+        self.has_polled.fill(false);
+        self.exec_state.borrow_mut().clear_live_on_restart();
         self.engine = Rc::new(Engine::new(Rc::clone(&self.host)));
         self.coverage.restarts += 1;
     }
 
     async fn perform_restart(&mut self, reverse_reattach: bool) -> Result<(), Violation> {
+        if self.has_uncaught_failure_shutdown().await {
+            self.restarted_during_unawaited_shutdown = true;
+        }
         self.snapshot_pre_restart_witnesses().await;
         // Capture `(run_idx, was_polled)` BEFORE `drop_live_engine` / `ensure_drive` resets
         // `has_polled`, so every previously driven Run genuinely replays back to rest!
@@ -1892,6 +2272,7 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// Runs a single Run's live `Drive` until it parks or finishes.
     async fn poll_run(&mut self, run_idx: usize) -> Result<bool, Violation> {
         if !self.live_drives.contains_key(&run_idx) {
             if matches!(
@@ -1903,10 +2284,22 @@ impl<'a> Runner<'a> {
                 return Ok(false);
             }
         }
+        // When `activate_due_resumes` attached a drive for a due `TimerTarget::Resume`, the
+        // journaled Run stays `Paused` until `Loaded::begin` transitions it on this first poll.
+        // Advance `resume_epoch` here (never before polling) so a `Restart` or explicit `Resume`
+        // before polling cannot double-increment `resume_epoch`.
+        if matches!(
+            self.run_state(run_idx).await,
+            Some(RunState::Paused | RunState::Held)
+        ) {
+            self.snapshot_pre_resume_calls(run_idx).await;
+            self.exec_state.borrow_mut().resume_epoch[run_idx] += 1;
+            self.coverage.run_pause_resume += 1;
+        }
         self.has_polled[run_idx] = true;
 
         let mut progressed = false;
-        for _ in 0..64 {
+        for iter in 0..64 {
             let Some(drive) = self.live_drives.get_mut(&run_idx) else {
                 break;
             };
@@ -1917,10 +2310,6 @@ impl<'a> Runner<'a> {
                 Poll::Ready(Ok(state)) => {
                     self.live_drives.remove(&run_idx);
                     self.drive_order.retain(|&i| i != run_idx);
-                    self.exec_state
-                        .borrow_mut()
-                        .cancelled_with_live_pool_exec
-                        .remove(&run_idx);
                     if matches!(state, RunState::Stopped | RunState::Skipped) {
                         self.coverage.stops_or_skips += 1;
                     }
@@ -1936,21 +2325,17 @@ impl<'a> Runner<'a> {
                     ));
                 }
                 Poll::Pending => {
-                    // Once a cancelled Run has been polled and dropped its body exec, clear the flag.
-                    let still_has_pool_exec = {
-                        let st = self.exec_state.borrow();
-                        st.active_awaited_pool_execs
-                            .values()
-                            .any(|m| m.values().any(|&r| r == run_idx))
-                    };
-                    if !still_has_pool_exec {
-                        self.exec_state
-                            .borrow_mut()
-                            .cancelled_with_live_pool_exec
-                            .remove(&run_idx);
-                    }
                     if !drive.waker_flag.take() {
                         break;
+                    }
+                    if iter == 63 {
+                        drive.waker_flag.0.store(true, Ordering::SeqCst);
+                        return Err(Violation::new(
+                            ViolationKind::Deadlock,
+                            format!(
+                                "poll_run(r{run_idx}) exceeded 64 immediate self-wakes (possible livelock)"
+                            ),
+                        ));
                     }
                     progressed = true;
                 }
@@ -2009,25 +2394,25 @@ impl<'a> Runner<'a> {
         ))
     }
 
-    async fn activate_due_resumes(&mut self) {
+    async fn activate_due_resumes(&mut self) -> bool {
         let now = self.host.now();
         let due = self
             .host
             .transact(move |tx| tx.due_timers(now))
             .await
             .unwrap();
+        let mut attached = false;
         for timer in due {
             if let TimerTarget::Resume { run } = timer.target
                 && let Some(idx) = self.run_ids.iter().position(|id| id == &run)
                 && !self.live_drives.contains_key(&idx)
                 && self.run_state(idx).await == Some(RunState::Paused)
             {
-                self.snapshot_settled_pools(idx).await;
-                self.exec_state.borrow_mut().resume_epoch[idx] += 1;
-                self.coverage.run_pause_resume += 1;
                 self.ensure_drive(idx);
+                attached = true;
             }
         }
+        attached
     }
 
     async fn earliest_timer(&self) -> Option<i64> {
@@ -2077,10 +2462,13 @@ impl<'a> Runner<'a> {
         extra_restarts: &[(usize, bool)],
         clock_shift_secs: u64,
     ) -> Result<(), Violation> {
+        // Honor a cut point recorded immediately after the final explicit `ScheduleOp` before
+        // `drain` polls anything.
+        self.maybe_inject_restarts(extra_restarts, clock_shift_secs)
+            .await?;
+
         const MAX_DRAIN_STEPS: usize = 400;
         for step in 0..MAX_DRAIN_STEPS {
-            self.maybe_inject_restarts(extra_restarts, clock_shift_secs)
-                .await?;
             let active_indices: Vec<usize> = (0..self.scenario.runs.len())
                 .filter(|&i| self.started[i])
                 .collect();
@@ -2090,6 +2478,8 @@ impl<'a> Runner<'a> {
                     || matches!(state, Some(RunState::Running | RunState::Waiting))
                 {
                     self.poll_run(idx).await?;
+                    self.check_step_invariants(&format!("drain#{step}(r{idx})"))
+                        .await?;
                 }
             }
             self.poll_woken_until_rest().await?;
@@ -2099,6 +2489,10 @@ impl<'a> Runner<'a> {
             if self.is_equivalence_cut_point().await {
                 self.equivalence_cuts.push(self.step_seq);
             }
+            // Inject drain-phase equivalence restarts at the EXACT resting state just recorded
+            // above (before releasing the next gate or advancing the clock).
+            self.maybe_inject_restarts(extra_restarts, clock_shift_secs)
+                .await?;
 
             let mut unresolved = Vec::new();
             let mut paused = Vec::new();
@@ -2137,9 +2531,12 @@ impl<'a> Runner<'a> {
                 if due > now {
                     self.host.advance(Duration::from_millis((due - now) as u64));
                     self.coverage.sleep_waits += 1;
+                    self.activate_due_resumes().await;
+                    continue;
                 }
-                self.activate_due_resumes().await;
-                continue;
+                if self.activate_due_resumes().await {
+                    continue;
+                }
             }
 
             let mut diagnostics = String::new();
@@ -2190,6 +2587,7 @@ impl<'a> Runner<'a> {
 
     async fn snapshot_pre_upgrade_held_pools(&mut self, run_idx: usize) {
         let id = self.run_ids[run_idx].clone();
+        let all_ids = self.run_ids.clone();
         let (ver, held_pools) = self
             .host
             .transact(move |tx| {
@@ -2197,13 +2595,14 @@ impl<'a> Runner<'a> {
                 let mut pools = Vec::new();
                 for place in tx.run_pool_places(&id)? {
                     if place.held {
-                        let peer_waiting = tx
+                        let waiting_peers: Vec<usize> = tx
                             .pool_places(&place.pool)?
-                            .iter()
-                            .any(|p| p.run != id && !p.held);
-                        if let Some(pid) = PoolId::ALL.into_iter().find(|p| p.name() == place.pool)
-                        {
-                            pools.push((pid, peer_waiting));
+                            .into_iter()
+                            .filter(|p| p.run != id && !p.held)
+                            .filter_map(|p| all_ids.iter().position(|rid| rid == &p.run))
+                            .collect();
+                        if let Some(pid) = PoolId::from_name(&place.pool) {
+                            pools.push((pid, waiting_peers));
                         }
                     }
                 }
@@ -2219,11 +2618,11 @@ impl<'a> Runner<'a> {
                 .copied()
                 .flatten()
                 .is_none();
-            for (pid, peer_waiting) in held_pools {
-                if peer_waiting {
+            for (pid, waiting_peers) in held_pools {
+                if !waiting_peers.is_empty() {
                     self.witness
                         .dropped_pool_candidates
-                        .insert((run_idx, pid), ver.clone());
+                        .insert((run_idx, pid), (ver.clone(), waiting_peers));
                 }
                 if is_uncapped {
                     self.witness.uncapped_pool_holders.insert((run_idx, pid));
@@ -2232,17 +2631,37 @@ impl<'a> Runner<'a> {
         }
     }
 
-    async fn snapshot_settled_pools(&mut self, run_idx: usize) {
+    async fn snapshot_pre_resume_calls(&mut self, run_idx: usize) {
         let id = self.run_ids[run_idx].clone();
         let calls = self.host.transact(move |tx| tx.calls(&id)).await.unwrap();
         for call in calls {
-            if call.kind == CallKind::Pool
-                && let Some(settled) = &call.settled
-            {
-                let is_failed = matches!(settled.outcome, CallOutcome::Failed { .. });
-                self.witness
-                    .prior_pool_settled
-                    .insert((run_idx, call.name), (settled.order, is_failed));
+            match &call.settled {
+                Some(settled) => match &settled.outcome {
+                    CallOutcome::Failed { retry: true, .. } => {
+                        self.witness
+                            .retried_call_orders
+                            .insert((run_idx, call.name.clone()), settled.order);
+                        if call.kind == CallKind::Pool {
+                            self.witness
+                                .retried_pools
+                                .entry((run_idx, call.name))
+                                .or_insert(call.entered_order);
+                        }
+                    }
+                    CallOutcome::Done { .. } | CallOutcome::Failed { retry: false, .. } => {
+                        if call.kind == CallKind::Pool {
+                            let is_failed = matches!(settled.outcome, CallOutcome::Failed { .. });
+                            self.witness
+                                .prior_pool_settled
+                                .insert((run_idx, call.name), (settled.order, is_failed));
+                        }
+                    }
+                },
+                None => {
+                    self.witness
+                        .unsettled_on_resume
+                        .insert((run_idx, call.name));
+                }
             }
         }
     }
@@ -2277,7 +2696,7 @@ impl<'a> Runner<'a> {
                         c.name == p.pool && c.kind == CallKind::Pool && c.settled.is_none()
                     })
                 })
-                .filter_map(|p| PoolId::ALL.into_iter().find(|pid| pid.name() == p.pool))
+                .filter_map(|p| PoolId::from_name(&p.pool))
                 .collect();
             for inner in held_unsettled {
                 for outer in PoolId::ALL {
@@ -2302,12 +2721,20 @@ impl<'a> Runner<'a> {
                     }
                 }
             }
-            // R6-2 witness: Run holds a Pool place whose CallRecord already has `settled: Some`
-            // (i.e., `Held { reacquiring: true }`) at restart!
+            // R6-2 witness: Run holds a Pool place whose CallRecord is already permanently settled
+            // (`Done` or `Failed { retry: false }`, i.e. `Held { reacquiring: true }`) at restart.
             let holds_settled_pool = places.iter().any(|p| {
                 p.held
                     && calls.iter().any(|c| {
-                        c.name == p.pool && c.kind == CallKind::Pool && c.settled.is_some()
+                        c.name == p.pool
+                            && c.kind == CallKind::Pool
+                            && matches!(
+                                c.settled.as_ref().map(|s| &s.outcome),
+                                Some(
+                                    CallOutcome::Done { .. }
+                                        | CallOutcome::Failed { retry: false, .. }
+                                )
+                            )
                     })
             });
             if holds_settled_pool {
@@ -2336,18 +2763,36 @@ impl<'a> Runner<'a> {
             .unwrap();
         let (runs, pools, cplaces) = snap;
 
-        // DroppedHeldPoolAfterCrash (B4/R2-1b): candidate changed version, no longer holds pool,
-        // is still Waiting (sleeping), and a peer acquired the pool.
+        // DroppedHeldPoolAfterCrash (B4/R2-1b): candidate switched to a new version whose AST
+        // genuinely dropped `pid`, has been polled, stays `Waiting` without holding `pid`, AND a
+        // previously waiting peer acquired (or entered) `pid`!
         let mut resolved_dropped = Vec::new();
-        for (&(idx, pid), old_ver) in &self.witness.dropped_pool_candidates {
+        for (&(idx, pid), (old_ver, waiting_peers)) in &self.witness.dropped_pool_candidates {
             if let Some(run) = &runs[idx].0
+                && self.has_polled[idx]
                 && &run.version != old_ver
                 && run.state == RunState::Waiting
                 && !runs[idx].2.iter().any(|p| p.pool == pid.name() && p.held)
             {
-                self.coverage
-                    .record_feature(ObservedFeature::DroppedHeldPoolAfterCrash);
-                resolved_dropped.push((idx, pid));
+                let role = &self.scenario.runs[idx].role;
+                let pool_dropped = self
+                    .compiled
+                    .version_role_pools
+                    .get(&(run.version.clone(), role.clone(), run.end.is_some()))
+                    .is_some_and(|allowed| !allowed.contains(&pid));
+                let peer_acquired = pools[&pid].iter().any(|p| p.run != run.id && p.held)
+                    || waiting_peers.iter().any(|&peer_idx| {
+                        runs[peer_idx].1.iter().any(|c| {
+                            c.name == pid.name()
+                                && c.kind == CallKind::Pool
+                                && c.entered_order.is_some()
+                        })
+                    });
+                if pool_dropped && peer_acquired {
+                    self.coverage
+                        .record_feature(ObservedFeature::DroppedHeldPoolAfterCrash);
+                    resolved_dropped.push((idx, pid));
+                }
             }
         }
         for key in resolved_dropped {
@@ -2378,12 +2823,62 @@ impl<'a> Runner<'a> {
             self.witness.uncapped_pool_holders.remove(&key);
         }
 
-        // ReacquireEnclosingOuterFirst (R6-1): Run with retried inner Pool queued on `outer`
-        // behind a peer without holding/queuing on `inner`.
+        let (resume_epochs, active_exec_tags): (Vec<u32>, Vec<Vec<String>>) = {
+            let st = self.exec_state.borrow();
+            let mut by_run = vec![Vec::new(); self.scenario.runs.len()];
+            for &(r, ref tag) in st.active_exec_runs.values() {
+                by_run[r].push(tag.clone());
+            }
+            (st.resume_epoch.clone(), by_run)
+        };
+
+        // CancelledQueuedReacquire (R5-1b): track runs queued (`!held`) to reacquire a `Done` Pool
+        // behind a peer, and observe when that queued place is cancelled while the peer still holds
+        // the Pool (on `PoolEnded`).
+        let mut resolved_cancelled_reacquire = Vec::new();
+        for &(idx, pid) in &self.witness.queued_done_pool_reacquire {
+            if let Some(run) = &runs[idx].0
+                && self.has_polled[idx]
+                && run.state != RunState::Cancelled
+                && !runs[idx].2.iter().any(|p| p.pool == pid.name())
+                && pools[&pid].iter().any(|p| p.run != run.id && p.held)
+            {
+                self.coverage
+                    .record_feature(ObservedFeature::CancelledQueuedReacquire);
+                resolved_cancelled_reacquire.push((idx, pid));
+            }
+        }
+        for key in resolved_cancelled_reacquire {
+            self.witness.queued_done_pool_reacquire.remove(&key);
+        }
+
         for (idx, (run_opt, calls, places)) in runs.iter().enumerate() {
             let Some(run) = run_opt else {
                 continue;
             };
+            if !self.has_polled[idx] {
+                continue;
+            }
+
+            // Record queued `!held` reacquisition on a `Done` Pool behind a peer (for R5-1b).
+            for place in places.iter().filter(|p| !p.held) {
+                if let Some(pid) = PoolId::from_name(&place.pool)
+                    && calls.iter().any(|c| {
+                        c.name == place.pool
+                            && c.kind == CallKind::Pool
+                            && matches!(
+                                c.settled.as_ref().map(|s| &s.outcome),
+                                Some(CallOutcome::Done { .. })
+                            )
+                    })
+                    && pools[&pid].iter().any(|q| q.run != run.id && q.held)
+                {
+                    self.witness.queued_done_pool_reacquire.insert((idx, pid));
+                }
+            }
+
+            // ReacquireEnclosingOuterFirst (R6-1): Run with retried inner Pool queued on `outer`
+            // behind a peer without holding/queuing on `inner`.
             let has_retried_inner = calls.iter().any(|c| {
                 c.kind == CallKind::Pool
                     && matches!(
@@ -2402,10 +2897,9 @@ impl<'a> Runner<'a> {
                                     Some(CallOutcome::Done { .. })
                                 )
                         })
-                        && pools
-                            .values()
-                            .flatten()
-                            .any(|q| q.pool == p.pool && q.run != run.id && q.held)
+                        && PoolId::from_name(&p.pool).is_some_and(|pid| {
+                            pools[&pid].iter().any(|q| q.run != run.id && q.held)
+                        })
                 });
                 let inner_absent = calls.iter().any(|c| {
                     c.kind == CallKind::Pool
@@ -2420,32 +2914,64 @@ impl<'a> Runner<'a> {
                 }
             }
 
-            // EndedReplayingPoolRetry (B4/R2-1a) & RetriedUnawaitedAndCancelReacquire (R5-1):
-            // Run is actively running an unsettled Step/Pool after resume while an already-settled
-            // Pool in the same Run is currently held by ANOTHER Run!
-            if self.exec_state.borrow().resume_epoch[idx] > 0 && run.state == RunState::Running {
-                let settled_pool_held_by_peer = calls.iter().any(|c| {
-                    c.kind == CallKind::Pool
-                        && matches!(
-                            c.settled.as_ref().map(|s| &s.outcome),
-                            Some(CallOutcome::Done { .. })
-                        )
-                        && !places.iter().any(|p| p.pool == c.name)
-                        && PoolId::ALL
-                            .into_iter()
-                            .find(|pid| pid.name() == c.name)
-                            .is_some_and(|pid| {
-                                pools[&pid].iter().any(|p| p.run != run.id && p.held)
-                            })
+            // EndedReplayingPoolRetry (B4/R2-1a) & RetriedUnawaitedHandle (R5-1a):
+            // Both require `has_polled[idx]`, post-resume `Running` state, a live active `exec`
+            // currently in flight for a call that was retried/unsettled on resume, AND an
+            // already-settled `Done` Pool in the same Run currently held by a peer (without this
+            // Run holding or queuing on it).
+            if resume_epochs[idx] > 0
+                && run.state == RunState::Running
+                && !active_exec_tags[idx].is_empty()
+            {
+                let peer_held_done_pool_order = calls.iter().find_map(|c| {
+                    if c.kind != CallKind::Pool || places.iter().any(|p| p.pool == c.name) {
+                        return None;
+                    }
+                    let settled = c.settled.as_ref()?;
+                    if !matches!(settled.outcome, CallOutcome::Done { .. }) {
+                        return None;
+                    }
+                    let pid = PoolId::from_name(&c.name)?;
+                    pools[&pid]
+                        .iter()
+                        .any(|p| p.run != run.id && p.held)
+                        .then_some(settled.order)
                 });
-                if settled_pool_held_by_peer {
+                if let Some(outer_order) = peer_held_done_pool_order {
                     let has_other_held_pool = places.iter().any(|p| p.held);
+                    let role = &self.scenario.runs[idx].role;
+                    let unawaited_set = self.compiled.version_unawaited_calls.get(&(
+                        run.version.clone(),
+                        role.clone(),
+                        run.end.is_some(),
+                    ));
                     if has_other_held_pool {
-                        self.coverage
-                            .record_feature(ObservedFeature::RetriedUnawaitedAndCancelReacquire);
+                        let has_retried_unawaited_exec = active_exec_tags[idx].iter().any(|tag| {
+                            unawaited_set.is_some_and(|set| set.contains(tag))
+                                && (self
+                                    .witness
+                                    .retried_call_orders
+                                    .get(&(idx, tag.clone()))
+                                    .is_some_and(|&ord| ord > outer_order)
+                                    || self
+                                        .witness
+                                        .unsettled_on_resume
+                                        .contains(&(idx, tag.clone())))
+                        });
+                        if has_retried_unawaited_exec {
+                            self.coverage
+                                .record_feature(ObservedFeature::RetriedUnawaitedHandle);
+                        }
                     } else {
-                        self.coverage
-                            .record_feature(ObservedFeature::EndedReplayingPoolRetry);
+                        let has_retried_exec = active_exec_tags[idx].iter().any(|tag| {
+                            self.witness
+                                .retried_call_orders
+                                .contains_key(&(idx, tag.clone()))
+                        });
+                        if has_retried_exec {
+                            self.coverage
+                                .record_feature(ObservedFeature::EndedReplayingPoolRetry);
+                        }
                     }
                 }
             }
@@ -2487,36 +3013,77 @@ impl<'a> Runner<'a> {
             }
         }
 
-        // Check R2-3 (nested or post-higher-order retried Pool preserved/recomputed order) &
-        // R6-2 (reacquiring Pool re-settled at higher order or changed outcome).
+        // Check R2-3 (genuinely retried Pool nested inside an outer Pool or interacting with a
+        // higher-order external sibling/prefix across restart) & R6-2 (permanently settled
+        // reacquiring Pool re-settled at higher order or flipped outcome).
         for idx in 0..self.scenario.runs.len() {
             if !self.started[idx] || self.exec_state.borrow().resume_epoch[idx] == 0 {
                 continue;
             }
             let id = self.run_ids[idx].clone();
-            let calls = self.host.transact(move |tx| tx.calls(&id)).await.unwrap();
+            let (run_opt, calls) = self
+                .host
+                .transact(move |tx| Ok((tx.run(&id)?, tx.calls(&id)?)))
+                .await
+                .unwrap();
+            let Some(run) = run_opt else {
+                continue;
+            };
+            let role = &self.scenario.runs[idx].role;
             let pool_calls: Vec<_> = calls.iter().filter(|c| c.kind == CallKind::Pool).collect();
             for p in &pool_calls {
-                if let Some(entered) = p.entered_order {
-                    // R2-3: another Pool or Step has a higher entry/settled order while this Pool
-                    // preserved a lower `entered_order` across resume+restart (or jumped above a
-                    // live-settled sibling).
-                    let has_higher_other_pool = pool_calls.iter().any(|other| {
-                        other.name != p.name && other.entered_order.is_some_and(|oe| oe > entered)
+                // R2-3: require `p` actually retried (`Failed { retry: true }` before resume),
+                // survived at least one restart, and interacted with a call strictly OUTSIDE its
+                // own `within` body (either an enclosing Pool or an external sibling/prefix Step).
+                if let Some(&old_entered) = self.witness.retried_pools.get(&(idx, p.name.clone()))
+                    && self.coverage.restarts > 0
+                    && let Some(entered) = p.entered_order
+                    && let Some(settled) = &p.settled
+                    && matches!(settled.outcome, CallOutcome::Done { .. })
+                    && let Some(pid) = PoolId::from_name(&p.name)
+                {
+                    let inner_names = self.compiled.version_pool_inner_calls.get(&(
+                        run.version.clone(),
+                        role.clone(),
+                        p.on_end,
+                        pid,
+                    ));
+                    let is_external = |name: &str| {
+                        name != p.name && inner_names.is_none_or(|set| !set.contains(name))
+                    };
+                    let nested_inside_enclosing_pool = pool_calls.iter().any(|other| {
+                        is_external(&other.name)
+                            && other.entered_order.is_some_and(|oe| oe < entered)
+                            && other
+                                .settled
+                                .as_ref()
+                                .is_some_and(|os| os.order > settled.order)
                     });
-                    let has_higher_step_before_settle = calls.iter().any(|s| {
+                    let preserved_ahead_of_external_sibling = calls.iter().any(|s| {
                         s.kind != CallKind::Pool
+                            && is_external(&s.name)
                             && s.settled.as_ref().is_some_and(|st| st.order > entered)
                     });
-                    if self.coverage.restarts > 0
-                        && (has_higher_other_pool || has_higher_step_before_settle)
+                    let recomputed_after_higher_external_step = old_entered.is_some_and(|old| {
+                        entered > old
+                            && calls.iter().any(|s| {
+                                s.kind != CallKind::Pool
+                                    && is_external(&s.name)
+                                    && s.settled
+                                        .as_ref()
+                                        .is_some_and(|st| st.order > old && st.order < entered)
+                            })
+                    });
+                    if nested_inside_enclosing_pool
+                        || preserved_ahead_of_external_sibling
+                        || recomputed_after_higher_external_step
                     {
                         self.coverage
                             .record_feature(ObservedFeature::NestedPostHigherOrderRetriedPool);
                     }
                 }
-                // R6-2: previously settled Pool re-settled at a strictly higher order or flipped
-                // outcome (Done <-> Failed).
+                // R6-2: permanently settled (`Done` or `Failed { retry: false }`) Pool re-settled
+                // at a strictly higher order or flipped outcome during reacquisition.
                 if let Some(&(old_order, old_failed)) =
                     self.witness.prior_pool_settled.get(&(idx, p.name.clone()))
                     && let Some(settled) = &p.settled
@@ -2583,21 +3150,62 @@ impl<'a> Runner<'a> {
             }
         }
 
-        for id in &self.run_ids {
+        for (idx, id) in self.run_ids.iter().enumerate() {
+            if !self.started[idx] {
+                continue;
+            }
             let id_c = id.clone();
-            let held_by_run = self
+            let (run_opt, places) = self
                 .host
-                .transact(move |tx| {
-                    Ok(tx
-                        .run_pool_places(&id_c)?
-                        .into_iter()
-                        .filter(|p| p.held)
-                        .count())
-                })
+                .transact(move |tx| Ok((tx.run(&id_c)?, tx.run_pool_places(&id_c)?)))
                 .await
                 .unwrap();
-            if held_by_run >= 2 {
+            let held_places: Vec<_> = places.iter().filter(|p| p.held).collect();
+            if held_places.len() >= 2 {
                 self.coverage.nested_pools_held += 1;
+            }
+            // Mid-run dropped-Pool leak check (Invariant 3 / B4/R2-1b): once a Run has been polled
+            // to rest on a version without an unapplied `upgrade_to` and has no in-flight top-level
+            // `onEnd` direct host call (R3-1), it must not keep holding a Pool absent from its
+            // current WorkflowVersion AST.
+            let polled_and_resting = self.has_polled[idx]
+                && self
+                    .live_drives
+                    .get(&idx)
+                    .is_none_or(|d| !d.waker_flag.0.load(Ordering::SeqCst));
+            if polled_and_resting
+                && let Some(run) = run_opt
+                && !run.state.is_finished()
+                && run.upgrade_to.is_none()
+            {
+                let has_live_on_end_direct = self
+                    .exec_state
+                    .borrow()
+                    .active_on_end_direct_execs
+                    .values()
+                    .any(|&r| r == idx);
+                if !has_live_on_end_direct {
+                    let role = &self.scenario.runs[idx].role;
+                    if let Some(allowed) = self.compiled.version_role_pools.get(&(
+                        run.version.clone(),
+                        role.clone(),
+                        run.end.is_some(),
+                    )) {
+                        for place in &held_places {
+                            if let Some(pid) = PoolId::from_name(&place.pool)
+                                && !allowed.contains(&pid)
+                            {
+                                return Err(Violation::new(
+                                    ViolationKind::Leak,
+                                    format!(
+                                        "LEAK (Invariant 3) at {context}: Run '{id}' still holds dropped Pool '{}' after resting on its current version (places={places:?})",
+                                        place.pool
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2804,17 +3412,9 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
             let version_tag = meta.version_tag;
             let phase = meta.phase;
 
-            let (exec_id, run_id, version_cap, restarted_once) = {
-                let mut st = state.borrow_mut();
-                let exec_id = st.next_exec_id;
-                st.next_exec_id += 1;
-                if phase == ExecPhase::OnEnd && exec_kind == ExecKind::Direct {
-                    st.saw_on_end_direct_exec = true;
-                }
-                let run_id = st.run_ids[run_idx].clone();
-                let cap = st.version_concurrency.get(&version_tag).copied().flatten();
-                (exec_id, run_id, cap, st.restarted_once)
-            };
+            let (exec_id, run_id, version_cap, restarted_once) = state
+                .borrow_mut()
+                .begin_exec(run_idx, phase, exec_kind, &version_tag);
 
             let check_id = run_id.clone();
             let check_awaited = awaited_pools.clone();
@@ -2906,6 +3506,8 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                 .await
                 .unwrap();
 
+            let is_top_level_on_end_direct =
+                phase == ExecPhase::OnEnd && exec_kind == ExecKind::Direct && awaited_pools.is_empty();
             let tracked_awaited_pools = if must_hold_awaited {
                 awaited_pools
             } else {
@@ -2917,70 +3519,20 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                 exec_id,
                 awaited_pools: tracked_awaited_pools.clone(),
                 has_concurrency: version_cap.is_some(),
+                is_top_level_on_end_direct,
             };
 
-            {
-                let mut st = state.borrow_mut();
-                if retrying_failed > 0 {
-                    st.saw_step_retry_attempt = true;
-                }
-                if witness_r31 {
-                    st.observed_features
-                        .insert(ObservedFeature::OnEndDirectHostCallHeldPool);
-                }
-                if let Some(err) = ownership_err
-                    && st.violation.is_none()
-                {
-                    st.violation = Some(Violation::new(ViolationKind::Capacity, err));
-                }
-                for &pool in &tracked_awaited_pools {
-                    let active = st.active_awaited_pool_execs.entry(pool).or_default();
-                    active.insert(exec_id, run_idx);
-                    let distinct_runs: BTreeSet<usize> = active.values().copied().collect();
-                    if distinct_runs.len() > pool.limit() as usize && st.violation.is_none() {
-                        let caused_by_known_cancel = distinct_runs
-                            .iter()
-                            .any(|r| st.cancelled_with_live_pool_exec.contains(r));
-                        let kind = if caused_by_known_cancel {
-                            ViolationKind::KnownDefect(
-                                KnownDefect::CancelReleasesHeldPoolBeforeStop,
-                            )
-                        } else {
-                            ViolationKind::Capacity
-                        };
-                        st.violation = Some(Violation::new(
-                            kind,
-                            format!(
-                                "concurrent live execs in awaited Pool '{}' (limit {}) from runs {distinct_runs:?}",
-                                pool.name(),
-                                pool.limit()
-                            ),
-                        ));
-                    }
-                }
-                if let Some(cap) = version_cap {
-                    st.active_concurrency_execs.insert(exec_id, (run_idx, cap));
-                    let distinct_runs: BTreeSet<usize> = st
-                        .active_concurrency_execs
-                        .values()
-                        .map(|&(r, _)| r)
-                        .collect();
-                    let max_cap = st
-                        .active_concurrency_execs
-                        .values()
-                        .map(|&(_, c)| c)
-                        .max()
-                        .unwrap_or(cap);
-                    if distinct_runs.len() > max_cap as usize && st.violation.is_none() {
-                        st.violation = Some(Violation::new(
-                            ViolationKind::Capacity,
-                            format!(
-                                "concurrent live execs in concurrency-capped workflow (max cap {max_cap}) from runs {distinct_runs:?}"
-                            ),
-                        ));
-                    }
-                }
-            }
+            state.borrow_mut().register_live_exec(
+                exec_id,
+                run_idx,
+                call_tag.clone(),
+                is_top_level_on_end_direct,
+                &tracked_awaited_pools,
+                version_cap,
+                retrying_failed,
+                witness_r31,
+                ownership_err,
+            );
 
             let gate = GateKey::new(run_idx, call_tag.clone());
             std::future::poll_fn(|cx| {
@@ -3036,6 +3588,17 @@ enum EquivalenceMode {
     AllPrefixes,
 }
 
+fn map_equivalence_err(context: &str, v: Violation) -> Violation {
+    let kind = match v.kind {
+        ViolationKind::KnownDefect(defect) => ViolationKind::KnownDefect(defect),
+        _ => ViolationKind::RestartEquivalence,
+    };
+    Violation::new(
+        kind,
+        format!("RESTART EQUIVALENCE (Invariant 4) {context}: {}", v.message),
+    )
+}
+
 async fn run_and_verify(
     scenario: &Scenario,
     cache: &mut BTreeMap<String, LoadedFolder>,
@@ -3046,7 +3609,8 @@ async fn run_and_verify(
 
     // When `scenario` contains explicit `Restart` ops at resting boundaries (and no crash-only
     // transition), verify against the true uninterrupted (0-restart) baseline so replay-order
-    // divergences inside `scenario`'s own restarts (such as R2-3 or R6-2) are caught directly.
+    // divergences inside `scenario`'s own restarts (such as R2-3, R3-1, or R6-2) are caught
+    // directly.
     if scenario.compare_without_restarts
         && scenario
             .ops
@@ -3060,16 +3624,48 @@ async fn run_and_verify(
         let uninterrupted = Runner::new(&uninterrupted_scenario, &compiled)
             .run_all(&[], 0)
             .await
-            .map_err(|v| {
-                Violation::new(
+            .map_err(|v| map_equivalence_err("uninterrupted reference failed", v))?;
+        if baseline.restarted_during_unawaited_shutdown {
+            // An explicit Restart killed an in-flight unawaited host call after an uncaught body
+            // failure had already committed (`engine.rs:1045`), so relative order/trace between
+            // that unawaited call and the failed call legitimately differs; still verify final
+            // settled outcomes and store match!
+            if uninterrupted.snapshot.store != baseline.snapshot.store
+                || uninterrupted.snapshot.runs.len() != baseline.snapshot.runs.len()
+            {
+                return Err(Violation::new(
                     ViolationKind::RestartEquivalence,
                     format!(
-                        "RESTART EQUIVALENCE (Invariant 4) uninterrupted reference failed: {}",
-                        v.message
+                        "RESTART EQUIVALENCE (Invariant 4) uninterrupted vs restarted store/run-set mismatch:\n  uninterrupted: {:?}\n  restarted:     {:?}",
+                        uninterrupted.snapshot, baseline.snapshot
                     ),
-                )
-            })?;
-        if uninterrupted.snapshot != baseline.snapshot {
+                ));
+            }
+            for (id, u_run) in &uninterrupted.snapshot.runs {
+                let Some(b_run) = baseline.snapshot.runs.get(id) else {
+                    return Err(Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "RESTART EQUIVALENCE (Invariant 4) restarted snapshot missing Run '{id}'"
+                        ),
+                    ));
+                };
+                let outcomes_match = u_run.calls.len() == b_run.calls.len()
+                    && u_run.calls.iter().all(|(name, uc)| {
+                        b_run.calls.get(name).is_some_and(|bc| {
+                            uc.kind == bc.kind && uc.on_end == bc.on_end && uc.outcome == bc.outcome
+                        })
+                    });
+                if u_run.state != b_run.state || u_run.end != b_run.end || !outcomes_match {
+                    return Err(Violation::new(
+                        ViolationKind::RestartEquivalence,
+                        format!(
+                            "RESTART EQUIVALENCE (Invariant 4) uninterrupted vs restarted settled outcome mismatch on Run '{id}':\n  uninterrupted: {u_run:?}\n  restarted:     {b_run:?}"
+                        ),
+                    ));
+                }
+            }
+        } else if uninterrupted.snapshot != baseline.snapshot {
             return Err(Violation::new(
                 ViolationKind::RestartEquivalence,
                 format!(
@@ -3107,17 +3703,7 @@ async fn run_and_verify(
             .run_all(&[(cut, reverse)], 0)
             .await
             .map_err(|v| {
-                Violation::new(
-                    if matches!(v.kind, ViolationKind::KnownDefect(_)) {
-                        v.kind
-                    } else {
-                        ViolationKind::RestartEquivalence
-                    },
-                    format!(
-                        "RESTART EQUIVALENCE (Invariant 4) failed at cut {cut} (reverse={reverse}): {}",
-                        v.message
-                    ),
-                )
+                map_equivalence_err(&format!("failed at cut {cut} (reverse={reverse})"), v)
             })?;
         if restarted.snapshot != baseline.snapshot {
             return Err(Violation::new(
@@ -3139,13 +3725,7 @@ async fn run_and_verify(
                 .run_all(&[(first, false), (last, true)], 0)
                 .await
                 .map_err(|v| {
-                    Violation::new(
-                        ViolationKind::RestartEquivalence,
-                        format!(
-                            "RESTART EQUIVALENCE (Invariant 4) failed on multi-cut [{first}, {last}]: {}",
-                            v.message
-                        ),
-                    )
+                    map_equivalence_err(&format!("failed on multi-cut [{first}, {last}]"), v)
                 })?;
             if multi.snapshot != baseline.snapshot {
                 return Err(Violation::new(
@@ -3164,19 +3744,41 @@ async fn run_and_verify(
                 .run_all(&[(cut, false)], 5)
                 .await
                 .map_err(|v| {
-                    Violation::new(
+                    map_equivalence_err(&format!("failed on clock-shifted cut {cut}"), v)
+                })?;
+            if baseline.snapshot.store != shifted.snapshot.store {
+                return Err(Violation::new(
+                    ViolationKind::RestartEquivalence,
+                    format!(
+                        "RESTART EQUIVALENCE (Invariant 4) clock-shifted store mismatch at cut {cut}:\n  baseline: {:?}\n  shifted:  {:?}",
+                        baseline.snapshot.store, shifted.snapshot.store
+                    ),
+                ));
+            }
+            if baseline.snapshot.runs.len() != shifted.snapshot.runs.len() {
+                return Err(Violation::new(
+                    ViolationKind::RestartEquivalence,
+                    format!(
+                        "RESTART EQUIVALENCE (Invariant 4) clock-shifted Run set mismatch at cut {cut}:\n  baseline: {:?}\n  shifted:  {:?}",
+                        baseline.snapshot.runs.keys().collect::<Vec<_>>(),
+                        shifted.snapshot.runs.keys().collect::<Vec<_>>()
+                    ),
+                ));
+            }
+            for (id, base_run) in &baseline.snapshot.runs {
+                let Some(shift_run) = shifted.snapshot.runs.get(id) else {
+                    return Err(Violation::new(
                         ViolationKind::RestartEquivalence,
                         format!(
-                            "RESTART EQUIVALENCE (Invariant 4) failed on clock-shifted cut {cut}: {}",
-                            v.message
+                            "RESTART EQUIVALENCE (Invariant 4) clock-shifted snapshot missing Run '{id}' at cut {cut}"
                         ),
-                    )
-                })?;
-            for (id, base_run) in &baseline.snapshot.runs {
-                let shift_run = &shifted.snapshot.runs[id];
+                    ));
+                };
                 if base_run.state != shift_run.state
                     || base_run.end != shift_run.end
                     || base_run.result != shift_run.result
+                    || base_run.error_name != shift_run.error_name
+                    || base_run.error_message != shift_run.error_message
                     || base_run.calls != shift_run.calls
                     || base_run.metadata_updates.len() != shift_run.metadata_updates.len()
                 {
@@ -3332,6 +3934,7 @@ struct BlockGen<'a> {
 impl BlockGen<'_> {
     fn gen_block(&mut self, available_pools: &[PoolId], depth: usize) -> Vec<Op> {
         let mut ops = Vec::new();
+        let mut deferred_awaits = Vec::new();
         let mut pool_cursor = 0usize;
         let stmt_count = 1 + self.rng.below(3);
 
@@ -3349,15 +3952,14 @@ impl BlockGen<'_> {
                 } else {
                     &[]
                 };
-                // Occasionally spawn an unawaited inner `within` or `step`/`step.try` inside an
-                // outer `within` and await its handle after the outer `within` exits!
-                let mut trailing_await: Option<String> = None;
+                // Occasionally spawn an unawaited inner `within` inside an outer `within` and
+                // defer awaiting its handle past subsequent sibling ops!
                 let mut body = if depth == 0 && !nested_slice.is_empty() && self.rng.chance(1, 4) {
                     let inner = nested_slice[0];
                     let s_inner = self.names.next("us");
                     let s_outer = self.names.next("oa");
                     self.gated_tags.push(s_inner.clone());
-                    trailing_await = Some(inner.name().to_owned());
+                    deferred_awaits.push(await_h(inner.name()));
                     vec![
                         within_unawaited(inner, true, vec![seen_step(s_inner)]),
                         seen_step(s_outer),
@@ -3384,9 +3986,6 @@ impl BlockGen<'_> {
                     clock,
                     body,
                 });
-                if let Some(handle) = trailing_await {
-                    ops.push(await_h(handle));
-                }
             } else if choice < 7 {
                 let sname = self.names.next("s");
                 let kind = if self.rng.chance(1, 3) {
@@ -3418,8 +4017,11 @@ impl BlockGen<'_> {
                 if self.rng.chance(1, 2) {
                     self.gated_tags.push(sname.clone());
                 }
-                let spawn_unawaited = depth == 0 && self.rng.chance(1, 6);
-                let mode = if spawn_unawaited {
+                let spawn_unawaited = depth == 0 && self.rng.chance(1, 5);
+                let spawn_detached = spawn_unawaited && self.rng.chance(1, 4);
+                let mode = if spawn_detached {
+                    AwaitMode::Unawaited { detached: true }
+                } else if spawn_unawaited {
                     AwaitMode::Unawaited { detached: false }
                 } else if kind == StepKind::Step && self.rng.chance(1, 4) {
                     AwaitMode::Caught
@@ -3431,7 +4033,7 @@ impl BlockGen<'_> {
                     kind,
                     retry,
                     mode,
-                    sets_seen: self.rng.chance(1, 2),
+                    sets_seen: !spawn_detached && self.rng.chance(1, 2),
                     store_write: if self.rng.chance(1, 4) {
                         Some((
                             format!("k/{}/{}", self.role_tag, self.names.next("st")),
@@ -3442,8 +4044,8 @@ impl BlockGen<'_> {
                     },
                     late_throw_on_marker: false,
                 });
-                if spawn_unawaited {
-                    ops.push(Op::AwaitHandle {
+                if spawn_unawaited && !spawn_detached {
+                    deferred_awaits.push(Op::AwaitHandle {
                         handle: sname,
                         caught: kind == StepKind::Step,
                         sets_seen: true,
@@ -3498,6 +4100,8 @@ impl BlockGen<'_> {
                 });
             }
         }
+
+        ops.extend(deferred_awaits);
 
         if !self.is_on_end && self.rng.chance(1, 3) {
             ops.push(Op::SetTags(vec!["gen".to_owned(), format!("d{depth}")]));
@@ -3661,7 +4265,11 @@ fn gen_general_multi_run_scenario(seed: u64) -> Scenario {
             5 if with_upgrade && !upgraded => {
                 upgraded = true;
                 ops.push(ScheduleOp::DeployVersion { version: 1 });
-                ops.push(ScheduleOp::Upgrade { run: 0 });
+                if rng.chance(1, 3) {
+                    ops.push(ScheduleOp::ResumeLatest { run: 0 });
+                } else {
+                    ops.push(ScheduleOp::Upgrade { run: 0 });
+                }
                 ops.push(ScheduleOp::PollAll { reverse: false });
             }
             6 if rng.chance(1, 3) => {
@@ -3737,6 +4345,7 @@ fn gen_unawaited_reacquisition_scenario(seed: u64, bucket: usize) -> Scenario {
                 ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
                 ScheduleOp::PollRun { run: 1 },
+                ScheduleOp::GateExec(GateKey::new(0, "detached")),
                 ScheduleOp::Resume { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
             ];
@@ -3745,6 +4354,8 @@ fn gen_unawaited_reacquisition_scenario(seed: u64, bucket: usize) -> Scenario {
                     reverse_reattach: reverse_poll,
                 });
             }
+            ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "detached")));
+            ops.push(ScheduleOp::PollRun { run: 0 });
             Scenario {
                 seed,
                 suite: "unawaited_and_reacquisition",
@@ -4288,20 +4899,30 @@ fn gen_upgrade_and_concurrency_scenario(seed: u64, bucket: usize) -> Scenario {
                     })
                     .collect::<Vec<_>>()
             };
-            let ops = vec![
+            let use_repin_uncapped = to_uncapped && rng.chance(1, 2);
+            let mut ops = vec![
                 ScheduleOp::StartRun { run: 0 },
                 ScheduleOp::PollRun { run: 0 },
                 ScheduleOp::StartRun { run: 1 },
                 ScheduleOp::PollRun { run: 1 },
                 ScheduleOp::DeployVersion { version: 1 },
                 ScheduleOp::StartRun { run: 2 },
-                ScheduleOp::Upgrade { run: 1 },
-                ScheduleOp::Restart {
-                    reverse_reattach: rng.chance(1, 2),
-                },
-                ScheduleOp::ReleaseExec(GateKey::new(0, "work")),
-                ScheduleOp::PollAll { reverse: false },
             ];
+            if use_repin_uncapped {
+                // Exercises `RepinAfterCrash` from concurrency-capped -> uncapped while `r0`
+                // still holds a `ConcurrencyPlace` (validating `drop_live_engine` resets
+                // `has_polled` before `release_unused_concurrency` runs on next drive).
+                ops.push(ScheduleOp::RepinAfterCrash { run: 0, version: 1 });
+                ops.push(ScheduleOp::PollRun { run: 0 });
+                ops.push(ScheduleOp::PollRun { run: 1 });
+            } else {
+                ops.push(ScheduleOp::Upgrade { run: 1 });
+                ops.push(ScheduleOp::Restart {
+                    reverse_reattach: rng.chance(1, 2),
+                });
+            }
+            ops.push(ScheduleOp::ReleaseExec(GateKey::new(0, "work")));
+            ops.push(ScheduleOp::PollAll { reverse: false });
             Scenario {
                 seed,
                 suite: "upgrade_and_concurrency",
@@ -4491,7 +5112,7 @@ fn gen_on_end_scenario(seed: u64, bucket: usize) -> Scenario {
                 initial_gates: BTreeSet::from([GateKey::new(0, "s")]),
                 ops,
                 allow_held_end: false,
-                compare_without_restarts: false,
+                compare_without_restarts: !drop_on_v1,
             }
         }
         // 1: Cancel during body holding a Pool -> runs `onEnd` direct host call + Pool under
@@ -5521,17 +6142,33 @@ async fn general_multi_run_high_contention_schedules() {
     );
 }
 
+const SUITE_UNAWAITED_FEATURES: &[ObservedFeature] = &[
+    ObservedFeature::EndedReplayingPoolRetry,
+    ObservedFeature::UnawaitedHeldInnerPoolRestart,
+    ObservedFeature::RetriedUnawaitedHandle,
+    ObservedFeature::CancelledQueuedReacquire,
+    ObservedFeature::ReacquireEnclosingOuterFirst,
+];
+
+const SUITE_UPGRADE_FEATURES: &[ObservedFeature] = &[
+    ObservedFeature::DroppedHeldPoolAfterCrash,
+    ObservedFeature::UncappedToConcurrencyUpgrade,
+    ObservedFeature::ReacquiringPoolReplayOrder,
+];
+
+const SUITE_ON_END_FEATURES: &[ObservedFeature] = &[ObservedFeature::OnEndDirectHostCallHeldPool];
+
+const SUITE_RETRIED_FEATURES: &[ObservedFeature] = &[
+    ObservedFeature::NestedPostHigherOrderRetriedPool,
+    ObservedFeature::ReacquiringPoolReplayOrder,
+];
+
 #[tokio::test]
 async fn unawaited_handles_and_reacquisition_schedules() {
     let scenarios = suite_unawaited_and_reacquisition();
     let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    for feat in [
-        ObservedFeature::EndedReplayingPoolRetry,
-        ObservedFeature::UnawaitedHeldInnerPoolRestart,
-        ObservedFeature::RetriedUnawaitedAndCancelReacquire,
-        ObservedFeature::ReacquireEnclosingOuterFirst,
-    ] {
+    for &feat in SUITE_UNAWAITED_FEATURES {
         assert!(
             cov.features.get(&feat).copied().unwrap_or(0) > 0,
             "feature {feat:?} was not observed from journal/runtime state"
@@ -5544,11 +6181,7 @@ async fn upgrade_and_concurrency_transition_schedules() {
     let scenarios = suite_upgrade_and_concurrency();
     let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    for feat in [
-        ObservedFeature::DroppedHeldPoolAfterCrash,
-        ObservedFeature::UncappedToConcurrencyUpgrade,
-        ObservedFeature::ReacquiringPoolReplayOrder,
-    ] {
+    for &feat in SUITE_UPGRADE_FEATURES {
         assert!(
             cov.features.get(&feat).copied().unwrap_or(0) > 0,
             "feature {feat:?} was not observed from journal/runtime state"
@@ -5562,17 +6195,19 @@ async fn on_end_direct_host_call_schedules() {
     let scenarios = suite_on_end();
     let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    assert!(
-        cov.features
-            .get(&ObservedFeature::OnEndDirectHostCallHeldPool)
-            .copied()
-            .unwrap_or(0)
-            > 0,
-        "OnEndDirectHostCallHeldPool (R3-1) was not observed at runtime"
-    );
+    for &feat in SUITE_ON_END_FEATURES {
+        assert!(
+            cov.features.get(&feat).copied().unwrap_or(0) > 0,
+            "feature {feat:?} was not observed at runtime"
+        );
+    }
     assert!(
         cov.on_end_direct_exec > 0,
         "expected onEnd direct host calls"
+    );
+    assert!(
+        cov.uninterrupted_vs_restarted > 0,
+        "expected R3-1 uninterrupted vs restarted equivalence checks"
     );
 }
 
@@ -5581,10 +6216,7 @@ async fn nested_retried_pool_order_schedules() {
     let scenarios = suite_retried_pool_order();
     let cov = play_suite(&scenarios, EquivalenceMode::Sampled).await;
 
-    for feat in [
-        ObservedFeature::NestedPostHigherOrderRetriedPool,
-        ObservedFeature::ReacquiringPoolReplayOrder,
-    ] {
+    for &feat in SUITE_RETRIED_FEATURES {
         assert!(
             cov.features.get(&feat).copied().unwrap_or(0) > 0,
             "feature {feat:?} was not observed from journal/runtime state"
@@ -5610,8 +6242,8 @@ async fn restart_replay_equivalence_all_prefixes() {
 }
 
 /// Verifies that the generated schedule suites collectively cover every required workflow/schedule
-/// primitive structurally (without self-declared tags) and that all 9 [`ObservedFeature`] variants
-/// are accounted for across the runtime test suites.
+/// primitive structurally (without self-declared tags) and that every [`ObservedFeature`] in
+/// [`ObservedFeature::ALL`] is required by at least one runtime test suite.
 #[test]
 fn generated_grammar_covers_all_required_primitives() {
     let mut cov = GrammarCoverage::default();
@@ -5631,7 +6263,18 @@ fn generated_grammar_covers_all_required_primitives() {
     }
 
     assert!(cov.scenarios >= 100, "expected >= 100 generated scenarios");
-    assert_eq!(ObservedFeature::ALL.len(), 9);
+    let asserted_features: BTreeSet<ObservedFeature> = SUITE_UNAWAITED_FEATURES
+        .iter()
+        .chain(SUITE_UPGRADE_FEATURES)
+        .chain(SUITE_ON_END_FEATURES)
+        .chain(SUITE_RETRIED_FEATURES)
+        .copied()
+        .collect();
+    let all_features: BTreeSet<ObservedFeature> = ObservedFeature::ALL.into_iter().collect();
+    assert_eq!(
+        asserted_features, all_features,
+        "every ObservedFeature::ALL variant must be asserted by a runtime test suite"
+    );
     assert!(cov.nested_pools > 0, "missing nested within Pools");
     assert!(cov.pool_limit_1 > 0, "missing limit:1 Pools");
     assert!(cov.pool_limit_2 > 0, "missing limit:2 Pools");
