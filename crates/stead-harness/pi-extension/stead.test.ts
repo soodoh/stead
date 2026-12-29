@@ -730,6 +730,44 @@ test("reports each reply's real speed from Anthropic usage.speed", async () => {
 	expect(
 		await pi.emit("message_end", { message: { role: "assistant" } }),
 	).toEqual([]);
+
+	// Errored and aborted replies do not emit speed, and clear it for the next reply.
+	for (const stopReason of ["error", "aborted"]) {
+		await pi.emit("provider_stream_event", {
+			type: "provider_stream_event",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			model: OPUS.id,
+			data: {
+				type: "message_start",
+				message: { usage: { speed: "standard" } },
+			},
+		});
+		expect(
+			await pi.emit("message_end", {
+				message: { role: "assistant", stopReason },
+			}),
+		).toEqual([]);
+		expect(
+			await pi.emit("message_end", {
+				message: { role: "assistant", stopReason: "stop" },
+			}),
+		).toEqual([]);
+	}
+
+	// Unknown usage.speed values are ignored.
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_start", message: { usage: { speed: "turbo" } } },
+	});
+	expect(
+		await pi.emit("message_end", {
+			message: { role: "assistant", stopReason: "stop" },
+		}),
+	).toEqual([]);
 });
 
 test("other modes leave fast mode reporting and requests alone", async () => {

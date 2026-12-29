@@ -277,6 +277,14 @@ pub(super) enum ToolReply<'a> {
     Dismissed,
 }
 
+/// A real speed reported by Anthropic in `usage.speed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Speed {
+    Standard,
+    Fast,
+}
+
 /// What the Stead pi extension reports. `pi-extension/stead.ts` writes it.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -286,7 +294,7 @@ pub(super) enum Report {
     /// Whether the current model supports fast mode and whether Stead launched with it on.
     FastMode { available: bool, enabled: bool },
     /// The real speed Anthropic reported in `usage.speed` for the reply that is ending.
-    Speed { speed: String },
+    Speed { speed: Speed },
     /// The message with this role and timestamp became an entry of the session.
     Entry {
         id: String,

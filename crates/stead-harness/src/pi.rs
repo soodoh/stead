@@ -102,7 +102,7 @@ use crate::version_notice::SessionVersionNotice;
 pub use reader::{PiEntries, PiReader};
 
 use dialog::Ask;
-use wire::{StopReason, WireEvent};
+use wire::{Speed, StopReason, WireEvent};
 
 /// Drives one pi process.
 ///
@@ -196,12 +196,15 @@ pub struct PiAdapter {
     /// Whether a `fast_mode` report arrived before `get_state` answered.
     #[serde(default)]
     fast_report_pending: bool,
+    /// Whether this process has emitted its first `ModelOptionsChanged`.
+    #[serde(default)]
+    fast_options_emitted: bool,
     /// Why `fast` is held back at standard speed while a reply ran at standard speed.
     #[serde(default)]
     fast_held_back: Option<String>,
     /// The real speed Anthropic reported for the assistant message that is ending.
     #[serde(default)]
-    pending_reply_speed: Option<String>,
+    pending_reply_speed: Option<Speed>,
 }
 
 const FAST_NAME: &str = "Fast mode";
@@ -417,6 +420,40 @@ enum LastStop {
     Error(String),
 }
 
+/// The aggregate speed reported across a Turn's replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TurnSpeed {
+    Standard,
+    Fast,
+    Mixed,
+}
+
+impl TurnSpeed {
+    fn from_reply(speed: Speed) -> Self {
+        match speed {
+            Speed::Standard => Self::Standard,
+            Speed::Fast => Self::Fast,
+        }
+    }
+
+    fn combine(self, speed: Speed) -> Self {
+        match (self, speed) {
+            (Self::Standard, Speed::Standard) => Self::Standard,
+            (Self::Fast, Speed::Fast) => Self::Fast,
+            _ => Self::Mixed,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Fast => "fast",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 /// What the models of a Turn used.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct UsageTotal {
@@ -428,31 +465,31 @@ struct UsageTotal {
     output_tokens: u64,
     cost_nanos: u64,
     #[serde(default)]
-    speed: Option<String>,
+    speed: Option<TurnSpeed>,
 }
 
 impl UsageTotal {
-    fn add(&mut self, usage: Option<Value>, speed: Option<&str>) {
-        if let Some(speed) = speed {
-            self.speed = match self.speed.take() {
-                None => Some(speed.to_owned()),
-                Some(prev) if prev == speed => Some(prev),
-                Some(_) => Some("mixed".to_owned()),
-            };
-        }
+    fn add(&mut self, usage: Option<Value>, speed: Option<Speed>) -> bool {
         let Some(usage) = usage.and_then(|usage| wire::Usage::deserialize(usage).ok()) else {
-            return;
+            return false;
         };
+        if let Some(speed) = speed {
+            self.speed = Some(match self.speed {
+                None => TurnSpeed::from_reply(speed),
+                Some(prev) => prev.combine(speed),
+            });
+        }
         self.input_tokens += usage.input;
         self.cache_read_tokens += usage.cache_read;
         self.cache_write_tokens += usage.cache_write;
         self.output_tokens += usage.output;
         let cost_nanos = Cost::from_amount(usage.cost.total, "USD").map_or(0, |cost| cost.nanos);
-        self.cost_nanos += if speed == Some("fast") {
+        self.cost_nanos += if speed == Some(Speed::Fast) {
             cost_nanos.saturating_mul(FAST_COST_FACTOR)
         } else {
             cost_nanos
         };
+        true
     }
 
     /// The event that reports it, if a model answered.
@@ -477,7 +514,7 @@ impl UsageTotal {
                 nanos: self.cost_nanos,
                 currency: "USD".to_owned(),
             }),
-            speed: self.speed,
+            speed: self.speed.map(|speed| speed.as_str().to_owned()),
         })
     }
 }
@@ -566,6 +603,7 @@ impl PiAdapter {
             fast_available: false,
             fast_enabled: false,
             fast_report_pending: false,
+            fast_options_emitted: false,
             fast_held_back: None,
             pending_reply_speed: None,
         };
@@ -1047,6 +1085,7 @@ impl PiAdapter {
     }
 
     fn emit_fast_mode(&mut self) {
+        self.fast_options_emitted = true;
         let options = if self.fast_available {
             vec![ReportedModelOption {
                 option: fast_option(),
@@ -1091,10 +1130,13 @@ impl PiAdapter {
                 self.emit(None, EventKind::SessionSwitched { from, to, cause });
             }
             wire::Report::FastMode { available, enabled } => {
+                let changed = available != self.fast_available || enabled != self.fast_enabled;
                 self.fast_available = available;
                 self.fast_enabled = enabled;
                 if self.session_started {
-                    self.emit_fast_mode();
+                    if !self.fast_options_emitted || changed {
+                        self.emit_fast_mode();
+                    }
                 } else {
                     self.fast_report_pending = true;
                 }
@@ -1468,7 +1510,9 @@ impl PiAdapter {
                 });
             }
             wire::Message::Assistant(message) => self.finish_assistant_message(message),
-            wire::Message::ToolResult { usage } => self.usage.add(usage, None),
+            wire::Message::ToolResult { usage } => {
+                self.usage.add(usage, None);
+            }
             wire::Message::BashExecution
             | wire::Message::BranchSummary
             | wire::Message::CompactionSummary
@@ -1480,13 +1524,18 @@ impl PiAdapter {
     fn finish_assistant_message(&mut self, message: wire::AssistantMessage) {
         self.ensure_real_turn();
         let speed = self.pending_reply_speed.take();
-        self.usage.add(message.usage, speed.as_deref());
+        let completed = !matches!(
+            message.stop_reason,
+            Some(StopReason::Aborted | StopReason::Error)
+        );
+        let speed = speed.filter(|_| completed);
+        let recorded_usage = self.usage.add(message.usage, speed);
         self.usage.model = Some(format!("{}/{}", message.provider, message.model));
-        if self.fast_enabled && self.fast_available {
-            match speed.as_deref() {
-                Some("standard") => self.set_fast_held_back(Some(FAST_HELD_BACK.to_owned())),
-                Some("fast") => self.set_fast_held_back(None),
-                _ => {}
+        if recorded_usage && self.fast_enabled && self.fast_available {
+            match speed {
+                Some(Speed::Standard) => self.set_fast_held_back(Some(FAST_HELD_BACK.to_owned())),
+                Some(Speed::Fast) => self.set_fast_held_back(None),
+                None => {}
             }
         }
         self.turn = Some(match message.stop_reason {

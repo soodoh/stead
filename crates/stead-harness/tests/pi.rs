@@ -3406,6 +3406,27 @@ fn fast_mode_reports_after_session_started_and_updates_on_change() {
         [event(EventKind::ModelOptionsChanged { options: vec![] })]
     );
 
+    // Repeating an unchanged fast_mode report does not emit another ModelOptionsChanged.
+    feed(&mut adapter, &[fast_mode_report(false, true)]);
+    assert!(events(&mut adapter).is_empty());
+
+    // Switching back to fast mode emits ModelOptionsChanged again.
+    feed(&mut adapter, &[fast_mode_report(true, true)]);
+    assert_eq!(
+        events(&mut adapter),
+        [event(EventKind::ModelOptionsChanged {
+            options: vec![ReportedModelOption {
+                option: fast_option(),
+                value: ModelOptionValue::Switch(true),
+                held_back: None,
+            }],
+        })]
+    );
+
+    // Repeating fast_mode(true, true) does not emit another ModelOptionsChanged.
+    feed(&mut adapter, &[fast_mode_report(true, true)]);
+    assert!(events(&mut adapter).is_empty());
+
     // First report with no fast mode still emits an empty ModelOptionsChanged.
     let mut unavailable = PiAdapter::new(new_session());
     let _ = unavailable.drain_outputs();
@@ -3421,6 +3442,80 @@ fn fast_mode_reports_after_session_started_and_updates_on_change() {
     assert_eq!(
         emitted.last(),
         Some(&event(EventKind::ModelOptionsChanged { options: vec![] }))
+    );
+}
+
+#[test]
+fn errored_aborted_and_usage_less_replies_do_not_change_speed_or_hold_back() {
+    let mut adapter = started();
+    feed(&mut adapter, &[fast_mode_report(true, true)]);
+    let _ = adapter.drain_outputs();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    let usage_less = message(
+        "message_end",
+        &json!({
+            "role": "assistant",
+            "content": [],
+            "provider": "anthropic",
+            "model": "claude-opus-5-5",
+            "stopReason": "toolUse",
+            "timestamp": 4,
+        }),
+    );
+    feed(
+        &mut adapter,
+        &[
+            disposition("cmd-1", "started"),
+            agent_start(),
+            speed_report("standard"),
+            assistant_end_for(
+                2,
+                "anthropic",
+                "claude-opus-5-5",
+                "error",
+                0.0,
+                Some("boom"),
+            ),
+            speed_report("standard"),
+            assistant_end_for(3, "anthropic", "claude-opus-5-5", "aborted", 0.0, None),
+            speed_report("standard"),
+            usage_less,
+            speed_report("fast"),
+            assistant_end_for(5, "anthropic", "claude-opus-5-5", "stop", 0.25, None),
+            settled(false),
+        ],
+    );
+    let emitted = events(&mut adapter);
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. })),
+        "{emitted:?}"
+    );
+    let usage = emitted.iter().find_map(|event| match &event.kind {
+        EventKind::TurnUsage { cost, speed, .. } => Some((cost.clone(), speed.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        usage,
+        Some((
+            Some(Cost {
+                nanos: 500_000_000,
+                currency: "USD".to_owned(),
+            }),
+            Some("fast".to_owned()),
+        ))
+    );
+
+    // An unknown speed string is rejected as unrecognized rather than forwarded.
+    let raw = speed_report("turbo");
+    feed(&mut adapter, std::slice::from_ref(&raw));
+    assert_eq!(
+        events(&mut adapter),
+        [event(EventKind::Unrecognized {
+            wire_type: Some("stead_report".to_owned()),
+            raw,
+        })]
     );
 }
 

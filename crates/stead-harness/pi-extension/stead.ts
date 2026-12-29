@@ -21,11 +21,14 @@ import {
 	VERSION,
 } from "@earendil-works/pi-coding-agent";
 
+/** A speed Anthropic reports in `usage.speed`. */
+type Speed = "standard" | "fast";
+
 /** What one RPC status line says. */
 type Report =
 	| { type: "session"; id: string; version: string }
 	| { type: "fast_mode"; available: boolean; enabled: boolean }
-	| { type: "speed"; speed: string }
+	| { type: "speed"; speed: Speed }
 	| { type: "entry"; id: string; role: string; timestamp: number };
 
 /** The status key and custom entry type that are Stead's. */
@@ -66,7 +69,7 @@ export default function stead(pi: ExtensionAPI): void {
 	/** The entries that were reported or were there before. */
 	const known = new Set<string>();
 	let fastEnabled = false;
-	let replySpeed: string | undefined;
+	let replySpeed: Speed | undefined;
 
 	pi.registerFlag(FAST_FLAG, {
 		description: "Enable Anthropic fast mode (used by Stead)",
@@ -139,12 +142,9 @@ export default function stead(pi: ExtensionAPI): void {
 			return;
 		}
 		if (event.data.type === "message_start") {
-			replySpeed = readUsageSpeed(event.data);
+			replySpeed = readUsageSpeed(event.data.message);
 		} else if (event.data.type === "message_delta") {
-			const speed = readUsageSpeed(event.data);
-			if (speed !== undefined) {
-				replySpeed = speed;
-			}
+			replySpeed = readUsageSpeed(event.data) ?? replySpeed;
 		}
 	});
 
@@ -153,7 +153,9 @@ export default function stead(pi: ExtensionAPI): void {
 			return;
 		}
 		if (isRecord(event.message) && event.message.role === "assistant") {
-			if (replySpeed !== undefined) {
+			const stopReason = event.message.stopReason;
+			const completed = stopReason !== "error" && stopReason !== "aborted";
+			if (completed && replySpeed !== undefined) {
 				report(ctx, { type: "speed", speed: replySpeed });
 			}
 			replySpeed = undefined;
@@ -210,19 +212,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readUsageSpeed(data: Record<string, unknown>): string | undefined {
-	let usage: unknown;
-	if (data.type === "message_start" && isRecord(data.message)) {
-		usage = data.message.usage;
-	} else if (data.type === "message_delta") {
-		usage = data.usage;
-	}
-	if (!isRecord(usage)) {
+function readUsageSpeed(container: unknown): Speed | undefined {
+	if (!isRecord(container) || !isRecord(container.usage)) {
 		return undefined;
 	}
-	return typeof usage.speed === "string" && usage.speed.length > 0
-		? usage.speed
-		: undefined;
+	const speed = container.usage.speed;
+	return speed === "standard" || speed === "fast" ? speed : undefined;
 }
 
 /** Reports the messages that were added to the current branch since the last time. */

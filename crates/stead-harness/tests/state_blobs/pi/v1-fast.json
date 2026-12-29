@@ -55,6 +55,7 @@
 		"fast_available": true,
 		"fast_enabled": true,
 		"fast_report_pending": false,
+		"fast_options_emitted": true,
 		"fast_held_back": "the reply ran at standard speed",
 		"pending_reply_speed": "standard"
 	}

@@ -234,11 +234,7 @@ fn fake() -> String {
                     held_commands: &[],
                 },
             ],
-            launch_option: Some((
-                "some-option",
-                ModelOptionValue::Choice("some-value".to_owned()),
-                "some-option=\"some-value\"",
-            )),
+            launch_option: None,
             migrate: |_| {},
         })
     });
