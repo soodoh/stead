@@ -163,12 +163,14 @@ impl Home {
     }
 
     /// A client that is connected to the Steady on this home, and the Environment id it met.
+    #[track_caller]
     pub fn connect(&self) -> (Client, Ulid) {
         self.connect_while(Arc::new(AtomicBool::new(true)))
     }
 
     /// Like [`connect`](Self::connect), but once the client has lost the connection, it finds
     /// Steady again only while `online` is set.
+    #[track_caller]
     pub fn connect_while(&self, online: Arc<AtomicBool>) -> (Client, Ulid) {
         let socket = self.paths().socket();
         let backoff = Backoff {
@@ -255,6 +257,7 @@ pub fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+#[track_caller]
 pub fn next_event(client: &Client) -> ClientEvent {
     client
         .events()
@@ -271,6 +274,7 @@ pub fn kind_of(change: &IndexChange) -> &str {
 }
 
 /// The outcome of `request`, skipping the events before it.
+#[track_caller]
 pub fn outcome(client: &Client, request: RequestId) -> Outcome {
     loop {
         if let ClientEvent::Response {

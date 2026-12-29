@@ -90,6 +90,7 @@ async fn starting_a_key_again_returns_the_run_that_has_it() {
             workflow: "example".to_owned(),
             key: Some("issue-7".to_owned()),
             payload: json!(2),
+            subject: None,
         })
         .await;
     assert_eq!(again, Ok(first.clone()));

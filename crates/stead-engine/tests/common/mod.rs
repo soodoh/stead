@@ -39,6 +39,7 @@ impl Steady {
             workflow: "example".to_owned(),
             key: Some("issue-7".to_owned()),
             payload,
+            subject: None,
         };
         self.engine.start(new).await.unwrap()
     }

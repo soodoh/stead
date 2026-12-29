@@ -334,6 +334,7 @@ async fn start_run(
             workflow: "example".to_owned(),
             key: None,
             payload,
+            subject: None,
         })
         .await
         .unwrap()
@@ -1171,6 +1172,7 @@ export default [worker, other, dispatcher];
             workflow: "dispatcher".to_owned(),
             key: None,
             payload: json!(null),
+            subject: None,
         })
         .await
         .unwrap();
@@ -7091,6 +7093,7 @@ async fn start_workflow_run(
             workflow: workflow.to_owned(),
             key: None,
             payload,
+            subject: None,
         })
         .await
         .unwrap()
