@@ -68,6 +68,8 @@ pub struct CheckpointSnapshots {
     /// Fallback snapshot captured when this batch contains an unscoped `TurnStarted` with no
     /// pre-prompt `pending_start` (for example a `BackgroundWork` or `Harness`-started Turn).
     pub turn_start: Option<PendingStart>,
+    /// Whether `turn_start` pinned `refs/stead/checkpoints/<thread-id>/pending-start` in git.
+    pub turn_start_pinned: bool,
     /// Turn-end snapshot captured outside SQLite, paired with pull/merge detection results.
     pub turn_end: Option<CapturedEnd>,
 }
@@ -1135,14 +1137,17 @@ fn append_with_checkpoints(
         )?;
 
         if let (Some(is_message), Some(tid)) = (is_unscoped_start, &turn_id) {
-            let (chosen, consumed_pending) = if is_message {
+            let (chosen, clear_pending_ref) = if is_message {
                 match db_checkpoints::take_pending_start(tx, thread_id)? {
                     Some(pending) => (Some(pending), true),
-                    None => (checkpoints.turn_start.clone(), false),
+                    None => (
+                        checkpoints.turn_start.clone(),
+                        checkpoints.turn_start_pinned,
+                    ),
                 }
             } else {
                 match checkpoints.turn_start.clone() {
-                    Some(start) => (Some(start), false),
+                    Some(start) => (Some(start), checkpoints.turn_start_pinned),
                     None => match db_checkpoints::take_pending_start(tx, thread_id)? {
                         Some(pending) => (Some(pending), true),
                         None => (None, false),
@@ -1167,7 +1172,7 @@ fn append_with_checkpoints(
                     ref_name: sref.as_str().to_owned(),
                     oid: snap.commit_oid,
                 }];
-                if consumed_pending {
+                if clear_pending_ref {
                     ops.push(RefOp::Delete {
                         ref_name: checkpoint_git::pending_start_ref(thread_id)
                             .as_str()

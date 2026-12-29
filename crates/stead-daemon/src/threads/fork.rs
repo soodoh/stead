@@ -136,9 +136,21 @@ pub fn fork(
     let keep_anchors = native_plan.is_some();
     let mut open_turn: Option<TurnId> = None;
     let mut last_copied_seq = 0_u64;
+    let mut kept_turn_work: std::collections::BTreeSet<TurnId> = std::collections::BTreeSet::new();
+    let mut copied_turn_diffs: std::collections::BTreeSet<TurnId> =
+        std::collections::BTreeSet::new();
 
     for orig in &slice[..=fork_pos] {
-        if orig.rewound_by.is_some()
+        // A Rewind to a Turn's `AssistantMessage` marks its trailing `TurnDiff` rewound even
+        // though the Turn's work is kept; preserve that `TurnDiff` in Forks so refs stay live.
+        let keep_rewound_turn_diff = orig.rewound_by.is_some()
+            && orig.scope.is_none()
+            && matches!(orig.kind, ItemKind::TurnDiff { .. })
+            && orig.turn_id.as_ref().is_some_and(|tid| {
+                kept_turn_work.contains(tid) && !copied_turn_diffs.contains(tid)
+            });
+
+        if (orig.rewound_by.is_some() && !keep_rewound_turn_diff)
             || is_waiting_user_message(orig)
             || matches!(
                 orig.kind,
@@ -148,6 +160,19 @@ pub fn fork(
             continue;
         }
         if orig.scope.is_none() {
+            if let Some(tid) = &orig.turn_id {
+                if !matches!(
+                    orig.kind,
+                    ItemKind::TurnStarted { .. }
+                        | ItemKind::UserMessage { .. }
+                        | ItemKind::TurnDiff { .. }
+                ) {
+                    kept_turn_work.insert(tid.clone());
+                }
+                if matches!(orig.kind, ItemKind::TurnDiff { .. }) {
+                    copied_turn_diffs.insert(tid.clone());
+                }
+            }
             match &orig.kind {
                 ItemKind::TurnStarted { .. } => open_turn = orig.turn_id.clone(),
                 ItemKind::TurnFinished { .. } => open_turn = None,
@@ -184,7 +209,7 @@ pub fn fork(
     }
 
     if let Some(turn_id) = open_turn {
-        let trailing_turn_items: Vec<&Item> = slice[fork_pos + 1..]
+        let trailing_kept_items: Vec<&Item> = slice[fork_pos + 1..]
             .iter()
             .filter(|item| {
                 item.rewound_by.is_none()
@@ -192,7 +217,7 @@ pub fn fork(
                     && item.turn_id.as_ref() == Some(&turn_id)
             })
             .collect();
-        let has_later_work = trailing_turn_items.iter().any(|item| {
+        let has_later_work = trailing_kept_items.iter().any(|item| {
             matches!(
                 item.kind,
                 ItemKind::UserMessage {
@@ -206,9 +231,13 @@ pub fn fork(
             )
         });
         if !has_later_work
-            && let Some(turn_diff) = trailing_turn_items
-                .iter()
-                .find(|item| matches!(item.kind, ItemKind::TurnDiff { .. }))
+            && kept_turn_work.contains(&turn_id)
+            && !copied_turn_diffs.contains(&turn_id)
+            && let Some(turn_diff) = slice[fork_pos + 1..].iter().find(|item| {
+                item.scope.is_none()
+                    && item.turn_id.as_ref() == Some(&turn_id)
+                    && matches!(item.kind, ItemKind::TurnDiff { .. })
+            })
         {
             let copied_diff = Item {
                 id: ItemId::new(fresh_id(now)?.to_string()),
@@ -231,7 +260,7 @@ pub fn fork(
                 },
             )?;
         }
-        let outcome = trailing_turn_items
+        let outcome = trailing_kept_items
             .iter()
             .find_map(|item| match item.kind {
                 ItemKind::TurnFinished { outcome } => Some(outcome),

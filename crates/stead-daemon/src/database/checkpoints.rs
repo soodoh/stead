@@ -144,6 +144,13 @@ pub fn pending_start(
         .optional()
 }
 
+/// Deletes the pending pre-prompt start snapshot for `thread_id`, if any.
+pub fn delete_pending(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM pending_checkpoints WHERE thread_id = ?1")?
+        .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
 /// Takes and deletes the pending pre-prompt start snapshot for `thread_id`, if any.
 pub fn take_pending_start(
     tx: &mut WriteTx<'_>,
@@ -151,8 +158,7 @@ pub fn take_pending_start(
 ) -> rusqlite::Result<Option<PendingStart>> {
     let existing = pending_start(tx, thread_id)?;
     if existing.is_some() {
-        tx.prepare_cached("DELETE FROM pending_checkpoints WHERE thread_id = ?1")?
-            .execute([thread_id.as_str()])?;
+        delete_pending(tx, thread_id)?;
     }
     Ok(existing)
 }
@@ -283,15 +289,31 @@ pub fn delete_row(
     Ok(())
 }
 
-/// Deleted Threads that still have rows in `checkpoints` awaiting git ref cleanup (or retention
-/// while a live Fork still references them).
+/// Deleted Threads that still have rows in `checkpoints` or `pending_checkpoints` awaiting git
+/// ref cleanup (or retention while a live Fork still references them).
 pub fn deleted_threads(connection: &Connection) -> rusqlite::Result<BTreeSet<ThreadId>> {
     connection
         .prepare_cached(
-            "SELECT DISTINCT thread_id FROM checkpoints
+            "SELECT DISTINCT thread_id FROM (
+                 SELECT thread_id FROM checkpoints
+                 UNION
+                 SELECT thread_id FROM pending_checkpoints
+             )
              WHERE thread_id NOT IN (SELECT id FROM threads)",
         )?
         .query_map([], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
+        .collect()
+}
+
+/// Every distinct repository path recorded in `checkpoints` or `pending_checkpoints`.
+pub fn repos(connection: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    connection
+        .prepare_cached(
+            "SELECT DISTINCT repo FROM checkpoints
+             UNION
+             SELECT DISTINCT repo FROM pending_checkpoints",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
         .collect()
 }
 

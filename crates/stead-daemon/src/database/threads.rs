@@ -595,7 +595,6 @@ pub fn delete(
         "thread_queue",
         "stead_messages",
         "harness_sessions",
-        "pending_checkpoints",
         "thread_log",
     ] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE thread_id = ?1"))?

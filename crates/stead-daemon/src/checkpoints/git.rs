@@ -17,7 +17,8 @@ use stead_protocol::request::MAX_DIFF_LEN;
 use stead_protocol::thread_log::{CheckpointRef, ThreadId, TurnId};
 
 use crate::projects::git::{
-    ResolveError, git_command, resolve_repo_with_upgrader, run_cancellable,
+    ResolveError, git_command, output_guarded as run_git_output, resolve_repo_with_upgrader,
+    run_cancellable,
 };
 use crate::random;
 use crate::upgrade::Upgrader;
@@ -28,6 +29,9 @@ pub const CHECKPOINT_REF_PREFIX: &str = "refs/stead/checkpoints/";
 /// Maximum JSON-escaped length of a diff patch so the response always fits inside
 /// [`MAX_FRAME_LEN`](stead_protocol::codec::MAX_FRAME_LEN) (16 MiB).
 const MAX_DIFF_JSON_LEN: usize = 12 * 1024 * 1024;
+
+/// Maximum length of a git command failure message returned or logged.
+const MAX_GIT_ERROR_LEN: usize = 512;
 
 /// Maximum wall-clock duration allowed for a `git diff` request.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(60);
@@ -341,8 +345,9 @@ pub fn ref_commit(
     rev_parse_commit(repo, ref_name, upgrader)
 }
 
-/// Inspects `HEAD` reflog entries and merge commits between Turn start and Turn end to detect
-/// whether the Turn pulled or merged external commits.
+/// Inspects `HEAD` reflog entries (and falls back to first-parent merge commits when the reflog
+/// is unavailable or truncated) between Turn start and Turn end to detect whether the Turn pulled
+/// or merged external commits.
 pub fn detect_turn_activity(
     work_tree: &Path,
     start_head: Option<&str>,
@@ -352,8 +357,10 @@ pub fn detect_turn_activity(
     upgrader: Option<&Upgrader>,
 ) -> TurnGitActivity {
     let mut activity = TurnGitActivity::default();
+    let mut reflog_authoritative = false;
     if end_reflog_count > start_reflog_count {
-        let delta = (end_reflog_count - start_reflog_count).min(MAX_REFLOG_INSPECT);
+        let diff = end_reflog_count - start_reflog_count;
+        let delta = diff.min(MAX_REFLOG_INSPECT);
         let mut command = git_command(None);
         command.env("LC_ALL", "C").arg("-C").arg(work_tree).args([
             "log",
@@ -371,36 +378,68 @@ pub fn detect_turn_activity(
                 activity.pulled |= entry.pulled;
                 activity.merged |= entry.merged;
             }
+            if diff <= MAX_REFLOG_INSPECT {
+                reflog_authoritative = true;
+            }
         }
     }
-    // Commit-graph fallback: detects merge commits even when reflog is disabled or truncated.
-    if !activity.merged
+    // Commit-graph fallback only when reflog was unavailable/truncated: require `start` to be an
+    // ancestor of `end` and inspect `--first-parent --merges` so checkouts and fast-forward pulls
+    // of remote branches containing historical PR merge commits aren't mislabelled.
+    if !reflog_authoritative
+        && !activity.merged
         && let Some(end) = end_head
         && start_head != Some(end)
     {
-        let range = match start_head {
-            Some(start) => format!("{start}..{end}"),
-            None => end.to_owned(),
+        let lineage_ok = match start_head {
+            Some(start) => is_ancestor(work_tree, start, end, upgrader),
+            None => true,
         };
-        let mut command = git_command(None);
-        command
-            .env("LC_ALL", "C")
-            .arg("-C")
-            .arg(work_tree)
-            .args(["rev-list", "--merges", "--count", &range]);
-        if let Ok(output) = output_guarded(&mut command, upgrader)
-            && output.status.success()
-        {
-            let count: u64 = String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .parse()
-                .unwrap_or(0);
-            if count > 0 {
-                activity.merged = true;
+        if lineage_ok {
+            let range = match start_head {
+                Some(start) => format!("{start}..{end}"),
+                None => end.to_owned(),
+            };
+            let mut command = git_command(None);
+            command.env("LC_ALL", "C").arg("-C").arg(work_tree).args([
+                "rev-list",
+                "--first-parent",
+                "--merges",
+                "--count",
+                &range,
+            ]);
+            if let Ok(output) = output_guarded(&mut command, upgrader)
+                && output.status.success()
+            {
+                let count: u64 = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                if count > 0 {
+                    activity.merged = true;
+                }
             }
         }
     }
     activity
+}
+
+fn is_ancestor(
+    work_tree: &Path,
+    ancestor: &str,
+    descendant: &str,
+    upgrader: Option<&Upgrader>,
+) -> bool {
+    let mut command = git_command(None);
+    command.env("LC_ALL", "C").arg("-C").arg(work_tree).args([
+        "merge-base",
+        "--is-ancestor",
+        ancestor,
+        descendant,
+    ]);
+    output_guarded(&mut command, upgrader)
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 /// Classifies one `HEAD` reflog subject line (`%gs`) for `pull` / `merge` activity.
@@ -501,6 +540,7 @@ where
     let apply_result = (|| -> Result<(), String> {
         remove_paths(&wt.top_level, &plan.delete)?;
         if !plan.checkout.is_empty() {
+            ensure_checkout_paths_safe(&wt.top_level, &plan.checkout)?;
             checkout_tree_paths(&wt.top_level, &target_tree, &plan.checkout, upgrader)?;
         }
         after_modify(&wt.top_level)?;
@@ -540,11 +580,18 @@ pub fn rollback_to_ref(
     let scratch = ScratchIndex::new()?;
     let current_tree = stage_work_tree(&wt.top_level, &scratch, head_oid.as_deref(), upgrader)?;
     let plan = diff_trees_for_restore(&wt.top_level, &current_tree, &target_tree, upgrader)?;
-    remove_paths(&wt.top_level, &plan.delete)?;
-    if !plan.checkout.is_empty() {
-        checkout_tree_paths(&wt.top_level, &target_tree, &plan.checkout, upgrader)?;
-    }
-    Ok(())
+    let remove_err = remove_paths_best_effort(&wt.top_level, &plan.delete).err();
+    let checkout_res = if plan.checkout.is_empty() {
+        Ok(())
+    } else {
+        ensure_checkout_paths_safe(&wt.top_level, &plan.checkout).and_then(|()| {
+            checkout_tree_paths(&wt.top_level, &target_tree, &plan.checkout, upgrader)
+        })
+    };
+    checkout_res.and(match remove_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    })
 }
 
 /// Computes a unified diff between two refs or commit OIDs (`from_ref` -> `to_ref`) in `repo`.
@@ -556,8 +603,12 @@ pub fn diff_refs(
     upgrader: Option<&Upgrader>,
     is_stopping: &dyn Fn() -> bool,
 ) -> Result<DiffPatch, String> {
+    let from_oid = rev_parse_commit(repo, from_ref, upgrader)?
+        .ok_or_else(|| format!("ref `{from_ref}` does not exist"))?;
+    let to_oid = rev_parse_commit(repo, to_ref, upgrader)?
+        .ok_or_else(|| format!("ref `{to_ref}` does not exist"))?;
     let mut command = diff_command(repo, ignore_whitespace);
-    command.args([from_ref, to_ref]);
+    command.args([from_oid.as_str(), to_oid.as_str(), "--"]);
     let bytes = run_diff(command, upgrader, is_stopping)?;
     Ok(truncate_patch(bytes))
 }
@@ -590,7 +641,7 @@ pub fn diff_uncommitted(
     let mut command = diff_command(&wt.top_level, ignore_whitespace);
     command
         .env("GIT_INDEX_FILE", scratch.path())
-        .args(["--cached", &base_tree]);
+        .args(["--cached", &base_tree, "--"]);
     let bytes = run_diff(command, upgrader, is_stopping)?;
     Ok(truncate_patch(bytes))
 }
@@ -609,28 +660,28 @@ pub fn diff_branch(
     let Some(wt) = resolve_work_tree(work_tree, upgrader)? else {
         return Err("the Thread's directory is not inside a git working tree".to_owned());
     };
-    let base_ref = match base_override.map(str::trim).filter(|b| !b.is_empty()) {
+    let (base_ref, base_oid) = match base_override.map(str::trim).filter(|b| !b.is_empty()) {
         Some(explicit) => {
-            if rev_parse_commit(&wt.top_level, explicit, upgrader)?.is_none() {
+            let Some(oid) = rev_parse_commit(&wt.top_level, explicit, upgrader)? else {
                 return Err(format!("base ref `{explicit}` does not exist"));
-            }
-            explicit.to_owned()
+            };
+            (explicit.to_owned(), oid)
         }
         None => detect_base_ref(&wt.top_level, upgrader)?,
     };
     let head_oid = rev_parse_commit(&wt.top_level, "HEAD", upgrader)?;
     let compare_base = match head_oid.as_deref() {
         Some(head) => {
-            merge_base(&wt.top_level, &base_ref, head, upgrader).unwrap_or_else(|| base_ref.clone())
+            merge_base(&wt.top_level, &base_oid, head, upgrader).unwrap_or_else(|| base_oid.clone())
         }
-        None => base_ref.clone(),
+        None => base_oid,
     };
     let scratch = ScratchIndex::new()?;
     stage_into_scratch(&wt.top_level, &scratch, head_oid.as_deref(), upgrader)?;
     let mut command = diff_command(&wt.top_level, ignore_whitespace);
     command
         .env("GIT_INDEX_FILE", scratch.path())
-        .args(["--cached", &compare_base]);
+        .args(["--cached", &compare_base, "--"]);
     let bytes = run_diff(command, upgrader, is_stopping)?;
     Ok((base_ref, truncate_patch(bytes)))
 }
@@ -838,17 +889,133 @@ fn checkout_tree_paths(
     Ok(())
 }
 
+fn remove_paths_best_effort(work_tree: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    let mut first_error = None;
+    for rel in paths {
+        let full = work_tree.join(rel);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                // During partial-restore rollback, a path in `plan.added` may still be the
+                // pre-rewind directory if forward restore failed before replacing it.
+            }
+            Ok(_) => {
+                if let Err(error) = fs::remove_file(&full) {
+                    if first_error.is_none() {
+                        first_error = Some(format!(
+                            "cannot remove `{}` during rollback: {error}",
+                            rel.display()
+                        ));
+                    }
+                } else {
+                    prune_empty_parents(work_tree, full.parent());
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(format!(
+                        "cannot inspect `{}` during rollback: {error}",
+                        rel.display()
+                    ));
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Ensures `git checkout-index --force` will not overwrite or recursively delete ignored files
+/// when a restore performs a `dir <-> file` swap.
+fn ensure_checkout_paths_safe(work_tree: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    for rel in paths {
+        for anc in rel.ancestors().skip(1) {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            let full_anc = work_tree.join(anc);
+            match fs::symlink_metadata(&full_anc) {
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    return Err(format!(
+                        "cannot restore `{}`: `{}` exists as a non-directory (such as an ignored file)",
+                        rel.display(),
+                        anc.display(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(format!("cannot inspect `{}`: {error}", anc.display()));
+                }
+            }
+        }
+
+        let full = work_tree.join(rel);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                if dir_contains_non_dir(&full).map_err(|error| {
+                    format!("cannot inspect directory `{}`: {error}", rel.display())
+                })? {
+                    return Err(format!(
+                        "cannot replace directory `{}` with a file because it still contains files (such as ignored files)",
+                        rel.display(),
+                    ));
+                }
+                fs::remove_dir_all(&full).map_err(|error| {
+                    format!("cannot remove empty directory `{}`: {error}", rel.display())
+                })?;
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => {
+                return Err(format!("cannot inspect `{}`: {error}", rel.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dir_contains_non_dir(dir: &Path) -> std::io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if !file_type.is_dir() || dir_contains_non_dir(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn rollback_from_plan(
     work_tree: &Path,
     pre_tree: &str,
     plan: &RestorePlan,
     upgrader: Option<&Upgrader>,
 ) -> Result<(), String> {
-    remove_paths(work_tree, &plan.added)?;
-    if !plan.restore_from_pre.is_empty() {
-        checkout_tree_paths(work_tree, pre_tree, &plan.restore_from_pre, upgrader)?;
-    }
-    Ok(())
+    let remove_err = remove_paths_best_effort(work_tree, &plan.added).err();
+    let restore_res = if plan.restore_from_pre.is_empty() {
+        Ok(())
+    } else {
+        checkout_tree_paths(work_tree, pre_tree, &plan.restore_from_pre, upgrader)
+    };
+    restore_res.and(match remove_err {
+        Some(error) => Err(error),
+        None => Ok(()),
+    })
 }
 
 /// Private temporary directory holding a single scratch index file, removed on drop.
@@ -1013,7 +1180,10 @@ fn head_reflog_count(work_tree: &Path, upgrader: Option<&Upgrader>) -> u64 {
         .unwrap_or(0)
 }
 
-fn detect_base_ref(work_tree: &Path, upgrader: Option<&Upgrader>) -> Result<String, String> {
+fn detect_base_ref(
+    work_tree: &Path,
+    upgrader: Option<&Upgrader>,
+) -> Result<(String, String), String> {
     // 1. Remote default branch (`refs/remotes/origin/HEAD`).
     let mut sym = git_command(None);
     sym.env("LC_ALL", "C").arg("-C").arg(work_tree).args([
@@ -1026,12 +1196,22 @@ fn detect_base_ref(work_tree: &Path, upgrader: Option<&Upgrader>) -> Result<Stri
     {
         let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let short = raw.strip_prefix("refs/remotes/").unwrap_or(&raw);
-        if !short.is_empty() && rev_parse_commit(work_tree, short, upgrader)?.is_some() {
-            return Ok(short.to_owned());
+        if !short.is_empty()
+            && let Some(oid) = rev_parse_commit(work_tree, short, upgrader)?
+        {
+            return Ok((short.to_owned(), oid));
         }
     }
 
-    // 2. Tracked upstream branch (`@{upstream}`).
+    // 2. Common remote and local default branches (checked before `@{upstream}` so a pushed
+    //    feature branch tracking `origin/<feat>` diffs against `origin/main` rather than itself).
+    for candidate in ["origin/main", "origin/master", "main", "master"] {
+        if let Some(oid) = rev_parse_commit(work_tree, candidate, upgrader)? {
+            return Ok((candidate.to_owned(), oid));
+        }
+    }
+
+    // 3. Fallback: tracked upstream branch (`@{upstream}`) for repos using another default name.
     let mut upstream = git_command(None);
     upstream.env("LC_ALL", "C").arg("-C").arg(work_tree).args([
         "rev-parse",
@@ -1044,15 +1224,10 @@ fn detect_base_ref(work_tree: &Path, upgrader: Option<&Upgrader>) -> Result<Stri
     {
         let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let short = raw.strip_prefix("refs/remotes/").unwrap_or(&raw);
-        if !short.is_empty() && rev_parse_commit(work_tree, short, upgrader)?.is_some() {
-            return Ok(short.to_owned());
-        }
-    }
-
-    // 3. Common remote and local default branches.
-    for candidate in ["origin/main", "origin/master", "main", "master"] {
-        if rev_parse_commit(work_tree, candidate, upgrader)?.is_some() {
-            return Ok(candidate.to_owned());
+        if !short.is_empty()
+            && let Some(oid) = rev_parse_commit(work_tree, short, upgrader)?
+        {
+            return Ok((short.to_owned(), oid));
         }
     }
 
@@ -1153,16 +1328,7 @@ fn json_escaped_char_len(ch: char) -> usize {
 }
 
 fn output_guarded(command: &mut Command, upgrader: Option<&Upgrader>) -> Result<Output, String> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = {
-        let _guard = upgrader.map(Upgrader::hold_off);
-        command
-            .spawn()
-            .map_err(|error| format!("cannot run `git`: {error}"))?
-    };
-    child
-        .wait_with_output()
-        .map_err(|error| format!("cannot wait for `git`: {error}"))
+    run_git_output(command, upgrader).map_err(|error| format!("cannot run `git`: {error}"))
 }
 
 fn git_error(label: &str, output: &Output) -> String {
@@ -1171,7 +1337,12 @@ fn git_error(label: &str, output: &Output) -> String {
     if trimmed.is_empty() {
         format!("`{label}` failed with {}", output.status)
     } else {
-        format!("`{label}` failed: {}", trimmed.replace('\n', "; "))
+        let mut message = trimmed.replace('\n', "; ");
+        if message.len() > MAX_GIT_ERROR_LEN {
+            message.truncate(message.floor_char_boundary(MAX_GIT_ERROR_LEN));
+            message.push('…');
+        }
+        format!("`{label}` failed: {message}")
     }
 }
 

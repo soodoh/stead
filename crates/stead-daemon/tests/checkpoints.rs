@@ -17,10 +17,11 @@ use stead_client::Client;
 use stead_daemon::checkpoints::cleanup_thread_refs;
 use stead_daemon::checkpoints::git::{
     RefOp, RestoreError, TurnGitActivity, apply_ref_ops, capture_snapshot, detect_turn_activity,
-    diff_branch, diff_refs, diff_uncommitted, end_ref, list_refs, pre_rewind_ref, ref_commit,
-    resolve_work_tree, restore_checkpoint, restore_checkpoint_with_hook, start_ref,
+    diff_branch, diff_refs, diff_uncommitted, end_ref, list_refs, pending_start_ref,
+    pre_rewind_ref, ref_commit, resolve_work_tree, restore_checkpoint,
+    restore_checkpoint_with_hook, start_ref,
 };
-use stead_daemon::database::checkpoints as db_checkpoints;
+use stead_daemon::database::checkpoints::{self as db_checkpoints, PendingStart};
 use stead_daemon::database::threads as db_threads;
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
@@ -868,8 +869,29 @@ fn file_rewind_restores_start_for_user_message_and_end_for_later_items() {
         "KEEP=secret\n"
     );
 
+    // Turn 1's work is still kept after rewinding to Turn 1's AssistantMessage, so whole-Thread
+    // diff still reflects Turn 1 (`v0 -> v1`, `t1.txt`), NOT an empty diff.
+    let ResponseBody::ThreadDiff { patch, .. } = result(
+        &follower.client,
+        RequestBody::ThreadDiff {
+            thread_id: thread.id.clone(),
+            range: DiffRange::Thread,
+            ignore_whitespace: false,
+        },
+    ) else {
+        panic!("expected ThreadDiff after rewind to AssistantMessage");
+    };
+    assert!(
+        patch.contains("+v1"),
+        "kept Turn 1 missing from Thread diff: {patch}"
+    );
+    assert!(
+        patch.contains("t1.txt"),
+        "kept Turn 1 file missing: {patch}"
+    );
+
     // 3. Rewind ("files too") to Turn 1's UserMessage -> restores Turn 1's `start` (`v0`) and removes `t1.txt`.
-    let ResponseBody::ThreadRewound { .. } = result(
+    let ResponseBody::ThreadRewound { rewind_id } = result(
         &follower.client,
         RequestBody::ThreadRewind {
             thread_id: thread.id.clone(),
@@ -885,6 +907,38 @@ fn file_rewind_restores_start_for_user_message_and_end_for_later_items() {
         fs::read_to_string(repo.join(".env.local")).unwrap(),
         "KEEP=secret\n"
     );
+
+    // Rewinding to a non-Turn item (the Rewind marker right after rewinding to Turn 1's
+    // UserMessage) must restore Turn 1's `start` (`v0`), NOT Turn 1's `end` (`v1`).
+    let after_u1 = follower.wait_until("rewind marker", |items| {
+        items.iter().any(|item| {
+            matches!(&item.kind, ItemKind::Rewind { rewind_id: rid, .. } if *rid == rewind_id)
+        })
+    });
+    let marker = after_u1
+        .iter()
+        .find(|item| {
+            matches!(&item.kind, ItemKind::Rewind { rewind_id: rid, .. } if *rid == rewind_id)
+        })
+        .unwrap()
+        .clone();
+    fs::write(repo.join("file.txt"), "dirty after rewind\n").unwrap();
+    let ResponseBody::ThreadRewound { .. } = result(
+        &follower.client,
+        RequestBody::ThreadRewind {
+            thread_id: thread.id,
+            target_item_id: marker.id,
+            mode: RewindMode::FilesToo,
+        },
+    ) else {
+        panic!("expected ThreadRewound to Rewind marker");
+    };
+    assert_eq!(
+        fs::read_to_string(repo.join("file.txt")).unwrap(),
+        "v0\n",
+        "rewinding to a non-Turn item after a UserMessage rewind must restore start, not end"
+    );
+    assert!(!repo.join("t1.txt").exists());
 }
 
 #[test]
@@ -941,6 +995,22 @@ fn file_rewind_refuses_shared_workspace_and_allows_separate_worktrees_or_archive
         "v1\n",
         "files must stay untouched when shared-workspace refusal triggers"
     );
+
+    // Even if Thread B's subdirectory is deleted from disk while Thread B is live, the shared
+    // workspace check still refuses instead of letting `resolve_work_tree` miss it.
+    let saved_sub = fs::read_to_string(repo.join("sub/file.txt")).unwrap();
+    fs::remove_dir_all(repo.join("sub")).unwrap();
+    let (code, msg) = refusal(
+        &client,
+        RequestBody::ThreadRewind {
+            thread_id: thread_a.id.clone(),
+            target_item_id: user_a.id.clone(),
+            mode: RewindMode::FilesToo,
+        },
+    );
+    assert_eq!(code, ErrorCode::WorkspaceShared, "{msg}");
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/file.txt"), saved_sub).unwrap();
 
     // Another live Thread in a SEPARATE Worktree does NOT share Thread A's checkout.
     let _thread_c = create_thread_in(
@@ -1360,4 +1430,243 @@ fn fork_retains_referenced_checkpoint_refs_until_fork_is_deleted_and_project_del
         .unwrap();
     assert!(remaining_rows.is_empty(), "{remaining_rows:?}");
     assert!(repo.join(".git").is_dir());
+}
+
+#[test]
+fn dir_file_collision_preserves_ignored_files_and_rolls_back_cleanly() {
+    let tmp = TempGit::new();
+    let repo = tmp.init_repo("dir-file-collision");
+    let thread_id = ThreadId::new("01KCP00000THREAD0000000005");
+    let turn_id = TurnId::new("01KCP00000TURN000000000020");
+    let sref = start_ref(&thread_id, &turn_id);
+
+    // At Turn start, `morph` is a regular file.
+    fs::write(repo.join("morph"), "original file\n").unwrap();
+    capture_snapshot(&repo, Some(sref.as_str()), "start", None).unwrap();
+
+    // During Turn, agent modifies `tracked.txt` and replaces `morph` with a directory holding both
+    // a tracked/untracked file AND an ignored `.env.local`.
+    fs::write(repo.join("tracked.txt"), "agent edit\n").unwrap();
+    fs::remove_file(repo.join("morph")).unwrap();
+    fs::create_dir_all(repo.join("morph")).unwrap();
+    fs::write(repo.join("morph/nested.txt"), "nested file\n").unwrap();
+    fs::write(repo.join("morph/.env.local"), "SECRET_INSIDE_MORPH=1\n").unwrap();
+
+    // Restoring `start` must refuse to wipe `morph/.env.local`, roll back `morph/nested.txt` and
+    // `tracked.txt` from `pre-rewind`, and leave `morph/.env.local` completely untouched.
+    let err = restore_checkpoint(&repo, &thread_id, sref.as_str(), None).unwrap_err();
+    assert!(
+        matches!(err, RestoreError::RolledBack { .. }),
+        "expected RolledBack on dir/ignored collision, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "agent edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("morph/nested.txt")).unwrap(),
+        "nested file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("morph/.env.local")).unwrap(),
+        "SECRET_INSIDE_MORPH=1\n"
+    );
+}
+
+#[test]
+fn branch_diff_and_pull_merge_detection_avoid_false_positives() {
+    let tmp = TempGit::new();
+    let remote = tmp.init_repo("fp-remote");
+    let work = tmp.path("fp-work");
+    git(
+        &tmp.dir,
+        &["clone", remote.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    git(&work, &["config", "user.email", "test@stead.example"]);
+    git(&work, &["config", "user.name", "Stead Test"]);
+
+    // Create a historical PR merge commit on remote `main` so a fast-forward pull brings in a
+    // merge commit without performing a local merge.
+    git(&remote, &["checkout", "-b", "pr-branch"]);
+    fs::write(remote.join("pr.txt"), "from pr\n").unwrap();
+    git(&remote, &["add", "pr.txt"]);
+    git(&remote, &["commit", "-m", "pr commit"]);
+    git(&remote, &["checkout", "main"]);
+    fs::write(remote.join("main-only.txt"), "main\n").unwrap();
+    git(&remote, &["add", "main-only.txt"]);
+    git(&remote, &["commit", "-m", "main commit"]);
+    git(&remote, &["merge", "--no-ff", "--no-edit", "pr-branch"]);
+
+    let s_ff = capture_snapshot(&work, None, "before ff", None)
+        .unwrap()
+        .unwrap();
+    git(&work, &["pull", "--ff-only", "origin", "main"]);
+    let e_ff = capture_snapshot(&work, None, "after ff", None)
+        .unwrap()
+        .unwrap();
+    let act_ff = detect_turn_activity(
+        &work,
+        s_ff.head_oid.as_deref(),
+        s_ff.reflog_count,
+        e_ff.head_oid.as_deref(),
+        e_ff.reflog_count,
+        None,
+    );
+    assert_eq!(
+        act_ff,
+        TurnGitActivity {
+            pulled: true,
+            merged: false,
+        },
+        "fast-forward pull of a remote merge commit must be Pulled only: {act_ff:?}"
+    );
+
+    // Checking out a branch whose history contains a merge commit must NOT be labelled Merged.
+    git(&work, &["checkout", "-b", "other"]);
+    fs::write(work.join("other.txt"), "other\n").unwrap();
+    git(&work, &["add", "other.txt"]);
+    git(&work, &["commit", "-m", "other commit"]);
+    git(&work, &["checkout", "main~1"]);
+    let s_co = capture_snapshot(&work, None, "before co", None)
+        .unwrap()
+        .unwrap();
+    git(&work, &["checkout", "other"]);
+    let e_co = capture_snapshot(&work, None, "after co", None)
+        .unwrap()
+        .unwrap();
+    let act_co = detect_turn_activity(
+        &work,
+        s_co.head_oid.as_deref(),
+        s_co.reflog_count,
+        e_co.head_oid.as_deref(),
+        e_co.reflog_count,
+        None,
+    );
+    assert_eq!(
+        act_co,
+        TurnGitActivity {
+            pulled: false,
+            merged: false,
+        },
+        "git checkout must not be labelled Merged: {act_co:?}"
+    );
+
+    // Pushing `other` to `origin/other` with no `refs/remotes/origin/HEAD` must still diff
+    // against `origin/main`, NOT `origin/other` (which would return an empty diff).
+    git(&work, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    git(&work, &["push", "-u", "origin", "other"]);
+    let (base_ref, diff) = diff_branch(&work, None, false, None, &|| false).unwrap();
+    assert_eq!(base_ref, "origin/main");
+    assert!(
+        diff.patch.contains("other.txt"),
+        "pushed feature branch should diff against origin/main: {}",
+        diff.patch
+    );
+}
+
+#[test]
+fn rewind_to_assistant_preserves_turn_diff_for_later_fork_and_cleanup_deletes_orphan_pending_ref() {
+    let tmp = TempGit::new();
+    let repo = tmp.init_repo("rewind-fork-pending");
+    let home = Home::new();
+    FakeClaude::install(
+        &home,
+        &Scenario::claude().with_turn(paused_turn("req-1", "Turn 1 reply")),
+    );
+    let steady = home.start(options(&home));
+
+    let (client, _) = home.connect();
+    let parent = create_thread_in(&client, &repo, None);
+    let follower = Follower::follow(home.connect().0, parent.id.clone());
+    let items = run_turn_with_edits(&follower, "Turn 1", "req-1", 1, || {
+        fs::write(repo.join("tracked.txt"), "turn 1 edit\n").unwrap();
+    });
+    let (t1_id, t1_start, t1_end) = turn_diffs(&items).pop().unwrap();
+    let t1_asst = find_assistant(&items, "Turn 1 reply");
+
+    // Rewind to Turn 1's AssistantMessage (marks `TurnDiff` rewound in parent log), then Fork at
+    // Turn 1's AssistantMessage -> Fork must STILL copy `TurnDiff` so Turn 1 refs stay live.
+    assert!(matches!(
+        result(
+            &client,
+            RequestBody::ThreadRewind {
+                thread_id: parent.id.clone(),
+                target_item_id: t1_asst.id.clone(),
+                mode: RewindMode::FilesToo,
+            },
+        ),
+        ResponseBody::ThreadRewound { .. }
+    ));
+    let fork = follower.fork(t1_asst.id, Some("Fork after rewind"));
+    let fork_follower = Follower::follow(home.connect().0, fork.id.clone());
+    let fork_items = fork_follower.wait_until("fork copied rewound turn_diff", |items| {
+        !turn_diffs(items).is_empty()
+    });
+    assert_eq!(
+        turn_diffs(&fork_items),
+        vec![(t1_id, t1_start.clone(), t1_end.clone())]
+    );
+
+    // Deleting parent retains Turn 1 refs because live Fork still references them.
+    let parent_id = parent.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            db_threads::delete(
+                tx,
+                &parent_id,
+                Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
+            )
+        })
+        .unwrap();
+    let report = cleanup_thread_refs(steady.database(), &parent.id, None).unwrap();
+    assert!(
+        report.retained_refs.contains(t1_start.as_str()),
+        "{report:?}"
+    );
+    assert!(report.retained_refs.contains(t1_end.as_str()), "{report:?}");
+
+    // Thread deleted before `TurnStarted` with only a `pending-start` ref + `pending_checkpoints`
+    // row: `cleanup_thread_refs` removes both the hidden git ref and the `pending_checkpoints` row.
+    let orphan_thread = create_thread_in(&client, &repo, None);
+    let pin = pending_start_ref(&orphan_thread.id);
+    let snap = capture_snapshot(&repo, Some(pin.as_str()), "pending start", None)
+        .unwrap()
+        .unwrap();
+    let orphan_id = orphan_thread.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            db_checkpoints::set_pending_start(
+                tx,
+                &orphan_id,
+                &PendingStart {
+                    repo: snap.repo,
+                    commit_oid: snap.commit_oid,
+                    head_oid: snap.head_oid,
+                    reflog_count: snap.reflog_count,
+                },
+            )?;
+            db_threads::delete(
+                tx,
+                &orphan_id,
+                Timestamp::from_unix_millis(1_700_000_000_001).unwrap(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let orphan_report = cleanup_thread_refs(steady.database(), &orphan_thread.id, None).unwrap();
+    assert!(
+        orphan_report.deleted_refs.contains(pin.as_str()),
+        "orphan pending-start ref should be deleted: {orphan_report:?}"
+    );
+    assert_eq!(ref_commit(&repo, pin.as_str(), None).unwrap(), None);
+    let orphan_id_check = orphan_thread.id;
+    assert_eq!(
+        steady
+            .database()
+            .read(move |conn| db_checkpoints::pending_start(conn, &orphan_id_check))
+            .unwrap(),
+        None
+    );
 }

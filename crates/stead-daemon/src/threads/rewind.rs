@@ -85,86 +85,98 @@ pub fn rewind_with_files(
 
     catch_up::check_thread(database, profiles, clock, thread_id)?;
 
-    let preflight = database.read(|connection| {
-        let Some(thread) = threads::get(connection, thread_id)? else {
-            return Ok(Err(unknown_thread()));
+    // Read all SQLite preflight state in one short read transaction without spawning `git`.
+    let db_preflight = database.read(|connection| {
+        let validated = match validate_rewind_target(connection, thread_id, target_item_id)? {
+            Ok(validated) => validated,
+            Err(refusal) => return Ok(Err(refusal)),
         };
-        let mapping = harness_sessions::mapping(connection, thread_id)?;
-        if mapping.is_working_visible() || mapping.has_open_requests() {
-            return Ok(Err(refuse(
-                ErrorCode::ThreadWorking,
-                "the Thread is working; interrupt it or wait for it first",
-            )));
-        }
-        let Some((_, items)) = thread_log::snapshot(connection, thread_id)? else {
-            return Ok(Err(unknown_thread()));
-        };
-        let slice = items.as_slice();
-        let Some(target_pos) = slice.iter().position(|item| item.id == *target_item_id) else {
-            return Ok(Err(refuse(
-                ErrorCode::UnknownItem,
-                "there is no such item in the Thread log",
-            )));
-        };
-        let target = &slice[target_pos];
-        if target.rewound_by.is_some() {
-            return Ok(Err(refuse(
-                ErrorCode::InvalidItem,
-                "cannot rewind to a rewound item",
-            )));
-        }
-        if target.scope.is_some() {
-            return Ok(Err(refuse(
-                ErrorCode::InvalidItem,
-                "cannot rewind to a Subagent item",
-            )));
-        }
-        let work_tree = match checkpoint_git::resolve_work_tree(Path::new(&thread.cwd), None) {
-            Ok(Some(wt)) => wt,
-            Ok(None) => {
-                return Ok(Err(refuse(
-                    ErrorCode::NotAGitRepository,
-                    "cannot rewind files: the Thread's directory isn't inside a git repository",
-                )));
-            }
-            Err(error) => return Ok(Err(refuse(ErrorCode::RewindFailed, &error))),
-        };
-        let safe_others = match checkpoints::check_exclusive_workspace(
-            connection, thread_id, &work_tree, None,
-        )? {
-            Ok(safe) => safe,
-            Err(_) => {
-                return Ok(Err(refuse(
-                    ErrorCode::WorkspaceShared,
-                    "cannot rewind files while another live Thread shares this workspace",
-                )));
-            }
-        };
-        let Some(target_ref) =
-            checkpoints::resolve_rewind_checkpoint(connection, thread_id, slice, target_pos)?
-        else {
-            return Ok(Err(refuse(
-                ErrorCode::CheckpointUnavailable,
-                "there is no git checkpoint to restore for that item",
-            )));
-        };
-        match checkpoint_git::ref_commit(&work_tree.top_level, target_ref.as_str(), None) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return Ok(Err(refuse(
-                    ErrorCode::CheckpointUnavailable,
-                    "the checkpoint ref for that item is no longer in git",
-                )));
-            }
-            Err(error) => return Ok(Err(refuse(ErrorCode::RewindFailed, &error))),
-        }
-        Ok(Ok((work_tree, safe_others, target_ref)))
+        let own_worktree_id = threads::worktree_id(connection, thread_id)?;
+        let other_workspaces = threads::live_other_workspaces(connection, thread_id)?;
+        let target_ref = checkpoints::resolve_rewind_checkpoint(
+            connection,
+            thread_id,
+            validated.items.as_slice(),
+            validated.target_pos,
+        )?;
+        Ok(Ok((
+            validated.thread.cwd,
+            own_worktree_id,
+            other_workspaces,
+            target_ref,
+        )))
     })?;
 
-    let (work_tree, safe_others, target_ref) = match preflight {
+    let (cwd, own_worktree_id, other_workspaces, target_ref) = match db_preflight {
         Ok(ready) => ready,
         Err(refusal) => return record_dedupe(database, key, now, refusal),
     };
+
+    // Perform git inspection outside SQLite so no WAL reader connection is held across `git`.
+    let work_tree = match checkpoint_git::resolve_work_tree(Path::new(&cwd), None) {
+        Ok(Some(wt)) => wt,
+        Ok(None) => {
+            return record_dedupe(
+                database,
+                key,
+                now,
+                refuse(
+                    ErrorCode::NotAGitRepository,
+                    "cannot rewind files: the Thread's directory isn't inside a git repository",
+                ),
+            );
+        }
+        Err(error) => {
+            return record_dedupe(database, key, now, refuse(ErrorCode::RewindFailed, &error));
+        }
+    };
+    let safe_others = match checkpoints::check_exclusive_workspace_candidates(
+        own_worktree_id,
+        &other_workspaces,
+        &work_tree,
+        None,
+    ) {
+        Ok(safe) => safe,
+        Err(_) => {
+            return record_dedupe(
+                database,
+                key,
+                now,
+                refuse(
+                    ErrorCode::WorkspaceShared,
+                    "cannot rewind files while another live Thread shares this workspace",
+                ),
+            );
+        }
+    };
+    let Some(target_ref) = target_ref else {
+        return record_dedupe(
+            database,
+            key,
+            now,
+            refuse(
+                ErrorCode::CheckpointUnavailable,
+                "there is no git checkpoint to restore for that item",
+            ),
+        );
+    };
+    match checkpoint_git::ref_commit(&work_tree.top_level, target_ref.as_str(), None) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return record_dedupe(
+                database,
+                key,
+                now,
+                refuse(
+                    ErrorCode::CheckpointUnavailable,
+                    "the checkpoint ref for that item is no longer in git",
+                ),
+            );
+        }
+        Err(error) => {
+            return record_dedupe(database, key, now, refuse(ErrorCode::RewindFailed, &error));
+        }
+    }
 
     let pre_ref = match checkpoint_git::restore_checkpoint(
         &work_tree.top_level,
@@ -244,6 +256,57 @@ fn record_dedupe(
     database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
 }
 
+struct ValidatedRewindTarget {
+    thread: Thread,
+    items: stead_protocol::thread_log::Items,
+    target_pos: usize,
+}
+
+fn validate_rewind_target(
+    connection: &rusqlite::Connection,
+    thread_id: &ThreadId,
+    target_item_id: &ItemId,
+) -> rusqlite::Result<Result<ValidatedRewindTarget, Outcome>> {
+    let Some(thread) = threads::get(connection, thread_id)? else {
+        return Ok(Err(unknown_thread()));
+    };
+    let mapping = harness_sessions::mapping(connection, thread_id)?;
+    if mapping.is_working_visible() || mapping.has_open_requests() {
+        return Ok(Err(refuse(
+            ErrorCode::ThreadWorking,
+            "the Thread is working; interrupt it or wait for it first",
+        )));
+    }
+    let Some((_, items)) = thread_log::snapshot(connection, thread_id)? else {
+        return Ok(Err(unknown_thread()));
+    };
+    let slice = items.as_slice();
+    let Some(target_pos) = slice.iter().position(|item| item.id == *target_item_id) else {
+        return Ok(Err(refuse(
+            ErrorCode::UnknownItem,
+            "there is no such item in the Thread log",
+        )));
+    };
+    let target = &slice[target_pos];
+    if target.rewound_by.is_some() {
+        return Ok(Err(refuse(
+            ErrorCode::InvalidItem,
+            "cannot rewind to a rewound item",
+        )));
+    }
+    if target.scope.is_some() {
+        return Ok(Err(refuse(
+            ErrorCode::InvalidItem,
+            "cannot rewind to a Subagent item",
+        )));
+    }
+    Ok(Ok(ValidatedRewindTarget {
+        thread,
+        items,
+        target_pos,
+    }))
+}
+
 fn apply_conversation_rewind(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -251,39 +314,16 @@ fn apply_conversation_rewind(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let Some(thread) = threads::get(tx, thread_id)? else {
-        return Ok(unknown_thread());
-    };
-    let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if mapping.is_working_visible() || mapping.has_open_requests() {
-        return Ok(refuse(
-            ErrorCode::ThreadWorking,
-            "the Thread is working; interrupt it or wait for it first",
-        ));
-    }
-    let Some((_, items)) = thread_log::snapshot(tx, thread_id)? else {
-        return Ok(unknown_thread());
+    let ValidatedRewindTarget {
+        thread,
+        items,
+        target_pos,
+    } = match validate_rewind_target(tx, thread_id, target_item_id)? {
+        Ok(validated) => validated,
+        Err(refusal) => return Ok(refusal),
     };
     let slice = items.as_slice();
-    let Some(target_pos) = slice.iter().position(|item| item.id == *target_item_id) else {
-        return Ok(refuse(
-            ErrorCode::UnknownItem,
-            "there is no such item in the Thread log",
-        ));
-    };
     let target = &slice[target_pos];
-    if target.rewound_by.is_some() {
-        return Ok(refuse(
-            ErrorCode::InvalidItem,
-            "cannot rewind to a rewound item",
-        ));
-    }
-    if target.scope.is_some() {
-        return Ok(refuse(
-            ErrorCode::InvalidItem,
-            "cannot rewind to a Subagent item",
-        ));
-    }
 
     crate::usage_limits::cancel(tx, thread_id, true, now)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;

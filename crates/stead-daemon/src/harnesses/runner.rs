@@ -853,8 +853,7 @@ impl Runner {
             && (has_non_message_start
                 || (existing_pending.is_none() && snapshots.pending_start.is_none()));
         if need_turn_start {
-            let pin = existing_pending
-                .is_none()
+            let pin = (existing_pending.is_none() && snapshots.pending_start.is_none())
                 .then(|| checkpoint_git::pending_start_ref(&self.thread_id));
             match checkpoint_git::capture_snapshot(
                 &wt.top_level,
@@ -863,6 +862,7 @@ impl Runner {
                 upgrader,
             ) {
                 Ok(Some(snap)) => {
+                    snapshots.turn_start_pinned = pin.is_some();
                     snapshots.turn_start = Some(PendingStart {
                         repo: snap.repo,
                         commit_oid: snap.commit_oid,
@@ -879,56 +879,33 @@ impl Runner {
 
         let need_turn_end = has_turn_finish || (might_end_open_turn && open_cp.is_some());
         if need_turn_end {
-            let pin = checkpoint_git::pending_end_ref(&self.thread_id);
-            match checkpoint_git::capture_snapshot(
-                &wt.top_level,
-                Some(pin.as_str()),
-                "stead turn end checkpoint",
-                upgrader,
-            ) {
-                Ok(Some(end_snap)) => {
-                    let (start_head, start_reflog_count) = open_cp
+            let (start_head, start_reflog_count) = open_cp
+                .as_ref()
+                .map(|cp| (cp.start_head.as_deref(), cp.start_reflog_count))
+                .or_else(|| {
+                    existing_pending
                         .as_ref()
-                        .map(|cp| (cp.start_head.as_deref(), cp.start_reflog_count))
-                        .or_else(|| {
-                            existing_pending
-                                .as_ref()
-                                .map(|p| (p.head_oid.as_deref(), p.reflog_count))
-                        })
-                        .or_else(|| {
-                            snapshots
-                                .turn_start
-                                .as_ref()
-                                .map(|p| (p.head_oid.as_deref(), p.reflog_count))
-                        })
-                        .or_else(|| {
-                            snapshots
-                                .pending_start
-                                .as_ref()
-                                .map(|p| (p.head_oid.as_deref(), p.reflog_count))
-                        })
-                        .unwrap_or((None, end_snap.reflog_count));
-                    let activity = checkpoint_git::detect_turn_activity(
-                        &wt.top_level,
-                        start_head,
-                        start_reflog_count,
-                        end_snap.head_oid.as_deref(),
-                        end_snap.reflog_count,
-                        upgrader,
-                    );
-                    snapshots.turn_end = Some(CapturedEnd {
-                        repo: end_snap.repo,
-                        commit_oid: end_snap.commit_oid,
-                        head_oid: end_snap.head_oid,
-                        pulled: activity.pulled,
-                        merged: activity.merged,
-                    });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(thread_id = %self.thread_id, %error, "cannot capture Turn end checkpoint");
-                }
-            }
+                        .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                })
+                .or_else(|| {
+                    snapshots
+                        .turn_start
+                        .as_ref()
+                        .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                })
+                .or_else(|| {
+                    snapshots
+                        .pending_start
+                        .as_ref()
+                        .map(|p| (p.head_oid.as_deref(), p.reflog_count))
+                })
+                .unwrap_or((None, u64::MAX));
+            snapshots.turn_end = self.capture_turn_end_snapshot(
+                &wt.top_level,
+                start_head,
+                start_reflog_count,
+                upgrader,
+            );
         }
         snapshots
     }
@@ -958,33 +935,60 @@ impl Runner {
         let Ok(Some(wt)) = checkpoint_git::resolve_work_tree(Path::new(&cwd), upgrader) else {
             return CheckpointSnapshots::default();
         };
+        CheckpointSnapshots {
+            turn_end: self.capture_turn_end_snapshot(
+                &wt.top_level,
+                cp.start_head.as_deref(),
+                cp.start_reflog_count,
+                upgrader,
+            ),
+            ..CheckpointSnapshots::default()
+        }
+    }
+
+    /// Captures a pinned `pending-end` snapshot and classifies pull/merge activity against the
+    /// Turn's start head and reflog count.
+    fn capture_turn_end_snapshot(
+        &self,
+        work_tree: &Path,
+        start_head: Option<&str>,
+        start_reflog_count: u64,
+        upgrader: Option<&crate::upgrade::Upgrader>,
+    ) -> Option<CapturedEnd> {
         let pin = checkpoint_git::pending_end_ref(&self.thread_id);
-        let Ok(Some(end_snap)) = checkpoint_git::capture_snapshot(
-            &wt.top_level,
+        let end_snap = match checkpoint_git::capture_snapshot(
+            work_tree,
             Some(pin.as_str()),
             "stead turn end checkpoint",
             upgrader,
-        ) else {
-            return CheckpointSnapshots::default();
+        ) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(thread_id = %self.thread_id, %error, "cannot capture Turn end checkpoint");
+                return None;
+            }
+        };
+        let baseline_reflog = if start_reflog_count == u64::MAX {
+            end_snap.reflog_count
+        } else {
+            start_reflog_count
         };
         let activity = checkpoint_git::detect_turn_activity(
-            &wt.top_level,
-            cp.start_head.as_deref(),
-            cp.start_reflog_count,
+            work_tree,
+            start_head,
+            baseline_reflog,
             end_snap.head_oid.as_deref(),
             end_snap.reflog_count,
             upgrader,
         );
-        CheckpointSnapshots {
-            turn_end: Some(CapturedEnd {
-                repo: end_snap.repo,
-                commit_oid: end_snap.commit_oid,
-                head_oid: end_snap.head_oid,
-                pulled: activity.pulled,
-                merged: activity.merged,
-            }),
-            ..CheckpointSnapshots::default()
-        }
+        Some(CapturedEnd {
+            repo: end_snap.repo,
+            commit_oid: end_snap.commit_oid,
+            head_oid: end_snap.head_oid,
+            pulled: activity.pulled,
+            merged: activity.merged,
+        })
     }
 
     /// Writes committed checkpoint refs to git before `database.publish` notifies subscribers.

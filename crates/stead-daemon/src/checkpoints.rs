@@ -63,80 +63,54 @@ pub fn cleanup_thread_refs(
     thread_id: &ThreadId,
     upgrader: Option<&Upgrader>,
 ) -> Result<CleanupReport, String> {
-    let (live_refs, rows_by_owner_repo, all_repos) = database
+    let (live_refs, owners, rows_by_owner_repo, pending_by_owner, all_repos) = database
         .read(|connection| {
             let live_refs = db_checkpoints::live_referenced_refs(connection, Some(thread_id))?;
             let mut owners = db_checkpoints::deleted_threads(connection)?;
             owners.insert(thread_id.clone());
 
             let mut grouped: BTreeMap<(ThreadId, String), Vec<StoredCheckpoint>> = BTreeMap::new();
-            let mut all_repos: BTreeSet<String> = BTreeSet::new();
+            let mut pending_by_owner: BTreeMap<ThreadId, String> = BTreeMap::new();
             for owner in &owners {
                 for row in db_checkpoints::of_thread(connection, owner)? {
-                    all_repos.insert(row.repo.clone());
                     grouped
                         .entry((owner.clone(), row.repo.clone()))
                         .or_default()
                         .push(row);
                 }
+                if let Some(pending) = db_checkpoints::pending_start(connection, owner)? {
+                    pending_by_owner.insert(owner.clone(), pending.repo);
+                }
             }
-            // Also include repos referenced by live Threads' checkpoints so a deleted Fork that
-            // only wrote a `pre-rewind` ref (and never owned any Turn checkpoints) still cleans it.
-            let mut stmt = connection.prepare_cached("SELECT DISTINCT repo FROM checkpoints")?;
-            for repo in stmt.query_map([], |row| row.get::<_, String>(0))? {
-                all_repos.insert(repo?);
-            }
-            Ok((live_refs, grouped, all_repos))
+            let all_repos = db_checkpoints::repos(connection)?;
+            Ok((live_refs, owners, grouped, pending_by_owner, all_repos))
         })
         .map_err(|error| format!("cannot read checkpoints for cleanup: {error}"))?;
 
     let mut report = CleanupReport::default();
     let mut rows_to_delete: Vec<(ThreadId, TurnId)> = Vec::new();
+    let mut pending_to_delete: Vec<ThreadId> = Vec::new();
     let mut visited_prefixes: BTreeSet<(ThreadId, String)> = BTreeSet::new();
 
     for ((owner_id, repo), rows) in rows_by_owner_repo {
         visited_prefixes.insert((owner_id.clone(), repo.clone()));
-        let repo_path = Path::new(&repo);
-        let mut candidate_refs: BTreeSet<String> = BTreeSet::new();
+        let mut extra_refs: BTreeSet<String> = BTreeSet::new();
         for row in &rows {
-            candidate_refs.insert(row.start_ref.as_str().to_owned());
+            extra_refs.insert(row.start_ref.as_str().to_owned());
             if let Some(end) = &row.end_ref {
-                candidate_refs.insert(end.as_str().to_owned());
+                extra_refs.insert(end.as_str().to_owned());
             }
         }
-        let repo_exists = repo_path.is_dir();
-        if repo_exists {
-            let prefix = git::thread_ref_prefix(&owner_id);
-            match git::list_refs(repo_path, &prefix, upgrader) {
-                Ok(existing) => candidate_refs.extend(existing),
-                Err(error) => {
-                    tracing::warn!(%owner_id, %repo, %error, "cannot list checkpoint refs for cleanup");
-                    continue;
-                }
-            }
+        if !sweep_thread_prefix(
+            Path::new(&repo),
+            &owner_id,
+            extra_refs,
+            &live_refs,
+            upgrader,
+            &mut report,
+        ) {
+            continue;
         }
-
-        let mut delete_ops = Vec::new();
-        let mut to_delete_names = Vec::new();
-        for ref_name in candidate_refs {
-            if live_refs.contains(&ref_name) {
-                report.retained_refs.insert(ref_name);
-            } else {
-                to_delete_names.push(ref_name.clone());
-                delete_ops.push(RefOp::Delete { ref_name });
-            }
-        }
-
-        if repo_exists && !delete_ops.is_empty() {
-            if let Err(error) = git::apply_ref_ops(repo_path, &delete_ops, upgrader) {
-                tracing::warn!(%owner_id, %repo, %error, "cannot delete checkpoint refs");
-                continue;
-            }
-            for name in to_delete_names {
-                report.deleted_refs.insert(name);
-            }
-        }
-
         for row in rows {
             let start_kept = live_refs.contains(row.start_ref.as_str());
             let end_kept = row
@@ -149,40 +123,46 @@ pub fn cleanup_thread_refs(
         }
     }
 
-    // Sweep any leftover `refs/stead/checkpoints/<thread_id>/*` (such as a Fork's `pre-rewind` or
-    // `pending-start` ref) in known repositories where `thread_id` had no rows of its own.
-    let prefix = git::thread_ref_prefix(thread_id);
-    for repo in all_repos {
-        if visited_prefixes.contains(&(thread_id.clone(), repo.clone())) {
-            continue;
+    // Sweep any leftover `refs/stead/checkpoints/<owner>/*` (such as a Thread deleted before
+    // `TurnStarted` with only `pending-start`, or a Fork that only wrote `pre-rewind`).
+    for (owner_id, repo) in pending_by_owner {
+        if !visited_prefixes.insert((owner_id.clone(), repo.clone()))
+            || sweep_thread_prefix(
+                Path::new(&repo),
+                &owner_id,
+                BTreeSet::new(),
+                &live_refs,
+                upgrader,
+                &mut report,
+            )
+        {
+            pending_to_delete.push(owner_id);
         }
-        let repo_path = Path::new(&repo);
-        if !repo_path.is_dir() {
-            continue;
-        }
-        let Ok(existing) = git::list_refs(repo_path, &prefix, upgrader) else {
-            continue;
-        };
-        let mut delete_ops = Vec::new();
-        let mut names = Vec::new();
-        for ref_name in existing {
-            if live_refs.contains(&ref_name) {
-                report.retained_refs.insert(ref_name);
-            } else {
-                names.push(ref_name.clone());
-                delete_ops.push(RefOp::Delete { ref_name });
+    }
+    for owner_id in &owners {
+        for repo in &all_repos {
+            if !visited_prefixes.insert((owner_id.clone(), repo.clone())) {
+                continue;
             }
-        }
-        if !delete_ops.is_empty() && git::apply_ref_ops(repo_path, &delete_ops, upgrader).is_ok() {
-            report.deleted_refs.extend(names);
+            sweep_thread_prefix(
+                Path::new(repo),
+                owner_id,
+                BTreeSet::new(),
+                &live_refs,
+                upgrader,
+                &mut report,
+            );
         }
     }
 
-    if !rows_to_delete.is_empty() {
+    if !rows_to_delete.is_empty() || !pending_to_delete.is_empty() {
         database
             .write(move |tx| {
                 for (owner_id, turn_id) in &rows_to_delete {
                     db_checkpoints::delete_row(tx, owner_id, turn_id)?;
+                }
+                for owner_id in &pending_to_delete {
+                    db_checkpoints::delete_pending(tx, owner_id)?;
                 }
                 Ok(())
             })
@@ -190,6 +170,50 @@ pub fn cleanup_thread_refs(
     }
 
     Ok(report)
+}
+
+/// Sweeps `refs/stead/checkpoints/<owner_id>/*` (plus `extra_refs`) in `repo_path`, deleting
+/// unreferenced refs and recording retained/deleted refs into `report`. Returns `false` if git
+/// failed on an existing repository so callers leave metadata rows intact for retry.
+fn sweep_thread_prefix(
+    repo_path: &Path,
+    owner_id: &ThreadId,
+    mut candidate_refs: BTreeSet<String>,
+    live_refs: &BTreeSet<String>,
+    upgrader: Option<&Upgrader>,
+    report: &mut CleanupReport,
+) -> bool {
+    let repo_exists = repo_path.is_dir();
+    if repo_exists {
+        let prefix = git::thread_ref_prefix(owner_id);
+        match git::list_refs(repo_path, &prefix, upgrader) {
+            Ok(existing) => candidate_refs.extend(existing),
+            Err(error) => {
+                tracing::warn!(%owner_id, repo = %repo_path.display(), %error, "cannot list checkpoint refs for cleanup");
+                return false;
+            }
+        }
+    }
+
+    let mut delete_ops = Vec::new();
+    let mut to_delete_names = Vec::new();
+    for ref_name in candidate_refs {
+        if live_refs.contains(&ref_name) {
+            report.retained_refs.insert(ref_name);
+        } else {
+            to_delete_names.push(ref_name.clone());
+            delete_ops.push(RefOp::Delete { ref_name });
+        }
+    }
+
+    if repo_exists && !delete_ops.is_empty() {
+        if let Err(error) = git::apply_ref_ops(repo_path, &delete_ops, upgrader) {
+            tracing::warn!(%owner_id, repo = %repo_path.display(), %error, "cannot delete checkpoint refs");
+            return false;
+        }
+        report.deleted_refs.extend(to_delete_names);
+    }
+    true
 }
 
 /// Ensures any checkpoint rows committed before a crash have their hidden git refs written.
@@ -264,15 +288,25 @@ pub fn resolve_rewind_checkpoint(
         };
     }
 
-    // Non-Turn item: prefer the most recent kept Turn before `target_pos` (`end` checkpoint).
+    // Non-Turn item: walk back to the most recent kept Turn item before `target_pos`. If only its
+    // `TurnStarted`/`UserMessage` survived (e.g. after an earlier rewind to `UserMessage`), restore
+    // `start`; otherwise restore `end`.
     for item in items[..target_pos].iter().rev() {
         if item.rewound_by.is_some() || item.scope.is_some() {
             continue;
         }
-        if let Some(turn_id) = &item.turn_id
-            && let Some(end) = turn_end_ref(connection, thread_id, items, turn_id)?
-        {
-            return Ok(Some(end));
+        if let Some(turn_id) = &item.turn_id {
+            let checkpoint = if matches!(
+                item.kind,
+                ItemKind::UserMessage { .. } | ItemKind::TurnStarted { .. }
+            ) {
+                turn_start_ref(connection, thread_id, items, turn_id)?
+            } else {
+                turn_end_ref(connection, thread_id, items, turn_id)?
+            };
+            if let Some(found) = checkpoint {
+                return Ok(Some(found));
+            }
         }
     }
 
@@ -326,52 +360,46 @@ fn find_turn_diff_item(items: &[Item], turn_id: &TurnId) -> Option<(CheckpointRe
     })
 }
 
-/// Checks whether any other live (non-archived) Thread shares the same git working tree as
-/// `thread_id`, returning `Err(conflicting_thread_id)` if one does, or `Ok(checked_safe_ids)`
-/// listing every live Thread verified not to share the working tree (for TOCTOU re-checking inside
-/// the commit transaction without spawning git).
-pub fn check_exclusive_workspace(
-    connection: &Connection,
-    thread_id: &ThreadId,
+/// Checks whether any other live (non-archived) Thread in `others` shares the same git working
+/// tree as `work_tree` (run outside SQLite so no database reader is held across `git` spawns).
+///
+/// Returns `Err(conflicting_thread_id)` when another live Thread shares the working tree, or
+/// `Ok(checked_safe_ids)` listing every live Thread verified not to share it.
+pub fn check_exclusive_workspace_candidates(
+    own_worktree_id: Option<i64>,
+    others: &[(ThreadId, String, Option<i64>)],
     work_tree: &WorkTree,
     upgrader: Option<&Upgrader>,
-) -> rusqlite::Result<Result<BTreeSet<ThreadId>, ThreadId>> {
-    let own_worktree_id = db_threads::worktree_id(connection, thread_id)?;
-    let others = db_threads::live_other_workspaces(connection, thread_id)?;
+) -> Result<BTreeSet<ThreadId>, ThreadId> {
     let mut safe = BTreeSet::new();
     for (other_id, other_cwd, other_wt_id) in others {
-        if own_worktree_id.is_some() && other_wt_id == own_worktree_id {
-            return Ok(Err(other_id));
+        if own_worktree_id.is_some() && *other_wt_id == own_worktree_id {
+            return Err(other_id.clone());
         }
-        let other_path =
-            std::fs::canonicalize(&other_cwd).unwrap_or_else(|_| PathBuf::from(&other_cwd));
+        let (other_path, existing_dir) = canonicalize_existing_prefix(Path::new(other_cwd));
         if other_path == work_tree.top_level {
-            return Ok(Err(other_id));
+            return Err(other_id.clone());
         }
-        if other_path.starts_with(&work_tree.top_level)
-            && let Ok(Some(other_wt)) = git::resolve_work_tree(&other_path, upgrader)
-            && other_wt.top_level == work_tree.top_level
-        {
-            return Ok(Err(other_id));
+        if other_path.starts_with(&work_tree.top_level) {
+            let shared = match existing_dir {
+                Some(dir) => match git::resolve_work_tree(&dir, upgrader) {
+                    Ok(Some(other_wt)) => other_wt.top_level == work_tree.top_level,
+                    // Fail closed if git cannot prove `dir` belongs to a different nested worktree.
+                    Ok(None) | Err(_) => true,
+                },
+                None => true,
+            };
+            if shared {
+                return Err(other_id.clone());
+            }
         }
-        safe.insert(other_id);
+        safe.insert(other_id.clone());
     }
-    Ok(Ok(safe))
-}
-
-/// Checks whether any other live (non-archived) Thread shares the same git working tree as
-/// `thread_id`, returning the first conflicting Thread's id if one does.
-pub fn find_sharing_live_thread(
-    connection: &Connection,
-    thread_id: &ThreadId,
-    work_tree: &WorkTree,
-    upgrader: Option<&Upgrader>,
-) -> rusqlite::Result<Option<ThreadId>> {
-    Ok(check_exclusive_workspace(connection, thread_id, work_tree, upgrader)?.err())
+    Ok(safe)
 }
 
 /// Fast, non-git re-check run inside the commit transaction of file Rewind to catch any live
-/// Thread created or unarchived in the same workspace since [`check_exclusive_workspace`].
+/// Thread created or unarchived in the same workspace since [`check_exclusive_workspace_candidates`].
 pub(crate) fn has_new_workspace_sharer(
     connection: &Connection,
     thread_id: &ThreadId,
@@ -388,13 +416,44 @@ pub(crate) fn has_new_workspace_sharer(
         if previously_safe.contains(&other_id) {
             continue;
         }
-        let other_path =
-            std::fs::canonicalize(&other_cwd).unwrap_or_else(|_| PathBuf::from(&other_cwd));
+        let (other_path, _) = canonicalize_existing_prefix(Path::new(&other_cwd));
         if other_path == work_tree.top_level || other_path.starts_with(&work_tree.top_level) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Canonicalizes `path` (or its nearest existing ancestor when `path` is a deleted subdirectory,
+/// rejoining the non-existent tail) and returns `(normalized_path, nearest_existing_dir)`.
+fn canonicalize_existing_prefix(path: &Path) -> (PathBuf, Option<PathBuf>) {
+    let mut missing_tail = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(current) {
+            let existing_dir = if canon.is_dir() {
+                Some(canon.clone())
+            } else {
+                canon.parent().map(Path::to_path_buf)
+            };
+            let mut normalized = canon;
+            for part in missing_tail.into_iter().rev() {
+                normalized.push(part);
+            }
+            return (normalized, existing_dir);
+        }
+        let Some(name) = current.file_name() else {
+            return (path.to_path_buf(), None);
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return (path.to_path_buf(), None);
+        };
+        if parent.as_os_str().is_empty() {
+            return (path.to_path_buf(), None);
+        }
+        current = parent;
+    }
 }
 
 /// Answers a `thread_diff` request across all four ranges (`Turn`, `Thread`, `Uncommitted`,
@@ -647,20 +706,45 @@ fn answer_whole_thread_diff(
     }
 }
 
+/// Returns kept Turns' `(turn_id, start_ref, end_ref)` in chronological order.
+///
+/// A Turn's `TurnDiff` counts as kept either when the `TurnDiff` item itself has not been rewound,
+/// or when a Rewind landed on a later item inside that Turn (such as `AssistantMessage`) so the
+/// Turn's post-prompt work is still kept and its `end` checkpoint represents its workspace state.
 fn collect_kept_turn_diffs(items: &[Item]) -> Vec<(TurnId, CheckpointRef, CheckpointRef)> {
+    let mut turns_with_kept_work: BTreeSet<&TurnId> = BTreeSet::new();
+    for item in items {
+        if item.rewound_by.is_some() || item.scope.is_some() {
+            continue;
+        }
+        if let Some(turn_id) = &item.turn_id
+            && !matches!(
+                item.kind,
+                ItemKind::TurnStarted { .. } | ItemKind::UserMessage { .. }
+            )
+        {
+            turns_with_kept_work.insert(turn_id);
+        }
+    }
+
+    let mut seen: BTreeSet<&TurnId> = BTreeSet::new();
     items
         .iter()
         .filter_map(|item| {
-            if item.rewound_by.is_some() || item.scope.is_some() {
+            if item.scope.is_some() {
                 return None;
             }
             let turn_id = item.turn_id.as_ref()?;
-            match &item.kind {
-                ItemKind::TurnDiff { start_ref, end_ref } => {
-                    Some((turn_id.clone(), start_ref.clone(), end_ref.clone()))
-                }
-                _ => None,
+            let ItemKind::TurnDiff { start_ref, end_ref } = &item.kind else {
+                return None;
+            };
+            if item.rewound_by.is_some() && !turns_with_kept_work.contains(turn_id) {
+                return None;
             }
+            if !seen.insert(turn_id) {
+                return None;
+            }
+            Some((turn_id.clone(), start_ref.clone(), end_ref.clone()))
         })
         .collect()
 }

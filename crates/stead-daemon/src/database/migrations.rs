@@ -674,8 +674,10 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX checkpoints_by_refs ON checkpoints (start_ref, end_ref);
 
     -- Pre-prompt workspace snapshot waiting to be promoted once `TurnStarted` assigns a Turn id.
+    -- Carries no foreign key on `threads(id)` so deleting a Thread before `TurnStarted` still
+    -- leaves its repository path available for post-commit cleanup of `pending-start`.
     CREATE TABLE pending_checkpoints (
-        thread_id TEXT PRIMARY KEY REFERENCES threads (id),
+        thread_id TEXT PRIMARY KEY,
         repo TEXT NOT NULL,
         commit_oid TEXT NOT NULL,
         head_oid TEXT,

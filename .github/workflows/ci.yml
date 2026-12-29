@@ -87,8 +87,6 @@ jobs:
             crates/stead-daemon/src/checkpoints
             crates/stead-daemon/src/checkpoints.rs
             crates/stead-daemon/src/connections
-            crates/stead-daemon/src/checkpoints
-            crates/stead-daemon/src/checkpoints.rs
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database.rs
             crates/stead-daemon/src/database/identity.rs
