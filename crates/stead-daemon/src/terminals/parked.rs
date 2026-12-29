@@ -95,6 +95,8 @@ impl ParkedViews {
                 let _ = reply.send(self.resync(conn, old_view, renewed));
             }
             RunnerCommand::Detach { conn, view } => self.detach(conn, view),
+            #[cfg(feature = "test-support")]
+            RunnerCommand::Sync { .. } => {}
             RunnerCommand::ConnectionClosed { conn } => self.connection_closed(conn),
             RunnerCommand::Input { .. }
             | RunnerCommand::SetPalette(_)

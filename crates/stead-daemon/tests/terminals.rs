@@ -260,6 +260,27 @@ impl ViewMirror {
     }
 }
 
+fn wait_for_unsubscribed(client: &Client, sub: SubscriptionId) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = client
+            .events()
+            .recv_timeout(left)
+            .expect("timed out waiting for Unsubscribed");
+        match event {
+            ClientEvent::Unsubscribed { subscription_id } if subscription_id == sub => return,
+            ClientEvent::UnsubscribeFailed {
+                subscription_id,
+                error,
+            } if subscription_id == sub => {
+                panic!("unsubscribe failed for {subscription_id:?}: {error:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
 fn wait_for_file(dir: &Path, name: &str) -> String {
     let path = dir.join(name);
     wait_for(&format!("file {name}"), || {
@@ -1348,7 +1369,11 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
 
     // Detach the View: stays alive for 9 minutes, then ends at 10 minutes with IdleTimeout.
     client.unsubscribe(view.sub);
-    thread::sleep(Duration::from_millis(100));
+    wait_for_unsubscribed(&client, view.sub);
+    assert!(
+        steady.terminals().sync_runner(&popup.id),
+        "popup runner must handle detach"
+    );
     home.advance_clock(Duration::from_secs(9 * 60));
     thread::sleep(Duration::from_millis(150));
     assert!(

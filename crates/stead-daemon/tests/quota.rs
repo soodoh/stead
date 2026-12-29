@@ -931,3 +931,105 @@ fn harness_quota_tracks_per_window_staleness_and_clears_fallback_usage_limit() {
     .unwrap();
     assert_eq!(only_seven_day.windows[0].used, 10.0);
 }
+
+#[test]
+fn agy_usage_probe_does_not_inherit_multiplexer_environment_variables() {
+    let mut scratch = common::process::Scratch::new();
+    let agy_home = scratch.root.join("agy-work-home");
+    let seen = scratch.root.join("agy-probe-env");
+    let response_file = scratch.root.join("agy-usage-response.json");
+    let response = json!({
+        "status": "success",
+        "command": {
+            "status": "success",
+            "data": {
+                "groups": [
+                    {
+                        "id": "gemini",
+                        "name": "Gemini",
+                        "buckets": [
+                            {
+                                "id": "5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.75,
+                                "reset_time": "2026-12-28T20:00:00Z"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    fs::write(&response_file, response.to_string()).unwrap();
+
+    let agy = scratch.bin().join("agy");
+    write_script(
+        &agy,
+        &format!(
+            "printf 'TMUX=%s\\nTMUX_PANE=%s\\nZELLIJ=%s\\nZELLIJ_SESSION_NAME=%s\\nZELLIJ_PANE_ID=%s\\nHERDR_ENV=%s\\nHERDR_PANE_ID=%s\\nHERDR_SOCKET_PATH=%s\\nSTY=%s\\n' \
+             \"${{TMUX-unset}}\" \"${{TMUX_PANE-unset}}\" \"${{ZELLIJ-unset}}\" \
+             \"${{ZELLIJ_SESSION_NAME-unset}}\" \"${{ZELLIJ_PANE_ID-unset}}\" \
+             \"${{HERDR_ENV-unset}}\" \"${{HERDR_PANE_ID-unset}}\" \
+             \"${{HERDR_SOCKET_PATH-unset}}\" \"${{STY-unset}}\" > '{}'\n\
+             cat '{}'",
+            seen.display(),
+            response_file.display()
+        ),
+    );
+
+    let config_dir = scratch.home().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("steady.toml"),
+        format!(
+            r#"
+[profiles.agy-work]
+harness = "agy"
+home = "{agy_home}"
+auth_method = "personal"
+usage.account = "google-work"
+
+[profiles.agy]
+enabled = false
+"#,
+            agy_home = agy_home.display(),
+        ),
+    )
+    .unwrap();
+
+    let child = scratch
+        .steady(&["serve"])
+        .env("TMUX", "/tmp/tmux-1000/default,123,0")
+        .env("TMUX_PANE", "%1")
+        .env("ZELLIJ", "0")
+        .env("ZELLIJ_SESSION_NAME", "main")
+        .env("ZELLIJ_PANE_ID", "7")
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-1")
+        .env("HERDR_SOCKET_PATH", "/tmp/herdr.sock")
+        .env("STY", "12345.pts-0.host")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn steady serve");
+    scratch.serve = Some(child);
+    scratch.wait_until_accepting();
+
+    let client = scratch.connect();
+    let index_sub = client.subscribe_environment_index();
+    let record = wait_for_quota(
+        &client,
+        index_sub,
+        "google-work",
+        "agy usage probe quota",
+        |rec| rec.is_some_and(|r| !r.stale && r.source == QuotaSource::AgyUsage),
+    )
+    .unwrap();
+    assert_eq!(record.windows[0].name, "Gemini (5h)");
+    assert_eq!(record.windows[0].used, 25.0);
+
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        "TMUX=unset\nTMUX_PANE=unset\nZELLIJ=unset\nZELLIJ_SESSION_NAME=unset\nZELLIJ_PANE_ID=unset\nHERDR_ENV=unset\nHERDR_PANE_ID=unset\nHERDR_SOCKET_PATH=unset\nSTY=unset\n"
+    );
+}
