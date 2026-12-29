@@ -124,6 +124,9 @@ pub struct MappingState {
     /// Whether the Thread is waiting for a usage-limit reset.
     #[serde(skip_serializing_if = "is_false")]
     usage_limited: bool,
+    /// Whether the currently running non-probe Turn itself hit a usage limit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    turn_usage_limited: bool,
     /// In-flight tentative probe from a durable `Resume at reset` timer or retry.
     #[serde(skip_serializing_if = "Option::is_none")]
     scheduled_resume: Option<ScheduledResumeProbe>,
@@ -890,12 +893,14 @@ impl MappingState {
     /// `waiting_for_reset` state.
     pub fn clear_sticky_state(&mut self) {
         self.usage_limited = false;
+        self.turn_usage_limited = false;
         self.last_turn_interrupted = false;
     }
 
     /// Clears `usage_limited` (for example on a profile switch out of `waiting_for_reset`).
     pub fn clear_usage_limit(&mut self) {
         self.usage_limited = false;
+        self.turn_usage_limited = false;
     }
 
     /// Arms a silent tentative probe for a durable `Resume at reset` timer (or retry).
@@ -1413,7 +1418,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     return;
                 }
                 let mut outcome = self.outcome(outcome);
-                if self.state.usage_limited {
+                if self.state.turn_usage_limited {
                     outcome = log::TurnOutcome::Failed;
                 }
                 // A request this Turn didn't use may still stop the one that is due.
@@ -1734,6 +1739,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     }
                 } else if updates_thread {
                     self.state.usage_limited = true;
+                    self.state.turn_usage_limited = self.state.turn_id.is_some();
                 }
                 self.updates.usage_limit = Some(update);
             }
@@ -2245,6 +2251,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     }
 
     fn start_turn(&mut self, cause: TurnCause) {
+        self.state.turn_usage_limited = false;
         if !matches!(cause, TurnCause::BackgroundWork { .. })
             && let Some(probe) = &mut self.state.scheduled_resume
         {
@@ -2342,6 +2349,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.turn_id = None;
         self.state.turn_cause = None;
         self.state.is_stead_turn = false;
+        self.state.turn_usage_limited = false;
         self.state.interrupt_requested = false;
     }
 
@@ -2418,6 +2426,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.turn_id = None;
         self.state.turn_cause = None;
         self.state.is_stead_turn = false;
+        self.state.turn_usage_limited = false;
         self.state.live = LiveItems::default();
         self.state.last_turn_interrupted = matches!(outcome, log::TurnOutcome::Interrupted { .. });
         if self.state.has_uncancelled_scheduled_resume() {
@@ -2446,6 +2455,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.turn_id = None;
         self.state.turn_cause = None;
         self.state.is_stead_turn = false;
+        self.state.turn_usage_limited = false;
         self.state.live = LiveItems::default();
         self.state.last_turn_interrupted = matches!(outcome, log::TurnOutcome::Interrupted { .. });
     }
@@ -2519,6 +2529,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             self.state.usage_limited = true;
             self.state.scheduled_resume = Some(probe);
         }
+        self.state.turn_usage_limited = false;
         self.state.turn_due = !self.state.accepted.is_empty();
         self.state.interrupt_requested &= self.state.turn_due;
         self.state.stopping = false;

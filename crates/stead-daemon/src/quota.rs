@@ -250,8 +250,8 @@ impl State {
                 *prev_key != key || now < *last || after(*last, agy_interval) <= now
             });
             if due {
-                self.poll_agy_account(account, &chosen, agy_interval, now);
-                self.agy_polled.insert(account.clone(), (key, now));
+                let completed_at = self.poll_agy_account(account, &chosen, agy_interval);
+                self.agy_polled.insert(account.clone(), (key, completed_at));
             }
         }
 
@@ -273,8 +273,9 @@ impl State {
                     *prev_key != key || now < *last || after(*last, interval) <= now
                 });
             if due {
-                self.poll_http_source(source_id, source, interval, now);
-                self.http_polled.insert(source_id.clone(), (key, now));
+                let completed_at = self.poll_http_source(source_id, source, interval);
+                self.http_polled
+                    .insert(source_id.clone(), (key, completed_at));
             }
         }
 
@@ -324,8 +325,7 @@ impl State {
         account: &str,
         profile: &HarnessProfile,
         interval: Duration,
-        polled_at: Timestamp,
-    ) {
+    ) -> Timestamp {
         let profiles = self.context.profiles.current();
         let mut launch = match profiles.resolve(profile) {
             Ok(launch) => launch,
@@ -335,7 +335,7 @@ impl State {
                     %error,
                     "cannot resolve agy profile for usage probe"
                 );
-                return;
+                return (self.context.clock)();
             }
         };
         launch.extra_args.clear();
@@ -354,7 +354,7 @@ impl State {
                     %reason,
                     "agy usage probe unsupported for profile"
                 );
-                let now = (self.context.clock)();
+                let completed_at = (self.context.clock)();
                 let account = account.to_owned();
                 let current_profiles = self.context.profiles.current();
                 if let Err(error) = self.context.database.write(move |tx| {
@@ -363,12 +363,12 @@ impl State {
                         &account,
                         &QuotaSource::AgyUsage,
                         &current_profiles,
-                        now,
+                        completed_at,
                     )
                 }) {
                     tracing::error!(%error, "cannot clear unsupported agy usage quota");
                 }
-                return;
+                return completed_at;
             }
             Err(error) => {
                 tracing::warn!(
@@ -376,7 +376,7 @@ impl State {
                     %error,
                     "cannot prepare agy usage probe"
                 );
-                return;
+                return (self.context.clock)();
             }
         };
         if !spec.home_files.is_empty() {
@@ -385,7 +385,7 @@ impl State {
                     profile = %profile.slug,
                     "agy usage probe requested home_files without a home_dir"
                 );
-                return;
+                return (self.context.clock)();
             };
             if let Err(error) = write_home_files(dir, &spec.home_files) {
                 tracing::warn!(
@@ -393,7 +393,7 @@ impl State {
                     %error,
                     "cannot write agy home files before usage probe"
                 );
-                return;
+                return (self.context.clock)();
             }
         }
         let mut command = Command::new(&spec.binary);
@@ -422,7 +422,7 @@ impl State {
                 if !self.is_stopping.load(Ordering::SeqCst) {
                     tracing::warn!(profile = %profile.slug, %error, "agy usage probe failed");
                 }
-                return;
+                return (self.context.clock)();
             }
         };
         let windows = match adapter.parse_probe(ProbeKind::Usage, &stdout) {
@@ -436,7 +436,7 @@ impl State {
                     report = ?other,
                     "agy usage probe returned unexpected report"
                 );
-                return;
+                return (self.context.clock)();
             }
             Err(error) => {
                 tracing::warn!(
@@ -444,28 +444,28 @@ impl State {
                     %error,
                     "cannot parse agy usage probe output"
                 );
-                return;
+                return (self.context.clock)();
             }
         };
         if self.is_stopping.load(Ordering::SeqCst) {
-            return;
+            return (self.context.clock)();
         }
+        let completed_at = (self.context.clock)();
         let stale_after_secs = interval.as_secs().max(1).saturating_mul(2);
         let reading = QuotaReading {
             account: account.to_owned(),
             source: QuotaSource::AgyUsage,
             windows,
-            updated_at: polled_at,
+            updated_at: completed_at,
             stale_after_secs,
         };
         let current_profiles = self.context.profiles.current();
-        if let Err(error) = self
-            .context
-            .database
-            .write(move |tx| db_quota::replace_reading(tx, &reading, &current_profiles, polled_at))
-        {
+        if let Err(error) = self.context.database.write(move |tx| {
+            db_quota::replace_reading(tx, &reading, &current_profiles, completed_at)
+        }) {
             tracing::error!(%error, account, "cannot record agy usage quota");
         }
+        completed_at
     }
 
     fn poll_http_source(
@@ -473,8 +473,7 @@ impl State {
         source_id: &str,
         source: &UsageSource,
         interval: Duration,
-        polled_at: Timestamp,
-    ) {
+    ) -> Timestamp {
         let secrets = self.context.profiles.files.secrets();
         let mut resolved_headers = Vec::with_capacity(source.headers.len());
         for (name, value) in &source.headers {
@@ -487,7 +486,7 @@ impl State {
                         %error,
                         "cannot resolve usage HTTP source header"
                     );
-                    return;
+                    return (self.context.clock)();
                 }
             }
         }
@@ -506,7 +505,7 @@ impl State {
                         "usage HTTP source request failed"
                     );
                 }
-                return;
+                return (self.context.clock)();
             }
         };
         let status = response.status().as_u16();
@@ -517,7 +516,7 @@ impl State {
                 status,
                 "usage HTTP source returned non-2xx status"
             );
-            return;
+            return (self.context.clock)();
         }
         let mut body = Vec::new();
         let read_result = response
@@ -527,25 +526,26 @@ impl State {
             .read_to_end(&mut body);
         if let Err(error) = read_result {
             tracing::warn!(source = source_id, %error, "cannot read usage HTTP source body");
-            return;
+            return (self.context.clock)();
         }
         if body.len() as u64 > MAX_HTTP_BODY_BYTES {
             tracing::warn!(
                 source = source_id,
                 "usage HTTP source body exceeded 1 MiB limit"
             );
-            return;
+            return (self.context.clock)();
         }
         let accounts = match parse_http_payload(&body) {
             Ok(accounts) => accounts,
             Err(error) => {
                 tracing::warn!(source = source_id, %error, "invalid usage HTTP source payload");
-                return;
+                return (self.context.clock)();
             }
         };
         if self.is_stopping.load(Ordering::SeqCst) {
-            return;
+            return (self.context.clock)();
         }
+        let completed_at = (self.context.clock)();
         let stale_after_secs = interval.as_secs().max(1).saturating_mul(2);
         let source_id = source_id.to_owned();
         let current_profiles = self.context.profiles.current();
@@ -554,14 +554,15 @@ impl State {
                 tx,
                 &source_id,
                 accounts,
-                polled_at,
+                completed_at,
                 stale_after_secs,
                 &current_profiles,
-                polled_at,
+                completed_at,
             )
         }) {
             tracing::error!(%error, "cannot record HTTP source quota");
         }
+        completed_at
     }
 }
 
@@ -732,5 +733,397 @@ mod tests {
         ] {
             assert!(parse_http_payload(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_unix_millis(secs * 1_000).unwrap()
+    }
+
+    fn make_state(
+        dir: &std::path::Path,
+        settings_toml: &str,
+        clock_secs: Arc<std::sync::atomic::AtomicI64>,
+        agy_usage_interval: Duration,
+        extra_path: Option<PathBuf>,
+    ) -> (State, crate::settings::watch::Watcher) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("steady.toml"), settings_toml).unwrap();
+        let files = Arc::new(crate::settings::files::SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            crate::settings::registry(),
+        ));
+        let watcher = crate::settings::watch::Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let home_str = dir.join("user").display().to_string();
+        std::fs::create_dir_all(dir.join("user")).unwrap();
+        let path_str = extra_path
+            .map(|p| format!("{}:/bin:/usr/bin", p.display()))
+            .unwrap_or_else(|| "/bin:/usr/bin".to_owned());
+        let profiles = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(move |name| match name {
+                "HOME" => Some(home_str.clone().into()),
+                "PATH" => Some(path_str.clone().into()),
+                _ => None,
+            }),
+        };
+        let initial_now = ts(clock_secs.load(Ordering::SeqCst));
+        let database = Arc::new(
+            Database::open(
+                &dir.join("steady.db"),
+                &dir.join("progress"),
+                crate::database::MIGRATIONS,
+                initial_now,
+                |_| (),
+            )
+            .unwrap(),
+        );
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("lock")).unwrap();
+        let upgrader = Arc::new(Upgrader::new(lock));
+        let clock: Clock = Arc::new(move || ts(clock_secs.load(Ordering::SeqCst)));
+        let agent = Agent::config_builder()
+            .timeout_global(Some(HTTP_TIMEOUT))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .user_agent("steady")
+            .build()
+            .into();
+        let state = State {
+            context: Context {
+                database,
+                clock,
+                profiles,
+                upgrader,
+                agy_usage_interval,
+            },
+            agent,
+            is_stopping: Arc::new(AtomicBool::new(false)),
+            settings_dirty: Arc::new(AtomicBool::new(false)),
+            agy_polled: BTreeMap::new(),
+            http_polled: BTreeMap::new(),
+        };
+        (state, watcher)
+    }
+
+    fn seed_expiring_harness_reading(state: &State, account: &str, expires_at_secs: i64) {
+        let updated_at = ts(expires_at_secs - db_quota::HARNESS_STALE_AFTER_SECS as i64);
+        let reading = QuotaReading {
+            account: account.to_owned(),
+            source: QuotaSource::Harness {
+                harness: "claude".to_owned(),
+            },
+            windows: vec![QuotaWindow {
+                name: "five_hour".to_owned(),
+                used: 30.0,
+                limit: 100.0,
+                resets_at: None,
+            }],
+            updated_at,
+            stale_after_secs: db_quota::HARNESS_STALE_AFTER_SECS,
+        };
+        let profiles = state.context.profiles.current();
+        state
+            .context
+            .database
+            .write(move |tx| db_quota::replace_reading(tx, &reading, &profiles, updated_at))
+            .unwrap();
+    }
+
+    fn quota_changes_since(
+        db: &Database,
+        account: &str,
+        after_seq: i64,
+    ) -> Vec<(i64, Timestamp, Option<stead_protocol::quota::QuotaRecord>)> {
+        let account = account.to_owned();
+        db.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, recorded_at, value FROM index_changes
+                 WHERE kind = ?1 AND key = ?2 AND seq > ?3
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![stead_protocol::quota::QUOTA_RECORD_KIND, account, after_seq],
+                    |row| {
+                        let seq: i64 = row.get(0)?;
+                        let recorded_at =
+                            Timestamp::from_unix_millis(row.get::<_, i64>(1)?).unwrap();
+                        let value: Option<String> = row.get(2)?;
+                        let record = value.map(|raw| serde_json::from_str(&raw).unwrap());
+                        Ok((seq, recorded_at, record))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn http_poll_stamps_completion_time_and_respects_cooldown_on_failure() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicI64, AtomicUsize};
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-quota-http-completion-{}",
+            crate::random::uuid().unwrap()
+        ));
+        let t0: i64 = 1_700_000_000;
+        let clock_secs = Arc::new(AtomicI64::new(t0));
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let clock_srv = Arc::clone(&clock_secs);
+        let hits_srv = Arc::clone(&hits);
+        let server = thread::spawn(move || {
+            for request_num in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                if request_num == 0 {
+                    // Slow 200 OK: clock advances 11s (> 2 * 5s interval, past sibling expiry +2s).
+                    clock_srv.fetch_add(11, Ordering::SeqCst);
+                    let body = r#"{"version":1,"accounts":[{"id":"acct-slow","windows":[{"name":"monthly_usd","used":12.0,"limit":100.0}]}]}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else {
+                    // Slow error/timeout: clock advances 15s (> 5s interval) before failing.
+                    clock_srv.fetch_add(15, Ordering::SeqCst);
+                    let reply = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let toml = format!(
+            r#"
+[profiles.agy]
+enabled = false
+
+[usage.sources.slow]
+url = "http://{addr}/quota"
+interval = "5s"
+"#
+        );
+        let (mut state, _watcher) = make_state(
+            &dir,
+            &toml,
+            Arc::clone(&clock_secs),
+            Duration::from_secs(300),
+            None,
+        );
+        // Sibling Harness reading expires at T0 + 2s (before the slow HTTP poll finishes at T0 + 11s).
+        seed_expiring_harness_reading(&state, "acct-slow", t0 + 2);
+        let seq_before: i64 = state
+            .context
+            .database
+            .read(|c| {
+                c.query_row("SELECT COALESCE(MAX(seq), 0) FROM index_changes", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+
+        let next_wake = state.step();
+        // Poll completed at T0 + 11s: updated_at, publish now, and http_polled all use T0 + 11s.
+        assert_eq!(state.http_polled["slow"].1, ts(t0 + 11));
+        assert_eq!(next_wake, Some(ts(t0 + 16)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let changes = quota_changes_since(&state.context.database, "acct-slow", seq_before);
+        assert_eq!(
+            changes.len(),
+            1,
+            "must publish once at completion time with no backwards T0 publish: {changes:?}"
+        );
+        assert_eq!(changes[0].1, ts(t0 + 11));
+        let record = changes[0].2.as_ref().expect("quota record");
+        assert!(
+            !record.stale,
+            "fresh slow poll must not immediately go stale"
+        );
+        assert_eq!(record.updated_at, ts(t0 + 11));
+        assert_eq!(record.windows.len(), 1);
+        assert_eq!(
+            record.windows[0].name, "monthly_usd",
+            "expired sibling Harness window must not be resurrected at T0"
+        );
+
+        // Advance to T0 + 16s (due), run slow failure that takes 15s (completes at T0 + 31s).
+        clock_secs.store(t0 + 16, Ordering::SeqCst);
+        let next_after_fail = state.step();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state.http_polled["slow"].1,
+            ts(t0 + 31),
+            "failed slow poll must anchor next interval at completion time"
+        );
+        // Next poll is T0 + 31s + 5s = T0 + 36s (reading already went stale at T0 + 21s).
+        assert_eq!(next_after_fail, Some(ts(t0 + 36)));
+
+        // Calling step() immediately again at T0 + 31s must respect cooldown (no zero-cooldown loop).
+        let _ = state.step();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.join().unwrap();
+        drop(_watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_poll_stamps_completion_time_and_respects_cooldown_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicI64;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-quota-agy-completion-{}",
+            crate::random::uuid().unwrap()
+        ));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let agy_home = dir.join("agy-home");
+        let started_1 = dir.join("started-1");
+        let release_1 = dir.join("release-1");
+        let started_2 = dir.join("started-2");
+        let release_2 = dir.join("release-2");
+        let count_file = dir.join("count");
+
+        let fake_agy = bin_dir.join("agy");
+        let script = format!(
+            r#"#!/bin/sh
+PATH=/bin:/usr/bin
+n=0
+if [ -f '{count}' ]; then n=$(cat '{count}'); fi
+n=$((n + 1))
+printf '%s' "$n" > '{count}'
+if [ "$n" = "1" ]; then
+    : > '{s1}'
+    while [ ! -f '{r1}' ]; do sleep 0.01; done
+    printf '%s' '{{"status":"success","command":{{"status":"success","data":{{"groups":[{{"id":"gemini","name":"Gemini","buckets":[{{"id":"5h","window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-28T20:00:00Z"}}]}}]}}}}}}'
+    exit 0
+else
+    : > '{s2}'
+    while [ ! -f '{r2}' ]; do sleep 0.01; done
+    exit 1
+fi
+"#,
+            count = count_file.display(),
+            s1 = started_1.display(),
+            r1 = release_1.display(),
+            s2 = started_2.display(),
+            r2 = release_2.display(),
+        );
+        std::fs::write(&fake_agy, script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let t0: i64 = 1_700_000_000;
+        let clock_secs = Arc::new(AtomicI64::new(t0));
+        let toml = format!(
+            r#"
+[profiles.agy]
+enabled = false
+
+[profiles.agy-slow]
+harness = "agy"
+home = "{}"
+auth_method = "personal"
+usage.account = "acct-agy-slow"
+"#,
+            agy_home.display()
+        );
+        let (mut state, _watcher) = make_state(
+            &dir,
+            &toml,
+            Arc::clone(&clock_secs),
+            Duration::from_secs(5),
+            Some(bin_dir),
+        );
+        seed_expiring_harness_reading(&state, "acct-agy-slow", t0 + 2);
+        let seq_before: i64 = state
+            .context
+            .database
+            .read(|c| {
+                c.query_row("SELECT COALESCE(MAX(seq), 0) FROM index_changes", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+
+        // Advance the fake clock by 11s while the first `agy usage` probe is running.
+        let clock_bg = Arc::clone(&clock_secs);
+        let s1 = started_1.clone();
+        let r1 = release_1.clone();
+        let advancer_1 = thread::spawn(move || {
+            while !s1.exists() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            clock_bg.fetch_add(11, Ordering::SeqCst);
+            std::fs::write(&r1, b"go").unwrap();
+        });
+
+        let next_wake = state.step();
+        advancer_1.join().unwrap();
+
+        assert_eq!(state.agy_polled["acct-agy-slow"].1, ts(t0 + 11));
+        assert_eq!(next_wake, Some(ts(t0 + 16)));
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "1");
+
+        let changes = quota_changes_since(&state.context.database, "acct-agy-slow", seq_before);
+        assert_eq!(
+            changes.len(),
+            1,
+            "must publish once at completion time with no backwards T0 publish: {changes:?}"
+        );
+        assert_eq!(changes[0].1, ts(t0 + 11));
+        let record = changes[0].2.as_ref().expect("quota record");
+        assert!(
+            !record.stale,
+            "fresh slow agy probe must not immediately go stale"
+        );
+        assert_eq!(record.updated_at, ts(t0 + 11));
+        assert_eq!(record.windows.len(), 1);
+        assert_eq!(
+            record.windows[0].name, "Gemini (5h)",
+            "expired sibling Harness window must not be resurrected at T0"
+        );
+
+        // Advance to T0 + 16s (due), run slow failing probe that takes 15s (completes at T0 + 31s).
+        clock_secs.store(t0 + 16, Ordering::SeqCst);
+        let clock_bg = Arc::clone(&clock_secs);
+        let s2 = started_2.clone();
+        let r2 = release_2.clone();
+        let advancer_2 = thread::spawn(move || {
+            while !s2.exists() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            clock_bg.fetch_add(15, Ordering::SeqCst);
+            std::fs::write(&r2, b"go").unwrap();
+        });
+
+        let next_after_fail = state.step();
+        advancer_2.join().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "2");
+        assert_eq!(
+            state.agy_polled["acct-agy-slow"].1,
+            ts(t0 + 31),
+            "failed slow agy probe must anchor next interval at completion time"
+        );
+        assert_eq!(next_after_fail, Some(ts(t0 + 36)));
+
+        // Immediate step() at T0 + 31s must respect cooldown (no zero-cooldown loop).
+        let _ = state.step();
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "2");
+
+        drop(_watcher);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

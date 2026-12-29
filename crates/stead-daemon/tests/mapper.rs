@@ -3019,9 +3019,27 @@ fn pre_turn_probe_echo_stays_invisible_and_preserves_background_work_and_retries
         );
     }
 
-    // 4. Pre-Turn UsageLimit (probe.refused && !probe.cancelled) followed by BackgroundWork Turn
-    //    echoing cmd-probe settles the refused probe (preserving retry backoff/exhaustion).
-    {
+    // 4. Pre-Turn UsageLimit (probe.refused && !probe.cancelled) followed by a visible
+    //    BackgroundWork Turn settling the refused probe via UserMessage, SteerWithdrawalFinished,
+    //    or MessageRefused: settles the refused probe (preserving retry backoff/exhaustion and
+    //    returning to WaitingForReset once idle) WITHOUT overwriting BackgroundWork's clean
+    //    TurnFinished(Completed) to Failed.
+    for (label, settle_event) in [
+        ("UserMessage", echo_probe(None)),
+        (
+            "SteerWithdrawalFinished",
+            Event::new(EventKind::SteerWithdrawalFinished {
+                steer: CommandId::new("cmd-probe"),
+                outcome: WithdrawalOutcome::Withdrawn,
+            }),
+        ),
+        (
+            "MessageRefused",
+            Event::new(EventKind::MessageRefused {
+                command: Command::prompt_text(CommandId::new("cmd-probe"), "Resume"),
+            }),
+        ),
+    ] {
         let (state, mut new_id) = make_probe_state();
         let m1 = map_event(
             state,
@@ -3032,16 +3050,43 @@ fn pre_turn_probe_echo_stays_invisible_and_preserves_background_work_and_retries
             &mut new_id,
         );
         let m2 = map_event(m1.state, &bg_turn_start, &mut new_id);
-        let m3 = map_event(m2.state, &echo_probe(None), &mut new_id);
-        assert_eq!(m3.updates.withdrawn, [CommandId::new("cmd-probe")]);
+        let m3 = map_event(m2.state, &settle_event, &mut new_id);
+        assert_eq!(
+            m3.updates.withdrawn,
+            [CommandId::new("cmd-probe")],
+            "{label}"
+        );
         assert_eq!(
             m3.updates.scheduled_resume,
             Some(ScheduledResumeEvent::UsageLimited {
                 limit: Some("five_hour".to_owned()),
                 resets_at: None,
-            })
+            }),
+            "{label}"
         );
-        assert!(!m3.state.has_scheduled_resume());
+        assert!(!m3.state.has_scheduled_resume(), "{label}");
+        assert!(m3.state.is_usage_limited(), "{label}");
+        assert_eq!(m3.state.thread_state(), ThreadState::Working, "{label}");
+
+        let m4 = map_event(m3.state, &turn_completed, &mut new_id);
+        assert!(
+            m4.entries
+                .iter()
+                .any(|e| e.turn_outcome() == Some(TurnOutcome::Completed)),
+            "{label}: BackgroundWork TurnFinished(Completed) must remain Completed"
+        );
+        assert!(
+            !m4.entries
+                .iter()
+                .any(|e| e.turn_outcome() == Some(TurnOutcome::Failed)),
+            "{label}: BackgroundWork TurnFinished(Completed) must not be overwritten to Failed"
+        );
+        assert_eq!(
+            m4.state.thread_state(),
+            ThreadState::WaitingForReset,
+            "{label}: Thread must return to WaitingForReset once BackgroundWork finishes"
+        );
+        assert!(m4.state.is_usage_limited(), "{label}");
     }
 
     // 5. promote_scheduled_resume after pre-TurnStarted echo moves probe.item_id into echoed with
@@ -3118,6 +3163,12 @@ fn pre_turn_probe_echo_stays_invisible_and_preserves_background_work_and_retries
         );
         let m2 = map_event(m_limit.state, &turn_completed, &mut new_id);
         assert!(!m2.updates.interrupt_cancelled_probe);
+        assert!(
+            m2.entries
+                .iter()
+                .any(|e| e.turn_outcome() == Some(TurnOutcome::Failed)),
+            "BackgroundWork Turn that itself hit UsageLimit must finish Failed"
+        );
         assert_eq!(m2.state.thread_state(), ThreadState::WaitingForReset);
         let m3 = map_event(m2.state, &turn_started, &mut new_id);
         assert!(m3.entries.is_empty());

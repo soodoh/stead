@@ -2566,4 +2566,221 @@ mod tests {
             Outcome::Error(err) if err.code == ErrorCode::ThreadNotWorking
         ));
     }
+
+    #[test]
+    fn refused_probe_settling_during_background_work_preserves_completed_turn_outcome() {
+        use std::sync::{Arc, Mutex};
+
+        use stead_harness::{ContentBlock, WithdrawalOutcome};
+        use stead_protocol::thread::UsageLimitResume;
+        use stead_protocol::thread_log::{EntryBody, Item, ItemId, Origin};
+
+        use crate::mapper::MappedEntry;
+
+        for (label, settle_event) in [
+            (
+                "UserMessage",
+                EventKind::UserMessage {
+                    command_id: Some(CommandId::new("cmd-probe-bg")),
+                    content: vec![ContentBlock::text("Resume")],
+                },
+            ),
+            (
+                "SteerWithdrawalFinished",
+                EventKind::SteerWithdrawalFinished {
+                    steer: CommandId::new("cmd-probe-bg"),
+                    outcome: WithdrawalOutcome::Withdrawn,
+                },
+            ),
+            (
+                "MessageRefused",
+                EventKind::MessageRefused {
+                    command: Command::prompt_text(CommandId::new("cmd-probe-bg"), "Resume"),
+                },
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "stead-ingest-refused-bg-{}",
+                random::uuid().unwrap()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let notifications: Arc<Mutex<Vec<NotificationFact>>> = Arc::new(Mutex::new(Vec::new()));
+            let notif_cb = Arc::clone(&notifications);
+            let database = Database::open(
+                &dir.join("steady.db"),
+                &dir.join("progress"),
+                MIGRATIONS,
+                at(0),
+                move |changes| {
+                    notif_cb
+                        .lock()
+                        .unwrap()
+                        .extend(changes.notification_facts.iter().cloned());
+                },
+            )
+            .unwrap();
+            let files = Arc::new(SettingsFiles::new(
+                dir.join("steady.toml"),
+                dir.join("secrets.json"),
+                registry(),
+            ));
+            let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+            let profiles = ProfileSource {
+                settings: watcher.settings().clone(),
+                files,
+                variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+            };
+            let current = profiles.current();
+            let Outcome::Result(ResponseBody::ThreadCreated { thread }) = database
+                .write(move |tx| {
+                    requests::create(
+                        tx,
+                        requests::NewThread {
+                            cwd: "/".to_owned(),
+                            ..requests::NewThread::default()
+                        },
+                        None,
+                        &current,
+                        at(1_000),
+                    )
+                })
+                .unwrap()
+            else {
+                panic!("{label}: thread not created");
+            };
+            let thread_id = thread.id;
+            let t_reset = at(10_000);
+            database
+                .write({
+                    let thread_id = thread_id.clone();
+                    move |tx| {
+                        threads::set_recoveries(tx, &thread_id, 2)?;
+                        threads::set_resets_at(tx, &thread_id, Some(t_reset))?;
+                        usage_limit_resumes::set_scheduled(tx, &thread_id, t_reset, 0)?;
+                        let mut mapping = harness_sessions::mapping(tx, &thread_id)?;
+                        let entry = MappedEntry {
+                            turn_id: None,
+                            body: EntryBody::Create {
+                                item: Item {
+                                    id: ItemId::new("item-probe-bg"),
+                                    turn_id: None,
+                                    scope: None,
+                                    session_index: 0,
+                                    anchor: None,
+                                    origin: Origin::Live,
+                                    rewound_by: None,
+                                    resolution: None,
+                                    kind: ItemKind::UserMessage {
+                                        text: "Resume".to_owned(),
+                                        attachments: Vec::new(),
+                                        withdrawn: false,
+                                        sender: None,
+                                    },
+                                },
+                            },
+                        };
+                        mapping.begin_scheduled_resume(
+                            CommandId::new("cmd-probe-bg"),
+                            ItemId::new("item-probe-bg"),
+                            entry,
+                        );
+                        harness_sessions::set_mapping(tx, &thread_id, &mapping)
+                    }
+                })
+                .unwrap();
+
+            let events: Vec<Event> = vec![
+                Event::new(EventKind::UsageLimit {
+                    limit: Some("five_hour".to_owned()),
+                    resets_at: None,
+                }),
+                Event::new(EventKind::TurnStarted {
+                    cause: TurnCause::BackgroundWork { finished: vec![] },
+                }),
+                Event::new(settle_event),
+                Event::new(EventKind::TurnFinished {
+                    outcome: HarnessOutcome::Completed,
+                }),
+            ];
+            let current = profiles.current();
+            database
+                .write({
+                    let thread_id = thread_id.clone();
+                    move |tx| record_events(tx, &thread_id, &events, false, &current, at(20_000))
+                })
+                .unwrap();
+
+            let log_entries = database
+                .read({
+                    let thread_id = thread_id.clone();
+                    move |c| thread_log::entries_after(c, &thread_id, 0, 100)
+                })
+                .unwrap();
+            let outcomes: Vec<TurnOutcome> = log_entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EntryBody::Create { item } => match &item.kind {
+                        ItemKind::TurnFinished { outcome } => Some(*outcome),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                outcomes,
+                vec![TurnOutcome::Completed],
+                "{label}: BackgroundWork Turn must persist Completed"
+            );
+
+            let recoveries = database
+                .read({
+                    let thread_id = thread_id.clone();
+                    move |c| threads::recoveries(c, &thread_id)
+                })
+                .unwrap();
+            assert_eq!(
+                recoveries, 0,
+                "{label}: completed BackgroundWork Turn must reset recoveries to 0"
+            );
+
+            let emitted = notifications.lock().unwrap().clone();
+            assert!(
+                !emitted
+                    .iter()
+                    .any(|f| matches!(f, NotificationFact::ThreadFailed { .. })),
+                "{label}: must not emit spurious ThreadFailed: {emitted:?}"
+            );
+
+            let meta = database
+                .read({
+                    let thread_id = thread_id.clone();
+                    move |c| threads::metadata(c, &thread_id)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                meta.resets_at,
+                Some(t_reset),
+                "{label}: resets_at must be preserved"
+            );
+            assert!(
+                matches!(
+                    meta.usage_limit_resume,
+                    Some(UsageLimitResume::Scheduled { retry: 1, .. })
+                ),
+                "{label}: probe refusal must schedule retry 1, got {:?}",
+                meta.usage_limit_resume
+            );
+
+            let (_, records) = database.read(environment_index::snapshot).unwrap();
+            let record = records.get(THREAD_RECORD_KIND, thread_id.as_str()).unwrap();
+            assert_eq!(
+                record["state"], "waiting_for_reset",
+                "{label}: Thread must return to waiting_for_reset"
+            );
+
+            drop(watcher);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
