@@ -1418,17 +1418,20 @@ fn fork_retains_referenced_checkpoint_refs_until_fork_is_deleted_and_project_del
         ),
         ResponseBody::ProjectDeleted { deleted_threads: 1 }
     );
-    wait_for("all checkpoint refs cleaned after Fork deleted", || {
-        list_refs(&repo, "refs/stead/checkpoints/", None)
-            .unwrap()
-            .is_empty()
-            .then_some(())
-    });
-    let remaining_rows = steady
-        .database()
-        .read(|conn| db_checkpoints::of_thread(conn, &parent.id))
-        .unwrap();
-    assert!(remaining_rows.is_empty(), "{remaining_rows:?}");
+    wait_for(
+        "all checkpoint refs and rows cleaned after Fork deleted",
+        || {
+            let refs_empty = list_refs(&repo, "refs/stead/checkpoints/", None)
+                .unwrap()
+                .is_empty();
+            let rows_empty = steady
+                .database()
+                .read(|conn| db_checkpoints::of_thread(conn, &parent.id))
+                .unwrap()
+                .is_empty();
+            (refs_empty && rows_empty).then_some(())
+        },
+    );
     assert!(repo.join(".git").is_dir());
 }
 
@@ -1627,7 +1630,7 @@ fn rewind_to_assistant_preserves_turn_diff_for_later_fork_and_cleanup_deletes_or
     assert!(report.retained_refs.contains(t1_end.as_str()), "{report:?}");
 
     // Thread deleted before `TurnStarted` with only a `pending-start` ref + `pending_checkpoints`
-    // row: `cleanup_thread_refs` removes both the hidden git ref and the `pending_checkpoints` row.
+    // row: post-delete cleanup removes both the hidden git ref and the `pending_checkpoints` row.
     let orphan_thread = create_thread_in(&client, &repo, None);
     let pin = pending_start_ref(&orphan_thread.id);
     let snap = capture_snapshot(&repo, Some(pin.as_str()), "pending start", None)
@@ -1655,17 +1658,52 @@ fn rewind_to_assistant_preserves_turn_diff_for_later_fork_and_cleanup_deletes_or
             Ok(())
         })
         .unwrap();
-    let orphan_report = cleanup_thread_refs(steady.database(), &orphan_thread.id, None).unwrap();
+    wait_for("orphan pending-start ref and row deleted", || {
+        let ref_gone = ref_commit(&repo, pin.as_str(), None).unwrap().is_none();
+        let row_gone = steady
+            .database()
+            .read(|conn| db_checkpoints::pending_start(conn, &orphan_thread.id))
+            .unwrap()
+            .is_none();
+        (ref_gone && row_gone).then_some(())
+    });
+
+    // Calling `cleanup_thread_refs` directly on a crashed/recovered deleted Thread with only a
+    // `pending-start` ref reports it in `CleanupReport::deleted_refs` and removes the row.
+    let recovered_id = ThreadId::new("01KCP00000ORPHAN0000000001");
+    let recovered_pin = pending_start_ref(&recovered_id);
+    let recovered_snap = capture_snapshot(&repo, Some(recovered_pin.as_str()), "recovered", None)
+        .unwrap()
+        .unwrap();
+    let recovered_for_tx = recovered_id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            db_checkpoints::set_pending_start(
+                tx,
+                &recovered_for_tx,
+                &PendingStart {
+                    repo: recovered_snap.repo,
+                    commit_oid: recovered_snap.commit_oid,
+                    head_oid: recovered_snap.head_oid,
+                    reflog_count: recovered_snap.reflog_count,
+                },
+            )
+        })
+        .unwrap();
+    let orphan_report = cleanup_thread_refs(steady.database(), &recovered_id, None).unwrap();
     assert!(
-        orphan_report.deleted_refs.contains(pin.as_str()),
+        orphan_report.deleted_refs.contains(recovered_pin.as_str()),
         "orphan pending-start ref should be deleted: {orphan_report:?}"
     );
-    assert_eq!(ref_commit(&repo, pin.as_str(), None).unwrap(), None);
-    let orphan_id_check = orphan_thread.id;
+    assert_eq!(
+        ref_commit(&repo, recovered_pin.as_str(), None).unwrap(),
+        None
+    );
     assert_eq!(
         steady
             .database()
-            .read(move |conn| db_checkpoints::pending_start(conn, &orphan_id_check))
+            .read(|conn| db_checkpoints::pending_start(conn, &recovered_id))
             .unwrap(),
         None
     );
