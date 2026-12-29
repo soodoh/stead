@@ -2799,6 +2799,335 @@ fn scheduled_resume_probe_stays_silent_on_refusal_and_commits_on_real_work() {
     }
 }
 
+#[test]
+fn pre_turn_probe_echo_stays_invisible_and_preserves_background_work_and_retries() {
+    use stead_daemon::mapper::{MappedEntry, ScheduledResumeEvent};
+
+    let make_probe_state = || {
+        let mut new_id = sequential_ids();
+        let mut state = MappingState::new(0);
+        let user_entry = MappedEntry {
+            turn_id: None,
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new("item-probe"),
+                    turn_id: None,
+                    scope: None,
+                    session_index: 0,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind: ItemKind::UserMessage {
+                        text: "Resume".to_owned(),
+                        attachments: Vec::new(),
+                        withdrawn: false,
+                        sender: None,
+                    },
+                },
+            },
+        };
+        state.begin_scheduled_resume(
+            CommandId::new("cmd-probe"),
+            ItemId::new("item-probe"),
+            user_entry,
+        );
+        let _ = new_id();
+        (state, new_id)
+    };
+    let echo_probe = |anchor: Option<&str>| {
+        let mut event = Event::new(EventKind::UserMessage {
+            command_id: Some(CommandId::new("cmd-probe")),
+            content: vec![ContentBlock::text("Resume")],
+        });
+        event.anchor = anchor.map(Anchor::acp_message_id);
+        event
+    };
+    let bg_turn_start = Event::new(EventKind::TurnStarted {
+        cause: TurnCause::BackgroundWork { finished: vec![] },
+    });
+    let turn_started = Event::new(EventKind::TurnStarted {
+        cause: TurnCause::Message,
+    });
+    let turn_completed = Event::new(EventKind::TurnFinished {
+        outcome: HarnessOutcome::Completed,
+    });
+
+    // 1. Pre-TurnStarted UserMessage(cmd-probe) (ACP v2 PromptAnswer::Accepted) keeps the probe
+    //    completely invisible, buffers SetAnchor, reports !is_between_turns, and flushes UserMessage
+    //    + SetAnchor + TurnStarted + SetTurn + AssistantMessage on real model work.
+    {
+        let (state, mut new_id) = make_probe_state();
+        let m1 = map_event(state, &echo_probe(Some("acp-m1")), &mut new_id);
+        assert!(
+            m1.entries.is_empty(),
+            "pre-turn probe echo must stay silent"
+        );
+        assert_eq!(m1.state.thread_state(), ThreadState::WaitingForReset);
+        assert!(m1.state.is_waiting_for_reset());
+        assert!(!m1.state.is_working_visible());
+        assert!(!m1.state.is_in_scheduled_resume_turn());
+        assert_eq!(m1.state.visible_turn_id(), None);
+        let waiting = [Command::prompt_text(CommandId::new("cmd-probe"), "Resume")];
+        assert!(
+            !m1.state.is_between_turns(&waiting),
+            "echoed probe must not report is_between_turns"
+        );
+
+        let m2 = map_event(m1.state, &turn_started, &mut new_id);
+        assert!(m2.entries.is_empty());
+        assert_eq!(m2.state.thread_state(), ThreadState::WaitingForReset);
+        assert!(m2.state.is_in_scheduled_resume_turn());
+        assert_eq!(m2.state.visible_turn_id(), None);
+
+        let m3 = map_event(
+            m2.state,
+            &Event::new(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("a1"),
+            }),
+            &mut new_id,
+        );
+        assert_eq!(
+            m3.updates.scheduled_resume,
+            Some(ScheduledResumeEvent::Resumed)
+        );
+        assert_eq!(m3.state.thread_state(), ThreadState::Working);
+        assert!(m3.entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::Patch {
+                item_id,
+                patch: Patch::SetAnchor { anchor },
+            } if item_id.as_str() == "item-probe" && anchor.as_str() == "acp-m1"
+        )));
+        assert!(m3.entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::Patch {
+                item_id,
+                patch: Patch::SetTurn { .. },
+            } if item_id.as_str() == "item-probe"
+        )));
+    }
+
+    // 2. Pre-TurnStarted UserMessage(cmd-probe) followed by a BackgroundWork Turn before the
+    //    probe Turn: BackgroundWork runs visibly without stealing probe.item_id or committing probe.
+    {
+        let (state, mut new_id) = make_probe_state();
+        let m1 = map_event(state, &echo_probe(Some("acp-m2")), &mut new_id);
+        let m2 = map_event(m1.state, &bg_turn_start, &mut new_id);
+        assert!(!m2.entries.is_empty());
+        assert!(
+            !m2.entries.iter().any(|e| matches!(
+                &e.body,
+                EntryBody::Patch {
+                    item_id,
+                    patch: Patch::SetTurn { .. },
+                } if item_id.as_str() == "item-probe"
+            )),
+            "BackgroundWork Turn must not claim the buffered probe UserMessage"
+        );
+        assert!(m2.state.visible_turn_id().is_some());
+        assert_eq!(m2.state.thread_state(), ThreadState::Working);
+
+        let m3 = map_event(
+            m2.state,
+            &Event::new(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("bg-a1"),
+            }),
+            &mut new_id,
+        );
+        assert!(m3.updates.scheduled_resume.is_none());
+        assert!(m3.state.has_scheduled_resume());
+        assert!(!m3.entries.is_empty());
+
+        let m4 = map_event(m3.state, &turn_completed, &mut new_id);
+        assert!(
+            m4.entries
+                .iter()
+                .any(|e| e.turn_outcome() == Some(TurnOutcome::Completed))
+        );
+        assert_eq!(m4.state.thread_state(), ThreadState::WaitingForReset);
+        assert!(m4.state.has_scheduled_resume());
+
+        // Now the real probe Turn runs and commits with its buffered anchor and SetTurn.
+        let m5 = map_event(m4.state, &turn_started, &mut new_id);
+        assert!(m5.entries.is_empty());
+        let m6 = map_event(
+            m5.state,
+            &Event::new(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("probe-a1"),
+            }),
+            &mut new_id,
+        );
+        assert_eq!(
+            m6.updates.scheduled_resume,
+            Some(ScheduledResumeEvent::Resumed)
+        );
+        assert!(m6.entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::Patch {
+                item_id,
+                patch: Patch::SetAnchor { anchor },
+            } if item_id.as_str() == "item-probe" && anchor.as_str() == "acp-m2"
+        )));
+        assert!(m6.entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::Patch {
+                item_id,
+                patch: Patch::SetTurn { .. },
+            } if item_id.as_str() == "item-probe"
+        )));
+    }
+
+    // 3. Pre-TurnStarted UserMessage(cmd-probe) when probe is already cancelled or refused must
+    //    NOT set probe.in_turn, so a subsequent BackgroundWork Turn runs visibly.
+    for already_cancelled in [true, false] {
+        let (mut state, mut new_id) = make_probe_state();
+        if already_cancelled {
+            state.cancel_scheduled_resume();
+            state.clear_usage_limit();
+        } else {
+            let refused = map_event(
+                state,
+                &Event::new(EventKind::UsageLimit {
+                    limit: Some("five_hour".to_owned()),
+                    resets_at: None,
+                }),
+                &mut new_id,
+            );
+            assert!(!refused.updates.usage_limit.unwrap().updates_thread);
+            state = refused.state;
+        }
+        let m1 = map_event(state, &echo_probe(Some("acp-sup")), &mut new_id);
+        assert!(m1.entries.is_empty());
+        assert!(!m1.state.is_in_scheduled_resume_turn());
+
+        let m2 = map_event(m1.state, &bg_turn_start, &mut new_id);
+        assert!(!m2.entries.is_empty());
+        let m3 = map_event(
+            m2.state,
+            &Event::new(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("bg-after-sup"),
+            }),
+            &mut new_id,
+        );
+        assert!(!m3.entries.is_empty());
+        let m4 = map_event(m3.state, &turn_completed, &mut new_id);
+        assert!(
+            m4.entries
+                .iter()
+                .any(|e| e.turn_outcome() == Some(TurnOutcome::Completed))
+        );
+    }
+
+    // 4. Pre-Turn UsageLimit (probe.refused && !probe.cancelled) followed by BackgroundWork Turn
+    //    echoing cmd-probe settles the refused probe (preserving retry backoff/exhaustion).
+    {
+        let (state, mut new_id) = make_probe_state();
+        let m1 = map_event(
+            state,
+            &Event::new(EventKind::UsageLimit {
+                limit: Some("five_hour".to_owned()),
+                resets_at: None,
+            }),
+            &mut new_id,
+        );
+        let m2 = map_event(m1.state, &bg_turn_start, &mut new_id);
+        let m3 = map_event(m2.state, &echo_probe(None), &mut new_id);
+        assert_eq!(m3.updates.withdrawn, [CommandId::new("cmd-probe")]);
+        assert_eq!(
+            m3.updates.scheduled_resume,
+            Some(ScheduledResumeEvent::UsageLimited {
+                limit: Some("five_hour".to_owned()),
+                resets_at: None,
+            })
+        );
+        assert!(!m3.state.has_scheduled_resume());
+    }
+
+    // 5. promote_scheduled_resume after pre-TurnStarted echo moves probe.item_id into echoed with
+    //    turn_due = true so the Thread becomes Working and the next TurnStarted links SetTurn.
+    {
+        let (state, mut new_id) = make_probe_state();
+        let m1 = map_event(state, &echo_probe(Some("acp-m3")), &mut new_id);
+        let mut promoted_state = m1.state;
+        let buffered = promoted_state.promote_scheduled_resume();
+        assert_eq!(buffered.len(), 2, "UserMessage + SetAnchor");
+        assert_eq!(promoted_state.thread_state(), ThreadState::Working);
+        assert!(promoted_state.is_working_visible());
+        let m2 = map_event(promoted_state, &turn_started, &mut new_id);
+        assert!(m2.entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::Patch {
+                item_id,
+                patch: Patch::SetTurn { .. },
+            } if item_id.as_str() == "item-probe"
+        )));
+    }
+
+    // 6. process_ended after pre-TurnStarted echo flushes buffered entries and synthesizes the
+    //    failed Turn linking item-probe.
+    {
+        let (state, mut new_id) = make_probe_state();
+        let m1 = map_event(state, &echo_probe(Some("acp-m4")), &mut new_id);
+        let ended = process_ended(
+            m1.state,
+            TurnOutcome::Failed,
+            &BTreeSet::new(),
+            None,
+            &mut new_id,
+        );
+        assert_eq!(
+            ended.updates.scheduled_resume,
+            Some(ScheduledResumeEvent::Failed)
+        );
+        assert!(ended.entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::Patch {
+                item_id,
+                patch: Patch::SetTurn { .. },
+            } if item_id.as_str() == "item-probe"
+        )));
+        assert!(
+            ended
+                .entries
+                .iter()
+                .any(|e| e.turn_outcome() == Some(TurnOutcome::Failed))
+        );
+    }
+
+    // 7. Deferred cancel (`cancel_scheduled_resume_deferred`) leaves BackgroundWork undisturbed,
+    //    signals `interrupt_cancelled_probe` once the probe opens its own Turn, and unscoped
+    //    BackgroundWork `UsageLimit` marks `updates_thread == true`.
+    {
+        let (mut state, mut new_id) = make_probe_state();
+        state.cancel_scheduled_resume_deferred();
+        let m1 = map_event(state, &bg_turn_start, &mut new_id);
+        assert!(!m1.updates.interrupt_cancelled_probe);
+        let m_limit = map_event(
+            m1.state,
+            &Event::new(EventKind::UsageLimit {
+                limit: Some("five_hour".to_owned()),
+                resets_at: Some(HarnessTimestamp::from_unix_millis(50_000)),
+            }),
+            &mut new_id,
+        );
+        let limit_update = m_limit.updates.usage_limit.expect("usage_limit update");
+        assert!(
+            limit_update.updates_thread,
+            "unscoped BackgroundWork UsageLimit must update thread resets_at"
+        );
+        let m2 = map_event(m_limit.state, &turn_completed, &mut new_id);
+        assert!(!m2.updates.interrupt_cancelled_probe);
+        assert_eq!(m2.state.thread_state(), ThreadState::WaitingForReset);
+        let m3 = map_event(m2.state, &turn_started, &mut new_id);
+        assert!(m3.entries.is_empty());
+        assert!(
+            m3.updates.interrupt_cancelled_probe,
+            "deferred cancelled probe entering TurnStarted must request Interrupt"
+        );
+    }
+}
+
 fn step_with(
     state: MappingState,
     event: Event,

@@ -34,7 +34,7 @@ use crate::database::stead_messages as db_stead_messages;
 use crate::database::{
     Database, WriteTx, harness_sessions, outbox, thread_queue, threads, usage_limit_resumes,
 };
-use crate::mapper::MappedEntry;
+use crate::mapper::{MappedEntry, MappingState};
 use crate::notifications::NotificationFact;
 use crate::profile::{ProfileSource, Profiles};
 use crate::threads::messages::{self, Delivery, Message};
@@ -351,6 +351,21 @@ pub fn cancel(
             mapping.cancel_scheduled_resume();
         } else if outbox::take_back(tx, &cmd_id)? {
             mapping.discard_scheduled_resume();
+        } else if mapping.is_working_visible() {
+            // A visible non-probe Turn (e.g. `BackgroundWork`) is running right now; never
+            // interrupt it. Ask the adapter to withdraw the held probe if possible, and defer
+            // `Command::Interrupt` until the cancelled probe actually opens a Turn of its own.
+            mapping.cancel_scheduled_resume_deferred();
+            if messages::can_ask_back(tx, thread_id, &cmd_id)? {
+                outbox::push(
+                    tx,
+                    thread_id,
+                    &Command::new(
+                        CommandId::new(thread_requests::fresh_id(now)?.to_string()),
+                        CommandBody::WithdrawSteer { steer: cmd_id },
+                    ),
+                )?;
+            }
         } else {
             mapping.cancel_scheduled_resume();
             outbox::push(
@@ -520,6 +535,25 @@ fn fire_one(
             },
         ),
     )
+}
+
+/// Wakes the scheduled-resume monitor when `thread_id` has a scheduled timer and is now free to
+/// fire it (no Turn, unread message, probe, or blocking request in flight).
+pub(crate) fn wake_if_ready(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    mapping: &MappingState,
+) -> rusqlite::Result<()> {
+    if mapping.is_usage_limited()
+        && mapping.can_fire_scheduled_resume()
+        && matches!(
+            usage_limit_resumes::get(tx, thread_id)?,
+            Some(UsageLimitResume::Scheduled { .. })
+        )
+    {
+        tx.usage_limits_changed();
+    }
+    Ok(())
 }
 
 /// Returns `at + delay`, clamped to the maximum representable [`Timestamp`].

@@ -58,23 +58,19 @@ impl Message {
     }
 }
 
-/// Which way a message goes that is to steer or queue, as `follow_up` says. `mapping` is the
-/// mapper's state for the Thread.
+/// Which way a message goes based on the Thread's visible Turn and blocking-question state,
+/// ignoring any tentative scheduled-resume probe.
 ///
 /// A Harness whose process is to be replaced isn't steered. If the agent didn't read the message in
 /// time, the old process would start another Turn for it, with what the user has just changed.
-pub(super) fn path(
+fn visible_path(
     connection: &Connection,
     thread_id: &ThreadId,
     mapping: &MappingState,
     follow_up: FollowUp,
     profiles: &Profiles,
 ) -> rusqlite::Result<Path> {
-    let path = if mapping.is_scheduled_resume_suppressed() {
-        // A cancelled in-flight scheduled-resume probe is still unwinding on the Harness; queue
-        // the new message so `queue::advance` dispatches it cleanly once the probe ends.
-        Path::Queue
-    } else if mapping.is_working() {
+    let path = if mapping.is_working_visible() {
         let can_steer = follow_up == FollowUp::Steer
             && harness_sessions::current(connection, thread_id)?.supports(Capability::Steer)
             && replacement::agenda(connection, thread_id, profiles)?.replacement
@@ -105,8 +101,12 @@ pub(super) fn probe_will_be_suppressed(
     Ok(mapping.is_scheduled_resume_suppressed() || !outbox::can_take_back(connection, cmd_id)?)
 }
 
-/// Resolves `(effective_path, will_be_suppressed)` for delivering a message when a
-/// scheduled-resume probe may be armed or unwinding.
+/// Resolves `(intended_path, will_be_suppressed)` for delivering a message when a scheduled-resume
+/// probe may be armed or unwinding.
+///
+/// `intended_path` is the path based on visible Turn and blocking-question state (ignoring any
+/// tentative probe). When `will_be_suppressed` is `true`, delivery must queue behind the unwinding
+/// probe even when `intended_path` is `Path::Harness(_)`.
 pub(super) fn resolve_path(
     connection: &Connection,
     thread_id: &ThreadId,
@@ -114,22 +114,9 @@ pub(super) fn resolve_path(
     follow_up: FollowUp,
     profiles: &Profiles,
 ) -> rusqlite::Result<(Path, bool)> {
+    let intended_path = visible_path(connection, thread_id, mapping, follow_up, profiles)?;
     let will_be_suppressed = probe_will_be_suppressed(connection, mapping)?;
-    let effective_path = if will_be_suppressed {
-        Path::Queue
-    } else if mapping.has_scheduled_resume() {
-        // The probe will be taken back cleanly before delivery.
-        if mapping.is_working_visible() {
-            path(connection, thread_id, mapping, follow_up, profiles)?
-        } else if follow_up == FollowUp::Queue && mapping.has_blocking_question() {
-            Path::Queue
-        } else {
-            Path::Harness(Delivery::Prompt)
-        }
-    } else {
-        path(connection, thread_id, mapping, follow_up, profiles)?
-    };
-    Ok((effective_path, will_be_suppressed))
+    Ok((intended_path, will_be_suppressed))
 }
 
 /// Answers a `thread_send` that passed [`check`](super::check). One that isn't queued is written
@@ -151,15 +138,16 @@ pub fn send(
         sections::FollowUp::Steer => FollowUp::Steer,
         sections::FollowUp::Queue => FollowUp::Queue,
     });
-    let (effective_path, will_be_suppressed) =
+    let (intended_path, will_be_suppressed) =
         resolve_path(tx, thread_id, &mapping, follow_up, profiles)?;
-    if will_be_suppressed
-        && !mapping.is_working_visible()
-        && follow_up != FollowUp::Queue
-        && mapping.has_blocking_question()
-    {
+    if intended_path != Path::Queue && mapping.has_blocking_question() {
         return Ok(question_pending());
     }
+    let effective_path = if will_be_suppressed {
+        Path::Queue
+    } else {
+        intended_path
+    };
     match effective_path {
         Path::Queue => {
             if !queue::fits_new(tx, thread_id, &text, now)? {
@@ -168,7 +156,6 @@ pub fn send(
             usage_limits::cancel(tx, thread_id, true, now)?;
             queue::add(tx, thread_id, text, profiles, now)
         }
-        Path::Harness(_) if mapping.has_blocking_question() => Ok(question_pending()),
         Path::Harness(delivery) => {
             usage_limits::cancel(tx, thread_id, true, now)?;
             let id = ItemId::new(fresh_id(now)?.to_string());
@@ -204,6 +191,9 @@ pub fn interrupt_and_send(
     }
     usage_limits::cancel(tx, thread_id, true, now)?;
     if will_be_suppressed {
+        if working_ordinary {
+            interrupt_turn(tx, thread_id, now)?;
+        }
         // The cancelled probe is unwinding on the Harness; place this message at the front of
         // the queue so `queue::advance` dispatches it immediately once the probe settles.
         return queue::add_front(tx, thread_id, text, profiles, now);
@@ -368,7 +358,7 @@ pub fn withdraw(
 
 /// Whether a message that the Thread's adapter was given can be asked back. An adapter gives back
 /// what it holds, even where its Harness can't.
-fn can_ask_back(
+pub(crate) fn can_ask_back(
     tx: &WriteTx<'_>,
     thread_id: &ThreadId,
     command_id: &CommandId,

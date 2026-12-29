@@ -46,10 +46,9 @@ pub fn stop(
     } else if mapping.has_background_work() {
         end_all(tx, thread_id, profiles, now)?;
         has_stopped = true;
-    } else if mapping.is_scheduled_resume_suppressed() && has_pending_after_probe(tx, thread_id)? {
-        queue::hold(tx, thread_id, now)?;
-        db_stead_messages::forget(tx, thread_id, &SteadReasonKind::UsageLimitReset)?;
-        index::publish(tx, thread_id, profiles, now)?;
+    } else if mapping.is_scheduled_resume_suppressed()
+        && hold_pending_after_probe(tx, thread_id, profiles, now)?
+    {
         has_stopped = true;
     }
     for delegated in threads::delegated_below(tx, thread_id)? {
@@ -65,11 +64,8 @@ pub fn stop(
             end_all(tx, &delegated, profiles, now)?;
             has_stopped = true;
         } else if mapping.is_scheduled_resume_suppressed()
-            && has_pending_after_probe(tx, &delegated)?
+            && hold_pending_after_probe(tx, &delegated, profiles, now)?
         {
-            queue::hold(tx, &delegated, now)?;
-            db_stead_messages::forget(tx, &delegated, &SteadReasonKind::UsageLimitReset)?;
-            index::publish(tx, &delegated, profiles, now)?;
             has_stopped = true;
         }
     }
@@ -83,19 +79,24 @@ pub fn stop(
     })
 }
 
-/// Whether a Thread with an unwinding suppressed probe has an unheld user message or a pending
-/// `UsageLimitReset` Stead message waiting to fire as soon as the probe finishes.
-fn has_pending_after_probe(tx: &WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<bool> {
+/// Holds any unheld user or Stead messages waiting behind an unwinding suppressed probe,
+/// returning `true` if there was anything pending to stop.
+fn hold_pending_after_probe(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
     let queue = thread_queue::get(tx, thread_id)?;
-    let has_unheld_user_messages = !queue.held && !queue.messages.is_empty();
-    let has_resume_stead = db_stead_messages::waiting(tx, thread_id)?
-        .iter()
-        .any(|msg| {
-            msg.reasons
-                .iter()
-                .any(|reason| reason.kind == SteadReasonKind::UsageLimitReset)
-        });
-    Ok(has_unheld_user_messages || has_resume_stead)
+    if queue.held || (queue.messages.is_empty() && !db_stead_messages::any_waiting(tx, thread_id)?)
+    {
+        return Ok(false);
+    }
+    queue::hold(tx, thread_id, now)?;
+    forget_interrupted_turn(tx, thread_id)?;
+    db_stead_messages::forget(tx, thread_id, &SteadReasonKind::UsageLimitReset)?;
+    index::publish(tx, thread_id, profiles, now)?;
+    Ok(true)
 }
 
 /// Ends everything that a Thread does, along with its Harness's process. The messages that the

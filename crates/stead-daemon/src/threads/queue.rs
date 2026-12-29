@@ -170,18 +170,19 @@ pub fn send_now(
         Err(refusal) => return Ok(refusal),
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    let (effective_path, will_be_suppressed) =
+    let (intended_path, will_be_suppressed) =
         messages::resolve_path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
-    // An interrupt ends the question along with its Turn.
-    if (effective_path != Path::Queue || (will_be_suppressed && !mapping.is_working_visible()))
-        && mapping.has_blocking_question()
-    {
+    // An interrupt ends the question along with its Turn; otherwise refuse before mutating.
+    if intended_path != Path::Queue && mapping.has_blocking_question() {
         return Ok(messages::question_pending());
     }
     usage_limits::cancel(tx, thread_id, true, now)?;
     if will_be_suppressed {
-        // The cancelled probe is already unwinding from `usage_limits::cancel`'s Interrupt; move
-        // this message to the front and let `queue::advance` dispatch it cleanly once settled.
+        if mapping.is_working_visible() {
+            messages::interrupt_turn(tx, thread_id, now)?;
+        }
+        // The cancelled probe is unwinding on the Harness; move this message to the front and let
+        // `queue::advance` dispatch it cleanly once settled.
         let chosen = queue.messages.remove(at);
         let id = chosen.id.clone();
         queue.messages.insert(0, chosen);
@@ -196,7 +197,7 @@ pub fn send_now(
     }
     let QueuedMessage { id, text } = queue.messages.remove(at);
     save(tx, thread_id, &queue, now)?;
-    let delivery = match effective_path {
+    let delivery = match intended_path {
         Path::Harness(delivery) => delivery,
         // The user asks for the interrupt here, so this doesn't fake a steer (ADR 0005).
         Path::Queue => {

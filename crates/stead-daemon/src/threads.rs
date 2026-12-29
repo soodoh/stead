@@ -488,15 +488,7 @@ fn settle_request(
     )?;
     harness_sessions::set_mapping(tx, thread_id, &mapping)?;
     threads::set_state(tx, thread_id, mapping.thread_state())?;
-    if mapping.is_usage_limited()
-        && mapping.can_fire_scheduled_resume()
-        && matches!(
-            crate::database::usage_limit_resumes::get(tx, thread_id)?,
-            Some(stead_protocol::thread::UsageLimitResume::Scheduled { .. })
-        )
-    {
-        tx.usage_limits_changed();
-    }
+    crate::usage_limits::wake_if_ready(tx, thread_id, &mapping)?;
     if !matches!(by, ResolvedBy::Thread { .. }) {
         threads::touch_activity(tx, thread_id, now)?;
     }
