@@ -2,20 +2,25 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::future::poll_fn;
 use std::pin::pin;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
 #[derive(Clone, Default)]
-struct ExecGate(Arc<Mutex<(bool, Option<Waker>)>>);
+struct ExecGate(Arc<Mutex<(bool, Vec<Waker>)>>);
 
 impl ExecGate {
     fn open(&self) {
-        let mut inner = self.0.lock().unwrap();
-        inner.0 = true;
-        if let Some(waker) = inner.1.take() {
+        let wakers = {
+            let mut inner = self.0.lock().unwrap();
+            inner.0 = true;
+            std::mem::take(&mut inner.1)
+        };
+        for waker in wakers {
             waker.wake();
         }
     }
@@ -26,7 +31,7 @@ impl ExecGate {
             if inner.0 {
                 Poll::Ready(())
             } else {
-                inner.1 = Some(cx.waker().clone());
+                inner.1.push(cx.waker().clone());
                 Poll::Pending
             }
         })
@@ -36,7 +41,8 @@ impl ExecGate {
 
 use serde_json::json;
 use stead_engine::{
-    CallKind, CallOutcome, ConcurrencyPlace, JournalStore, LoadedFolder, MetadataChange,
+    CallKind, CallOutcome, ConcurrencyPlace, Engine, ExecOutput, ExecRequest, HostError,
+    JournalStore, LoadedFolder, MemoryHost, MemoryJournalError, MemoryTx, MetadataChange,
     MetadataUpdate, NewRun, PoolPlace, RunId, RunState, RunSubject, TimerTarget, WorkflowHost,
 };
 
@@ -6981,4 +6987,474 @@ async fn reacquiring_pool_resettles_on_changed_error_or_higher_order_inner_settl
     );
     assert_eq!(metadata_updates(&steady, &r1).await.len(), 2);
     assert!(pool_places(&steady, "outer").await.is_empty());
+}
+
+/// A host that holds `stop_agents` open behind an [`ExecGate`] so tests can poll waiters while a
+/// cancelled Run's agents are still stopping.
+struct GatedStopHost {
+    inner: MemoryHost,
+    stop_started: Cell<bool>,
+    stop_gate: ExecGate,
+}
+
+impl WorkflowHost for GatedStopHost {
+    type JournalError = MemoryJournalError;
+    type Tx<'t> = MemoryTx;
+
+    async fn transact<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut MemoryTx) -> Result<T, MemoryJournalError> + Send + 'static,
+    ) -> Result<T, MemoryJournalError> {
+        self.inner.transact(work).await
+    }
+
+    fn now(&self) -> i64 {
+        self.inner.now()
+    }
+
+    async fn sleep_until(&self, due: i64) {
+        self.inner.sleep_until(due).await;
+    }
+
+    fn random(&self) -> f64 {
+        self.inner.random()
+    }
+
+    fn workflows(&self) -> Arc<LoadedFolder> {
+        self.inner.workflows()
+    }
+
+    fn new_run_id(&self) -> RunId {
+        self.inner.new_run_id()
+    }
+
+    fn wake(&self, run: &RunId) {
+        self.inner.wake(run);
+    }
+
+    async fn stop_agents(&self, run: &RunId) -> Result<(), HostError> {
+        self.stop_started.set(true);
+        self.stop_gate.wait().await;
+        self.inner.stop_agents(run).await
+    }
+
+    async fn exec(&self, request: ExecRequest) -> Result<ExecOutput, HostError> {
+        self.inner.exec(request).await
+    }
+}
+
+#[tokio::test]
+async fn cancelling_pool_holder_keeps_place_until_stop_agents_finishes() {
+    let stop_gate = ExecGate::default();
+    let exec_gate = ExecGate::default();
+    let host = Rc::new(GatedStopHost {
+        inner: MemoryHost::new(),
+        stop_started: Cell::new(false),
+        stop_gate: stop_gate.clone(),
+    });
+    let started_execs: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let exec_gate = exec_gate.clone();
+        let started_execs = Arc::clone(&started_execs);
+        host.inner.script_exec(move |request| {
+            let exec_gate = exec_gate.clone();
+            let started_execs = Arc::clone(&started_execs);
+            let label = request.args.join(" ");
+            async move {
+                started_execs.lock().unwrap().push(label.clone());
+                exec_gate.wait().await;
+                Ok(common::printed(&label))
+            }
+        });
+    }
+    let folder = load_with(
+        "",
+        r#"
+        return await within("p0", { limit: 1 }, async () => {
+            return await step("work", { returns: s.string() }, async () =>
+                (await exec("print", [payload])).stdout,
+            );
+        });
+        "#,
+    )
+    .await;
+    host.inner.set_workflows(folder);
+    let engine = Engine::new(Rc::clone(&host));
+    let r0 = engine
+        .start(NewRun {
+            id: RunId::new("r0"),
+            workflow: "example".to_owned(),
+            key: None,
+            payload: json!("r0"),
+        })
+        .await
+        .unwrap();
+    let r1 = engine
+        .start(NewRun {
+            id: RunId::new("r1"),
+            workflow: "example".to_owned(),
+            key: None,
+            payload: json!("r1"),
+        })
+        .await
+        .unwrap();
+
+    let mut d0 = pin!(engine.drive(&r0));
+    let mut d1 = pin!(engine.drive(&r1));
+    assert_waits(d0.as_mut());
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0"]);
+    host.inner.take_woken();
+
+    // Cancel holder r0 while its exec is still in flight and r1 is queued on p0.
+    assert_eq!(
+        engine.cancel(&r0, "cancel holder").await,
+        Ok(RunState::Running)
+    );
+    assert_eq!(host.inner.take_woken(), [r0.clone()]);
+
+    let places = host
+        .inner
+        .transact(|tx| tx.pool_places("p0"))
+        .await
+        .unwrap();
+    assert_eq!(
+        places,
+        [
+            PoolPlace {
+                pool: "p0".to_owned(),
+                run: r0.clone(),
+                call: "p0".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "p0".to_owned(),
+                run: r1.clone(),
+                call: "p0".to_owned(),
+                held: false,
+            },
+        ]
+    );
+
+    // Polling waiter r1 before holder r0 must NOT let r1 acquire p0 or start its exec.
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0"]);
+
+    // Polling r0 drops its body Drive and blocks inside stop_agents; p0 must stay held until it returns.
+    assert_waits(d0.as_mut());
+    assert!(host.stop_started.get());
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0"]);
+
+    // Once stop_agents succeeds, r0 releases p0, wakes r1, and finishes cleanly.
+    stop_gate.open();
+    assert_eq!(d0.await, Ok(RunState::Cancelled));
+    assert_eq!(host.inner.take_woken(), [r1.clone()]);
+
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0", "r1"]);
+    exec_gate.open();
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert!(
+        host.inner
+            .transact(|tx| tx.pool_places("p0"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn cancelling_pool_holder_with_on_end_clears_unentered_pools_and_wakes_waiter_once() {
+    let stop_gate = ExecGate::default();
+    let exec_gate = ExecGate::default();
+    let host = Rc::new(GatedStopHost {
+        inner: MemoryHost::new(),
+        stop_started: Cell::new(false),
+        stop_gate: stop_gate.clone(),
+    });
+    let started_execs: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let exec_gate = exec_gate.clone();
+        let started_execs = Arc::clone(&started_execs);
+        host.inner.script_exec(move |request| {
+            let exec_gate = exec_gate.clone();
+            let started_execs = Arc::clone(&started_execs);
+            let label = request.args.join(" ");
+            async move {
+                started_execs.lock().unwrap().push(label.clone());
+                if label != "cleanup" {
+                    exec_gate.wait().await;
+                }
+                Ok(common::printed(&label))
+            }
+        });
+    }
+    let folder = load_with(
+        r#"async onEnd(payload: any) {
+            if (payload === "r0") {
+                await within("p1", { limit: 1 }, async () => {
+                    await step("cleanup", { returns: s.string() }, async () =>
+                        (await exec("print", ["cleanup"])).stdout,
+                    );
+                });
+            }
+        },"#,
+        r#"
+        return await within("p0", { limit: 1 }, async () => {
+            return await step("work", { returns: s.string() }, async () =>
+                (await exec("print", [payload])).stdout,
+            );
+        });
+        "#,
+    )
+    .await;
+    host.inner.set_workflows(folder);
+    let engine = Engine::new(Rc::clone(&host));
+    let r0 = engine
+        .start(NewRun {
+            id: RunId::new("r0"),
+            workflow: "example".to_owned(),
+            key: None,
+            payload: json!("r0"),
+        })
+        .await
+        .unwrap();
+    let r1 = engine
+        .start(NewRun {
+            id: RunId::new("r1"),
+            workflow: "example".to_owned(),
+            key: None,
+            payload: json!("r1"),
+        })
+        .await
+        .unwrap();
+
+    let mut d0 = pin!(engine.drive(&r0));
+    let mut d1 = pin!(engine.drive(&r1));
+    assert_waits(d0.as_mut());
+    assert_waits(d1.as_mut());
+    host.inner.take_woken();
+
+    // Cancel r0 while r1 waits on p0; neither body exec nor stop_agents has released p0 yet.
+    assert_eq!(
+        engine.cancel(&r0, "cancel holder").await,
+        Ok(RunState::Running)
+    );
+    assert_eq!(host.inner.take_woken(), [r0.clone()]);
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0"]);
+
+    assert_waits(d0.as_mut());
+    assert!(host.stop_started.get());
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0"]);
+
+    // Once stop_agents finishes, r0 releases p0, clears `unentered_held_pools` so onEnd does not
+    // wake r1 a second time via `release_dropped_held_pools`, and runs onEnd's own Pool cleanly.
+    stop_gate.open();
+    assert_eq!(d0.await, Ok(RunState::Cancelled));
+    assert_eq!(host.inner.take_woken(), [r1.clone()]);
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["r0", "cleanup", "r1"]);
+
+    exec_gate.open();
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert!(
+        host.inner
+            .transact(|tx| tx.pool_places("p0"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        host.inner
+            .transact(|tx| tx.pool_places("p1"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn step_cancel_of_pool_holder_keeps_held_pool_and_releases_unheld_pool() {
+    let exec_gate = ExecGate::default();
+    let blocker_gate = ExecGate::default();
+    let stop_gate = ExecGate::default();
+    let host = Rc::new(GatedStopHost {
+        inner: MemoryHost::new(),
+        stop_started: Cell::new(false),
+        stop_gate: stop_gate.clone(),
+    });
+    let started_execs: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let exec_gate = exec_gate.clone();
+        let blocker_gate = blocker_gate.clone();
+        let started_execs = Arc::clone(&started_execs);
+        host.inner.script_exec(move |request| {
+            let exec_gate = exec_gate.clone();
+            let blocker_gate = blocker_gate.clone();
+            let started_execs = Arc::clone(&started_execs);
+            let label = request.args.join(" ");
+            async move {
+                started_execs.lock().unwrap().push(label.clone());
+                if label == "blocker" {
+                    blocker_gate.wait().await;
+                } else {
+                    exec_gate.wait().await;
+                }
+                Ok(common::printed(&label))
+            }
+        });
+    }
+    let folder = load(
+        r#"import { workflow, step, within, exec, cancel, s } from "stead";
+const holder = workflow("holder", {}, async (payload: any) => {
+    if (payload === "r0") {
+        // Hold p0 while simultaneously queuing (unheld) on p1.
+        return await within("p0", { limit: 1 }, async () => {
+            const p1 = within("p1", { limit: 1 }, async () => {
+                return await step("p1-work", { returns: s.string() }, async () =>
+                    (await exec("print", ["r0-p1"])).stdout,
+                );
+            });
+            const p0 = step("p0-work", { returns: s.string() }, async () =>
+                (await exec("print", ["r0-p0"])).stdout,
+            );
+            return `${await p0}:${await p1}`;
+        });
+    }
+    if (payload === "blocker" || payload === "r2") {
+        return await within("p1", { limit: 1 }, async () => {
+            return await step("work", { returns: s.string() }, async () =>
+                (await exec("print", [payload])).stdout,
+            );
+        });
+    }
+    return await within("p0", { limit: 1 }, async () => {
+        return await step("work", { returns: s.string() }, async () =>
+            (await exec("print", [payload])).stdout,
+        );
+    });
+});
+const canceller = workflow("canceller", {}, async (target: any) => {
+    await step("cancel", {}, () => cancel(target, "superseded"));
+});
+export default [holder, canceller];"#,
+    )
+    .await;
+    host.inner.set_workflows(folder);
+    let engine = Engine::new(Rc::clone(&host));
+    let start = |id: &str, workflow: &str, payload: serde_json::Value| {
+        let engine = &engine;
+        let id = id.to_owned();
+        let workflow = workflow.to_owned();
+        async move {
+            engine
+                .start(NewRun {
+                    id: RunId::new(id),
+                    workflow,
+                    key: None,
+                    payload,
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    let blocker = start("blocker", "holder", json!("blocker")).await;
+    let r0 = start("r0", "holder", json!("r0")).await;
+    let r1 = start("r1", "holder", json!("r1")).await;
+    let r2 = start("r2", "holder", json!("r2")).await;
+    let canceller = start("canceller", "canceller", json!("r0")).await;
+
+    let mut d_blocker = pin!(engine.drive(&blocker));
+    let mut d0 = pin!(engine.drive(&r0));
+    let mut d1 = pin!(engine.drive(&r1));
+    let mut d2 = pin!(engine.drive(&r2));
+    assert_waits(d_blocker.as_mut());
+    assert_waits(d0.as_mut());
+    assert_waits(d1.as_mut());
+    assert_waits(d2.as_mut());
+    host.inner.take_woken();
+
+    // StepWrite::Cancel cancels r0: unheld queued p1 entry is removed (unblocking r2 behind it),
+    // while held p0 entry stays reserved until r0 stops agents.
+    assert_eq!(engine.drive(&canceller).await, Ok(RunState::Completed));
+    assert_eq!(host.inner.take_woken(), [r0.clone(), r2.clone()]);
+    assert_eq!(
+        host.inner
+            .transact(|tx| tx.pool_places("p0"))
+            .await
+            .unwrap(),
+        [
+            PoolPlace {
+                pool: "p0".to_owned(),
+                run: r0.clone(),
+                call: "p0".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "p0".to_owned(),
+                run: r1.clone(),
+                call: "p0".to_owned(),
+                held: false,
+            },
+        ]
+    );
+    assert_eq!(
+        host.inner
+            .transact(|tx| tx.pool_places("p1"))
+            .await
+            .unwrap(),
+        [
+            PoolPlace {
+                pool: "p1".to_owned(),
+                run: blocker.clone(),
+                call: "p1".to_owned(),
+                held: true,
+            },
+            PoolPlace {
+                pool: "p1".to_owned(),
+                run: r2.clone(),
+                call: "p1".to_owned(),
+                held: false,
+            },
+        ]
+    );
+
+    // Polling r1 before r0 does not let r1 acquire p0; releasing blocker immediately lets r2 acquire p1.
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["blocker", "r0-p0"]);
+    blocker_gate.open();
+    assert_eq!(d_blocker.await, Ok(RunState::Completed));
+    assert_waits(d2.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["blocker", "r0-p0", "r2"]);
+
+    // While r0 is blocked inside stop_agents, r1 still cannot acquire p0.
+    assert_waits(d0.as_mut());
+    assert!(host.stop_started.get());
+    assert_waits(d1.as_mut());
+    assert_eq!(*started_execs.lock().unwrap(), ["blocker", "r0-p0", "r2"]);
+
+    stop_gate.open();
+    assert_eq!(d0.await, Ok(RunState::Cancelled));
+    assert_waits(d1.as_mut());
+    exec_gate.open();
+    assert_eq!(d1.await, Ok(RunState::Completed));
+    assert_eq!(d2.await, Ok(RunState::Completed));
+    assert!(
+        host.inner
+            .transact(|tx| tx.pool_places("p0"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        host.inner
+            .transact(|tx| tx.pool_places("p1"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

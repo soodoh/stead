@@ -19,8 +19,6 @@
 //!
 //! On failure, [`minimize_scenario`] delta-shrinks the schedule while preserving the
 //! [`ViolationKind`] and prints the failing seed, violation, and minimized readable schedule.
-//! Schedules that hit a [`KnownDefect`] are counted in `left_out` (with `played > left_out`),
-//! and [`every_known_defect_reproduces_a_failure`] ensures no carve-out goes stale.
 
 mod common;
 
@@ -882,22 +880,6 @@ fn run_plans(
         .collect()
 }
 
-/// Known existing engine defects discovered by this generated-schedule suite that have not been
-/// fixed yet. When a defect is fixed, [`every_known_defect_reproduces_a_failure`] fails so the
-/// carve-out is removed and strict checking covers that interleaving too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum KnownDefect {
-    /// `cancel_run` (`crates/stead-engine/src/controls.rs`) immediately releases a cancelled Run's
-    /// held Pool places and wakes queued waiters before the cancelled Run's live `Drive` drops its
-    /// in-flight `exec()` future and before `stop_agents` runs, allowing a waiter polled first to
-    /// execute concurrently inside a `limit: 1` Pool.
-    CancelReleasesHeldPoolBeforeStop,
-}
-
-impl KnownDefect {
-    const ALL: [Self; 1] = [Self::CancelReleasesHeldPoolBeforeStop];
-}
-
 /// Engine state-machine features observed directly from journal and execution state (zero
 /// self-declared scenario tags). Together these cover every bug class encountered during PR #857:
 /// `B4`/`R2-1`, `R2-3`, `R3-1`, `R4-1`, `R5-1`, `R6-1`, and `R6-2`.
@@ -949,7 +931,6 @@ enum ViolationKind {
     Leak,
     RestartEquivalence,
     EngineError,
-    KnownDefect(KnownDefect),
 }
 
 #[derive(Debug, Clone)]
@@ -1304,7 +1285,6 @@ impl JournalSnapshot {
 #[derive(Debug, Default, Clone)]
 struct RuntimeCoverage {
     played: usize,
-    left_out: BTreeMap<KnownDefect, usize>,
     nested_pools_held: usize,
     pool_limit_1_contended: usize,
     pool_limit_2_parallel_holders: usize,
@@ -1323,19 +1303,12 @@ struct RuntimeCoverage {
 }
 
 impl RuntimeCoverage {
-    fn total_left_out(&self) -> usize {
-        self.left_out.values().sum()
-    }
-
     fn record_feature(&mut self, feature: ObservedFeature) {
         *self.features.entry(feature).or_default() += 1;
     }
 
     fn merge(&mut self, other: &Self) {
         self.played += other.played;
-        for (&d, &n) in &other.left_out {
-            *self.left_out.entry(d).or_default() += n;
-        }
         self.nested_pools_held += other.nested_pools_held;
         self.pool_limit_1_contended += other.pool_limit_1_contended;
         self.pool_limit_2_parallel_holders += other.pool_limit_2_parallel_holders;
@@ -1410,10 +1383,6 @@ struct ExecState {
     active_awaited_pool_execs: BTreeMap<PoolId, BTreeMap<u64, usize>>,
     /// Active live execs per concurrency-capped workflow: `exec_id -> (run_idx, cap)`.
     active_concurrency_execs: BTreeMap<u64, (usize, u32)>,
-    /// Exact `(pool -> {exec_id})` body execs that were already active when `Engine::cancel` ran
-    /// (`KnownDefect::CancelReleasesHeldPoolBeforeStop`). Each entry is automatically removed when
-    /// that specific body exec's [`ActiveExecGuard`] drops, so new `onEnd` execs never inherit it.
-    cancelled_pool_execs: BTreeMap<PoolId, BTreeSet<u64>>,
     resume_epoch: Vec<u32>,
     violation: Option<Violation>,
     saw_on_end_direct_exec: bool,
@@ -1454,19 +1423,6 @@ impl ExecState {
         (exec_id, run_id, cap, self.restarted_once)
     }
 
-    fn record_cancelled_execs(&mut self, run_idx: usize) {
-        for (&pool, active) in &self.active_awaited_pool_execs {
-            for (&exec_id, &r) in active {
-                if r == run_idx {
-                    self.cancelled_pool_execs
-                        .entry(pool)
-                        .or_default()
-                        .insert(exec_id);
-                }
-            }
-        }
-    }
-
     fn register_live_exec(&mut self, info: LiveExecInfo<'_>) {
         let LiveExecInfo {
             exec_id,
@@ -1500,21 +1456,8 @@ impl ExecState {
             active.insert(exec_id, run_idx);
             let distinct_runs: BTreeSet<usize> = active.values().copied().collect();
             if distinct_runs.len() > pool.limit() as usize && self.violation.is_none() {
-                let cancelled_ids = self.cancelled_pool_execs.get(&pool);
-                let uncancelled_runs: BTreeSet<usize> = active
-                    .iter()
-                    .filter(|(eid, _)| !cancelled_ids.is_some_and(|set| set.contains(eid)))
-                    .map(|(_, &r)| r)
-                    .collect();
-                let solely_known_cancel = uncancelled_runs.len() <= pool.limit() as usize
-                    && uncancelled_runs.len() < distinct_runs.len();
-                let kind = if solely_known_cancel {
-                    ViolationKind::KnownDefect(KnownDefect::CancelReleasesHeldPoolBeforeStop)
-                } else {
-                    ViolationKind::Capacity
-                };
                 self.violation = Some(Violation::new(
-                    kind,
+                    ViolationKind::Capacity,
                     format!(
                         "concurrent live execs in awaited Pool '{}' (limit {}) from runs {distinct_runs:?}",
                         pool.name(),
@@ -1554,7 +1497,6 @@ impl ExecState {
         self.active_on_end_direct_execs.clear();
         self.active_awaited_pool_execs.clear();
         self.active_concurrency_execs.clear();
-        self.cancelled_pool_execs.clear();
         self.restarted_once = true;
     }
 }
@@ -1578,9 +1520,6 @@ impl Drop for ActiveExecGuard {
         for pool in &self.awaited_pools {
             if let Some(map) = st.active_awaited_pool_execs.get_mut(pool) {
                 map.remove(&self.exec_id);
-            }
-            if let Some(set) = st.cancelled_pool_execs.get_mut(pool) {
-                set.remove(&self.exec_id);
             }
         }
         if self.has_concurrency {
@@ -1988,7 +1927,6 @@ impl<'a> Runner<'a> {
             active_on_end_direct_execs: BTreeMap::new(),
             active_awaited_pool_execs: BTreeMap::new(),
             active_concurrency_execs: BTreeMap::new(),
-            cancelled_pool_execs: BTreeMap::new(),
             resume_epoch: vec![0; scenario.runs.len()],
             violation: None,
             saw_on_end_direct_exec: false,
@@ -2418,9 +2356,6 @@ impl<'a> Runner<'a> {
                         {
                             Ok(RunState::Running) => {
                                 self.coverage.cancellations += 1;
-                                if self.live_drives.contains_key(run) {
-                                    self.exec_state.borrow_mut().record_cancelled_execs(*run);
-                                }
                                 self.ensure_drive(*run);
                             }
                             Ok(_) => {
@@ -3842,12 +3777,8 @@ enum EquivalenceMode {
 }
 
 fn map_equivalence_err(context: &str, v: Violation) -> Violation {
-    let kind = match v.kind {
-        ViolationKind::KnownDefect(defect) => ViolationKind::KnownDefect(defect),
-        _ => ViolationKind::RestartEquivalence,
-    };
     Violation::new(
-        kind,
+        ViolationKind::RestartEquivalence,
         format!("RESTART EQUIVALENCE (Invariant 4) {context}: {}", v.message),
     )
 }
@@ -4157,8 +4088,8 @@ async fn minimize_scenario(
     (best, best_err)
 }
 
-/// Plays a suite of generated scenarios, skipping only those that hit a [`KnownDefect`] (and
-/// asserting `played > left_out`), and panicking with the minimized failing schedule otherwise.
+/// Plays a suite of generated scenarios, panicking with the minimized failing schedule on any
+/// invariant violation.
 async fn play_suite(scenarios: &[Scenario], eq_mode: EquivalenceMode) -> RuntimeCoverage {
     let mut cache = BTreeMap::new();
     let mut total = RuntimeCoverage::default();
@@ -4186,12 +4117,6 @@ async fn play_suite(scenarios: &[Scenario], eq_mode: EquivalenceMode) -> Runtime
                 }
                 total.merge(&report.coverage);
             }
-            Err(Violation {
-                kind: ViolationKind::KnownDefect(defect),
-                ..
-            }) => {
-                *total.left_out.entry(defect).or_default() += 1;
-            }
             Err(orig) => {
                 let (minimized, min_err) =
                     minimize_scenario(scenario, &mut cache, eq_mode, &orig).await;
@@ -4206,12 +4131,6 @@ async fn play_suite(scenarios: &[Scenario], eq_mode: EquivalenceMode) -> Runtime
         }
     }
 
-    assert!(
-        total.played > total.total_left_out(),
-        "known defects left out too many schedules: played={}, left_out={:?}",
-        total.played,
-        total.left_out
-    );
     total
 }
 
@@ -4606,8 +4525,7 @@ fn gen_general_multi_run_scenario(seed: u64) -> Scenario {
                     run,
                     reason: format!("cancel-r{run}"),
                 });
-                // Poll in either order; schedules hitting `CancelReleasesHeldPoolBeforeStop` are
-                // classified and counted in `left_out`, never silently hidden!
+                // Poll in either order to stress cancellation handoff against queued Pool waiters.
                 ops.push(ScheduleOp::PollAll {
                     reverse: rng.chance(1, 2),
                 });
@@ -6622,67 +6540,7 @@ fn generated_grammar_covers_all_required_primitives() {
 }
 
 #[tokio::test]
-async fn every_known_defect_reproduces_a_failure() {
-    let mut cache = BTreeMap::new();
-    for defect in KnownDefect::ALL {
-        match defect {
-            KnownDefect::CancelReleasesHeldPoolBeforeStop => {
-                let v0 = WorkflowVersion::new(
-                    "v0",
-                    None,
-                    vec![],
-                    ["r0", "r1"].into_iter().map(|role| {
-                        (
-                            role.to_owned(),
-                            RoleProgram::body_only(vec![within_op(
-                                PoolId::P0,
-                                vec![seen_step("work")],
-                            )]),
-                        )
-                    }),
-                );
-                let scenario = Scenario {
-                    seed: 0x8750_dead,
-                    suite: "known_defect_repro",
-                    versions: vec![v0],
-                    runs: run_plans(2, []),
-                    initial_gates: BTreeSet::from([GateKey::new(0, "work")]),
-                    ops: vec![
-                        ScheduleOp::StartRun { run: 0 },
-                        ScheduleOp::PollRun { run: 0 },
-                        ScheduleOp::StartRun { run: 1 },
-                        ScheduleOp::PollRun { run: 1 },
-                        ScheduleOp::Cancel {
-                            run: 0,
-                            reason: "cancel holder".to_owned(),
-                        },
-                        // Poll waiter r1 before cancelled holder r0 drops its in-flight exec.
-                        ScheduleOp::PollRun { run: 1 },
-                    ],
-                    allow_held_end: false,
-                    compare_without_restarts: false,
-                };
-                let err = run_and_verify(&scenario, &mut cache, EquivalenceMode::Sampled)
-                    .await
-                    .expect_err(
-                        "KnownDefect::CancelReleasesHeldPoolBeforeStop no longer reproduces; remove the carve-out",
-                    );
-                assert_eq!(err.kind, ViolationKind::KnownDefect(defect));
-                assert!(
-                    err.message
-                        .contains("concurrent live execs in awaited Pool 'p0'"),
-                    "unexpected failure for {defect:?}: {}",
-                    err.message
-                );
-            }
-        }
-    }
-}
-
-/// Exercises the real [`minimize_scenario`] delta-shrinker end-to-end on a padded failing scenario,
-/// proving redundant ops are stripped while preserving [`ViolationKind`] and printing the seed.
-#[tokio::test]
-async fn minimizer_shrinks_real_failing_schedule_and_formats_seed() {
+async fn cancelling_pool_holder_and_polling_waiter_first_preserves_exclusion() {
     let mut cache = BTreeMap::new();
     let v0 = WorkflowVersion::new(
         "v0",
@@ -6695,12 +6553,72 @@ async fn minimizer_shrinks_real_failing_schedule_and_formats_seed() {
             )
         }),
     );
+    let scenario = Scenario {
+        seed: 0x8750_dead,
+        suite: "cancel_waiter_first_regression",
+        versions: vec![v0],
+        runs: run_plans(2, []),
+        initial_gates: BTreeSet::from([GateKey::new(0, "work")]),
+        ops: vec![
+            ScheduleOp::StartRun { run: 0 },
+            ScheduleOp::PollRun { run: 0 },
+            ScheduleOp::StartRun { run: 1 },
+            ScheduleOp::PollRun { run: 1 },
+            ScheduleOp::Cancel {
+                run: 0,
+                reason: "cancel holder".to_owned(),
+            },
+            // Poll waiter r1 before cancelled holder r0 drops its in-flight exec.
+            ScheduleOp::PollRun { run: 1 },
+        ],
+        allow_held_end: false,
+        compare_without_restarts: false,
+    };
+    let report = run_and_verify(&scenario, &mut cache, EquivalenceMode::Sampled)
+        .await
+        .expect("polling a queued waiter before the cancelled holder stops must keep Pool mutual exclusion");
+    assert_eq!(report.snapshot.runs["r0"].state, RunState::Cancelled);
+    assert_eq!(report.snapshot.runs["r1"].state, RunState::Completed);
+}
+
+/// Exercises the real [`minimize_scenario`] delta-shrinker end-to-end on a padded failing scenario,
+/// proving redundant ops are stripped while preserving [`ViolationKind`] and printing the seed.
+#[tokio::test]
+async fn minimizer_shrinks_real_failing_schedule_and_formats_seed() {
+    let mut cache = BTreeMap::new();
+    let v0 = WorkflowVersion::new(
+        "v0",
+        None,
+        vec![],
+        [
+            (
+                "r0".to_owned(),
+                RoleProgram::body_only(vec![within_op(
+                    PoolId::P0,
+                    vec![
+                        seen_step("g0"),
+                        within_op(PoolId::P1, vec![seen_step("end0")]),
+                    ],
+                )]),
+            ),
+            (
+                "r1".to_owned(),
+                RoleProgram::body_only(vec![within_op(
+                    PoolId::P1,
+                    vec![
+                        seen_step("g1"),
+                        within_op(PoolId::P0, vec![seen_step("end1")]),
+                    ],
+                )]),
+            ),
+        ],
+    );
     let padded = Scenario {
         seed: 0xdead_beef,
         suite: "minimizer_self_test",
         versions: vec![v0],
         runs: run_plans(2, []),
-        initial_gates: BTreeSet::from([GateKey::new(0, "work")]),
+        initial_gates: BTreeSet::from([GateKey::new(0, "g0"), GateKey::new(1, "g1")]),
         ops: vec![
             ScheduleOp::Advance { secs: 10 },
             ScheduleOp::StartRun { run: 0 },
@@ -6709,11 +6627,8 @@ async fn minimizer_shrinks_real_failing_schedule_and_formats_seed() {
             ScheduleOp::StartRun { run: 1 },
             ScheduleOp::PollRun { run: 1 },
             ScheduleOp::Advance { secs: 5 },
-            ScheduleOp::Cancel {
-                run: 0,
-                reason: "cancel holder".to_owned(),
-            },
-            ScheduleOp::PollRun { run: 1 },
+            ScheduleOp::ReleaseExec(GateKey::new(0, "g0")),
+            ScheduleOp::ReleaseExec(GateKey::new(1, "g1")),
             ScheduleOp::Advance { secs: 20 },
             ScheduleOp::PollAll { reverse: false },
         ],
